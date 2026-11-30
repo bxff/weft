@@ -57,14 +57,22 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         const wrongHash = await put({ ...exact, 'x-weft-publication-asset-sha256': '0'.repeat(64) })
         expect(wrongHash.status).toBe(409)
         expect((await before()).status).toBe(204)
+        const userId = 'image-publisher'
+        cloud.store.setUserQuota(userId, 'created', cloud.store.usageBytes(userId, 'created') + packet.length)
         const accepted = await put()
         expect(accepted.status).toBe(200)
         const acceptedJson = await accepted.json()
+        // The first write consumed the remaining quota. Its exact retry is
+        // a receipt lookup, not another write admission or storage charge.
         expect(await (await put()).json()).toEqual(acceptedJson)
+        cloud.store.setUserQuota(userId, 'created', null)
         expect((await before()).headers.get('x-snapshot-seq')).toBe(String(acceptedJson.seq))
         const otherBytes = encodeSnapshot(RmDocument.empty(crypto.randomUUID()).serialize(), { shapes: [], tombstones: { 'shape:a': { ts: 1, actor: 'b' } } })
         expect((await put(exact, otherBytes)).status).toBe(409)
         expect((await put({ ...exact, authorization: 'Bearer dev:different-account' })).status).toBe(409)
+        const freshStale = await put({ ...exact, 'x-weft-publication-id': crypto.randomUUID() })
+        expect(freshStale.status).toBe(409)
+        expect((await freshStale.json()).code).toBe('uncommitted')
         for (let index = 0; index <= SNAPSHOT_KEEP; index++) {
             const previous = await before()
             const id = crypto.randomUUID()
@@ -75,7 +83,9 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
             expect(next.ok).toBe(true)
         }
         const head = (await before()).headers.get('x-snapshot-seq')
-        expect((await put()).status).toBe(409)
+        const expired = await put()
+        expect(expired.status).toBe(409)
+        expect((await expired.json()).code).toBe('unknown')
         expect((await before()).headers.get('x-snapshot-seq')).toBe(head)
         cloud.stop()
         cloud = startCloud({ port: 0, db })

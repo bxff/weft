@@ -4,10 +4,11 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 /** Start a private relay for tests that switch away from the application's origin. */
-export async function startTestRelay() {
+export async function startTestRelay(opts: { port?: string; db?: string; staticDir?: string } = {}) {
     const child = spawn(
         join(homedir(), '.bun/bin/bun'),
-        ['apps/cloud/src/server.ts', '--port', '0', '--db', ':memory:'],
+        ['apps/cloud/src/server.ts', '--port', opts.port ?? '0', '--db', opts.db ?? ':memory:',
+            ...(opts.staticDir ? ['--static-dir', opts.staticDir] : [])],
         {
             cwd: join(import.meta.dirname, '..'),
             env: { ...process.env, CLOUD_DEV_USER: '1', HOST: '127.0.0.1' },
@@ -38,7 +39,12 @@ export async function startTestRelay() {
                 reject(error)
             })
         })
-        return { origin: `http://127.0.0.1:${port}`, stop }
+        return { origin: `http://127.0.0.1:${port}`, port, stop, stopAndWait: async () => {
+            if (child.exitCode !== null || child.signalCode !== null) return
+            const stopped = new Promise<void>(resolve => child.once('exit', () => resolve()))
+            stop()
+            await stopped
+        } }
     } catch (error) {
         stop()
         throw error

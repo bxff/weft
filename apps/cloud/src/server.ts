@@ -1802,23 +1802,26 @@ export function startCloud(
           const base = Number(predecessor);
           if (guarded) {
             if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
-            if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
+            if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !expectedAuthority || !/^[a-f0-9-]{36}$/.test(expectedAuthority) ||
+                !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
                 !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
               return json({ error: "Invalid snapshot publication identity" }, 400);
             }
-            if (expectedAuthority !== snapshotAuthority) return json({ error: "Snapshot authority changed" }, 409);
           } else if (publication !== null || expectedAuthority !== null || predecessor !== null || assetHash !== null) {
             return json({ error: "Use the exact-publication route" }, 400);
           }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
-          { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
           if (guarded) {
-            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!);
-            if (!saved) return json({ error: "Cannot confirm this exact snapshot publication" }, 409);
+            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+              expectedAuthority === snapshotAuthority,
+              () => storageGuard(user, body.bytes.length, doc));
+            if ("rejected" in saved) return saved.rejected;
+            if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
             if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
-            return json({ seq: saved.seq, merged: saved.merged });
+            return json({ seq: saved.seq, merged: saved.merged, authority: snapshotAuthority });
           }
+          { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
           // merge-published: concurrent tablet edits (text/anchors) that this
           // client has not seen union in instead of being clobbered
           const { seq, merged } = store.publishPage(user, doc, page, () => {

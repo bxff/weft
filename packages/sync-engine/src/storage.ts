@@ -14,6 +14,7 @@ export interface KeyValueStorage {
     /** Check ownership when starting the atomic write, after any storage wait. */
     setPair(first: StorageEntry, second: StorageEntry, mayWrite?: () => boolean): Promise<void>
     setStrict?(key: string, value: Uint8Array): Promise<void>
+    setPairStrict?(first: StorageEntry, second: StorageEntry): Promise<void>
     delete(key: string, ...others: string[]): Promise<void>
     keys(prefix: string): Promise<string[]>
     /** Commit both changes together. Required for orphan queue adoption. */
@@ -132,6 +133,13 @@ export class IdbStorage implements KeyValueStorage {
     async setStrict(key: string, value: Uint8Array): Promise<void> {
         await this.transaction('readwrite', store => {
             store.put(value, key)
+            return () => {}
+        }, true)
+    }
+    async setPairStrict(first: StorageEntry, second: StorageEntry): Promise<void> {
+        await this.transaction('readwrite', store => {
+            store.put(first[1], first[0])
+            store.put(second[1], second[0])
             return () => {}
         }, true)
     }

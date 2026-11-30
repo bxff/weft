@@ -4,6 +4,7 @@
  */
 
 import { EngineFailure, type OverlayDocument } from './types'
+import { ImagePublicationRefused } from './image-publication'
 import type { DocumentInfo, OpRecord, PageEvent, PutResult, SnapshotIdentity, Transport } from './transport'
 
 /** base64 <-> bytes that works in the browser and Bun (ops are small). */
@@ -356,7 +357,7 @@ export class HttpTransport implements Transport {
         return { seq, opSeq, revert, complete, bytes: new Uint8Array(await r.arrayBuffer()) }
     }
 
-    async putSnapshot(doc: string, page: string, bytes: Uint8Array, identity?: SnapshotIdentity): Promise<{ seq: number; merged?: boolean }> {
+    async putSnapshot(doc: string, page: string, bytes: Uint8Array, identity?: SnapshotIdentity): Promise<{ seq: number; merged?: boolean; authority?: string }> {
         // A rolled-back relay must return 404, not accept old PUT while
         // ignoring the protected identity headers on the legacy endpoint.
         const endpoint = identity ? 'snapshot-once' : 'snapshot'
@@ -370,9 +371,13 @@ export class HttpTransport implements Transport {
             }) },
             body: bytes as unknown as BodyInit,
         }, this.base, identity?.canSend)
-        if (identity && r.status === 409) throw new Error('Image save held: relay history changed or its receipt expired')
+        if (identity && (r.status === 409 || r.status === 404)) {
+            const reply = await r.json().catch(() => null) as { code?: unknown } | null
+            const reason = reply?.code
+            throw new ImagePublicationRefused(reason === 'authority' || reason === 'asset' || reason === 'uncommitted' ? reason : 'unknown')
+        }
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT snapshot ${r.status}` })
-        return (await r.json()) as { seq: number; merged?: boolean }
+        return (await r.json()) as { seq: number; merged?: boolean; authority?: string }
     }
 
     subscribe(handler: (event: PageEvent) => void, onConnected?: () => void): () => void {

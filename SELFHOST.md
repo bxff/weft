@@ -312,11 +312,13 @@ start. Test it once before launch, not during an incident.
 When upgrading browser image saves, upgrade the relay before the browser. A
 new browser preserves the placement before sending it and retries the same
 bytes to a relay that accepts that exact publication. It never falls back to
-the older snapshot write route. Replacing the relay process, including for a
-restore or rollback, stops automatic replay of unresolved old placements.
-Their bytes remain in the original browser profile. Do not clear its site data
-while investigating an unresolved save. Restoring files beneath a running relay
-is not supported.
+the older snapshot write route. After a relay restart it may read an existing
+receipt, but never reapply an unresolved old placement. Other edits can still
+sync. The original browser profile can download the photo for a held save after
+the relay verifies access to the page; removing the local copy does not edit the
+notebook. Check the notebook before re-adding a photo whose placement was not
+confirmed. Do not clear browser site data while investigating an unresolved save.
+Restoring files beneath a running relay is not supported.
 
 ### Optional tablet recovery checkpoints
 

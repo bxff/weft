@@ -19,7 +19,7 @@ import {
 } from './ops'
 import { decodeSnapshot, encodeSnapshot } from './snapshot'
 import { applyMoveRewrites, auditOverlay, reconcile as reconcilePolicy } from './reconciler'
-import { decodeImagePublication, encodeImagePublication, type ImagePublication, decodeImageIntent, encodeImageIntent, type ImageIntent } from './image-publication'
+import { decodeImagePublication, encodeImagePublication, type ImagePublication, decodeImageIntent, encodeImageIntent, type ImageIntent, ImagePublicationRefused, holdImage, type HeldImage } from './image-publication'
 import type { KeyValueStorage } from './storage'
 import type { OpRecord, PageEvent, Transport } from './transport'
 import {
@@ -95,6 +95,7 @@ export interface OfflineSessionOptions extends ApplyOptions {
      */
     historyAuthor?: string
     imagePublicationScope?: { key: string | null; current: () => boolean }
+    onHeldImages?: (jobs: HeldImage[], legacy: boolean) => void
 }
 
 export class OfflineSession {
@@ -103,6 +104,9 @@ export class OfflineSession {
     private pendingOps: LocalOp[] = []
     private imagePublication: { key: string; batch: ImagePublication } | undefined
     private readonly imageIntents = new Set<string>()
+    private readonly heldImages = new Map<string, HeldImage>()
+    private legacyImagesHeld = false
+    private publishedImageNotice = ''
     private snapshotAuthority: string | null = null
     private checkpointDirty = false
     private pendingWrites = Promise.resolve()
@@ -169,17 +173,56 @@ export class OfflineSession {
         return scope?.key && scope.current() ? `image-publication-v1/${scope.key}/${this.docId}/${this.pageId}/` : null
     }
 
-    /** A new browser's placement never enters the legacy pending namespace. */
-    async stageImagePlacement(image: ImageIntent): Promise<void> {
+    private photoKey(key: string): string { return `image-photo-v1/${key}` }
+
+    private publishHeldImages() {
+        const jobs = this.imagePrefix() ? [...this.heldImages.values()] : []
+        const value = JSON.stringify([jobs, this.legacyImagesHeld])
+        if (this.publishedImageNotice === value) return
+        this.publishedImageNotice = value
+        this.opts.onHeldImages?.(jobs, this.legacyImagesHeld)
+    }
+
+    async stageImagePlacement(image: ImageIntent, original: Uint8Array): Promise<void> {
         const prefix = this.imagePrefix()
-        if (!prefix || !this.storage.setStrict) throw new Error('Verified local image storage is required')
+        if (!prefix || !this.storage.setPairStrict) throw new Error('Verified local image storage is required')
         const key = `${prefix}${this.opts.authorUuid}/${image.assetUuid}`
         await this.writePending(async () => {
-            await this.storage.setStrict!(key, encodeImageIntent(image))
+            await this.storage.setPairStrict!([key, encodeImageIntent(image)], [this.photoKey(key), original])
             if (prefix !== this.imagePrefix()) throw new Error('Image kept under the original account')
             this.imageIntents.add(key)
         })
         this.status({ state: 'pending', ops: this.pendingCount })
+        void this.reconcile()
+    }
+
+    private async lookupHeld(id: string) {
+        const prefix = this.imagePrefix()
+        if (!prefix || this.disposed || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('Select the original account and relay')
+        for (const key of await this.storage.keys(prefix)) {
+            if (!key.endsWith(`/${id}`)) continue
+            const record = await this.storage.get(key)
+            if (record?.[0] === 2 && prefix === this.imagePrefix() && !this.disposed) return { prefix, key, record: record.subarray(2) }
+        }
+        throw new Error('That local image is no longer held')
+    }
+
+    async heldImageOriginal(id: string) {
+        const { prefix, key, record } = await this.lookupHeld(id)
+        const intent = record[0] === 0 ? decodeImageIntent(record) : decodeImagePublication(record).intent
+        const photo = await this.storage.get(this.photoKey(key))
+        if (this.disposed || this.imagePrefix() !== prefix || !photo || !intent?.placementAssetHash) {
+            throw new Error('The original photo bytes are not available in this browser')
+        }
+        return { photo, name: intent.filename, sha256: intent.placementAssetHash }
+    }
+
+    async removeHeldImage(id: string) {
+        const { prefix, key } = await this.lookupHeld(id)
+        if (this.disposed || this.imagePrefix() !== prefix) return
+        await this.storage.delete(key, this.photoKey(key))
+        this.heldImages.delete(key)
+        this.publishHeldImages()
         void this.reconcile()
     }
 
@@ -188,54 +231,96 @@ export class OfflineSession {
         if (!prefix) return false
         const own = `${prefix}${this.opts.authorUuid}/`
         const active = () => !this.disposed && gen === this.generation && this.imagePrefix() === prefix
+        const hold = async (key: string, record: Uint8Array, uncommitted: boolean) => {
+            if (!this.storage.setStrict) throw new Error('Verified local image storage is required')
+            await this.storage.setStrict(key, holdImage(record, uncommitted))
+            this.heldImages.set(key, { id: key.split('/').at(-1)!, uncommitted })
+            this.imageIntents.delete(key)
+            this.imagePublication = undefined
+        }
         const send = async (key: string) => {
+            if (this.heldImages.has(key)) return false
             const record = await this.storage.get(key)
             if (!record || !active()) return false
+            if (record[0] === 2) {
+                this.heldImages.set(key, { id: key.split('/').at(-1)!, uncommitted: record[1] === 1 })
+                return false
+            }
+            let exact = record
             if (record[0] === 0) {
                 const image = decodeImageIntent(record)
-                // Do not prepare on cached contents after restore, or attach
-                // this queued upload to a different relay authority.
                 await this.pullOps(gen, true)
-                if (!active()) return true
+                if (!active()) return false
                 const authority = this.snapshotAuthority
                 if (!authority || authority !== image.placementAuthority || !this.storage.setStrict) {
-                    throw new Error('Image remains queued: its original relay authority is unavailable')
+                    await hold(key, record, true)
+                    return false
                 }
                 if (image.layer) {
                     const id = layerRefToId(this.baseDoc, image.layer)
                     if (!id || !this.baseDoc.layers().some(layer => layer.nodeId.part1 === id.part1 && layer.nodeId.part2 === id.part2)) {
-                        throw new Error('Image remains queued: its original layer is unavailable')
+                        await hold(key, record, true)
+                        return false
                     }
                 }
                 const doc = RmDocument.parse(this.baseDoc.serialize())
                 const overlay = structuredClone(this.overlay)
                 const { complete, deltas } = applyOps(doc, overlay, [image], this.opts)
                 if (complete || deltas.length) throw new Error('Invalid image-only publication')
-                const batch = { id: image.assetUuid, authority, base: this.lastSnapshotSeq,
-                    assetHash: image.placementAssetHash!,
-                    bytes: encodeSnapshot(doc.serialize(), overlay) }
-                // Replace the intent with immutable wire bytes in one strict
-                // transaction; no predecessor client can scan this key.
-                await this.storage.setStrict(key, encodeImagePublication(batch))
+                const batch = { id: image.assetUuid, authority, base: this.lastSnapshotSeq, intent: image,
+                    assetHash: image.placementAssetHash!, bytes: encodeSnapshot(doc.serialize(), overlay) }
+                exact = encodeImagePublication(batch)
+                await this.storage.setStrict(key, exact)
                 this.imageIntents.delete(key)
-                this.imagePublication = { key, batch }
-            } else {
-                this.imagePublication = { key, batch: decodeImagePublication(record) }
             }
-            if (active()) await this.sendImagePublication(gen)
+            if (!active()) return false
+            const batch = decodeImagePublication(exact)
+            if (exact[0] === 3) {
+                if (!this.snapshotAuthority) await this.pullOps(gen, true)
+                if (!active()) return false
+                if (this.snapshotAuthority !== batch.authority || !this.storage.setStrict) {
+                    await hold(key, exact, true)
+                    return false
+                }
+                // Persist uncertainty before invoking fetch. A crash can
+                // overestimate uncertainty, never certify a send as unsent.
+                exact[0] = 1
+                await this.storage.setStrict(key, exact)
+                if (!active()) return false
+            }
+            this.imagePublication = { key, batch }
+            try {
+                await this.sendImagePublication(gen)
+            } catch (error) {
+                if (!active()) return false
+                if (!(error instanceof ImagePublicationRefused)) throw error
+                if (error.reason === 'uncommitted' && batch.intent && this.storage.setStrict) {
+                    // Only a positive non-acceptance proof from the same relay
+                    // can replace a previously transmitted immutable packet.
+                    await this.storage.setStrict(key, encodeImageIntent(batch.intent))
+                    this.imagePublication = undefined
+                    this.imageIntents.add(key)
+                    return true
+                }
+                await hold(key, exact, error.reason === 'uncommitted' || error.reason === 'asset')
+                return false
+            }
             return true
         }
-        const keys = await this.storage.keys(prefix)
-        for (const key of keys) if (key.startsWith(own) && await send(key)) return true
-        if (!this.cachePrimary || !this.opts.adoptOrphanAuthor) return false
-        for (const key of keys) {
-            if (key.startsWith(own) || !active()) continue
-            let found = false
-            const author = key.slice(prefix.length).split('/')[0]!
-            if (author) await this.opts.adoptOrphanAuthor(author, async () => { found = await send(key) })
-            if (found) return true
-        }
-        return false
+        try {
+            const keys = await this.storage.keys(prefix)
+            for (const key of this.heldImages.keys()) if (!keys.includes(key)) this.heldImages.delete(key)
+            for (const key of keys) if (key.startsWith(own) && await send(key)) return true
+            if (!this.cachePrimary || !this.opts.adoptOrphanAuthor) return false
+            for (const key of keys) {
+                if (key.startsWith(own) || !active()) continue
+                let found = false
+                const author = key.slice(prefix.length).split('/')[0]!
+                if (author) await this.opts.adoptOrphanAuthor(author, async () => { found = await send(key) })
+                if (found) return true
+            }
+            return false
+        } finally { this.publishHeldImages() }
     }
 
     private async sendImagePublication(gen: number): Promise<void> {
@@ -254,10 +339,10 @@ export class OfflineSession {
         // a speculative native document rather than the committed one.
         await this.pullOps(gen, true)
         if (!active()) return
-        if (this.snapshotAuthority !== publication.batch.authority || this.lastSnapshotSeq < receipt.seq) {
+        if (!receipt.authority || this.snapshotAuthority !== receipt.authority || this.lastSnapshotSeq < receipt.seq) {
             throw new Error('The image publication is not yet readable from the same relay')
         }
-        await this.storage.delete(publication.key)
+        await this.storage.delete(publication.key, this.photoKey(publication.key))
         if (this.imagePublication === publication) this.imagePublication = undefined
     }
 
@@ -619,6 +704,8 @@ export class OfflineSession {
             // to record its acknowledgement behind a storage transfer.
             await this.pendingWrites
             if (gen !== this.generation || this.disposed) return
+            await this.quarantineLegacyImages()
+            const hadOrdinaryEdits = this.pendingOps.length > 0
             if (this.pendingOps.length === 0 && await this.pickImagePublication(gen)) {
                 if (!this.disposed) void this.reconcile()
                 return
@@ -639,9 +726,11 @@ export class OfflineSession {
             this.status(
                 this.pendingOps.length
                     ? { state: 'pending', ops: this.pendingOps.length }
-                    : { state: 'synced' },
+                    : this.heldImages.size || this.legacyImagesHeld
+                        ? { state: 'error', detail: 'Some images are held on this browser. See the image notice to review them.' }
+                        : { state: 'synced' },
             )
-            if (this.imageIntents.size) void this.reconcile()
+            if (this.imageIntents.size || (hadOrdinaryEdits && !!this.opts.imagePublicationScope)) void this.reconcile()
         } catch (e) {
             if (gen !== this.generation || this.disposed) return
             if (e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable') {
@@ -674,14 +763,38 @@ export class OfflineSession {
         }, delay)
     }
 
+    private async quarantineLegacyImages(): Promise<void> {
+        if (!this.opts.imagePublicationScope) return
+        const key = `legacy-image-holds-v1/${this.docId}/${this.pageId}/${this.opts.authorUuid}`
+        await this.writePending(async () => {
+            const first = this.pendingOps.findIndex(op => op.type === 'insert-image')
+            if (this.disposed || first < 0) return
+            const prior = await this.storage.get(key)
+            const older = prior ? JSON.parse(new TextDecoder().decode(prior)) as LocalOp[] : []
+            const held: LocalOp[] = [], remaining: LocalOp[] = []
+            for (const [i, op] of this.pendingOps.entries()) {
+                // These later native IDs may refer to a speculative legacy
+                // placement. Retain them with that draft, not as new writes.
+                if (op.type === 'insert-image' || (i >= first && (op.type === 'move-image' || op.type === 'remove-ink'))) held.push(op)
+                else remaining.push(op)
+            }
+            const json = (ops: LocalOp[]) => new TextEncoder().encode(JSON.stringify(ops))
+            // Legacy records contain no reliable owner metadata. Keep them
+            // unassigned; do not enroll them into the active owner's outbox.
+            await this.storage.setPair([key, json([...older, ...held])], [this.pendingKey(), json(remaining)])
+            this.pendingOps = remaining
+            this.pendingVersion++
+            this.legacyImagesHeld = true
+        })
+        if (!this.legacyImagesHeld && await this.storage.get(key)) this.legacyImagesHeld = true
+        this.publishHeldImages()
+    }
+
     /** Push pending local ops as commutative deltas. opCursor is NOT advanced
      *  here: pullOps replays our own ops idempotently (so an interleaved foreign
      *  op with a lower seq is never skipped). */
     private async pushPendingOps(gen: number): Promise<void> {
         if (this.pendingOps.length === 0) return
-        if (this.opts.imagePublicationScope && this.pendingOps.some(op => op.type === 'insert-image')) {
-            throw new Error('A legacy image draft cannot safely be replayed by this browser')
-        }
         const ops = [...this.pendingOps]
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)

@@ -30,6 +30,7 @@ import {
     layerIdToRef,
     shapeOpacity,
     type LayerRef,
+    type HeldImage,
     type SyncStatus,
     type LocalOp,
     type OpVersion,
@@ -179,6 +180,41 @@ function sameNativeLine(a: Line, b: Line): boolean {
 const closingReplicas = new Map<string, Promise<void>>()
 
 export class StudioController {
+    private heldImageState: { jobs: HeldImage[]; legacy: boolean } = { jobs: [], legacy: false }
+    private heldImageListeners = new Set<(jobs: HeldImage[], legacy: boolean) => void>()
+    private imageOwner: string | null = null
+
+    watchHeldImages(fn: (jobs: HeldImage[], legacy: boolean) => void): () => void {
+        this.heldImageListeners.add(fn)
+        fn(this.heldImageState.jobs, this.heldImageState.legacy)
+        return () => { this.heldImageListeners.delete(fn) }
+    }
+
+    private async verifyHeldImageAccess(): Promise<() => boolean> {
+        const current = () => !this.disposed && this.imageOwner !== null && this.imageOwner === libraryCacheScope()
+        if (!current()) throw new Error('Connect with the original account and relay.')
+        // Never use the offline/cached manifest to authorize download or discard.
+        const docs = await this.opts.transport.listDocuments()
+        if (!current() || !docs.some(doc => doc.id === this.opts.docId && doc.parent !== 'trash' &&
+            doc.pages?.some(page => page.id === this.opts.pageId))) throw new Error('The relay could not verify access to this page.')
+        return current
+    }
+
+    async downloadHeldImage(id: string) {
+        const current = await this.verifyHeldImageAccess()
+        const { photo, name, sha256 } = await this.session.heldImageOriginal(id)
+        if (!crypto.subtle) throw new Error('A secure browser connection is needed to verify this download.')
+        const bytes = Uint8Array.from(photo)
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+            n => n.toString(16).padStart(2, '0')).join('')
+        if (!current() || sha256 !== digest) throw new Error('The original photo bytes could not be verified.')
+        return { name, blob: new Blob([bytes], { type: name.endsWith('.png') ? 'image/png' : 'image/jpeg' }) }
+    }
+
+    async discardHeldImage(id: string) {
+        const current = await this.verifyHeldImageAccess()
+        if (current()) await this.session.removeHeldImage(id)
+    }
     private session!: OfflineSession
     private sessionOpening?: Promise<OfflineSession>
     private replicaMarkedInUse = false
@@ -390,6 +426,7 @@ export class StudioController {
         if (this.disposed) return
         const primaryAtOpen = cachePrimary || this.pageLockRelease !== null
         const imageSaveScope = libraryCacheScope()
+        this.imageOwner = imageSaveScope
         this.sessionOpening = OfflineSession.open(
             storage,
             this.opts.transport,
@@ -403,6 +440,11 @@ export class StudioController {
                 imagePublicationScope: {
                     key: imageSaveScope,
                     current: () => imageSaveScope !== null && imageSaveScope === libraryCacheScope(),
+                },
+                onHeldImages: (jobs, legacy) => {
+                    if (this.disposed || imageSaveScope !== libraryCacheScope()) return
+                    this.heldImageState = { jobs, legacy }
+                    for (const listener of this.heldImageListeners) listener(jobs, legacy)
                 },
                 cachePrimary: primaryAtOpen,
                 adoptOrphanAuthor,
@@ -2327,10 +2369,11 @@ export class StudioController {
                 let width: number
                 let height: number
                 let placementAssetHash: string
+                let bytes: Uint8Array
                 try {
                     checkTarget()
                     if (!placementAuthority) throw new Error('Update and reconnect the relay before inserting an image')
-                    const bytes = new Uint8Array(await file.arrayBuffer())
+                    bytes = new Uint8Array(await file.arrayBuffer())
                     const bitmap = await createImageBitmap(file)
                     ;({ width, height } = bitmap)
                     bitmap.close()
@@ -2367,7 +2410,7 @@ export class StudioController {
                         filename,
                         ...(target ? { layer: target.ref } : {}),
                         vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
-                    })
+                    }, bytes)
                 } catch (error) {
                     if (!this.disposed) this.opts.onStatus?.({ state: 'error', detail: String(error) })
                     throw error

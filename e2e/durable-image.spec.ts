@@ -57,7 +57,7 @@ for (const fault of ['leave before first send', 'relay committed but reply lost'
                 disk[stage] = async function (...entries: unknown[]) {
                     // Baseline retires the queue first then writes a local base;
                     // the candidate atomically stages the exact write instead.
-                    const isImage = stage === 'setStrict' ? (entries[1] as Uint8Array)[0] === 1 : (session.pendingCount === 0 &&
+                    const isImage = stage === 'setStrict' ? (entries[1] as Uint8Array)[0] === 3 : (session.pendingCount === 0 &&
                         session.document.blocks.some((b: any) => b.type === 'sceneImageItem'))
                     await original.apply(this, entries)
                     if (!blocked && isImage) {

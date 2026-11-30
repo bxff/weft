@@ -1,0 +1,233 @@
+import { cp, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { RmDocument } from '../packages/rm-format/src'
+import { inkRm } from './device-blob'
+import { startTestRelay } from './test-relay'
+
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+const auth = { authorization: 'Bearer dev:image-recovery' }
+test.use({ serviceWorkers: 'block' })
+
+async function notebook(context: BrowserContext, origin: string) {
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const api = `${origin}/api/documents/${doc}/pages/${sheet}`
+    const pair = await context.request.post(`${origin}/api/pair`, { headers: auth, data: { label: 'fixture' } })
+    expect(pair.ok()).toBe(true)
+    const headers = { 'x-device-token': (await pair.json()).token }
+    expect((await context.request.put(`${origin}/api/documents`, { headers, data: { documents: [{
+        id: doc, name: 'Competing placements', type: 'notebook', parent: '',
+        pages: [{ id: sheet }], createdTime: 1, lastModified: 1,
+    }] } })).ok()).toBe(true)
+    expect((await context.request.put(`${api}/rm`, { headers, data: Buffer.from(await inkRm(0)) })).ok()).toBe(true)
+    await context.addInitScript(() => {
+        localStorage.setItem('weft-server-url', location.origin)
+        localStorage.setItem('weft-dev-user', 'image-recovery')
+        localStorage.setItem('weft-clerk-pk', '')
+    })
+    return { doc, sheet, api, here: `${origin}/app/${doc}/${sheet}`,
+        read: async () => {
+            const r = await context.request.get(`${api}/rm`, { headers: auth })
+            expect(r.ok()).toBe(true)
+            const native = RmDocument.parse(new Uint8Array(await r.body()))
+            const items = [...native.tree().walk()].map(([, item]) => item)
+            return { images: items.filter(i => i.kind === 'image').length, lines: items.filter(i => i.kind === 'line').length }
+        } }
+}
+
+async function drop(page: Page) {
+    const dataTransfer = await page.evaluateHandle(png => {
+        const dt = new DataTransfer()
+        dt.items.add(new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], 'photo.png', { type: 'image/png' }))
+        return dt
+    }, png)
+    const box = (await page.locator('.tl-canvas').boundingBox())!
+    await page.dispatchEvent('.tl-canvas', 'drop', { dataTransfer, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 })
+}
+
+async function draw(page: Page) {
+    const box = (await page.locator('.tl-canvas').boundingBox())!
+    await page.keyboard.press('d')
+    await page.mouse.move(box.x + 165, box.y + 165)
+    await page.mouse.down()
+    await page.mouse.move(box.x + 235, box.y + 190, { steps: 8 })
+    await page.mouse.up()
+}
+
+const ready = async (page: Page, url: string) => {
+    await page.goto(url)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 15_000 })
+}
+
+test('two browser clients with the same predecessor place both photos without repeating either', async ({ context, page }) => {
+    const relay = await startTestRelay({ staticDir: 'apps/web/build' })
+    try {
+        const n = await notebook(context, relay.origin)
+        const peer = await context.newPage()
+        await Promise.all([ready(page, n.here), ready(peer, n.here)])
+        const release: (() => void)[] = []
+        const bases: string[] = []
+        const competing: { id: string; bytes: string; response?: number }[] = []
+        for (const client of [page, peer]) {
+            let first = true
+            await client.route(`${n.api}/snapshot-once`, async route => {
+                const req = route.request()
+                if (client === peer) competing.push({ id: req.headers()['x-weft-publication-id']!, bytes: req.postData()! })
+                if (first) {
+                    first = false
+                    bases.push(req.headers()['x-weft-publication-base']!)
+                    await new Promise<void>(resolve => { release[client === page ? 0 : 1] = resolve })
+                }
+                const response = await route.fetch()
+                if (client === peer) competing.at(-1)!.response = response.status()
+                return route.fulfill({ response })
+            })
+        }
+        await Promise.all([drop(page), drop(peer)])
+        await expect.poll(() => !!release[0] && !!release[1]).toBe(true)
+        expect(bases[0]).toBe(bases[1])
+        release[0]!()
+        await expect.poll(async () => (await n.read()).images).toBe(1)
+        release[1]!()
+        await expect.poll(async () => (await n.read()).images).toBe(2)
+        expect(competing.map(r => r.response)).toEqual([409, 200])
+        expect(competing[0]!.id).toBe(competing[1]!.id)
+        expect(competing[0]!.bytes).not.toBe(competing[1]!.bytes)
+        await expect(peer.getByTestId('held-images')).toHaveCount(0)
+    } finally { await relay.stopAndWait() }
+})
+
+for (const fault of ['prepared and unsent', 'accepted response lost', 'restore before accepted write'] as const) {
+    test(`restart with photo ${fault} does not block a new photo or stroke`, async ({ context, page }) => {
+        test.setTimeout(75_000)
+        const dir = await mkdtemp(join(tmpdir(), 'weft-browser-photo-restart-'))
+        const live = join(dir, 'live'), archive = join(dir, 'old')
+        await mkdir(live)
+        const opts = { db: join(live, 'db.sqlite'), staticDir: 'apps/web/build' }
+        let relay = await startTestRelay(opts)
+        const port = relay.port
+        try {
+            const n = await notebook(context, relay.origin)
+            if (fault === 'restore before accepted write') {
+                await relay.stopAndWait()
+                await cp(live, archive, { recursive: true })
+                relay = await startTestRelay({ ...opts, port })
+            }
+            let oldId = ''
+            if (fault === 'prepared and unsent') {
+                await ready(page, n.here)
+                await page.evaluate(() => {
+                    const w = window as any, disk = w.__weftController.session.storage
+                    const set = disk.setStrict.bind(disk)
+                    disk.setStrict = async (key: string, payload: Uint8Array) => {
+                        await set(key, payload)
+                        if (payload[0] === 3) {
+                            w.__durableUnsentImage = true
+                            await new Promise<void>(() => {})
+                        }
+                    }
+                })
+                await drop(page)
+                await expect.poll(() => page.evaluate(() => !!(window as any).__durableUnsentImage)).toBe(true)
+                expect((await n.read()).images).toBe(0)
+            } else {
+                await page.route(`${n.api}/snapshot-once`, async route => {
+                    if (oldId) return route.abort('connectionreset')
+                    oldId = route.request().headers()['x-weft-publication-id']!
+                    expect((await route.fetch()).ok()).toBe(true)
+                    return route.abort('connectionreset')
+                })
+                await ready(page, n.here)
+                await drop(page)
+                await expect.poll(async () => (await n.read()).images).toBe(1)
+            }
+            await page.close()
+            await relay.stopAndWait()
+            if (fault === 'restore before accepted write') {
+                await rm(live, { recursive: true, force: true })
+                await cp(archive, live, { recursive: true })
+            }
+            relay = await startTestRelay({ ...opts, port })
+            const opened = await context.newPage()
+            await opened.goto(n.here)
+            const unknown = fault === 'restore before accepted write'
+            const held = fault !== 'accepted response lost'
+            if (held) {
+                await opened.getByText('1 image save needs attention').click()
+                await expect(opened.getByTestId('held-image')).toContainText(unknown ? 'Placement not confirmed' : 'Not placed')
+                const download = opened.waitForEvent('download')
+                await opened.getByRole('button', { name: 'Download photo' }).click()
+                expect(await readFile((await (await download).path())!)).toEqual(Buffer.from(png, 'base64'))
+                if (unknown) {
+                    const missing = await context.request.get(`${n.api}/assets/${oldId}.png`, { headers: auth })
+                    expect(missing.status()).toBe(404)
+                    // A visible held job is not authorization to read bytes;
+                    // even after the list opened, live authorization can fail.
+                    const grants = new URL('/api/documents', n.here).href
+                    await opened.route(grants, route => route.fulfill({ status: 401 }))
+                    let unauthorizedDownloads = 0
+                    opened.on('download', () => unauthorizedDownloads++)
+                    await opened.getByRole('button', { name: 'Download photo' }).click()
+                    await expect(opened.getByTestId('held-images').getByRole('alert')).toBeVisible()
+                    expect(unauthorizedDownloads).toBe(0)
+                    await opened.unroute(grants)
+                }
+            } else {
+                await expect(opened.getByTestId('sync-status')).toHaveText('synced')
+                await expect(opened.getByTestId('held-images')).toHaveCount(0)
+            }
+            await expect(opened.locator('.tl-canvas')).toBeVisible()
+            expect((await n.read()).images).toBe(held ? 0 : 1)
+            await drop(opened)
+            await draw(opened)
+            await expect.poll(n.read, { timeout: 15_000 }).toEqual({ images: held ? 1 : 2, lines: 1 })
+            if (held) {
+                opened.once('dialog', dialog => dialog.accept())
+                await opened.getByRole('button', { name: 'Remove local copy' }).click()
+                await expect(opened.getByTestId('held-images')).toHaveCount(0)
+                expect(await n.read()).toEqual({ images: 1, lines: 1 })
+            }
+        } finally {
+            await relay.stopAndWait()
+            await rm(dir, { recursive: true, force: true })
+        }
+    })
+}
+
+test('a legacy raw image remains local without blocking ordinary queued edits', async ({ context, page }) => {
+    const relay = await startTestRelay({ staticDir: 'apps/web/build' })
+    try {
+        const n = await notebook(context, relay.origin)
+        const author = crypto.randomUUID(), asset = crypto.randomUUID()
+        await page.goto(`${relay.origin}/library`)
+        await page.evaluate(async ({ author, asset, doc, sheet }) => {
+            sessionStorage.setItem('weft-author-uuid', author)
+            const key = `page/${doc}/${sheet}/pending/${author}`
+            await new Promise<void>((resolve, reject) => {
+                const open = indexedDB.open('weft', 1)
+                open.onerror = () => reject(open.error)
+                open.onupgradeneeded = () => open.result.createObjectStore('pages')
+                open.onsuccess = () => {
+                    const db = open.result
+                    const tx = db.transaction('pages', 'readwrite')
+                    tx.objectStore('pages').put(new TextEncoder().encode(JSON.stringify([
+                        { type: 'insert-image', assetUuid: asset, filename: `${asset}.png`, vertices: [] },
+                        { type: 'create-layer', label: 'Independent legacy layer' },
+                    ])), key)
+                    tx.oncomplete = () => { db.close(); resolve() }
+                    tx.onabort = () => { db.close(); reject(tx.error) }
+                }
+            })
+        }, { author, asset, doc: n.doc, sheet: n.sheet })
+        await page.goto(n.here)
+        await expect(page.getByTestId('held-images')).toContainText('Older image draft needs attention')
+        await expect(page.getByRole('button', { name: 'Download photo' })).toHaveCount(0)
+        await expect.poll(async () => {
+            const res = await context.request.get(`${n.api}/rm`, { headers: auth })
+            expect(res.ok()).toBe(true)
+            return RmDocument.parse(new Uint8Array(await res.body())).layers().map(layer => layer.label)
+        }).toContain('Independent legacy layer')
+        expect((await n.read()).images).toBe(0)
+    } finally { await relay.stopAndWait() }
+})
