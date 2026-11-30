@@ -9,6 +9,7 @@ import {
   BelowFloorError,
   CheckpointUnavailableError,
   CloudStore,
+  saveReceiptBytes,
   SnapshotUnavailable,
   type SnapshotPublication,
   type StorageClass,
@@ -214,9 +215,13 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
 }
 
 export function startCloud(
-  opts: { port?: number; db?: string; staticDir?: string } = {},
+  opts: { port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
+  const guardedSaveEpoch = opts.guardedSaveEpoch ?? process.env.WEFT_GUARDED_SAVE_EPOCH;
+  if (guardedSaveEpoch && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(guardedSaveEpoch)) {
+    throw new Error("WEFT_GUARDED_SAVE_EPOCH must be a lowercase UUID");
+  }
   // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
   // never both, else the self-host branch silently shadows Clerk.
   if (process.env.WEFT_PASSWORD && process.env.CLERK_SECRET_KEY) {
@@ -333,10 +338,18 @@ export function startCloud(
       headers: { "content-type": "application/json", ...CORS, ...headers },
     });
 
+  const refuseGuardedSave = (req: Request): Response | null => {
+    if (!guardedSaveEpoch) return json({ error: "guarded saves unavailable" }, 404);
+    if (req.headers.get("x-weft-save-epoch") !== guardedSaveEpoch) {
+      return json({ error: "relay save generation changed", reason: "save-epoch" }, 409);
+    }
+    return null;
+  };
+
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
@@ -609,7 +622,8 @@ export function startCloud(
           firmware: "",
           model: "cloud",
           authMode,
-        });
+          ...(guardedSaveEpoch ? { guardedSaveEpoch } : {}),
+        }, 200, { "cache-control": "no-store" });
       }
 
 
@@ -1704,6 +1718,10 @@ export function startCloud(
         if (req.method === "POST") {
           const id = req.headers.get("x-op-batch-id");
           const guarded = endpoint === "ops-batch";
+          if (guarded) {
+            const refused = refuseGuardedSave(req);
+            if (refused) return refused;
+          }
           if (guarded && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id ?? "")) {
             return json({ error: "invalid op batch ID" }, 400);
           }
@@ -1751,7 +1769,7 @@ export function startCloud(
             {
               const g = storageGuard(
                 user,
-                ops.reduce((n, o) => n + o.length, 0),
+                ops.reduce((n, o) => n + o.length, guarded ? saveReceiptBytes(user, doc, page) : 0),
                 doc,
               );
               if (g) return g;
@@ -1768,7 +1786,7 @@ export function startCloud(
           let range;
           if (guarded) {
             try {
-              const result = store.publishOpsOnce(user, doc, page, id!.toLowerCase(), body.bytes, () => {
+              const result = store.publishOpsOnce(user, doc, page, `${guardedSaveEpoch}:${id!.toLowerCase()}`, body.bytes, () => {
                 const outcome = append();
                 // Roll back a lazy base seed if its append fails the quota check.
                 if (outcome instanceof Response) throw outcome;
@@ -1844,6 +1862,8 @@ export function startCloud(
           // Older relays reject POST without writing, rather than silently
           // accepting a guarded request as an ordinary snapshot replacement.
           if (req.method === "POST") {
+            const refused = refuseGuardedSave(req);
+            if (refused) return refused;
             const baseSeq = Number(base);
             if (
               publicationId === null ||
@@ -1854,7 +1874,7 @@ export function startCloud(
             ) {
               return json({ error: "invalid snapshot publication headers" }, 400);
             }
-            publication = { id: publicationId.toLowerCase(), baseSeq };
+            publication = { id: `${guardedSaveEpoch}:${publicationId.toLowerCase()}`, baseSeq };
           }
           if (isBatch && req.headers.get("content-type") !== SNAPSHOT_BATCH_CONTENT_TYPE) {
             return json({ error: "unsupported snapshot batch format" }, 415);
@@ -1876,7 +1896,7 @@ export function startCloud(
           }
           const result = store.publishSnapshot(
             user, doc, page, body.bytes, publication,
-            () => storageGuard(user, body.bytes.length, doc), batch,
+            () => storageGuard(user, body.bytes.length + (publication ? saveReceiptBytes(user, doc, page) : 0), doc), batch,
           );
           if (result.kind === "blocked") return result.response;
           if (result.kind === "reused") {

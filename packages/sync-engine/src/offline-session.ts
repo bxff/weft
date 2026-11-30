@@ -770,6 +770,7 @@ export class OfflineSession {
     }
 
     private async preparePublication(gen: number): Promise<void> {
+        const relayEpoch = await this.transport.browserSaveEpoch?.()
         await this.writePending(async () => {
             if (this.disposed || gen !== this.generation || !this.pendingOps.length || this.publication) return
             if (this.pendingOps.some(op => op.type === 'edit-root-text' && !op.textIntentId && (
@@ -785,6 +786,7 @@ export class OfflineSession {
             const isOps = complete && blobs.length > 0
             const publication: BrowserPublication = {
                 id: newPublicationId(), baseSeq, count: this.pendingOps.length,
+                ...(relayEpoch ? { relayEpoch } : {}),
                 kind: isOps ? 'ops' : 'snapshot',
                 ...(mintedText.size ? { textRefs: publicationTextReferences(doc, mintedText) } : {}),
                 payload: isOps ? JSON.stringify({ baseSeq, batch: { ops: blobs.map(encodePublicationBytes), author } })

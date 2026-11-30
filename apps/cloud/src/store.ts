@@ -172,10 +172,23 @@ type SnapshotPublicationResult<T> =
  */
 export type StorageClass = "created" | "sources";
 
+// Budget for the receipt ID, request digest, integer fields and SQLite row
+// overhead. The user, notebook and page key bytes are counted separately.
+const SAVE_RECEIPT_OVERHEAD = 256;
+export const saveReceiptBytes = (...key: string[]): number =>
+  SAVE_RECEIPT_OVERHEAD + key.reduce((sum, value) => sum + Buffer.byteLength(value), 0);
+
+function storageBytes(column: string | null, row = ""): string {
+  if (column === "size") return row + column;
+  if (column !== null) return "length(" + row + column + ")";
+  const keyBytes = ["user_id", "doc", "page"].map((key) => "length(CAST(" + row + key + " AS BLOB))");
+  return [SAVE_RECEIPT_OVERHEAD, ...keyBytes].join(" + ");
+}
+
 /** [table, size column, storage class] for the usage triggers + backfill.
  *  `size` means the table stores a byte count; anything else is measured with
- *  length(). Every blob-bearing table must be listed or its bytes are free. */
-const USAGE_TABLES: [string, string, StorageClass][] = [
+ *  length(). A null column accounts for a retained save receipt. */
+const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["pages", "bytes", "created"],
   ["overlays", "json", "created"],
   ["assets", "bytes", "created"],
@@ -186,6 +199,8 @@ const USAGE_TABLES: [string, string, StorageClass][] = [
   // snapshots by prune.
   ["page_ops", "op", "created"],
   ["page_snapshots", "size", "created"],
+  ["page_op_batch_receipts", null, "created"],
+  ["page_snapshot_receipts", null, "created"],
 ];
 
 export class CloudStore {
@@ -496,8 +511,8 @@ export class CloudStore {
             )`,
     );
     for (const [t, col, cls] of USAGE_TABLES) {
-      const ins = col === "size" ? "NEW.size" : `length(NEW.${col})`;
-      const del = col === "size" ? "OLD.size" : `length(OLD.${col})`;
+      const ins = storageBytes(col, "NEW.");
+      const del = storageBytes(col, "OLD.");
       this.db.run(
         `CREATE TRIGGER IF NOT EXISTS ${t}_usage_ai AFTER INSERT ON ${t} BEGIN
                     INSERT INTO user_usage(user_id, class, bytes) VALUES (NEW.user_id, '${cls}', ${ins})
@@ -506,14 +521,14 @@ export class CloudStore {
       );
       this.db.run(
         `CREATE TRIGGER IF NOT EXISTS ${t}_usage_ad AFTER DELETE ON ${t} BEGIN
-                    UPDATE user_usage SET bytes = max(0, bytes - ${del}) WHERE user_id = OLD.user_id AND class = '${cls}';
+                    UPDATE user_usage SET bytes = max(0, bytes - (${del})) WHERE user_id = OLD.user_id AND class = '${cls}';
                 END`,
       );
       // ON CONFLICT DO UPDATE (e.g. putPage) fires an UPDATE, so adjust by the
       // net delta. (INSERT OR REPLACE fires AD+AI and never reaches this.)
       this.db.run(
         `CREATE TRIGGER IF NOT EXISTS ${t}_usage_au AFTER UPDATE ON ${t} BEGIN
-                    UPDATE user_usage SET bytes = max(0, bytes - ${del} + ${ins}) WHERE user_id = NEW.user_id AND class = '${cls}';
+                    UPDATE user_usage SET bytes = max(0, bytes - (${del}) + (${ins})) WHERE user_id = NEW.user_id AND class = '${cls}';
                 END`,
       );
     }
@@ -526,7 +541,7 @@ export class CloudStore {
     this.db.transaction(() => {
       this.db.run("DELETE FROM user_usage");
       for (const [t, col, cls] of USAGE_TABLES) {
-        const size = col === "size" ? "size" : `length(${col})`;
+        const size = storageBytes(col);
         this.db.run(
           `INSERT INTO user_usage(user_id, class, bytes)
              SELECT user_id, '${cls}', COALESCE(SUM(${size}), 0) FROM ${t} GROUP BY user_id

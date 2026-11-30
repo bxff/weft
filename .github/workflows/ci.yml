@@ -150,6 +150,7 @@ jobs:
         if: ${{ !cancelled() && steps.guarded-build.outcome == 'success' }}
         env:
           PUBLIC_GUARDED_SAVES: "1"
+          WEFT_GUARDED_SAVE_EPOCH: "c3d67a0a-2fa3-4a6a-9b7f-2951bbc8a21d"
         run: |
           export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/guarded-e2e.json"
           node node_modules/@playwright/test/cli.js test \

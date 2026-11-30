@@ -8,6 +8,7 @@ import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 import { CloudStore, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
 
+const guardedSaveEpoch = '01234567-89ab-4cde-8f01-234567890abc'
 const USER = 'publisher'
 const DOC = '55555555-5555-4555-a555-555555555555'
 const PAGE = 'eeeeeeee-eeee-4eee-aeee-eeeeeeeeeeee'
@@ -118,12 +119,12 @@ test('a missing retained snapshot does not route a tablet download to a stale le
     const dir = mkdtempSync(join(tmpdir(), 'weft-tablet-read-'))
     const dbPath = join(dir, 'relay.sqlite')
     process.env.CLOUD_DEV_USER = '1'
-    const server = startCloud({ port: 0, db: dbPath })
+    const server = startCloud({ port: 0, db: dbPath, guardedSaveEpoch })
     try {
         server.store.putPage(...PAGE_KEY, '', blank, 'setup')
         server.store.putSnapshot(...PAGE_KEY, encodeSnapshot(tabletFile(), overlay))
         const endpoint = `http://localhost:${server.port}/api/documents/${DOC}/pages/${PAGE}/rm`
-        const headers = { authorization: `Bearer ${TOKEN}` }
+        const headers = { authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch }
         const before = await fetch(endpoint, { headers })
         expect(before.status).toBe(200)
         expect(before.headers.get('x-rm-revision')).toBe('ops:0+1')
@@ -181,7 +182,7 @@ test.each(cases)('%s rolls back its entire publication on a delivery failure', a
     const dir = mkdtempSync(join(tmpdir(), 'weft-publication-'))
     const dbPath = join(dir, 'relay.sqlite')
     process.env.CLOUD_DEV_USER = '1'
-    const server = startCloud({ port: 0, db: dbPath })
+    const server = startCloud({ port: 0, db: dbPath, guardedSaveEpoch })
     const { store } = server
     const inspect = new Database(dbPath)
     const base = `http://localhost:${server.port}`
@@ -245,7 +246,7 @@ test.each(cases)('%s rolls back its entire publication on a delivery failure', a
         inspect.run(`CREATE TRIGGER reject_delivery BEFORE INSERT ON changes BEGIN
             SELECT RAISE(ABORT, 'injected delivery failure'); END`)
         const headers: Record<string, string> = {
-            authorization: `Bearer ${TOKEN}`,
+            authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch,
             'x-base-revision': baseRevision,
         }
         if (endpoint === 'ops-batch') headers['x-op-batch-id'] = crypto.randomUUID()
@@ -271,7 +272,7 @@ test.each(cases)('%s rolls back its entire publication on a delivery failure', a
         // from both attempts before we count them.
         expect((await fetch(`${base}/api/documents`, {
             method: 'PUT',
-            headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+            headers: { authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch, 'content-type': 'application/json' },
             body: '{"documents":[]}',
         })).status).toBe(200)
         await notificationBarrier
@@ -306,7 +307,7 @@ test.each(['ABORT', 'ROLLBACK'] as const)('automatic checkpoint failure with SQL
     const dir = mkdtempSync(join(tmpdir(), 'weft-publication-'))
     const dbPath = join(dir, 'relay.sqlite')
     process.env.CLOUD_DEV_USER = '1'
-    const server = startCloud({ port: 0, db: dbPath })
+    const server = startCloud({ port: 0, db: dbPath, guardedSaveEpoch })
     const inspect = new Database(dbPath)
     try {
         if (action === 'ROLLBACK') server.store.putPage(...PAGE_KEY, '', blank, 'setup')
@@ -317,7 +318,7 @@ test.each(['ABORT', 'ROLLBACK'] as const)('automatic checkpoint failure with SQL
         const op = Buffer.from(operation).toString('base64')
         const result = await fetch(`http://localhost:${server.port}/api/documents/${DOC}/pages/${PAGE}/ops`, {
             method: 'POST',
-            headers: { authorization: `Bearer ${TOKEN}` },
+            headers: { authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch },
             body: JSON.stringify({ ops: Array(COMPACT_EVERY_N_OPS).fill(op) }),
         })
         expect(server.store.latestSnapshot(...PAGE_KEY)).toBeNull()
@@ -442,7 +443,7 @@ test('accepted snapshot retries survive pruning and cannot rewrite subsequent pu
     const dir = mkdtempSync(join(tmpdir(), 'weft-snapshot-receipt-'))
     const db = join(dir, 'relay.sqlite')
     process.env.CLOUD_DEV_USER = '1'
-    let server = startCloud({ port: 0, db })
+    let server = startCloud({ port: 0, db, guardedSaveEpoch })
     const id = crypto.randomUUID()
     const local = RmDocument.parse(blank)
     local.createLayer('Local', { authorUuid: AUTHOR })
@@ -451,7 +452,7 @@ test('accepted snapshot retries survive pruning and cannot rewrite subsequent pu
         fetch(`http://localhost:${server.port}/api/documents/${DOC}/pages/${PAGE}/snapshot`, {
             method: 'POST',
             headers: {
-                authorization: `Bearer ${TOKEN}`,
+                authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch,
                 'x-snapshot-publication-id': publicationId,
                 'x-snapshot-base-seq': String(baseSeq),
             },
@@ -480,7 +481,7 @@ test('accepted snapshot retries survive pruning and cannot rewrite subsequent pu
         cpSync(join(archive, 'weft.db'), restoredDb)
         cpSync(join(archive, 'files'), restoredDb + '-files', { recursive: true })
         server.stop()
-        server = startCloud({ port: 0, db: restoredDb })
+        server = startCloud({ port: 0, db: restoredDb, guardedSaveEpoch })
         const latest = server.store.latestSnapshotSeq(...PAGE_KEY)
         const changes = server.store.changesSince(USER, 0)
         const usage = server.store.usageBytes(USER, 'created')
@@ -527,12 +528,12 @@ test('accepted snapshot retries survive pruning and cannot rewrite subsequent pu
 test('guarded snapshot publications require both headers and validate the base cursor', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-snapshot-headers-'))
     process.env.CLOUD_DEV_USER = '1'
-    const server = startCloud({ port: 0, db: join(dir, 'relay.sqlite') })
+    const server = startCloud({ port: 0, db: join(dir, 'relay.sqlite'), guardedSaveEpoch })
     const id = crypto.randomUUID()
     const snapshot = encodeSnapshot(blank, overlay)
     const put = (headers: Record<string, string>, body = snapshot) =>
         fetch(`http://localhost:${server.port}/api/documents/${DOC}/pages/${PAGE}/snapshot`, {
-            method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, ...headers }, body,
+            method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch, ...headers }, body,
         })
     try {
         expect((await put({})).status).toBe(400)
@@ -575,7 +576,7 @@ test('a guarded mixed snapshot accepts or rejects its history deltas with the sn
     const dir = mkdtempSync(join(tmpdir(), 'weft-mixed-snapshot-receipt-'))
     const db = join(dir, 'relay.sqlite')
     process.env.CLOUD_DEV_USER = '1'
-    const server = startCloud({ port: 0, db })
+    const server = startCloud({ port: 0, db, guardedSaveEpoch })
     const inspect = new Database(db)
     const endpoint = `http://localhost:${server.port}/api/documents/${DOC}/pages/${PAGE}/snapshot-batch`
     const id = crypto.randomUUID()
@@ -587,7 +588,7 @@ test('a guarded mixed snapshot accepts or rejects its history deltas with the sn
     ) => fetch(endpointOverride, {
         method: 'POST',
         headers: {
-            authorization: `Bearer ${TOKEN}`,
+            authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch,
             'content-type': contentType,
             'x-snapshot-publication-id': id,
             'x-snapshot-base-seq': String(baseSeq),
@@ -679,7 +680,7 @@ test.each(['missing', 'truncated'] as const)(
         const start = async () => {
             const child = Bun.spawn([process.execPath, join(import.meta.dir, '../src/server.ts'),
                 '--port', '0', '--db', db], {
-                env: { ...process.env, CLOUD_DEV_USER: '1' },
+                env: { ...process.env, CLOUD_DEV_USER: '1', WEFT_GUARDED_SAVE_EPOCH: guardedSaveEpoch },
                 stdout: 'pipe', stderr: 'inherit',
             })
             const reader = child.stdout.getReader()
@@ -708,7 +709,7 @@ test.each(['missing', 'truncated'] as const)(
         let relay: Awaited<ReturnType<typeof start>> | undefined
         try {
             relay = await start()
-            const auth = { authorization: `Bearer ${TOKEN}` }
+            const auth = { authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch }
             const checkpoint = encodeSnapshot(tabletFile(), overlay)
             const id = crypto.randomUUID()
             const publish = () => fetch(relay!.url + '/snapshot', {
@@ -795,14 +796,14 @@ test.each(['checkpoint file', 'checkpoint directory'] as const)(
         const dir = mkdtempSync(join(tmpdir(), 'weft-guarded-receipt-sync-'))
         const db = join(dir, 'relay.sqlite')
         const files = join(db + '-files', 'snapshots')
-        let cloud = startCloud({ port: 0, db })
+        let cloud = startCloud({ port: 0, db, guardedSaveEpoch })
         const baseSeq = cloud.store.putSnapshot(...PAGE_KEY, encodeSnapshot(blank, overlay))
         const publication = crypto.randomUUID()
         const bytes = encodeSnapshot(tabletFile(), overlay)
         const publish = () => fetch(`http://localhost:${cloud.port}/api/documents/${DOC}/pages/${PAGE}/snapshot`, {
             method: 'POST',
             headers: {
-                authorization: `Bearer ${TOKEN}`,
+                authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch,
                 'x-snapshot-publication-id': publication,
                 'x-snapshot-base-seq': String(baseSeq),
             },
@@ -834,7 +835,7 @@ test.each(['checkpoint file', 'checkpoint directory'] as const)(
             expect(cloud.store.latestSnapshot(...PAGE_KEY)?.seq).toBe(baseSeq)
 
             cloud.stop()
-            cloud = startCloud({ port: 0, db })
+            cloud = startCloud({ port: 0, db, guardedSaveEpoch })
             expect(inspect()).toEqual([])
             // Simulate losing this successful response: retry the same wire
             // bytes and ID after another independent store restart.
@@ -843,7 +844,7 @@ test.each(['checkpoint file', 'checkpoint directory'] as const)(
             expect(saved).toHaveLength(1)
             expect(saved[0]!.seq).toBeGreaterThan(baseSeq)
             cloud.stop()
-            cloud = startCloud({ port: 0, db })
+            cloud = startCloud({ port: 0, db, guardedSaveEpoch })
             const retry = await publish()
             expect(retry.ok).toBe(true)
             expect((await retry.json() as { seq: number }).seq).toBe(saved[0]!.seq)

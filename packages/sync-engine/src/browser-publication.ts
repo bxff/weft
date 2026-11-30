@@ -3,6 +3,8 @@
  * rebuilding or changing a publication ID. */
 export interface BrowserPublication {
     id: string
+    /** Externally configured relay generation captured before staging this request. */
+    relayEpoch?: string
     baseSeq: number
     count: number
     kind: 'ops' | 'snapshot'

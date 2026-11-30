@@ -355,17 +355,37 @@ export class HttpTransport implements Transport {
         return { seq, opSeq, revert, complete, bytes: new Uint8Array(await r.arrayBuffer()) }
     }
 
+    private cachedSaveEpoch: string | undefined
+
+    async browserSaveEpoch(): Promise<string> {
+        if (this.cachedSaveEpoch) return this.cachedSaveEpoch
+        const r = await this.fetchOk('/api/health', { cache: 'no-store' })
+        const body = r.ok ? await r.json() as { guardedSaveEpoch?: unknown } : null
+        const epoch = body?.guardedSaveEpoch
+        if (typeof epoch !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(epoch)) {
+            throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Guarded saves unavailable on this relay' })
+        }
+        // Keep one generation for the connection. An older staged request
+        // must use its stored generation even if a new connection has opened.
+        return this.cachedSaveEpoch ??= epoch
+    }
+
     async publishBrowserSave(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt> {
+        if (!save.relayEpoch) {
+            throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Saved publication has no relay generation' })
+        }
         const isSnapshot = save.kind === 'snapshot'
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/${isSnapshot ? 'snapshot-batch' : 'ops-batch'}`, {
             method: 'POST',
             headers: isSnapshot ? {
                 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
                 'x-snapshot-publication-id': save.id,
+                'x-weft-save-epoch': save.relayEpoch,
                 'x-snapshot-base-seq': String(save.baseSeq),
             } : {
                 'content-type': 'application/json',
                 'x-op-batch-id': save.id,
+                'x-weft-save-epoch': save.relayEpoch,
             },
             body: isSnapshot ? decodePublicationBytes(save.payload) as BodyInit : save.payload,
         })

@@ -11,30 +11,33 @@ const USER = 'op-publisher'
 const DOC = 'doc'
 const PAGE = 'page'
 const KEY = [USER, DOC, PAGE] as const
+const guardedSaveEpoch = '01234567-89ab-4cde-8f01-234567890abc'
 const op = encodeOp({ op: 'delete-object', id: 'shape:gone', version: { ts: 1, actor: 'web' } })
 const encoded = Buffer.from(op).toString('base64')
 const body = JSON.stringify({ ops: [encoded, encoded], author: 'Web editor' })
 
 const guarded = (wireBody = body, baseSeq = 0) => JSON.stringify({ baseSeq, batch: JSON.parse(wireBody) })
 
-function relay() {
+function relay(epoch = guardedSaveEpoch) {
     const dir = mkdtempSync(join(tmpdir(), 'weft-op-batch-'))
     const dbPath = join(dir, 'relay.sqlite')
     process.env.CLOUD_DEV_USER = '1'
-    let server = startCloud({ port: 0, db: dbPath })
+    let server = startCloud({ port: 0, db: dbPath, guardedSaveEpoch: epoch })
     return {
         get store() { return server.store },
-        restart() {
+        restart(nextEpoch = epoch) {
             server.stop()
-            server = startCloud({ port: 0, db: dbPath })
+            epoch = nextEpoch
+            server = startCloud({ port: 0, db: dbPath, guardedSaveEpoch: epoch })
         },
         inspect() { return new Database(dbPath) },
-        request(endpoint: string, wireBody: string, id?: string, [user, doc, page]: readonly string[] = KEY) {
+        request(endpoint: string, wireBody: string, id?: string, [user, doc, page]: readonly string[] = KEY, requestEpoch = epoch) {
             return fetch(`http://localhost:${server.port}/api/documents/${doc}/pages/${page}/${endpoint}`, {
                 method: 'POST',
                 headers: {
                     authorization: `Bearer dev:${user}`,
                     'content-type': 'application/json',
+                    'x-weft-save-epoch': requestEpoch,
                     ...(id ? { 'x-op-batch-id': id } : {}),
                 },
                 body: wireBody,
@@ -46,6 +49,29 @@ function relay() {
         },
     }
 }
+
+test('guarded saves require an explicitly enabled relay generation', async () => {
+    const cloud = relay('')
+    const id = crypto.randomUUID()
+    const request = (data: string, epoch: string) => cloud.request('ops-batch', data, id, KEY, epoch)
+    try {
+        expect((await request(guarded(), guardedSaveEpoch)).status).toBe(404)
+        expect(cloud.store.latestOpSeq(...KEY)).toBe(0)
+        cloud.restart(guardedSaveEpoch)
+        expect((await request(guarded(), guardedSaveEpoch)).status).toBe(200)
+        const nextEpoch = crypto.randomUUID()
+        cloud.restart(nextEpoch)
+        const old = await request(guarded(), guardedSaveEpoch)
+        expect(old.status).toBe(409)
+        expect(await old.json()).toMatchObject({ reason: 'save-epoch' })
+        expect(cloud.store.latestOpSeq(...KEY)).toBe(2)
+        const current = await request(guarded(body.replace('Web editor', 'Recovered editor')), nextEpoch)
+        expect(current.status).toBe(200)
+        expect(await current.json()).toEqual({ firstSeq: 3, lastSeq: 4 })
+    } finally {
+        cloud.close()
+    }
+})
 
 test('guarded op receipts deduplicate concurrent requests and survive compaction and restart', async () => {
     const cloud = relay()
@@ -89,6 +115,32 @@ test('guarded op receipts deduplicate concurrent requests and survive compaction
     }
 })
 
+test('retained receipts count toward write quota and keep acknowledging retries at the limit', async () => {
+    const cloud = relay()
+    const id = crypto.randomUUID()
+    const send = (key: string) => cloud.request('ops-batch', guarded(), key)
+    try {
+        cloud.store.setUserQuota(USER, 'created', 2 * op.length)
+        expect((await send(id)).status).toBe(507)
+        expect(cloud.store.usageBytes(USER, 'created')).toBe(0)
+        cloud.store.setUserQuota(USER, 'created', null)
+        const accepted = await send(id)
+        expect(accepted.status).toBe(200)
+        const used = cloud.store.usageBytes(USER, 'created')
+        expect(used).toBeGreaterThan(2 * op.length)
+        cloud.restart()
+        expect(cloud.store.usageBytes(USER, 'created')).toBe(used)
+        cloud.store.setUserQuota(USER, 'created', used + 2 * op.length)
+        expect((await send(crypto.randomUUID())).status).toBe(507)
+        const retry = await send(id)
+        expect(retry.status).toBe(200)
+        expect(await retry.json()).toEqual(await accepted.json())
+        expect(cloud.store.usageBytes(USER, 'created')).toBe(used)
+    } finally {
+        cloud.close()
+    }
+})
+
 test('op batch IDs are scoped to the authenticated user, document, and page', async () => {
     const cloud = relay()
     const id = crypto.randomUUID()
@@ -118,9 +170,9 @@ test('op batch receipts expire only when the entire page stream is removed', asy
         for (const first of ['page_ops', 'page_snapshots'] as const) {
             expect((await cloud.request('ops-batch', guarded(), id)).status).toBe(200)
             cloud.store.compact(...KEY)
-            expect(receipts()).toEqual([{ batch_id: id }])
+            expect(receipts()).toEqual([{ batch_id: guardedSaveEpoch + ':' + id }])
             inspect.run(`DELETE FROM ${first} WHERE user_id=? AND doc=? AND page=?`, KEY)
-            expect(receipts()).toEqual([{ batch_id: id }])
+            expect(receipts()).toEqual([{ batch_id: guardedSaveEpoch + ':' + id }])
             const last = first === 'page_ops' ? 'page_snapshots' : 'page_ops'
             inspect.run(`DELETE FROM ${last} WHERE user_id=? AND doc=? AND page=?`, KEY)
             expect(receipts()).toEqual([])

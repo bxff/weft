@@ -18,7 +18,7 @@ function visible(session: OfflineSession) {
 test.each(['reject', 'accepted-response-lost', 'local-commit-rejected', 'accepted-op-response-lost'] as const)(
     'guarded save retries the same publication through a reopened author (%s)', async (failure) => {
         process.env.CLOUD_DEV_USER = '1'
-        const server = startCloud({ port: 0, db: ':memory:' })
+        const server = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: '01234567-89ab-4cde-8f01-234567890abc' })
         const key = [USER, DOC, PAGE] as const
         const blank = RmDocument.empty(AUTHOR).serialize()
         server.store.putSnapshot(...key, encodeSnapshot(blank, { shapes: [] }))
@@ -97,7 +97,7 @@ test.each(['reject', 'accepted-response-lost', 'local-commit-rejected', 'accepte
 
 test('a confirmed stale receipt only rebuilds a save after pulling the new head', async () => {
     process.env.CLOUD_DEV_USER = '1'
-    const server = startCloud({ port: 0, db: ':memory:' })
+    const server = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: '01234567-89ab-4cde-8f01-234567890abc' })
     const key = [USER, DOC, PAGE] as const
     const blank = RmDocument.empty(AUTHOR).serialize()
     server.store.putSnapshot(...key, encodeSnapshot(blank, { shapes: [] }))

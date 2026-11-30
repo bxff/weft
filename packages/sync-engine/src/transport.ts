@@ -106,6 +106,7 @@ export interface Transport {
         ifSeqGt?: number,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Send a previously staged publication, with no legacy fallback. */
+    browserSaveEpoch?(): Promise<string>
     publishBrowserSave?(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt>
     /** Store a whole-page snapshot; returns its seq. */
     putSnapshot?(doc: string, page: string, bytes: Uint8Array): Promise<{ seq: number; merged?: boolean }>
