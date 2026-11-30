@@ -73,6 +73,8 @@ import {
     paragraphsToRichText,
     richTextToLines,
     styleForNodeKind,
+    isNativeIndentedPlain,
+    listDepthForParagraph,
     type RichLine,
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
@@ -2216,14 +2218,31 @@ export class StudioController {
             // paragraph's shadow anchors to its target style (device-probed
             // 2026-07-10/12, PROBE-v1..v4 / PROBE-nonfirst / PROBE-npfix).
             const shadowsByPara = paragraphStyleShadows(after)
-            const styles: [string, number, number[] | undefined][] = []
+            const styles: NonNullable<Extract<LocalOp, { type: 'edit-root-text' }>['styles']> = []
             for (let i = 0; i < Math.min(lines.length, paras.length); i++) {
                 const line = lines[i]!
                 const old = line.deviceStyle ?? paras[i]!.style
-                const write = styleForNodeKind(line.kind, old)
+                const prior = paras[i]!
+                const priorKind = nodeKindForParagraph(prior)
+                const bullet = line.kind === 'bullet' || line.kind === 'bullet2'
+                const priorDepth = listDepthForParagraph(prior, priorKind)
+                const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
+                const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
+                    isNativeIndentedPlain(prior.style, prior.indentLevel)
+                const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
+                const write = (sameStyle && nativeList) || deeperBullet
+                    ? { value: nativeList ? prior.style : 1 }
+                    : styleForNodeKind(line.kind, old)
                 const extra = write.extra ? [...write.extra] : undefined
-                if (nodeKindForParagraph(paras[i]!) !== line.kind) {
-                    styles.push([anchors[i]!, write.value, extra])
+                // Numbered lists ignore a carried bullet depth, but leaving it on
+                // an explicitly unlisted paragraph would turn it back into a bullet.
+                const unlisting = line.kind === 'paragraph' && priorDepth !== undefined &&
+                    prior.indentLevel !== undefined
+                const indent = bullet && !sameStyle
+                    ? deeperBullet ? line.listDepth : null
+                    : unlisting ? null : undefined
+                if (!sameStyle) {
+                    styles.push([anchors[i]!, write.value, extra, indent])
                 }
                 // Reconcile this paragraph's shadow anchors. Fires independent of
                 // the kind-diff above, since the device can disagree with our
@@ -2234,13 +2253,13 @@ export class StudioController {
                     // value 1 + a size extra, so a shadow already at value 1
                     // (plain) still needs the extra or it renders as plain.
                     const curExtra = cur?.extra
-                    const expected = paragraphStyleWriteExtra(curExtra, write.extra)
+                    const expected = paragraphStyleWriteExtra(curExtra, write.extra, indent)
                     const differs =
                         !cur ||
                         cur.value !== write.value ||
                         (curExtra?.length ?? 0) !== (expected?.length ?? 0) ||
                         (expected?.some((b, j) => b !== curExtra![j]) ?? false)
-                    if (differs) styles.push([key, write.value, extra])
+                    if (differs) styles.push([key, write.value, extra, indent])
                 }
             }
             if (styles.length) await this.editRootText({ styles })

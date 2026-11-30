@@ -12,7 +12,7 @@
  */
 
 import { RM_SCALE } from '@weft/rm-ink'
-import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor } from './text-metrics'
+import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor, nativeBulletGlyph } from './text-metrics'
 
 const S = RM_SCALE
 const px = (ink: number) => `${(ink * S).toFixed(3)}px`
@@ -25,6 +25,11 @@ const h2 = metricsFor(1, 3) // size 3: large serif
 const h3 = metricsFor(1, 2) // size 2: medium bold sans
 const bullet = metricsFor(4)
 const bullet2 = metricsFor(5)
+const bulletStep = bullet2.indentInk - bullet.indentInk
+const bulletContent = (depth: number) => JSON.stringify(nativeBulletGlyph(depth))
+const oldNumberedItem = ":has(> p:is([data-device-style='10'], [data-device-style='11']))"
+const bulletOffset = (offset?: number) =>
+    `[data-device-list-depth-offset${offset === undefined ? '' : `='${offset}'`}]:not(${oldNumberedItem})`
 const checkbox = metricsFor(6)
 const checkbox2 = metricsFor(8)
 const numbered = metricsFor(10)
@@ -94,6 +99,7 @@ ${SCOPE} .tl-rich-text ol {
     padding: 0;
     text-align: inherit;
     counter-reset: weft-ol;
+    --weft-parent-depth-offset: 0;
 }
 ${SCOPE} .tl-rich-text li {
     position: relative;
@@ -109,27 +115,48 @@ ${SCOPE} .tl-rich-text li > ul,
 ${SCOPE} .tl-rich-text li > ol {
     margin-top: ${px(body.marginTopInk)};
 }
+/* An imported paragraph can skip a nesting level or start without a parent.
+   The saved offset fills that gap, but a child already inherits its parent's
+   offset through indentation. Add only the difference at each <li>. */
+${SCOPE} .tl-rich-text ul > li {
+    --weft-recorded-depth-offset: 0;
+    --weft-list-depth-offset: var(--weft-recorded-depth-offset);
+    --weft-list-indent-delta: calc((var(--weft-list-depth-offset) - var(--weft-parent-depth-offset, 0)) * ${px(bulletStep)});
+    padding-left: calc(${px(bullet.indentInk)} + var(--weft-list-indent-delta));
+}
+/* A converted ordered item can still carry its old attribute until save. */
+${SCOPE} .tl-rich-text ul > li${oldNumberedItem} {
+    --weft-list-depth-offset: 0;
+}
+${SCOPE} .tl-rich-text ul > li > ul {
+    --weft-parent-depth-offset: var(--weft-list-depth-offset);
+}
 ${SCOPE} .tl-rich-text ul > li::before {
-    content: '\\2022';
+    content: ${bulletContent(0)};
     position: absolute;
-    left: ${px(bullet.marker!.xInk)};
+    left: calc(${px(bullet.marker!.xInk)} + var(--weft-list-indent-delta));
     top: 0;
 }
 ${SCOPE} .tl-rich-text ul ul > li {
-    padding-left: ${px(bullet2.indentInk - bullet.indentInk)};
+    padding-left: calc(${px(bulletStep)} + var(--weft-list-indent-delta));
 }
 ${SCOPE} .tl-rich-text ul ul > li::before {
-    content: '\\25E6';
-    left: ${px(bullet2.marker!.xInk - bullet.indentInk)};
+    content: ${bulletContent(1)};
+    left: calc(${px(bullet2.marker!.xInk - bullet.indentInk)} + var(--weft-list-indent-delta));
 }
-/* an orphan bullet2 (no parent bullet) stays a flat li; the attr keeps its
-   deep indent + hollow marker */
-${SCOPE} .tl-rich-text li:has(> p[data-device-style='5']):not(li li) {
-    padding-left: ${px(bullet2.indentInk)};
+${SCOPE} .tl-rich-text ul ul ul > li::before {
+    content: ${bulletContent(2)};
 }
-${SCOPE} .tl-rich-text li:has(> p[data-device-style='5']):not(li li)::before {
-    content: '\\25E6';
-    left: ${px(bullet2.marker!.xInk)};
+${SCOPE} .tl-rich-text ul ul ul ul > li::before,
+${SCOPE} .tl-rich-text ul > li${bulletOffset()}::before {
+    content: ${bulletContent(3)};
+}
+${SCOPE} .tl-rich-text ul > li${bulletOffset(1)}:not(li li)::before {
+    content: ${bulletContent(1)};
+}
+${SCOPE} .tl-rich-text ul > li${bulletOffset(2)}:not(li li)::before,
+${SCOPE} .tl-rich-text ul ul > li${bulletOffset(1)}:not(ul ul ul > li)::before {
+    content: ${bulletContent(2)};
 }
 
 /* --- numbered lists (device styles 10/11): "1." then "a." nested,
@@ -156,10 +183,10 @@ ${SCOPE} .tl-rich-text ol ol > li::before {
     content: counter(weft-ol, lower-alpha) '.';
     width: ${px(numbered2.indentInk - numbered.indentInk - 17.1)};
 }
-${SCOPE} .tl-rich-text li:has(> p[data-device-style='11']):not(li li) {
+${SCOPE} .tl-rich-text ol > li[data-device-list-depth-offset='1']:has(> p[data-device-style='11']):not(li li) {
     padding-left: ${px(numbered2.indentInk)};
 }
-${SCOPE} .tl-rich-text li:has(> p[data-device-style='11']):not(li li)::before {
+${SCOPE} .tl-rich-text ol > li[data-device-list-depth-offset='1']:has(> p[data-device-style='11']):not(li li)::before {
     content: counter(weft-ol, lower-alpha) '.';
     width: ${px(numbered2.indentInk - 17.1)};
 }

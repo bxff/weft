@@ -176,8 +176,9 @@ export class CloudStore {
   private retiredPageFiles: string[] | null = null;
   /** Directory for large blobs (document source files) kept off the DB. */
   private filesDir: string;
-  constructor(path = ":memory:") {
-    this.db = new Database(path);
+  constructor(path = ":memory:", { readOnly = false } = {}) {
+    if (readOnly && path === ":memory:") throw new Error("Export snapshot requires a file-backed database");
+    this.db = new Database(path, readOnly ? { readonly: true } : undefined);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
     // keeps the DB small and lets reads stream (HTTP Range) instead of buffering.
     // A :memory: DB (tests) gets a throwaway temp dir.
@@ -185,6 +186,7 @@ export class CloudStore {
       path === ":memory:"
         ? mkdtempSync(join(tmpdir(), "weft-files-"))
         : join(dirname(resolve(path)), `${basename(path)}-files`);
+    if (readOnly) return;
     mkdirSync(this.filesDir, { recursive: true });
     // Required for the usage counters: `files` is written INSERT OR REPLACE, and
     // SQLite fires a replaced row's AFTER DELETE trigger only with
@@ -1693,11 +1695,40 @@ export class CloudStore {
     })();
   }
 
+  /** A separate read-only connection holds a stable WAL read snapshot
+   * without pinning a transaction on the relay's normal writer. */
+  openAccountExportSnapshot() {
+    const path = this.db.filename;
+    const reader = new CloudStore(path, { readOnly: true });
+    const walSize = () => statSync(path + "-wal", { throwIfNoEntry: false })?.size ?? 0;
+    try {
+      reader.db.run("BEGIN");
+      // BEGIN is deferred; this read pins the view before the first TAR byte.
+      reader.db.query("SELECT 1 FROM config LIMIT 1").get();
+      const initialSize = walSize();
+      return {
+        reader,
+        canContinue: () => walSize() - initialSize < 128 * 1024 * 1024,
+        close: () => reader.db.close(),
+      };
+    } catch (error) {
+      reader.db.close();
+      throw error;
+    }
+  }
+
+  accountExportTemplates(user: string): Array<{ name: string; mime: string }> {
+    return this.db.query<{ name: string; mime: string }, [string]>(
+      "SELECT name, mime FROM templates WHERE user_id=? ORDER BY name",
+    ).all(user);
+  }
+
   /** Read all members of the recovery revision in the same SQLite snapshot.
    * Missing checkpoint files fail closed instead of replaying against empty ink. */
   readRecoveryPage(
     user: string, doc: string, page: string,
     knownNative: string | null, ifNoneMatch: string | null,
+    { assetPresenceOnly = false }: { assetPresenceOnly?: boolean } = {},
   ) {
     return this.db.transaction(() => {
       const snapshot = this.latestSnapshotRow(user, doc, page);
@@ -1737,7 +1768,9 @@ export class CloudStore {
       }
       const assets = [];
       for (const { file, etag } of rows) {
-        if (!required.delete(file)) continue;
+        // Export preflight only needs to know whether the referenced row
+        // exists. The download reads and verifies its bytes in the snapshot.
+        if (!required.delete(file) || assetPresenceOnly) continue;
         const bytes = etag ? null : this.getAsset(user, doc, page, file);
         if (!etag && !bytes) throw new Error("Recovery asset disappeared");
         assets.push({ name: file, sha256: etag ?? sha256hex(bytes!) });
@@ -1747,7 +1780,7 @@ export class CloudStore {
         etag: etagFor(nativeSha256),
         body: {
           revision, snapshotSeq, opSeq, nativeSha256, assetRevision,
-          nativeBase64: nativeSha256 === knownNative ? null : Buffer.from(native).toString("base64"),
+          nativeBase64: assetPresenceOnly || nativeSha256 === knownNative ? null : Buffer.from(native).toString("base64"),
           overlay, assets, missingAssets: [...missingAssets],
         },
       };
