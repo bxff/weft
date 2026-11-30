@@ -1121,7 +1121,7 @@ export class CloudStore {
   /** Materialize the current .rm for the daemon's GET /rm from the latest
    *  snapshot + the ops after it. Revision is an op-head marker (ops commute,
    *  so the daemon's CAS base is advisory, not enforced — see applyDevicePut). */
-  reconstructDevicePage(user: string, doc: string, page: string, requireAvailable = false): CloudPage {
+  reconstructDevicePage(user: string, doc: string, page: string): CloudPage {
     let missingCheckpoint = 0;
     const replaced = (seq: number): boolean => {
       const firstRetained = this.db.query<{ seq: number }, [string, string, string, number]>(
@@ -1135,15 +1135,12 @@ export class CloudStore {
       if (retry && !replaced(retry.seq)) throw retry.error;
       const head = this.latestOpSeq(user, doc, page);
       let checkpoint: Uint8Array | null = null;
-      if (snap && requireAvailable) {
-        checkpoint = this.readRequiredCheckpoint(snap);
-      } else if (snap) {
-        const path = this.storedBlobPath(snap.path, "snapshots");
-        if (!path) throw new Error("Invalid tablet checkpoint path");
+      if (snap) {
         try {
-          checkpoint = new Uint8Array(readFileSync(path));
+          checkpoint = this.readRequiredCheckpoint(snap);
         } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          const cause = error instanceof CheckpointUnavailableError ? error.cause : undefined;
+          if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
             missingCheckpoint = snap.seq;
           }
           throw error;
@@ -1476,7 +1473,7 @@ export class CloudStore {
     try {
       // Validate the committed storage basis before attempting the optional
       // format merge: an opaque incoming container must not hide storage loss.
-      const prev = this.reconstructDevicePage(user, doc, page, true).bytes;
+      const prev = this.reconstructDevicePage(user, doc, page).bytes;
       const snap = decodeSnapshot(container);
       // web publishers keep explicit tombstones for every deletion, so an
       // absent item can only mean "never seen" — always re-add ("never").
@@ -1493,7 +1490,7 @@ export class CloudStore {
       // publisher merely lacks (no tombstone) survives; a real deletion (a
       // newer tombstone) still wins — the same rule the client uses on adoption.
       const mergedOverlay = mergeOverlayDocuments(
-        this.overlayAtHead(user, doc, page, true),
+        this.overlayAtHead(user, doc, page),
         snap.overlay,
       );
       bytes = encodeSnapshot(mergedRm, mergedOverlay);
@@ -2797,8 +2794,8 @@ export class CloudStore {
 
   private readRequiredCheckpoint(row: { path: string; size: number; sha256: string | null }): Uint8Array {
     try {
-      const path = this.existingSnapshotPath(row.path);
-      if (!path) throw new Error("missing checkpoint file");
+      const path = this.storedBlobPath(row.path, "snapshots");
+      if (!path) throw new Error("invalid checkpoint path");
       const bytes = new Uint8Array(readFileSync(path));
       if (bytes.length !== row.size || (row.sha256 && sha256hex(bytes) !== row.sha256)) {
         throw new Error("checkpoint integrity mismatch");
@@ -2860,8 +2857,8 @@ export class CloudStore {
    *  needs the snapshot's overlay + the object ops after it, and stateAt's
    *  reconstructRm over the same range was pure throwaway work on every
    *  overlay read of a heavy page. */
-  overlayAtHead(user: string, doc: string, page: string, requireAvailable = false): OverlayDocument {
-    const snap = this.latestSnapshot(user, doc, page, requireAvailable);
+  overlayAtHead(user: string, doc: string, page: string): OverlayDocument {
+    const snap = this.latestSnapshot(user, doc, page, true);
     const base = snap ? decodeSnapshot(snap.bytes) : null;
     const overlay: OverlayDocument = base?.overlay
       ? (JSON.parse(JSON.stringify(base.overlay)) as OverlayDocument)

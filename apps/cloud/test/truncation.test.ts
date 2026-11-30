@@ -737,6 +737,9 @@ test("ordinary snapshots reject a same-size on-disk change before serving, mergi
 
     expect((await read()).status).toBe(503);
     expect((await publish(original)).status).toBe(503);
+    for (const route of ["/rm", "/overlay"]) {
+      expect((await fetch(endpoint + route, { headers: h() })).status).toBe(503);
+    }
     expect((await fetch(endpoint + "/at?seq=0", { headers: h() })).status).toBe(503);
     expect(() => store.backup(join(dir, "backups"))).toThrow("Backup blob differs");
 
@@ -745,6 +748,8 @@ test("ordinary snapshots reject a same-size on-disk change before serving, mergi
     expect(repaired.status).toBe(200);
     expect(Number(repaired.headers.get("x-snapshot-seq"))).toBe(seq);
     expect(new Uint8Array(await repaired.arrayBuffer())).toEqual(original);
+    expect(new Uint8Array(await (await fetch(endpoint + "/rm", { headers: h() })).arrayBuffer())).toEqual(native);
+    expect(await (await fetch(endpoint + "/overlay", { headers: h() })).json()).toEqual(decodeSnapshot(original).overlay);
   } finally {
     relay.stop();
     rmSync(dir, { recursive: true, force: true });
