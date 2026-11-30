@@ -65,10 +65,13 @@ test('old relay shows neutral copy instead of asking users to set up again', asy
     await expect(page.getByRole('heading', { name: 'Set up your tablet to sync' })).toHaveCount(0)
 })
 
-test('capacity refusals explain why no setup command was generated', async ({ page }) => {
-    await page.route('**/api/pair', (route) => route.fulfill({ status: 503, json: { reason: 'capacity' } }))
-    await page.goto('/install')
-    await page.getByRole('button', { name: 'Generate my token' }).click()
-    await expect(page.getByText('This Weft server is at capacity.', { exact: false })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Copy' })).toBeDisabled()
-})
+for (const status of [503, 507]) {
+    test(`capacity refusal ${status} stops setup before reset`, async ({ page }) => {
+        await page.route('**/api/pair', (route) => route.fulfill({ status, json: { reason: 'capacity' } }))
+        await page.goto('/install')
+        await page.getByRole('button', { name: 'Generate my token' }).click()
+        await expect(page.getByRole('alert')).toContainText('This Weft server is at capacity.')
+        await expect(page.getByRole('button', { name: 'Copy' })).toBeDisabled()
+        await expect(page.getByText('Command ready, not yet installed.', { exact: false })).toHaveCount(0)
+    })
+}
