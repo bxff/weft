@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/deploy.yml'
       - 'scripts/deploy-vps-ci.sh'
+      - 'scripts/deploy-vps.sh'
       - 'scripts/test-deploy.sh'
   workflow_dispatch:
 
