@@ -50,7 +50,7 @@ function relay(epoch = guardedSaveEpoch) {
     }
 }
 
-test('guarded saves require an explicitly enabled relay generation', async () => {
+test('guarded saves are opt-in and an old authority can only confirm an exact receipt', async () => {
     const cloud = relay('')
     const id = crypto.randomUUID()
     const request = (data: string, epoch: string) => cloud.request('ops-batch', data, id, KEY, epoch)
@@ -62,8 +62,13 @@ test('guarded saves require an explicitly enabled relay generation', async () =>
         const nextEpoch = crypto.randomUUID()
         cloud.restart(nextEpoch)
         const old = await request(guarded(), guardedSaveEpoch)
-        expect(old.status).toBe(409)
-        expect(await old.json()).toMatchObject({ reason: 'save-epoch' })
+        expect(old.status).toBe(200)
+        expect(await old.json()).toEqual({ firstSeq: 1, lastSeq: 2 })
+        const foreign = await cloud.request('ops-batch', guarded(), id, ['other-user', KEY[1], KEY[2]], guardedSaveEpoch)
+        expect(foreign.status).toBe(409)
+        const unknown = await cloud.request('ops-batch', guarded(), crypto.randomUUID(), KEY, guardedSaveEpoch)
+        expect(unknown.status).toBe(409)
+        expect(await unknown.json()).toMatchObject({ reason: 'save-epoch' })
         expect(cloud.store.latestOpSeq(...KEY)).toBe(2)
         const current = await request(guarded(body.replace('Web editor', 'Recovered editor')), nextEpoch)
         expect(current.status).toBe(200)

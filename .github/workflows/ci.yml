@@ -100,6 +100,8 @@ jobs:
           PUBLIC_DOCS_URL: ""
           PUBLIC_TLDRAW_LICENSE_KEY: ""
           PUBLIC_GUARDED_SAVES: "0"
+      - name: Smoke test password-based self-hosting without Weft’s hosted servers
+        run: bash scripts/test-selfhost.sh
       - id: default-e2e
         run: node node_modules/@playwright/test/cli.js test
         env:
@@ -150,7 +152,7 @@ jobs:
         if: ${{ !cancelled() && steps.guarded-build.outcome == 'success' }}
         env:
           PUBLIC_GUARDED_SAVES: "1"
-          WEFT_GUARDED_SAVE_EPOCH: "c3d67a0a-2fa3-4a6a-9b7f-2951bbc8a21d"
+          WEFT_ENABLE_GUARDED_SAVES: "1"
         run: |
           export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/guarded-e2e.json"
           node node_modules/@playwright/test/cli.js test \

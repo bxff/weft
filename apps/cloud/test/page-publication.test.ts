@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createRootText, crdtId, insertText, Pen, PenColor, RmDocument } from '@weft/rm-format'
 import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
-import { CloudStore, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
+import { CheckpointUnavailableError, CloudStore, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
 
 const guardedSaveEpoch = '01234567-89ab-4cde-8f01-234567890abc'
 const USER = 'publisher'
@@ -84,7 +84,13 @@ test.each(['pruned', 'cleared', 'retained', 'retained with an active writer'] as
         })
 
         if (retained) {
-            expect(() => reader.reconstructDevicePage(...PAGE_KEY)).toThrow(/ENOENT/)
+            try {
+                reader.reconstructDevicePage(...PAGE_KEY)
+                throw new Error('expected a missing retained checkpoint to fail')
+            } catch (error) {
+                expect(error).toBeInstanceOf(CheckpointUnavailableError)
+                expect(error).toHaveProperty('cause.code', 'ENOENT')
+            }
         } else {
             expect(reader.reconstructDevicePage(...PAGE_KEY)).toEqual(peer.reconstructDevicePage(...PAGE_KEY))
         }
@@ -133,9 +139,9 @@ test('a missing retained snapshot does not route a tablet download to a stale le
         const files = join(dbPath + '-files', 'snapshots')
         rmSync(join(files, readdirSync(files)[0]!))
         const missing = await fetch(endpoint, { headers })
-        expect(missing.status).toBe(500)
+        expect(missing.status).toBe(503)
         expect(missing.headers.has('x-rm-revision')).toBe(false)
-        await missing.text()
+        expect(await missing.json()).toMatchObject({ error: expect.stringContaining('required checkpoint is unavailable') })
     } finally {
         server.stop()
         rmSync(dir, { recursive: true, force: true })
@@ -525,6 +531,80 @@ test('accepted snapshot retries survive pruning and cannot rewrite subsequent pu
     }
 })
 
+test('a restarted relay confirms a lost native-text reply but a same-sequence archive cannot replay it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-native-authority-'))
+    const db = join(dir, 'main.sqlite')
+    const priorEnable = process.env.WEFT_ENABLE_GUARDED_SAVES
+    const priorDev = process.env.CLOUD_DEV_USER
+    process.env.WEFT_ENABLE_GUARDED_SAVES = process.env.CLOUD_DEV_USER = '1'
+    let relay = startCloud({ port: 0, db })
+    const endpoint = `/api/documents/${DOC}/pages/${PAGE}/snapshot`
+    const url = (path: string) => `http://localhost:${relay.port}${path}`
+    const authority = async () => {
+        const { guardedSaveEpoch } = await (await fetch(url('/api/health'))).json()
+        const read = await fetch(url(endpoint), { headers: { authorization: `Bearer ${TOKEN}` } })
+        expect(read.ok).toBe(true)
+        // Same wire authority consumed by the specialized #86 placement route.
+        expect(read.headers.get('x-weft-snapshot-authority')).toBe(guardedSaveEpoch)
+        expect(read.headers.get('x-weft-guarded-save')).toBe('1')
+        return guardedSaveEpoch as string
+    }
+    const native = RmDocument.parse(blank)
+    createRootText(native)
+    try {
+        const before = encodeSnapshot(native.serialize(), overlay)
+        const baseSeq = relay.store.putSnapshot(...PAGE_KEY, before)
+        const archive = relay.store.backup(join(dir, 'archive'))
+        const epoch = await authority()
+        expect(epoch).toBeTruthy()
+        insertText(native, null, 'Durable native edit', { authorUuid: AUTHOR })
+        const wire = encodeSnapshot(native.serialize(), overlay)
+        const id = crypto.randomUUID()
+        const send = (publication = id, token = TOKEN) => fetch(url(endpoint), {
+            method: 'POST', body: wire,
+            headers: {
+                authorization: `Bearer ${token}`, 'x-weft-save-epoch': epoch,
+                'x-snapshot-publication-id': publication, 'x-snapshot-base-seq': String(baseSeq),
+            },
+        })
+        const written = await send()
+        expect(written.status).toBe(200)
+        const receipt = await written.json()
+        const changes = relay.store.changesSince(USER, 0)
+        const saved = relay.store.reconstructDevicePage(...PAGE_KEY).bytes
+
+        relay.stop()
+        relay = startCloud({ port: 0, db })
+        expect(await authority()).not.toBe(epoch)
+        const exact = await send()
+        expect(exact.status).toBe(200)
+        expect(await exact.json()).toEqual(receipt)
+        expect((await send(crypto.randomUUID())).status).toBe(409)
+        expect((await send(id, 'dev:unrelated')).status).toBe(409)
+        expect(relay.store.changesSince(USER, 0)).toEqual(changes)
+        expect(relay.store.reconstructDevicePage(...PAGE_KEY).bytes).toEqual(saved)
+
+        relay.stop()
+        const restored = join(dir, 'restore.sqlite')
+        cpSync(join(archive, 'weft.db'), restored)
+        cpSync(join(archive, 'files'), restored + '-files', { recursive: true })
+        relay = startCloud({ port: 0, db: restored })
+        expect(await authority()).not.toBe(epoch)
+        expect(relay.store.latestSnapshotSeq(...PAGE_KEY)).toBe(baseSeq)
+        const refused = await send()
+        expect(refused.status).toBe(409)
+        expect(await refused.json()).toMatchObject({ reason: 'save-epoch' })
+        expect(relay.store.latestSnapshot(...PAGE_KEY)?.bytes).toEqual(before)
+    } finally {
+        relay.stop()
+        if (priorEnable === undefined) delete process.env.WEFT_ENABLE_GUARDED_SAVES
+        else process.env.WEFT_ENABLE_GUARDED_SAVES = priorEnable
+        if (priorDev === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = priorDev
+        rmSync(dir, { recursive: true, force: true })
+    }
+})
+
 test('guarded snapshot publications require both headers and validate the base cursor', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-snapshot-headers-'))
     process.env.CLOUD_DEV_USER = '1'
@@ -680,7 +760,7 @@ test.each(['missing', 'truncated'] as const)(
         const start = async () => {
             const child = Bun.spawn([process.execPath, join(import.meta.dir, '../src/server.ts'),
                 '--port', '0', '--db', db], {
-                env: { ...process.env, CLOUD_DEV_USER: '1', WEFT_GUARDED_SAVE_EPOCH: guardedSaveEpoch },
+                env: { ...process.env, CLOUD_DEV_USER: '1', WEFT_ENABLE_GUARDED_SAVES: '1' },
                 stdout: 'pipe', stderr: 'inherit',
             })
             const reader = child.stdout.getReader()
@@ -709,7 +789,10 @@ test.each(['missing', 'truncated'] as const)(
         let relay: Awaited<ReturnType<typeof start>> | undefined
         try {
             relay = await start()
-            const auth = { authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch }
+            const authority = async () => (await (await fetch(new URL('/api/health', relay!.url))).json()).guardedSaveEpoch as string
+            const originalAuthority = await authority()
+            expect(originalAuthority).toBeTruthy()
+            const auth = { authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': originalAuthority }
             const checkpoint = encodeSnapshot(tabletFile(), overlay)
             const id = crypto.randomUUID()
             const publish = () => fetch(relay!.url + '/snapshot', {
@@ -735,10 +818,18 @@ test.each(['missing', 'truncated'] as const)(
             const range = await appended.json()
             await relay.stop()
             relay = await start()
+            expect(await authority()).not.toBe(originalAuthority)
 
             // Replay the original requests, as if their replies had been lost.
             expect(await (await publish()).json()).toEqual(received)
             expect(await (await append()).json()).toEqual(range)
+            const unknown = await fetch(relay.url + '/snapshot', {
+                method: 'POST', body: checkpoint, headers: {
+                    ...auth, 'x-snapshot-publication-id': crypto.randomUUID(), 'x-snapshot-base-seq': String(received.seq),
+                },
+            })
+            expect(unknown.status).toBe(409)
+            expect(await unknown.json()).toMatchObject({ reason: 'save-epoch' })
             const fresh = await snapshot()
             expect(fresh.status).toBe(200)
             expect(new Uint8Array(await fresh.arrayBuffer())).toEqual(checkpoint)

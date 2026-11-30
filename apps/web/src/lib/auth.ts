@@ -301,6 +301,21 @@ export async function getAuthToken(): Promise<string | null> {
     return user ? `dev:${user}` : null
 }
 
+/** Pin a sensitive operation to the currently selected account and relay,
+ * even if an async token request races a tab/account change. The relay still
+ * verifies the signed identity, issuer and authorized origin. */
+export async function hostedAccountRequest() {
+    const relay = connection().cloudUrl
+    const key = clerkPublishableKey()
+    const owner = localPreferenceOwner()
+    if (!key || !owner?.startsWith('clerk:')) return null
+    const stillCurrent = () => connection().cloudUrl === relay &&
+        clerkPublishableKey() === key && localPreferenceOwner() === owner
+    const token = await getAuthToken()
+    if (!token || !stillCurrent() || tokenClaims(token)?.sub !== owner.slice(6)) return null
+    return { relay, token, stillCurrent }
+}
+
 /** Scope local preferences without refreshing credentials or storing them. */
 export function localPreferenceOwner(): string | null {
     if (clerkEnabled()) {
@@ -416,7 +431,7 @@ export async function currentUserLabel(): Promise<string | null> {
     return devUser() || null
 }
 
-export async function signIn(): Promise<void> {
+export async function signIn(returnPath?: string): Promise<void> {
     // Self-host: no Clerk, send the user to the password login page.
     if (!clerkEnabled()) {
         window.location.href = '/login'
@@ -428,7 +443,7 @@ export async function signIn(): Promise<void> {
     // Prefer the hosted Account Portal redirect (has Google SSO, needs no
     // bundled UI components). Fall back to the modal if unavailable.
     if (clerk.redirectToSignIn) {
-        const returnUrl = window.location.href
+        const returnUrl = returnPath ? new URL(returnPath, window.location.origin).href : window.location.href
         await clerk.redirectToSignIn({ signInForceRedirectUrl: returnUrl, signUpForceRedirectUrl: returnUrl })
     } else {
         clerk.openSignIn()

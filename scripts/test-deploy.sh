@@ -6,8 +6,8 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 export WEFT_TEST_LOG="$scratch/commands" WEFT_TEST_HOME="$scratch/remote"
 export HOME="$scratch/local" PATH="$scratch/bin:$PATH" TMPDIR="$scratch/tmp"
-mkdir -p "$scratch"/{bin,local,tmp,repo/scripts,repo/apps/cloud/src}
-cp scripts/deploy-vps-ci.sh "$scratch/repo/scripts/"
+mkdir -p "$scratch"/{bin,local,tmp,repo/scripts,repo/apps/cloud/src,repo/device}
+cp scripts/deploy-vps-ci.sh scripts/deploy-vps.sh "$scratch/repo/scripts/"
 cd "$scratch/repo"
 git init -q
 printf 'tested relay source\n' > apps/cloud/src/server.ts
@@ -35,6 +35,11 @@ MOCK
 cat > "$scratch/bin/ssh" <<'MOCK'
 #!/bin/bash
 set -eu
+if [[ "$1" == weft-mock-manual ]]; then
+    shift
+    cd "$WEFT_TEST_HOME"
+    HOME="$WEFT_TEST_HOME" exec bash -c "$*"
+fi
 [[ -z "${GH_TOKEN:-}${VPS_SSH_KEY:-}${VPS_KNOWN_HOSTS:-}" ]]
 [[ "$1" == -T && "$2" == -F && "$4" == weft-ci-vps ]]
 grep -Fq 'StrictHostKeyChecking yes' "$3"
@@ -61,6 +66,13 @@ case "$*" in
     '--user is-active --quiet weft-cloud') exit 0 ;;
     '--user show --property=MainPID --value weft-cloud') echo 999 ;;
     '--user restart weft-cloud')
+        if [[ "${WEFT_TEST_EXPECT_LOCK:-}" == 1 ]] && (
+            exec 9>"$HOME/weft/.relay-deploy.lock"
+            flock -n 9
+        ); then
+            echo 'Relay deployment lock was not held during restart' >&2
+            exit 1
+        fi
         echo "restart: $(/bin/cat "$HOME/weft/src/apps/cloud/src/server.ts")" >> "$WEFT_TEST_LOG" ;;
     *) exit 1 ;;
 esac
@@ -68,6 +80,7 @@ MOCK
 cat > "$scratch/bin/curl" <<'MOCK'
 #!/bin/bash
 test "${*: -1}" = http://127.0.0.1:8080/api/health || exit 1
+test "${WEFT_TEST_FAIL_MANUAL_HEALTH:-}" != 1 || exit 1
 if [[ "${WEFT_TEST_FAIL_HEALTH:-}" == 1 ]] &&
         grep -Fq 'tested relay' "$HOME/weft/src/apps/cloud/src/server.ts"; then
     exit 1
@@ -82,6 +95,7 @@ MOCK
 cat > "$scratch/bin/mv" <<'MOCK'
 #!/bin/bash
 # BSD mv on developer machines doesn't have GNU Linux's -T.
+if [[ "$1" == -f ]]; then exec /bin/mv "$@"; fi
 [[ "$1" == -T && "$2" == -- ]] || exit 1
 if [[ "${WEFT_TEST_FAIL_MOVE:-}" == 1 && "$3" == */stage ]]; then exit 1; fi
 test ! -e "$4" || exit 1
@@ -92,9 +106,33 @@ cat > "$scratch/bin/realpath" <<'MOCK'
 # Scratch paths contain no symlinks or relative segments.
 printf '%s\n' "${*: -1}"
 MOCK
-for tool in flock sleep; do
-    printf '#!/bin/bash\nexit 0\n' > "$scratch/bin/$tool"
-done
+# Use a real OS advisory lock on the inherited FD on both Linux and macOS.
+cat > "$scratch/bin/flock" <<'MOCK'
+#!/usr/bin/env python3
+import fcntl
+import sys
+
+assert len(sys.argv) == 3 and sys.argv[1] == "-n"
+try:
+    fcntl.flock(int(sys.argv[2]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+MOCK
+printf '#!/bin/bash\nexit 0\n' > "$scratch/bin/sleep"
+cat > "$scratch/bin/cargo" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ "$1 $2 $3" == 'zigbuild --release --target' ]]
+target="target/$4/release"
+mkdir -p "$target"
+printf 'fixture binary for %s\n' "$4" > "$target/rmsyncd"
+MOCK
+cat > "$scratch/bin/scp" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ "$1" == -q && "$3" == weft-mock-manual:weft/releases/.manual-deploy.* ]]
+cp "$2" "$WEFT_TEST_HOME/${3#*:}"
+MOCK
 chmod +x "$scratch/bin/"*
 
 prepare() {
@@ -111,6 +149,12 @@ prepare() {
 #!/bin/bash
 set -eu
 [[ "$*" == 'install --frozen-lockfile --filter @weft/cloud' ]]
+if [[ "$PWD" == */weft/src ]]; then
+    grep -Fqx 'untested modification' apps/cloud/src/server.ts
+    test ! -e .env
+    echo 'installed from working tree' >> "$WEFT_TEST_LOG"
+    exit 0
+fi
 [[ "$PWD" == */weft/.relay-*/stage ]]
 grep -Fqx 'tested relay source' apps/cloud/src/server.ts
 test ! -e .env
@@ -159,4 +203,36 @@ grep -Fqx 'old relay source' "$WEFT_TEST_HOME"/weft/.relay-*/prior/apps/cloud/sr
 test "$(sed -n '1p' "$WEFT_TEST_LOG")" = "freshness check"
 test "$(sed -n '2p' "$WEFT_TEST_LOG")" = "ssh"
 [[ -z "$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -print)" ]]
+export WEFT_VPS=weft-mock-manual
+# Keep actual rsync's transfer protocol, but execute the receiving command
+# locally through the test's SSH shim.
+export RSYNC_RSH=ssh
+
+prepare
+(
+    exec 9>"$WEFT_TEST_HOME/weft/.relay-deploy.lock"
+    flock -n 9
+    # Reopen FD 9 in each deployment so they contend with this holder.
+    if bash scripts/deploy-vps-ci.sh > "$scratch/ci-locked" 2>&1; then exit 1; fi
+    if bash scripts/deploy-vps.sh > "$scratch/manual-locked" 2>&1; then exit 1; fi
+    grep -Fqx "Another relay deployment holds the host lock." "$scratch/ci-locked"
+    grep -Fqx "Another relay deployment holds the host lock." "$scratch/manual-locked"
+)
+grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
+grep -Fqx 'existing tablet binary' "$WEFT_TEST_HOME/weft/releases/rmsyncd"
+grep -Fqx 'existing tablet binary armv7' "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
+if grep -q '^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
+[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
+
+prepare
+WEFT_TEST_EXPECT_LOCK=1 bash scripts/deploy-vps.sh
+grep -Fqx 'restart: untested modification' "$WEFT_TEST_LOG"
+grep -Fqx 'installed from working tree' "$WEFT_TEST_LOG"
+grep -Fqx 'fixture binary for aarch64-unknown-linux-musl' "$WEFT_TEST_HOME/weft/releases/rmsyncd"
+grep -Fqx 'fixture binary for armv7-unknown-linux-musleabihf' "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
+[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
+
+prepare
+if WEFT_TEST_FAIL_MANUAL_HEALTH=1 bash scripts/deploy-vps.sh; then exit 1; fi
+[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
 echo 'Relay deployment script checks passed.'

@@ -329,12 +329,16 @@ export class HttpTransport implements Transport {
         doc: string,
         page: string,
         ifSeqGt?: number,
+        onAuthority?: (authority: string | null, guardedSave: boolean) => void,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
         const r = await this.fetchOk(
             `/api/documents/${doc}/pages/${page}/snapshot`,
             ifSeqGt !== undefined
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
+        )
+        if (r.ok || r.status === 304) onAuthority?.(
+            r.headers.get('x-weft-snapshot-authority'), r.headers.get('x-weft-guarded-save') === '1',
         )
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
@@ -355,20 +359,7 @@ export class HttpTransport implements Transport {
         return { seq, opSeq, revert, complete, bytes: new Uint8Array(await r.arrayBuffer()) }
     }
 
-    private cachedSaveEpoch: string | undefined
-
-    async browserSaveEpoch(): Promise<string> {
-        if (this.cachedSaveEpoch) return this.cachedSaveEpoch
-        const r = await this.fetchOk('/api/health', { cache: 'no-store' })
-        const body = r.ok ? await r.json() as { guardedSaveEpoch?: unknown } : null
-        const epoch = body?.guardedSaveEpoch
-        if (typeof epoch !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(epoch)) {
-            throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Guarded saves unavailable on this relay' })
-        }
-        // Keep one generation for the connection. An older staged request
-        // must use its stored generation even if a new connection has opened.
-        return this.cachedSaveEpoch ??= epoch
-    }
+    readonly usesRelayIncarnation = true
 
     async publishBrowserSave(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt> {
         if (!save.relayEpoch) {

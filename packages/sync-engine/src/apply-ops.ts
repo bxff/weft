@@ -124,8 +124,9 @@ export type LocalOp =
           inserts?: { afterKey: string | null; text?: string; codes?: number[] }[]
           deleteKeys?: string[]
           /** [anchor char key, ParagraphStyle, wire extra bytes (size /
-           *  indent property pairs) or undefined] LWW sets. */
-          styles?: [string, number, number[] | undefined][]
+           *  indent property pairs) or undefined, native indent override?] LWW sets.
+           * A persisted boolean uses the legacy clear-indent flag. */
+          styles?: [anchor: string, style: number, extra?: number[], indent?: number | null | boolean][]
       }
 
 export class NativeTextReferenceConflict extends Error {}
@@ -172,8 +173,8 @@ export function mapRootTextReferences(
             ...ins, afterKey: ins.afterKey === null ? null : convert(ins.afterKey),
         })) }),
         ...(edit.deleteKeys && { deleteKeys: edit.deleteKeys.map(convert) }),
-        ...(edit.styles && { styles: edit.styles.map(([key, style, extra]): [string, number, number[] | undefined] =>
-            [convert(key), style, extra]) }),
+        ...(edit.styles && { styles: edit.styles.map(([key, ...style]): NonNullable<RootTextEdit['styles']>[number] =>
+            [convert(key), ...style]) }),
     }
 }
 
@@ -317,6 +318,7 @@ function applyLocalOps(
         deltas.push({
             op: 'upsert-object', id: shape.shapeId, objType: shape.kind, props: shape.props,
             transform: { x: shape.x, y: shape.y, rotation: shape.rotation },
+            ...(shape.coordinateSpace && { coordinateSpace: shape.coordinateSpace }),
             ...(shape.opacity !== undefined && { opacity: shape.opacity }),
             ...(shape.opacityVersion && { opacityVersion: shape.opacityVersion }),
             rendered: shape.rendered, version: shape.version, renderRevision: shape.renderRevision,
@@ -380,7 +382,8 @@ function applyLocalOps(
                     const edited = mergeShapeOpacity({ ...op.shape, rendered: existing.rendered, state: 'live' }, existing, deletedAt)
                     const opacityWritten = edited.opacity !== undefined && (existing.opacity === undefined ||
                         compareVersion(edited.opacityVersion ?? edited.version, existing.opacityVersion ?? existing.version) > 0)
-                    if (opacityWritten) {
+                    // The stored pose format can change without changing the projected ink.
+                    if (opacityWritten || edited.coordinateSpace !== existing.coordinateSpace) {
                         upsert(mergeBrowserOrder(edited, existing), existing)
                     } else {
                         const next = mergeBrowserOrder(existing, op.shape)
@@ -658,7 +661,7 @@ function applyLocalOps(
                 // writes. Internally chained format codes mint their own ids.
                 const anchors = op.inserts?.map(ins => ins.afterKey ? parseKey(ins.afterKey) : null)
                 const deleted = op.deleteKeys?.map(key => parseKey(key))
-                const styles = op.styles?.map(([key, style, extra]) => [parseKey(key, true), style, extra] as const)
+                const styles = op.styles?.map(([key, ...style]) => [parseKey(key, true), ...style] as const)
                 if (op.create && !doc.rootTextBlock) createRootText(doc, op.create)
                 let ordinal = 0
                 const record = (id: CrdtId, count: number) => {
@@ -682,10 +685,14 @@ function applyLocalOps(
                     }
                 }
                 if (deleted?.length) deleteText(doc, deleted)
-                for (const [key, style, extra] of styles ?? []) {
+                for (const [key, style, extra, storedIndent] of styles ?? []) {
+                    const indent = typeof storedIndent === 'boolean'
+                        ? storedIndent ? null : undefined
+                        : storedIndent
                     setParagraphStyle(doc, key, style, {
                         authorUuid: opts.authorUuid,
                         ...(extra?.length ? { extra: new Uint8Array(extra) } : {}),
+                        ...(indent !== undefined ? { indent } : {}),
                     })
                 }
                 break

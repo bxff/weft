@@ -22,6 +22,7 @@ import {
   signSelfHostToken,
 } from "./auth";
 import { decodeSnapshotBatch, encodeSnapshot, SNAPSHOT_BATCH_CONTENT_TYPE } from "@weft/sync-engine";
+import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
@@ -215,13 +216,18 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
 }
 
 export function startCloud(
-  opts: { port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string } = {},
+  opts: {
+    port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
+    /** Constructor-only public key for a signed synthetic Clerk session. */
+    testClerkJwtKey?: string;
+  } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
-  const guardedSaveEpoch = opts.guardedSaveEpoch ?? process.env.WEFT_GUARDED_SAVE_EPOCH;
-  if (guardedSaveEpoch && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(guardedSaveEpoch)) {
-    throw new Error("WEFT_GUARDED_SAVE_EPOCH must be a lowercase UUID");
-  }
+  // Keep the same live relay authority as specialized placements. A restored
+  // database can reuse an old snapshot number, but never this process nonce.
+  const snapshotAuthority = opts.guardedSaveEpoch || crypto.randomUUID();
+  const guardedSaves = opts.guardedSaveEpoch === undefined
+    ? process.env.WEFT_ENABLE_GUARDED_SAVES === "1" : !!opts.guardedSaveEpoch;
   // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
   // never both, else the self-host branch silently shadows Clerk.
   if (process.env.WEFT_PASSWORD && process.env.CLERK_SECRET_KEY) {
@@ -229,7 +235,18 @@ export function startCloud(
       "Set only one of WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted), not both.",
     );
   }
-  const store = new CloudStore(opts.db ?? ":memory:");
+  const accountOrigin = process.env.WEFT_ACCOUNT_AUTHORIZED_ORIGIN;
+  const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
+  const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
+    !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
+  const activeExports = new Set<string>();
+  // One outstanding ticket per account, consumed before its browser download.
+  // Standard browser downloads cannot attach an Authorization header.
+  const accountExports = new Map<string, { userId: string; expires: number }>();
+  const exportHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
+  const dbPath = opts.db ?? ":memory:";
+  const store = new CloudStore(dbPath);
+  store.guardDeletionLedgerStartup(dbPath, process.env);
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
   // so a leaked token can't live forever.
   store.pruneStaleDeviceTokens();
@@ -244,8 +261,8 @@ export function startCloud(
     const keep = envInt("WEFT_BACKUP_KEEP", 24);
     const run = () => {
       try {
-        store.backup(backupDir);
-        store.pruneBackups(backupDir, keep);
+        const published = store.backup(backupDir);
+        store.pruneBackups(backupDir, keep, published);
       } catch (e) {
         console.error("weft-cloud: backup failed:", e);
       }
@@ -338,22 +355,17 @@ export function startCloud(
       headers: { "content-type": "application/json", ...CORS, ...headers },
     });
 
-  const refuseGuardedSave = (req: Request): Response | null => {
-    if (!guardedSaveEpoch) return json({ error: "guarded saves unavailable" }, 404);
-    if (req.headers.get("x-weft-save-epoch") !== guardedSaveEpoch) {
-      return json({ error: "relay save generation changed", reason: "save-epoch" }, 409);
-    }
-    return null;
-  };
+  const refusedAuthority = () => json({ error: "relay save generation changed", reason: "save-epoch" }, 409);
+  const isAuthority = (id: string | null): id is string => !!id && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-publication-status, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -518,15 +530,12 @@ export function startCloud(
    *  exclusion (server-side backstop so a stale daemon can't leak an excluded
    *  doc), watermark, then the per-user quota of the write's class (files =
    *  sources, else created). */
-  const uploadGuard = (uid: string, doc?: string): Response | null => {
-    if (doc && store.isDocExcluded(uid, doc)) {
-      return json(
-        { error: "this document is excluded from sync", reason: "excluded" },
-        403,
-      );
-    }
-    return atCapacity(uid);
-  };
+  const excludedUpload = (uid: string, doc?: string): Response | null =>
+    doc && store.isDocExcluded(uid, doc)
+      ? json({ error: "this document is excluded from sync", reason: "excluded" }, 403)
+      : null;
+  const uploadGuard = (uid: string, doc?: string): Response | null =>
+    excludedUpload(uid, doc) ?? atCapacity(uid);
   const storageGuard = (
     uid: string,
     incoming: number,
@@ -622,7 +631,8 @@ export function startCloud(
           firmware: "",
           model: "cloud",
           authMode,
-          ...(guardedSaveEpoch ? { guardedSaveEpoch } : {}),
+          accountExport,
+          ...(guardedSaves ? { guardedSaveEpoch: snapshotAuthority } : {}),
         }, 200, { "cache-control": "no-store" });
       }
 
@@ -755,7 +765,41 @@ export function startCloud(
         return serveStatic(staticDir, path, req);
       }
 
-      let auth = await authenticate(req, store);
+      if ((path === "/api/account/export" || path === "/api/account/export/download") &&
+          (!accountExport || req.headers.get("origin") !== accountOrigin)) {
+        return json({ error: "not found" }, 404, exportHeaders);
+      }
+
+      if (path === "/api/account/export/download" && req.method === "POST") {
+        if (req.headers.get("content-type")?.split(";")[0] !==
+            "application/x-www-form-urlencoded") return json({ error: "not found" }, 404, exportHeaders);
+        const body = await readBytes(req, 128);
+        if ("error" in body) return body.error;
+        // Put the bearer grant in the form body, never a URL/access-log query.
+        const ticket = new URLSearchParams(new TextDecoder().decode(body.bytes)).get("ticket") ?? "";
+        const grant = accountExports.get(ticket);
+        accountExports.delete(ticket);
+        if (!grant || grant.expires <= Date.now() ||
+            store.isAccountFenced(grant.userId)) return json({ error: "not found" }, 404, exportHeaders);
+        if (activeExports.has(grant.userId) || activeExports.size >= 2) {
+          return json({ error: "export busy; please retry" }, 409, exportHeaders);
+        }
+        activeExports.add(grant.userId);
+        try {
+          return new Response(streamNotebookExport(store, grant.userId, () => activeExports.delete(grant.userId)), {
+            headers: {
+              ...exportHeaders, "content-type": "application/x-tar",
+              "content-disposition": 'attachment; filename="weft-notebooks.tar"',
+              "x-content-type-options": "nosniff",
+            },
+          });
+        } catch {
+          activeExports.delete(grant.userId);
+          return json({ error: "export unavailable; please retry" }, 503, exportHeaders);
+        }
+      }
+
+      let auth = await authenticate(req, store, opts.testClerkJwtKey);
       // #70: a browser WS connects with a single-use ?ticket= instead of the
       // session JWT in the URL. Resolve it here (authenticate() only knows
       // headers/JWTs). Consume the nonce unconditionally — even an expired one
@@ -799,6 +843,32 @@ export function startCloud(
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (path === "/api/account/export" && req.method === "POST") {
+        if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== accountOrigin ||
+            auth.clerkIssuer !== providerIssuer) return json({ error: "not found" }, 404, exportHeaders);
+        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, exportHeaders);
+        if (activeExports.has(user) || activeExports.size >= 2) {
+          return json({ error: "export busy; please retry" }, 409, exportHeaders);
+        }
+        activeExports.add(user);
+        try {
+          for (const [ticket, grant] of accountExports) {
+            if (grant.userId === user || grant.expires <= Date.now()) accountExports.delete(ticket);
+          }
+          if (await accountExportHasMissingImages(store, user, req.signal)) {
+            return json({ error: "export-missing-images" }, 409, exportHeaders);
+          }
+          req.signal.throwIfAborted();
+          if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, exportHeaders);
+        } finally {
+          activeExports.delete(user);
+        }
+        const now = Date.now();
+        const ticket = crypto.randomUUID();
+        accountExports.set(ticket, { userId: user, expires: now + 30_000 });
+        return json({ ticket }, 200, exportHeaders);
+      }
 
       // Admin quota control (STORAGE-PLAN §1): set/clear one user's per-class
       // override without ssh+sqlite. Body: { userId, class, bytes } — bytes
@@ -1492,6 +1562,36 @@ export function startCloud(
         return json({ files: store.listAssets(user, doc, page) });
       }
 
+      // New browsers never upload to the legacy writable route. An old
+      // relay cannot turn an unrecognized authority header into an upload.
+      const placementAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/placement-assets\/([a-f0-9-]{36}\.(?:png|jpg))$/.exec(path);
+      if (placementAsset && req.method === "PUT") {
+        const { doc, page } = pageParams(placementAsset);
+        const file = placementAsset[3]!;
+        if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+        if (req.headers.get("x-weft-snapshot-authority") !== snapshotAuthority) return json({ error: "Image placement authority changed" }, 409);
+        const excluded = excludedUpload(user, doc);
+        if (excluded) return excluded;
+        const body = await readBytes(req, 20 * 1024 * 1024);
+        if ("error" in body) return body.error;
+        if (!store.canPlaceBrowserImage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
+        const digest = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
+        if (digest !== req.headers.get("x-weft-publication-asset-sha256")) return json({ error: "Image bytes do not match" }, 409);
+        // Only the exact same asset may retry under a placement name. Check
+        // before admission: a retry cannot consume a second copy of quota.
+        const existing = store.getAsset(user, doc, page, file);
+        if (existing) {
+          const prior = new Bun.CryptoHasher("sha256").update(existing).digest("hex");
+          if (prior !== digest) return json({ error: "Image bytes do not match existing placement" }, 409);
+        } else {
+          const guard = storageGuard(user, body.bytes.length, doc);
+          if (guard) return guard;
+          store.putAsset(user, doc, page, file, body.bytes);
+          emit(user, { type: "page.asset.changed", doc, page, file });
+        }
+        return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+      }
+
       const assetMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)$/.exec(
           path,
@@ -1718,10 +1818,9 @@ export function startCloud(
         if (req.method === "POST") {
           const id = req.headers.get("x-op-batch-id");
           const guarded = endpoint === "ops-batch";
-          if (guarded) {
-            const refused = refuseGuardedSave(req);
-            if (refused) return refused;
-          }
+          const authority = guarded ? req.headers.get("x-weft-save-epoch") : null;
+          if (guarded && !guardedSaves) return json({ error: "guarded saves unavailable" }, 404);
+          if (guarded && !isAuthority(authority)) return refusedAuthority();
           if (guarded && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id ?? "")) {
             return json({ error: "invalid op batch ID" }, 400);
           }
@@ -1786,12 +1885,13 @@ export function startCloud(
           let range;
           if (guarded) {
             try {
-              const result = store.publishOpsOnce(user, doc, page, `${guardedSaveEpoch}:${id!.toLowerCase()}`, body.bytes, () => {
+              const result = store.publishOpsOnce(user, doc, page, `${authority}:${id!.toLowerCase()}`, body.bytes, () => {
                 const outcome = append();
                 // Roll back a lazy base seed if its append fails the quota check.
                 if (outcome instanceof Response) throw outcome;
                 return outcome;
-              }, validBase ? baseSeq : undefined);
+              }, validBase ? baseSeq : undefined, authority === snapshotAuthority);
+              if (result.kind === "wrong-epoch") return refusedAuthority();
               if (result.kind === "stale") return json({
                 error: "snapshot base advanced", reason: "snapshot-base", currentSeq: result.currentSeq,
               }, 409);
@@ -1850,11 +1950,44 @@ export function startCloud(
 
       // Snapshot channel (#45): whole-page compacted .rm at a version.
       const snapMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-batch)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-batch|snapshot-once)$/.exec(path);
       if (snapMatch) {
         const { doc, page } = pageParams(snapMatch);
         const endpoint = snapMatch[3];
         const isBatch = endpoint === "snapshot-batch";
+        const isPlacement = endpoint === "snapshot-once";
+        if (isPlacement) {
+          if (req.method !== "PUT") return json({ error: "not found" }, 404);
+          const publication = req.headers.get("x-weft-publication-id");
+          const expectedAuthority = req.headers.get("x-weft-snapshot-authority");
+          const predecessor = req.headers.get("x-weft-publication-base");
+          const assetHash = req.headers.get("x-weft-publication-asset-sha256");
+          const base = Number(predecessor);
+          if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+          const excluded = excludedUpload(user, doc);
+          if (excluded) return excluded;
+          if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !expectedAuthority || !/^[a-f0-9-]{36}$/.test(expectedAuthority) ||
+              !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
+              !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
+            return json({ error: "Invalid snapshot publication identity" }, 400);
+          }
+          const body = await readBytes(req, MAX_RM, touchDevice);
+          if ("error" in body) return body.error;
+          const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+            expectedAuthority === snapshotAuthority,
+            () => storageGuard(user, body.bytes.length));
+          if ("rejected" in saved) {
+            // This gate is only reachable after exact receipt lookup and
+            // the same-authority, unpruned predecessor checks.
+            saved.rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
+            return saved.rejected;
+          }
+          if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
+          if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
+          return json({ seq: saved.seq, merged: saved.merged, authority: snapshotAuthority });
+        }
+          if (["x-weft-publication-id", "x-weft-snapshot-authority", "x-weft-publication-base", "x-weft-publication-asset-sha256"]
+            .some(header => req.headers.has(header))) return json({ error: "Use the exact-publication route" }, 400);
         if (req.method === "POST" || (!isBatch && req.method === "PUT")) {
           const publicationId = req.headers.get("x-snapshot-publication-id");
           const base = req.headers.get("x-snapshot-base-seq");
@@ -1862,8 +1995,9 @@ export function startCloud(
           // Older relays reject POST without writing, rather than silently
           // accepting a guarded request as an ordinary snapshot replacement.
           if (req.method === "POST") {
-            const refused = refuseGuardedSave(req);
-            if (refused) return refused;
+            if (!guardedSaves) return json({ error: "guarded saves unavailable" }, 404);
+            const authority = req.headers.get("x-weft-save-epoch");
+            if (!isAuthority(authority)) return refusedAuthority();
             const baseSeq = Number(base);
             if (
               publicationId === null ||
@@ -1874,7 +2008,7 @@ export function startCloud(
             ) {
               return json({ error: "invalid snapshot publication headers" }, 400);
             }
-            publication = { id: `${guardedSaveEpoch}:${publicationId.toLowerCase()}`, baseSeq };
+            publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq, mayPublish: authority === snapshotAuthority };
           }
           if (isBatch && req.headers.get("content-type") !== SNAPSHOT_BATCH_CONTENT_TYPE) {
             return json({ error: "unsupported snapshot batch format" }, 415);
@@ -1899,6 +2033,7 @@ export function startCloud(
             () => storageGuard(user, body.bytes.length + (publication ? saveReceiptBytes(user, doc, page) : 0), doc), batch,
           );
           if (result.kind === "blocked") return result.response;
+          if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
             return json({ error: "snapshot publication ID already used", reason: "publication-id-reused" }, 409);
           }
@@ -1929,7 +2064,9 @@ export function startCloud(
           // 204, not 404: "no snapshot yet" is the NORMAL bootstrap answer
           // for ops-only and empty pages — a 404 makes the browser log a
           // console error on every page open (owner-reported noise)
-          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding" };
+          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding",
+            "x-weft-snapshot-authority": snapshotAuthority,
+            ...(guardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
           if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes

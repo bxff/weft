@@ -1,4 +1,4 @@
-import { iconTypes, type TLUiAssetUrlOverrides } from 'tldraw'
+import { DEFAULT_EMBED_DEFINITIONS, iconTypes, type TLUiAssetUrlOverrides } from 'tldraw'
 import sprite from '@tldraw/assets/icons/icon/0_merged.svg?url'
 import mono from '@tldraw/assets/fonts/IBMPlexMono-Medium.woff2?url'
 import monoItalic from '@tldraw/assets/fonts/IBMPlexMono-MediumItalic.woff2?url'
@@ -21,6 +21,8 @@ import drawItalicBold from '@tldraw/assets/fonts/Shantell_Sans-Informal_Bold_Ita
 // Vite fingerprints the original files and serves them from the app's origin.
 export const editorAssets = {
     icons: Object.fromEntries(iconTypes.map((name) => [name, `${sprite}#${name}`])),
+    // Weft does not offer embeds. Empty URLs stop the SDK preloading their menu icons.
+    embedIcons: Object.fromEntries(DEFAULT_EMBED_DEFINITIONS.map(({ type }) => [type, ''])),
     fonts: {
         tldraw_mono: mono,
         tldraw_mono_italic: monoItalic,
