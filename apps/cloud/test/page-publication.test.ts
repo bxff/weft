@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createRootText, crdtId, insertText, Pen, PenColor, RmDocument } from '@weft/rm-format'
 import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
-import { CloudStore, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
+import { CheckpointUnavailableError, CloudStore, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
 
 const USER = 'publisher'
 const DOC = '55555555-5555-4555-a555-555555555555'
@@ -83,7 +83,13 @@ test.each(['pruned', 'cleared', 'retained', 'retained with an active writer'] as
         })
 
         if (retained) {
-            expect(() => reader.reconstructDevicePage(...PAGE_KEY)).toThrow(/ENOENT/)
+            try {
+                reader.reconstructDevicePage(...PAGE_KEY)
+                throw new Error('expected a missing retained checkpoint to fail')
+            } catch (error) {
+                expect(error).toBeInstanceOf(CheckpointUnavailableError)
+                expect(error).toHaveProperty('cause.code', 'ENOENT')
+            }
         } else {
             expect(reader.reconstructDevicePage(...PAGE_KEY)).toEqual(peer.reconstructDevicePage(...PAGE_KEY))
         }
@@ -132,9 +138,9 @@ test('a missing retained snapshot does not route a tablet download to a stale le
         const files = join(dbPath + '-files', 'snapshots')
         rmSync(join(files, readdirSync(files)[0]!))
         const missing = await fetch(endpoint, { headers })
-        expect(missing.status).toBe(500)
+        expect(missing.status).toBe(503)
         expect(missing.headers.has('x-rm-revision')).toBe(false)
-        await missing.text()
+        expect(await missing.json()).toMatchObject({ error: expect.stringContaining('required checkpoint is unavailable') })
     } finally {
         server.stop()
         rmSync(dir, { recursive: true, force: true })
