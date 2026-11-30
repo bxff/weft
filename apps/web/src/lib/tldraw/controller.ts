@@ -252,8 +252,9 @@ export class StudioController {
     private projectionScope: string | undefined
     private projectionAuthor: string | undefined
     private readonly projectionDrafts = new Map<string, { draft: ProjectionDraft; bytes: Uint8Array }>()
+    private readonly projectionDraftMutations = new Map<string, Uint8Array | null>()
     private projectionDraftWrites = Promise.resolve()
-    private projectionDraftFailure: unknown
+    private projectionDraftWriteFailed = false
     private readonly projectionDraftConflicts = new Map<string, ProjectionDraft>()
     private legacyUnsynced = false
 
@@ -452,8 +453,10 @@ export class StudioController {
                     if (!this.canUseScopedSession()) return
                     this.opts.onStatus?.(this.projectionDraftConflicts.size > 0
                         ? { state: 'error', detail: 'Text draft conflicts with a newer edit' }
-                        : status.state === 'synced' && this.projectionDrafts.size
-                            ? { state: 'pending', ops: this.projectionDrafts.size } : status)
+                        : this.projectionDraftWriteFailed
+                            ? { state: 'error', detail: 'Text draft could not be saved' }
+                            : status.state === 'synced' && this.projectionDrafts.size
+                                ? { state: 'pending', ops: this.projectionDrafts.size } : status)
                 },
                 onPageAvailable: () => {
                     if (!this.canUseScopedSession()) return
@@ -1672,14 +1675,48 @@ export class StudioController {
             !shape.meta.rmBrush && !shape.meta.detached
     }
 
-    private writeProjectionDraft(fn: () => Promise<void>): void {
-        this.projectionDraftWrites = this.projectionDraftWrites.then(async () => {
-            if (!this.ownsProjectionDrafts()) throw new Error('Projection draft account changed')
-            await fn()
-        }).catch(error => {
-            this.projectionDraftFailure = error
-            if (!this.disposed) this.opts.onStatus?.({ state: 'error', detail: 'Text draft could not be saved' })
+    private writeProjectionDraft(key: string, bytes: Uint8Array | null): void {
+        this.projectionDraftMutations.set(key, bytes)
+        void this.persistProjectionDrafts().catch(() => {})
+    }
+
+    private persistProjectionDrafts(): Promise<void> {
+        if (!this.projectionDraftMutations.size) return this.projectionDraftWrites
+        const work = this.projectionDraftWrites.then(async () => {
+            // Retain an aborted write until it commits. A newer edit or
+            // deletion supersedes it, including when the write was in flight.
+            while (this.projectionDraftMutations.size) {
+                if (!this.ownsProjectionDrafts()) throw new Error('Projection draft account changed')
+                const [key, bytes] = this.projectionDraftMutations.entries().next().value!
+                if (bytes) await storage.set(key, bytes)
+                else await storage.delete(key)
+                if (this.projectionDraftMutations.get(key) === bytes) this.projectionDraftMutations.delete(key)
+            }
+            if (this.projectionDraftWriteFailed) {
+                this.projectionDraftWriteFailed = false
+                if (!this.canUseScopedSession()) return
+                if (!this.projectionDraftConflicts.size) {
+                    if (this.projectionDrafts.size) {
+                        this.opts.onStatus?.({ state: 'pending', ops: this.projectionDrafts.size })
+                    } else {
+                        // A successfully retried deletion may leave no shape to publish.
+                        void this.session?.reconcile()
+                    }
+                }
+            }
         })
+        this.projectionDraftWrites = work.catch(() => {
+            if (!this.canUseScopedSession()) return
+            this.projectionDraftWriteFailed = true
+            this.opts.onStatus?.({ state: 'error', detail: 'Text draft could not be saved' })
+            // Persistence must be retryable even while a font fetch is stuck.
+            this.retryProjection(() => {
+                void this.persistProjectionDrafts().then(() => {
+                    if (!this.disposed) this.schedule()
+                }, () => {})
+            })
+        })
+        return work
     }
 
     private captureProjectionDraft(shape: TLShape, stamp: OpVersion): void {
@@ -1695,14 +1732,14 @@ export class StudioController {
         const bytes = new TextEncoder().encode(JSON.stringify(draft))
         const key = this.session.deferredDraftStorageKey(shape.id)
         this.projectionDrafts.set(shape.id, { draft, bytes })
-        this.writeProjectionDraft(() => storage.set(key, bytes))
+        this.writeProjectionDraft(key, bytes)
         this.opts.onStatus?.({ state: 'pending', ops: this.projectionDrafts.size })
     }
 
     private discardProjectionDraft(id: string): void {
         if (!this.projectionDrafts.delete(id)) return
         const key = this.session.deferredDraftStorageKey(id)
-        this.writeProjectionDraft(() => storage.delete(key))
+        this.writeProjectionDraft(key, null)
     }
 
     private decodeProjectionDraft(bytes: Uint8Array): ProjectionDraft | null {
@@ -1802,6 +1839,14 @@ export class StudioController {
         // web->tablet handoff is snappy; the daemon no longer adds a fixed
         // coalesce lead on top (it pulls the first edit immediately).
         this.debounce = setTimeout(() => void this.flush().catch(() => {}), 180)
+    }
+
+    private retryProjection(run = () => this.schedule()): void {
+        if (this.retryTimer) clearTimeout(this.retryTimer)
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = null
+            if (!this.disposed) run()
+        }, 2000)
     }
 
     private hasUnprojectedShape(shapeId: string): boolean {
@@ -1915,9 +1960,8 @@ export class StudioController {
             if (this.disposed) return
         }
         if (this.projectionScope) {
-            await this.projectionDraftWrites
+            await this.persistProjectionDrafts()
             if (this.disposed) return
-            if (this.projectionDraftFailure) throw this.projectionDraftFailure
         }
         const ops: LocalOp[] = []
 
@@ -2039,10 +2083,7 @@ export class StudioController {
                 projected.push(shapeId)
             }
         }
-        if (retries > 0) {
-            if (this.retryTimer) clearTimeout(this.retryTimer)
-            this.retryTimer = setTimeout(() => void this.schedule(), 2000)
-        }
+        if (retries > 0) this.retryProjection()
 
         for (const id of batch) {
             if (!this.pendingShapeIds.has(id) && this.pendingBrowserOrder.get(id) === orderBatch.get(id)) {

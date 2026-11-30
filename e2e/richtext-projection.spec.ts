@@ -164,6 +164,59 @@ test('styled native projection keeps an edit across reload with its face unavail
     await expect(page.locator('.tl-text-content u')).toHaveText('latest draft')
 })
 
+test('a one-shot draft save failure retries the latest label without another edit', async ({ page, request }) => {
+    test.skip(process.env.WEFT_PROJECTION_JOURNAL_PROOF !== '1', 'requires the loopback-only projection-journal-test build')
+    const api = await open(page)
+    const face = '**/fonts/projection/WeftOverlayMonoBoldItalic.woff'
+    let releaseFont!: () => void
+    const fontGate = new Promise<void>(resolve => { releaseFont = resolve })
+    await page.route(face, async route => {
+        await fontGate
+        return route.continue()
+    })
+    const id = 'shape:retry-draft'
+    const richText = (label: string) => ({ type: 'doc', content: [paragraph([word(label, 'bold', 'italic', 'underline')])] })
+    await create(page, {
+        id, type: 'geo',
+        props: { richText: richText('original draft'), font: 'mono', geo: 'rectangle', w: 200, h: 110, size: 'm' },
+    })
+    await expect.poll(() => localProjectionDraft(page, id)).toContain('original draft')
+
+    await page.evaluate(({ id, latest }) => {
+        const proto = IDBObjectStore.prototype
+        const put = proto.put
+        proto.put = function(value: unknown, key?: IDBValidKey) {
+            const write = put.call(this, value, key)
+            if (typeof key === 'string' && key.includes('/deferred/') && key.endsWith('/' + encodeURIComponent(id))) {
+                proto.put = put
+                write.addEventListener('success', () => this.transaction.abort(), { once: true })
+            }
+            return write
+        }
+        const editor = (window as unknown as { __weftEditor: Editor }).__weftEditor
+        editor.updateShape({ id: id as TLShapeId, type: 'geo', props: { richText: latest } })
+        editor.store._flushHistory()
+    }, { id, latest: richText('revised draft') })
+    try {
+        await expect(page.locator('.tl-text-content u')).toHaveText('revised draft')
+        await expect(page.getByTestId('sync-status')).toHaveText('sync problem')
+        expect(await shapes(request, api)).toEqual([])
+        await expect.poll(() => localProjectionDraft(page, id), { timeout: 8000 }).toContain('revised draft')
+    } finally {
+        releaseFont()
+    }
+
+    const projected = async () => (await shapes(request, api)).filter(item => item.shapeId === id)
+    await expect.poll(async () => (await projected())[0]?.rendered.map(part => part.partKey)).toContain('label:glyph:0')
+    expect(await projected()).toHaveLength(1)
+    expect(await localProjectionDraft(page, id)).toBeNull()
+    await page.reload()
+    const label = page.locator('.tl-text-content')
+    await expect(label.locator('strong')).toHaveText('revised draft')
+    await expect(label.locator('em')).toHaveText('revised draft')
+    await expect(label.locator('u')).toHaveText('revised draft')
+})
+
 test('a peer winner prevents delayed native projection from publishing a stale draft', async ({ page, request, browser }) => {
     test.skip(process.env.WEFT_PROJECTION_JOURNAL_PROOF !== '1', 'requires the loopback-only projection-journal-test build')
     const api = await open(page)
