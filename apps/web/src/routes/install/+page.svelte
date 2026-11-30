@@ -2,6 +2,7 @@
     import { onMount } from 'svelte'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import TabletBackup from '$lib/components/TabletBackup.svelte'
     import { connection } from '$lib/settings'
     import { getAuthToken, currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
 
@@ -9,6 +10,7 @@
     // and connects the tablet to the account (no separate pair step).
     let host = $state('10.11.99.1')
     let copied = $state(false)
+    let backupConfirmed = $state(false)
     // Setup parameters (map 1:1 to weft CLI flags).
     let autoUpdate = $state(true) //   --no-auto-reinstall when off: boot-guard self-heal after OTA
     // --store-timeout -> XOCHITL_STORE_TIMEOUT (xochitl.service drop-in): how
@@ -95,7 +97,8 @@
         <p class="my-4">
             This installs the weft sync agent on your tablet so its notebooks sync to your
             weft account. The app itself runs here on the website, from anywhere; nothing is
-            hosted on the tablet. Back up the tablet first, then sign in to get the install command.
+            hosted on the tablet. You can get the install command at any time; back up your
+            notebooks before enabling Developer Mode.
         </p>
 
         <p class="my-4">
@@ -108,26 +111,16 @@
             the device under Settings &rsaquo; Help &rsaquo; Copyrights and licenses.
         </p>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">1. Back up your notebooks over USB.</span>
-            On Paper Pro, enabling Developer Mode erases files on the tablet. Before you do it,
-            <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files" class="wf-link" target="_blank" rel="noreferrer">turn on the stock USB web interface</a>
-            and use <code class="wf-icode">http://10.11.99.1</code> to save editable
-            <code class="wf-icode">.rmdoc</code> archives to this computer. A PDF export is only a
-            visual copy. Test importing a copy before turning on Developer Mode. USB import is
-            limited to 100 MB per file. Don't reset if a file is missing or you can’t restore it.
-            USB backup doesn't require a Weft account or Connect. With
-            <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription" class="wf-link" target="_blank" rel="noreferrer">no Connect subscription</a>,
-            notebooks that haven't been opened and synced within 50 days may only be on the tablet.
-        </p>
+        <TabletBackup bind:acknowledged={backupConfirmed} />
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">2. Enable Developer Mode on Paper Pro.</span>
-            Once you've verified your backup, open
-            <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
-            and turn on Developer Mode. <span style="color: var(--red)">This factory-resets the device.</span>
-            <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
-        </p>
+        {#if backupConfirmed}
+            <p class="my-4">
+                <span style="color: var(--gray-f)">2. Enable Developer Mode on Paper Pro.</span>
+                Open <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
+                and turn on Developer Mode. <span style="color: var(--red)">This factory-resets the device.</span>
+                <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
+            </p>
+        {/if}
 
         <p class="my-4">
             <span style="color: var(--gray-f)">3. Get the SSH password.</span>

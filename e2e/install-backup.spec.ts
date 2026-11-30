@@ -1,0 +1,66 @@
+import { expect, test } from '@playwright/test'
+
+test('stock USB backup is recommended, with no reset directions until acknowledged', async ({ page }) => {
+    const deviceRequests: string[] = []
+    await page.route('http://10.11.99.1/**', route => {
+        deviceRequests.push(route.request().url())
+        return route.abort()
+    })
+    await page.goto('/install')
+    const backup = page.getByRole('region', { name: '1. Back up your notebooks over USB.' })
+    const yes = backup.getByRole('radio', { name: 'Yes (recommended)' })
+    const no = backup.getByRole('radio', { name: 'No', exact: true })
+    const reset = page.getByText('2. Enable Developer Mode on Paper Pro.')
+    const verified = backup.getByRole('checkbox', { name: 'I’ve checked that I can restore my backup.' })
+    const skipped = backup.getByRole('checkbox', { name: 'I have a backup I can restore, or my tablet is empty.' })
+
+    await expect(yes).toBeChecked()
+    await expect(reset).toHaveCount(0)
+    await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
+    await expect(backup.getByText('bun apps/cli/src/cli.ts backup --dry-run --output "reMarkable backup"')).toBeVisible()
+    await expect(backup.getByText('bun apps/cli/src/cli.ts backup --output "reMarkable backup"')).toBeVisible()
+    await expect(backup.getByText('This website can’t see its free space', { exact: false })).toBeVisible()
+    await expect(backup.getByRole('link', { name: 'turn on the stock USB web interface' })).toHaveAttribute(
+        'href',
+        'https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files',
+    )
+    await expect(backup.getByRole('link', { name: 'http://10.11.99.1' })).toHaveAttribute('href', 'http://10.11.99.1')
+    await expect(backup.getByText('.rmdoc', { exact: true })).toBeVisible()
+    await expect(backup.getByText('100 MB per file')).toBeVisible()
+    await expect(page.getByText('Settings › General › Help › About › Copyrights and Licenses')).toBeVisible()
+    await expect(backup.getByRole('link', { name: '50-day sync window' })).toHaveAttribute(
+        'href',
+        'https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription',
+    )
+
+    await verified.check()
+    await expect(reset).toBeVisible()
+    await no.check()
+    await expect(skipped).not.toBeChecked()
+    await expect(reset).toHaveCount(0)
+    await expect(backup.getByText('Resetting will erase its local files.', { exact: false })).toBeVisible()
+    await skipped.check()
+    await expect(reset).toBeVisible()
+    await yes.check()
+    await expect(verified).not.toBeChecked()
+    await expect(reset).toHaveCount(0)
+    await verified.check()
+
+    await page.reload()
+    await expect(yes).toBeChecked()
+    await expect(verified).not.toBeChecked()
+    await expect(reset).toHaveCount(0)
+    expect(deviceRequests).toEqual([])
+})
+
+test('a pairing token is available before acknowledging the backup', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('weft-dev-user', 'backup-flow-fixture'))
+    await page.route('**/api/pair', route => route.fulfill({ json: { token: 'fake-setup-token' } }))
+
+    await page.goto('/install')
+    const reset = page.getByText('2. Enable Developer Mode on Paper Pro.')
+    await expect(reset).toHaveCount(0)
+    await page.getByRole('button', { name: 'Generate my token' }).click()
+    await expect(page.locator('.installer-cmd')).toContainText('fake-setup-token')
+    await expect(reset).toHaveCount(0)
+})

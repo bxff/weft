@@ -46,27 +46,3 @@ test('self-hosted install pairs without accepting the hosted terms', async ({ pa
     await page.getByRole('button', { name: 'Generate my token' }).click()
     await expect(page.locator('.installer-cmd')).toContainText('fake-self-hosted-token')
 })
-
-test('stock USB backup is visible before Developer Mode and does not need sign-in', async ({ page }) => {
-    const deviceRequests: string[] = []
-    await page.route('http://10.11.99.1/**', route => {
-        deviceRequests.push(route.request().url())
-        return route.abort()
-    })
-    await page.goto('/install')
-    await expect(page.getByText('1. Back up your notebooks over USB.')).toBeVisible()
-    await expect(page.getByText('2. Enable Developer Mode on Paper Pro.')).toBeVisible()
-    await expect(page.getByText('This factory-resets the device.')).toBeVisible()
-    await expect(page.getByText('.rmdoc', { exact: true })).toBeVisible()
-    await expect(page.getByText('100 MB per file', { exact: false })).toBeVisible()
-    await expect(page.getByRole('link', { name: 'turn on the stock USB web interface' })).toHaveAttribute(
-        'href',
-        'https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files',
-    )
-    await expect(page.getByText('Settings › General › Help › About › Copyrights and Licenses')).toBeVisible()
-    await expect(page.getByRole('link', { name: 'no Connect subscription' })).toHaveAttribute(
-        'href',
-        'https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription',
-    )
-    expect(deviceRequests).toEqual([])
-})
