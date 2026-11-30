@@ -92,6 +92,17 @@ jobs:
           test -s build/library.html
           # Only trusted ingress decides routing, headers, and service workers.
           rm -f build/_headers build/service-worker.js{,.br,.gz}
+      - name: Smoke-test the stripped preview build on localhost
+        run: |
+          set -euo pipefail
+          # The selected branch may predate the harness. Use this workflow's
+          # main SHA, but run the test against the selected branch's build.
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          harness=$(mktemp scripts/.preview-editor-smoke.XXXXXX.ts)
+          trap 'rm -f "$harness"' EXIT
+          git show "$GITHUB_SHA:scripts/preview-editor-smoke.ts" > "$harness"
+          bunx playwright install --with-deps chromium
+          bun "$harness"
       - uses: actions/upload-artifact@v4
         with:
           name: weft-preview-${{ inputs.head_sha }}
