@@ -1,13 +1,20 @@
 import { expect, test } from '@playwright/test'
 
-test('hosted install asks for agreement before generating a pairing command', async ({ page }) => {
-    await page.addInitScript(() => {
-        localStorage.setItem('weft-dev-user', 'terms-fixture')
+test('a new signed-in hosted account can generate a pairing token after agreeing to the terms', async ({ page }) => {
+    const fixture = { sub: 'new-beta-account', iss: 'https://fixture.clerk.example', exp: Math.floor(Date.now() / 1000) + 300 }
+    const bearer = `fixture.${Buffer.from(JSON.stringify(fixture)).toString('base64url')}.signature`
+    await page.addInitScript(({ sub, bearer }) => {
+        localStorage.setItem('weft-clerk-pk', 'pk_test_open_beta')
         localStorage.setItem('weft-server-url', 'https://api.weft.page')
-    })
+        Object.assign(window, { __WEFT_CLERK_MOCK__: Promise.resolve({
+            user: { id: sub },
+            session: { id: 'fixture-session', getToken: async () => bearer },
+        }) })
+    }, { sub: fixture.sub, bearer })
     let requests = 0
     await page.route('https://api.weft.page/api/pair', async route => {
         expect(route.request().method()).toBe('POST')
+        expect(route.request().headers().authorization).toBe(`Bearer ${bearer}`)
         expect(route.request().postDataJSON()).toEqual({ label: 'tablet' })
         requests++
         await route.fulfill({
@@ -16,6 +23,19 @@ test('hosted install asks for agreement before generating a pairing command', as
         })
     })
     await page.goto('/install')
+    await expect(page.getByText('This factory-resets the device.')).toBeVisible()
+    await expect(page.getByText('check that your latest changes are there')).toBeVisible()
+    await expect(page.getByRole('link', { name: 'export it' })).toHaveAttribute(
+        'href',
+        'https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files',
+    )
+    await expect(page.getByText("don't reset until you've verified an editable copy elsewhere.")).toBeVisible()
+    await expect(page.getByText('Settings › General › Help › About › Copyrights and Licenses')).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Without Connect' })).toHaveAttribute(
+        'href',
+        'https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription',
+    )
+    await expect(page.getByText("Only use the tablet's Wi-Fi IP if SSH over Wi-Fi is already enabled")).toBeVisible()
     const generate = page.getByRole('button', { name: 'Generate my token' })
     await expect(generate).toBeDisabled()
     expect(requests).toBe(0)
