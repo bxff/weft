@@ -215,6 +215,9 @@ export function startCloud(
   opts: { port?: number; db?: string; staticDir?: string } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
+  // Restore requires taking the relay offline. A replacement process (even
+  // an ordinary restart) cannot authorize replay under the retired authority.
+  const snapshotAuthority = crypto.randomUUID();
   // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
   // never both, else the self-host branch silently shadows Clerk.
   if (process.env.WEFT_PASSWORD && process.env.CLERK_SECRET_KEY) {
@@ -336,11 +339,11 @@ export function startCloud(
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-publication-status, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -505,15 +508,12 @@ export function startCloud(
    *  exclusion (server-side backstop so a stale daemon can't leak an excluded
    *  doc), watermark, then the per-user quota of the write's class (files =
    *  sources, else created). */
-  const uploadGuard = (uid: string, doc?: string): Response | null => {
-    if (doc && store.isDocExcluded(uid, doc)) {
-      return json(
-        { error: "this document is excluded from sync", reason: "excluded" },
-        403,
-      );
-    }
-    return atCapacity(uid);
-  };
+  const excludedUpload = (uid: string, doc?: string): Response | null =>
+    doc && store.isDocExcluded(uid, doc)
+      ? json({ error: "this document is excluded from sync", reason: "excluded" }, 403)
+      : null;
+  const uploadGuard = (uid: string, doc?: string): Response | null =>
+    excludedUpload(uid, doc) ?? atCapacity(uid);
   const storageGuard = (
     uid: string,
     incoming: number,
@@ -1478,6 +1478,36 @@ export function startCloud(
         return json({ files: store.listAssets(user, doc, page) });
       }
 
+      // New browsers never upload to the legacy writable route. An old
+      // relay cannot turn an unrecognized authority header into an upload.
+      const placementAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/placement-assets\/([a-f0-9-]{36}\.(?:png|jpg))$/.exec(path);
+      if (placementAsset && req.method === "PUT") {
+        const { doc, page } = pageParams(placementAsset);
+        const file = placementAsset[3]!;
+        if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+        if (req.headers.get("x-weft-snapshot-authority") !== snapshotAuthority) return json({ error: "Image placement authority changed" }, 409);
+        const excluded = excludedUpload(user, doc);
+        if (excluded) return excluded;
+        const body = await readBytes(req, 20 * 1024 * 1024);
+        if ("error" in body) return body.error;
+        if (!store.canPlaceBrowserImage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
+        const digest = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
+        if (digest !== req.headers.get("x-weft-publication-asset-sha256")) return json({ error: "Image bytes do not match" }, 409);
+        // Only the exact same asset may retry under a placement name. Check
+        // before admission: a retry cannot consume a second copy of quota.
+        const existing = store.getAsset(user, doc, page, file);
+        if (existing) {
+          const prior = new Bun.CryptoHasher("sha256").update(existing).digest("hex");
+          if (prior !== digest) return json({ error: "Image bytes do not match existing placement" }, 409);
+        } else {
+          const guard = storageGuard(user, body.bytes.length, doc);
+          if (guard) return guard;
+          store.putAsset(user, doc, page, file, body.bytes);
+          emit(user, { type: "page.asset.changed", doc, page, file });
+        }
+        return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+      }
+
       const assetMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)$/.exec(
           path,
@@ -1787,12 +1817,44 @@ export function startCloud(
 
       // Snapshot channel (#45): whole-page compacted .rm at a version.
       const snapMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/snapshot$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-once)$/.exec(path);
       if (snapMatch) {
         const { doc, page } = pageParams(snapMatch);
+        const guarded = snapMatch[3] === "snapshot-once";
         if (req.method === "PUT") {
+          const publication = req.headers.get("x-weft-publication-id");
+          const expectedAuthority = req.headers.get("x-weft-snapshot-authority");
+          const predecessor = req.headers.get("x-weft-publication-base");
+          const assetHash = req.headers.get("x-weft-publication-asset-sha256");
+          const base = Number(predecessor);
+          if (guarded) {
+            if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+            const excluded = excludedUpload(user, doc);
+            if (excluded) return excluded;
+            if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !expectedAuthority || !/^[a-f0-9-]{36}$/.test(expectedAuthority) ||
+                !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
+                !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
+              return json({ error: "Invalid snapshot publication identity" }, 400);
+            }
+          } else if (publication !== null || expectedAuthority !== null || predecessor !== null || assetHash !== null) {
+            return json({ error: "Use the exact-publication route" }, 400);
+          }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
+          if (guarded) {
+            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+              expectedAuthority === snapshotAuthority,
+              () => storageGuard(user, body.bytes.length));
+            if ("rejected" in saved) {
+              // This gate is only reachable after exact receipt lookup and
+              // the same-authority, unpruned predecessor checks.
+              saved.rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
+              return saved.rejected;
+            }
+            if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
+            if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
+            return json({ seq: saved.seq, merged: saved.merged, authority: snapshotAuthority });
+          }
           { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
           // merge-published: concurrent tablet edits (text/anchors) that this
           // client has not seen union in instead of being clobbered
@@ -1814,7 +1876,7 @@ export function startCloud(
           // must pull it back or its replica misses that content.
           return json({ seq, merged });
         }
-        if (req.method === "GET") {
+        if (req.method === "GET" && !guarded) {
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
           // a legacy blob page must receive its content, not a 404-empty page.
           store.seedSnapshotFromBlob(user, doc, page);
@@ -1822,7 +1884,7 @@ export function startCloud(
           // 204, not 404: "no snapshot yet" is the NORMAL bootstrap answer
           // for ops-only and empty pages — a 404 makes the browser log a
           // console error on every page open (owner-reported noise)
-          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding" };
+          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding", "x-weft-snapshot-authority": snapshotAuthority };
           if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes

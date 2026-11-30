@@ -383,6 +383,12 @@ export class CloudStore {
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='sha256'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN sha256 TEXT");
     }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='publication'").get()) {
+      this.db.run("ALTER TABLE page_snapshots ADD COLUMN publication TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_floors') WHERE name='publication_floor'").get()) {
+      this.db.run("ALTER TABLE page_floors ADD COLUMN publication_floor INTEGER NOT NULL DEFAULT 0");
+    }
 
     // Existing change sequence covers normal page writes. Track independent
     // changes transactionally (including DELETE and same-name replacement), so
@@ -583,10 +589,11 @@ export class CloudStore {
         ? this.compact(user, doc, page, { keepAll: false, keepRecentOps: 0 }).opsTruncated
         : 0;
       const floor = this.truncationFloor(user, doc, page);
-      const retired = this.db.query<{ path: string }, [string, string, string, number]>(
+      const retired = this.db.query<{ path: string; seq: number; publication: string | null }, [string, string, string, number]>(
         `DELETE FROM page_snapshots
-         WHERE user_id=? AND doc=? AND page=? AND op_seq < ? RETURNING path`,
+         WHERE user_id=? AND doc=? AND page=? AND op_seq < ? RETURNING path, seq, publication`,
       ).all(user, doc, page, floor);
+      this.notePrunedPublications(user, doc, page, retired);
       for (const row of retired) this.retiredPageFiles!.push(row.path);
       return { opsDeleted, snapshotsDeleted: retired.length, floor };
     });
@@ -1526,6 +1533,56 @@ export class CloudStore {
     return { seq: this.putSnapshot(user, doc, page, bytes), merged };
   }
 
+  /** Receipt lifetime is bounded by normal checkpoint retention. If a receipt
+   * disappears the expected predecessor no longer matches, so never reapply. */
+  putSnapshotOnce<T>(user: string, doc: string, page: string, container: Uint8Array,
+    id: string, base: number, assetHash: string, liveAuthority: boolean, admit: () => T | null,
+  ): { seq: number; merged: boolean; duplicate: boolean } | { rejected: T } | { refused: "uncommitted" | "unknown" | "asset" | "authority" } {
+    const digest = sha256hex(container);
+    return withFullDurability(this.db, () => this.publishPage(user, doc, page, () => {
+      if (!this.canPlaceBrowserImage(user, doc, page)) return { refused: "unknown" };
+      const receipt = this.db.query<{ seq: number; publication: string }, [string, string, string, string]>(`
+        SELECT seq, publication FROM page_snapshots
+        WHERE user_id=? AND doc=? AND page=? AND json_extract(publication, '$[0]')=?
+      `).get(user, doc, page, id);
+      const current = this.latestSnapshotRow(user, doc, page);
+      if (receipt) {
+        const [, oldBase, oldDigest, merged, oldAssetHash] = JSON.parse(receipt.publication);
+        if (oldBase !== base || oldDigest !== digest || oldAssetHash !== assetHash || !current) return { refused: "unknown" };
+        this.readRequiredCheckpoint(current);
+        return { seq: receipt.seq, merged, duplicate: true };
+      }
+      if (!liveAuthority) return { refused: "authority" };
+      const floor = this.db.query<{ publication_floor: number }, [string, string, string]>(
+        "SELECT publication_floor FROM page_floors WHERE user_id=? AND doc=? AND page=?",
+      ).get(user, doc, page)?.publication_floor ?? 0;
+      // An accepted write must allocate a sequence greater than its base.
+      // Without an intervening pruned receipt, absence proves non-acceptance.
+      if (floor > base || (current?.seq ?? 0) < base) return { refused: "unknown" };
+      if ((current?.seq ?? 0) !== base) return { refused: "uncommitted" };
+      const rejected = admit();
+      if (rejected !== null) return { rejected };
+      // This path is for real browser checkpoints, not the legacy opaque PUT.
+      const snapshot = RmDocument.parse(decodeSnapshot(container).rm);
+      const placement = [...snapshot.tree().walk()].find(([, item]) => item.kind === "image" &&
+        (item.filename === `${id}.png` || item.filename === `${id}.jpg`));
+      const item = placement?.[1];
+      if (item?.kind !== "image" || !item.filename) return { refused: "asset" };
+      const asset = this.getAsset(user, doc, page, item.filename);
+      if (!asset || sha256hex(asset) !== assetHash) return { refused: "asset" };
+      const result = this.putSnapshotMerged(user, doc, page, container);
+      this.recordOpChange(user, doc, page, "web");
+      const saved = this.latestSnapshotRow(user, doc, page);
+      if (saved?.seq !== result.seq) throw new Error("Prepared checkpoint is not the current head");
+      const path = this.existingSnapshotPath(saved.path);
+      if (!path) throw new Error("Prepared checkpoint file is missing");
+      this.syncPath(path);
+      this.syncPath(dirname(path));
+      this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged, assetHash]), result.seq]);
+      return { ...result, duplicate: false };
+    }));
+  }
+
   /**
    * Blob->snapshot migration (the "5d" step), done LAZILY: a page written under
    * the legacy blob-CAS regime has content in `pages`/`overlays` but no
@@ -1567,6 +1624,12 @@ export class CloudStore {
       ? JSON.parse(overlayJson)
       : { shapes: [] };
     this.putSnapshot(user, doc, page, encodeSnapshot(bytes, overlay), false, 0);
+  }
+
+  canPlaceBrowserImage(user: string, doc: string, page: string): boolean {
+    if (this.isAccountFenced(user)) return false;
+    const list = JSON.parse(this.visibleDocuments(user)) as { documents?: { id: string; deleted?: boolean; parent?: string; pages?: { id: string }[] }[] };
+    return list.documents?.some(d => d.id === doc && !d.deleted && d.parent !== "trash" && d.pages?.some(p => p.id === page)) ?? false;
   }
 
   putAsset(
@@ -2548,28 +2611,42 @@ export class CloudStore {
     // [floor, next checkpoint) after retention deleted their replay range, so
     // pruning it would silently break mid-window stateAt. It becomes prunable
     // again once a later truncation raises the floor past it.
-    const stale = this.db
-      .query<
-        { seq: number; path: string },
-        [string, string, string, string, string, string, number]
-      >(
-        `SELECT seq, path FROM page_snapshots
-                 WHERE user_id=? AND doc=? AND page=? AND revert=0
-                   AND op_seq <> COALESCE(
-                     (SELECT floor_seq FROM page_floors WHERE user_id=? AND doc=? AND page=?), -1)
-                 ORDER BY seq DESC LIMIT -1 OFFSET ?`,
-      )
-      .all(user, doc, page, user, doc, page, SNAPSHOT_KEEP);
-    if (stale.length > 0) {
-      this.db.run(
-        `DELETE FROM page_snapshots WHERE seq IN (${stale.map(() => "?").join(",")})`,
-        stale.map((o) => o.seq),
-      );
-    }
+    const stale = this.db.transaction(() => {
+      const rows = this.db
+        .query<
+          { seq: number; path: string; publication: string | null },
+          [string, string, string, string, string, string, number]
+        >(
+          `SELECT seq, path, publication FROM page_snapshots
+                   WHERE user_id=? AND doc=? AND page=? AND revert=0
+                     AND op_seq <> COALESCE(
+                       (SELECT NULLIF(floor_seq, 0) FROM page_floors WHERE user_id=? AND doc=? AND page=?), -1)
+                   ORDER BY seq DESC LIMIT -1 OFFSET ?`,
+        )
+        .all(user, doc, page, user, doc, page, SNAPSHOT_KEEP);
+      if (rows.length > 0) {
+        this.db.run(
+          `DELETE FROM page_snapshots WHERE seq IN (${rows.map(() => "?").join(",")})`,
+          rows.map((o) => o.seq),
+        );
+      }
+      this.notePrunedPublications(user, doc, page, rows);
+      return rows;
+    }).immediate();
     for (const old of stale) {
       if (this.retiredPageFiles) this.retiredPageFiles.push(old.path);
       else this.removeSnapshotFile(old.path);
     }
+  }
+
+  private notePrunedPublications(user: string, doc: string, page: string,
+    rows: { seq: number; publication: string | null }[],
+  ): void {
+    const highest = rows.reduce((seq, row) => row.publication ? Math.max(seq, row.seq) : seq, 0);
+    if (!highest) return;
+    this.db.run(`INSERT INTO page_floors(user_id, doc, page, floor_seq, publication_floor) VALUES (?,?,?,0,?)
+      ON CONFLICT(user_id,doc,page) DO UPDATE SET publication_floor=MAX(publication_floor,excluded.publication_floor)`,
+    [user, doc, page, highest]);
   }
 
   /** Write snapshot bytes to disk and INSERT the row pinned at `opSeq`;
