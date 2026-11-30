@@ -54,6 +54,71 @@ export function recordDeletion(path: string, deployment: string, user: string) {
   } finally { ledger.close(); }
 }
 
+type DeletionIntent = { seq: number; user_id: string };
+
+function externalLedgerPath(path: string): string {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error("An existing external ledger is required");
+  }
+  return realpathSync(path);
+}
+
+export function readDeletionIntents(path: string, deployment: string, minimumGeneration: number): DeletionIntent[] {
+  if (!deployment || !Number.isSafeInteger(minimumGeneration) || minimumGeneration < 0) {
+    throw new Error("Deployment identity and a trusted generation are required");
+  }
+  const ledger = new Database(externalLedgerPath(path), { readonly: true });
+  try {
+    return ledger.transaction(() => {
+      if (ledger.query<{ id: string }, []>("SELECT id FROM installation").get()?.id !== deployment) {
+        throw new Error("Wrong ledger identity");
+      }
+      const items = ledger.query<DeletionIntent, []>(
+        "SELECT seq,user_id FROM deletion_intents ORDER BY seq",
+      ).all();
+      if (items.length < minimumGeneration || items.some(({ seq, user_id }, i) => seq !== i + 1 || !user_id)) {
+        throw new Error("Ledger is stale or malformed");
+      }
+      return items;
+    })();
+  } finally { ledger.close(); }
+}
+
+function replayDeletionFences(db: Database, intents: DeletionIntent[]): void {
+  const approved = new Set(intents.map(row => row.user_id));
+  const fenced = db.query<{ user_id: string }, []>("SELECT user_id FROM account_purge_fences").all();
+  if (fenced.some(({ user_id }) => !approved.has(user_id))) {
+    throw new Error("Stored deletion fence is absent from the external ledger");
+  }
+  const already = new Set(fenced.map(row => row.user_id));
+  for (const { user_id } of intents) {
+    if (!already.has(user_id)) stageAccountPurge(db, user_id);
+  }
+}
+
+/** Tagged deployments require an independent current ledger even when no
+ * deletion handler is exposed. Never enroll or provision a ledger at boot. */
+export function guardDeletionLedgerStartup(db: Database, dbPath: string, filesDir: string, env: NodeJS.ProcessEnv): void {
+  const tagged = db.query<{ value: string }, [string]>(
+    "SELECT value FROM config WHERE key=?",
+  ).get(RESTORE_LEDGER_KEY)?.value;
+  const path = env.WEFT_DELETION_LEDGER_PATH, deployment = env.WEFT_DELETION_DEPLOYMENT;
+  const generation = env.WEFT_DELETION_MIN_GENERATION;
+  if (!tagged && !path && !deployment && generation === undefined) return;
+  if (!tagged || tagged !== deployment || !path || generation === undefined ||
+      !/^(0|[1-9][0-9]*)$/.test(generation) || dbPath === ":memory:") {
+    throw new Error("Tagged relay requires its configured external deletion ledger and trusted generation");
+  }
+  const ledgerPath = externalLedgerPath(path);
+  const primary = realpathSync(dbPath);
+  const backups = env.WEFT_BACKUP_DIR;
+  if (ledgerPath === primary || inside(ledgerPath, realpathSync(filesDir)) ||
+      (backups && inside(ledgerPath, existsSync(backups) ? realpathSync(backups) : resolve(backups)))) {
+    throw new Error("Ledger must be outside relay data and backups");
+  }
+  replayDeletionFences(db, readDeletionIntents(ledgerPath, deployment, Number(generation)));
+}
+
 /** Caller must quiesce the previous primary and independently supply the latest trusted generation. */
 /**
  * Unwired. Do not start a listener until this offline step succeeds. A
@@ -79,31 +144,18 @@ export function restoreWithLedger(options: {
   if (inside(finalDir, archive) || inside(archive, finalDir)) {
     throw new Error("Restore destination cannot overlap the source archive");
   }
-  if (!lstatSync(options.ledger, { throwIfNoEntry: false })?.isFile()) throw new Error("An existing external ledger is required");
-  const ledgerPath = realpathSync(options.ledger);
+  const ledgerPath = externalLedgerPath(options.ledger);
   if (inside(ledgerPath, archive) || inside(ledgerPath, finalDir)) throw new Error("Ledger must be outside the restore image");
 
   // Cooperating restore commands cannot race to publish the same destination.
   const claim = join(parent, ".weft-restore-lock-" + basename(finalDir));
   mkdirSync(claim, { mode: 0o700 });
   let staging: string | undefined;
-  let ledger: Database | undefined;
   try {
     staging = mkdtempSync(join(parent, ".weft-restore-"));
     const path = join(staging, "relay.db");
     // External ledger reads are one SQLite snapshot. No live primary should exist during restore.
-    const external = new Database(ledgerPath, { readonly: true });
-    ledger = external;
-    const intents = external.transaction(() => {
-      if (external.query<{ id: string }, string[]>("SELECT id FROM installation").get()?.id !== deployment) {
-        throw new Error("Wrong ledger identity");
-      }
-      const items = external.query<{ seq: number; user_id: string }, []>("SELECT seq,user_id FROM deletion_intents ORDER BY seq").all();
-      if (items.length < minimumGeneration || items.some(({ seq, user_id }, i) => seq !== i + 1 || !user_id)) {
-        throw new Error("Ledger is stale or malformed");
-      }
-      return items;
-    })();
+    const intents = readDeletionIntents(ledgerPath, deployment, minimumGeneration);
     const archiveDb = join(archive, "weft.db"), files = join(archive, "files");
     checkTree(archiveDb);
     checkTree(files);
@@ -119,12 +171,8 @@ export function restoreWithLedger(options: {
         throw new Error("Wrong archive identity");
       }
       initAccountPurge(db);
-      const approved = new Set(intents.map(row => row.user_id));
-      for (const { user_id } of db.query<{ user_id: string }, []>("SELECT user_id FROM account_purge_fences").all()) {
-        if (!approved.has(user_id)) throw new Error("Archive fence is absent from the external ledger");
-      }
+      replayDeletionFences(db, intents);
       for (const { user_id } of intents) {
-        stageAccountPurge(db, user_id);
         for (;;) {
           const { removed, remaining } = drainAccountPurge(db, path + "-files", user_id);
           if (!remaining) break;
@@ -154,7 +202,6 @@ export function restoreWithLedger(options: {
     }
     return join(finalDir, "relay.db");
   } finally {
-    ledger?.close();
     if (staging) rmSync(staging, { recursive: true, force: true });
     rmSync(claim, { recursive: true, force: true });
   }
