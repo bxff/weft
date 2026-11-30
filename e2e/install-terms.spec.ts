@@ -42,9 +42,13 @@ test('a new signed-in hosted account can generate a pairing token after agreeing
     expect(await generate.evaluate((button) => {
         const warning = Array.from(document.querySelectorAll('span'))
             .find((span) => span.textContent === 'This factory-resets the device.')
-        return !!warning && !!(button.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING)
+        const instructions = warning?.parentElement?.textContent ?? ''
+        const stop = instructions.indexOf("Don't turn it on until your setup command is ready and you've verified a backup.")
+        const path = instructions.indexOf('Settings › General › Paper Tablet › Software › Advanced')
+        return !!warning && !!(button.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+            stop >= 0 && path > stop
     })).toBe(true)
-    await expect(page.getByText("Don't turn it on until your setup command is ready.", { exact: false })).toBeVisible()
+    await expect(page.getByText("Don't turn it on until your setup command is ready and you've verified a backup.", { exact: false })).toBeVisible()
     expect(requests).toBe(0)
     await expect(page.getByRole('link', { name: 'Read the Hosted Terms' })).toHaveAttribute('href', '/terms')
     await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
@@ -86,7 +90,7 @@ test('a signed-out self-hosted install returns to setup after password login', a
         await expect(ready).toBeEnabled()
         await ready.click()
         await expect(page.getByRole('button', { name: 'Copy' })).toBeEnabled()
-        await expect(page.getByText('Command ready, not yet installed.', { exact: false })).toBeVisible()
+        await expect(page.getByText('Command ready.', { exact: false })).toBeVisible()
     } finally {
         relay.stop()
     }

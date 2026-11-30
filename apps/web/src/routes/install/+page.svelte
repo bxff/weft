@@ -176,23 +176,26 @@
             {#if mintError}<p role="alert" class="my-2 text-[13px]" style="color: var(--red)">{mintError}</p>{/if}
         {:else}
             <p class="my-2 text-[12px]" style="color: var(--gray-6)">
-                Command ready, not yet installed. Back up your notebooks before going on to developer mode.
+                Command ready. Back up your notebooks before enabling developer mode on Paper Pro.
             </p>
         {/if}
 
         <p class="my-4">
             <span style="color: var(--gray-f)">2. Back up and enable developer mode on Paper Pro.</span>
-            The Paper Pro gates SSH behind developer mode. On the tablet, open
-            <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span> and turn on
-            developer mode. <span style="color: var(--red)">This factory-resets the device.</span>
-            Don't turn it on until your setup command is ready. Before turning it on, open your important notebooks in the reMarkable desktop or
-            mobile app and check that your latest changes are there. If anything is missing,
+            The Paper Pro gates SSH behind developer mode.
+            <span style="color: var(--red)">This factory-resets the device.</span>
+            Don't turn it on until your setup command is ready and you've verified a backup.
+            Open your important notebooks in the reMarkable desktop or mobile app and check
+            that your latest changes are there. If anything is missing,
             <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files" class="wf-link" target="_blank" rel="noreferrer">export it</a>
             and open the copy on another device before resetting. PDF, PNG, and SVG exports preserve
             how pages look, not the original editable notebook. If you need to keep editing it,
             don't reset until you've verified an editable copy elsewhere.
             <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription" class="wf-link" target="_blank" rel="noreferrer">Without Connect</a>,
             notebooks that haven't been opened and synced within 50 days may only be on the tablet.
+            Once you're ready, open
+            <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
+            on the tablet and turn on developer mode.
             <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
         </p>
 

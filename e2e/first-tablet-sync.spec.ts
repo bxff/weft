@@ -16,7 +16,7 @@ test('install, tablet contact, empty list, and arriving notebook are distinct', 
     const pairing = page.waitForResponse((r) => r.url().endsWith('/api/pair'))
     await page.getByRole('button', { name: 'Generate my token' }).click()
     const { token } = await (await pairing).json()
-    await expect(page.getByText('Command ready, not yet installed.')).toBeVisible()
+    await expect(page.getByText('Command ready.', { exact: false })).toBeVisible()
 
     await page.getByRole('link', { name: 'Check your library' }).click()
     await expect(page.getByRole('heading', { name: 'Waiting for your tablet' })).toBeVisible()
@@ -72,6 +72,6 @@ for (const status of [503, 507]) {
         await page.getByRole('button', { name: 'Generate my token' }).click()
         await expect(page.getByRole('alert')).toContainText('This Weft server is at capacity.')
         await expect(page.getByRole('button', { name: 'Copy' })).toBeDisabled()
-        await expect(page.getByText('Command ready, not yet installed.', { exact: false })).toHaveCount(0)
+        await expect(page.getByText('Command ready.', { exact: false })).toHaveCount(0)
     })
 }
