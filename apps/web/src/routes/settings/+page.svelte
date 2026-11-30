@@ -232,6 +232,7 @@
             async function request<T>(path: string): Promise<T> {
                 const response = await fetch(relay + path, {
                     headers,
+                    cache: 'no-store',
                     signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
                 })
                 if (!response.ok) throw new Error(`Sync settings request failed (${response.status})`)
@@ -368,12 +369,20 @@
             </p>
             <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
                 Uncheck an item to exclude it from sync. Excluding a folder covers its contents.
-                Copies already on the server aren't removed. The sizes below include edit history.
+                Unchecking doesn't remove existing server copies. Sizes include edit history.
             </p>
-            {#if syncLoad === 'ready' && availableSources && selectedPdfs.length}
-                <p class="mt-2 text-[13px]" style="color: var(--gray-b)" data-testid="pdf-availability-summary">
-                    {availablePdfs} of {selectedPdfs.length} selected PDFs available on the web
-                </p>
+            {#if syncLoad !== 'error'}
+                <div class="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[13px]">
+                    {#if syncLoad === 'ready' && availableSources && selectedPdfs.length}
+                        <p style="color: var(--gray-b)" data-testid="pdf-availability-summary">
+                            {availablePdfs} of {selectedPdfs.length} selected PDFs available on the web
+                        </p>
+                    {/if}
+                    <button class="wf-link cursor-pointer disabled:opacity-50" type="button"
+                        disabled={syncLoad === 'loading' || exclusionsBusy} onclick={() => syncLoadAttempt++}>
+                        {syncLoad === 'loading' ? 'Checking…' : 'Check again'}
+                    </button>
+                </div>
             {/if}
             {#snippet syncNode(items: typeof allDocs, depth: number)}
                 {#each items as d (d.id)}

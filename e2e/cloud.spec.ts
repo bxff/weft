@@ -192,6 +192,11 @@ test('settings: show actual PDF and EPUB availability separately from exclusion'
     await storage.getByTestId('sync-toggle-folder').click()
     await expect(storage.getByTestId('source-exclusion-inside')).toHaveText('Excluded by folder')
     await expect(storage.getByTestId('pdf-availability-summary')).toHaveText('1 of 2 selected PDFs available on the web')
+
+    expect((await put('/api/documents/missing/file', new Uint8Array([1, 2, 3]))).ok).toBeTruthy()
+    await storage.getByRole('button', { name: 'Check again' }).click()
+    await expect(storage.getByTestId('residency-chip-missing')).toHaveText('PDF available')
+    await expect(storage.getByTestId('pdf-availability-summary')).toHaveText('2 of 2 selected PDFs available on the web')
 })
 
 test('settings: a failed sync toggle stays unchanged and can be retried', async ({ page }) => {
