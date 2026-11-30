@@ -1123,7 +1123,7 @@ export class CloudStore {
   /** Materialize the current .rm for the daemon's GET /rm from the latest
    *  snapshot + the ops after it. Revision is an op-head marker (ops commute,
    *  so the daemon's CAS base is advisory, not enforced — see applyDevicePut). */
-  reconstructDevicePage(user: string, doc: string, page: string, requireAvailable = false): CloudPage {
+  reconstructDevicePage(user: string, doc: string, page: string): CloudPage {
     let missingCheckpoint = 0;
     const replaced = (seq: number): boolean => {
       const firstRetained = this.db.query<{ seq: number }, [string, string, string, number]>(
@@ -1137,15 +1137,12 @@ export class CloudStore {
       if (retry && !replaced(retry.seq)) throw retry.error;
       const head = this.latestOpSeq(user, doc, page);
       let checkpoint: Uint8Array | null = null;
-      if (snap && requireAvailable) {
-        checkpoint = this.readRequiredCheckpoint(snap);
-      } else if (snap) {
-        const path = this.storedBlobPath(snap.path, "snapshots");
-        if (!path) throw new Error("Invalid tablet checkpoint path");
+      if (snap) {
         try {
-          checkpoint = new Uint8Array(readFileSync(path));
+          checkpoint = this.readRequiredCheckpoint(snap);
         } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          const cause = error instanceof CheckpointUnavailableError ? error.cause : undefined;
+          if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
             missingCheckpoint = snap.seq;
           }
           throw error;
@@ -1478,7 +1475,7 @@ export class CloudStore {
     try {
       // Validate the committed storage basis before attempting the optional
       // format merge: an opaque incoming container must not hide storage loss.
-      const prev = this.reconstructDevicePage(user, doc, page, true).bytes;
+      const prev = this.reconstructDevicePage(user, doc, page).bytes;
       const snap = decodeSnapshot(container);
       // web publishers keep explicit tombstones for every deletion, so an
       // absent item can only mean "never seen" — always re-add ("never").
@@ -1495,7 +1492,7 @@ export class CloudStore {
       // publisher merely lacks (no tombstone) survives; a real deletion (a
       // newer tombstone) still wins — the same rule the client uses on adoption.
       const mergedOverlay = mergeOverlayDocuments(
-        this.overlayAtHead(user, doc, page, true),
+        this.overlayAtHead(user, doc, page),
         snap.overlay,
       );
       bytes = encodeSnapshot(mergedRm, mergedOverlay);
@@ -2622,7 +2619,6 @@ export class CloudStore {
       );
       try {
         writeFileSync(path, bytes);
-        const recovery = this.db.query("SELECT 1 FROM recovery_imports WHERE user_id=?").get(user);
         const seq = this.db
           .query(
             "INSERT INTO page_snapshots (user_id, doc, page, path, size, ts, op_seq, revert, sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2636,7 +2632,7 @@ export class CloudStore {
             Date.now(),
             opSeq,
             revert ? 1 : 0,
-            recovery ? sha256hex(bytes) : null,
+            sha256hex(bytes),
           ).lastInsertRowid as number;
         this.stagedPageFiles?.push(path);
         return seq;
@@ -2829,8 +2825,8 @@ export class CloudStore {
 
   private readRequiredCheckpoint(row: { path: string; size: number; sha256: string | null }): Uint8Array {
     try {
-      const path = this.existingSnapshotPath(row.path);
-      if (!path) throw new Error("missing checkpoint file");
+      const path = this.storedBlobPath(row.path, "snapshots");
+      if (!path) throw new Error("invalid checkpoint path");
       const bytes = new Uint8Array(readFileSync(path));
       if (bytes.length !== row.size || (row.sha256 && sha256hex(bytes) !== row.sha256)) {
         throw new Error("checkpoint integrity mismatch");
@@ -2892,8 +2888,8 @@ export class CloudStore {
    *  needs the snapshot's overlay + the object ops after it, and stateAt's
    *  reconstructRm over the same range was pure throwaway work on every
    *  overlay read of a heavy page. */
-  overlayAtHead(user: string, doc: string, page: string, requireAvailable = false): OverlayDocument {
-    const snap = this.latestSnapshot(user, doc, page, requireAvailable);
+  overlayAtHead(user: string, doc: string, page: string): OverlayDocument {
+    const snap = this.latestSnapshot(user, doc, page, true);
     const base = snap ? decodeSnapshot(snap.bytes) : null;
     const overlay: OverlayDocument = base?.overlay
       ? (JSON.parse(JSON.stringify(base.overlay)) as OverlayDocument)
@@ -2988,8 +2984,8 @@ export class CloudStore {
     });
   }
 
-  /** Raw container bytes by the checkpoint's own seq, not op_seq. Bridge
-   *  callers can fall back when a file is gone; history restoration cannot. */
+  /** Read the container by its checkpoint sequence. The tablet bridge can
+   *  merge without an unavailable base. History restoration requires it. */
   getSnapshotBytes(
     user: string,
     doc: string,
@@ -3003,18 +2999,23 @@ export class CloudStore {
       )
       .get(user, doc, page, snapSeq);
     if (!row) return null;
+    let bytes: Uint8Array;
+    try {
+      bytes = this.readRequiredCheckpoint(row);
+    } catch (error) {
+      // The bridge can merge without absence-based deletions if its base is unavailable.
+      if (!verifyHistory && error instanceof CheckpointUnavailableError) return null;
+      throw error;
+    }
     if (verifyHistory) {
-      const bytes = this.readRequiredCheckpoint(row);
       try {
         const { rm } = this.decodeHistoryCheckpoint(bytes);
         RmDocument.parse(rm);
       } catch (cause) {
         throw new CheckpointUnavailableError(cause);
       }
-      return bytes;
     }
-    const path = this.existingSnapshotPath(row.path);
-    return path ? new Uint8Array(readFileSync(path)) : null;
+    return bytes;
   }
 
   /**
@@ -3488,12 +3489,14 @@ export class CloudStore {
     return publishBackup(this.db, this.filesDir, destDir);
   }
 
-  /** Keep only the most recent `keep` backups in `destDir`; delete older. */
-  pruneBackups(destDir: string, keep: number): void {
+  /** Rotate through an archive whose publication this caller confirmed. */
+  pruneBackups(destDir: string, keep: number, published: string): void {
     if (!existsSync(destDir) || keep < 0) return;
-    // names are `<ISO ts>-<seq>` -> lexicographic sort is chronological
+    // A newer archive can be visible before another publisher fsyncs the rename.
+    // Do not count it toward retention until that publisher confirms publication.
+    const through = basename(published);
     const dirs = readdirSync(destDir)
-      .filter((n) => /^\d{4}-\d{2}-\d{2}T.*-\d{6}$/.test(n))
+      .filter((n) => n <= through && /^\d{4}-\d{2}-\d{2}T.*-\d{6}$/.test(n))
       .sort();
     for (const old of dirs.slice(0, Math.max(0, dirs.length - keep))) {
       rmSync(join(destDir, old), { recursive: true, force: true });

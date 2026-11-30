@@ -374,7 +374,7 @@ export async function currentUserLabel(): Promise<string | null> {
     return devUser() || null
 }
 
-export async function signIn(): Promise<void> {
+export async function signIn(returnPath?: string): Promise<void> {
     // Self-host: no Clerk, send the user to the password login page.
     if (!clerkEnabled()) {
         window.location.href = '/login'
@@ -386,7 +386,7 @@ export async function signIn(): Promise<void> {
     // Prefer the hosted Account Portal redirect (has Google SSO, needs no
     // bundled UI components). Fall back to the modal if unavailable.
     if (clerk.redirectToSignIn) {
-        const returnUrl = window.location.href
+        const returnUrl = returnPath ? new URL(returnPath, window.location.origin).href : window.location.href
         await clerk.redirectToSignIn({ signInForceRedirectUrl: returnUrl, signUpForceRedirectUrl: returnUrl })
     } else {
         clerk.openSignIn()

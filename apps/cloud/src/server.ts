@@ -251,8 +251,8 @@ export function startCloud(
     const keep = envInt("WEFT_BACKUP_KEEP", 24);
     const run = () => {
       try {
-        store.backup(backupDir);
-        store.pruneBackups(backupDir, keep);
+        const published = store.backup(backupDir);
+        store.pruneBackups(backupDir, keep, published);
       } catch (e) {
         console.error("weft-cloud: backup failed:", e);
       }
