@@ -175,8 +175,9 @@ export class CloudStore {
   private retiredPageFiles: string[] | null = null;
   /** Directory for large blobs (document source files) kept off the DB. */
   private filesDir: string;
-  constructor(path = ":memory:") {
-    this.db = new Database(path);
+  constructor(path = ":memory:", { readOnly = false } = {}) {
+    if (readOnly && path === ":memory:") throw new Error("Export snapshot requires a file-backed database");
+    this.db = new Database(path, readOnly ? { readonly: true } : undefined);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
     // keeps the DB small and lets reads stream (HTTP Range) instead of buffering.
     // A :memory: DB (tests) gets a throwaway temp dir.
@@ -184,6 +185,7 @@ export class CloudStore {
       path === ":memory:"
         ? mkdtempSync(join(tmpdir(), "weft-files-"))
         : join(dirname(resolve(path)), `${basename(path)}-files`);
+    if (readOnly) return;
     mkdirSync(this.filesDir, { recursive: true });
     // Required for the usage counters: `files` is written INSERT OR REPLACE, and
     // SQLite fires a replaced row's AFTER DELETE trigger only with
@@ -1623,21 +1625,25 @@ export class CloudStore {
     })();
   }
 
-  *accountExportPages(user: string): Generator<{ doc: string; page: string }> {
-    // Bound export memory independently of the number of pages or old ops.
-    // Stable keys avoid moving the cursor when a page is edited or removed.
-    const tables = ["pages", "page_snapshots", "page_ops", "overlays", "assets"];
-    const statement = this.db.query<{ doc: string; page: string }, [string, string | null, string | null]>(
-      tables.map(table =>
-        `SELECT doc, page FROM ${table} WHERE user_id=?1 AND (?2 IS NULL OR (doc, page) > (?2, ?3))`,
-      ).join(" UNION ") + " ORDER BY doc, page LIMIT 128",
-    );
-    let last: { doc: string; page: string } | undefined;
-    for (;;) {
-      const batch = statement.all(user, last?.doc ?? null, last?.page ?? null);
-      yield* batch;
-      if (batch.length < 128) return;
-      last = batch.at(-1)!;
+  /** A separate read-only connection holds a stable WAL read snapshot
+   * without pinning a transaction on the relay's normal writer. */
+  openAccountExportSnapshot() {
+    const path = this.db.filename;
+    const reader = new CloudStore(path, { readOnly: true });
+    const walSize = () => statSync(path + "-wal", { throwIfNoEntry: false })?.size ?? 0;
+    try {
+      reader.db.run("BEGIN");
+      // BEGIN is deferred; this read pins the view before the first TAR byte.
+      reader.db.query("SELECT 1 FROM config LIMIT 1").get();
+      const initialSize = walSize();
+      return {
+        reader,
+        canContinue: () => walSize() - initialSize < 128 * 1024 * 1024,
+        close: () => reader.db.close(),
+      };
+    } catch (error) {
+      reader.db.close();
+      throw error;
     }
   }
 
@@ -1677,10 +1683,7 @@ export class CloudStore {
       if (this.truncationFloor(user, doc, page) > (snapshot?.op_seq ?? 0)) {
         throw new Error("Recovery checkpoint is below the retained operation floor");
       }
-      const checkpointPath = snapshot ? this.storedBlobPath(snapshot.path, "snapshots") : null;
-      if (snapshot && !checkpointPath) throw new Error("Invalid recovery checkpoint path");
-      const checkpoint = checkpointPath
-        ? decodeSnapshot(new Uint8Array(readFileSync(checkpointPath))) : null;
+      const checkpoint = snapshot ? decodeSnapshot(this.readRequiredCheckpoint(snapshot)) : null;
       const ops = this.opsInRange(user, doc, page, snapshot?.op_seq ?? 0, opSeq);
       const native = blob?.bytes ?? reconstructRm(checkpoint?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR);
       const overlay: OverlayDocument = checkpoint?.overlay ?? (legacyOverlay ? JSON.parse(legacyOverlay) : { shapes: [] });

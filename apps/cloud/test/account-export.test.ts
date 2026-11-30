@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RmDocument, crdtId, lww, uuidToBytesLE } from "@weft/rm-format";
 import { startCloud } from "../src/server";
+import { streamNotebookExport } from "../src/account-export";
 
 const owner = "user_synthetic_owner", peer = "user_synthetic_peer";
 const issuer = "https://mock.clerk.invalid";
@@ -90,8 +91,20 @@ test("hosted export is independently disabled and requires the configured provid
 test("signed owner downloads a completed, scoped archive; missing images fail closed", async () => {
   const { cloud, base, close } = relayFixture(true);
   try {
-    cloud.store.putDocuments(owner, '{"documents":[{"id":"own"}]}');
-    cloud.store.putDocuments(peer, '{"documents":[{"id":"peer"}]}');
+    cloud.store.putDocuments(owner, JSON.stringify({ documents: [
+      { id: "own", pages: [{ id: "page" }] },
+      { id: "folder", type: "folder" },
+      { id: "excluded", parent: "folder", pages: [{ id: "page" }] },
+      { id: "deleted", deleted: true, pages: [{ id: "page" }] },
+      { id: "trashed", parent: "trash", pages: [{ id: "page" }] },
+    ] }));
+    cloud.store.setSyncExclusions(owner, ["folder"]);
+    for (const id of ["excluded", "deleted", "trashed", "orphan"]) {
+      cloud.store.putFile(owner, id, Uint8Array.of(99));
+      cloud.store.putOverlay(owner, id, "page", '{"shapes":[{"id":"private"}]}');
+    }
+    cloud.store.putOverlay(owner, "own", "omitted-page", '{"shapes":[{"id":"unlisted"}]}');
+    cloud.store.putDocuments(peer, '{"documents":[{"id":"peer","pages":[{"id":"other-page"}]}]}');
     cloud.store.putFile(owner, "own", new Uint8Array([0, 17, 255]));
     cloud.store.putFile(peer, "peer", new Uint8Array([1, 23, 35]));
     const native = RmDocument.empty("aaaaaaaa-0000-4000-a000-000000000001").serialize();
@@ -135,7 +148,7 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
     expect(download.headers.get("Cache-Control")).toBe("private, no-store");
     expect(download.headers.get("Content-Disposition")).toContain("weft-notebooks.tar");
     const files = tarEntries(new Uint8Array(await download.arrayBuffer()));
-    expect(JSON.parse(files.get("documents.json")!.toString())).toEqual({ documents: [{ id: "own" }] });
+    expect(JSON.parse(files.get("documents.json")!.toString())).toEqual({ documents: [{ id: "own", pages: [{ id: "page" }] }] });
     expect(files.get("pages/0/native.rm")).toEqual(Buffer.from(native));
     expect(JSON.parse(files.get("pages/0/page.json")!.toString()).overlay).toEqual({ shapes: [{ type: "text" }] });
     expect(files.get("pages/0/assets/0")).toEqual(Buffer.from([7]));
@@ -160,6 +173,7 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
       vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
     }, { authorUuid: imageAuthor });
     const imageExport = () => post(jwt(imageUser));
+    cloud.store.putDocuments(imageUser, JSON.stringify({ documents: [{ id: imageDoc, pages: [{ id: imagePage }] }] }));
     cloud.store.putPage(imageUser, imageDoc, imagePage, "", withImage.serialize(), "fixture");
     const refused = await imageExport();
     expect(refused.status).toBe(409);
@@ -200,20 +214,52 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
   }
 });
 
-test("export page cursor crosses batches without duplicating entries or crossing accounts", () => {
+
+
+test("an export is a stable library snapshot across document, page, asset, and template edits", async () => {
   const { cloud, close } = relayFixture(true);
+  const chunks: Uint8Array[] = [];
+  let finished = 0;
   try {
-    const keys = Array.from({ length: 130 }, (_, i) => ({
-      doc: i < 128 ? "first" : "second",
-      page: String(i).padStart(3, "0"),
-    }));
-    for (const { doc, page } of [...keys].reverse()) {
-      cloud.store.putOverlay(owner, doc, page, '{"shapes":[]}');
-      cloud.store.putAsset(owner, doc, page, "example.png", Uint8Array.of(1));
+    const store = cloud.store;
+    const prior = { documents: [{ id: "note", name: "before", pages: [{ id: "page" }] }] };
+    const native = RmDocument.empty("aaaaaaaa-0000-4000-a000-000000000001").serialize();
+    store.putDocuments(owner, JSON.stringify(prior));
+    store.putPage(owner, "note", "page", "", native, "before");
+    store.putOverlay(owner, "note", "page", '{"shapes":[{"id":"before"}]}');
+    store.putAsset(owner, "note", "page", "example.png", Uint8Array.of(1));
+    store.putTemplate(owner, "template", "image/png", Uint8Array.of(3));
+    const reader = streamNotebookExport(store, owner, () => finished++).getReader();
+    chunks.push((await reader.read()).value!);
+    store.putDocuments(owner, JSON.stringify({ documents: [{ ...prior.documents[0], name: "after" }] }));
+    store.putOverlay(owner, "note", "page", '{"shapes":[{"id":"after"}]}');
+    store.putAsset(owner, "note", "page", "example.png", Uint8Array.of(2));
+    store.putTemplate(owner, "template", "image/svg+xml", Uint8Array.of(4));
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      chunks.push(part.value);
     }
-    cloud.store.putOverlay(peer, "first", "private", '{"shapes":[]}');
-    expect([...cloud.store.accountExportPages(owner)]).toEqual(keys);
-  } finally {
-    close();
-  }
+    const entries = tarEntries(Buffer.concat(chunks));
+    expect(JSON.parse(entries.get("documents.json")!.toString())).toEqual(prior);
+    expect(JSON.parse(entries.get("pages/0/page.json")!.toString()).overlay).toEqual({ shapes: [{ id: "before" }] });
+    expect(entries.get("pages/0/assets/0")).toEqual(Buffer.of(1));
+    expect(JSON.parse(entries.get("templates/0/template.json")!.toString()).mime).toBe("image/png");
+    expect(entries.get("templates/0/content")).toEqual(Buffer.of(3));
+    expect(entries.has("complete.json")).toBe(true);
+    expect(finished).toBe(1);
+  } finally { close(); }
+});
+
+test("a retired source cannot yield a completed archive of mixed revisions", async () => {
+  const { cloud, close } = relayFixture(true);
+  let finished = 0;
+  try {
+    cloud.store.putDocuments(owner, '{"documents":[{"id":"note","pages":[]}]}');
+    cloud.store.putFile(owner, "note", Uint8Array.of(1));
+    const stream = streamNotebookExport(cloud.store, owner, () => finished++);
+    cloud.store.putFile(owner, "note", Uint8Array.of(2));
+    await expect(new Response(stream).arrayBuffer()).rejects.toThrow("A source file changed");
+    expect(finished).toBe(1);
+  } finally { close(); }
 });

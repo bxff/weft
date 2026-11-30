@@ -49,10 +49,38 @@ async function* tarEntry(
   if (size % 512) yield new Uint8Array(512 - size % 512);
 }
 
+interface ExportDocument {
+  id: string;
+  parent?: string;
+  deleted?: boolean;
+  pages?: { id: string }[];
+}
+
+function visibleLibrary(store: CloudStore, user: string): ExportDocument[] {
+  const { documents } = JSON.parse(store.visibleDocuments(user)) as { documents: ExportDocument[] };
+  const parents = new Map(documents.map(doc => [doc.id, doc]));
+  return documents.filter(doc => {
+    const seen = new Set<string>();
+    let current: ExportDocument | undefined = doc;
+    while (current) {
+      if (current.deleted || current.parent === "trash" || seen.has(current.id)) return false;
+      seen.add(current.id);
+      current = current.parent ? parents.get(current.parent) : undefined;
+    }
+    return true;
+  });
+}
+
+function* libraryPages(documents: ExportDocument[]) {
+  for (const doc of documents) {
+    for (const page of doc.pages ?? []) yield { doc: doc.id, page: page.id };
+  }
+}
+
 /** Inspect one page at a time. Native bytes must be decoded to find image
  * references, but no image blobs, exports or archive bytes are kept here. */
 export async function accountExportHasMissingImages(store: CloudStore, user: string, signal: AbortSignal) {
-  for (const { doc, page } of store.accountExportPages(user)) {
+  for (const { doc, page } of libraryPages(visibleLibrary(store, user))) {
     signal.throwIfAborted();
     if (store.isAccountFenced(user)) throw new Error("Account closed during export");
     const recovery = store.readRecoveryPage(user, doc, page, null, null, { omitNative: true })?.body;
@@ -62,20 +90,26 @@ export async function accountExportHasMissingImages(store: CloudStore, user: str
   return false;
 }
 
-export function streamNotebookExport(store: CloudStore, user: string, finish: () => void): ReadableStream<Uint8Array> {
+export function streamNotebookExport(live: CloudStore, user: string, finish: () => void): ReadableStream<Uint8Array> {
+  const snapshot = live.openAccountExportSnapshot();
+  const { reader: store } = snapshot;
+  let ended = false;
   const open = () => {
-    if (store.isAccountFenced(user)) throw new Error("Account closed during export");
+    // The fence must be checked off the snapshot, where new closures are visible.
+    if (ended || live.isAccountFenced(user)) throw new Error("Account closed during export");
   };
   const json = (v: unknown) => new TextEncoder().encode(JSON.stringify(v, null, 2));
   async function* entries() {
     yield* tarEntry("about.json", json({
       format: "weft-notebooks-v1", exportedAt: new Date().toISOString(),
-      scope: "Current synced notebook content; not edit history, device-only files or login data.",
+      scope: "Visible synced library and account templates at download start. Excludes trashed, deleted, excluded, tablet-only and retained orphaned content, login data, and history.",
       integrity: "If complete.json is missing, this download is incomplete. Request a new export.",
     }), open);
-    yield* tarEntry("documents.json", json(JSON.parse(store.getDocuments(user))), open);
+    const documents = visibleLibrary(store, user);
+    const documentIds = new Set(documents.map(({ id }) => id));
+    yield* tarEntry("documents.json", json({ documents }), open);
     let i = 0;
-    for (const { doc, page } of store.accountExportPages(user)) {
+    for (const { doc, page } of libraryPages(documents)) {
       open();
       const path = "pages/" + i++;
       const recovery = store.readRecoveryPage(user, doc, page, null, null)?.body;
@@ -101,7 +135,7 @@ export function streamNotebookExport(store: CloudStore, user: string, finish: ()
         yield* tarEntry(path + "/assets/" + index, bytes, open);
       }
     }
-    for (const [i, doc] of store.residentSources(user).entries()) {
+    for (const [i, doc] of store.residentSources(user).filter(id => documentIds.has(id)).entries()) {
       open();
       const ref = store.getFileRef(user, doc);
       if (!ref) throw new Error("A source file changed during export");
@@ -116,24 +150,47 @@ export function streamNotebookExport(store: CloudStore, user: string, finish: ()
       yield* tarEntry("templates/" + i + "/template.json", json(template), open);
       yield* tarEntry("templates/" + i + "/content", bytes.bytes, open);
     }
-    yield* tarEntry("complete.json", json({ complete: true }), open);
+    const end: Uint8Array[] = [];
+    for await (const part of tarEntry("complete.json", json({ complete: true }), open)) end.push(part);
     open();
-    yield new Uint8Array(1024);
+    yield Buffer.concat([...end, Buffer.alloc(1024)]);
   }
   const generator = entries();
+  const deadline = Date.now() + 15 * 60_000;
+  let guard: ReturnType<typeof setInterval> | undefined;
+  const close = () => {
+    if (ended) return;
+    ended = true;
+    clearInterval(guard);
+    try { snapshot.close(); } finally { finish(); }
+  };
   return new ReadableStream({
+    start(controller) {
+      // A stalled client must not pin old WAL pages indefinitely, even if
+      // the HTTP layer hasn't yet canceled its response body.
+      guard = setInterval(() => {
+        try {
+          if (Date.now() < deadline && snapshot.canContinue()) return;
+        } catch { /* release the snapshot if the backing volume is unavailable */ }
+        controller.error(new Error("Export snapshot expired; request a new export"));
+        close();
+        void generator.return(undefined).catch(() => {});
+      }, 1_000);
+      guard.unref?.();
+    },
     async pull(controller) {
       try {
         const { done, value } = await generator.next();
+        if (ended) return;
         if (!done) controller.enqueue(value);
-        else { finish(); controller.close(); }
+        else { close(); controller.close(); }
       } catch (error) {
-        finish();
+        close();
         throw error;
       }
     },
     async cancel() {
-      try { await generator.return(undefined); } finally { finish(); }
+      try { await generator.return(undefined); } finally { close(); }
     },
   }, { highWaterMark: 0 });
 }

@@ -230,7 +230,7 @@ export function startCloud(
   const accountOrigin = process.env.WEFT_ACCOUNT_AUTHORIZED_ORIGIN;
   const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
   const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
-    !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin;
+    !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
   const activeExports = new Set<string>();
   // One outstanding ticket per account, consumed before its browser download.
   // Standard browser downloads cannot attach an Authorization header.
@@ -770,15 +770,22 @@ export function startCloud(
         accountExports.delete(ticket);
         if (!grant || grant.expires <= Date.now() ||
             store.isAccountFenced(grant.userId)) return json({ error: "not found" }, 404, exportHeaders);
-        if (activeExports.has(grant.userId)) return json({ error: "export already running" }, 409, exportHeaders);
+        if (activeExports.has(grant.userId) || activeExports.size >= 2) {
+          return json({ error: "export busy; please retry" }, 409, exportHeaders);
+        }
         activeExports.add(grant.userId);
-        return new Response(streamNotebookExport(store, grant.userId, () => activeExports.delete(grant.userId)), {
-          headers: {
-            ...exportHeaders, "content-type": "application/x-tar",
-            "content-disposition": 'attachment; filename="weft-notebooks.tar"',
-            "x-content-type-options": "nosniff",
-          },
-        });
+        try {
+          return new Response(streamNotebookExport(store, grant.userId, () => activeExports.delete(grant.userId)), {
+            headers: {
+              ...exportHeaders, "content-type": "application/x-tar",
+              "content-disposition": 'attachment; filename="weft-notebooks.tar"',
+              "x-content-type-options": "nosniff",
+            },
+          });
+        } catch {
+          activeExports.delete(grant.userId);
+          return json({ error: "export unavailable; please retry" }, 503, exportHeaders);
+        }
       }
 
       let auth = await authenticate(req, store, opts.testClerkJwtKey);
@@ -830,7 +837,9 @@ export function startCloud(
         if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== accountOrigin ||
             auth.clerkIssuer !== providerIssuer) return json({ error: "not found" }, 404, exportHeaders);
         if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, exportHeaders);
-        if (activeExports.has(user)) return json({ error: "export already running" }, 409, exportHeaders);
+        if (activeExports.has(user) || activeExports.size >= 2) {
+          return json({ error: "export busy; please retry" }, 409, exportHeaders);
+        }
         activeExports.add(user);
         try {
           for (const [ticket, grant] of accountExports) {

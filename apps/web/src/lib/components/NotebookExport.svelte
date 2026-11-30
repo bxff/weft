@@ -51,11 +51,11 @@
                 form.append(grant)
                 document.body.append(form)
                 try { form.submit() } finally { form.remove() }
-                status = 'Export started. If the archive does not contain complete.json, try the download again.'
+                status = 'Export started. If you cannot open the archive or it does not contain complete.json, try again.'
             } else if (response.status === 409 && result.error === 'export-missing-images') {
                 error = 'Some images are missing from synced notebooks. Sync those notebooks again, then retry.'
             } else if (response.status === 409) {
-                error = 'An export is already running. Check your downloads before trying again.'
+                error = 'The relay is busy with another export. Try again shortly.'
             } else {
                 error = 'Export could not start. Please try again.'
             }
@@ -73,7 +73,7 @@
             Download synced notebooks
         </button>
         <p class="mt-2 text-[13px]" style="color: var(--gray-7)">
-            Exports synced notebook content, editable browser shapes, and available source files. It does not include edit history or tablet-only files.
+            Exports the visible synced library, including editable browser shapes, available source files, and synced templates. It does not include excluded or trashed notebooks, edit history, or tablet-only files.
         </p>
         {#if status}<p class="mt-2 text-[13px]" role="status">{status}</p>{/if}
         {#if error}<p class="mt-2 text-[13px]" role="alert">{error}</p>{/if}
