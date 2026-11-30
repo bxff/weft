@@ -6,6 +6,7 @@
 import { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
+import { guardDeletionLedgerStartup } from "./offline-restore-ledger";
 import { drainAccountPurge, initAccountPurge, isAccountFenced, stageAccountPurge, withAccountBlobWrite } from "./account-purge";
 import {
   closeSync,
@@ -406,6 +407,15 @@ export class CloudStore {
 
   isAccountFenced(userId: string): boolean {
     return isAccountFenced(this.db, userId);
+  }
+
+  guardDeletionLedgerStartup(dbPath: string, env: NodeJS.ProcessEnv): void {
+    try {
+      guardDeletionLedgerStartup(this.db, dbPath, this.filesDir, env);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   /** Storage-only foundation; not connected to request handlers. */

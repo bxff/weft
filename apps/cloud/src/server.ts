@@ -236,7 +236,9 @@ export function startCloud(
   // Standard browser downloads cannot attach an Authorization header.
   const accountExports = new Map<string, { userId: string; expires: number }>();
   const exportHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
-  const store = new CloudStore(opts.db ?? ":memory:");
+  const dbPath = opts.db ?? ":memory:";
+  const store = new CloudStore(dbPath);
+  store.guardDeletionLedgerStartup(dbPath, process.env);
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
   // so a leaked token can't live forever.
   store.pruneStaleDeviceTokens();
