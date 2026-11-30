@@ -26,6 +26,15 @@ const DeviceStyleAttr = Extension.create({
             {
                 types: ['paragraph', 'heading'],
                 attributes: {
+                    deviceListDepthOffset: {
+                        default: null,
+                        parseHTML: (el: HTMLElement) =>
+                            parseDeviceIndent(el.getAttribute('data-device-list-depth-offset')) ?? null,
+                        renderHTML: (attrs: Record<string, unknown>) =>
+                            attrs.deviceListDepthOffset == null
+                                ? {}
+                                : { 'data-device-list-depth-offset': String(attrs.deviceListDepthOffset) },
+                    },
                     deviceIndent: {
                         default: null,
                         parseHTML: (el: HTMLElement) =>

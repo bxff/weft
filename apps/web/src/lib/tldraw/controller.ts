@@ -72,6 +72,7 @@ import {
     richTextToLines,
     styleForNodeKind,
     isNativeIndentedPlain,
+    listDepthForParagraph,
     type RichLine,
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
@@ -2069,15 +2070,21 @@ export class StudioController {
                 const old = line.deviceStyle ?? paras[i]!.style
                 const prior = paras[i]!
                 const priorKind = nodeKindForParagraph(prior)
-                const sameKind = priorKind === line.kind
-                // A native indent can render as a list while still using a plain style register.
+                const bullet = line.kind === 'bullet' || line.kind === 'bullet2'
+                const priorDepth = listDepthForParagraph(prior, priorKind)
+                const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
                 const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
                     isNativeIndentedPlain(prior.style, prior.indentLevel)
-                const write = sameKind && nativeList ? { value: prior.style } : styleForNodeKind(line.kind, old)
+                const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
+                const write = (sameStyle && nativeList) || deeperBullet
+                    ? { value: nativeList ? prior.style : 1 }
+                    : styleForNodeKind(line.kind, old)
                 const extra = write.extra ? [...write.extra] : undefined
-                const clearIndent = nativeList && line.kind === 'paragraph'
-                if (!sameKind) {
-                    styles.push([anchors[i]!, write.value, extra, clearIndent])
+                const indent = bullet && !sameStyle
+                    ? deeperBullet ? line.listDepth : null
+                    : nativeList && line.kind === 'paragraph' ? null : undefined
+                if (!sameStyle) {
+                    styles.push([anchors[i]!, write.value, extra, indent])
                 }
                 // Reconcile this paragraph's shadow anchors. Fires independent of
                 // the kind-diff above, since the device can disagree with our
@@ -2088,13 +2095,13 @@ export class StudioController {
                     // value 1 + a size extra, so a shadow already at value 1
                     // (plain) still needs the extra or it renders as plain.
                     const curExtra = cur?.extra
-                    const expected = paragraphStyleWriteExtra(curExtra, write.extra, clearIndent)
+                    const expected = paragraphStyleWriteExtra(curExtra, write.extra, indent)
                     const differs =
                         !cur ||
                         cur.value !== write.value ||
                         (curExtra?.length ?? 0) !== (expected?.length ?? 0) ||
                         (expected?.some((b, j) => b !== curExtra![j]) ?? false)
-                    if (differs) styles.push([key, write.value, extra, clearIndent])
+                    if (differs) styles.push([key, write.value, extra, indent])
                 }
             }
             if (styles.length) await this.editRootText({ styles })

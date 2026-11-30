@@ -77,7 +77,7 @@ test('edit-root-text: delete tombstones through the run-splitting path', () => {
     ).toBe('ABDE')
 })
 
-test('removing a native list clears its indent but preserves unknown style properties', () => {
+test('editing native list depth preserves unknown style properties', () => {
     const doc = RmDocument.empty(AUTHOR)
     const overlay: OverlayDocument = { shapes: [] }
     const unknown = [0x21, 99, 0x34, 42, 0, 0, 0]
@@ -92,7 +92,15 @@ test('removing a native list clears its indent but preserves unknown style prope
 
     applyOps(doc, overlay, [{
         type: 'edit-root-text',
-        styles: [['0:0', 1, undefined, true]],
+        styles: [['0:0', 1, undefined, 3]],
+    }], { authorUuid: AUTHOR })
+    expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBe(3)
+    expect(doc.rootTextBlock?.text.styles.get('0:0')?.extra)
+        .toEqual(Uint8Array.from([0x21, 3, 0x34, 3, 0, 0, 0, ...unknown]))
+
+    applyOps(doc, overlay, [{
+        type: 'edit-root-text',
+        styles: [['0:0', 1, undefined, null]],
     }], { authorUuid: AUTHOR })
     expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBeUndefined()
     expect(doc.rootTextBlock?.text.styles.get('0:0')?.extra).toEqual(Uint8Array.from(unknown))

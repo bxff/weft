@@ -79,6 +79,14 @@ export function nodeKindForParagraph(p: {
     return 'paragraph'
 }
 
+export function listDepthForParagraph(p: TextParagraph, kind = nodeKindForParagraph(p)): number | undefined {
+    if (kind === 'bullet' || kind === 'bullet2') {
+        return isNativeIndentedPlain(p.style, p.indentLevel) ? p.indentLevel : kind === 'bullet2' ? 1 : 0
+    }
+    if (kind === 'ordered' || kind === 'ordered2') return kind === 'ordered2' ? 1 : 0
+    return undefined
+}
+
 /** Back-compat shim for callers that only have a style code. */
 export function nodeKindForStyle(style: number): NodeKind {
     return nodeKindForParagraph({ style })
@@ -122,12 +130,16 @@ function spanNodes(p: TextParagraph): TextNode[] {
     return out
 }
 
-function paragraphNode(p: TextParagraph): Node {
+function paragraphNode(p: TextParagraph, listDepthOffset = 0): Node {
     const inner = spanNodes(p)
-    const indent = (p as { indentLevel?: number }).indentLevel
+    const indent = p.indentLevel
     return {
         type: 'paragraph',
-        attrs: { deviceStyle: p.style, ...(indent !== undefined ? { deviceIndent: indent } : {}) },
+        attrs: {
+            deviceStyle: p.style,
+            ...(indent !== undefined ? { deviceIndent: indent } : {}),
+            ...(listDepthOffset ? { deviceListDepthOffset: listDepthOffset } : {}),
+        },
         ...(inner.length ? { content: inner } : {}),
     }
 }
@@ -136,43 +148,35 @@ const headingLevel = { heading1: 1, heading2: 2, heading3: 3 } as const
 
 export function paragraphsToRichText(paragraphs: TextParagraph[]): TLRichText {
     const content: Node[] = []
-    // open list state: the top-level list and the item a nested list joins
     let list: Node | null = null
-    let listType: 'bulletList' | 'orderedList' | null = null
-    let lastItem: Node | null = null
-    const closeList = () => {
-        list = null
-        listType = null
-        lastItem = null
-    }
+    const parents: { depth: number; item: Node }[] = []
     for (const p of paragraphs) {
         const kind = nodeKindForParagraph(p)
-        if (kind === 'bullet' || kind === 'bullet2' || kind === 'ordered' || kind === 'ordered2') {
-            const wantType = kind.startsWith('ordered') ? 'orderedList' : 'bulletList'
-            const nested = kind === 'bullet2' || kind === 'ordered2'
-            if (!list || listType !== wantType) {
-                closeList()
-                list = { type: wantType, content: [] }
-                listType = wantType
+        const depth = listDepthForParagraph(p, kind)
+        if (depth !== undefined) {
+            const type = kind.startsWith('ordered') ? 'orderedList' : 'bulletList'
+            if (!list || list.type !== type) {
+                list = { type, content: [] }
                 content.push(list)
+                parents.length = 0
             }
-            const item: Node = { type: 'listItem', content: [paragraphNode(p)] }
-            if (nested && lastItem) {
-                let sub = (lastItem.content as Node[]).find((n) => n.type === wantType)
-                if (!sub) {
-                    sub = { type: wantType, content: [] }
-                    ;(lastItem.content as Node[]).push(sub)
-                }
-                ;(sub.content as Node[]).push(item)
-            } else {
-                // an orphan nested item stays flat; its deviceStyle attr
-                // keeps the style and the CSS keeps the deep indent
-                ;(list.content as Node[]).push(item)
-                lastItem = item
+            // Native paragraphs can jump levels without specifying a parent.
+            // Keep the missing levels as an offset, not empty list items.
+            while (parents.length && parents.at(-1)!.depth >= depth) parents.pop()
+            const parent = parents.at(-1)?.item
+            let target = list
+            if (parent) {
+                const parentContents = parent.content as Node[]
+                target = parentContents.find((n) => n.type === type) ?? { type, content: [] }
+                if (!parentContents.includes(target)) parentContents.push(target)
             }
+            const item: Node = { type: 'listItem', content: [paragraphNode(p, depth - parents.length)] }
+            target.content!.push(item)
+            parents.push({ depth, item })
             continue
         }
-        closeList()
+        list = null
+        parents.length = 0
         if (kind === 'heading1' || kind === 'heading2' || kind === 'heading3') {
             const inner = spanNodes(p)
             content.push({
@@ -203,6 +207,7 @@ export interface RichLine {
     deviceStyle: number | null
     /** device indent property (style extra 3), if the paragraph carried it. */
     indentLevel?: number
+    listDepth?: number
 }
 
 function segmentsOf(node: Node): RichSegment[] {
@@ -238,7 +243,7 @@ function deviceStyleOf(node: Node): number | null {
 export function richTextToLines(rt: TLRichText): RichLine[] {
     const doc = rt as unknown as Node
     const lines: RichLine[] = []
-    const pushBlock = (node: Node, kind: NodeKind) => {
+    const pushBlock = (node: Node, kind: NodeKind, listDepth?: number) => {
         const segments = segmentsOf(node)
         const ind = parseDeviceIndent(node.attrs?.deviceIndent)
         lines.push({
@@ -247,6 +252,7 @@ export function richTextToLines(rt: TLRichText): RichLine[] {
             segments,
             deviceStyle: deviceStyleOf(node),
             ...(ind !== undefined ? { indentLevel: ind } : {}),
+            ...(listDepth !== undefined ? { listDepth } : {}),
         })
     }
     const walkList = (listNode: Node, ordered: boolean, depth: number) => {
@@ -260,22 +266,20 @@ export function richTextToLines(rt: TLRichText): RichLine[] {
                     walkList(child, child.type === 'orderedList', depth + 1)
                     continue
                 }
-                const attr = deviceStyleOf(child)
-                const indent = parseDeviceIndent(child.attrs?.deviceIndent)
-                const kind: NodeKind =
-                    depth >= 2
-                        ? nestedKind
-                        : attr === 5 || attr === 11 ||
-                            (!ordered && isNativeIndentedPlain(attr, indent) && indent > 0)
-                          ? nestedKind
-                          : flatKind
-                pushBlock(child, kind)
+                const style = deviceStyleOf(child)
+                // Format conversion chooses the new list kind, not the old orphan layout.
+                const offset = ordered === (style === 10 || style === 11)
+                    ? parseDeviceIndent(child.attrs?.deviceListDepthOffset) ?? 0
+                    : 0
+                const listDepth = depth + offset
+                pushBlock(child, listDepth > 0 ? nestedKind : flatKind, listDepth)
                 pushedOwn = true
             }
             if (!pushedOwn && !(item.content ?? []).length) {
                 lines.push({
                     text: '',
-                    kind: depth >= 2 ? nestedKind : flatKind,
+                    kind: depth > 0 ? nestedKind : flatKind,
+                    listDepth: depth,
                     segments: [],
                     deviceStyle: null,
                 })
@@ -284,7 +288,7 @@ export function richTextToLines(rt: TLRichText): RichLine[] {
     }
     for (const node of (doc.content ?? []) as Node[]) {
         if (node.type === 'bulletList' || node.type === 'orderedList') {
-            walkList(node, node.type === 'orderedList', 1)
+            walkList(node, node.type === 'orderedList', 0)
         } else if (node.type === 'heading') {
             const level = (node.attrs?.level as number) ?? 1
             pushBlock(node, level === 2 ? 'heading2' : level === 3 ? 'heading3' : 'heading1')

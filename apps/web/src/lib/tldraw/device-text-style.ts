@@ -122,12 +122,18 @@ ${SCOPE} .tl-rich-text ul ul > li::before {
     content: '\\25E6';
     left: ${px(bullet2.marker!.xInk - bullet.indentInk)};
 }
+${SCOPE} .tl-rich-text ul ul ul > li::before {
+    content: '-';
+}
+${SCOPE} .tl-rich-text ul ul ul ul > li::before {
+    content: '\\2022';
+}
 /* an orphan bullet2 (no parent bullet) stays a flat li; the attr keeps its
    deep indent + hollow marker */
-${SCOPE} .tl-rich-text li:has(> p[data-device-style='5']):not(li li) {
+${SCOPE} .tl-rich-text li:has(> p[data-device-list-depth-offset='1']:not([data-device-style='11'])):not(li li) {
     padding-left: ${px(bullet2.indentInk)};
 }
-${SCOPE} .tl-rich-text li:has(> p[data-device-style='5']):not(li li)::before {
+${SCOPE} .tl-rich-text li:has(> p[data-device-list-depth-offset='1']:not([data-device-style='11'])):not(li li)::before {
     content: '\\25E6';
     left: ${px(bullet2.marker!.xInk)};
 }
@@ -156,10 +162,10 @@ ${SCOPE} .tl-rich-text ol ol > li::before {
     content: counter(weft-ol, lower-alpha) '.';
     width: ${px(numbered2.indentInk - numbered.indentInk - 17.1)};
 }
-${SCOPE} .tl-rich-text li:has(> p[data-device-style='11']):not(li li) {
+${SCOPE} .tl-rich-text li:has(> p[data-device-list-depth-offset='1'][data-device-style='11']):not(li li) {
     padding-left: ${px(numbered2.indentInk)};
 }
-${SCOPE} .tl-rich-text li:has(> p[data-device-style='11']):not(li li)::before {
+${SCOPE} .tl-rich-text li:has(> p[data-device-list-depth-offset='1'][data-device-style='11']):not(li li)::before {
     content: counter(weft-ol, lower-alpha) '.';
     width: ${px(numbered2.indentInk - 17.1)};
 }

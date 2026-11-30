@@ -302,14 +302,14 @@ export function setParagraphStyle(
     doc: RmDocument,
     anchorId: CrdtId,
     style: number,
-    opts: { authorUuid: string; extra?: Uint8Array; clearIndent?: boolean },
+    opts: { authorUuid: string; extra?: Uint8Array; indent?: number | null },
 ): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
     const author = doc.resolveAuthor(opts.authorUuid)
     const ts = crdtId(author, doc.maxClock(author) + 1)
     const key = crdtIdKey(anchorId)
-    const extra = paragraphStyleWriteExtra(block.text.styles.get(key)?.extra, opts.extra, opts.clearIndent)
+    const extra = paragraphStyleWriteExtra(block.text.styles.get(key)?.extra, opts.extra, opts.indent)
     block.text.styles.set(key, { ...lww(ts, style), ...(extra?.length && { extra }) })
 }
 
