@@ -3,14 +3,14 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-runtime-mask-health'])('manual setup restores stock state when activation fails (%s)', failure => {
+test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
         for (const name of [
             'apps/cli/src', 'device/target/aarch64-unknown-linux-musl/release',
             'usr/bin', 'usr/lib/systemd/system/multi-user.target.wants',
-            'usr/lib/systemd/system/xochitl.service.d', 'home/root/weft',
+            'usr/lib/systemd/system/xochitl.service.d', 'home/root/weft', 'run',
         ]) mkdirSync(path(name), { recursive: true })
         const cli = path('apps/cli/src/cli.ts')
         copyFileSync(join(import.meta.dir, '../src/cli.ts'), cli)
@@ -31,9 +31,23 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'auto-succ
         }
         const runtimeMask = failure === 'auto-runtime-mask-health'
         writeFileSync(path(runtimeMask ? 'stock-mask-runtime' : upgrade ? 'stock-mask' : 'stock-active'), '')
-        if (failure === 'auto-activation-busy') mkdirSync(path('home/root/weft/setup-activation.lock'))
+        const fallbackBusy = failure === 'auto-activation-busy'
+        const flockBusy = failure === 'auto-flock-busy'
+        const staleActivation = failure === 'auto-stale-activation'
+        if (fallbackBusy) mkdirSync(path('run/weft-setup-activation.busy'))
+        if (staleActivation) {
+            mkdirSync(path('home/root/weft/setup-activation.lock'))
+            writeFileSync(path('run/weft-setup-activation.lock'), '')
+        }
+        // Restrict the fake tablet's tools so a host flock does not hide the fallback path.
+        for (const tool of ['cat', 'chmod', 'cp', 'cut', 'grep', 'head', 'ln', 'mkdir', 'mktemp', 'mv', 'rm', 'rmdir', 'sed', 'touch', 'tr']) {
+            symlinkSync(Bun.which(tool)!, path(tool))
+        }
         const mock = (name: string, script: string) =>
             writeFileSync(path(name), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+        if (flockBusy || staleActivation) {
+            mock('flock', 'test "$*" = "-n 9" && test -f /dev/fd/9 && test "$FAILURE" != auto-flock-busy')
+        }
         mock('journalctl', 'exit 0')
         mock('sleep', 'exit 0')
         mock('mount', 'exit 0')
@@ -48,7 +62,7 @@ printf 'new daemon' > "$TABLET$target"
 case "$1" in -fNM|-O) exit 0 ;; esac
 for arg do remote=$arg; done
 rewrite() {
-    sed -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g"
+    sed -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" -e "s|/run/weft-setup-activation|$TABLET/run/weft-setup-activation|g"
 }
 case "$remote" in
     "uname -m"*) echo aarch64; exit 0 ;;
@@ -87,7 +101,7 @@ case "$*" in
         case "$FAILURE" in
             auto*) sed -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" "$TABLET/home/root/weft/boot-guard.sh" | /bin/sh ;;
         esac ;;
-    "restart xochitl") test "$FAILURE" != auto-xochitl ;;
+    "restart xochitl") case "$FAILURE" in *xochitl) exit 1 ;; esac ;;
 esac
 `)
         const run = Bun.spawnSync([
@@ -95,10 +109,10 @@ esac
             ...(auto ? [] : ['--no-auto-reinstall']),
             ...(failure === 'auto-no-config-health' ? [] : ['--cloud', 'https://relay.example', '--token', 'sample']),
         ], {
-            env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '' },
+            env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '' },
         })
         const calls = existsSync(path('systemctl.log')) ? readFileSync(path('systemctl.log'), 'utf8') : ''
-        if (failure === 'success' || failure === 'auto-success') {
+        if (failure === 'success' || failure === 'auto-success' || staleActivation) {
             expect(run.exitCode).toBe(0)
             expect(existsSync(path('stock-mask'))).toBe(true)
             expect(existsSync(path('stock-active'))).toBe(false)
@@ -119,7 +133,7 @@ esac
                 expect(calls).toContain('start weft.service\n')
                 expect(calls).not.toContain('unmask rm-sync.service')
             }
-            if (failure === 'auto-xochitl') expect(calls).toContain('start xochitl.service')
+            if (failure.endsWith('xochitl')) expect(calls).toContain('start xochitl.service')
             else expect(calls).not.toContain('restart xochitl')
             if (auto) {
                 expect(readFileSync(path('home/root/weft/boot-guard.sh'), 'utf8')).toBe('original boot guard')
@@ -135,8 +149,11 @@ esac
             expect(readlinkSync(path('usr/lib/systemd/system/multi-user.target.wants/weft.service'))).toBe('/previous/weft.service')
         }
         expect(readdirSync(path('home/root/weft')).filter(name => name.startsWith('setup-stage-'))).toEqual([])
-        expect(existsSync(path('home/root/weft/setup-activation.lock'))).toBe(failure === 'auto-activation-busy')
-        if (failure === 'auto-config-stage' || failure === 'auto-activation-busy') expect(calls).toBe('')
+        expect(existsSync(path('home/root/weft/setup-activation.lock'))).toBe(staleActivation)
+        expect(existsSync(path('run/weft-setup-activation.busy'))).toBe(fallbackBusy)
+        if (failure === 'auto-config-stage' || fallbackBusy || flockBusy) expect(calls).toBe('')
+        if (fallbackBusy) expect(run.stderr.toString()).toContain('restart the tablet if setup was interrupted')
+        if (flockBusy) expect(run.stderr.toString()).toContain('another setup may be in progress')
     } finally {
         rmSync(dir, { recursive: true, force: true })
     }
