@@ -4,13 +4,13 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 /** Start a private relay for tests that switch away from the application's origin. */
-export async function startTestRelay(opts: { port?: string; db?: string; staticDir?: string } = {}) {
+export async function startTestRelay(opts: { port?: string; db?: string; staticDir?: string; sourceRoot?: string } = {}) {
     const child = spawn(
         join(homedir(), '.bun/bin/bun'),
         ['apps/cloud/src/server.ts', '--port', opts.port ?? '0', '--db', opts.db ?? ':memory:',
             ...(opts.staticDir ? ['--static-dir', opts.staticDir] : [])],
         {
-            cwd: join(import.meta.dirname, '..'),
+            cwd: opts.sourceRoot ?? join(import.meta.dirname, '..'),
             env: { ...process.env, CLOUD_DEV_USER: '1', HOST: '127.0.0.1' },
             stdio: ['ignore', 'pipe', 'inherit'],
         },

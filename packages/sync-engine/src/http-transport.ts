@@ -231,7 +231,7 @@ export class HttpTransport implements Transport {
         })
     }
 
-    async putAsset(doc: string, page: string, filename: string, bytes: Uint8Array, canSend?: () => boolean): Promise<string | void> {
+    async putAsset(doc: string, page: string, filename: string, bytes: Uint8Array, canSend?: () => boolean): Promise<void> {
         const r = await this.fetchOk(
             `/api/documents/${doc}/pages/${page}/assets/${encodeURIComponent(filename)}`,
             {
@@ -245,7 +245,19 @@ export class HttpTransport implements Transport {
         if (!r.ok) {
             throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT asset ${r.status}` })
         }
-        return /^"([a-f0-9]{64})"$/.exec(r.headers.get('etag') ?? '')?.[1]
+    }
+
+    async putPlacementAsset(doc: string, page: string, filename: string, bytes: Uint8Array,
+        authority: string, sha256: string, canSend: () => boolean): Promise<void> {
+        const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/placement-assets/${encodeURIComponent(filename)}`, {
+            method: 'PUT',
+            headers: { 'content-type': 'application/octet-stream', 'x-weft-snapshot-authority': authority,
+                'x-weft-publication-asset-sha256': sha256 },
+            body: bytes as unknown as BodyInit,
+        }, this.base, canSend)
+        if ([400, 403, 404, 409, 413, 503, 507].includes(r.status) ||
+            (r.ok && r.headers.get('etag') !== `"${sha256}"`)) throw new ImagePublicationRefused('asset')
+        if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT placement asset ${r.status}` })
     }
 
     // ----- op + snapshot channel -----

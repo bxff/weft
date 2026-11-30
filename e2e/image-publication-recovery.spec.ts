@@ -1,6 +1,6 @@
 import { cp, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { RmDocument } from '../packages/rm-format/src'
 import { inkRm } from './device-blob'
@@ -251,3 +251,97 @@ test('a refused oversized placement is held and a later image and ink still sync
         await expect.poll(n.read).toEqual({ images: 1, lines: 1 })
     } finally { await relay.stopAndWait() }
 })
+
+test('a failed browser photo transaction is not presented as a saved draft and never uploads', async ({ context, page }) => {
+    const relay = await startTestRelay({ staticDir: 'apps/web/build' })
+    try {
+        const n = await notebook(context, relay.origin)
+        await ready(page, n.here)
+        await page.evaluate(() => {
+            const disk = (window as any).__weftController.session.storage
+            disk.setPairStrict = async () => { throw new DOMException('Test aborted photo transaction', 'QuotaExceededError') }
+        })
+        const writes: string[] = []
+        page.on('request', req => {
+            if (req.method() === 'PUT' && req.url().startsWith(n.api)) writes.push(req.url())
+        })
+        await drop(page)
+        await expect(page.getByTestId('sync-status')).not.toHaveText('synced')
+        await page.getByTestId('sync-status').click()
+        await expect(page.getByTestId('sync-panel')).toContainText('This image was not saved in your browser. Keep the original')
+        await expect(page.getByTestId('sync-panel')).not.toContainText('nothing is lost')
+        await expect(page.getByTestId('held-images')).toHaveCount(0)
+        expect(writes).toEqual([])
+        expect(await n.read()).toEqual({ images: 0, lines: 0 })
+    } finally { await relay.stopAndWait() }
+})
+
+// Optional genuine release-skew run: build the deployed previous source once
+// and set WEFT_PREVIOUS_RELEASE to that checkout in this spec's environment.
+const previous = process.env.WEFT_PREVIOUS_RELEASE
+test('old browser still uploads to the new relay using its unchanged native path', async ({ context, page }) => {
+    test.skip(!previous, 'Set WEFT_PREVIOUS_RELEASE to the built previous checkout')
+    const relay = await startTestRelay({ staticDir: join(previous!, 'apps/web/build') })
+    try {
+        const n = await notebook(context, relay.origin)
+        await ready(page, n.here)
+        const writes: string[] = []
+        page.on('request', req => {
+            if (req.method() === 'PUT' && req.url().startsWith(n.api)) writes.push(req.url().slice(n.api.length))
+        })
+        await drop(page)
+        await expect.poll(async () => (await n.read()).images).toBe(1)
+        expect(writes.some(path => path.startsWith('/assets/'))).toBe(true)
+        expect(writes).toContain('/snapshot')
+        expect(writes.some(path => path.includes('-once') || path.includes('/placement-assets/'))).toBe(false)
+    } finally { await relay.stopAndWait() }
+})
+
+for (const state of ['cold open', 'open page before rollback'] as const) {
+    test(`new browser retains the photo rather than writing to a previous relay: ${state}`, async ({ context, page }) => {
+        test.skip(!previous, 'Set WEFT_PREVIOUS_RELEASE to the previous source checkout')
+        const old = { sourceRoot: previous!, staticDir: resolve('apps/web/build') }
+        const dir = await mkdtemp(join(tmpdir(), 'weft-browser-old-relay-'))
+        const db = join(dir, 'relay.sqlite')
+        let relay = await startTestRelay(state === 'cold open' ? { ...old, db } : { staticDir: old.staticDir, db })
+        try {
+            const n = await notebook(context, relay.origin)
+            await ready(page, n.here)
+            const initial = await context.request.get(`${n.api}/snapshot`, { headers: auth })
+            if (state === 'cold open') expect(initial.headers()['x-weft-snapshot-authority']).toBeUndefined()
+            else {
+                expect(initial.headers()['x-weft-snapshot-authority']).toBeTruthy()
+                // Deliberately replace the relay after the currently open client
+                // completed the authority read, but before the photo reaches it.
+                await page.route(`${n.api}/placement-assets/*`, async route => {
+                    if (reqWrites.filter(path => path.startsWith('/placement-assets/')).length === 1) {
+                        const port = relay.port
+                        await relay.stopAndWait()
+                        relay = await startTestRelay({ ...old, db, port })
+                    }
+                    return route.continue()
+                })
+            }
+            const reqWrites: string[] = []
+            page.on('request', req => {
+                if (req.method() === 'PUT' && req.url().startsWith(n.api)) reqWrites.push(req.url().slice(n.api.length))
+            })
+            await drop(page)
+            await page.getByText('1 image save needs attention').click()
+            await expect(page.getByTestId('held-image')).toContainText('Not placed')
+            await expect(page.getByTestId('sync-status')).not.toHaveText('synced')
+            const download = page.waitForEvent('download')
+            await page.getByRole('button', { name: 'Download photo' }).click()
+            expect(await readFile((await (await download).path())!)).toEqual(Buffer.from(png, 'base64'))
+            expect(await (await context.request.get(`${n.api}/assets`, { headers: auth })).json()).toEqual({ files: [] })
+            expect(await n.read()).toEqual({ images: 0, lines: 0 })
+            if (state === 'open page before rollback') expect(reqWrites.filter(path => path.startsWith('/placement-assets/'))).toHaveLength(1)
+            expect(reqWrites.filter(path => path.startsWith('/assets/') || path.startsWith('/snapshot'))).toEqual([])
+            await draw(page)
+            await expect.poll(n.read).toEqual({ images: 0, lines: 1 })
+        } finally {
+            await relay.stopAndWait()
+            await rm(dir, { recursive: true, force: true })
+        }
+    })
+}

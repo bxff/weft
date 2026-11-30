@@ -17,16 +17,19 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
     let cloud = startCloud({ port: 0, db })
     const doc = crypto.randomUUID(), page = crypto.randomUUID()
     const user = { authorization: 'Bearer dev:image-publisher' }
-    const endpoint = `/api/documents/${doc}/pages/${page}/snapshot`
+    const basePath = `/api/documents/${doc}/pages/${page}`
+    const endpoint = `${basePath}/snapshot`
     const call = (path: string, init?: RequestInit) => fetch(`http://localhost:${cloud.port}${path}`, init)
     const createPacket = async (id: string) => {
         const authorUuid = crypto.randomUUID()
         const filename = `${id}.png`
-        const uploaded = await call(`/api/documents/${doc}/pages/${page}/assets/${filename}`, {
-            method: 'PUT', headers: user, body: new Uint8Array([1, 2, 3]),
-        })
+        const original = new Uint8Array([1, 2, 3])
+        const assetHash = new Bun.CryptoHasher('sha256').update(original).digest('hex')
+        const headers = { ...user, 'x-weft-snapshot-authority': (await before()).headers.get('x-weft-snapshot-authority')!,
+            'x-weft-publication-asset-sha256': assetHash }
+        const uploaded = await call(`${basePath}/placement-assets/${filename}`, { method: 'PUT', headers, body: original })
         expect(uploaded.ok).toBe(true)
-        const assetHash = uploaded.headers.get('etag')!.slice(1, -1)
+        expect(uploaded.headers.get('etag')).toBe(`"${assetHash}"`)
         const native = RmDocument.empty(authorUuid)
         const overlay: OverlayDocument = { shapes: [] }
         applyOps(native, overlay, [{ type: 'insert-image', assetUuid: id, filename,
@@ -48,6 +51,24 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         const archive = cloud.store.backup(join(dir, 'archive'))
         const epoch = initial.headers.get('x-weft-snapshot-authority')!
         expect(epoch).toBeTruthy()
+        const probeName = `${crypto.randomUUID()}.png`
+        const probeAsset = `${basePath}/placement-assets/${probeName}`
+        const probeBytes = new Uint8Array([12, 34, 56])
+        const probeHash = new Bun.CryptoHasher('sha256').update(probeBytes).digest('hex')
+        const probeHeaders = { ...user, 'x-weft-snapshot-authority': epoch, 'x-weft-publication-asset-sha256': probeHash }
+        const probe = (headers = probeHeaders, body = probeBytes) => call(probeAsset, { method: 'PUT', headers, body })
+        expect((await probe({ ...probeHeaders, 'x-weft-snapshot-authority': crypto.randomUUID() })).status).toBe(409)
+        expect((await probe({ ...probeHeaders, authorization: 'Bearer dev:different-account' })).status).toBe(409)
+        expect((await probe(probeHeaders, new Uint8Array([13]))).status).toBe(409)
+        expect((await call(`${basePath}/assets/${probeName}`, { headers: user })).status).toBe(404)
+        expect((await probe()).status).toBe(200)
+        cloud.store.setUserQuota('image-publisher', 'created', cloud.store.usageBytes('image-publisher', 'created'))
+        expect((await probe()).status).toBe(200)
+        const competingBytes = new Uint8Array([1])
+        const otherHash = new Bun.CryptoHasher('sha256').update(competingBytes).digest('hex')
+        expect((await probe({ ...probeHeaders, 'x-weft-publication-asset-sha256': otherHash }, competingBytes)).status).toBe(409)
+        expect(new Uint8Array(await (await call(`${basePath}/assets/${probeName}`, { headers: user })).arrayBuffer())).toEqual(probeBytes)
+        cloud.store.setUserQuota('image-publisher', 'created', null)
         const id = crypto.randomUUID()
         const { packet, assetHash } = await createPacket(id)
         const exact = {
@@ -120,6 +141,7 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         cloud.stop()
         cloud = startCloud({ port: 0, db })
         expect((await before()).headers.get('x-weft-snapshot-authority')).not.toBe(epoch)
+        expect((await probe()).status).toBe(409)
         expect((await put({ ...exact, 'x-weft-publication-base': String(receipt.seq) })).status).toBe(409)
         expect((await before()).headers.get('x-snapshot-seq')).toBe(String(receipt.seq))
 

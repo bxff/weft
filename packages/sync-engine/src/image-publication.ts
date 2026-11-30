@@ -50,7 +50,7 @@ export function decodeImageIntent(record: Uint8Array): ImageIntent {
 
 function validateIntent(data: any): ImageIntent {
     if (data?.type !== 'insert-image' || !/^[a-f0-9-]{36}$/.test(data.assetUuid) ||
-        !/^[a-f0-9-]{36}$/.test(data.placementAuthority) || !/^[a-f0-9]{64}$/.test(data.placementAssetHash) || !Array.isArray(data.vertices) ||
+        (data.placementAuthority !== '' && !/^[a-f0-9-]{36}$/.test(data.placementAuthority)) || !/^[a-f0-9]{64}$/.test(data.placementAssetHash) || !Array.isArray(data.vertices) ||
         data.vertices.length !== 16 || !data.vertices.every(Number.isFinite) ||
         ![`${data.assetUuid}.png`, `${data.assetUuid}.jpg`].includes(data.filename)) {
         throw new Error('Invalid saved image placement')

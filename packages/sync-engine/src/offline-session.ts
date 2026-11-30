@@ -186,11 +186,16 @@ export class OfflineSession {
 
     async stageImagePlacement(image: ImageIntent, original: Uint8Array): Promise<void> {
         const prefix = this.imagePrefix()
-        if (!prefix || !this.storage.setPairStrict) throw new Error('Verified local image storage is required')
+        const notSaved = 'This image was not saved in your browser. Keep the original and drop it again.'
+        if (!prefix || !this.storage.setPairStrict) throw new Error(notSaved)
         const key = `${prefix}${this.opts.authorUuid}/${image.assetUuid}`
         await this.writePending(async () => {
-            await this.storage.setPairStrict!([key, encodeImageIntent(image)], [this.photoKey(key), original])
-            if (prefix !== this.imagePrefix()) throw new Error('Image kept under the original account')
+            try {
+                await this.storage.setPairStrict!([key, encodeImageIntent(image)], [this.photoKey(key), original])
+            } catch (cause) {
+                throw new Error(notSaved, { cause })
+            }
+            if (prefix !== this.imagePrefix()) throw new Error('This image is still saved in this browser under the original account')
             this.imageIntents.add(key)
         })
         this.status({ state: 'pending', ops: this.pendingCount })
@@ -249,11 +254,13 @@ export class OfflineSession {
             }
             let exact = record
             if (record[0] === 0) {
+                this.imageIntents.add(key)
                 const image = decodeImageIntent(record)
                 await this.pullOps(gen, true)
                 if (!active()) return false
                 const authority = this.snapshotAuthority
-                if (!authority || authority !== image.placementAuthority || !this.storage.setStrict) {
+                if (!authority || authority !== image.placementAuthority || !this.storage.setStrict ||
+                    !this.transport.putPlacementAsset) {
                     await hold(key, record, true)
                     return false
                 }
@@ -264,6 +271,22 @@ export class OfflineSession {
                         return false
                     }
                 }
+                const photo = await this.storage.get(this.photoKey(key))
+                if (!active()) return false
+                if (!photo) {
+                    await hold(key, record, true)
+                    return false
+                }
+                try {
+                    await this.transport.putPlacementAsset(this.docId, this.pageId, image.filename, photo,
+                        authority, image.placementAssetHash!, active)
+                } catch (error) {
+                    if (!active()) return false
+                    if (!(error instanceof ImagePublicationRefused)) throw error
+                    await hold(key, record, true)
+                    return false
+                }
+                if (!active()) return false
                 const doc = RmDocument.parse(this.baseDoc.serialize())
                 const overlay = structuredClone(this.overlay)
                 const { complete, deltas } = applyOps(doc, overlay, [image], this.opts)
@@ -761,7 +784,7 @@ export class OfflineSession {
         } catch (e) {
             if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             if (e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable') {
-                this.status({ state: 'offline', ops: this.pendingOps.length })
+                this.status({ state: 'offline', ops: this.pendingCount })
             } else {
                 this.status({ state: 'error', detail: String(e) })
                 const tag = e instanceof EngineFailure ? e.error._tag : 'Unknown'

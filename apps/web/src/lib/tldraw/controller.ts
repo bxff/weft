@@ -87,7 +87,7 @@ import {
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { parse as parseFont, type Font } from 'opentype.js'
 import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, uuidv4 } from '../transport'
-import { fetchDataUrl, seedAssetBytes } from '../authedAsset'
+import { fetchDataUrl } from '../authedAsset'
 import { getPointsFromDrawSegments } from 'tldraw'
 import { decodeRmPointData } from '@weft/rm-ink'
 import { idb as storage } from '../idb'
@@ -2428,8 +2428,7 @@ export class StudioController {
      * Dropped/pasted PNG/JPEG files become EMBEDDED images (E26): bytes go
      * to the page's asset dir on the daemon, placement into the .rm. This
      * replaces tldraw's default file handling for image files.
-     * Limitation: requires the daemon to be reachable (asset bytes are not
-     * queued offline yet); the op itself is offline-safe.
+     * The placement and original are staged together before an upload.
      */
     private registerImageDrop(): void {
         type FilesContent = {
@@ -2461,7 +2460,7 @@ export class StudioController {
                 }
             }
             const insert = async () => {
-                const placementAuthority = this.session.imagePlacementAuthority
+                const placementAuthority = this.session.imagePlacementAuthority ?? ''
                 const ext = file.type === 'image/jpeg' ? 'jpg' : 'png'
                 const assetUuid = uuidv4()
                 const filename = `${assetUuid}.${ext}`
@@ -2471,20 +2470,13 @@ export class StudioController {
                 let bytes: Uint8Array
                 try {
                     checkTarget()
-                    if (!placementAuthority) throw new Error('Update and reconnect the relay before inserting an image')
-                    bytes = new Uint8Array(await file.arrayBuffer())
+                    const buffer = await file.arrayBuffer()
+                    bytes = new Uint8Array(buffer)
+                    placementAssetHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buffer)),
+                        n => n.toString(16).padStart(2, '0')).join('')
                     const bitmap = await createImageBitmap(file)
                     ;({ width, height } = bitmap)
                     bitmap.close()
-                    checkTarget()
-                    const digest = await this.opts.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
-                    if (!digest) throw new Error('The relay did not confirm the uploaded image bytes')
-                    placementAssetHash = digest
-                    await seedAssetBytes(
-                        `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`,
-                        bytes,
-                        scope,
-                    )
                     checkTarget()
                 } catch (error) {
                     if (!this.disposed) this.opts.onStatus?.({

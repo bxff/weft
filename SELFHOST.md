@@ -309,16 +309,11 @@ to survive provider-level loss):
 Restore = stop container, copy the newest snapshot pair back into /data,
 start. Test it once before launch, not during an incident.
 
-When upgrading browser image saves, upgrade the relay before the browser. A
-new browser preserves the placement before sending it and retries the same
-bytes to a relay that accepts that exact publication. It never falls back to
-the older snapshot write route. After a relay restart it may read an existing
-receipt, but never reapply an unresolved old placement. Other edits can still
-sync. The original browser profile can download the photo for a held save after
-the relay verifies access to the page; removing the local copy does not edit the
-notebook. Check the notebook before re-adding a photo whose placement was not
-confirmed. Do not clear browser site data while investigating an unresolved save.
-Restoring files beneath a running relay is not supported.
+For durable browser image saves, upgrade the relay before the browser. See the
+[rollout and rollback notes](docs/image-publication-rollout.md). The new browser
+saves the original photo and its intended placement locally before sending
+either. If Weft cannot confirm an image save, check the notebook before
+re-adding it. Do not clear browser site data while an image save is unresolved.
 
 ### Optional tablet recovery checkpoints
 

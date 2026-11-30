@@ -1540,9 +1540,7 @@ export class CloudStore {
   ): { seq: number; merged: boolean; duplicate: boolean } | { rejected: T } | { refused: "uncommitted" | "unknown" | "asset" | "authority" } {
     const digest = sha256hex(container);
     return withFullDurability(this.db, () => this.publishPage(user, doc, page, () => {
-      if (this.isAccountFenced(user)) return { refused: "unknown" };
-      const list = JSON.parse(this.visibleDocuments(user)) as { documents?: { id: string; deleted?: boolean; parent?: string; pages?: { id: string }[] }[] };
-      if (!list.documents?.some(d => d.id === doc && !d.deleted && d.parent !== "trash" && d.pages?.some(p => p.id === page))) return { refused: "unknown" };
+      if (!this.canPlaceBrowserImage(user, doc, page)) return { refused: "unknown" };
       const receipt = this.db.query<{ seq: number; publication: string }, [string, string, string, string]>(`
         SELECT seq, publication FROM page_snapshots
         WHERE user_id=? AND doc=? AND page=? AND json_extract(publication, '$[0]')=?
@@ -1628,19 +1626,23 @@ export class CloudStore {
     this.putSnapshot(user, doc, page, encodeSnapshot(bytes, overlay), false, 0);
   }
 
+  canPlaceBrowserImage(user: string, doc: string, page: string): boolean {
+    if (this.isAccountFenced(user)) return false;
+    const list = JSON.parse(this.visibleDocuments(user)) as { documents?: { id: string; deleted?: boolean; parent?: string; pages?: { id: string }[] }[] };
+    return list.documents?.some(d => d.id === doc && !d.deleted && d.parent !== "trash" && d.pages?.some(p => p.id === page)) ?? false;
+  }
+
   putAsset(
     user: string,
     doc: string,
     page: string,
     file: string,
     bytes: Uint8Array,
-  ): string {
-    const digest = sha256hex(bytes);
+  ): void {
     this.db.run(
       "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)",
-      [user, doc, page, file, bytes, digest],
+      [user, doc, page, file, bytes, sha256hex(bytes)],
     );
-    return digest;
   }
 
   /** Existing rows may lack a hash after upgrade. Their marker changes on

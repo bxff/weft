@@ -22,12 +22,12 @@ for(const depart of ['stay','depart','failed']) test('native image '+depart,asyn
  let release!:()=>void
  const wait=new Promise<void>(r=>release=r)
  // Install interception before the editor starts its setup requests.
- await page.route('**'+base+'/assets/*',async route=>{
+ await page.route('**'+base+'/placement-assets/*',async route=>{
   if(route.request().method()!=='PUT') return route.continue()
   if(depart==='failed') {
-   commit({status:500,url:route.request().url()})
+   commit({status:413,url:route.request().url()})
    await wait
-   return route.fulfill({status:500}).catch(()=>{})
+   return route.fulfill({status:413}).catch(()=>{})
   }
   const response=await route.fetch()
   commit({status:response.status(),url:response.url()})
@@ -56,30 +56,25 @@ for(const depart of ['stay','depart','failed']) test('native image '+depart,asyn
   const accepted=await uploaded
   if(depart!=='failed') {
    expect(accepted.status).toBe(200)
-   expect((await page.request.get(accepted.url)).status()).toBe(200)
+   expect((await page.request.get(accepted.url.replace('/placement-assets/', '/assets/'))).status()).toBe(200)
   }
   await original.evaluate((c:any)=>c.setActiveLayer(c.listLayers().find((l:any)=>l.label==='Other layer').ref))
   if(depart!=='stay'){
    await page.evaluate(h=>{ const a=document.createElement('a'); a.href=h; document.body.appendChild(a); a.click() },to)
-   await expect(page.getByText('Saving your latest edits')).toBeVisible()
-   await expect(page).toHaveURL(new RegExp(from+'$'))
-   expect(await original.evaluate((c:any)=>c.disposed)).toBe(false)
+   // The photo and its target are already durable; leaving need not wait for the upload.
+   await expect(page).toHaveURL(new RegExp(to+'$'))
+   await expect.poll(() => original.evaluate((c:any)=>c.disposed)).toBe(true)
+   await expect(page.locator('.tl-image')).toHaveCount(0)
   }
  } finally { release() }
+ if(depart!=='stay') await page.goto(from)
  if(depart==='failed') {
-  await expect(page.getByText(/latest edits could not be saved/)).toBeVisible()
-  await expect(page).toHaveURL(new RegExp(from+'$'))
-  await expect(page.locator('.tl-image')).toHaveCount(0)
-  // This rejected upload is not a permanently pending edit.
-  await page.evaluate(h=>{ const a=document.createElement('a'); a.href=h; document.body.appendChild(a); a.click() },to)
-  await expect(page).toHaveURL(new RegExp(to+'$'))
+  await expect(page.getByTestId('held-images')).toContainText('image save needs attention')
+  await page.getByTestId('held-images').locator('summary').click()
+  await expect(page.getByTestId('held-image')).toContainText('Not placed')
+  await expect(page.getByRole('button', {name:'Download photo'})).toBeVisible()
   await expect(page.locator('.tl-image')).toHaveCount(0)
   return
- }
- if(depart==='depart') {
-  await expect(page).toHaveURL(new RegExp(to+'$'))
-  await expect(page.locator('.tl-image')).toHaveCount(0)
-  await page.goto(from)
  }
  await expect(page.getByTestId('sync-status')).toHaveText('synced')
  await expect.poll(async()=>{

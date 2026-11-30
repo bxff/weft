@@ -1478,6 +1478,36 @@ export function startCloud(
         return json({ files: store.listAssets(user, doc, page) });
       }
 
+      // New browsers never upload to the legacy writable route. An old
+      // relay cannot turn an unrecognized authority header into an upload.
+      const placementAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/placement-assets\/([a-f0-9-]{36}\.(?:png|jpg))$/.exec(path);
+      if (placementAsset && req.method === "PUT") {
+        const { doc, page } = pageParams(placementAsset);
+        const file = placementAsset[3]!;
+        if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+        if (req.headers.get("x-weft-snapshot-authority") !== snapshotAuthority) return json({ error: "Image placement authority changed" }, 409);
+        const excluded = excludedUpload(user, doc);
+        if (excluded) return excluded;
+        const body = await readBytes(req, 20 * 1024 * 1024);
+        if ("error" in body) return body.error;
+        if (!store.canPlaceBrowserImage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
+        const digest = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
+        if (digest !== req.headers.get("x-weft-publication-asset-sha256")) return json({ error: "Image bytes do not match" }, 409);
+        // Only the exact same asset may retry under a placement name. Check
+        // before admission: a retry cannot consume a second copy of quota.
+        const existing = store.getAsset(user, doc, page, file);
+        if (existing) {
+          const prior = new Bun.CryptoHasher("sha256").update(existing).digest("hex");
+          if (prior !== digest) return json({ error: "Image bytes do not match existing placement" }, 409);
+        } else {
+          const guard = storageGuard(user, body.bytes.length, doc);
+          if (guard) return guard;
+          store.putAsset(user, doc, page, file, body.bytes);
+          emit(user, { type: "page.asset.changed", doc, page, file });
+        }
+        return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+      }
+
       const assetMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)$/.exec(
           path,
@@ -1492,9 +1522,9 @@ export function startCloud(
           const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
           if ("error" in body) return body.error;
           { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
-          const digest = store.putAsset(user, doc, page, file, body.bytes);
+          store.putAsset(user, doc, page, file, body.bytes);
           emit(user, { type: "page.asset.changed", doc, page, file });
-          return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+          return json({ ok: true });
         }
         if (req.method === "GET") {
           const bytes = store.getAsset(user, doc, page, file);
