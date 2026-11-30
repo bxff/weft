@@ -1009,33 +1009,33 @@ test("an older write must not report a completed stroke saved while mixed work i
   });
   await drawStroke(page, 145, 140);
   await expect.poll(() => page.evaluate(() => Reflect.get(window, "penGateEntered"))).toBe(true);
-  await drawStroke(page, 225, 245);
+  // Block the controller's publication schedule before generating the next
+  // stroke or geometry, so no timer can already be running on a slow host.
   await page.evaluate(() => {
-    const e=Reflect.get(window,"__weftEditor");
-    e.createShape({ type: "geo", x: 70, y: 45, props: {geo:"rectangle", w:60, h:80} });
-    e.store._flushHistory();
-    const t=setTimeout;
-    const blocked: Array<() => void> = [];
-    window.setTimeout = ((fn:TimerHandler,delay?:number,...args:unknown[]) => {
-      if (delay === 180 && typeof fn === 'function') {
-        return t(() => blocked.push(() => fn(...args)), 0);
-      }
-      return t(fn,delay,...args);
-    }) as typeof window.setTimeout;
+    const c = Reflect.get(window, "__weftController");
+    const schedule = c.schedule;
+    let afterFirstWrite = false;
+    c.schedule = () => {
+      if (afterFirstWrite) Reflect.set(window, "mixedWorkDeferred", true);
+    };
+    Reflect.set(window, "releaseFirstWrite", () => {
+      afterFirstWrite = true;
+      Reflect.get(window, "setPenGate")();
+    });
     Reflect.set(window, "resumePenDebounce", () => {
-      window.setTimeout = t;
-      for (const fn of blocked.splice(0)) fn();
+      c.schedule = schedule;
+      c.schedule();
     });
   });
-  await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
-  await page.evaluate(async () => {
-    const c=Reflect.get(window,"__weftController");
-    const older=c.flushing;
-    Reflect.get(window,"setPenGate")();
-    await older;
-    // Let the deferred fast-path continuation recheck the mixed batch.
-    await new Promise<void>(resolve=>setTimeout(resolve,0));
+  await drawStroke(page, 225, 245);
+  await page.evaluate(() => {
+    const editor = Reflect.get(window, "__weftEditor");
+    editor.createShape({ type: "geo", x: 70, y: 45, props: { geo: "rectangle", w: 60, h: 80 } });
+    editor.store._flushHistory();
   });
+  await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
+  await page.evaluate(() => Reflect.get(window, "releaseFirstWrite")());
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "mixedWorkDeferred"))).toBe(true);
   expect((await drawState(page)).ops).toBe(1);
   expect((await drawState(page)).complete).toBe(2);
   await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
