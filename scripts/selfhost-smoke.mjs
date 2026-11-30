@@ -16,7 +16,7 @@ try {
     await context.route('**/*', async (route) => {
         const url = new URL(route.request().url())
         if (url.origin === origin) return route.continue()
-        // The SDK's best-effort license check is not needed to open the editor.
+        // The SDK's best-effort license-usage ping is not needed to open the editor.
         // Block it in CI along with everything else, but fail on unexpected requests.
         if (!(url.origin === 'https://cdn.tldraw.com' && /^\/[^/]+\/watermarks\/watermark-track\.svg$/.test(url.pathname))) {
             blocked.push(url.origin + url.pathname)
