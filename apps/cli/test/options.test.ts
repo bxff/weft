@@ -29,3 +29,15 @@ test('a missing option value fails before setup', () => {
     expect(result.stderr.toString()).toContain('Invalid installer options')
     expect(result.stdout.toString()).toBe('')
 })
+
+test.each([
+    ['a cloud URL without a token', ['--cloud', 'https://relay.example']],
+    ['a token without a cloud URL', ['--token', 'test-device-token']],
+    ['an empty cloud URL', ['--cloud=', '--token', 'test-device-token']],
+    ['an empty token', ['--cloud', 'https://relay.example', '--token=']],
+] as const)('setup rejects %s before opening SSH', (_description, options) => {
+    const result = run('--dry-run', ...options)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr.toString()).toContain('Use --cloud URL and --token TOKEN together, or omit both')
+    expect(result.stdout.toString()).toBe('')
+})

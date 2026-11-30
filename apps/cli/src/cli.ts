@@ -418,6 +418,9 @@ function setupStep(label: string, result: { ok: boolean; out: string }): void {
 // ----- commands -----
 
 async function setup(): Promise<void> {
+    if ((flags.cloud !== undefined || flags.token !== undefined) && (!CLOUD?.trim() || !TOKEN?.trim())) {
+        throw Error('Use --cloud URL and --token TOKEN together, or omit both to keep the existing configuration.')
+    }
     console.log(`Installing weft on ${HOST}${DRY ? ' (dry run)' : ''}\n`)
 
     // Probe BEFORE fetching a binary or touching the device: the arch decides
