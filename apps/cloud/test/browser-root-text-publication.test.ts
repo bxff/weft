@@ -85,14 +85,27 @@ test('root-text publication retries exactly and cannot overwrite newer native pa
         cloud.store.setUserQuota(userId, 'created', null)
         const accepted = await send()
         expect(accepted.status).toBe(200)
-        const receipt = await accepted.json()
-        expect(receipt.seq).toBeGreaterThan(peerSeq)
-        expect(await (await send()).json()).toEqual(receipt)
+        // The request was accepted but the client lost its acknowledgement.
+        await accepted.body?.cancel()
+        const textSeq = Number((await call(`${basePath}/snapshot`, { headers: user })).headers.get('x-snapshot-seq'))
+        expect(textSeq).toBeGreaterThan(peerSeq)
+
+        const newer = pageContents()
+        const secondAsset = crypto.randomUUID()
+        applyOps(newer, { shapes: [] }, [
+            { type: 'create-layer', label: 'Later layer' },
+            { type: 'insert-image', filename: `${secondAsset}.png`, assetUuid: secondAsset, vertices: geometry },
+        ], { authorUuid: peer })
+        const laterSeq = await publishLegacy(newer)
+        const replay = await send()
+        expect(replay.status).toBe(200)
+        expect(await replay.json()).toMatchObject({ seq: textSeq })
+        expect((await call(`${basePath}/snapshot`, { headers: user })).headers.get('x-snapshot-seq')).toBe(String(laterSeq))
 
         const stored = pageContents()
         expect(stored.rootTextBlock!.textItems).toEqual(rebased.rootTextBlock!.textItems)
-        expect(stored.layers().map(layer => layer.label)).toContain('Peer layer')
-        expect(stored.blocks.filter(block => block.type === 'sceneImageItem' && block.deletedLength === 0)).toHaveLength(1)
+        expect(stored.layers().map(layer => layer.label)).toEqual(expect.arrayContaining(['Peer layer', 'Later layer']))
+        expect(stored.blocks.filter(block => block.type === 'sceneImageItem' && block.deletedLength === 0)).toHaveLength(2)
         expect(linearizeRootText(stored.rootTextBlock!.text).flatMap(p => p.spans.map(span => span.text)).join('')).toBe('Saved text')
         expect((await send({ ...freshHeaders, 'x-weft-snapshot-authority': crypto.randomUUID() })).status).toBe(200)
         expect((await send({
