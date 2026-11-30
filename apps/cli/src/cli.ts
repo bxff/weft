@@ -79,7 +79,7 @@ async function daemonBinary(arch: 'aarch64' | 'armv7'): Promise<string> {
     if (!r.ok) {
         console.error(
             `\ndaemon download failed (${r.status})${r.status === 401 ? ' — bad or expired token' : ''}` +
-                `${r.status === 404 && arch === 'armv7' ? ' — the server has no armv7 release yet' : ''}`,
+                `${r.status === 404 ? ` — the relay has no readable ${arch} release; configure one or run the installer from a source checkout with a local build` : ''}`,
         )
         process.exit(1)
     }
@@ -263,18 +263,30 @@ WantedBy=multi-user.target
 
 /** Activate either setup mode in one remote operation; a failure restores the old install. */
 function activateSetup(configured: boolean, autoReinstall: boolean, stageDir: string): void {
-    const lock = `${INSTALL_DIR}/setup-activation.lock`
+    const lock = '/run/weft-setup-activation'
     const activate = `set -e
-mkdir ${lock} || { echo 'Another setup activation is in progress.' >&2; exit 1; }
-trap 'rmdir ${lock} || :' 0
+boot_lock=''
+if command -v flock >/dev/null 2>&1; then
+    # Keep the inode stable. The kernel releases the lock when the last holder exits.
+    exec 9>>${lock}.lock
+    flock -n 9 || { echo 'Could not lock setup activation; another setup may be in progress.' >&2; exit 1; }
+else
+    # On firmware without flock, a reboot clears the directory after a hard interruption.
+    mkdir ${lock}.busy || { echo 'Could not lock setup activation. Wait for the other setup, or restart the tablet if setup was interrupted.' >&2; exit 1; }
+    boot_lock=${lock}.busy
+fi
+unlock_setup() {
+    if [ -n "$boot_lock" ]; then rmdir "$boot_lock" || :; fi
+}
+trap unlock_setup 0
 stock_mask=$(systemctl is-enabled rm-sync.service 2>/dev/null) || :
 stock_active=$(systemctl is-active rm-sync.service 2>/dev/null) || :
 weft_active=$(systemctl is-active weft.service 2>/dev/null) || :
-${autoReinstall ? `xochitl_active=$(systemctl is-active xochitl.service 2>/dev/null) || :
+xochitl_active=$(systemctl is-active xochitl.service 2>/dev/null) || :
 case "$xochitl_active" in
     active|inactive|failed) ;;
     *) echo 'Could not determine a stable xochitl state.' >&2; exit 1 ;;
-esac` : ''}
+esac
 case "$stock_mask" in
     enabled|enabled-runtime|linked|linked-runtime|alias|static|indirect|disabled|generated|transient|masked|masked-runtime) ;;
     *) echo 'Could not determine stock sync unit state.' >&2; exit 1 ;;
@@ -312,7 +324,7 @@ rollback() {
     trap '' HUP INT TERM
     if [ "$result" -eq 0 ]; then
         rm -rf "$backup"
-        rmdir ${lock} || :
+        unlock_setup
         return
     fi
     set +e
@@ -334,17 +346,17 @@ rollback() {
     if [ "$weft_active" = active ] && [ "$weft_attempted" -eq 1 ]; then
         systemctl start weft.service || failed=1
     fi
-    ${autoReinstall ? `if [ "$xochitl_attempted" -eq 1 ]; then
+    if [ "$xochitl_attempted" -eq 1 ]; then
         if [ "$xochitl_active" = active ]; then systemctl start xochitl.service || failed=1
         else systemctl stop xochitl.service || failed=1
         fi
-    fi` : ''}
+    fi
     if [ "$failed" -eq 0 ]; then
         rm -rf "$backup"
     else
         echo "Setup rollback was incomplete. Backups remain at $backup" >&2
     fi
-    rmdir ${lock} || :
+    unlock_setup
     exit "$result"
 }
 trap rollback 0
@@ -406,6 +418,9 @@ function setupStep(label: string, result: { ok: boolean; out: string }): void {
 // ----- commands -----
 
 async function setup(): Promise<void> {
+    if ((flags.cloud !== undefined || flags.token !== undefined) && (!CLOUD?.trim() || !TOKEN?.trim())) {
+        throw Error('Use --cloud URL and --token TOKEN together, or omit both to keep the existing configuration.')
+    }
     console.log(`Installing weft on ${HOST}${DRY ? ' (dry run)' : ''}\n`)
 
     // Probe BEFORE fetching a binary or touching the device: the arch decides
@@ -472,7 +487,7 @@ async function setup(): Promise<void> {
           })()
     console.log(
         CLOUD
-            ? `\nDone. Your tablet now mirrors to ${CLOUD}. Open your notes at weft.page.`
+            ? `\nDone. Your tablet now mirrors to ${CLOUD}. Open your notes on the web app you paired from.`
             : keptUrl
               ? `\nDone. Redeployed and kept your existing settings (still syncing to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
               : `\nDone, but no cloud is configured yet: the tablet won't sync anywhere.\nRun 'weft setup --cloud <url> --token <chd_...>' (or use the web setup page).`,

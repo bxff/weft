@@ -54,11 +54,21 @@ services:
     environment:
       PORT: "8080"
       CLOUD_DB: /data/weft.db
-      # Secret: Clerk backend key used to verify browser session JWTs.
-      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:?set CLERK_SECRET_KEY in .env}
+      # Configure one sign-in method. The relay rejects both together.
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
+      WEFT_PASSWORD: ${WEFT_PASSWORD:-}
       # Telemetry DSN (issued by GlitchTip after first-run setup, see SELFHOST.md).
       # Optional: leave empty to disable error reporting from the cloud server.
       SENTRY_DSN: ${CLOUD_SENTRY_DSN:-}
+    command:
+      - sh
+      - -ec
+      - |
+        if [ -z "$${CLERK_SECRET_KEY}" ] && [ -z "$${WEFT_PASSWORD}" ]; then
+          echo "Set CLERK_SECRET_KEY or WEFT_PASSWORD in .env" >&2
+          exit 1
+        fi
+        exec bun src/server.ts
     volumes:
       - cloud-data:/data
 

@@ -348,7 +348,7 @@ pub(crate) fn reclaim_interrupted_page(
     let mut candidates = Vec::new();
     for (i, entry) in std::fs::read_dir(dir)?.enumerate() {
         if i >= MAX_ENTRIES {
-            return Ok(());
+            break; // Keep the verified candidates from this bounded scan.
         }
         let entry = entry?;
         let file = entry.file_name();
@@ -760,6 +760,31 @@ mod tests {
         .unwrap();
         assert!(verify_files(&page_b, &load(&page_b).unwrap()));
         assert!(verify_files(&dir, &saved));
+    }
+
+    #[test]
+    fn restart_reclaims_only_the_checked_prefix_when_directory_exceeds_entry_limit() {
+        let disk = tempfile::tempdir().unwrap();
+        let dir = disk.path().join("page");
+        let base = b"retained native";
+        commit(&dir, disk.path(), checkpoint(base, 1), base, None).unwrap();
+        for index in 0..513_u16 {
+            let bytes = index.to_le_bytes();
+            let hash = sha256_hex(&bytes);
+            std::fs::write(dir.join(format!("{hash}.asset")), bytes).unwrap();
+        }
+        let mut budget = Budget::open(disk.path()).unwrap();
+        let charged = budget.used;
+
+        reclaim_interrupted_page(&dir, disk.path(), &mut budget).unwrap();
+
+        assert!(verify_files(&dir, &load(&dir).unwrap()));
+        assert!(budget.used < charged, "the verified prefix should free space");
+        assert_eq!(budget.used, disk_bytes(disk.path()).unwrap());
+        assert!(
+            std::fs::read_dir(&dir).unwrap().count() > 2,
+            "some unchecked files should remain"
+        );
     }
 
     #[test]
