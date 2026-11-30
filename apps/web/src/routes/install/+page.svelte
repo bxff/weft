@@ -3,7 +3,8 @@
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import { connection } from '$lib/settings'
-    import { getAuthToken, currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
+    import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
+    import { authHeaders } from '$lib/authedAsset'
 
     // Browsers can't SSH: the wizard emits one command that installs the daemon
     // and connects the tablet to the account (no separate pair step).
@@ -40,13 +41,13 @@
         minting = true
         mintError = null
         try {
-            const t = await getAuthToken()
-            if (!t) throw new Error('sign in first')
+            const headers = await authHeaders(server)
+            if (!headers.authorization) throw new Error('Sign in first.')
             let r: Response
             try {
                 r = await fetch(`${server}/api/pair`, {
                     method: 'POST',
-                    headers: { authorization: `Bearer ${t}`, 'content-type': 'application/json' },
+                    headers: { ...headers, 'content-type': 'application/json' },
                     body: JSON.stringify({ label: 'tablet' }),
                 })
             } catch {
@@ -54,6 +55,12 @@
                 throw new Error(`Couldn't reach your weft server at ${server}. Is it running?`)
             }
             if (r.status === 401) throw new Error('Your session expired. Sign in again.')
+            if (r.status === 503 || r.status === 507) {
+                const failure = (await r.json().catch(() => null)) as { reason?: string } | null
+                if (failure?.reason === 'capacity') {
+                    throw new Error('This Weft server is at capacity. Try again later; nothing has been installed.')
+                }
+            }
             if (!r.ok) throw new Error(`Server error minting token (${r.status}).`)
             token = ((await r.json()) as { token: string }).token
         } catch (e) {
@@ -244,15 +251,16 @@
             </div>
         {:else}
             <p class="my-2 text-[12px]" style="color: var(--gray-6)">
-                Token filled in above. It's shown once; regenerate any time.
+                Command ready, not yet installed. Run it in your terminal. Keep the command
+                private: it contains the tablet's sync credential.
             </p>
         {/if}
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">6. You're synced.</span>
-            Your tablet now mirrors its notebooks to your weft account in the cloud. Open
-            them from <a href="/library" class="wf-link">your library</a>, in
-            any browser, from anywhere.
+            <span style="color: var(--gray-f)">6. Check your first sync.</span>
+            When the installer finishes, keep the tablet awake and connected to Wi-Fi.
+            <a href="/library?setup=1" class="wf-link">Check your library</a> for notebooks.
+            Names can appear before their pages and files finish uploading.
         </p>
 
         <p class="my-4 text-gray-7">

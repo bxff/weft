@@ -1004,6 +1004,18 @@ export function startCloud(
         return json({ ok: revoked !== null }, revoked !== null ? 200 : 404);
       }
 
+      // Read-only account-level hint for an empty library. Neither a minted
+      // credential nor recent requests prove that any files have uploaded.
+      if (path === "/api/tablet-setup" && req.method === "GET") {
+        if (auth.via === "apikey" || auth.via === "device") {
+          return json({ error: "tablet setup requires sign-in" }, 403);
+        }
+        const state = store.tabletSetupState(user);
+        const active = state === "contacted" && [...(syncHeartbeats.get(user)?.values() ?? [])]
+          .some((last) => Date.now() - last < 60_000);
+        return json({ state, active }, 200, { "cache-control": "no-store" });
+      }
+
       // Paired devices (tablet pairing tokens): list + revoke. Like key
       // management, this requires a session — a device/api-key caller
       // cannot enumerate or revoke devices (containment). Lets a user

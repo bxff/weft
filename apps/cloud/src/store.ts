@@ -3390,6 +3390,14 @@ export class CloudStore {
     return !!this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? LIMIT 1").get(userId);
   }
 
+  /** Setup visibility without reading any device credentials. */
+  tabletSetupState(userId: string): "not-started" | "waiting" | "contacted" {
+    const row = this.db.query<{ count: number; usedAt: number | null }, [string]>(
+      "SELECT COUNT(*) AS count, MAX(last_used_at) AS usedAt FROM device_tokens WHERE user_id=?",
+    ).get(userId)!;
+    return row.count === 0 ? "not-started" : row.usedAt === null ? "waiting" : "contacted";
+  }
+
   /** A user's paired devices. Returns the full token (owner-only session) so
    *  the UI can mask it but still offer copy; never rendered on screen raw. */
   listDeviceTokens(userId: string): {
