@@ -97,6 +97,8 @@ import { guardedReplicaStorage, idb as storage } from '../idb'
 import {
     clearReplicaInUse,
     primaryLockName,
+    replicaLockKey,
+    scheduleScopedReplicaSweep,
     useReplica,
     markReplicaInUse,
     noteReplicaClosed,
@@ -194,6 +196,7 @@ export class StudioController {
     private session!: OfflineSession
     private sessionOpening?: Promise<OfflineSession>
     private replicaMarkedInUse = false
+    private replicaSweepScope?: { storage: typeof storage; owner: string; current: () => boolean }
     /** PDF page size in points, reported by pdf.js once the file loads. */
     pdfPtSize: { w: number; h: number } | null = null
     private editor!: Editor
@@ -287,8 +290,7 @@ export class StudioController {
     private async electCachePrimary(): Promise<boolean> {
         const locks = (globalThis.navigator as Navigator | undefined)?.locks
         if (!locks) return true
-        const prefix = this.opts.guardedScope ? `guarded-v1/${this.opts.guardedScope}/` : ''
-        const name = primaryLockName(`${prefix}${this.opts.docId}/${this.opts.pageId}`)
+        const name = primaryLockName(replicaLockKey(this.replicaKey, this.opts.guardedScope ?? undefined))
         const immediate = await new Promise<boolean>((resolve) => {
             locks
                 .request(name, { ifAvailable: true }, (lock) => {
@@ -367,6 +369,7 @@ export class StudioController {
         if (scope === null) throw new Error('Sign in to open a guarded notebook')
         const pageStorage = scope === undefined ? storage : guardedReplicaStorage(scope)
         if (scope !== undefined) {
+            this.replicaSweepScope = { storage: pageStorage, owner: scope, current: () => guardedPageScope()?.key === scope }
             const fence = () => {
                 if (!this.guardedScopeBlocked && !this.guardedScopeCurrent()) {
                     this.guardedScopeBlocked = true
@@ -410,18 +413,17 @@ export class StudioController {
         }) ?? null
         // mark in-use synchronously so a concurrent app-start sweep can never
         // delete the replica we are about to open
-        if (scope === undefined) {
-            try {
-                await useReplica(`${this.opts.docId}/${this.opts.pageId}`, this.replicaUse.signal)
-            } catch (error) {
-                if (this.disposed) return
-                throw error
-            }
+        try {
+            await useReplica(replicaLockKey(this.replicaKey, scope), this.replicaUse.signal)
+        } catch (error) {
             if (this.disposed) return
-            markReplicaInUse(this.opts.docId, this.opts.pageId)
-            this.replicaMarkedInUse = true
-            void noteReplicaOpened(this.opts.docId, this.opts.pageId)
+            throw error
         }
+        if (this.disposed || !this.guardedScopeCurrent()) return
+        markReplicaInUse(this.opts.docId, this.opts.pageId, scope)
+        this.replicaMarkedInUse = true
+        void noteReplicaOpened(this.opts.docId, this.opts.pageId, this.replicaSweepScope)
+        if (this.replicaSweepScope) void scheduleScopedReplicaSweep(this.replicaSweepScope)
         void this.recordWebOpen()
         // per-tab author (a duplicated tab mints a fresh identity) + cache-
         // primary election
@@ -687,8 +689,8 @@ export class StudioController {
             this.pageLockRelease = null
             this.replicaUse.abort()
             if (this.replicaMarkedInUse) {
-                clearReplicaInUse(this.opts.docId, this.opts.pageId)
-                void noteReplicaClosed(this.opts.docId, this.opts.pageId)
+                clearReplicaInUse(this.opts.docId, this.opts.pageId, this.replicaSweepScope?.owner)
+                void noteReplicaClosed(this.opts.docId, this.opts.pageId, this.replicaSweepScope)
             }
         }
         const localWrites = this.session?.disposeAndDrainLocalWrites() ??

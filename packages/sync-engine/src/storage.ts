@@ -35,6 +35,8 @@ export interface KeyValueStorage {
     /** Atomically retire a confirmed request and save its authoritative checkpoint. */
     commitSave?(commit: SaveCommit): Promise<SaveResult>
     delete(key: string, ...others: string[]): Promise<void>
+    /** Delete a cache pair only after inspecting it and its pending keys atomically. */
+    discardReplica?(pagePrefix: string, mayDiscard: (pair: StoragePair) => boolean): Promise<boolean>
     keys(prefix: string): Promise<string[]>
     /** Commit both changes together. Required for orphan queue adoption. */
     setAndDelete?(key: string, value: Uint8Array, deleteKey: string): Promise<void>
@@ -75,6 +77,14 @@ export class MemoryStorage implements KeyValueStorage {
             else this.map.delete(queue.key)
         }
         return 'committed'
+    }
+    async discardReplica(pagePrefix: string, mayDiscard: (pair: StoragePair) => boolean): Promise<boolean> {
+        const base = pagePrefix + 'base', state = pagePrefix + 'state'
+        if ([...this.map.keys()].some(key => key.startsWith(pagePrefix + 'pending/'))) return false
+        if (!mayDiscard([this.map.get(base)?.slice() ?? null, this.map.get(state)?.slice() ?? null])) return false
+        this.map.delete(base)
+        this.map.delete(state)
+        return true
     }
     async delete(key: string, ...others: string[]): Promise<void> {
         this.map.delete(key)
@@ -187,6 +197,23 @@ export class IdbStorage implements KeyValueStorage {
                 } catch (error) { abortWith(error) }
             }
             return () => result
+        })
+    }
+    async discardReplica(pagePrefix: string, mayDiscard: (pair: StoragePair) => boolean): Promise<boolean> {
+        return this.transaction('readwrite', (store, abortWith) => {
+            const base = store.get(pagePrefix + 'base'), state = store.get(pagePrefix + 'state')
+            // Every key starting with pending/ sorts before pending0.
+            const pending = store.count(IDBKeyRange.bound(pagePrefix + 'pending/', pagePrefix + 'pending0', false, true))
+            let removed = false
+            pending.onsuccess = () => {
+                try {
+                    if (pending.result || !mayDiscard([this.readBytes(base.result), this.readBytes(state.result)])) return
+                    store.delete(pagePrefix + 'base')
+                    store.delete(pagePrefix + 'state')
+                    removed = true
+                } catch (error) { abortWith(error) }
+            }
+            return () => removed
         })
     }
     async delete(key: string, ...others: string[]): Promise<void> {
