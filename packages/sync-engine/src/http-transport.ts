@@ -353,10 +353,18 @@ export class HttpTransport implements Transport {
         return { seq, opSeq, revert, complete, bytes: new Uint8Array(await r.arrayBuffer()) }
     }
 
-    async putSnapshot(doc: string, page: string, bytes: Uint8Array): Promise<{ seq: number; merged?: boolean }> {
+    async putSnapshot(
+        doc: string,
+        page: string,
+        bytes: Uint8Array,
+        baseRevision?: string,
+    ): Promise<{ seq: number; merged?: boolean }> {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot`, {
             method: 'PUT',
-            headers: { 'content-type': 'application/octet-stream' },
+            headers: {
+                'content-type': 'application/octet-stream',
+                ...(baseRevision ? { 'x-base-revision': baseRevision } : {}),
+            },
             body: bytes as unknown as BodyInit,
         })
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT snapshot ${r.status}` })
