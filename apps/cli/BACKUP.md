@@ -37,6 +37,13 @@ the Weft installer.
    resetting. Importing the archives is separate from Weft's relay
    `restore-notebook` command.
 
+Without Connect, [reMarkable's 50-day window](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription)
+applies to files you've opened or used **and** successfully synced online.
+The USB file list doesn't tell you whether the cloud has a recoverable copy
+with your latest changes. If you see a **Not syncing** badge on the tablet,
+check that file first, but don't skip other files based on the badge or their
+age. Back up every document in My files that the USB interface can export.
+
 This backs up documents the stock USB interface can expose, not the device,
 the cloud account, or deleted items outside My files. Folder paths are saved
 on the computer but are not reconstructed by manually importing an archive.
