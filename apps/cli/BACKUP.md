@@ -10,25 +10,32 @@ the Weft installer.
    files you want to protect are downloaded onto the tablet first. A file can
    appear in My files without the USB server being able to export it.
 2. From a current Weft source checkout with Bun installed, run `bun install`.
-   Preview the documents and sizes the tablet reports, then choose a **new**
-   folder on your computer:
+   Choose a **new** folder on your computer and run:
 
    ```sh
-   bun apps/cli/src/cli.ts backup --dry-run
    bun apps/cli/src/cli.ts backup --output "reMarkable backup"
    ```
 
+   Before it starts, the command shows any sizes the tablet reports and how
+   much space is available on the destination drive, if it can check. Tablet sizes are not compressed archive
+   sizes, and some may be unknown. To list each size without writing anything,
+   add `--dry-run`. In an interactive terminal, press Enter for the recommended
+   backup or type `n` to skip without saving files. With noninteractive input
+   or output, `--output` starts the backup without asking. A scan or an
+   intentional skip exits normally but is **not** a backup.
+
    Leave the tablet unlocked and awake, and don't edit or move files during the
-   transfer. The scan reports on-device sizes where available, not compressed
-   archive sizes. The backup reports actual transferred bytes by document and
-   in total. The destination contains editable native `.rmdoc` archives under
+   transfer. The backup reports actual transferred bytes by document and in
+   total. The destination contains editable native `.rmdoc` archives under
    `library/`, and `manifest.json` records their original names, paths, IDs and
    any failures. `downloadComplete` covers export and archive checks only;
    it does not mean every file can be restored over stock USB.
 3. If the command reports failures, finds no files, or detects a change to the
-   library listing, **do not reset based on this run**. Existing backup folders
-   aren't overwritten; run again into a new folder after addressing the problem.
-   The USB interface may need to be toggled off and on after a stuck transfer.
+   library listing, **do not reset based on this run**. If the destination fills
+   up, already-finished archives stay in place, but the backup is incomplete.
+   Existing backup folders aren't overwritten; run again into a new folder after
+   addressing the problem. The USB interface may need to be toggled off and on
+   after a stuck transfer.
 4. Test importing an archive copy by dragging it onto the tablet's [stock USB
    browser interface](https://support.remarkable.com/s/article/Importing-and-exporting-files).
    Open it and confirm the ink/text remain editable (and annotations are intact

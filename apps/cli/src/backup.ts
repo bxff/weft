@@ -1,7 +1,7 @@
 import { createWriteStream } from 'node:fs'
-import { mkdir, open, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, open, rename, rm, statfs, writeFile } from 'node:fs/promises'
 import { get, type IncomingMessage } from 'node:http'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
 import { openPromise } from 'yauzl'
@@ -35,7 +35,11 @@ function describe(error: unknown): string {
     return error instanceof Error ? error.message : 'Unknown error'
 }
 
-function bytes(n: number): string {
+function outOfSpace(error: unknown): boolean {
+    return error instanceof Error && 'code' in error && error.code === 'ENOSPC'
+}
+
+function bytes(n: number | bigint): string {
     return `${new Intl.NumberFormat('en').format(n)} bytes`
 }
 
@@ -66,12 +70,33 @@ function safeName(name: string): string {
     return /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(cleaned) ? `_${cleaned}` : cleaned
 }
 
-function sizeLine(items: StockItem[]): string {
+function showSizes(items: StockItem[]): bigint {
     const known = items.filter((item) => item.tabletBytes !== null)
     const unknown = items.length - known.length
-    return known.length
-        ? `Reported on-device size: ${bytes(known.reduce((sum, item) => sum + item.tabletBytes!, 0))}${unknown ? ` (size unknown for ${unknown} file(s))` : ''}. Archive sizes may differ.`
-        : 'On-device sizes were not reported. Archive sizes are known after download.'
+    const total = known.reduce((sum, item) => sum + BigInt(item.tabletBytes!), 0n)
+    console.log(known.length
+        ? `Reported on-device size: ${bytes(total)}${unknown ? ` (size unknown for ${unknown} file(s))` : ''}. Archive sizes may differ.`
+        : 'On-device sizes were not reported. Archive sizes are known after download.')
+    return total
+}
+
+async function showAvailableSpace(output: string, reported: bigint): Promise<bigint | null> {
+    // The destination must be new. The parent is on the filesystem where it will be created.
+    console.log(`Backup destination: ${output}`)
+    let available: bigint
+    try {
+        const stats = await statfs(dirname(output), { bigint: true })
+        available = stats.bavail * stats.bsize
+        if (available < 0n || stats.bsize <= 0n) throw Error('Invalid filesystem stats')
+    } catch {
+        console.warn('Could not check available space on the destination drive. Check it before making the backup.')
+        return null
+    }
+    console.log(`Available on the destination drive: ${bytes(available)}.`)
+    if (available < reported) {
+        console.warn('The drive has less free space than the tablet reports. Archive sizes may differ; consider a drive with more space.')
+    }
+    return available
 }
 
 function readUsb(origin: string, path: string): Promise<IncomingMessage> {
@@ -222,8 +247,14 @@ async function exportDocument(origin: string, output: string, document: StockIte
     }
 }
 
+type BackupResult = 'scan' | 'skipped' | 'complete' | 'incomplete'
+
 /** An explicit PC command, independent from installing Weft or contacting any relay. */
-export async function backupLibrary(options: { output?: string; dryRun?: boolean }, origin = USB_ORIGIN): Promise<boolean> {
+export async function backupLibrary(options: {
+    output?: string
+    dryRun?: boolean
+    confirm?: () => Promise<boolean>
+}, origin = USB_ORIGIN): Promise<BackupResult> {
     if (!options.dryRun && !options.output) throw Error('Usage: weft backup --output NEW_FOLDER (or weft backup --dry-run)')
     if (options.output === '') throw Error('Choose a new destination folder with --output')
     console.log(CONNECT_HELP)
@@ -232,20 +263,38 @@ export async function backupLibrary(options: { output?: string; dryRun?: boolean
     const documents = items.filter((item) => item.kind === 'document')
     const folders = items.filter((item) => item.kind === 'folder')
     console.log(`Found ${documents.length} file(s) in ${folders.length} folder(s) under My files.`)
-    console.log(sizeLine(documents))
+    const reported = showSizes(documents)
     if (!documents.length) throw Error('No documents found. Nothing was backed up. Verify the tablet’s My files before resetting.')
+    const output = options.output ? resolve(options.output) : null
+    const available = output ? await showAvailableSpace(output, reported) : null
     if (options.dryRun) {
         for (const document of documents) {
             console.log(`  ${display(document.sourcePath)}: ${document.tabletBytes === null ? 'unknown size' : bytes(document.tabletBytes) + ' on tablet'}`)
         }
         console.log('Scan only: no archives downloaded. Do not reset based on this scan.')
-        return true
+        return 'scan'
     }
 
-    const output = resolve(options.output!)
+    if (available === 0n) throw Error('No free space on the destination drive. Nothing was backed up. Do not enable Developer Mode.')
+    if (options.confirm && !await options.confirm()) {
+        console.warn('Backup skipped. No files were saved. Do not enable Developer Mode without a verified backup.')
+        return 'skipped'
+    }
+
+    try {
+        return await saveBackup(origin, output!, items, documents, folders)
+    } catch (error) {
+        if (!outOfSpace(error)) throw error
+        console.error('The destination ran out of space. Backup incomplete; any completed archives were left in place. Do not enable Developer Mode.')
+        return 'incomplete'
+    }
+}
+
+async function saveBackup(origin: string, output: string, items: StockItem[], documents: StockItem[], folders: StockItem[]): Promise<BackupResult> {
     try {
         await mkdir(output, { mode: 0o700 })
     } catch (error) {
+        if (outOfSpace(error)) throw error
         throw Error(`Could not create ${output}. Choose a new folder under an existing directory: ${describe(error)}`)
     }
     const scannedAt = new Date().toISOString()
@@ -270,6 +319,13 @@ export async function backupLibrary(options: { output?: string; dryRun?: boolean
         } catch (error) {
             results.push({ document, error: describe(error) })
             console.error(`${prefix}: NOT backed up: ${describe(error)}`)
+            if (outOfSpace(error)) {
+                console.error('The destination ran out of space. Stopped downloading; any completed archives were left in place.')
+                for (const remaining of documents.slice(index + 1)) {
+                    results.push({ document: remaining, error: 'Not attempted: the destination ran out of space.' })
+                }
+                break
+            }
         }
     }
     let verificationError: string | undefined
@@ -283,15 +339,20 @@ export async function backupLibrary(options: { output?: string; dryRun?: boolean
         }
     }
     const downloadComplete = saved === documents.length && !verificationError
-    await writeFile(join(output, '.manifest.partial'), JSON.stringify({
-        downloadComplete, scannedAt, totalArchiveBytes: total, saved, overUsbImportLimit: overLimit, verificationError, folders, documents: results,
-    }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
-    await rename(join(output, '.manifest.partial'), report)
+    const partialReport = join(output, '.manifest.partial')
+    try {
+        await writeFile(partialReport, JSON.stringify({
+            downloadComplete, scannedAt, totalArchiveBytes: total, saved, overUsbImportLimit: overLimit, verificationError, folders, documents: results,
+        }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+        await rename(partialReport, report)
+    } finally {
+        await rm(partialReport, { force: true }).catch(() => {})
+    }
     console.log(`Saved ${saved} of ${documents.length} file(s), ${bytes(total)}, to ${output}.`)
     console.log(`Report: ${report}`)
     if (verificationError) console.error(verificationError)
     if (!downloadComplete) console.error('Backup incomplete. Do not enable Developer Mode until missing or changed files are protected.')
     if (overLimit) console.warn(`${overLimit} archive(s) exceed the documented 100 MB USB import limit. Do not reset until you’ve verified a separate restore path for each of them.`)
     console.log('This is a document backup, not a tablet image. Before resetting, re-import a copy over USB and check that it is editable.')
-    return downloadComplete
+    return downloadComplete ? 'complete' : 'incomplete'
 }

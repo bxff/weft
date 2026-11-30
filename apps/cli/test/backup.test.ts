@@ -78,15 +78,50 @@ async function withTablet(
     }
 }
 
-async function runCli(origin: string, ...options: string[]) {
-    const child = Bun.spawn([
+function cliCommand(options: string[]) {
+    return [
         process.execPath, '--preload', join(import.meta.dir, 'backup-fixture-preload.ts'),
         join(import.meta.dir, '../src/cli.ts'), 'backup', ...options,
-    ], { env: { ...process.env, WEFT_TEST_USB_FIXTURE: origin }, stdout: 'pipe', stderr: 'pipe' })
+    ]
+}
+
+async function runCliWithFixture(origin: string, fixture: Record<string, string>, ...options: string[]) {
+    const child = Bun.spawn(cliCommand(options), {
+        env: { ...process.env, ...fixture, WEFT_TEST_USB_FIXTURE: origin }, stdout: 'pipe', stderr: 'pipe',
+    })
     const [code, stdout, stderr] = await Promise.all([
         child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
     ])
     return { code, stdout, stderr }
+}
+
+function runCli(origin: string, ...options: string[]) {
+    return runCliWithFixture(origin, {}, ...options)
+}
+
+async function runCliAtTerminal(origin: string, input: string, ...options: string[]) {
+    let transcript = ''
+    let replied = false
+    const child = Bun.spawn(cliCommand(options), {
+        env: { ...process.env, WEFT_TEST_USB_FIXTURE: origin, WEFT_TEST_USB_AVAILABLE_BLOCKS: '4096' },
+        terminal: {
+            data(terminal, data) {
+                transcript += new TextDecoder().decode(data)
+                if (!replied && transcript.includes('[Y/n]')) {
+                    replied = true
+                    terminal.write(input)
+                }
+            },
+        },
+    })
+    const timeout = setTimeout(() => child.kill(), 4_000)
+    try {
+        const code = await child.exited
+        return { code, transcript, replied }
+    } finally {
+        clearTimeout(timeout)
+        child.terminal.close()
+    }
 }
 
 test('scans recursively without downloading or writing files', async () => {
@@ -159,7 +194,7 @@ test('rejects ZIPs with corrupt data, missing PDF assets or wrong document IDs; 
         if (path === `/download/${second}/rmdoc`) return new Response(archive(journal))
         return new Response('not local', { status: 302, headers: { Location: '/must-not-follow' } })
     }, async (origin, output, requests) => {
-        expect(await backupLibrary({ output }, origin)).toBe(false)
+        expect(await backupLibrary({ output }, origin)).toBe('incomplete')
         const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
         expect(report.downloadComplete).toBe(false)
         expect(report.documents.map((x: any) => x.error)).toEqual([
@@ -179,7 +214,7 @@ test('keeps duplicate long Unicode names valid on decomposing filesystems', asyn
         if (path === '/documents/') return Response.json([entry(journal, name), entry(pdf, name)])
         return new Response(archive(path.split('/')[2]!))
     }, async (origin, output) => {
-        expect(await backupLibrary({ output }, origin)).toBe(true)
+        expect(await backupLibrary({ output }, origin)).toBe('complete')
         const files = await readdir(join(output, 'library'))
         expect(files).toHaveLength(2)
         expect(files.every((file) => Buffer.byteLength(file.normalize('NFD')) <= 255)).toBe(true)
@@ -203,7 +238,7 @@ test('a file changing while the USB export runs prevents a complete backup repor
     let version = 0
     await withTablet((path) => path === '/documents/' ? Response.json([entry(journal, 'edited', { Version: ++version })])
         : new Response(archive(journal)), async (origin, output) => {
-        expect(await backupLibrary({ output }, origin)).toBe(false)
+        expect(await backupLibrary({ output }, origin)).toBe('incomplete')
         const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
         expect(report.downloadComplete).toBe(false)
         expect(report.verificationError).toContain('changed during backup')
@@ -229,5 +264,100 @@ test('a cut-off USB response does not leave a published or partial archive', asy
         expect(report.downloadComplete).toBe(false)
         expect(report.saved).toBe(0)
         expect(await readdir(join(output, 'library'))).toEqual([])
+    })
+})
+
+test.each([
+    ['Enter selects the recommended backup', '\r', true],
+    ['No declines', 'n\r', false],
+    ['EOF is not consent', '\x04', false],
+] as const)('interactive backup: %s', async (_description, input, accepted) => {
+    const note = archive(journal)
+    await withTablet(path => path === '/documents/'
+        ? Response.json([entry(journal, 'notebook', { sizeInBytes: 1234 })])
+        : new Response(note),
+    async (origin, output, requests) => {
+        const result = await runCliAtTerminal(origin, input, '--output', output)
+        expect(result.code).toBe(0)
+        expect(result.replied).toBe(true)
+        expect(result.transcript).toContain('Reported on-device size: 1,234 bytes. Archive sizes may differ.')
+        expect(result.transcript).toContain('Available on the destination drive: 2,097,152 bytes.')
+        expect(result.transcript).toContain('Back up before enabling Developer Mode? (Recommended) [Y/n]')
+        expect(result.transcript.indexOf('Available on the destination drive')).toBeLessThan(result.transcript.indexOf('[Y/n]'))
+        if (accepted) {
+            expect(result.transcript).toContain('Saved 1 of 1 file(s)')
+            expect(requests).toEqual(['/documents/', `/download/${journal}/rmdoc`, '/documents/'])
+            expect(await readFile(join(output, 'library', 'notebook.rmdoc'))).toEqual(note)
+        } else {
+            expect(result.transcript).toContain('Backup skipped. No files were saved.')
+            expect(result.transcript).toContain('Do not enable Developer Mode without a verified backup.')
+            expect(result.transcript).not.toContain('Saved 1 of 1 file(s)')
+            expect(requests).toEqual(['/documents/'])
+            await expect(readdir(output)).rejects.toThrow('ENOENT')
+        }
+    })
+})
+
+test.each([
+    ['insufficient estimate', '2', true],
+    ['unavailable lookup', 'unknown', true],
+    ['zero free bytes', '0', false],
+] as const)('scripted backup: presents capacity without claiming archives will fit (%s)', async (_label, available, acceptsWrites) => {
+    await withTablet(path => path === '/documents/' ? Response.json([
+        entry(journal, 'known', { sizeInBytes: 1234 }), entry(second, 'unknown'),
+    ]) : new Response(archive(path.split('/')[2]!)),
+    async (origin, output, requests) => {
+        const result = await runCliWithFixture(origin, { WEFT_TEST_USB_AVAILABLE_BLOCKS: available }, '--output', output)
+        expect(result.code).toBe(acceptsWrites ? 0 : 1)
+        const outputText = result.stdout + result.stderr
+        expect(outputText).toContain(`Backup destination: ${output}`)
+        expect(outputText).toContain('1,234 bytes (size unknown for 1 file(s)). Archive sizes may differ.')
+        expect(outputText).not.toContain('[Y/n]')
+        if (available === 'unknown') expect(result.stderr).toContain('Could not check available space')
+        if (available === '2') {
+            expect(result.stdout).toContain('Available on the destination drive: 1,024 bytes.')
+            expect(result.stderr).toContain('The drive has less free space than the tablet reports.')
+        }
+        if (acceptsWrites) {
+            expect(result.stdout).toContain('Saved 2 of 2 file(s)')
+            expect(requests).toEqual(['/documents/', `/download/${journal}/rmdoc`, `/download/${second}/rmdoc`, '/documents/'])
+        } else {
+            expect(result.stderr).toContain('No free space on the destination drive. Nothing was backed up.')
+            expect(requests).toEqual(['/documents/'])
+            await expect(readdir(output)).rejects.toThrow('ENOENT')
+        }
+    })
+})
+
+test('running out of space mid-export stops downloads and keeps only finished archives', async () => {
+    await withTablet(path => path === '/documents/' ? Response.json([
+        entry(journal, 'saved'), entry(second, 'disk full'), entry(pdf, 'not attempted'),
+    ]) : new Response(archive(path.split('/')[2]!)),
+    async (origin, output, requests) => {
+        const result = await runCliWithFixture(origin, { WEFT_TEST_USB_DISK_FULL_FOR: second }, '--output', output)
+        expect(result.code).toBe(1)
+        expect(result.stderr).toContain('The destination ran out of space. Stopped downloading')
+        expect(result.stderr).toContain('Backup incomplete. Do not enable Developer Mode')
+        expect(requests).toEqual(['/documents/', `/download/${journal}/rmdoc`, `/download/${second}/rmdoc`])
+        expect(await readdir(join(output, 'library'))).toEqual(['saved.rmdoc'])
+        expect((await readdir(output)).some(name => name.endsWith('.partial'))).toBe(false)
+        const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
+        expect(report.downloadComplete).toBe(false)
+        expect(report.saved).toBe(1)
+        expect(report.documents[2].error).toBe('Not attempted: the destination ran out of space.')
+    })
+})
+
+test('running out of space on the final report leaves the original incomplete manifest', async () => {
+    await withTablet(path => path === '/documents/' ? Response.json([entry(journal, 'saved')])
+        : new Response(archive(journal)),
+    async (origin, output) => {
+        const result = await runCliWithFixture(origin, { WEFT_TEST_USB_DISK_FULL_FOR: 'manifest' }, '--output', output)
+        expect(result.code).toBe(1)
+        expect(result.stderr).toContain('The destination ran out of space. Backup incomplete')
+        expect(result.stdout).not.toContain('Saved 1 of 1 file(s)')
+        expect(await readdir(join(output, 'library'))).toEqual(['saved.rmdoc'])
+        const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
+        expect(report.downloadComplete).toBe(false)
     })
 })

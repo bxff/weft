@@ -32,18 +32,45 @@ if (command === 'backup') {
         })
         if (values.help) {
             console.log(backupUsage)
-            console.log('  --output NEW_FOLDER  Save native .rmdoc archives and a manifest to a new folder.')
-            console.log('  --dry-run            List the documents and reported sizes without saving files.')
+            console.log('  --output NEW_FOLDER  Save native .rmdoc archives and a manifest. A terminal asks before writing.')
+            console.log('  --dry-run            List documents and reported sizes without saving files. Add --output to see available space.')
             process.exit(0)
         }
         const { backupLibrary } = await import('./backup')
-        if (!await backupLibrary({ output: values.output, dryRun: values['dry-run'] })) process.exitCode = 1
+        const result = await backupLibrary({
+            output: values.output,
+            dryRun: values['dry-run'],
+            confirm: process.stdin.isTTY && process.stdout.isTTY ? confirmBackup : undefined,
+        })
+        if (result === 'incomplete') process.exitCode = 1
     } catch (error) {
         console.error(error instanceof Error ? error.message : 'USB backup failed')
         process.exitCode = 1
     }
     process.exit()
 }
+async function confirmBackup(): Promise<boolean> {
+    const { createInterface } = await import('node:readline')
+    const prompt = createInterface({ input: process.stdin, output: process.stdout })
+    prompt.on('SIGINT', () => prompt.close())
+    prompt.setPrompt('Back up before enabling Developer Mode? (Recommended) [Y/n] ')
+    try {
+        const lines = prompt[Symbol.asyncIterator]()
+        while (true) {
+            prompt.prompt()
+            const { value, done } = await lines.next()
+            if (done) return false
+            switch (value.trim().toLowerCase()) {
+                case '': case 'y': case 'yes': return true
+                case 'n': case 'no': return false
+                default: console.log('Enter Y or N. Enter alone chooses Yes.')
+            }
+        }
+    } finally {
+        prompt.close()
+    }
+}
+
 const flags = (() => {
     try {
         return parseArgs({
