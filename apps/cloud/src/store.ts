@@ -1623,11 +1623,36 @@ export class CloudStore {
     })();
   }
 
+  *accountExportPages(user: string): Generator<{ doc: string; page: string }> {
+    // Bound export memory independently of the number of pages or old ops.
+    // Stable keys avoid moving the cursor when a page is edited or removed.
+    const tables = ["pages", "page_snapshots", "page_ops", "overlays", "assets"];
+    const statement = this.db.query<{ doc: string; page: string }, [string, string | null, string | null]>(
+      tables.map(table =>
+        `SELECT doc, page FROM ${table} WHERE user_id=?1 AND (?2 IS NULL OR (doc, page) > (?2, ?3))`,
+      ).join(" UNION ") + " ORDER BY doc, page LIMIT 128",
+    );
+    let last: { doc: string; page: string } | undefined;
+    for (;;) {
+      const batch = statement.all(user, last?.doc ?? null, last?.page ?? null);
+      yield* batch;
+      if (batch.length < 128) return;
+      last = batch.at(-1)!;
+    }
+  }
+
+  accountExportTemplates(user: string): Array<{ name: string; mime: string }> {
+    return this.db.query<{ name: string; mime: string }, [string]>(
+      "SELECT name, mime FROM templates WHERE user_id=? ORDER BY name",
+    ).all(user);
+  }
+
   /** Read all members of the recovery revision in the same SQLite snapshot.
    * Missing checkpoint files fail closed instead of replaying against empty ink. */
   readRecoveryPage(
     user: string, doc: string, page: string,
     knownNative: string | null, ifNoneMatch: string | null,
+    { omitNative = false }: { omitNative?: boolean } = {},
   ) {
     return this.db.transaction(() => {
       const snapshot = this.latestSnapshotRow(user, doc, page);
@@ -1680,7 +1705,7 @@ export class CloudStore {
         etag: etagFor(nativeSha256),
         body: {
           revision, snapshotSeq, opSeq, nativeSha256, assetRevision,
-          nativeBase64: nativeSha256 === knownNative ? null : Buffer.from(native).toString("base64"),
+          nativeBase64: omitNative || nativeSha256 === knownNative ? null : Buffer.from(native).toString("base64"),
           overlay, assets, missingAssets: [...missingAssets],
         },
       };
