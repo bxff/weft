@@ -168,13 +168,16 @@ case "$*" in
     "restart xochitl") case "$FAILURE" in *xochitl) exit 1 ;; esac ;;
 esac
 `)
+        // The verified path can run from the packed npm entry. Legacy setup
+        // uses the local daemon fixture laid out relative to the source entry.
+        const packedCli = process.env.PACKED_CLI ?? cli
         const run = Bun.spawnSync([
-            process.execPath, cli, 'setup',
+            process.execPath, verified ? packedCli : cli, 'setup',
             ...(auto ? [] : ['--no-auto-reinstall']),
             ...(verified ? ['--release', 'tablet-v2.10.0'] : []),
             ...(failure === 'auto-no-config-health' ? [] : ['--cloud', 'https://relay.example', '--token', 'sample']),
         ], {
-            env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: process.env.PACKED_CLI ?? cli },
+            env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: failure === 'auto-vs-release' ? packedCli : cli },
         })
         const calls = existsSync(path('systemctl.log')) ? readFileSync(path('systemctl.log'), 'utf8') : ''
         if (failure === 'success' || failure === 'auto-success' || failure === 'release' || failure.includes('-vs-') || staleActivation) {
