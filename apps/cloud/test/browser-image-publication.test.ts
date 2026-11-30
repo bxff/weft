@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test'
-import { cpSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RmDocument } from '@weft/rm-format'
 import { applyOps, encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
-import { startCloud } from '../src/server'
+import type { Database } from 'bun:sqlite'
+import { startCloud, type CloudServer } from '../src/server'
 import { SNAPSHOT_KEEP } from '../src/store'
 
 test('scoped exact snapshot retry never duplicates, survives pruning safely, and refuses replacement relay history', async () => {
@@ -164,3 +165,91 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         rmSync(dir, { force: true, recursive: true })
     }
 })
+
+test.each(['snapshot parent', 'blob-directory parent'] as const)(
+    'a first photo cannot commit when fsync of its %s fails',
+    async failure => {
+        const dir = mkdtempSync(join(tmpdir(), 'weft-first-photo-fsync-'))
+        const db = join(dir, 'relay.sqlite')
+        const files = `${db}-files`, snapshots = join(files, 'snapshots')
+        const user = 'first-photo', doc = crypto.randomUUID(), page = crypto.randomUUID(), legacy = crypto.randomUUID()
+        const id = crypto.randomUUID(), filename = `${id}.png`, authorUuid = crypto.randomUUID()
+        const headers = { authorization: `Bearer dev:${user}` }
+        const path = `/api/documents/${doc}/pages/${page}/snapshot`
+        const original = Uint8Array.of(5, 10, 15)
+        const sha256 = new Bun.CryptoHasher('sha256').update(original).digest('hex')
+        const overlay: OverlayDocument = { shapes: [] }
+        const native = RmDocument.empty(authorUuid)
+        applyOps(native, overlay, [{ type: 'insert-image', assetUuid: id, filename,
+            vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1] }], { authorUuid })
+        const packet = encodeSnapshot(native.serialize(), overlay)
+        const old = process.env.CLOUD_DEV_USER
+        const raw = (relay: CloudServer) => relay.store as unknown as { db: Database, syncPath(path: string): void }
+        process.env.CLOUD_DEV_USER = '1'
+        let relay = startCloud({ port: 0, db })
+        const restart = () => { relay.stop(); raw(relay).db.close(); relay = startCloud({ port: 0, db }) }
+        const call = (path: string, init?: RequestInit) => fetch(`http://localhost:${relay.port}${path}`, init)
+        const head = () => call(path, { headers })
+        const authority = (reply: Response) => reply.headers.get('x-weft-snapshot-authority')!
+        const put = (epoch: string) => call(`${path}-once`, { method: 'PUT', body: packet, headers: {
+            ...headers, 'x-weft-snapshot-authority': epoch, 'x-weft-publication-id': id,
+            'x-weft-publication-base': '0', 'x-weft-publication-asset-sha256': sha256,
+        } })
+        const receipts = () => raw(relay).db.query('SELECT seq FROM page_snapshots WHERE publication IS NOT NULL').all()
+        try {
+            relay.store.putDocuments(user, JSON.stringify({ documents: [
+                { id: doc, name: 'Photo', type: 'notebook', parent: '', pages: [{ id: page }, { id: legacy }] },
+            ] }))
+            relay.store.putAsset(user, doc, page, filename, original)
+            const before = await head()
+            expect(before.status).toBe(204)
+            expect(existsSync(snapshots)).toBe(false)
+            const oldAuthority = authority(before)
+            const sync = raw(relay).syncPath.bind(relay.store)
+            const failAt = failure === 'snapshot parent' ? files : dir
+            const order: string[] = []
+            raw(relay).syncPath = path => {
+                order.push(path)
+                expect(raw(relay).db.inTransaction).toBe(true)
+                expect(raw(relay).db.query('PRAGMA synchronous').values()).toEqual([[2]])
+                expect(receipts()).toEqual([])
+                if (path === failAt) throw new Error('injected first-image directory flush failure')
+                sync(path)
+            }
+            expect((await put(oldAuthority)).status).toBe(500)
+            expect(order.slice(1)).toEqual(failure === 'snapshot parent' ? [snapshots, files] : [snapshots, files, dir])
+            expect(readdirSync(snapshots)).toEqual([])
+            expect(receipts()).toEqual([])
+            expect((await head()).status).toBe(204)
+
+            // The ordinary legacy snapshot path does not use the new barrier.
+            expect((await call(`/api/documents/${doc}/pages/${legacy}/snapshot`, {
+                method: 'PUT', headers, body: encodeSnapshot(RmDocument.empty(authorUuid).serialize(), overlay),
+            })).status).toBe(200)
+            expect(receipts()).toEqual([])
+
+            restart()
+            const booted = await head()
+            expect(booted.status).toBe(204)
+            expect(authority(booted)).not.toBe(oldAuthority)
+            // The previous epoch cannot replay an unconfirmed packet.
+            expect((await put(oldAuthority)).status).toBe(409)
+            expect(receipts()).toEqual([])
+            // A new authorized attempt uses the exact same ID, predecessor and bytes.
+            const accepted = await put(authority(booted))
+            expect(accepted.status).toBe(200)
+            const receipt = await accepted.json()
+            restart()
+            expect(receipts()).toEqual([{ seq: receipt.seq }])
+            const retried = await put(authority(booted))
+            expect(retried.status).toBe(200)
+            expect(await retried.json()).toMatchObject({ seq: receipt.seq, merged: receipt.merged })
+        } finally {
+            relay.stop()
+            raw(relay).db.close()
+            if (old === undefined) delete process.env.CLOUD_DEV_USER
+            else process.env.CLOUD_DEV_USER = old
+            rmSync(dir, { recursive: true, force: true })
+        }
+    },
+)

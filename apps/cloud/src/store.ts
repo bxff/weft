@@ -1112,14 +1112,18 @@ export class CloudStore {
       }
       storageCheck("after");
       for (const path of this.stagedPageFiles!) this.syncPath(path);
-      const snapshotsDir = join(this.filesDir, "snapshots");
-      // A fresh relay may have just created snapshots/ and its parent.
-      this.syncPath(snapshotsDir);
-      this.syncPath(this.filesDir);
-      this.syncPath(dirname(this.filesDir));
+      this.syncSnapshotDirectories();
       return "created";
     });
     return withFullDurability(this.db, restore);
+  }
+
+  /** Snapshot filenames and both relay-created directories must survive
+   * before committing rows that refer to them. */
+  private syncSnapshotDirectories(): void {
+    this.syncPath(join(this.filesDir, "snapshots"));
+    this.syncPath(this.filesDir);
+    this.syncPath(dirname(this.filesDir));
   }
 
   private syncPath(path: string): void {
@@ -1807,7 +1811,7 @@ export class CloudStore {
       const path = this.existingSnapshotPath(saved.path);
       if (!path) throw new Error("Prepared checkpoint file is missing");
       this.syncPath(path);
-      this.syncPath(dirname(path));
+      this.syncSnapshotDirectories();
       this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged, assetHash]), result.seq]);
       return { ...result, duplicate: false };
     }));
