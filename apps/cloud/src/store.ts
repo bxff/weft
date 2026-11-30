@@ -1522,7 +1522,7 @@ export class CloudStore {
   /** Receipt lifetime is bounded by normal checkpoint retention. If a receipt
    * disappears the expected predecessor no longer matches, so never reapply. */
   putSnapshotOnce(user: string, doc: string, page: string, container: Uint8Array,
-    id: string, base: number,
+    id: string, base: number, assetHash: string,
   ): { seq: number; merged: boolean; duplicate: boolean } | null {
     const digest = sha256hex(container);
     return withFullDurability(this.db, () => this.publishPage(user, doc, page, () => {
@@ -1535,15 +1535,20 @@ export class CloudStore {
       `).get(user, doc, page, id);
       const current = this.latestSnapshotRow(user, doc, page);
       if (receipt) {
-        const [, oldBase, oldDigest, merged] = JSON.parse(receipt.publication);
-        if (oldBase !== base || oldDigest !== digest || !current) return null;
+        const [, oldBase, oldDigest, merged, oldAssetHash] = JSON.parse(receipt.publication);
+        if (oldBase !== base || oldDigest !== digest || oldAssetHash !== assetHash || !current) return null;
         this.readRequiredCheckpoint(current);
         return { seq: receipt.seq, merged, duplicate: true };
       }
       if ((current?.seq ?? 0) !== base) return null;
       // This path is for real browser checkpoints, not the legacy opaque PUT.
-      const snapshot = decodeSnapshot(container);
-      RmDocument.parse(snapshot.rm);
+      const snapshot = RmDocument.parse(decodeSnapshot(container).rm);
+      const placement = [...snapshot.tree().walk()].find(([, item]) => item.kind === "image" &&
+        (item.filename === `${id}.png` || item.filename === `${id}.jpg`));
+      const item = placement?.[1];
+      if (item?.kind !== "image" || !item.filename) return null;
+      const asset = this.getAsset(user, doc, page, item.filename);
+      if (!asset || sha256hex(asset) !== assetHash) return null;
       const result = this.putSnapshotMerged(user, doc, page, container);
       this.recordOpChange(user, doc, page, "web");
       const saved = this.latestSnapshotRow(user, doc, page);
@@ -1552,7 +1557,7 @@ export class CloudStore {
       if (!path) throw new Error("Prepared checkpoint file is missing");
       this.syncPath(path);
       this.syncPath(dirname(path));
-      this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged]), result.seq]);
+      this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged, assetHash]), result.seq]);
       return { ...result, duplicate: false };
     }));
   }
@@ -1606,11 +1611,13 @@ export class CloudStore {
     page: string,
     file: string,
     bytes: Uint8Array,
-  ): void {
+  ): string {
+    const digest = sha256hex(bytes);
     this.db.run(
       "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)",
-      [user, doc, page, file, bytes, sha256hex(bytes)],
+      [user, doc, page, file, bytes, digest],
     );
+    return digest;
   }
 
   /** Existing rows may lack a hash after upgrade. Their marker changes on

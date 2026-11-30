@@ -149,7 +149,11 @@ export class IdbStorage implements KeyValueStorage {
         })
     }
     async keys(prefix: string): Promise<string[]> {
-        const all = await this.tx<IDBValidKey[]>('readonly', (s) => s.getAllKeys())
+        const tail = prefix.charCodeAt(prefix.length - 1)
+        const range = Number.isFinite(tail) && tail < 0xffff
+            ? IDBKeyRange.bound(prefix, prefix.slice(0, -1) + String.fromCharCode(tail + 1), false, true)
+            : undefined
+        const all = await this.tx<IDBValidKey[]>('readonly', (s) => s.getAllKeys(range))
         return all.map(String).filter((k) => k.startsWith(prefix))
     }
 }

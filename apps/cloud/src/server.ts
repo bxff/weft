@@ -337,7 +337,7 @@ export function startCloud(
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
@@ -1493,9 +1493,9 @@ export function startCloud(
           const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
           if ("error" in body) return body.error;
           { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
-          store.putAsset(user, doc, page, file, body.bytes);
+          const digest = store.putAsset(user, doc, page, file, body.bytes);
           emit(user, { type: "page.asset.changed", doc, page, file });
-          return json({ ok: true });
+          return json({ ok: true }, 200, { etag: quoteEtag(digest) });
         }
         if (req.method === "GET") {
           const bytes = store.getAsset(user, doc, page, file);
@@ -1796,21 +1796,23 @@ export function startCloud(
           const publication = req.headers.get("x-weft-publication-id");
           const expectedAuthority = req.headers.get("x-weft-snapshot-authority");
           const predecessor = req.headers.get("x-weft-publication-base");
+          const assetHash = req.headers.get("x-weft-publication-asset-sha256");
           const base = Number(predecessor);
           if (guarded) {
             if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
-            if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base)) {
+            if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
+                !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
               return json({ error: "Invalid snapshot publication identity" }, 400);
             }
             if (expectedAuthority !== snapshotAuthority) return json({ error: "Snapshot authority changed" }, 409);
-          } else if (publication !== null || expectedAuthority !== null || predecessor !== null) {
+          } else if (publication !== null || expectedAuthority !== null || predecessor !== null || assetHash !== null) {
             return json({ error: "Use the exact-publication route" }, 400);
           }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
           { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
           if (guarded) {
-            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base);
+            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!);
             if (!saved) return json({ error: "Cannot confirm this exact snapshot publication" }, 409);
             if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
             return json({ seq: saved.seq, merged: saved.merged });

@@ -91,6 +91,7 @@ export type LocalOp =
           assetUuid: string
           /** Relay authority observed when the browser started this placement. */
           placementAuthority?: string
+          placementAssetHash?: string
           /** e.g. `${assetUuid}.png` — must exist in the page asset dir. */
           filename: string
           /** 4 corners x (x, y, u, v), ink units. */

@@ -2318,6 +2318,7 @@ export class StudioController {
                 const filename = `${assetUuid}.${ext}`
                 let width: number
                 let height: number
+                let placementAssetHash: string
                 try {
                     checkTarget()
                     if (!placementAuthority) throw new Error('Update and reconnect the relay before inserting an image')
@@ -2326,7 +2327,9 @@ export class StudioController {
                     ;({ width, height } = bitmap)
                     bitmap.close()
                     checkTarget()
-                    await this.opts.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
+                    const digest = await this.opts.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
+                    if (!digest) throw new Error('The relay did not confirm the uploaded image bytes')
+                    placementAssetHash = digest
                     await seedAssetBytes(
                         `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`,
                         bytes,
@@ -2347,15 +2350,20 @@ export class StudioController {
                 const h = height * scale
                 const x0 = x / RM_SCALE - w / 2
                 const y0 = Math.max(0, y / RM_SCALE - h / 2)
-                await this.session.stageImagePlacement({
-                    type: 'insert-image',
-                    assetUuid,
-                    placementAuthority,
-                    filename,
-                    ...(target ? { layer: target.ref } : {}),
-                    vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
-                })
-                if (!this.disposed) this.remote(() => this.renderInkItems(this.ownedItemKeys()))
+                try {
+                    await this.session.stageImagePlacement({
+                        type: 'insert-image',
+                        assetUuid,
+                        placementAuthority,
+                        placementAssetHash,
+                        filename,
+                        ...(target ? { layer: target.ref } : {}),
+                        vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
+                    })
+                } catch (error) {
+                    if (!this.disposed) this.opts.onStatus?.({ state: 'error', detail: String(error) })
+                    throw error
+                }
             }
             // Departure must see the command before its first asynchronous
             // stage. The canvas handler has no caller to surface rejections.

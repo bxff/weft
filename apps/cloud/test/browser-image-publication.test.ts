@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RmDocument } from '@weft/rm-format'
-import { encodeSnapshot } from '@weft/sync-engine'
+import { applyOps, encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 import { SNAPSHOT_KEEP } from '../src/store'
 
@@ -17,7 +17,20 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
     const user = { authorization: 'Bearer dev:image-publisher' }
     const endpoint = `/api/documents/${doc}/pages/${page}/snapshot`
     const call = (path: string, init?: RequestInit) => fetch(`http://localhost:${cloud.port}${path}`, init)
-    const packet = encodeSnapshot(RmDocument.empty(crypto.randomUUID()).serialize(), { shapes: [] })
+    const createPacket = async (id: string) => {
+        const authorUuid = crypto.randomUUID()
+        const filename = `${id}.png`
+        const uploaded = await call(`/api/documents/${doc}/pages/${page}/assets/${filename}`, {
+            method: 'PUT', headers: user, body: new Uint8Array([1, 2, 3]),
+        })
+        expect(uploaded.ok).toBe(true)
+        const assetHash = uploaded.headers.get('etag')!.slice(1, -1)
+        const native = RmDocument.empty(authorUuid)
+        const overlay: OverlayDocument = { shapes: [] }
+        applyOps(native, overlay, [{ type: 'insert-image', assetUuid: id, filename,
+            vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1] }], { authorUuid })
+        return { packet: encodeSnapshot(native.serialize(), overlay), assetHash }
+    }
     const before = async () => call(endpoint, { headers: user })
     try {
         const pairing = await call('/api/pair', {
@@ -33,11 +46,17 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         const archive = cloud.store.backup(join(dir, 'archive'))
         const epoch = initial.headers.get('x-weft-snapshot-authority')!
         expect(epoch).toBeTruthy()
+        const id = crypto.randomUUID()
+        const { packet, assetHash } = await createPacket(id)
         const exact = {
-            ...user, 'x-weft-snapshot-authority': epoch, 'x-weft-publication-id': crypto.randomUUID(),
+            ...user, 'x-weft-snapshot-authority': epoch, 'x-weft-publication-id': id,
             'x-weft-publication-base': initial.headers.get('x-snapshot-seq') ?? '0',
+            'x-weft-publication-asset-sha256': assetHash,
         }
         const put = (headers = exact, body = packet) => call(`${endpoint}-once`, { method: 'PUT', headers, body })
+        const wrongHash = await put({ ...exact, 'x-weft-publication-asset-sha256': '0'.repeat(64) })
+        expect(wrongHash.status).toBe(409)
+        expect((await before()).status).toBe(204)
         const accepted = await put()
         expect(accepted.status).toBe(200)
         const acceptedJson = await accepted.json()
@@ -48,8 +67,11 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         expect((await put({ ...exact, authorization: 'Bearer dev:different-account' })).status).toBe(409)
         for (let index = 0; index <= SNAPSHOT_KEEP; index++) {
             const previous = await before()
-            const next = await put({ ...exact, 'x-weft-publication-id': crypto.randomUUID(),
-                'x-weft-publication-base': previous.headers.get('x-snapshot-seq')! })
+            const id = crypto.randomUUID()
+            const nextPacket = await createPacket(id)
+            const next = await put({ ...exact, 'x-weft-publication-id': id,
+                'x-weft-publication-asset-sha256': nextPacket.assetHash,
+                'x-weft-publication-base': previous.headers.get('x-snapshot-seq')! }, nextPacket.packet)
             expect(next.ok).toBe(true)
         }
         const head = (await before()).headers.get('x-snapshot-seq')

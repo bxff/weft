@@ -102,7 +102,7 @@ export class OfflineSession {
     private baseRevision = ''
     private pendingOps: LocalOp[] = []
     private imagePublication: { key: string; batch: ImagePublication } | undefined
-    private readonly imageIntents = new Map<string, ImageIntent>()
+    private readonly imageIntents = new Set<string>()
     private snapshotAuthority: string | null = null
     private checkpointDirty = false
     private pendingWrites = Promise.resolve()
@@ -177,8 +177,7 @@ export class OfflineSession {
         await this.writePending(async () => {
             await this.storage.setStrict!(key, encodeImageIntent(image))
             if (prefix !== this.imagePrefix()) throw new Error('Image kept under the original account')
-            this.imageIntents.set(key, image)
-            this.pendingVersion++
+            this.imageIntents.add(key)
         })
         this.status({ state: 'pending', ops: this.pendingCount })
         void this.reconcile()
@@ -213,12 +212,12 @@ export class OfflineSession {
                 const { complete, deltas } = applyOps(doc, overlay, [image], this.opts)
                 if (complete || deltas.length) throw new Error('Invalid image-only publication')
                 const batch = { id: image.assetUuid, authority, base: this.lastSnapshotSeq,
+                    assetHash: image.placementAssetHash!,
                     bytes: encodeSnapshot(doc.serialize(), overlay) }
                 // Replace the intent with immutable wire bytes in one strict
                 // transaction; no predecessor client can scan this key.
                 await this.storage.setStrict(key, encodeImagePublication(batch))
                 this.imageIntents.delete(key)
-                this.pendingVersion++
                 this.imagePublication = { key, batch }
             } else {
                 this.imagePublication = { key, batch: decodeImagePublication(record) }
@@ -247,6 +246,12 @@ export class OfflineSession {
             ...publication.batch, canSend: active,
         })
         if (!active()) return
+        if (!Number.isSafeInteger(receipt.seq) || receipt.seq <= publication.batch.base) {
+            throw new Error('The relay did not confirm this image publication')
+        }
+        // Only the acknowledged image is exposed to the normal editor. A
+        // movable optimistic shape would let a later edit target an ID from
+        // a speculative native document rather than the committed one.
         await this.pullOps(gen, true)
         if (!active()) return
         if (this.snapshotAuthority !== publication.batch.authority || this.lastSnapshotSeq < receipt.seq) {
@@ -442,7 +447,6 @@ export class OfflineSession {
 
     private buildView(): { doc: RmDocument; overlay: OverlayDocument } {
         const key = this.viewKey
-        const pending = this.imageIntents.size ? [...this.pendingOps, ...this.imageIntents.values()] : this.pendingOps
         if (this.viewCache && this.viewCache.key === key) return this.viewCache
         // Fast path: with no pending local ops, the view IS the base — return
         // it directly instead of serialize()+parse(), which dominates first
@@ -453,7 +457,7 @@ export class OfflineSession {
         // which can't be frozen, but freezing the block array stops the main
         // add/remove/replace vector. Safe because base is only ever read or
         // replaced wholesale, never mutated in place.
-        if (pending.length === 0) {
+        if (this.pendingOps.length === 0) {
             if (!Object.isFrozen(this.baseDoc)) {
                 Object.freeze(this.baseDoc.blocks)
                 Object.freeze(this.baseDoc)
@@ -472,23 +476,23 @@ export class OfflineSession {
             incr &&
             incr.base === this.baseDoc &&
             incr.overlayVersion === this.overlayVersion &&
-            incr.applied.length <= pending.length &&
-            incr.applied.every((op, i) => op === pending[i])
+            incr.applied.length <= this.pendingOps.length &&
+            incr.applied.every((op, i) => op === this.pendingOps[i])
         ) {
-            applyOps(incr.doc, incr.overlay, pending.slice(incr.applied.length), this.opts)
-            incr.applied = [...pending]
+            applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
+            incr.applied = [...this.pendingOps]
             this.viewCache = { key, doc: incr.doc, overlay: incr.overlay }
             return this.viewCache
         }
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
-        applyOps(doc, overlay, pending, this.opts)
+        applyOps(doc, overlay, this.pendingOps, this.opts)
         this.viewIncr = {
             doc,
             overlay,
             base: this.baseDoc,
             overlayVersion: this.overlayVersion,
-            applied: [...pending],
+            applied: [...this.pendingOps],
         }
         this.viewCache = { key, doc, overlay }
         return this.viewCache

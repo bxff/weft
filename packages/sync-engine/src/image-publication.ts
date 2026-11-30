@@ -19,8 +19,8 @@ export function decodeImagePublication(record: Uint8Array): ImagePublication {
     if (size > 256 || size + 5 >= record.length) throw new Error('Invalid saved image publication')
     const meta = JSON.parse(new TextDecoder().decode(record.subarray(5, 5 + size)))
     if (!/^[a-f0-9-]{36}$/.test(meta.id) || !/^[a-f0-9-]{36}$/.test(meta.authority) ||
-        !Number.isSafeInteger(meta.base) || meta.base < 0) throw new Error('Invalid saved image publication')
-    return { id: meta.id, authority: meta.authority, base: meta.base, bytes: record.subarray(5 + size) }
+        !Number.isSafeInteger(meta.base) || meta.base < 0 || !/^[a-f0-9]{64}$/.test(meta.assetHash)) throw new Error('Invalid saved image publication')
+    return { id: meta.id, authority: meta.authority, base: meta.base, assetHash: meta.assetHash, bytes: record.subarray(5 + size) }
 }
 
 export type ImageIntent = Extract<LocalOp, { type: 'insert-image' }>
@@ -35,7 +35,7 @@ export function encodeImageIntent(image: ImageIntent): Uint8Array {
 export function decodeImageIntent(record: Uint8Array): ImageIntent {
     const data = JSON.parse(new TextDecoder().decode(record.subarray(1)))
     if (data?.type !== 'insert-image' || !/^[a-f0-9-]{36}$/.test(data.assetUuid) ||
-        !/^[a-f0-9-]{36}$/.test(data.placementAuthority) || !Array.isArray(data.vertices) ||
+        !/^[a-f0-9-]{36}$/.test(data.placementAuthority) || !/^[a-f0-9]{64}$/.test(data.placementAssetHash) || !Array.isArray(data.vertices) ||
         data.vertices.length !== 16 || !data.vertices.every(Number.isFinite) ||
         ![`${data.assetUuid}.png`, `${data.assetUuid}.jpg`].includes(data.filename)) {
         throw new Error('Invalid saved image placement')

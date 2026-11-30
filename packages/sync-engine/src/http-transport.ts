@@ -230,7 +230,7 @@ export class HttpTransport implements Transport {
         })
     }
 
-    async putAsset(doc: string, page: string, filename: string, bytes: Uint8Array, canSend?: () => boolean): Promise<void> {
+    async putAsset(doc: string, page: string, filename: string, bytes: Uint8Array, canSend?: () => boolean): Promise<string | void> {
         const r = await this.fetchOk(
             `/api/documents/${doc}/pages/${page}/assets/${encodeURIComponent(filename)}`,
             {
@@ -244,6 +244,7 @@ export class HttpTransport implements Transport {
         if (!r.ok) {
             throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT asset ${r.status}` })
         }
+        return /^"([a-f0-9]{64})"$/.exec(r.headers.get('etag') ?? '')?.[1]
     }
 
     // ----- op + snapshot channel -----
@@ -365,6 +366,7 @@ export class HttpTransport implements Transport {
                 'x-weft-snapshot-authority': identity.authority,
                 'x-weft-publication-id': identity.id,
                 'x-weft-publication-base': String(identity.base),
+                'x-weft-publication-asset-sha256': identity.assetHash,
             }) },
             body: bytes as unknown as BodyInit,
         }, this.base, identity?.canSend)
