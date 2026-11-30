@@ -23,18 +23,6 @@ test('a new signed-in hosted account can generate a pairing token after agreeing
         })
     })
     await page.goto('/install')
-    await expect(page.getByText('This factory-resets the device.')).toBeVisible()
-    await expect(page.getByText('check that your latest changes are there')).toBeVisible()
-    await expect(page.getByRole('link', { name: 'export it' })).toHaveAttribute(
-        'href',
-        'https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files',
-    )
-    await expect(page.getByText("don't reset until you've verified an editable copy elsewhere.")).toBeVisible()
-    await expect(page.getByText('Settings › General › Help › About › Copyrights and Licenses')).toBeVisible()
-    await expect(page.getByRole('link', { name: 'Without Connect' })).toHaveAttribute(
-        'href',
-        'https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription',
-    )
     await expect(page.getByText("Only use the tablet's Wi-Fi IP if SSH over Wi-Fi is already enabled")).toBeVisible()
     const generate = page.getByRole('button', { name: 'Generate my token' })
     await expect(generate).toBeDisabled()
@@ -57,4 +45,28 @@ test('self-hosted install pairs without accepting the hosted terms', async ({ pa
     await expect(page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' })).toHaveCount(0)
     await page.getByRole('button', { name: 'Generate my token' }).click()
     await expect(page.locator('.installer-cmd')).toContainText('fake-self-hosted-token')
+})
+
+test('stock USB backup is visible before Developer Mode and does not need sign-in', async ({ page }) => {
+    const deviceRequests: string[] = []
+    await page.route('http://10.11.99.1/**', route => {
+        deviceRequests.push(route.request().url())
+        return route.abort()
+    })
+    await page.goto('/install')
+    await expect(page.getByText('1. Back up your notebooks over USB.')).toBeVisible()
+    await expect(page.getByText('2. Enable Developer Mode on Paper Pro.')).toBeVisible()
+    await expect(page.getByText('This factory-resets the device.')).toBeVisible()
+    await expect(page.getByText('.rmdoc', { exact: true })).toBeVisible()
+    await expect(page.getByText('100 MB per file', { exact: false })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'turn on the stock USB web interface' })).toHaveAttribute(
+        'href',
+        'https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files',
+    )
+    await expect(page.getByText('Settings › General › Help › About › Copyrights and Licenses')).toBeVisible()
+    await expect(page.getByRole('link', { name: 'no Connect subscription' })).toHaveAttribute(
+        'href',
+        'https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription',
+    )
+    expect(deviceRequests).toEqual([])
 })

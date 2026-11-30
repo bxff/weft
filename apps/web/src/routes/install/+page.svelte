@@ -95,8 +95,7 @@
         <p class="my-4">
             This installs the weft sync agent on your tablet so its notebooks sync to your
             weft account. The app itself runs here on the website, from anywhere; nothing is
-            hosted on the tablet. <span style="color: var(--gray-b)">Sign in first</span>, then
-            run the one-liner below over USB.
+            hosted on the tablet. Back up the tablet first, then sign in to get the install command.
         </p>
 
         <p class="my-4">
@@ -110,30 +109,35 @@
         </p>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">1. Enable developer mode on Paper Pro.</span>
-            The Paper Pro gates SSH behind developer mode. On the tablet, open
-            <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span> and turn on
-            developer mode. <span style="color: var(--red)">This factory-resets the device.</span>
-            Before turning it on, open your important notebooks in the reMarkable desktop or
-            mobile app and check that your latest changes are there. If anything is missing,
-            <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files" class="wf-link" target="_blank" rel="noreferrer">export it</a>
-            and open the copy on another device before resetting. PDF, PNG, and SVG exports preserve
-            how pages look, not the original editable notebook. If you need to keep editing it,
-            don't reset until you've verified an editable copy elsewhere.
-            <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription" class="wf-link" target="_blank" rel="noreferrer">Without Connect</a>,
+            <span style="color: var(--gray-f)">1. Back up your notebooks over USB.</span>
+            On Paper Pro, enabling Developer Mode erases files on the tablet. Before you do it,
+            <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files" class="wf-link" target="_blank" rel="noreferrer">turn on the stock USB web interface</a>
+            and use <code class="wf-icode">http://10.11.99.1</code> to save editable
+            <code class="wf-icode">.rmdoc</code> archives to this computer. A PDF export is only a
+            visual copy. Test importing a copy before turning on Developer Mode. USB import is
+            limited to 100 MB per file. Don't reset if a file is missing or you can’t restore it.
+            USB backup doesn't require a Weft account or Connect. With
+            <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription" class="wf-link" target="_blank" rel="noreferrer">no Connect subscription</a>,
             notebooks that haven't been opened and synced within 50 days may only be on the tablet.
+        </p>
+
+        <p class="my-4">
+            <span style="color: var(--gray-f)">2. Enable Developer Mode on Paper Pro.</span>
+            Once you've verified your backup, open
+            <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
+            and turn on Developer Mode. <span style="color: var(--red)">This factory-resets the device.</span>
             <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
         </p>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">2. Get the SSH password.</span>
+            <span style="color: var(--gray-f)">3. Get the SSH password.</span>
             On Paper Pro, once developer mode is on, open
             <span style="color: var(--gray-b)">Settings › General › Help › About › Copyrights and Licenses</span>
             and find the SSH username and password under “General Information.”
         </p>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">3. Connect it to this computer.</span>
+            <span style="color: var(--gray-f)">4. Connect it to this computer.</span>
             Start with USB (<code class="wf-icode">10.11.99.1</code>). Only use the tablet's
             Wi-Fi IP if SSH over Wi-Fi is already enabled. It is off by default on Paper Pro.
         </p>
@@ -152,7 +156,7 @@
         </label>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">4. Options.</span>
+            <span style="color: var(--gray-f)">5. Options.</span>
             Sensible defaults; adjust only if you need to.
         </p>
         <div class="my-4 flex flex-col gap-3 text-[14px]">
@@ -177,7 +181,7 @@
         </div>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">5. Run the installer.</span>
+            <span style="color: var(--gray-f)">6. Run the installer.</span>
             This generates one command (with the server and your account baked in) that
             installs the daemon and connects the tablet to your weft account. Run it in a
             terminal; you'll be asked for the SSH password once.
@@ -249,7 +253,7 @@
         {/if}
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">6. You're synced.</span>
+            <span style="color: var(--gray-f)">7. You're synced.</span>
             Your tablet now mirrors its notebooks to your weft account in the cloud. Open
             them from <a href="/library" class="wf-link">your library</a>, in
             any browser, from anywhere.

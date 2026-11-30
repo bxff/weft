@@ -1,0 +1,44 @@
+# Back up a stock reMarkable over USB
+
+Make this backup **before enabling Developer Mode** on a Paper Pro. Enabling it
+factory-resets the tablet. This command needs no Weft account, Connect,
+Developer Mode, SSH or relay. It doesn't change files on the tablet or start
+the Weft installer.
+
+1. Connect a USB data cable, unlock the tablet, and enable **USB web interface**
+   under **Settings → General settings → Storage**. Make sure any cloud-only
+   files you want to protect are downloaded onto the tablet first. A file can
+   appear in My files without the USB server being able to export it.
+2. From a current Weft source checkout with Bun installed, run `bun install`.
+   Preview the documents and sizes the tablet reports, then choose a **new**
+   folder on your computer:
+
+   ```sh
+   bun apps/cli/src/cli.ts backup --dry-run
+   bun apps/cli/src/cli.ts backup --output "reMarkable backup"
+   ```
+
+   Leave the tablet unlocked and awake, and don't edit or move files during the
+   transfer. The scan reports on-device sizes where available, not compressed
+   archive sizes. The backup reports actual transferred bytes by document and
+   in total. The destination contains editable native `.rmdoc` archives under
+   `library/`, and `manifest.json` records their original names, paths, IDs and
+   any failures.
+3. If the command reports failures, finds no files, or detects a change to the
+   library listing, **do not reset based on this run**. Existing backup folders
+   aren't overwritten; run again into a new folder after addressing the problem.
+   The USB interface may need to be toggled off and on after a stuck transfer.
+4. Test importing an archive copy by dragging it onto the tablet's [stock USB
+   browser interface](https://support.remarkable.com/s/article/Importing-and-exporting-files).
+   Open it and confirm the ink/text remain editable (and annotations are intact
+   for PDFs you annotated). The stock USB importer documents a **100 MB per
+   file** limit. Verify a separate restore path for any larger archive before
+   resetting. Importing the archives is separate from Weft's relay
+   `restore-notebook` command.
+
+This backs up documents the stock USB interface can expose, not the device,
+the cloud account, or deleted items outside My files. Folder paths are saved
+on the computer but are not reconstructed by manually importing an archive.
+Archive checks and an unchanged listing cannot prove an atomic tablet
+snapshot or that every device setting, tag or template will restore. Keep
+the originals until you have verified the backup.

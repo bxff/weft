@@ -2,6 +2,7 @@
 /**
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
+ *   weft backup --output NEW_FOLDER | --dry-run
  *   weft setup     --host root@10.11.99.1 [--cloud URL --token chd_...] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
@@ -21,6 +22,28 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const command = process.argv[2]
+// Stock USB backup takes neither a relay nor SSH options.
+const backupUsage = 'weft backup --output NEW_FOLDER | --dry-run'
+if (command === 'backup') {
+    try {
+        const { values } = parseArgs({
+            args: process.argv.slice(3),
+            options: { output: { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+        })
+        if (values.help) {
+            console.log(backupUsage)
+            console.log('  --output NEW_FOLDER  Save native .rmdoc archives and a manifest to a new folder.')
+            console.log('  --dry-run            List the documents and reported sizes without saving files.')
+            process.exit(0)
+        }
+        const { backupLibrary } = await import('./backup')
+        if (!await backupLibrary({ output: values.output, dryRun: values['dry-run'] })) process.exitCode = 1
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : 'USB backup failed')
+        process.exitCode = 1
+    }
+    process.exit()
+}
 const flags = (() => {
     try {
         return parseArgs({
@@ -606,5 +629,6 @@ switch (command) {
         break
     default:
         console.log('usage: weft <setup [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }

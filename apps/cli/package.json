@@ -11,7 +11,7 @@
   "files": [
     "src"
   ],
-  "description": "weft installer for the reMarkable: weft setup | doctor | uninstall | link. Run it with bunx.",
+  "description": "Weft tooling for reMarkable: USB notebook backup, installer, and doctor. Run it with bunx.",
   "homepage": "https://weft.page",
   "license": "MIT",
   "publishConfig": {
@@ -24,5 +24,8 @@
   },
   "bugs": {
     "url": "https://github.com/bxff/weft/issues"
+  },
+  "dependencies": {
+    "yauzl": "3.4.0"
   }
 }
