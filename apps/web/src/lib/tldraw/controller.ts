@@ -478,7 +478,7 @@ export class StudioController {
                             if (record?.typeName === 'shape') return record
                             if (!changes.added[id]) return this.editor.getShape(id)
                         })
-                        if (previous && samePageTransform(previous, this.editor.getShapePageTransform(after))) continue
+                        if (previous && sameTransform(previous, this.editor.getShapePageTransform(after))) continue
                     }
                     this.noteChange(after as TLShape, before as TLShape)
                     if (after.typeName === 'binding' && after.type === 'arrow') this.queueArrow(after.fromId)
@@ -1005,9 +1005,8 @@ export class StudioController {
             .map((shape) => ({
                 id: shape.shapeId as TLShapeId,
                 type: overlayShapeType(shape.kind),
-                x: shape.x,
-                y: shape.y,
-                rotation: shape.rotation,
+                // Snapshot reconciliation already treats stored poses as page-relative.
+                ...this.displayOverlayPose(shape, 'page'),
                 index: this.displayIndex(shape),
                 props: browserOverlayProps(shape) as never,
                 opacity: displayOpacity(shape),
@@ -1020,21 +1019,15 @@ export class StudioController {
         // renderRevision describes the projection that authored these props,
         // while native reconciliation may move its authoritative pose.
         const revByShape = new Map(overlay.shapes.map((s) => [s.shapeId, s.renderRevision]))
-        const toUpdate = defs.flatMap((d) => {
+        const toUpdate = defs.filter((d) => {
             const live = this.editor.getShape(d.id)
-            if (!live) return []
-            // A tablet move rewrites the authoritative page pose without
-            // replacing the browser projection revision. Compare both.
+            if (!live) return false
+            if (live.opacity !== d.opacity || (d.index !== undefined && live.index !== d.index) ||
+                live.meta.weft !== true || live.meta.detached !== d.meta.detached) return true
+            // A tablet move changes the accepted pose independently of the hash.
             const desired = Mat.Translate(d.x, d.y).rotate(d.rotation)
-            if (live.opacity === d.opacity && (d.index === undefined || live.index === d.index) &&
-                live.meta.weft === true && live.meta.detached === d.meta.detached &&
-                samePageTransform(this.editor.getShapePageTransform(live), desired) &&
-                hashOf(live, this.editor) === revByShape.get(d.id)) return []
-            if (isPageId(live.parentId)) return [d]
-            // Overlay positions are page-space; tldraw updates of existing
-            // frame/group children take parent-local coordinates.
-            const local = Mat.Compose(Mat.Inverse(this.editor.getShapeParentTransform(live)), desired)
-            return [{ ...d, x: local.e, y: local.f, rotation: Math.atan2(local.b, local.a) }]
+            return !sameTransform(this.editor.getShapeLocalTransform(live), desired) ||
+                hashOf(live, this.editor) !== revByShape.get(d.id)
         })
         if (toCreate.length) this.editor.createShapes(toCreate as never[])
         if (toUpdate.length) this.editor.updateShapes(toUpdate as never[])
@@ -1054,6 +1047,26 @@ export class StudioController {
                 restoreArrowLinks(this.editor, id, shape.props)
             }
         }
+    }
+
+    private displayOverlayPose(shape: OverlayShape, coordinateSpace = shape.coordinateSpace) {
+        const { x, y, rotation } = shape
+        // Unmarked incremental patches keep their historical local interpretation.
+        if (coordinateSpace === 'page') {
+            const live = this.editor.getShape(shape.shapeId as TLShapeId)
+            // The SDK would otherwise pick a nearby container for a new shape.
+            if (!live && shape.coordinateSpace === 'page') {
+                return { x, y, rotation, parentId: this.editor.getCurrentPageId() }
+            }
+            if (live && !isPageId(live.parentId)) {
+                const local = Mat.Compose(
+                    Mat.Inverse(this.editor.getShapeParentTransform(live)),
+                    Mat.Translate(x, y).rotate(rotation),
+                )
+                return { x: local.e, y: local.f, rotation: Math.atan2(local.b, local.a) }
+            }
+        }
+        return { x, y, rotation }
     }
 
     private displayIndex(shape: OverlayShape): IndexKey | undefined {
@@ -2751,14 +2764,16 @@ export class StudioController {
         const previous = shape.type === 'arrow'
             ? this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id)?.props
             : undefined
+        const page = isPageId(shape.parentId) ? undefined : this.editor.getShapePageTransform(shape)
         const base: Omit<OverlayShape, 'rendered' | 'state'> = {
             shapeId: shape.id,
             kind: shape.type as OverlayShape['kind'],
             props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape,
                 previous && typeof previous === 'object' ? previous : undefined) : shape.props,
-            x: shape.x,
-            y: shape.y,
-            rotation: shape.rotation,
+            x: page?.e ?? shape.x,
+            y: page?.f ?? shape.y,
+            rotation: page ? Math.atan2(page.b, page.a) : shape.rotation,
+            coordinateSpace: 'page',
             ...opacityWrite,
             ...(orderVersion && { browserIndex: shape.index, browserIndexVersion: orderVersion }),
             renderRevision: hashOf(shape, this.editor),
@@ -3315,6 +3330,11 @@ export class StudioController {
         let inkChanged = false
         let visibilityChanged = false
         let orderChanged = false
+        const replacements = new Map<string, OverlayShape>()
+        for (const patch of patches) {
+            if (patch.type === 'shape-upserted') replacements.set(patch.shape.shapeId, patch.shape)
+            else if (patch.type === 'shape-removed') replacements.delete(patch.shapeId)
+        }
         const paintInk = () => {
             if (!inkChanged) return
             inkChanged = false
@@ -3357,6 +3377,10 @@ export class StudioController {
                     // and LWW settles it (same rule as shape-upserted).
                     if (this.hasUnprojectedShape(patch.shapeId)) break
                     const removed = this.editor.getShape(patch.shapeId as TLShapeId)
+                    const replacement = replacements.get(patch.shapeId)
+                    // A peer can replace its own ink and upsert the same shape in
+                    // one batch. Update it in place to keep its live local parent.
+                    if (replacement?.coordinateSpace === 'page' && removed?.type === overlayShapeType(replacement.kind)) break
                     if (removed) this.editor.deleteShape(removed.id)
                     orderChanged ||= this.browserOrderTies.size > 0
                     break
@@ -3367,11 +3391,14 @@ export class StudioController {
                     // side, this mirrors it onto the live editor shape)
                     const movedShape = this.editor.getShape(patch.shapeId as TLShapeId)
                     if (movedShape && !this.pendingShapeIds.has(movedShape.id)) {
+                        const { dx, dy } = patch
+                        const inverse = isPageId(movedShape.parentId) ? undefined :
+                            Mat.Inverse(this.editor.getShapeParentTransform(movedShape))
                         this.editor.updateShape({
                             id: movedShape.id,
                             type: movedShape.type,
-                            x: movedShape.x + patch.dx * RM_SCALE,
-                            y: movedShape.y + patch.dy * RM_SCALE,
+                            x: movedShape.x + (inverse ? inverse.a * dx + inverse.c * dy : dx) * RM_SCALE,
+                            y: movedShape.y + (inverse ? inverse.b * dx + inverse.d * dy : dy) * RM_SCALE,
                         })
                     }
                     break
@@ -3438,9 +3465,7 @@ export class StudioController {
                     const def = {
                         id: patch.shape.shapeId as TLShapeId,
                         type: overlayShapeType(patch.shape.kind),
-                        x: patch.shape.x,
-                        y: patch.shape.y,
-                        rotation: patch.shape.rotation,
+                        ...this.displayOverlayPose(patch.shape),
                         index: this.displayIndex(patch.shape),
                         props: browserOverlayProps(patch.shape) as never,
                         opacity: displayOpacity(patch.shape),
@@ -3528,7 +3553,7 @@ function previousPageTransform(shape: TLShape, lookup: (id: TLShapeId) => TLShap
     return transform
 }
 
-function samePageTransform(a: Mat, b: Mat): boolean {
+function sameTransform(a: Mat, b: Mat): boolean {
     return (['a', 'b', 'c', 'd', 'e', 'f'] as const).every(axis => Math.abs(a[axis] - b[axis]) < 1e-9)
 }
 

@@ -104,15 +104,15 @@ async function tabletErase(page: Page, pageId: string, items: ItemRef[]): Promis
 const glyphItems = (shape: OverlayShapeJson, index: number): ItemRef[] =>
     shape.rendered.find((p) => p.partKey === `glyph:${index}`)!.items
 
-for (const grouped of [false, true]) {
-    test(`adopting repeated tablet move snapshots repositions text exactly once (grouped=${grouped})`, async ({ page }) => {
+for (const placement of ['flat', 'framed', 'legacy framed'] as const) {
+    test(`adopting repeated tablet move snapshots repositions text exactly once (${placement})`, async ({ page }) => {
         const { encodeSnapshot } = await import('../packages/sync-engine/src/snapshot')
         const { RM_SCALE } = await import('../packages/rm-ink/src/pen')
         const pageId = crypto.randomUUID()
         await seedText(page, `/app/${DOC}/${pageId}`, 'ab')
         const shape = await textOverlay(page, pageId, 2)
         await synced(page)
-        if (grouped) await page.evaluate(shapeId => {
+        if (placement !== 'flat') await page.evaluate(shapeId => {
             const w = window as any
             const editor = w.__weftEditor as Editor
             const frame = 'shape:native-move-frame' as const
@@ -148,6 +148,12 @@ for (const grouped of [false, true]) {
         const overlayResponse = await page.request.get(`/api/documents/${DOC}/pages/${pageId}/overlay`)
         expect(overlayResponse.ok()).toBe(true)
         const overlay = await overlayResponse.json() as OverlayDocument
+        if (placement === 'legacy framed') {
+            for (const shape of overlay.shapes) {
+                delete shape.coordinateSpace
+                shape.version = { ...shape.version, ts: shape.version.ts + 1 }
+            }
+        }
         let strokes = shape.rendered.flatMap((part) => part.items)
             .map((ref) => crdtId(rm.resolveAuthor(ref.authorUuid), ref.clock))
         let totalDx = 0
@@ -167,6 +173,9 @@ for (const grouped of [false, true]) {
                 headers: { 'content-type': 'application/octet-stream' },
             })
             expect(put.ok()).toBe(true)
+            const accepted = await page.request.get(`/api/documents/${DOC}/pages/${pageId}/overlay`)
+            const acceptedShape = ((await accepted.json()) as OverlayDocument).shapes.find(s => s.shapeId === shape.shapeId)!
+            expect(acceptedShape.coordinateSpace).toBe(placement === 'legacy framed' ? undefined : 'page')
             totalDx += dx
             // Native points round to Float32 on serialization. Keep a subpixel
             // tolerance on the inferred move, but require exact ink ownership.
