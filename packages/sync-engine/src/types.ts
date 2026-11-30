@@ -42,6 +42,8 @@ export interface OverlayShape {
     x: number
     y: number
     rotation: number
+    /** New browser transforms are page-relative, including shapes in local containers. */
+    coordinateSpace?: 'page'
     /** Browser shape opacity. Legacy records may omit it. */
     opacity?: number
     /** Version of the explicit opacity write, when different from the shape version. */
