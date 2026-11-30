@@ -10,17 +10,19 @@ the Weft installer.
    files you want to protect are downloaded onto the tablet first. A file can
    appear in My files without the USB server being able to export it.
 2. From a current Weft source checkout with Bun installed, run `bun install`.
-   Choose a **new** folder on your computer and run:
+   Choose a **new** folder outside the Weft checkout so your private
+   notebooks cannot be accidentally committed, and run:
 
    ```sh
-   bun apps/cli/src/cli.ts backup --output "reMarkable backup"
+   bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"
    ```
 
    Before it starts, the command shows any sizes the tablet reports and how
-   much space is available on the destination drive, if it can check. Tablet sizes are not compressed archive
-   sizes, and some may be unknown. To list each size without writing anything,
-   add `--dry-run`. In an interactive terminal, press Enter for the recommended
-   backup or type `n` to skip without saving files. With noninteractive input
+   much space is available on the destination drive, if it can check. Tablet
+   sizes are not compressed archive sizes, and some may be unknown. Add
+   `--dry-run` to list each size without writing anything. In an interactive
+   terminal, press Enter for the recommended backup or type `n` to skip
+   without saving files. With noninteractive input
    or output, `--output` starts the backup without asking. A scan or an
    intentional skip exits normally but is **not** a backup.
 
