@@ -14,13 +14,14 @@ import { buildSvgLines } from './device-text-svg'
 describe('native imported indentation before editing', () => {
     const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
     const expected = [
-        { depth: 1, glyphX: 100, markerX: 72 },
-        { depth: 2, glyphX: 148, markerX: 120 },
-        { depth: 3, glyphX: 196, markerX: 168 },
+        { depth: 1, glyphX: 100, markerX: 72, marker: '◦' },
+        { depth: 2, glyphX: 148, markerX: 120, marker: '-' },
+        { depth: 3, glyphX: 196, markerX: 168, marker: '•' },
+        { depth: 4, glyphX: 244, markerX: 216, marker: '•' },
     ]
 
     for (const precedingBullet of [false, true]) {
-        for (const { depth, glyphX, markerX } of expected) {
+        for (const { depth, glyphX, markerX, marker } of expected) {
             test(`depth ${depth} ${precedingBullet ? 'following a bullet' : 'without a parent bullet'}`, () => {
                 const original = RmDocument.empty(authorUuid)
                 createRootText(original, { width: 936 })
@@ -41,6 +42,7 @@ describe('native imported indentation before editing', () => {
                 const pageX = root.posX + target.runs[0]!.xs[0]!
                 expect(pageX).toBe(root.posX + glyphX)
                 expect(target.marker?.x).toBe(markerX)
+                expect(target.marker?.text).toBe(marker)
             })
         }
     }
