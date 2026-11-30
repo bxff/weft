@@ -2080,9 +2080,13 @@ export class StudioController {
                     ? { value: nativeList ? prior.style : 1 }
                     : styleForNodeKind(line.kind, old)
                 const extra = write.extra ? [...write.extra] : undefined
+                // Numbered lists ignore a carried bullet depth, but leaving it on
+                // an explicitly unlisted paragraph would turn it back into a bullet.
+                const unlisting = line.kind === 'paragraph' && priorDepth !== undefined &&
+                    prior.indentLevel !== undefined
                 const indent = bullet && !sameStyle
                     ? deeperBullet ? line.listDepth : null
-                    : nativeList && line.kind === 'paragraph' ? null : undefined
+                    : unlisting ? null : undefined
                 if (!sameStyle) {
                     styles.push([anchors[i]!, write.value, extra, indent])
                 }
