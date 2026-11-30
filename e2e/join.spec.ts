@@ -8,13 +8,28 @@ test('the old join URL offers open signup without an invitation', async ({ page 
 })
 
 for (const url of ['/join#old-beta', '/join?code=old-beta']) {
-    test(`coded join link keeps optional legacy redemption (${url})`, async ({ page }) => {
+    test(`coded join link keeps optional legacy redemption (${url})`, async ({ page, baseURL }) => {
+        await page.addInitScript(() => {
+            localStorage.setItem('weft-clerk-pk', 'pk_test_open_beta')
+            Object.assign(window, {
+                __WEFT_CLERK_MOCK__: Promise.resolve({
+                    user: null,
+                    redirectToSignIn: (urls: unknown) => sessionStorage.setItem('test-sign-in', JSON.stringify(urls)),
+                }),
+            })
+        })
         const requests: unknown[] = []
         await page.route('**/api/invite', async route => {
             requests.push(route.request().postDataJSON())
             await route.fulfill({ status: 404, json: { error: 'invites are disabled' } })
         })
         await page.goto(url)
+        await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+        const returnUrl = new URL('/', baseURL).href
+        await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('test-sign-in') ?? 'null'))).toEqual({
+            signInForceRedirectUrl: returnUrl,
+            signUpForceRedirectUrl: returnUrl,
+        })
         await expect(page.getByRole('link', { name: 'Continue to Weft' })).toBeVisible()
         await expect(page.getByRole('button', { name: 'Use invitation' })).toHaveCount(0)
         await page.getByText('Use an existing invitation instead').click()

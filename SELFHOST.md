@@ -50,11 +50,56 @@ a per-IP bucket on `/api/login`, per-route body caps, per-user storage quotas
 and a global capacity watermark. A proxy-level per-IP limit is optional
 hardening, not a prerequisite.
 
+## Same-origin Docker quickstart
+
+Serve the editor and relay from your own server without Clerk or hosted Weft.
+Use this from a fresh checkout:
+
+1. Run `cp .env.example .env`. Set a strong `WEFT_PASSWORD` in the root
+   `.env` and leave `CLERK_SECRET_KEY` empty. Everyone with this password
+   shares one library; use it only with people you trust.
+2. Leave `PUBLIC_CLOUD_URL` and `PUBLIC_CLERK_PUBLISHABLE_KEY` empty in
+   `apps/web/.env` or your shell's build environment. The root `.env` is
+   for Compose; it does not configure the browser build. For the editor on a
+   public domain, set your own `PUBLIC_TLDRAW_LICENSE_KEY` in
+   `apps/web/.env` or export it before building. The SDK may send tldraw a
+   license-usage request that includes the current editor URL and license
+   status. That request is not required to load the editor.
+3. Build and start:
+   ```sh
+   bun install --frozen-lockfile
+   bun run --cwd apps/web build
+   docker compose -f docker-compose.yml -f docker-compose.selfhost.yml up --build -d cloud
+   ```
+   Open <http://localhost:8080/login> to try the browser app. A tablet cannot
+   reach the relay using that URL. For tablet pairing, serve Weft at an
+   HTTPS address the tablet can reach. To use Caddy, set `WEFT_DOMAIN` in
+   the root `.env`, point DNS at your server, open ports 80 and 443, then run:
+   ```sh
+   docker compose -f docker-compose.yml -f docker-compose.selfhost.yml --profile tls up --build -d cloud caddy
+   ```
+   Open `https://<your-domain>/install` to generate the setup command.
+   If you use your own TLS proxy instead, forward HTTP and WebSockets to
+   `127.0.0.1:8080`.
+
+For separate user accounts instead of a shared library, bring your own Clerk
+instance: clear `WEFT_PASSWORD` and set `CLERK_SECRET_KEY` in the root
+`.env`. Set the matching `PUBLIC_CLERK_PUBLISHABLE_KEY` in
+`apps/web/.env` or export it before rebuilding. Leave `PUBLIC_CLOUD_URL`
+empty for same-origin hosting. Clerk is optional and not self-hosted.
+
+The images and packages come from their public registries when building from
+scratch. The app serves its fonts and editor icons from your deployment.
+The tldraw SDK may fetch translations from its own CDN for non-English
+locales. The public Noto fonts are the default; the optional
+deployment-specific native font profile is not a dependency. Weft's own
+error reporting stays off unless you configure it.
+
 ## 1. Run the relay
 
 The relay needs persistent SQLite storage and a process that can keep
-WebSocket connections open. The supplied Docker Compose configuration uses
-Clerk for sign-in. Copy the example environment and set
+WebSocket connections open. The supplied Docker Compose configuration supports
+Clerk or a shared password. For Clerk, copy the example environment and set
 `CLERK_SECRET_KEY` before starting:
 
 ```sh
@@ -77,7 +122,7 @@ HOST=127.0.0.1 PORT=8080 CLOUD_DB=/path/to/weft.db bun --env-file=.env apps/clou
 Set `CLOUD_STATIC_DIR` to an absolute path to the built `apps/web/build`
 directory if the relay should also serve the frontend. Use a TLS reverse
 proxy for public access rather than exposing the plaintext relay port.
-The supplied Compose file does not pass `WEFT_PASSWORD`.
+For Docker in this mode, use the same-origin quickstart above.
 
 ## 2. Get a GlitchTip DSN and wire it in
 
@@ -129,8 +174,43 @@ For Cloudflare Pages, configure your own project and domain. Set
 in the environment before running `scripts/deploy-cf.sh`. Use local Wrangler
 authentication or a secret supplied outside Git.
 
-Once the relay and editor are reachable, connect a tablet from the web setup
-page or follow the [tablet installer guide](device/installer/README.md).
+### Install the tablet
+
+Open `/install` on your deployment, sign in, and generate a token. The setup
+command targets your configured relay. The packaged installer downloads the
+tablet binary from that relay, so it returns 404 if you have not configured
+one. It will not fall back to the hosted Weft relay.
+
+You can instead build and install from a local checkout. For Paper Pro, use
+the release build's target and disable legacy unsigned self-updates:
+
+```sh
+cd device
+cargo zigbuild --locked --no-default-features --release --target aarch64-unknown-linux-musl
+cd ..
+bun apps/cli/src/cli.ts setup --host root@10.11.99.1 --cloud https://weft.example.com --token '<TOKEN>'
+```
+
+This requires Rust with the target installed, Zig, and `cargo-zigbuild`.
+Use the token from your own setup page. The source installer finds the build
+in `device/target` and does not download a binary. See the
+[tablet installer guide](device/installer/README.md) for setup and safeguards.
+
+To use the packaged setup command for a Paper Pro, serve a trusted aarch64
+`rmsyncd` binary you built or verified yourself. After the build above, run:
+
+```sh
+export WEFT_AARCH64_RELEASE="$PWD/device/target/aarch64-unknown-linux-musl/release/rmsyncd"
+docker compose -f docker-compose.yml -f docker-compose.selfhost.yml \
+  -f docker-compose.release.yml --profile tls up --build -d cloud caddy
+```
+
+This mounts that file read-only; it does not sign the binary or enable
+self-updates in builds made with `--no-default-features`. If your own proxy
+supplies HTTPS, omit `--profile tls` and `caddy`. For rM1/rM2, build the
+`armv7-unknown-linux-musleabihf` target and add a corresponding read-only
+mount and `WEFT_DAEMON_RELEASE_ARMV7` in your own override. No binary is
+served by default.
 
 ## 4. Deploy the cloud server (production)
 
