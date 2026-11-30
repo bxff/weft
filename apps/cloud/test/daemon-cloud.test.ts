@@ -13,7 +13,7 @@
  */
 
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
@@ -191,6 +191,114 @@ afterAll(() => {
     daemon?.kill()
     cloud?.stop()
 })
+
+for (const failure of ['temporary', 'truncated-ack', 'capacity', 'quota'] as const) {
+    itDaemon(`first inventory and existing files: ${failure} relay failure`, async () => {
+        const root = mkdtempSync(join(tmpdir(), 'weft-first-inventory-'))
+        const tabletStore = join(root, 'xochitl')
+        const pdfDoc = '33333333-3333-4333-a333-333333333333'
+        const pdfPage = 'cccccccc-cccc-4ccc-accc-cccccccccccc'
+        const localInk = pageWith([[-30, 30, 30, 90]])
+        const localPdf = '%PDF-1.4\n%%EOF'
+        mkdirSync(join(tabletStore, DOC), { recursive: true })
+        for (const [id, page, fileType] of [[DOC, PAGE, ''], [pdfDoc, pdfPage, 'pdf']]) {
+            writeFileSync(join(tabletStore, `${id}.metadata`), JSON.stringify({
+                visibleName: `First library ${id}`, parent: '', type: 'DocumentType',
+                lastModified: '1750000000000', deleted: false,
+            }))
+            writeFileSync(join(tabletStore, `${id}.content`), JSON.stringify({
+                fileType, formatVersion: 2, cPages: { pages: [{ id: page }] },
+            }))
+        }
+        writeFileSync(join(tabletStore, DOC, `${PAGE}.rm`), localInk)
+        writeFileSync(join(tabletStore, `${pdfDoc}.pdf`), localPdf)
+
+        const headers = { authorization: `Bearer dev:first-inventory-${failure}` }
+        const pair = await fetch(`${cloudUrl}/api/pair`, { method: 'POST', headers, body: '{}' })
+        const { token } = (await pair.json()) as { token: string }
+        const ink = `/api/documents/${DOC}/pages/${PAGE}/rm`
+        const pdf = `/api/documents/${pdfDoc}/file`
+        let accepted = false
+        let ticks = 0
+        const attempts: { file: string; afterInventory: boolean }[] = []
+        const gate = Bun.serve({
+            hostname: '127.0.0.1', port: 0,
+            async fetch(req) {
+                const { pathname, search } = new URL(req.url)
+                if (pathname === '/api/changes') ticks++
+                if (req.method === 'PUT' && (pathname === ink || pathname === pdf)) {
+                    attempts.push({ file: pathname, afterInventory: accepted })
+                }
+                // With the temporary failure the tablet starts before the relay
+                // is reachable. Restore service when its normal poll begins.
+                if (pathname === '/ws' || (failure === 'temporary' && ticks === 0) ||
+                    (failure === 'truncated-ack' && req.method === 'GET' &&
+                     ['/api/changes', '/api/revisions', ink].includes(pathname))) {
+                    return new Response(null, { status: 503 })
+                }
+                if (req.method === 'PUT') {
+                    if (failure === 'temporary' && (pathname === ink || pathname === pdf) &&
+                        attempts.filter((a) => a.file === pathname && a.afterInventory).length === 1) {
+                        return new Response(null, { status: 503 })
+                    }
+                    if (pathname === pdf && failure === 'capacity') {
+                        return Response.json({ reason: 'capacity' }, { status: 503 })
+                    }
+                    if (pathname === pdf && failure === 'quota') {
+                        return Response.json({ class: 'sources' }, { status: 507 })
+                    }
+                }
+                const response = await fetch(new Request(cloudUrl + pathname + search, req))
+                if (pathname === '/api/documents' && req.method === 'PUT' && response.ok) accepted = true
+                if (failure === 'truncated-ack' && pathname === ink && req.method === 'PUT' &&
+                    response.ok && attempts.filter((a) => a.file === ink).length === 1) {
+                    // The relay committed the page; the tablet did not receive
+                    // a usable acknowledgment and must safely replay it.
+                    await response.arrayBuffer()
+                    return new Response('{"revision":')
+                }
+                return response
+            },
+        })
+        const config = join(root, 'cloud.json')
+        writeFileSync(config, JSON.stringify({ url: `http://127.0.0.1:${gate.port}`, token }))
+        const child = spawn([DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', tabletStore,
+            '--templates-dir', join(root, 'templates'), '--cloud-config', config],
+        { env: { ...process.env, CLOUD_PULL_SECS: '1' }, stderr: 'ignore' })
+        try {
+            const fetchStored = (path: string) => fetch(cloudUrl + path, { headers })
+            const inkBytes = await until(async () => {
+                const r = await fetchStored(ink)
+                return r.ok ? new Uint8Array(await r.arrayBuffer()) : null
+            }, 5_000)
+            expect(bytesEqual(inkBytes, localInk)).toBe(true)
+            if (failure === 'temporary') {
+                const pdfBytes = await until(async () => {
+                    const r = await fetchStored(pdf)
+                    return r.status === 200 ? r.text() : null
+                }, 5_000)
+                expect(pdfBytes).toBe(localPdf)
+                expect(attempts.filter((a) => a.file === ink)).toHaveLength(2)
+            } else if (failure === 'truncated-ack') {
+                await until(async () => ticks >= 3 ? true : null, 5_000)
+                expect(attempts.filter((a) => a.file === ink)).toHaveLength(2)
+                const stored = await fetchStored(ink)
+                expect(bytesEqual(new Uint8Array(await stored.arrayBuffer()), localInk)).toBe(true)
+            } else {
+                await until(async () => ticks >= 3 ? true : null, 5_000)
+                expect((await fetchStored(pdf)).status).toBe(204)
+                expect(attempts.filter((a) => a.file === ink)).toHaveLength(1)
+            }
+            expect(attempts.filter((a) => a.file === pdf)).toHaveLength(failure === 'temporary' ? 2 : 1)
+            expect(attempts.every((a) => a.afterInventory)).toBe(true)
+        } finally {
+            child.kill()
+            await child.exited
+            gate.stop(true)
+            rmSync(root, { recursive: true, force: true })
+        }
+    }, 15_000)
+}
 
 itDaemon('daemon -> cloud: the local store (page + asset) is mirrored up', async () => {
     const expected = new Uint8Array(readFileSync(pagePath))
