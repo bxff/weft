@@ -110,8 +110,8 @@
         </p>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">1. Enable developer mode.</span>
-            Newer reMarkables gate SSH behind developer mode. On the tablet, open
+            <span style="color: var(--gray-f)">1. Enable developer mode on Paper Pro.</span>
+            The Paper Pro gates SSH behind developer mode. On the tablet, open
             <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span> and turn on
             developer mode. <span style="color: var(--red)">This factory-resets the device.</span>
             Before turning it on, open your important notebooks in the reMarkable desktop or
@@ -187,6 +187,10 @@
             Syncing to <span style="color: var(--gray-b)">{server || 'no server set'}</span>.
             Self-hosting? Point at your own server in
             <a href="/settings" class="wf-link">Settings → Server</a>.
+            {#if !hostedPairing}
+                See the <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md#install-the-tablet" class="wf-link">self-hosted tablet instructions</a>
+                if your relay does not serve a tablet binary.
+            {/if}
         </p>
 
         <p class="my-4">
@@ -247,7 +251,7 @@
         <p class="my-4">
             <span style="color: var(--gray-f)">6. You're synced.</span>
             Your tablet now mirrors its notebooks to your weft account in the cloud. Open
-            them from <a href="/library" class="wf-link">your library</a> at weft.page, in
+            them from <a href="/library" class="wf-link">your library</a>, in
             any browser, from anywhere.
         </p>
 

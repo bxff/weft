@@ -61,7 +61,7 @@ test('pruneBackups keeps only the most recent N', () => {
     const c = store.backup(dest)
     expect(readdirSync(dest).length).toBe(3)
 
-    store.pruneBackups(dest, 2)
+    store.pruneBackups(dest, 2, c)
     expect(existsSync(a)).toBe(false) // oldest pruned
     expect(existsSync(b)).toBe(true)
     expect(existsSync(c)).toBe(true)
@@ -72,8 +72,8 @@ test('pruneBackups is a no-op when under the keep count', () => {
     const dbDir = mkdtempSync(join(tmpdir(), 'weft-db-'))
     const store = new CloudStore(join(dbDir, 'live.db'))
     const dest = mkdtempSync(join(tmpdir(), 'weft-bak-'))
-    store.backup(dest)
-    store.pruneBackups(dest, 10)
+    const published = store.backup(dest)
+    store.pruneBackups(dest, 10, published)
     expect(readdirSync(dest).length).toBe(1)
 })
 
@@ -243,10 +243,10 @@ test('two stores publishing in the same millisecond keep distinct completed arch
         const b = second.backup(dest)
         expect(a).not.toBe(b)
         expect(readdirSync(dest).sort()).toEqual([basename(a), basename(b)])
-        second.pruneBackups(dest, 1)
+        second.pruneBackups(dest, 1, b)
         expect(readdirSync(dest)).toEqual([basename(b)])
         const c = first.backup(dest)
-        first.pruneBackups(dest, 1)
+        first.pruneBackups(dest, 1, c)
         expect(readdirSync(dest)).toEqual([basename(c)])
     } finally {
         setSystemTime()
@@ -303,7 +303,7 @@ test.each(['staged blob', 'staged directory', 'published directory'] as const)(
             // Model the real periodic backup caller: retention runs only on success.
             const rotate = () => {
                 const result = store.backup(dest)
-                store.pruneBackups(dest, 1)
+                store.pruneBackups(dest, 1, result)
                 return result
             }
             const sync = fs.fsyncSync
@@ -342,3 +342,41 @@ test.each(['staged blob', 'staged directory', 'published directory'] as const)(
         }
     },
 )
+
+test('rotation preserves the last confirmed archive when a newer publication fails', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-backup-rotation-'))
+    const dest = join(dir, 'archives')
+    setSystemTime(new Date('2026-11-20T00:00:00.000Z'))
+    try {
+        const earlier = new CloudStore(join(dir, 'earlier.db'))
+        const later = new CloudStore(join(dir, 'later.db'))
+        earlier.putFile('u', 'd1', body)
+        const good = earlier.backup(dest)
+        const sync = fs.fsyncSync
+        const rename = fs.renameSync
+        let published = false
+        const renamed = spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+            rename(from, to)
+            if (String(from).includes('.incomplete-')) published = true
+        })
+        const syncing = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+            if (published) {
+                // The earlier rotator resumes while the newer rename is visible.
+                earlier.pruneBackups(dest, 1, good)
+                throw new Error('Injected publication fsync failure')
+            }
+            sync(fd)
+        })
+        try {
+            expect(() => later.backup(dest)).toThrow('Injected publication fsync failure')
+        } finally {
+            syncing.mockRestore()
+            renamed.mockRestore()
+        }
+        expect(readdirSync(dest)).toEqual([basename(good)])
+        expect(restoreBackup(good, join(dir, 'restored')).getFile('u', 'd1')).toEqual(body)
+    } finally {
+        setSystemTime()
+        rmSync(dir, { recursive: true, force: true })
+    }
+})

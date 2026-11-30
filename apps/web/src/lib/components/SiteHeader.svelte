@@ -3,6 +3,8 @@
     import { docsUrl } from '$lib/settings'
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
 
+    let { signInReturnPath }: { signInReturnPath?: string } = $props()
+
     let userLabel = $state<string | null>(null)
     let ready = $state(false)
 
@@ -28,7 +30,7 @@
         {#if userLabel}
             <a href="/library" class="wf-link">Open notes</a>
         {:else if showSignIn}
-            <button type="button" class="wf-nav" style="cursor: pointer" onclick={() => void signIn()}>Sign in</button>
+            <button type="button" class="wf-nav" style="cursor: pointer" onclick={() => void signIn(signInReturnPath)}>Sign in</button>
         {:else if ready}
             <a href="/library" class="wf-link">Open notes</a>
         {/if}

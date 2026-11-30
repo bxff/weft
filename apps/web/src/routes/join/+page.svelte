@@ -37,7 +37,7 @@
 </script>
 
 <div class="mx-auto grid size-full min-h-screen max-w-[1280px] grid-cols-1 grid-rows-[min-content_auto_min-content] gap-4 p-4">
-    <SiteHeader />
+    <SiteHeader signInReturnPath="/" />
 
     <!-- Block centered in the viewport, text left-aligned. -->
     <main class="grid place-content-center">
