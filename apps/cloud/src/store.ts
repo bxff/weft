@@ -515,9 +515,9 @@ export class CloudStore {
   /**
    * Per-document storage breakdown. Grouped into created blobs (pages +
    * overlays + assets + thumbnails), op log, snapshots, and the source file
-   * (pdf/epub), kept separate because sources have their own quota class and
-   * `sourceBytes > 0` is the residency signal (a source-less pdf/epub doc is
-   * tablet-only). Descending by total. Per-user items with no doc (templates,
+   * (pdf/epub), kept separate because sources have their own quota class.
+   * Byte totals are not evidence that a file can be read. Descending by total.
+   * Per-user items with no doc (templates,
    * failure reports) aren't listed, so the sum can be slightly below the usage
    * counters.
    */
@@ -1982,6 +1982,23 @@ export class CloudStore {
       )
       .all(user)
       .map((r) => r.doc);
+  }
+
+  /** Source IDs with their full expected backing file at the time of the
+   * settings check. Unlike the daemon inventory, this checks the disk without
+   * reading file contents or changing the existing quota/eviction behavior. */
+  availableSources(user: string): string[] {
+    const rows = this.db
+      .query<{ doc: string; path: string; size: number }, [string]>(
+        "SELECT doc, path, size FROM files WHERE user_id=? ORDER BY doc",
+      )
+      .all(user);
+    return rows.filter(({ path, size }) => {
+      const resolved = this.storedBlobPath(path);
+      if (!resolved || size <= 0) return false;
+      const stat = statSync(resolved, { throwIfNoEntry: false });
+      return stat?.isFile() && stat.size === size;
+    }).map(({ doc }) => doc);
   }
 
   /** Delete a document's source file (row + bytes on disk). Returns the freed

@@ -1471,12 +1471,14 @@ export function startCloud(
       }
 
       // Per-doc storage breakdown (#55): which documents the bytes belong
-      // to (blob/ops/snapshots/source) — the "why is my storage full"
-      // answer, and (via sourceBytes) the residency signal for the settings
-      // tree's "tablet only" chip.
+      // to (blob/ops/snapshots/source) and which sources have backing files
+      // now. Neither reports whether a tablet has finished syncing.
       if (path === "/api/usage/breakdown" && req.method === "GET") {
         return json({
           docs: store.usageByDoc(user),
+          ...(url.searchParams.get("include") === "source-availability"
+            ? { availableSources: store.availableSources(user) }
+            : {}),
           created: {
             bytes: store.usageBytes(user, "created"),
             limit: quotaFor(user, "created"),

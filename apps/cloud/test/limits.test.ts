@@ -238,10 +238,11 @@ test("GET /api/usage/breakdown groups a user's bytes by document, source split o
       created: { bytes: number; limit: number };
       sources: { bytes: number; limit: number };
     };
+    expect(body).not.toHaveProperty("availableSources");
     // descending by total, both docs present, blob bytes attributed
     expect(body.docs[0]!.doc).toBe("fat");
     expect(body.docs[0]!.blobBytes).toBeGreaterThanOrEqual(50_000);
-    // the source file is split out of blob (the residency signal)
+    // the source file is split out of the general blob byte count
     expect(body.docs[0]!.sourceBytes).toBe(20_000);
     const thin = body.docs.find((d) => d.doc === "thin")!;
     expect(thin.blobBytes).toBeGreaterThanOrEqual(1_000);
