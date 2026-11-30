@@ -19,6 +19,7 @@ import {
   signSelfHostToken,
 } from "./auth";
 import { encodeSnapshot } from "@weft/sync-engine";
+import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
@@ -212,7 +213,11 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
 }
 
 export function startCloud(
-  opts: { port?: number; db?: string; staticDir?: string } = {},
+  opts: {
+    port?: number; db?: string; staticDir?: string;
+    /** Constructor-only public key for a signed synthetic Clerk session. */
+    testClerkJwtKey?: string;
+  } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
   // Restore requires taking the relay offline. A replacement process (even
@@ -225,6 +230,15 @@ export function startCloud(
       "Set only one of WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted), not both.",
     );
   }
+  const accountOrigin = process.env.WEFT_ACCOUNT_AUTHORIZED_ORIGIN;
+  const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
+  const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
+    !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
+  const activeExports = new Set<string>();
+  // One outstanding ticket per account, consumed before its browser download.
+  // Standard browser downloads cannot attach an Authorization header.
+  const accountExports = new Map<string, { userId: string; expires: number }>();
+  const exportHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
   const dbPath = opts.db ?? ":memory:";
   const store = new CloudStore(dbPath);
   store.guardDeletionLedgerStartup(dbPath, process.env);
@@ -609,6 +623,7 @@ export function startCloud(
           firmware: "",
           model: "cloud",
           authMode,
+          accountExport,
         });
       }
 
@@ -741,7 +756,41 @@ export function startCloud(
         return serveStatic(staticDir, path, req);
       }
 
-      let auth = await authenticate(req, store);
+      if ((path === "/api/account/export" || path === "/api/account/export/download") &&
+          (!accountExport || req.headers.get("origin") !== accountOrigin)) {
+        return json({ error: "not found" }, 404, exportHeaders);
+      }
+
+      if (path === "/api/account/export/download" && req.method === "POST") {
+        if (req.headers.get("content-type")?.split(";")[0] !==
+            "application/x-www-form-urlencoded") return json({ error: "not found" }, 404, exportHeaders);
+        const body = await readBytes(req, 128);
+        if ("error" in body) return body.error;
+        // Put the bearer grant in the form body, never a URL/access-log query.
+        const ticket = new URLSearchParams(new TextDecoder().decode(body.bytes)).get("ticket") ?? "";
+        const grant = accountExports.get(ticket);
+        accountExports.delete(ticket);
+        if (!grant || grant.expires <= Date.now() ||
+            store.isAccountFenced(grant.userId)) return json({ error: "not found" }, 404, exportHeaders);
+        if (activeExports.has(grant.userId) || activeExports.size >= 2) {
+          return json({ error: "export busy; please retry" }, 409, exportHeaders);
+        }
+        activeExports.add(grant.userId);
+        try {
+          return new Response(streamNotebookExport(store, grant.userId, () => activeExports.delete(grant.userId)), {
+            headers: {
+              ...exportHeaders, "content-type": "application/x-tar",
+              "content-disposition": 'attachment; filename="weft-notebooks.tar"',
+              "x-content-type-options": "nosniff",
+            },
+          });
+        } catch {
+          activeExports.delete(grant.userId);
+          return json({ error: "export unavailable; please retry" }, 503, exportHeaders);
+        }
+      }
+
+      let auth = await authenticate(req, store, opts.testClerkJwtKey);
       // #70: a browser WS connects with a single-use ?ticket= instead of the
       // session JWT in the URL. Resolve it here (authenticate() only knows
       // headers/JWTs). Consume the nonce unconditionally — even an expired one
@@ -785,6 +834,32 @@ export function startCloud(
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (path === "/api/account/export" && req.method === "POST") {
+        if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== accountOrigin ||
+            auth.clerkIssuer !== providerIssuer) return json({ error: "not found" }, 404, exportHeaders);
+        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, exportHeaders);
+        if (activeExports.has(user) || activeExports.size >= 2) {
+          return json({ error: "export busy; please retry" }, 409, exportHeaders);
+        }
+        activeExports.add(user);
+        try {
+          for (const [ticket, grant] of accountExports) {
+            if (grant.userId === user || grant.expires <= Date.now()) accountExports.delete(ticket);
+          }
+          if (await accountExportHasMissingImages(store, user, req.signal)) {
+            return json({ error: "export-missing-images" }, 409, exportHeaders);
+          }
+          req.signal.throwIfAborted();
+          if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, exportHeaders);
+        } finally {
+          activeExports.delete(user);
+        }
+        const now = Date.now();
+        const ticket = crypto.randomUUID();
+        accountExports.set(ticket, { userId: user, expires: now + 30_000 });
+        return json({ ticket }, 200, exportHeaders);
+      }
 
       // Admin quota control (STORAGE-PLAN §1): set/clear one user's per-class
       // override without ssh+sqlite. Body: { userId, class, bytes } — bytes
