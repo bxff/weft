@@ -105,3 +105,20 @@ test('editing native list depth preserves unknown style properties', () => {
     expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBeUndefined()
     expect(doc.rootTextBlock?.text.styles.get('0:0')?.extra).toEqual(Uint8Array.from(unknown))
 })
+
+test.each([false, true])('replay a saved legacy style operation with clearIndent=%s', clearIndent => {
+    const doc = RmDocument.empty(AUTHOR)
+    const overlay: OverlayDocument = { shapes: [] }
+    applyOps(doc, overlay, [{
+        type: 'edit-root-text',
+        create: {},
+        inserts: [{ afterKey: null, text: 'Imported list' }],
+        styles: [['0:0', 1, [0x21, 3, 0x34, 2, 0, 0, 0]]],
+    }], { authorUuid: AUTHOR })
+    expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBe(2)
+    const replay = JSON.parse(JSON.stringify([{
+        type: 'edit-root-text', styles: [['0:0', 1, undefined, clearIndent]],
+    }]))
+    applyOps(doc, overlay, replay, { authorUuid: AUTHOR })
+    expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBe(clearIndent ? undefined : 2)
+})

@@ -118,8 +118,9 @@ export type LocalOp =
           inserts?: { afterKey: string | null; text?: string; codes?: number[] }[]
           deleteKeys?: string[]
           /** [anchor char key, ParagraphStyle, wire extra bytes (size /
-           *  indent property pairs) or undefined, native indent override?] LWW sets. */
-          styles?: [anchor: string, style: number, extra?: number[], indent?: number | null][]
+           *  indent property pairs) or undefined, native indent override?] LWW sets.
+           * A persisted boolean uses the legacy clear-indent flag. */
+          styles?: [anchor: string, style: number, extra?: number[], indent?: number | null | boolean][]
       }
 
 export interface ApplyOptions {
@@ -527,7 +528,10 @@ function applyLocalOps(
                     }
                 }
                 if (op.deleteKeys?.length) deleteText(doc, op.deleteKeys.map(parseKey))
-                for (const [key, style, extra, indent] of op.styles ?? []) {
+                for (const [key, style, extra, storedIndent] of op.styles ?? []) {
+                    const indent = typeof storedIndent === 'boolean'
+                        ? storedIndent ? null : undefined
+                        : storedIndent
                     setParagraphStyle(doc, parseKey(key), style, {
                         authorUuid: opts.authorUuid,
                         ...(extra?.length ? { extra: new Uint8Array(extra) } : {}),
