@@ -2069,7 +2069,8 @@ export class StudioController {
                 const old = line.deviceStyle ?? paras[i]!.style
                 const prior = paras[i]!
                 const sameKind = nodeKindForParagraph(prior) === line.kind
-                const write = sameKind && line.kind === 'bullet2' &&
+                // A native indent renders as a list but still uses a plain style register.
+                const write = sameKind && (line.kind === 'bullet' || line.kind === 'bullet2') &&
                     isNativeIndentedPlain(prior.style, prior.indentLevel)
                     ? { value: prior.style }
                     : styleForNodeKind(line.kind, old)

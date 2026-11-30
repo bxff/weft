@@ -54,8 +54,8 @@ export function parseDeviceIndent(value: unknown): number | undefined {
     return Number.isInteger(n) && n >= 0 && n <= 0xffffffff ? n : undefined
 }
 
-export function isNativeIndentedPlain(style: number | null, indent?: number): boolean {
-    return (style === 0 || style === 1) && indent !== undefined && indent >= 1
+export function isNativeIndentedPlain(style: number | null, indent?: number): indent is number {
+    return (style === 0 || style === 1) && indent !== undefined && indent >= 0
 }
 
 export function nodeKindForParagraph(p: {
@@ -73,8 +73,9 @@ export function nodeKindForParagraph(p: {
     if (p.style === 10) return 'ordered'
     if (p.style === 11) return 'ordered2'
     // plain + indent property renders as a bullet at that depth
-    if (isNativeIndentedPlain(p.style, p.indentLevel)) return 'bullet2'
-    if (p.indentLevel === 0 && (p.style === 0 || p.style === 1)) return 'bullet'
+    if (isNativeIndentedPlain(p.style, p.indentLevel)) {
+        return p.indentLevel > 0 ? 'bullet2' : 'bullet'
+    }
     return 'paragraph'
 }
 
@@ -260,11 +261,12 @@ export function richTextToLines(rt: TLRichText): RichLine[] {
                     continue
                 }
                 const attr = deviceStyleOf(child)
+                const indent = parseDeviceIndent(child.attrs?.deviceIndent)
                 const kind: NodeKind =
                     depth >= 2
                         ? nestedKind
                         : attr === 5 || attr === 11 ||
-                            (!ordered && isNativeIndentedPlain(attr, parseDeviceIndent(child.attrs?.deviceIndent)))
+                            (!ordered && isNativeIndentedPlain(attr, indent) && indent > 0)
                           ? nestedKind
                           : flatKind
                 pushBlock(child, kind)

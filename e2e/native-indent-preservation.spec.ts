@@ -2,7 +2,9 @@ import { expect, test } from '@playwright/test'
 import { CLOUD_ORIGIN, E2E_USER, useCloudMode } from './cloud-mode'
 import { devicePut, deviceToken } from './device-blob'
 import {
+    crdtIdKey,
     createRootText,
+    deleteText,
     encodeStyleExtra,
     insertText,
     linearizeRootText,
@@ -105,3 +107,38 @@ for (const c of [
             style: c.convert ? 10 : c.style,
         })
     })
+
+test('typing into a flat native bullet preserves the tombstoned style register', async ({ page }) => {
+    const notebook = '22222222-2222-4222-a222-222222222222'
+    const pid = '4321c2d3-0000-4000-a000-000000000005'
+    const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
+    const source = RmDocument.empty(authorUuid)
+    createRootText(source)
+    const opener = insertText(source, null, 'XFlat native bullet', { authorUuid })
+    deleteText(source, [opener], { authorUuid })
+    const shadow = crdtIdKey(opener)
+    const style = { value: 1, timestamp: opener, extra: encodeStyleExtra({ indent: 0 }) }
+    source.rootTextBlock!.text.styles.set('0:0', style)
+    source.rootTextBlock!.text.styles.set(shadow, style)
+    await devicePut(await deviceToken(), notebook, pid, source.serialize())
+
+    await page.goto(`/app/${notebook}/${pid}`)
+    const column = page.locator('.tl-shape[data-shape-type="device-text"]')
+    await expect(column.locator('svg')).toContainText('Flat native bullet')
+    await page.evaluate(() => {
+        const editor = (window as unknown as { __weftEditor: { setEditingShape(id: string): void } }).__weftEditor
+        editor.setEditingShape('shape:device-text')
+    })
+    await expect(column.locator('.ProseMirror ul')).toHaveText('Flat native bullet')
+    await page.keyboard.press('End')
+    await page.keyboard.type(' edit')
+    await page.keyboard.press('Escape')
+    await expect(column.locator('svg')).toContainText('Flat native bullet edit')
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+
+    const response = await page.request.get(`/api/documents/${notebook}/pages/${pid}/rm`)
+    expect(response.ok()).toBe(true)
+    const saved = RmDocument.parse(await response.body()).tree().rootText!
+    expect(linearizeRootText(saved)[0]).toMatchObject({ style: 1, indentLevel: 0 })
+    expect(saved.styles.get(shadow)).toEqual(style)
+})
