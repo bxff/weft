@@ -123,6 +123,7 @@
         new Map((usage?.docs ?? []).map((d) => [d.doc, d.sourceBytes])),
     )
     const tabletOnly = (d: { id: string; type: string }) =>
+        usage !== null &&
         (d.type === 'pdf' || d.type === 'epub') &&
         !excluded.has(d.id) &&
         (sourceBytesOf.get(d.id) ?? 0) === 0
@@ -202,6 +203,7 @@
 
     async function loadSyncSettings(context: SyncContext) {
         syncLoad = 'loading'
+        usage = null
         reports = []
         exclusionsBusy = false
         exclusionSaveFailed = false
@@ -211,30 +213,31 @@
             const { authHeaders } = await import('$lib/authedAsset')
             const headers = await authHeaders(relay)
             if (!syncContextCurrent(context)) return refreshSyncScope()
-            const request = async (path: string) => {
+            async function request<T>(path: string): Promise<T> {
                 const response = await fetch(relay + path, {
                     headers,
                     signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
                 })
                 if (!response.ok) throw new Error(`Sync settings request failed (${response.status})`)
-                return response
+                return await response.json() as T
             }
 
-            // A failure report is helpful, but not needed to manage sync settings.
-            void request('/api/telemetry/failures')
-                .then(async response => {
-                    const body = (await response.json()) as { reports: typeof reports }
-                    if (syncContextCurrent(context)) reports = body.reports ?? []
-                })
-                .catch(() => {})
+            // Sizes and device reports are useful even on their own. Neither
+            // should block the notebook/exclusion controls.
+            function optional<T>(path: string, apply: (body: T) => void) {
+                void request<T>(path).then(body => {
+                    if (syncContextCurrent(context)) apply(body)
+                }).catch(() => {})
+            }
+            optional<NonNullable<typeof usage>>('/api/usage/breakdown', body => { usage = body })
+            optional<{ reports: typeof reports }>('/api/telemetry/failures', body => { reports = body.reports ?? [] })
 
-            const [nextUsage, { documents }, exclusions] = await Promise.all([
-                request('/api/usage/breakdown').then(r => r.json() as Promise<NonNullable<typeof usage>>),
-                request('/api/documents').then(r => r.json() as Promise<{ documents: typeof allDocs }>),
-                request('/api/sync-exclusions').then(r => r.json() as Promise<{
+            const [{ documents }, exclusions] = await Promise.all([
+                request<{ documents: typeof allDocs }>('/api/documents'),
+                request<{
                     docs: string[]
                     info?: { id: string; name: string | null; type: string | null; parent: string | null }[]
-                }>),
+                }>('/api/sync-exclusions'),
             ])
             if (!syncContextCurrent(context)) return refreshSyncScope()
 
@@ -248,7 +251,6 @@
                 parent: d.parent ?? '',
             }))
             const nextExcluded = new Set(exclusions.docs)
-            usage = nextUsage
             allDocs = [...documents, ...remembered]
             excluded = nextExcluded
             syncLoad = 'ready'

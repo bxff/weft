@@ -127,6 +127,24 @@ test('settings: unreachable sync reports do not block sync controls', async ({ p
     await expect(storage.getByTestId('storage-meters')).toBeVisible()
 })
 
+test('settings: unavailable storage usage does not block toggles or mislabel PDFs', async ({ page }) => {
+    const user = 'e2e-settings-pdf'
+    const id = 'settings-test-pdf'
+    const seed = await fetch(relay.origin + '/api/documents', {
+        method: 'PUT',
+        headers: { authorization: `Bearer dev:${user}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ documents: [{ id, name: 'Cloud PDF', type: 'pdf', lastModified: 1, pages: [] }] }),
+    })
+    expect(seed.ok).toBeTruthy()
+    await enterCloudMode(page, user)
+    await page.route(relay.origin + '/api/usage/breakdown', route => route.fulfill({ status: 404 }))
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByRole('checkbox', { name: 'Cloud PDF' })).toBeChecked()
+    await expect(storage.getByTestId('storage-meters')).toHaveCount(0)
+    await expect(storage.getByTestId(`residency-chip-${id}`)).toHaveCount(0)
+})
+
 test('settings: a failed sync toggle stays unchanged and can be retried', async ({ page }) => {
     await enterCloudMode(page, USER)
     const url = relay.origin + '/api/sync-exclusions'
