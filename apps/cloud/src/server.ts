@@ -353,11 +353,11 @@ export function startCloud(
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-op-base, x-weft-publication-asset-sha256",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-publication-status, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-root-text-authority, x-weft-publication-status, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -1565,7 +1565,7 @@ export function startCloud(
         if (excluded) return excluded;
         const body = await readBytes(req, 20 * 1024 * 1024);
         if ("error" in body) return body.error;
-        if (!store.canPlaceBrowserImage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
+        if (!store.canPublishBrowserPage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
         const digest = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
         if (digest !== req.headers.get("x-weft-publication-asset-sha256")) return json({ error: "Image bytes do not match" }, 409);
         // Only the exact same asset may retry under a placement name. Check
@@ -1892,34 +1892,40 @@ export function startCloud(
 
       // Snapshot channel (#45): whole-page compacted .rm at a version.
       const snapMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-once)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-once|root-text-once)$/.exec(path);
       if (snapMatch) {
         const { doc, page } = pageParams(snapMatch);
-        const guarded = snapMatch[3] === "snapshot-once";
+        const guarded = snapMatch[3] !== "snapshot";
+        const textPublication = snapMatch[3] === "root-text-once";
         if (req.method === "PUT") {
           const publication = req.headers.get("x-weft-publication-id");
           const expectedAuthority = req.headers.get("x-weft-snapshot-authority");
           const predecessor = req.headers.get("x-weft-publication-base");
           const assetHash = req.headers.get("x-weft-publication-asset-sha256");
+          const opPredecessor = req.headers.get("x-weft-publication-op-base");
           const base = Number(predecessor);
+          const opBase = Number(opPredecessor);
           if (guarded) {
             if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
             const excluded = excludedUpload(user, doc);
             if (excluded) return excluded;
             if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !expectedAuthority || !/^[a-f0-9-]{36}$/.test(expectedAuthority) ||
                 !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
-                !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
+                (textPublication
+                  ? assetHash !== null || !opPredecessor || !/^\d+$/.test(opPredecessor) || !Number.isSafeInteger(opBase)
+                  : opPredecessor !== null || !assetHash || !/^[a-f0-9]{64}$/.test(assetHash))) {
               return json({ error: "Invalid snapshot publication identity" }, 400);
             }
-          } else if (publication !== null || expectedAuthority !== null || predecessor !== null || assetHash !== null) {
+          } else if (publication !== null || expectedAuthority !== null || predecessor !== null || opPredecessor !== null || assetHash !== null) {
             return json({ error: "Use the exact-publication route" }, 400);
           }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
           if (guarded) {
-            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+            const scope = textPublication ? { opBase } : { assetHash: assetHash! };
+            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, scope,
               expectedAuthority === snapshotAuthority,
-              () => storageGuard(user, body.bytes.length));
+              (size) => storageGuard(user, size));
             if ("rejected" in saved) {
               // This gate is only reachable after exact receipt lookup and
               // the same-authority, unpruned predecessor checks.
@@ -1959,7 +1965,7 @@ export function startCloud(
           // 204, not 404: "no snapshot yet" is the NORMAL bootstrap answer
           // for ops-only and empty pages — a 404 makes the browser log a
           // console error on every page open (owner-reported noise)
-          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding", "x-weft-snapshot-authority": snapshotAuthority };
+          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding", "x-weft-snapshot-authority": snapshotAuthority, "x-weft-root-text-authority": snapshotAuthority };
           if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes

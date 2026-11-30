@@ -1538,19 +1538,21 @@ export class CloudStore {
   /** Receipt lifetime is bounded by normal checkpoint retention. If a receipt
    * disappears the expected predecessor no longer matches, so never reapply. */
   putSnapshotOnce<T>(user: string, doc: string, page: string, container: Uint8Array,
-    id: string, base: number, assetHash: string, liveAuthority: boolean, admit: () => T | null,
-  ): { seq: number; merged: boolean; duplicate: boolean } | { rejected: T } | { refused: "uncommitted" | "unknown" | "asset" | "authority" } {
+    id: string, base: number, scope: { assetHash: string } | { opBase: number },
+    liveAuthority: boolean, admit: (size: number) => T | null,
+  ): { seq: number; merged: boolean; duplicate: boolean } | { rejected: T } | { refused: "uncommitted" | "unknown" | "asset" | "authority" | "text" } {
     const digest = sha256hex(container);
+    const receiptScope = "assetHash" in scope ? scope.assetHash : scope.opBase;
     return withFullDurability(this.db, () => this.publishPage(user, doc, page, () => {
-      if (!this.canPlaceBrowserImage(user, doc, page)) return { refused: "unknown" };
+      if (!this.canPublishBrowserPage(user, doc, page)) return { refused: "unknown" };
       const receipt = this.db.query<{ seq: number; publication: string }, [string, string, string, string]>(`
         SELECT seq, publication FROM page_snapshots
         WHERE user_id=? AND doc=? AND page=? AND json_extract(publication, '$[0]')=?
       `).get(user, doc, page, id);
       const current = this.latestSnapshotRow(user, doc, page);
       if (receipt) {
-        const [, oldBase, oldDigest, merged, oldAssetHash] = JSON.parse(receipt.publication);
-        if (oldBase !== base || oldDigest !== digest || oldAssetHash !== assetHash || !current) return { refused: "unknown" };
+        const [, oldBase, oldDigest, merged, savedScope] = JSON.parse(receipt.publication);
+        if (oldBase !== base || oldDigest !== digest || savedScope !== receiptScope || !current) return { refused: "unknown" };
         this.readRequiredCheckpoint(current);
         return { seq: receipt.seq, merged, duplicate: true };
       }
@@ -1562,17 +1564,57 @@ export class CloudStore {
       // Without an intervening pruned receipt, absence proves non-acceptance.
       if (floor > base || (current?.seq ?? 0) < base) return { refused: "unknown" };
       if ((current?.seq ?? 0) !== base) return { refused: "uncommitted" };
-      const rejected = admit();
-      if (rejected !== null) return { rejected };
-      // This path is for real browser checkpoints, not the legacy opaque PUT.
-      const snapshot = RmDocument.parse(decodeSnapshot(container).rm);
-      const placement = [...snapshot.tree().walk()].find(([, item]) => item.kind === "image" &&
-        (item.filename === `${id}.png` || item.filename === `${id}.jpg`));
-      const item = placement?.[1];
-      if (item?.kind !== "image" || !item.filename) return { refused: "asset" };
-      const asset = this.getAsset(user, doc, page, item.filename);
-      if (!asset || sha256hex(asset) !== assetHash) return { refused: "asset" };
-      const result = this.putSnapshotMerged(user, doc, page, container);
+      let result: { seq: number; merged: boolean };
+      if ("assetHash" in scope) {
+        const rejected = admit(container.length);
+        if (rejected !== null) return { rejected };
+        const snapshot = RmDocument.parse(decodeSnapshot(container).rm);
+        const placement = [...snapshot.tree().walk()].find(([, item]) => item.kind === "image" &&
+          (item.filename === `${id}.png` || item.filename === `${id}.jpg`));
+        const item = placement?.[1];
+        if (item?.kind !== "image" || !item.filename) return { refused: "asset" };
+        const asset = this.getAsset(user, doc, page, item.filename);
+        if (!asset || sha256hex(asset) !== scope.assetHash) return { refused: "asset" };
+        result = this.putSnapshotMerged(user, doc, page, container);
+      } else {
+        const head = this.latestOpSeq(user, doc, page);
+        if (head !== scope.opBase) return { refused: "uncommitted" };
+        let source: RmDocument;
+        try {
+          source = RmDocument.parse(container);
+        } catch {
+          return { refused: "text" };
+        }
+        const root = source.rootTextBlock;
+        if (!root || source.blocks.filter(block => block.type === "rootText").length !== 1 ||
+            source.blocks.some(block => block.type !== "authorIds" && block.type !== "rootText")) {
+          return { refused: "text" };
+        }
+        const previous = this.stateAt(user, doc, page, head);
+        const authors = source.authorTable();
+        const native = current || head
+          ? RmDocument.parse(previous.rm)
+          : RmDocument.empty(authors.get(1) ?? DEVICE_BRIDGE_AUTHOR);
+        const registered = native.authorTable();
+        // The fragment's indices are native file-local references. It may
+        // add authors, but it cannot change the meaning of existing slots.
+        for (const [slot, uuid] of registered) {
+          if (authors.get(slot) !== uuid) return { refused: "text" };
+        }
+        for (const [slot, uuid] of authors) {
+          if (!registered.has(slot) && native.resolveAuthor(uuid) !== slot) return { refused: "text" };
+        }
+        // Exact predecessors let us keep the browser's original character
+        // IDs. The rest of the authoritative page, including ink and images,
+        // comes entirely from the current relay checkpoint and op tail.
+        const rootIndex = native.rootTextBlock ? native.blocks.indexOf(native.rootTextBlock) : -1;
+        if (rootIndex >= 0) native.blocks[rootIndex] = root;
+        else native.blocks.push(root);
+        const bytes = encodeSnapshot(native.serialize(), previous.overlay);
+        const rejected = admit(bytes.length);
+        if (rejected !== null) return { rejected };
+        result = { seq: this.putSnapshot(user, doc, page, bytes, false, head), merged: true };
+      }
       this.recordOpChange(user, doc, page, "web");
       const saved = this.latestSnapshotRow(user, doc, page);
       if (saved?.seq !== result.seq) throw new Error("Prepared checkpoint is not the current head");
@@ -1580,7 +1622,7 @@ export class CloudStore {
       if (!path) throw new Error("Prepared checkpoint file is missing");
       this.syncPath(path);
       this.syncPath(dirname(path));
-      this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged, assetHash]), result.seq]);
+      this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged, receiptScope]), result.seq]);
       return { ...result, duplicate: false };
     }));
   }
@@ -1628,7 +1670,7 @@ export class CloudStore {
     this.putSnapshot(user, doc, page, encodeSnapshot(bytes, overlay), false, 0);
   }
 
-  canPlaceBrowserImage(user: string, doc: string, page: string): boolean {
+  canPublishBrowserPage(user: string, doc: string, page: string): boolean {
     if (this.isAccountFenced(user)) return false;
     const list = JSON.parse(this.visibleDocuments(user)) as { documents?: { id: string; deleted?: boolean; parent?: string; pages?: { id: string }[] }[] };
     return list.documents?.some(d => d.id === doc && !d.deleted && d.parent !== "trash" && d.pages?.some(p => p.id === page)) ?? false;
