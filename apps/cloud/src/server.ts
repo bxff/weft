@@ -215,6 +215,9 @@ export function startCloud(
   opts: { port?: number; db?: string; staticDir?: string } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
+  // Restore requires taking the relay offline. A replacement process (even
+  // an ordinary restart) cannot authorize replay under the retired authority.
+  const snapshotAuthority = crypto.randomUUID();
   // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
   // never both, else the self-host branch silently shadows Clerk.
   if (process.env.WEFT_PASSWORD && process.env.CLERK_SECRET_KEY) {
@@ -334,11 +337,11 @@ export function startCloud(
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -1785,13 +1788,33 @@ export function startCloud(
 
       // Snapshot channel (#45): whole-page compacted .rm at a version.
       const snapMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/snapshot$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-once)$/.exec(path);
       if (snapMatch) {
         const { doc, page } = pageParams(snapMatch);
+        const guarded = snapMatch[3] === "snapshot-once";
         if (req.method === "PUT") {
+          const publication = req.headers.get("x-weft-publication-id");
+          const expectedAuthority = req.headers.get("x-weft-snapshot-authority");
+          const predecessor = req.headers.get("x-weft-publication-base");
+          const base = Number(predecessor);
+          if (guarded) {
+            if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+            if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base)) {
+              return json({ error: "Invalid snapshot publication identity" }, 400);
+            }
+            if (expectedAuthority !== snapshotAuthority) return json({ error: "Snapshot authority changed" }, 409);
+          } else if (publication !== null || expectedAuthority !== null || predecessor !== null) {
+            return json({ error: "Use the exact-publication route" }, 400);
+          }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
           { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
+          if (guarded) {
+            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base);
+            if (!saved) return json({ error: "Cannot confirm this exact snapshot publication" }, 409);
+            if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
+            return json({ seq: saved.seq, merged: saved.merged });
+          }
           // merge-published: concurrent tablet edits (text/anchors) that this
           // client has not seen union in instead of being clobbered
           const { seq, merged } = store.publishPage(user, doc, page, () => {
@@ -1812,7 +1835,7 @@ export function startCloud(
           // must pull it back or its replica misses that content.
           return json({ seq, merged });
         }
-        if (req.method === "GET") {
+        if (req.method === "GET" && !guarded) {
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
           // a legacy blob page must receive its content, not a 404-empty page.
           store.seedSnapshotFromBlob(user, doc, page);
@@ -1820,7 +1843,7 @@ export function startCloud(
           // 204, not 404: "no snapshot yet" is the NORMAL bootstrap answer
           // for ops-only and empty pages — a 404 makes the browser log a
           // console error on every page open (owner-reported noise)
-          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding" };
+          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding", "x-weft-snapshot-authority": snapshotAuthority };
           if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes

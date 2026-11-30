@@ -382,6 +382,9 @@ export class CloudStore {
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='sha256'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN sha256 TEXT");
     }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='publication'").get()) {
+      this.db.run("ALTER TABLE page_snapshots ADD COLUMN publication TEXT");
+    }
 
     // Existing change sequence covers normal page writes. Track independent
     // changes transactionally (including DELETE and same-name replacement), so
@@ -1514,6 +1517,44 @@ export class CloudStore {
       merged = false;
     }
     return { seq: this.putSnapshot(user, doc, page, bytes), merged };
+  }
+
+  /** Receipt lifetime is bounded by normal checkpoint retention. If a receipt
+   * disappears the expected predecessor no longer matches, so never reapply. */
+  putSnapshotOnce(user: string, doc: string, page: string, container: Uint8Array,
+    id: string, base: number,
+  ): { seq: number; merged: boolean; duplicate: boolean } | null {
+    const digest = sha256hex(container);
+    return withFullDurability(this.db, () => this.publishPage(user, doc, page, () => {
+      if (this.isAccountFenced(user)) return null;
+      const list = JSON.parse(this.visibleDocuments(user)) as { documents?: { id: string; deleted?: boolean; parent?: string; pages?: { id: string }[] }[] };
+      if (!list.documents?.some(d => d.id === doc && !d.deleted && d.parent !== "trash" && d.pages?.some(p => p.id === page))) return null;
+      const receipt = this.db.query<{ seq: number; publication: string }, [string, string, string, string]>(`
+        SELECT seq, publication FROM page_snapshots
+        WHERE user_id=? AND doc=? AND page=? AND json_extract(publication, '$[0]')=?
+      `).get(user, doc, page, id);
+      const current = this.latestSnapshotRow(user, doc, page);
+      if (receipt) {
+        const [, oldBase, oldDigest, merged] = JSON.parse(receipt.publication);
+        if (oldBase !== base || oldDigest !== digest || !current) return null;
+        this.readRequiredCheckpoint(current);
+        return { seq: receipt.seq, merged, duplicate: true };
+      }
+      if ((current?.seq ?? 0) !== base) return null;
+      // This path is for real browser checkpoints, not the legacy opaque PUT.
+      const snapshot = decodeSnapshot(container);
+      RmDocument.parse(snapshot.rm);
+      const result = this.putSnapshotMerged(user, doc, page, container);
+      this.recordOpChange(user, doc, page, "web");
+      const saved = this.latestSnapshotRow(user, doc, page);
+      if (saved?.seq !== result.seq) throw new Error("Prepared checkpoint is not the current head");
+      const path = this.existingSnapshotPath(saved.path);
+      if (!path) throw new Error("Prepared checkpoint file is missing");
+      this.syncPath(path);
+      this.syncPath(dirname(path));
+      this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged]), result.seq]);
+      return { ...result, duplicate: false };
+    }));
   }
 
   /**
