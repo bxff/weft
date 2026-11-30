@@ -94,6 +94,39 @@ test('settings: self-host server override points the app at a cloud and lists do
     await expect(page.getByText('Cloud Notebook')).toBeVisible()
 })
 
+test('settings: an empty sync list finishes loading', async ({ page }) => {
+    await enterCloudMode(page, 'empty-sync-settings')
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByText('No notebooks or folders to manage yet.')).toBeVisible()
+    await expect(storage.getByText('Loading notebooks…')).toHaveCount(0)
+})
+
+test('settings: retry restores sync controls after the relay comes back', async ({ page }) => {
+    await enterCloudMode(page, USER)
+    const notebooks = relay.origin + '/api/documents'
+    // Simulate an unreachable relay without blocking the web app itself.
+    await page.route(notebooks, route => route.abort())
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByRole('alert')).toHaveText('Could not load your sync settings. Check your connection and try again.')
+    await expect(storage.getByRole('checkbox')).toHaveCount(0)
+
+    await page.unroute(notebooks)
+    await storage.getByRole('button', { name: 'Retry' }).click()
+    await expect(storage.getByRole('alert')).toHaveCount(0)
+    await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
+})
+
+test('settings: unreachable sync reports do not block sync controls', async ({ page }) => {
+    await enterCloudMode(page, USER)
+    await page.route(relay.origin + '/api/telemetry/failures', route => route.abort())
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
+    await expect(storage.getByTestId('storage-meters')).toBeVisible()
+})
+
 test('drawing in cloud mode advances the CLOUD revision', async ({ page }) => {
     const revOf = async () =>
         (

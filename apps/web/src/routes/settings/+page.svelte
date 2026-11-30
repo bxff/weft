@@ -68,7 +68,8 @@
     let usage = $state<{ docs: DocUsage[]; created: ClassUsage; sources: ClassUsage } | null>(
         null,
     )
-    let docNames = $state<Record<string, string>>({})
+    let syncLoad = $state<'loading' | 'ready' | 'error'>('loading')
+    let syncLoadAttempt = $state(0)
     let reports = $state<{ tag: string; message: string; source: string }[]>([])
     // Selective sync: docs/folders kept off the cloud.
     let allDocs = $state<{ id: string; name: string; type: string; parent?: string }[]>([])
@@ -154,60 +155,68 @@
     const gb = (n: number) =>
         n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`
 
-    onMount(() => {
-        if (connection().mode !== 'cloud') return
-        void (async () => {
-            try {
-                const { apiBase } = await import('$lib/settings')
-                const { authHeaders } = await import('$lib/authedAsset')
-                const h = await authHeaders()
-                const [u, d, f, x] = await Promise.all([
-                    fetch(`${apiBase()}/api/usage/breakdown`, { headers: h }),
-                    fetch(`${apiBase()}/api/documents`, { headers: h }),
-                    fetch(`${apiBase()}/api/telemetry/failures`, { headers: h }),
-                    fetch(`${apiBase()}/api/sync-exclusions`, { headers: h }),
-                ])
-                if (u.ok) usage = (await u.json()) as typeof usage
-                if (d.ok) {
-                    const body = (await d.json()) as {
-                        documents: { id: string; name: string; type: string; parent?: string }[]
-                    }
-                    docNames = Object.fromEntries(body.documents.map((x2) => [x2.id, x2.name]))
-                    allDocs = body.documents
-                }
-                if (x.ok) {
-                    const body = (await x.json()) as {
-                        docs: string[]
-                        info?: { id: string; name: string | null; type: string | null; parent: string | null }[]
-                    }
-                    excluded = new Set(body.docs)
-                    // Excluded docs are dropped from the cloud list, so merge
-                    // their remembered info back in to keep a re-tickable row
-                    // (else they can never be re-included from the web).
-                    const have = new Set(allDocs.map((d2) => d2.id))
-                    for (const e of body.info ?? []) {
-                        if (have.has(e.id)) continue
-                        allDocs = [
-                            ...allDocs,
-                            {
-                                id: e.id,
-                                name: e.name ?? '(excluded)',
-                                type: e.type ?? 'notebook',
-                                parent: e.parent ?? '',
-                            },
-                        ]
-                        if (!(e.id in docNames)) docNames[e.id] = e.name ?? '(excluded)'
-                    }
-                }
-                if (f.ok) {
-                    const body = (await f.json()) as { reports: typeof reports }
-                    reports = body.reports ?? []
-                }
-            } catch {
-                /* section is best-effort */
-            }
-        })()
+    $effect(() => {
+        if (!userLabel) return
+        syncLoadAttempt
+        const attempt = new AbortController()
+        void loadSyncSettings(attempt.signal)
+        return () => attempt.abort()
     })
+
+    async function loadSyncSettings(signal: AbortSignal) {
+        syncLoad = 'loading'
+        reports = []
+        try {
+            const { apiBase } = await import('$lib/settings')
+            const { authHeaders } = await import('$lib/authedAsset')
+            const relay = apiBase()
+            const headers = await authHeaders(relay)
+            if (signal.aborted) return
+            const request = async (path: string) => {
+                const response = await fetch(relay + path, {
+                    headers,
+                    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+                })
+                if (!response.ok) throw new Error(`Sync settings request failed (${response.status})`)
+                return response
+            }
+
+            // A failure report is helpful, but not needed to manage sync settings.
+            void request('/api/telemetry/failures')
+                .then(async response => {
+                    const body = (await response.json()) as { reports: typeof reports }
+                    if (!signal.aborted) reports = body.reports ?? []
+                })
+                .catch(() => {})
+
+            const [nextUsage, { documents }, exclusions] = await Promise.all([
+                request('/api/usage/breakdown').then(r => r.json() as Promise<NonNullable<typeof usage>>),
+                request('/api/documents').then(r => r.json() as Promise<{ documents: typeof allDocs }>),
+                request('/api/sync-exclusions').then(r => r.json() as Promise<{
+                    docs: string[]
+                    info?: { id: string; name: string | null; type: string | null; parent: string | null }[]
+                }>),
+            ])
+            if (signal.aborted) return
+
+            // Excluded documents disappear from the cloud list, but users
+            // still need their remembered rows to enable sync again.
+            const have = new Set(documents.map(d => d.id))
+            const remembered = (exclusions.info ?? []).filter(d => !have.has(d.id)).map(d => ({
+                id: d.id,
+                name: d.name ?? '(excluded)',
+                type: d.type ?? 'notebook',
+                parent: d.parent ?? '',
+            }))
+            const nextExcluded = new Set(exclusions.docs)
+            usage = nextUsage
+            allDocs = [...documents, ...remembered]
+            excluded = nextExcluded
+            syncLoad = 'ready'
+        } catch {
+            if (!signal.aborted) syncLoad = 'error'
+        }
+    }
 
     function save() {
         // empty override = use the hosted default; a URL = self-host
@@ -276,14 +285,13 @@
         </p>
     </section>
 
-    <!-- Gate on the session: signed-out users have no storage/doc tree (would
-         render a permanent "loading…"). -->
+    <!-- Signed-out users have no storage or sync settings. -->
     {#if connection().mode === 'cloud' && userLabel}
         <section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)" data-testid="storage-section">
             <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Storage &amp; sync</h2>
             <!-- Only the sources (PDFs & books) meter: notes & ink have no
                  meaningful cap, so that meter is omitted. -->
-            {#if usage}
+            {#if syncLoad === 'ready' && usage}
                 <div class="mt-3 grid gap-2 text-[13px]" style="color: var(--gray-b)" data-testid="storage-meters">
                     <div class="flex items-baseline gap-3">
                         <span class="w-36 shrink-0">PDFs &amp; books</span>
@@ -366,8 +374,17 @@
                 class="mt-4 flex max-h-96 flex-col overflow-y-auto text-[13px]"
                 style="color: var(--gray-b)"
             >
-                {#if allDocs.length === 0}
-                    <span style="color: var(--gray-6)">loading…</span>
+                {#if syncLoad === 'loading'}
+                    <span role="status" style="color: var(--gray-6)">Loading notebooks…</span>
+                {:else if syncLoad === 'error'}
+                    <p role="alert" style="color: var(--red)">
+                        Could not load your sync settings. Check your connection and try again.
+                    </p>
+                    <button class="wf-link mt-2 self-start cursor-pointer" onclick={() => syncLoadAttempt++}>
+                        Retry
+                    </button>
+                {:else if allDocs.length === 0}
+                    <span role="status" style="color: var(--gray-6)">No notebooks or folders to manage yet.</span>
                 {:else}
                     {@render syncNode(childrenOf.get('') ?? [], 0)}
                 {/if}
