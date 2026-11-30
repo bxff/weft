@@ -1,0 +1,12 @@
+# Serve the existing static browser build from the relay on a single origin.
+services:
+  cloud:
+    environment:
+      CLOUD_STATIC_DIR: /web
+    volumes:
+      - type: bind
+        source: ./apps/web/build
+        target: /web
+        read_only: true
+        bind:
+          create_host_path: false
