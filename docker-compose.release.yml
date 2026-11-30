@@ -1,0 +1,12 @@
+# Optional Paper Pro tablet download. Bind a trusted, prebuilt aarch64 binary.
+services:
+  cloud:
+    environment:
+      WEFT_DAEMON_RELEASE: /weft-release/rmsyncd
+    volumes:
+      - type: bind
+        source: ${WEFT_AARCH64_RELEASE:?set WEFT_AARCH64_RELEASE to your local aarch64 binary}
+        target: /weft-release/rmsyncd
+        read_only: true
+        bind:
+          create_host_path: false

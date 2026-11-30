@@ -99,6 +99,8 @@ jobs:
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
           PUBLIC_DOCS_URL: ""
           PUBLIC_TLDRAW_LICENSE_KEY: ""
+      - name: Smoke test password-based self-hosting without Weft’s hosted servers
+        run: bash scripts/test-selfhost.sh
       - run: node node_modules/@playwright/test/cli.js test
       # Both filename variants have lost their page context in CI. Retain the
       # failing synthetic fixture's full trace without rerunning its Undo.

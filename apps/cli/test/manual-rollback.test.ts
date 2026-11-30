@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-runtime-mask-health', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-xochitl', 'auto-vs-release', 'release-vs-auto'])('manual setup restores stock state when activation fails (%s)', failure => {
+test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-runtime-mask-health', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('manual setup restores stock state when activation fails (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -55,6 +55,14 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'auto-succ
         mock('mount', 'exit 0')
         mock('strings', 'cat "$1"')
         mock('wget', 'case "$FAILURE" in *health) exit 1 ;; *) exit 0 ;; esac')
+        if (failure === 'release-receipt') mock('mv', `
+case "$1" in
+    "$TABLET"/home/root/weft/setup-stage-*/receipt.new)
+        echo 'injected receipt write failure' >&2
+        exit 1 ;;
+esac
+exec /bin/mv "$@"
+`)
         mock('gh', `
 printf '%s\\n' "$*" >> "$TABLET/gh.log"
 case "$1 $2" in
@@ -178,7 +186,11 @@ esac
                 expect(calls).toContain('start weft.service\n')
                 expect(calls).not.toContain('unmask rm-sync.service')
             }
-            if (failure.endsWith('-xochitl')) expect(calls).toContain('start xochitl.service')
+            if (failure === 'release-receipt') {
+                expect(run.stderr.toString()).toContain('injected receipt write failure')
+                expect(calls).toContain('restart xochitl\nstop weft.service')
+                expect(calls).toContain('start xochitl.service')
+            } else if (failure.endsWith('-xochitl')) expect(calls).toContain('start xochitl.service')
             else expect(calls).not.toContain('restart xochitl')
             if (auto) {
                 expect(readFileSync(path('home/root/weft/boot-guard.sh'), 'utf8')).toBe('original boot guard')
@@ -205,4 +217,4 @@ esac
     } finally {
         rmSync(dir, { recursive: true, force: true })
     }
-})
+}, 15_000)
