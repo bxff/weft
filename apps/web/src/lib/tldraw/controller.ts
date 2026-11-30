@@ -21,6 +21,7 @@ import {
     type Editor,
     type ShapeUtil,
     type TLDrawShape,
+    type TLEventInfo,
     type TLShape,
     type TLShapeId,
 } from 'tldraw'
@@ -134,7 +135,9 @@ export interface ControllerOptions {
     clientId: string
     authorUuid: string
     fontUrl?: string
-    onStatus?: (status: SyncStatus) => void
+    onStatus?: (status: SyncStatus |
+        { state: 'saving-locally'; ops: number } |
+        { state: 'local-save-failed'; detail: string }) => void
     onPageAvailable?: () => void
 }
 
@@ -178,6 +181,8 @@ function sameNativeLine(a: Line, b: Line): boolean {
         })
 }
 
+const PUBLICATION_COALESCE_MS = 180
+
 const closingReplicas = new Map<string, Promise<void>>()
 
 export class StudioController {
@@ -197,6 +202,10 @@ export class StudioController {
     }
     /** tablet ink: itemRefKey -> tldraw shape id */
     private inkShapes = new Map<string, TLShapeId>()
+    private completedDrawUnsub: (() => void) | undefined
+    private drawStagePending = false
+    private drawSaveFailed = false
+    private lastSessionStatus: SyncStatus = { state: 'synced' }
     private debounce: ReturnType<typeof setTimeout> | null = null
     /** Font-not-ready flush retry (see flush). Cancelled on dispose so it
      *  never fires on a disposed controller. */
@@ -405,7 +414,10 @@ export class StudioController {
                 adoptOrphanAuthor,
                 onPatch: (patch) => this.onPatches([patch]),
                 onPatchBatch: (patches) => this.onPatches(patches),
-                onStatus: (status) => { if (!this.disposed) this.opts.onStatus?.(status) },
+                onStatus: (status) => {
+                    this.lastSessionStatus = status
+                    if (!this.disposed && !this.drawStagePending && !this.drawSaveFailed) this.opts.onStatus?.(status)
+                },
                 onPageAvailable: () => {
                     if (this.disposed) return
                     this.opts.onPageAvailable?.()
@@ -468,7 +480,7 @@ export class StudioController {
                             if (record?.typeName === 'shape') return record
                             if (!changes.added[id]) return this.editor.getShape(id)
                         })
-                        if (previous && samePageTransform(previous, this.editor.getShapePageTransform(after))) continue
+                        if (previous && sameTransform(previous, this.editor.getShapePageTransform(after))) continue
                     }
                     this.noteChange(after as TLShape, before as TLShape)
                     if (after.typeName === 'binding' && after.type === 'arrow') this.queueArrow(after.fromId)
@@ -487,6 +499,31 @@ export class StudioController {
             },
             { scope: 'document', source: 'user' },
         )
+        const completeDraw = (info: TLEventInfo) => {
+            if (this.disposed || info.type !== 'pointer' || info.name !== 'pointer_up' || info.button !== 0 ||
+                this.editor.getCurrentToolId() !== 'draw') return
+            // The post-event hook sees the settled draw. Process the SDK's
+            // deferred store listeners now rather than a frame after release.
+            this.editor.store._flushHistory()
+            if (!this.hasOnlyFreshCompletedDraws()) return
+            if (this.debounce) clearTimeout(this.debounce)
+            this.drawStagePending = true
+            this.opts.onStatus?.({ state: 'saving-locally', ops: this.session.pendingCount })
+            void this.flush(true).catch(() => {})
+        }
+        this.editor.on('event', completeDraw)
+        this.completedDrawUnsub = () => this.editor.off('event', completeDraw)
+    }
+
+    private hasOnlyFreshCompletedDraws(): boolean {
+        if (!this.pendingShapeIds.size || this.pendingDeletes.size ||
+            this.pendingImageMoves.size || this.pendingInkTransforms.size ||
+            [...this.pendingOpacityWrites.keys()].some(id => !this.pendingShapeIds.has(id))) return false
+        return [...this.pendingShapeIds].every(id => {
+            const shape = this.editor.getShape(id as TLShapeId)
+            return shape?.type === 'draw' && (shape as TLDrawShape).props.isComplete &&
+                !shape.meta.rmBrush && !this.projectedShapeIds.has(id)
+        })
     }
 
     /** Run engine-driven editor mutations as remote-sourced store changes.
@@ -601,6 +638,8 @@ export class StudioController {
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
         this.storeUnsub = null
+        this.completedDrawUnsub?.()
+        this.completedDrawUnsub = undefined
         this.assetUnsub?.()
         for (const loading of this.loadingNativeImages.values()) loading.abort()
         this.docListUnsub?.()
@@ -968,9 +1007,8 @@ export class StudioController {
             .map((shape) => ({
                 id: shape.shapeId as TLShapeId,
                 type: overlayShapeType(shape.kind),
-                x: shape.x,
-                y: shape.y,
-                rotation: shape.rotation,
+                // Snapshot reconciliation already treats stored poses as page-relative.
+                ...this.displayOverlayPose(shape, 'page'),
                 index: this.displayIndex(shape),
                 props: browserOverlayProps(shape) as never,
                 opacity: displayOpacity(shape),
@@ -983,21 +1021,15 @@ export class StudioController {
         // renderRevision describes the projection that authored these props,
         // while native reconciliation may move its authoritative pose.
         const revByShape = new Map(overlay.shapes.map((s) => [s.shapeId, s.renderRevision]))
-        const toUpdate = defs.flatMap((d) => {
+        const toUpdate = defs.filter((d) => {
             const live = this.editor.getShape(d.id)
-            if (!live) return []
-            // A tablet move rewrites the authoritative page pose without
-            // replacing the browser projection revision. Compare both.
+            if (!live) return false
+            if (live.opacity !== d.opacity || (d.index !== undefined && live.index !== d.index) ||
+                live.meta.weft !== true || live.meta.detached !== d.meta.detached) return true
+            // A tablet move changes the accepted pose independently of the hash.
             const desired = Mat.Translate(d.x, d.y).rotate(d.rotation)
-            if (live.opacity === d.opacity && (d.index === undefined || live.index === d.index) &&
-                live.meta.weft === true && live.meta.detached === d.meta.detached &&
-                samePageTransform(this.editor.getShapePageTransform(live), desired) &&
-                hashOf(live, this.editor) === revByShape.get(d.id)) return []
-            if (isPageId(live.parentId)) return [d]
-            // Overlay positions are page-space; tldraw updates of existing
-            // frame/group children take parent-local coordinates.
-            const local = Mat.Compose(Mat.Inverse(this.editor.getShapeParentTransform(live)), desired)
-            return [{ ...d, x: local.e, y: local.f, rotation: Math.atan2(local.b, local.a) }]
+            return !sameTransform(this.editor.getShapeLocalTransform(live), desired) ||
+                hashOf(live, this.editor) !== revByShape.get(d.id)
         })
         if (toCreate.length) this.editor.createShapes(toCreate as never[])
         if (toUpdate.length) this.editor.updateShapes(toUpdate as never[])
@@ -1017,6 +1049,26 @@ export class StudioController {
                 restoreArrowLinks(this.editor, id, shape.props)
             }
         }
+    }
+
+    private displayOverlayPose(shape: OverlayShape, coordinateSpace = shape.coordinateSpace) {
+        const { x, y, rotation } = shape
+        // Unmarked incremental patches keep their historical local interpretation.
+        if (coordinateSpace === 'page') {
+            const live = this.editor.getShape(shape.shapeId as TLShapeId)
+            // The SDK would otherwise pick a nearby container for a new shape.
+            if (!live && shape.coordinateSpace === 'page') {
+                return { x, y, rotation, parentId: this.editor.getCurrentPageId() }
+            }
+            if (live && !isPageId(live.parentId)) {
+                const local = Mat.Compose(
+                    Mat.Inverse(this.editor.getShapeParentTransform(live)),
+                    Mat.Translate(x, y).rotate(rotation),
+                )
+                return { x: local.e, y: local.f, rotation: Math.atan2(local.b, local.a) }
+            }
+        }
+        return { x, y, rotation }
     }
 
     private displayIndex(shape: OverlayShape): IndexKey | undefined {
@@ -1597,7 +1649,7 @@ export class StudioController {
         // Coalesces a burst of edits into one /ops POST. Kept short so the
         // web->tablet handoff is snappy; the daemon no longer adds a fixed
         // coalesce lead on top (it pulls the first edit immediately).
-        this.debounce = setTimeout(() => void this.flush().catch(() => {}), 180)
+        this.debounce = setTimeout(() => void this.flush().catch(() => {}), PUBLICATION_COALESCE_MS)
     }
 
     private hasUnprojectedShape(shapeId: string): boolean {
@@ -1621,21 +1673,46 @@ export class StudioController {
         return work
     }
 
-    private async applyLocal(ops: LocalOp[], render?: () => void): Promise<void> {
+    private async applyLocal(ops: LocalOp[], render?: () => void, publishDelayMs = 0): Promise<void> {
         if (this.disposed) return
+        const failedDraw = this.drawSaveFailed ? this.saveFailure : null
         try {
-            await this.session.apply(ops)
+            await this.session.apply(ops, publishDelayMs)
         } catch (error) {
             if (!this.disposed) {
                 this.saveFailure = Symbol()
                 if (render) this.renderAfterRetry.add(render)
-                this.opts.onStatus?.({ state: 'error', detail: String(error) })
+                if (this.drawStagePending) {
+                    this.drawSaveFailed = true
+                    this.opts.onStatus?.({ state: 'local-save-failed', detail: String(error) })
+                } else {
+                    this.opts.onStatus?.({ state: 'error', detail: String(error) })
+                }
             }
             // OfflineSession has already queued the ops. Retrying persistence
             // must write that queue, never apply the same command twice.
             throw error
         }
-        if (!this.disposed) render?.()
+        if (!this.disposed) {
+            // A committed apply persists the entire current pending queue, so
+            // it also covers the exact failed stroke still in that queue.
+            if (failedDraw && failedDraw === this.saveFailure) {
+                this.clearSaveFailure(failedDraw)
+                for (const retryRender of this.renderAfterRetry) {
+                    if (this.renderAfterRetry.delete(retryRender)) retryRender()
+                }
+            }
+            render?.()
+        }
+    }
+
+    private clearSaveFailure(failure: symbol | null): void {
+        if (this.saveFailure !== failure) return
+        this.saveFailure = null
+        if (this.drawSaveFailed) {
+            this.drawSaveFailed = false
+            if (!this.drawStagePending) this.opts.onStatus?.(this.lastSessionStatus)
+        }
     }
 
     completeNavigationGesture(): void {
@@ -1680,11 +1757,12 @@ export class StudioController {
                 const renders = [...this.renderAfterRetry]
                 await this.session.savePending()
                 if (this.disposed) return
-                if (this.saveFailure === failure) this.saveFailure = null
+                this.clearSaveFailure(failure)
                 for (const render of renders) {
                     if (this.renderAfterRetry.delete(render)) render()
                 }
                 this.rebuildSceneWhenIdle()
+                this.finishDrawStageIfDrained()
                 // Input can arrive while the IndexedDB transaction commits.
             } while (!this.disposed && this.hasUnsavedEdits)
         } catch (e) {
@@ -1693,19 +1771,40 @@ export class StudioController {
         }
     }
 
-    private flush(): Promise<void> {
-        if (this.flushing) return this.flushing.then(() => this.flush())
-        const work = this.flushBatch()
+    private flush(stageDraw = false): Promise<void> {
+        if (this.flushing) return this.flushing.then(
+            () => this.flush(stageDraw),
+            (error) => {
+                if (stageDraw && !this.disposed && this.hasQueuedShapeEdits) this.schedule()
+                throw error
+            },
+        )
+        if (stageDraw && !this.hasOnlyFreshCompletedDraws()) {
+            if (this.hasQueuedShapeEdits) this.schedule()
+            return Promise.resolve()
+        }
+        const work = this.flushBatch(stageDraw)
         this.flushing = work
         const clear = () => { if (this.flushing === work) this.flushing = null }
         void work.then(() => {
             clear()
             this.rebuildSceneWhenIdle()
+            this.finishDrawStageIfDrained()
         }, clear).catch(() => {})
         return work
     }
 
-    private async flushBatch(): Promise<void> {
+    private finishDrawStageIfDrained(): void {
+        // The pen fast path can hand the edits back to the normal debounce
+        // if mixed work joins while a prior write commits. A resolved fast
+        // path is not a durability signal. Only a successful drain is.
+        if (this.disposed || !this.drawStagePending || this.drawSaveFailed ||
+            this.flushing || this.hasQueuedShapeEdits) return
+        this.drawStagePending = false
+        this.opts.onStatus?.(this.lastSessionStatus)
+    }
+
+    private async flushBatch(stageDraw: boolean): Promise<void> {
         if (this.disposed) return
         if (!this.font && [...this.pendingShapeIds].some((id) =>
             needsProjectionFont(this.editor.getShape(id as TLShapeId)),
@@ -1845,7 +1944,7 @@ export class StudioController {
                 }
                 if (imageRemaps.size) this.remapImageIdentities(imageRemaps)
                 if (inkTransformKeys.length > 0) this.rebindTransformedInk(inkTransformKeys)
-            })
+            }, stageDraw ? PUBLICATION_COALESCE_MS : 0)
         }
         if (!this.disposed && this.deferredOpacityRepaints.size) this.applyDeferredOpacity(batch)
         if (!this.disposed && this.pendingAnchorReflow) {
@@ -2684,14 +2783,16 @@ export class StudioController {
         const previous = shape.type === 'arrow'
             ? this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id)?.props
             : undefined
+        const page = isPageId(shape.parentId) ? undefined : this.editor.getShapePageTransform(shape)
         const base: Omit<OverlayShape, 'rendered' | 'state'> = {
             shapeId: shape.id,
             kind: shape.type as OverlayShape['kind'],
             props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape,
                 previous && typeof previous === 'object' ? previous : undefined) : shape.props,
-            x: shape.x,
-            y: shape.y,
-            rotation: shape.rotation,
+            x: page?.e ?? shape.x,
+            y: page?.f ?? shape.y,
+            rotation: page ? Math.atan2(page.b, page.a) : shape.rotation,
+            coordinateSpace: 'page',
             ...opacityWrite,
             ...(orderVersion && { browserIndex: shape.index, browserIndexVersion: orderVersion }),
             renderRevision: hashOf(shape, this.editor),
@@ -3248,6 +3349,11 @@ export class StudioController {
         let inkChanged = false
         let visibilityChanged = false
         let orderChanged = false
+        const replacements = new Map<string, OverlayShape>()
+        for (const patch of patches) {
+            if (patch.type === 'shape-upserted') replacements.set(patch.shape.shapeId, patch.shape)
+            else if (patch.type === 'shape-removed') replacements.delete(patch.shapeId)
+        }
         const paintInk = () => {
             if (!inkChanged) return
             inkChanged = false
@@ -3290,6 +3396,10 @@ export class StudioController {
                     // and LWW settles it (same rule as shape-upserted).
                     if (this.hasUnprojectedShape(patch.shapeId)) break
                     const removed = this.editor.getShape(patch.shapeId as TLShapeId)
+                    const replacement = replacements.get(patch.shapeId)
+                    // A peer can replace its own ink and upsert the same shape in
+                    // one batch. Update it in place to keep its live local parent.
+                    if (replacement?.coordinateSpace === 'page' && removed?.type === overlayShapeType(replacement.kind)) break
                     if (removed) this.editor.deleteShape(removed.id)
                     orderChanged ||= this.browserOrderTies.size > 0
                     break
@@ -3300,11 +3410,14 @@ export class StudioController {
                     // side, this mirrors it onto the live editor shape)
                     const movedShape = this.editor.getShape(patch.shapeId as TLShapeId)
                     if (movedShape && !this.pendingShapeIds.has(movedShape.id)) {
+                        const { dx, dy } = patch
+                        const inverse = isPageId(movedShape.parentId) ? undefined :
+                            Mat.Inverse(this.editor.getShapeParentTransform(movedShape))
                         this.editor.updateShape({
                             id: movedShape.id,
                             type: movedShape.type,
-                            x: movedShape.x + patch.dx * RM_SCALE,
-                            y: movedShape.y + patch.dy * RM_SCALE,
+                            x: movedShape.x + (inverse ? inverse.a * dx + inverse.c * dy : dx) * RM_SCALE,
+                            y: movedShape.y + (inverse ? inverse.b * dx + inverse.d * dy : dy) * RM_SCALE,
                         })
                     }
                     break
@@ -3371,9 +3484,7 @@ export class StudioController {
                     const def = {
                         id: patch.shape.shapeId as TLShapeId,
                         type: overlayShapeType(patch.shape.kind),
-                        x: patch.shape.x,
-                        y: patch.shape.y,
-                        rotation: patch.shape.rotation,
+                        ...this.displayOverlayPose(patch.shape),
                         index: this.displayIndex(patch.shape),
                         props: browserOverlayProps(patch.shape) as never,
                         opacity: displayOpacity(patch.shape),
@@ -3461,7 +3572,7 @@ function previousPageTransform(shape: TLShape, lookup: (id: TLShapeId) => TLShap
     return transform
 }
 
-function samePageTransform(a: Mat, b: Mat): boolean {
+function sameTransform(a: Mat, b: Mat): boolean {
     return (['a', 'b', 'c', 'd', 'e', 'f'] as const).every(axis => Math.abs(a[axis] - b[axis]) < 1e-9)
 }
 

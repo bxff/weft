@@ -101,6 +101,7 @@ export class OfflineSession {
     private pendingOps: LocalOp[] = []
     private checkpointDirty = false
     private pendingWrites = Promise.resolve()
+    private pendingLocallyCommitted = true
     private overlay: OverlayDocument = { shapes: [] }
     private opCursor = 0
     /** Highest snapshot seq applied (bootstrapped from, or published). A newer
@@ -307,6 +308,7 @@ export class OfflineSession {
         this.unsubscribe?.()
         if (this.retryTimer) clearInterval(this.retryTimer)
         if (this.quickRetryTimer) clearTimeout(this.quickRetryTimer)
+        if (this.localPublishTimer) clearTimeout(this.localPublishTimer)
     }
 
     /** Stop reconciliation while allowing already-started local writes to commit. */
@@ -409,21 +411,45 @@ export class OfflineSession {
         return this.pendingOps.length
     }
 
-    /** Retry saving a staged queue without reapplying its edits. */
-    async savePending(): Promise<void> {
-        await this.writePending(() => this.persistPending())
-        if (this.pendingOps.length > 0) void this.reconcile()
+    /** Reconcile must not publish the in-memory queue until its local write
+     *  commits. A failed write leaves the edits for an explicit save retry or
+     *  a later apply, both of which persist the entire queue. */
+    private async commitPendingEdits(): Promise<void> {
+        this.pendingLocallyCommitted = false
+        await this.persistPending()
+        this.pendingLocallyCommitted = true
     }
 
-    /** Apply local edits: instant and durable, tablet not required. */
-    async apply(ops: LocalOp[]): Promise<void> {
+    /** Retry saving a staged queue without reapplying its edits. */
+    async savePending(): Promise<void> {
+        await this.writePending(() => this.commitPendingEdits())
+        if (!this.disposed && this.pendingOps.length > 0) {
+            this.status({ state: 'pending', ops: this.pendingOps.length })
+            void this.reconcile()
+        }
+    }
+
+    private localPublishTimer: ReturnType<typeof setTimeout> | undefined
+
+    /** Apply local edits: durability never waits for the optional relay coalescing window. */
+    async apply(ops: LocalOp[], publishDelayMs = 0): Promise<void> {
         await this.writePending(async () => {
             this.pendingOps.push(...ops)
             this.pendingVersion++
-            await this.persistPending()
+            await this.commitPendingEdits()
         })
+        if (this.disposed) return
         this.status({ state: 'pending', ops: this.pendingOps.length })
-        void this.reconcile()
+        if (this.localPublishTimer) clearTimeout(this.localPublishTimer)
+        if (publishDelayMs > 0) {
+            this.localPublishTimer = setTimeout(() => {
+                this.localPublishTimer = undefined
+                void this.reconcile()
+            }, publishDelayMs)
+        } else {
+            this.localPublishTimer = undefined
+            void this.reconcile()
+        }
     }
 
     private status(s: SyncStatus): void {
@@ -512,7 +538,7 @@ export class OfflineSession {
             // A watchdog replacement can start while a prior push is waiting
             // to record its acknowledgement behind a storage transfer.
             await this.pendingWrites
-            if (gen !== this.generation || this.disposed) return
+            if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             // pull BEFORE push: caught up to the head first means a snapshot we
             // publish for an incomplete op reflects all foreign state, and the
             // common case (foreign changes, no local pending) is one round-trip.
@@ -522,9 +548,9 @@ export class OfflineSession {
                 await this.pullOps(gen)
                 await this.pendingWrites
             }
-            if (gen !== this.generation || this.disposed) return
+            if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             await this.pushPendingOps(gen)
-            if (gen !== this.generation || this.disposed) return
+            if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             this.quickRetryBackoff = 1_000
             this.status(
                 this.pendingOps.length
@@ -532,7 +558,7 @@ export class OfflineSession {
                     : { state: 'synced' },
             )
         } catch (e) {
-            if (gen !== this.generation || this.disposed) return
+            if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             if (e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable') {
                 this.status({ state: 'offline', ops: this.pendingOps.length })
             } else {
@@ -868,6 +894,6 @@ function errorMessage(e: unknown): string {
  *  dropping a genuinely-different concurrent edit to the same id. */
 function shapesEqual(a: OverlayShape, b: OverlayShape): boolean {
     const tuple = (s: OverlayShape) =>
-        JSON.stringify([s.kind, s.props, s.x, s.y, s.rotation, s.opacity, s.opacityVersion, s.rendered, s.renderRevision, s.state, s.browserIndex, s.browserIndexVersion])
+        JSON.stringify([s.kind, s.props, s.x, s.y, s.rotation, s.coordinateSpace, s.opacity, s.opacityVersion, s.rendered, s.renderRevision, s.state, s.browserIndex, s.browserIndexVersion])
     return tuple(a) === tuple(b)
 }
