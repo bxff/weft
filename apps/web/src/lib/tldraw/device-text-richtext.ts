@@ -130,7 +130,7 @@ function spanNodes(p: TextParagraph): TextNode[] {
     return out
 }
 
-function paragraphNode(p: TextParagraph, listDepthOffset = 0): Node {
+function paragraphNode(p: TextParagraph): Node {
     const inner = spanNodes(p)
     const indent = p.indentLevel
     return {
@@ -138,7 +138,6 @@ function paragraphNode(p: TextParagraph, listDepthOffset = 0): Node {
         attrs: {
             deviceStyle: p.style,
             ...(indent !== undefined ? { deviceIndent: indent } : {}),
-            ...(listDepthOffset ? { deviceListDepthOffset: listDepthOffset } : {}),
         },
         ...(inner.length ? { content: inner } : {}),
     }
@@ -170,7 +169,12 @@ export function paragraphsToRichText(paragraphs: TextParagraph[]): TLRichText {
                 target = parentContents.find((n) => n.type === type) ?? { type, content: [] }
                 if (!parentContents.includes(target)) parentContents.push(target)
             }
-            const item: Node = { type: 'listItem', content: [paragraphNode(p, depth - parents.length)] }
+            const listDepthOffset = depth - parents.length
+            const item: Node = {
+                type: 'listItem',
+                ...(listDepthOffset ? { attrs: { deviceListDepthOffset: listDepthOffset } } : {}),
+                content: [paragraphNode(p)],
+            }
             target.content!.push(item)
             parents.push({ depth, item })
             continue
@@ -269,7 +273,7 @@ export function richTextToLines(rt: TLRichText): RichLine[] {
                 const style = deviceStyleOf(child)
                 // Format conversion chooses the new list kind, not the old orphan layout.
                 const offset = ordered === (style === 10 || style === 11)
-                    ? parseDeviceIndent(child.attrs?.deviceListDepthOffset) ?? 0
+                    ? parseDeviceIndent(item.attrs?.deviceListDepthOffset) ?? 0
                     : 0
                 const listDepth = depth + offset
                 pushBlock(child, listDepth > 0 ? nestedKind : flatKind, listDepth)
