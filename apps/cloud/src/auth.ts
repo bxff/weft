@@ -12,6 +12,7 @@ export interface AuthContext {
     userId: string
     clerkIssuer?: string
     clerkAuthorizedParty?: string
+    clerkSession?: { issued: number; expires: number; firstFactorAgeMinutes: number }
     // 'ticket' = browser WS authed by a single-use /api/ws-ticket nonce (resolved
     // in server.ts), keeping the session JWT out of the WS URL.
     via: 'clerk' | 'device' | 'dev' | 'apikey' | 'selfhost' | 'ticket'
@@ -82,6 +83,14 @@ export function jwtSigningSecret(store: CloudStore): string {
     return process.env.WEFT_JWT_SECRET || store.getOrCreateJwtSecret()
 }
 
+/** A token refresh does not reset the first-factor age. */
+export function isRecentClerkSession(auth: AuthContext, now = Math.floor(Date.now() / 1000)): boolean {
+    const session = auth.clerkSession
+    return auth.via === 'clerk' && !!session && session.issued <= now && now < session.expires &&
+        // The claim rounds to minutes. Allow four minutes of estimated age.
+        now - session.issued + session.firstFactorAgeMinutes * 60 < 4 * 60
+}
+
 export async function authenticate(
     req: Request, store: CloudStore, testClerkJwtKey?: string,
 ): Promise<AuthContext | null> {
@@ -131,11 +140,17 @@ export async function authenticate(
     try {
         const payload = await verifyToken(token, { secretKey, jwtKey: testClerkJwtKey })
         if (!payload.sub) return null
+        const firstFactor = Array.isArray(payload.fva) ? payload.fva[0] : undefined
+        const clerkSession = typeof payload.sid === 'string' && payload.sid.length > 0 &&
+            Number.isSafeInteger(payload.iat) && Number.isSafeInteger(payload.exp) &&
+            typeof firstFactor === 'number' && Number.isSafeInteger(firstFactor) && firstFactor >= 0
+            ? { issued: payload.iat, expires: payload.exp, firstFactorAgeMinutes: firstFactor } : undefined
         return {
             userId: payload.sub,
             via: 'clerk',
             ...(typeof payload.iss === 'string' && { clerkIssuer: payload.iss }),
             ...(typeof payload.azp === 'string' && { clerkAuthorizedParty: payload.azp }),
+            ...(clerkSession && { clerkSession }),
         }
     } catch {
         return null

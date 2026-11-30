@@ -7,7 +7,7 @@ import { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
 import { guardDeletionLedgerStartup } from "./offline-restore-ledger";
-import { drainAccountPurge, initAccountPurge, isAccountFenced, stageAccountPurge, withAccountBlobWrite } from "./account-purge";
+import { drainAccountPurge, durableAccountWrite, initAccountPurge, isAccountFenced, stageAccountPurge, withAccountBlobWrite } from "./account-purge";
 import {
   closeSync,
   fsyncSync,
@@ -424,13 +424,53 @@ export class CloudStore {
     }
   }
 
-  /** Storage-only foundation; not connected to request handlers. */
-  stageAccountPurge(userId: string): void {
-    stageAccountPurge(this.db, userId);
+  stageAccountPurge(userId: string, providerTag?: string): void {
+    stageAccountPurge(this.db, userId, providerTag);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  manualDeletion(user: string, providerTag: string): { completed: boolean } | null {
+    const row = this.db.query<{ completed_at: number | null }, [string, string]>(
+      "SELECT completed_at FROM account_manual_deletions WHERE user_id=? AND provider_tag=?",
+    ).get(user, providerTag);
+    return row ? { completed: row.completed_at !== null } : null;
   }
 
   drainAccountPurge(userId: string): { removed: number; remaining: number } {
     return drainAccountPurge(this.db, this.filesDir, userId);
+  }
+
+  dueManualDeletions(providerTag: string, now: number): string[] {
+    return this.db.query<{ user_id: string }, [string, number]>(
+      "SELECT user_id FROM account_manual_deletions WHERE provider_tag=? AND completed_at IS NULL AND due_at<=? ORDER BY due_at LIMIT 4",
+    ).all(providerTag, now).map(({ user_id }) => user_id);
+  }
+
+  claimManualDeletion(user: string, providerTag: string, now: number, base: number): boolean {
+    // Claim only an explicitly pending, fenced subject. The timed claim keeps
+    // concurrent or restarted workers bounded; provider deletion is idempotent.
+    return this.db.query<{ attempts: number }, [number, number, string, number, string]>(`
+      UPDATE account_manual_deletions
+      SET due_at = ?1 + min(3600000, ?2 * (1 << min(attempts, 7))), attempts=attempts+1
+      WHERE user_id=?3 AND completed_at IS NULL AND due_at<=?4 AND provider_tag=?5
+      AND EXISTS (SELECT 1 FROM account_purge_fences WHERE user_id=?3)
+      RETURNING attempts
+    `).get(now, base, user, now, providerTag) !== null;
+  }
+
+  continueManualDeletion(user: string, providerTag: string): void {
+    this.db.run("UPDATE account_manual_deletions SET attempts=0, due_at=? WHERE user_id=? AND provider_tag=? AND completed_at IS NULL",
+      [Date.now(), user, providerTag]);
+  }
+
+  completeManualDeletion(user: string, providerTag: string): void {
+    durableAccountWrite(this.db, () => this.db.run(
+      "UPDATE account_manual_deletions SET completed_at=? WHERE user_id=? AND provider_tag=? AND completed_at IS NULL",
+      [Date.now(), user, providerTag],
+    ));
   }
 
   // ----- per-user storage usage (two classes) -----
