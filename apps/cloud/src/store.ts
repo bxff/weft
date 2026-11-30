@@ -3460,12 +3460,14 @@ export class CloudStore {
     return publishBackup(this.db, this.filesDir, destDir);
   }
 
-  /** Keep only the most recent `keep` backups in `destDir`; delete older. */
-  pruneBackups(destDir: string, keep: number): void {
+  /** Rotate through an archive whose publication this caller confirmed. */
+  pruneBackups(destDir: string, keep: number, published: string): void {
     if (!existsSync(destDir) || keep < 0) return;
-    // names are `<ISO ts>-<seq>` -> lexicographic sort is chronological
+    // A newer archive can be visible before another publisher fsyncs the rename.
+    // Do not count it toward retention until that publisher confirms publication.
+    const through = basename(published);
     const dirs = readdirSync(destDir)
-      .filter((n) => /^\d{4}-\d{2}-\d{2}T.*-\d{6}$/.test(n))
+      .filter((n) => n <= through && /^\d{4}-\d{2}-\d{2}T.*-\d{6}$/.test(n))
       .sort();
     for (const old of dirs.slice(0, Math.max(0, dirs.length - keep))) {
       rmSync(join(destDir, old), { recursive: true, force: true });
