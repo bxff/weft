@@ -118,8 +118,9 @@ export type LocalOp =
           inserts?: { afterKey: string | null; text?: string; codes?: number[] }[]
           deleteKeys?: string[]
           /** [anchor char key, ParagraphStyle, wire extra bytes (size /
-           *  indent property pairs) or undefined] LWW sets. */
-          styles?: [string, number, number[] | undefined][]
+           *  indent property pairs) or undefined, native indent override?] LWW sets.
+           * A persisted boolean uses the legacy clear-indent flag. */
+          styles?: [anchor: string, style: number, extra?: number[], indent?: number | null | boolean][]
       }
 
 export interface ApplyOptions {
@@ -181,6 +182,7 @@ function applyLocalOps(
         deltas.push({
             op: 'upsert-object', id: shape.shapeId, objType: shape.kind, props: shape.props,
             transform: { x: shape.x, y: shape.y, rotation: shape.rotation },
+            ...(shape.coordinateSpace && { coordinateSpace: shape.coordinateSpace }),
             ...(shape.opacity !== undefined && { opacity: shape.opacity }),
             ...(shape.opacityVersion && { opacityVersion: shape.opacityVersion }),
             rendered: shape.rendered, version: shape.version, renderRevision: shape.renderRevision,
@@ -244,7 +246,8 @@ function applyLocalOps(
                     const edited = mergeShapeOpacity({ ...op.shape, rendered: existing.rendered, state: 'live' }, existing, deletedAt)
                     const opacityWritten = edited.opacity !== undefined && (existing.opacity === undefined ||
                         compareVersion(edited.opacityVersion ?? edited.version, existing.opacityVersion ?? existing.version) > 0)
-                    if (opacityWritten) {
+                    // The stored pose format can change without changing the projected ink.
+                    if (opacityWritten || edited.coordinateSpace !== existing.coordinateSpace) {
                         upsert(mergeBrowserOrder(edited, existing), existing)
                     } else {
                         const next = mergeBrowserOrder(existing, op.shape)
@@ -527,10 +530,14 @@ function applyLocalOps(
                     }
                 }
                 if (op.deleteKeys?.length) deleteText(doc, op.deleteKeys.map(parseKey))
-                for (const [key, style, extra] of op.styles ?? []) {
+                for (const [key, style, extra, storedIndent] of op.styles ?? []) {
+                    const indent = typeof storedIndent === 'boolean'
+                        ? storedIndent ? null : undefined
+                        : storedIndent
                     setParagraphStyle(doc, parseKey(key), style, {
                         authorUuid: opts.authorUuid,
                         ...(extra?.length ? { extra: new Uint8Array(extra) } : {}),
+                        ...(indent !== undefined ? { indent } : {}),
                     })
                 }
                 break

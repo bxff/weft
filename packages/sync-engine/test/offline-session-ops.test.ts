@@ -1979,3 +1979,34 @@ test('deferred draft transfer cannot replace an existing draft even if its sourc
     expect(await storage.get('proposed')).toBeNull()
     expect(await storage.get('current')).toEqual(first)
 })
+
+test('a committed text-draft transfer also releases a previously failed ordinary outbox write', async () => {
+    const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+    const storage = new MemoryStorage()
+    const client = await OfflineSession.open(storage, daemon, DOC, PAGE, {
+        clientId: 'writer', authorUuid: AUTHOR_A, replicaScope: 'account-a@relay-a', onPatch: () => {},
+    })
+    const reader = await openSession(daemon, new MemoryStorage(), 'reader', AUTHOR_B)
+    try {
+        await settle(client, reader)
+        const draft = client.deferredDraftStorageKey('shape:draft')
+        const bytes = new Uint8Array([1])
+        await storage.set(draft, bytes)
+        const fail = spyOn(storage, 'set').mockRejectedValueOnce(new Error('ordinary outbox write refused'))
+        try {
+            await expect(client.apply([shapeOp('shape:ordinary', 1)])).rejects.toThrow('ordinary outbox write refused')
+        } finally {
+            fail.mockRestore()
+        }
+        await client.reconcile()
+        expect(await daemon.opsSince(DOC, PAGE, 0)).toEqual([])
+        expect(await client.applyDeferredDraft([draft, bytes], [shapeOp('shape:draft', 2)], () => true)).toBe(true)
+        await settle(client, reader)
+        expect(client.pendingCount).toBe(0)
+        expect(await storage.get(draft)).toBeNull()
+        expect(reader.currentOverlay.shapes.map(shape => shape.shapeId).sort()).toEqual(['shape:draft', 'shape:ordinary'])
+    } finally {
+        client.dispose()
+        reader.dispose()
+    }
+})

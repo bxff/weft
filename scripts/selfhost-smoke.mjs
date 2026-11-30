@@ -39,7 +39,22 @@ try {
 
     await page.goto(origin + '/login')
     await page.getByTestId('selfhost-password').fill(password)
-    await page.getByTestId('selfhost-login').click()
+    // A full-page navigation can still be loading the library bundle after
+    // click() returns. Check the authenticated read before timing UI rendering.
+    const expectBrowserResponse = async (method, path) => {
+        const response = await page.waitForResponse((r) =>
+            r.url() === origin + path && r.request().method() === method,
+        )
+        assert.equal(response.status(), 200, `Self-host browser ${method} ${path}`)
+        return response
+    }
+    const [, , list] = await Promise.all([
+        expectBrowserResponse('POST', '/api/login'),
+        page.waitForURL(origin + '/library'),
+        expectBrowserResponse('GET', '/api/documents'),
+        page.getByTestId('selfhost-login').click(),
+    ])
+    assert.deepEqual((await list.json()).documents, [], 'the isolated account starts with an empty library')
     await expect(page.getByText('No notebooks yet')).toBeVisible()
     const font = await page.request.get(origin + '/fonts/rm/NotoSans-Regular.ttf')
     assert.equal(font.status(), 200)

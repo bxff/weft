@@ -836,3 +836,257 @@ test("DEVICE TEXT: toolbar is limited to rm features and bold persists to the de
     { text: "heavy", bold: true },
   ]);
 });
+
+async function drawState(page: Page) {
+  return page.evaluate(() => {
+    const w = window as unknown as {
+      __weftEditor: { getCurrentPageShapes(): { type: string; props: { isComplete?: boolean } }[] };
+      __weftController: { session: { pendingCount: number } }
+    };
+    if (!w.__weftEditor || !w.__weftController?.session) return {complete: -1, incomplete: -1, ops: -1};
+    const draws = w.__weftEditor.getCurrentPageShapes().filter(s => s.type === "draw");
+    return {
+      complete: draws.filter(s => s.props.isComplete).length,
+      incomplete: draws.filter(s => !s.props.isComplete).length,
+      ops: w.__weftController.session.pendingCount,
+    };
+  });
+}
+
+test("a finished offline stroke is staged before the relay debounce and survives immediate reload", async ({ page }) => {
+  const id = crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await drawStroke(page, 150, 150);
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  // Keep the old 180 ms editor debounce (and the new relay-only debounce)
+  // from running. Read the committed queue, not just the editor's memory.
+  await page.evaluate(() => {
+    const schedule = window.setTimeout;
+    window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) =>
+      schedule(fn, delay === 180 ? 60_000 : delay, ...args)) as typeof window.setTimeout;
+  });
+  await drawStroke(page, 260, 150);
+  await expect.poll(() => page.evaluate(async () => {
+    const session = Reflect.get(window, "__weftController").session;
+    const raw = await session.storage.get(session.pendingKey());
+    return raw ? JSON.parse(new TextDecoder().decode(raw)).length : 0;
+  })).toBe(2);
+  const url = page.url();
+  // Closing without beforeunload simulates the renderer disappearing without
+  // giving the page another opportunity to save the stroke.
+  await page.close({ runBeforeUnload: false });
+  page = await page.context().newPage();
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.goto(url);
+  await expect.poll(async () => (await drawState(page)).complete).toBe(2);
+  await page.reload();
+  await expect.poll(async () => (await drawState(page)).complete).toBe(2);
+  expect(await opsCount(page, id)).toBe(0);
+  await page.unroute("**/api/**");
+  await waitForSynced(page);
+  // Each stroke produces one native add and one semantic overlay upsert.
+  await expect.poll(() => opsCount(page,id)).toBe(4);
+  const { RmDocument } = await import('../packages/rm-format/src/index');
+  const bytes = await (await page.request.get(`/api/documents/${NOTEBOOK}/pages/${id}/rm`)).body();
+  const doc = RmDocument.parse(new Uint8Array(bytes));
+  expect([...doc.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(2);
+  await page.reload();
+  await waitForSynced(page);
+  expect(await drawState(page)).toMatchObject({complete:2, ops:0});
+});
+
+for (const reject of [false, true]) {
+  test(`local storage gate controls completed stroke status (reject=${reject})`, async ({page}) => {
+    const id = crypto.randomUUID();
+    await page.goto(`/app/${NOTEBOOK}/${id}`);
+    await waitForSynced(page);
+    await page.route("**/api/**", route => route.abort("connectionfailed"));
+    await page.evaluate((reject) => {
+      type State = Window & { finishPenWrite: () => void; penWriteEntered: boolean; __weftController: { session: { storage: { set(key: string, bytes: Uint8Array): Promise<void> }; savePending(): Promise<void> } } };
+      const w = window as unknown as State;
+      const storage = w.__weftController.session.storage;
+      const set = storage.set.bind(storage);
+      const gate = new Promise<void>(resolve => { w.finishPenWrite = resolve });
+      storage.set = async (key, bytes) => {
+        if (key.includes('/pending/') && !w.penWriteEntered) {
+          w.penWriteEntered = true;
+          await gate;
+          if (reject) throw new DOMException('Synthetic write rejected', 'QuotaExceededError');
+        }
+        await set(key, bytes);
+      };
+    }, reject);
+    await drawStroke(page, 145, 140);
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, "penWriteEntered"))).toBe(true);
+    await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
+    await page.evaluate(() => Reflect.get(window, "finishPenWrite")());
+    if (reject) {
+      await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+      await page.evaluate(() => Reflect.get(window, "__weftController").session.reconcile());
+      await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+      // Another stroke commits the whole pending queue, including the first.
+      // Staying in the editor must then show offline (not a permanent error).
+      await drawStroke(page, 280, 140);
+    }
+    await expect(page.getByTestId("sync-status")).toHaveText("offline");
+    await page.reload();
+    await expect.poll(async () => (await drawState(page)).complete).toBe(reject ? 2 : 1);
+  });
+}
+
+
+test("an interrupted in-progress pen mark is not journaled", async ({page}) => {
+  const id=crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.keyboard.press("d");
+  const box=(await page.locator(".tl-canvas").boundingBox())!;
+  await page.mouse.move(box.x+150,box.y+150);
+  await page.mouse.down();
+  await page.mouse.move(box.x+260,box.y+170,{steps:6});
+  await expect.poll(async () => (await drawState(page)).incomplete).toBe(1);
+  expect((await drawState(page)).ops).toBe(0);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await page.reload();
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  expect(await drawState(page)).toEqual({ complete:0,incomplete:0,ops:0 });
+});
+
+test("split pen gestures finish as one undoable gesture", async ({page}) => {
+  const id=crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.evaluate(() => {
+    const ed=Reflect.get(window,'__weftEditor');
+    ed.getShapeUtil('draw').options.maxPointsPerShape = 8;
+  });
+  await page.keyboard.press("d");
+  const box=(await page.locator(".tl-canvas").boundingBox())!;
+  await page.mouse.move(box.x+145,box.y+176);
+  await page.mouse.down();
+  await page.mouse.move(box.x+465,box.y+198,{steps:25});
+  const middle=await drawState(page);
+  expect(middle.complete).toBeGreaterThan(0);
+  expect(middle.incomplete).toBe(1);
+  await page.mouse.up();
+  await expect.poll(async () => (await drawState(page)).incomplete).toBe(0);
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  const beforeUndo=await drawState(page);
+  expect(beforeUndo.complete).toBe(middle.complete+1);
+  expect(beforeUndo.ops).toBe(beforeUndo.complete);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(async () => (await drawState(page)).complete).toBe(0);
+  await expect.poll(async () => (await drawState(page)).ops).toBe(beforeUndo.ops*2);
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  await page.reload();
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  expect((await drawState(page)).complete).toBe(0);
+});
+
+
+test("an older write must not report a completed stroke saved while mixed work is still queued", async ({page}) => {
+  const id=crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.evaluate(() => {
+    const w = window as Window & {setPenGate?: () => void; penGateEntered?: boolean};
+    const storage = Reflect.get(window, "__weftController").session.storage;
+    const set = storage.set.bind(storage);
+    const gate = new Promise<void>(resolve => {w.setPenGate = resolve;});
+    storage.set = async (key: string, bytes: Uint8Array) => {
+      if (key.includes('/pending/') && !w.penGateEntered) {
+        w.penGateEntered = true;
+        await gate;
+      }
+      return set(key, bytes);
+    };
+  });
+  await drawStroke(page, 145, 140);
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "penGateEntered"))).toBe(true);
+  // Block the controller's publication schedule before generating the next
+  // stroke or geometry, so no timer can already be running on a slow host.
+  await page.evaluate(() => {
+    const c = Reflect.get(window, "__weftController");
+    const schedule = c.schedule;
+    let afterFirstWrite = false;
+    c.schedule = () => {
+      if (afterFirstWrite) Reflect.set(window, "mixedWorkDeferred", true);
+    };
+    Reflect.set(window, "releaseFirstWrite", () => {
+      afterFirstWrite = true;
+      Reflect.get(window, "setPenGate")();
+    });
+    Reflect.set(window, "resumePenDebounce", () => {
+      c.schedule = schedule;
+      c.schedule();
+    });
+  });
+  await drawStroke(page, 225, 245);
+  await page.evaluate(() => {
+    const editor = Reflect.get(window, "__weftEditor");
+    editor.createShape({ type: "geo", x: 70, y: 45, props: { geo: "rectangle", w: 60, h: 80 } });
+    editor.store._flushHistory();
+  });
+  await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
+  await page.evaluate(() => Reflect.get(window, "releaseFirstWrite")());
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "mixedWorkDeferred"))).toBe(true);
+  expect((await drawState(page)).ops).toBe(1);
+  expect((await drawState(page)).complete).toBe(2);
+  await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
+  await page.evaluate(() => Reflect.get(window, "resumePenDebounce")());
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  await page.reload();
+  await expect.poll(async () => (await drawState(page)).complete).toBe(2);
+  await expect(page.locator('.tl-shape[data-shape-type="geo"]')).toHaveCount(1);
+});
+
+test("a rejected local pen save cannot publish before a successful retry", async ({ page }) => {
+  const id = crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.evaluate(() => {
+    const storage = Reflect.get(window, "__weftController").session.storage;
+    const set = storage.set.bind(storage);
+    let injected = false;
+    storage.set = (key: string, bytes: Uint8Array) => {
+      if (key.includes('/pending/') && !injected) {
+        injected = true;
+        return Promise.reject(new DOMException("Synthetic one-shot quota error", "QuotaExceededError"));
+      }
+      return set(key, bytes);
+    };
+  });
+  await drawStroke(page);
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+
+  // Reconnection or a peer event can reconcile even after apply() throws.
+  const custody = await page.evaluate(async () => {
+    const session = Reflect.get(window, "__weftController").session;
+    await session.reconcile();
+    return {
+      inMemory: session.pendingCount,
+      onDisk: !!await session.storage.get(session.pendingKey()),
+    };
+  });
+  expect(await opsCount(page, id)).toBe(0);
+  expect(custody).toEqual({ inMemory: 1, onDisk: false });
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+
+  // Retry the exact queue through the normal editor UI without drawing
+  // anything else or relying on a second navigation to commit it.
+  await page.getByTestId("sync-status").click();
+  await page.getByRole("button", { name: "Retry local save" }).click();
+  await waitForSynced(page);
+  await expect.poll(() => opsCount(page, id)).toBe(2);
+  expect(await drawState(page)).toMatchObject({ complete: 1, ops: 0 });
+  await page.reload();
+  await waitForSynced(page);
+  expect(await drawState(page)).toMatchObject({ complete: 1, ops: 0 });
+  expect(await opsCount(page, id)).toBe(2);
+});

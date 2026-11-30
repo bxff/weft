@@ -124,17 +124,19 @@ const SIZE3: StyleMetrics = {
     marginTopInk: 111 - 55,
 }
 
-/** device indent geometry: a plain paragraph with the indent property
- *  (style extra 3) renders as a bullet one depth beyond the styled bullets.
- *  Depth k: text at 52 + 48k, marker at 24 + 48k, glyphs cycling
- *  bullet/hollow/dash. indentLevel L maps to k=L. */
+/** Stock's first two nested bullet levels use a hollow bullet and a dash. */
+export function nativeBulletGlyph(depth: number): string {
+    return depth === 1 ? '◦' : depth === 2 ? '-' : '•'
+}
+
+/** A plain paragraph with native style extra 3 is rendered as a bullet at that depth.
+ * Depth k places its text at 52 + 48k and its marker at 24 + 48k. */
 export function indentMetrics(level: number): StyleMetrics {
     const k = Math.max(1, level)
-    const glyph = k === 0 ? '•' : k === 1 ? '◦' : '-'
     return {
         ...BODY,
         indentInk: 52 + 48 * k,
-        marker: { glyph, xInk: 24 + 48 * k },
+        marker: { glyph: nativeBulletGlyph(k), xInk: 24 + 48 * k },
     }
 }
 
