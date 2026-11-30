@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { RmDocument } from '../packages/rm-format/src'
 
 test.use({ serviceWorkers: 'block' })
 test('under origin quota pressure only idle, clean replicas are reclaimed from the active account', async ({ context, page }) => {
@@ -23,7 +24,8 @@ test('under origin quota pressure only idle, clean replicas are reclaimed from t
     const scope = encodeURIComponent(JSON.stringify([origin, '', 'dev:e2e']))
     const selected = 'weft-guarded-v1/' + scope
     const inactive = 'weft-guarded-v1/' + encodeURIComponent(JSON.stringify([origin, '', 'dev:separate-synthetic-fixture']))
-    await page.evaluate(async ({ owner, selected, inactive }) => {
+    const native = [...RmDocument.empty('00000000-0000-4000-a000-000000000001').serialize()]
+    await page.evaluate(async ({ owner, selected, inactive, native }) => {
         localStorage.setItem('weft-server-url', location.origin)
         localStorage.setItem('weft-dev-user', owner)
         localStorage.setItem('weft-clerk-pk', '')
@@ -32,28 +34,33 @@ test('under origin quota pressure only idle, clean replicas are reclaimed from t
             for (let i = 0; i < result.length; i += 65536) crypto.getRandomValues(result.subarray(i, i + 65536))
             return result
         }
-        const seed = (database: string, sizes: Record<string, number>, drafts: string[]) => new Promise<void>((resolve, reject) => {
+        const base = Uint8Array.from(native)
+        const checkpoint = { baseRevision: '', relayAuthority: '00000000-0000-4000-a000-000000000002',
+            opCursor: 0, lastSnapshotSeq: 1, overlay: { shapes: [] } }
+        const seed = (database: string, keys: string[], pending: string[]) => new Promise<void>((resolve, reject) => {
             const req = indexedDB.open(database, 1)
             req.onupgradeneeded = () => req.result.createObjectStore('pages')
             req.onerror = () => reject(req.error)
             req.onsuccess = () => {
                 const db = req.result, tx = db.transaction('pages', 'readwrite'), store = tx.objectStore('pages')
                 const idx: Record<string, { bytes: number; at: number }> = {}
-                for (const [key, size] of Object.entries(sizes)) {
-                    idx[key] = { bytes: database === 'weft' ? 220 * 1024 * 1024 : size, at: 1 }
-                    store.put(bytes(size), 'page/' + key + '/base')
-                    store.put(new TextEncoder().encode('{}'), 'page/' + key + '/state')
+                for (const key of keys) {
+                    const state = new TextEncoder().encode(key === 'malformed/p' ? '{}' : JSON.stringify(checkpoint))
+                    idx[key] = { bytes: database === 'weft' ? 220 * 1024 * 1024 : base.length + state.length, at: 1 }
+                    store.put(base, 'page/' + key + '/base')
+                    if (key !== 'partial/p') store.put(state, 'page/' + key + '/state')
                 }
-                for (const key of drafts) store.put(Uint8Array.of(87, 69, 70, 84), 'page/' + key + '/pending/author')
+                for (const key of pending) store.put(Uint8Array.of(87, 69, 70, 84), 'page/' + key + '/pending/author')
+                if (database === selected) store.put(bytes(1024 * 1024), 'fixture/quota-pressure')
                 store.put(new TextEncoder().encode(JSON.stringify(idx)), 'meta/replica-index')
                 tx.oncomplete = () => { db.close(); resolve() }
                 tx.onabort = () => { db.close(); reject(tx.error) }
             }
         })
-        await seed('weft', { 'clean/p': 900 * 1024 }, [])
-        await seed(selected, { 'clean/p': 900 * 1024, 'dirty/p': 35 * 1024, 'busy/p': 35 * 1024 }, ['dirty/p'])
-        await seed(inactive, { 'clean/p': 32 * 1024 }, [])
-    }, { owner, selected, inactive })
+        await seed('weft', ['clean/p'], [])
+        await seed(selected, ['clean/p', 'dirty/p', 'busy/p', 'partial/p', 'malformed/p'], ['dirty/p'])
+        await seed(inactive, ['clean/p'], [])
+    }, { owner, selected, inactive, native })
     const get = (database: string, key: string, raw = false) => page.evaluate(({ database, key, raw }) => new Promise<number | number[] | null>((resolve, reject) => {
         const req = indexedDB.open(database, 1)
         req.onerror = () => reject(req.error)
@@ -80,10 +87,12 @@ test('under origin quota pressure only idle, clean replicas are reclaimed from t
     await expect(page.locator('.tl-canvas')).toBeVisible()
     await expect.poll(() => get('weft', 'page/clean/p/base')).toBeNull()
     await expect.poll(() => get(selected, 'page/clean/p/base'), { timeout: 3000 }).toBeNull()
-    expect(await get(selected, 'page/dirty/p/base')).toBe(35 * 1024)
+    expect(await get(selected, 'page/dirty/p/base')).toBe(native.length)
     expect(await get(selected, 'page/dirty/p/pending/author', true)).toEqual([87, 69, 70, 84])
-    expect(await get(selected, 'page/busy/p/base')).toBe(35 * 1024)
-    expect(await get(inactive, 'page/clean/p/base')).toBe(32 * 1024)
+    expect(await get(selected, 'page/busy/p/base')).toBe(native.length)
+    expect(await get(selected, 'page/partial/p/base')).toBe(native.length)
+    expect(await get(selected, 'page/malformed/p/state', true)).toEqual([123, 125])
+    expect(await get(inactive, 'page/clean/p/base')).toBe(native.length)
     await peerReady.dispose()
     await peer.close()
 })

@@ -5,6 +5,7 @@
 import { test, expect, beforeEach } from 'bun:test'
 import { idb } from './idb'
 import { MemoryStorage } from '@weft/sync-engine'
+import { RmDocument } from '@weft/rm-format'
 import {
     sweepReplicas,
     noteReplicaClosed,
@@ -102,21 +103,60 @@ test('under the cap, nothing is swept', async () => {
     expect(await idb.get('page/small/p/base')).not.toBeNull()
 })
 
-test('a scoped sweep called from a retired account does not reclaim its old cache', async () => {
+const guardedReplica = {
+    baseRevision: '', opCursor: 0, lastSnapshotSeq: 1,
+    relayAuthority: '00000000-0000-4000-a000-000000000001', overlay: { shapes: [] },
+}
+const native = RmDocument.empty('00000000-0000-4000-a000-000000000002').serialize()
+const guardedState = enc.encode(JSON.stringify(guardedReplica))
+
+test('a scoped sweep rechecks the current account inside deletion authorization', async () => {
     const storage = new MemoryStorage()
-    const base = Uint8Array.of(42)
-    const state = enc.encode('{}')
-    await storage.setPair(['page/notebook/page/base', base], ['page/notebook/page/state', state])
+    await storage.setPair(['page/notebook/page/base', native], ['page/notebook/page/state', guardedState])
     await storage.set('meta/replica-index', enc.encode(JSON.stringify({ 'notebook/page': { at: 1, bytes: MAX_BYTES + 1 } })))
     let selected = true
-    const keys = storage.keys.bind(storage)
-    storage.keys = async prefix => {
-        const result = await keys(prefix)
-        if (prefix === 'page/notebook/page/pending/') selected = false
-        return result
-    }
+    const discard = storage.discardReplica.bind(storage)
+    storage.discardReplica = async (prefix, authorize) => discard(prefix, pair => {
+        selected = false
+        return authorize(pair)
+    })
     const scope = { storage, owner: 'synthetic-scope', current: () => selected }
     expect(await sweepReplicas(scope)).toEqual({ swept: 0, bytes: 0 })
     expect(selected).toBe(false)
-    expect(await storage.getPair('page/notebook/page/base', 'page/notebook/page/state')).toEqual([base, state])
+    expect(await storage.getPair('page/notebook/page/base', 'page/notebook/page/state')).toEqual([native, guardedState])
+})
+
+test('recognizable clean guarded checkpoints are swept; unknown, damaged, dirty and partial pairs stay', async () => {
+    const storage = new MemoryStorage()
+    const wrapped = (payload: object) => enc.encode(JSON.stringify(payload))
+    const rows = [
+        ['clean', native, guardedState],
+        ['bad-native', Uint8Array.of(1, 2), guardedState],
+        ['missing-native', null, guardedState],
+        ['missing-state', native, null],
+        ['bad-state', native, enc.encode('{')],
+        ['bad-text', native, Uint8Array.from([...enc.encode('{"baseRevision":"'), 255, ...enc.encode('"}')])],
+        ['unconfirmed-relay', native, wrapped({ ...guardedReplica, relayAuthority: null })],
+        ['unknown-envelope', native, wrapped({})],
+        ['unknown-field', native, wrapped({ ...guardedReplica, newJournal: [] })],
+        ['broken-shape', native, wrapped({ ...guardedReplica, overlay: { shapes: [null] } })],
+        ['dirty-overlay', native, wrapped({ ...guardedReplica, overlayDirty: true })],
+        ['legacy-draft', native, wrapped({ ...guardedReplica, pendingOps: [{ type: 'draft' }] })],
+        ['guarded-draft', native, guardedState],
+    ] as const
+    const idx: Record<string, { at: number; bytes: number }> = {}
+    for (const [id, base, state] of rows) {
+        if (base) await storage.set(`page/${id}/p/base`, base)
+        if (state) await storage.set(`page/${id}/p/state`, state)
+        idx[`${id}/p`] = { at: 0, bytes: MAX_BYTES }
+    }
+    const draft = Uint8Array.of(42, 92)
+    await storage.set('page/guarded-draft/p/pending/outbox', draft)
+    await storage.set('meta/replica-index', wrapped(idx))
+    expect(await sweepReplicas({ storage, owner: 'synthetic-scope', current: () => true }))
+        .toEqual({ swept: 1, bytes: MAX_BYTES })
+    for (const [id, base, state] of rows) {
+        expect(await storage.getPair(`page/${id}/p/base`, `page/${id}/p/state`)).toEqual(id === 'clean' ? [null, null] : [base, state])
+    }
+    expect(await storage.get('page/guarded-draft/p/pending/outbox')).toEqual(draft)
 })

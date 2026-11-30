@@ -130,6 +130,35 @@ async function hasPendingWork(storage: KeyValueStorage, key: string): Promise<bo
     }
 }
 
+const record = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+const version = (value: unknown) => record(value) && Number.isFinite(value.ts) && typeof value.actor === 'string'
+const checkpointKeys = new Set(['baseRevision', 'opCursor', 'lastSnapshotSeq', 'relayAuthority', 'overlay', 'overlayDirty', 'pendingOps'])
+const shapeKinds = new Set<unknown>(['text', 'geo', 'arrow', 'line', 'draw-native'])
+const strictDecoder = new TextDecoder('utf-8', { fatal: true })
+
+/** Only an unambiguous guarded checkpoint is safe to refetch. Keep old,
+ *  partial, unrecognized and malformed envelopes for possible recovery. */
+function isGuardedCheckpointState(bytes: Uint8Array): boolean {
+    const state: unknown = JSON.parse(strictDecoder.decode(bytes))
+    if (!record(state) || Object.keys(state).some(key => !checkpointKeys.has(key)) ||
+        typeof state.baseRevision !== 'string' ||
+        !Number.isSafeInteger(state.opCursor) || Number(state.opCursor) < 0 ||
+        !Number.isSafeInteger(state.lastSnapshotSeq) || Number(state.lastSnapshotSeq) < 0 ||
+        typeof state.relayAuthority !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(state.relayAuthority) ||
+        (state.overlayDirty !== undefined && state.overlayDirty !== false) ||
+        (state.pendingOps !== undefined && (!Array.isArray(state.pendingOps) || state.pendingOps.length !== 0))) return false
+    const overlay = state.overlay
+    if (!record(overlay) || Object.keys(overlay).some(key => key !== 'shapes' && key !== 'tombstones') || !Array.isArray(overlay.shapes)) return false
+    if (overlay.tombstones !== undefined && (!record(overlay.tombstones) || !Object.values(overlay.tombstones).every(version))) return false
+    return overlay.shapes.every(shape => record(shape) && typeof shape.shapeId === 'string' && shapeKinds.has(shape.kind) &&
+        'props' in shape && Number.isFinite(shape.x) && Number.isFinite(shape.y) && Number.isFinite(shape.rotation) &&
+        (shape.state === 'live' || shape.state === 'detached') && version(shape.version) && typeof shape.renderRevision === 'string' &&
+        Array.isArray(shape.rendered) && shape.rendered.every(part => record(part) && typeof part.partKey === 'string' &&
+            typeof part.contentHash === 'string' && Array.isArray(part.items) && part.items.every(item =>
+                record(item) && typeof item.authorUuid === 'string' && Number.isSafeInteger(item.clock))))
+}
+
 export const primaryLockName = (key: string) => 'weft-page:' + key
 const useLockName = (key: string) => primaryLockName(key) + '/use'
 
@@ -148,8 +177,25 @@ export async function useReplica(key: string, signal: AbortSignal): Promise<void
 
 async function evictIdleReplica(scope: ReplicaScope, key: string): Promise<boolean> {
     const lockKey = replicaLockKey(key, scope.owner)
+    const active = () => scope.current() && !inUse.has(lockKey)
     const remove = async () => {
-        if (!scope.current() || inUse.has(lockKey) || await hasPendingWork(scope.storage, key) || !scope.current()) return false
+        if (!active()) return false
+        if (scope.owner) {
+            if (!scope.storage.discardReplica) return false
+            const { RmDocument } = await import('@weft/rm-format')
+            if (!active()) return false
+            return scope.storage.discardReplica(`page/${key}/`, ([base, state]) => {
+                // Runs under both leases and the same IndexedDB transaction
+                // that checks the pending prefix and deletes the pair.
+                if (!active() || !base?.length || !state?.length) return false
+                try {
+                    if (!isGuardedCheckpointState(state)) return false
+                    const { blocks } = RmDocument.parse(base)
+                    return blocks.length > 0 && blocks.every(block => block.type !== 'raw')
+                } catch { return false }
+            })
+        }
+        if (await hasPendingWork(scope.storage, key) || !active()) return false
         await scope.storage.delete(`page/${key}/base`, `page/${key}/state`)
         return true
     }
@@ -193,7 +239,8 @@ export async function sweepReplicas(scope = legacy): Promise<{ swept: number; by
             let swept = 0
             let sweptBytes = 0
             // Guarded DBs share browser origin quota with the legacy DB and
-            // other caches. Free usable headroom while touching only this scope.
+            // other caches. Reclaim only this scope's eligible logical entries;
+            // the browser controls its physical compaction and free space.
             let quotaExcess = 0
             if (scope.owner) {
                 try {
