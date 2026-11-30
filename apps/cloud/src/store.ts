@@ -2591,7 +2591,6 @@ export class CloudStore {
       );
       try {
         writeFileSync(path, bytes);
-        const recovery = this.db.query("SELECT 1 FROM recovery_imports WHERE user_id=?").get(user);
         const seq = this.db
           .query(
             "INSERT INTO page_snapshots (user_id, doc, page, path, size, ts, op_seq, revert, sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2605,7 +2604,7 @@ export class CloudStore {
             Date.now(),
             opSeq,
             revert ? 1 : 0,
-            recovery ? sha256hex(bytes) : null,
+            sha256hex(bytes),
           ).lastInsertRowid as number;
         this.stagedPageFiles?.push(path);
         return seq;

@@ -588,6 +588,7 @@ test("missing or corrupt history checkpoint refuses reads, reverts and trimming 
     expect((await call("/clear-history", {})).status).toBe(503);
 
     // Legacy snapshots lack a digest; still refuse a malformed envelope.
+    db.run("UPDATE page_snapshots SET sha256=NULL WHERE seq=?", [snapSeq]);
     const invalidFrame = Buffer.from(checkpoint);
     invalidFrame[0] ^= 1;
     writeFileSync(path, invalidFrame);
@@ -702,6 +703,48 @@ test("browser bootstrap and publish distinguish a lost checkpoint from fresh or 
       expect((await call(page, empty)).status).toBe(200);
       expect(liveLines(s.stateAt(USER, D, page, s.latestOpSeq(USER, D, page)).rm)).toBe(count + 1);
     }
+  } finally {
+    relay.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("ordinary snapshots reject a same-size on-disk change before serving, merging, or backing up", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "weft-checkpoint-digest-"));
+  const relay = startCloud({ port: 0, db: join(dir, "t.db") });
+  const store = relay.store;
+  const endpoint = `http://localhost:${relay.port}/api/documents/${D}/pages/${P}`;
+  const read = () => fetch(endpoint + "/snapshot", { headers: h() });
+  const publish = (bytes: Uint8Array) => fetch(endpoint + "/snapshot", {
+    method: "PUT", headers: h(), body: Buffer.from(bytes),
+  });
+  const native = RmDocument.empty(WEB_AUTHOR).serialize();
+  const snapshot = (shape: string) => encodeSnapshot(native, {
+    shapes: [], tombstones: { [shape]: { ts: 1, actor: "fixture" } },
+  });
+  const original = snapshot("shape:one");
+  const changed = snapshot("shape:two");
+  expect(changed.byteLength).toBe(original.byteLength);
+
+  try {
+    const response = await publish(original);
+    expect(response.status).toBe(200);
+    const { seq } = await response.json();
+    const db = (store as unknown as { db: import("bun:sqlite").Database }).db;
+    const { path } = db.query<{ path: string }, [number]>("SELECT path FROM page_snapshots WHERE seq=?").get(seq)!;
+    writeFileSync(path, changed);
+
+    expect((await read()).status).toBe(503);
+    expect((await publish(original)).status).toBe(503);
+    expect((await fetch(endpoint + "/at?seq=0", { headers: h() })).status).toBe(503);
+    expect(() => store.backup(join(dir, "backups"))).toThrow("Backup blob differs");
+
+    writeFileSync(path, original);
+    const repaired = await read();
+    expect(repaired.status).toBe(200);
+    expect(Number(repaired.headers.get("x-snapshot-seq"))).toBe(seq);
+    expect(new Uint8Array(await repaired.arrayBuffer())).toEqual(original);
   } finally {
     relay.stop();
     rmSync(dir, { recursive: true, force: true });
