@@ -508,15 +508,12 @@ export function startCloud(
    *  exclusion (server-side backstop so a stale daemon can't leak an excluded
    *  doc), watermark, then the per-user quota of the write's class (files =
    *  sources, else created). */
-  const uploadGuard = (uid: string, doc?: string): Response | null => {
-    if (doc && store.isDocExcluded(uid, doc)) {
-      return json(
-        { error: "this document is excluded from sync", reason: "excluded" },
-        403,
-      );
-    }
-    return atCapacity(uid);
-  };
+  const excludedUpload = (uid: string, doc?: string): Response | null =>
+    doc && store.isDocExcluded(uid, doc)
+      ? json({ error: "this document is excluded from sync", reason: "excluded" }, 403)
+      : null;
+  const uploadGuard = (uid: string, doc?: string): Response | null =>
+    excludedUpload(uid, doc) ?? atCapacity(uid);
   const storageGuard = (
     uid: string,
     incoming: number,
@@ -1802,6 +1799,8 @@ export function startCloud(
           const base = Number(predecessor);
           if (guarded) {
             if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+            const excluded = excludedUpload(user, doc);
+            if (excluded) return excluded;
             if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !expectedAuthority || !/^[a-f0-9-]{36}$/.test(expectedAuthority) ||
                 !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
                 !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
@@ -1815,7 +1814,7 @@ export function startCloud(
           if (guarded) {
             const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
               expectedAuthority === snapshotAuthority,
-              () => storageGuard(user, body.bytes.length, doc));
+              () => storageGuard(user, body.bytes.length));
             if ("rejected" in saved) {
               // This gate is only reachable after exact receipt lookup and
               // the same-authority, unpruned predecessor checks.
