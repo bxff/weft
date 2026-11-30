@@ -264,3 +264,37 @@ test('orphan and sparse bullets keep their stock x positions and markers through
     await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 15_000 })
     expectLayout(await readStaticLayout(), true)
 })
+
+test('nesting under an orphan bullet respects its native depth', async ({ page }) => {
+    const pid = '4321c2d3-0000-4000-a000-000000000099'
+    await seedList(pid, [
+        { text: 'Orphan parent', style: 1, indent: 2 },
+        { text: 'Nesting candidate', style: 4 },
+    ])
+    await page.goto('/app/' + notebook + '/' + pid)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 15_000 })
+    const editor = await openEditor(page)
+    await expect(editor.locator(':scope > ul > li > p')).toHaveText(['Orphan parent', 'Nesting candidate'])
+    await moveCaretToEnd(page)
+    await page.keyboard.press('Tab')
+    const nested = editor.locator('ul ul > li')
+    await expect(nested).toHaveText('Nesting candidate')
+    expect(await nested.evaluate((li) => getComputedStyle(li, '::before').content)).toBe('"•"')
+    await page.keyboard.press('Escape')
+    await expect.poll(() => readDepths(page, pid)).toMatchObject([
+        { text: 'Orphan parent', depth: 2 },
+        { text: 'Nesting candidate', depth: 3 },
+    ])
+
+    await page.reload()
+    await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 15_000 })
+    await openEditor(page)
+    await moveCaretToEnd(page)
+    await page.keyboard.press('Shift+Tab')
+    await expect(editor.locator(':scope > ul > li > p')).toHaveText(['Orphan parent', 'Nesting candidate'])
+    await page.keyboard.press('Escape')
+    await expect.poll(() => readDepths(page, pid)).toMatchObject([
+        { text: 'Orphan parent', depth: 2 },
+        { text: 'Nesting candidate', depth: 2 },
+    ])
+})
