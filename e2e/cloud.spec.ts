@@ -177,19 +177,21 @@ test('settings: show actual PDF and EPUB availability separately from exclusion'
     for (const id of ['present', 'book', 'skip', 'inside']) {
         expect((await put(`/api/documents/${id}/file`, new Uint8Array([1, 2, 3]))).ok).toBeTruthy()
     }
-    expect((await put('/api/sync-exclusions', JSON.stringify({ docs: ['skip', 'folder'] }))).ok).toBeTruthy()
+    expect((await put('/api/sync-exclusions', JSON.stringify({ docs: ['skip'] }))).ok).toBeTruthy()
 
     await enterCloudMode(page, user)
     await page.goto('/settings')
     const storage = page.getByTestId('storage-section')
-    await expect(storage.getByTestId('pdf-availability-summary')).toHaveText('1 of 2 selected PDFs available on the web')
+    await expect(storage.getByTestId('pdf-availability-summary')).toHaveText('2 of 3 selected PDFs available on the web')
     await expect(storage.getByTestId('residency-chip-present')).toHaveText('PDF available')
     await expect(storage.getByTestId('residency-chip-missing')).toHaveText('PDF unavailable')
     await expect(storage.getByTestId('residency-chip-book')).toHaveText('Preview available')
     await expect(storage.getByTestId('residency-chip-skip')).toHaveText('PDF available')
     await expect(storage.getByTestId('source-exclusion-skip')).toHaveText('Excluded from sync')
     await storage.getByTestId('sync-expand-folder').click()
+    await storage.getByTestId('sync-toggle-folder').click()
     await expect(storage.getByTestId('source-exclusion-inside')).toHaveText('Excluded by folder')
+    await expect(storage.getByTestId('pdf-availability-summary')).toHaveText('1 of 2 selected PDFs available on the web')
 })
 
 test('settings: a failed sync toggle stays unchanged and can be retried', async ({ page }) => {
