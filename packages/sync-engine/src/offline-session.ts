@@ -94,7 +94,7 @@ export interface OfflineSessionOptions extends ApplyOptions {
      * never set it (third-party apps should pass their app name).
      */
     historyAuthor?: string
-    imagePublicationScope?: { key: string | null; current: () => boolean }
+    imagePublicationScope?: () => string | null
     onHeldImages?: (jobs: HeldImage[], legacy: boolean) => void
 }
 
@@ -170,8 +170,8 @@ export class OfflineSession {
     }
 
     private imagePrefix(): string | null {
-        const scope = this.opts.imagePublicationScope
-        return scope?.key && scope.current() ? `image-publication-v1/${scope.key}/${this.docId}/${this.pageId}/` : null
+        const scope = this.opts.imagePublicationScope?.()
+        return scope ? `image-publication-v1/${scope}/${this.docId}/${this.pageId}/` : null
     }
 
     private photoKey(key: string): string { return `image-photo-v1/${key}` }

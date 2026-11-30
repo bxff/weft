@@ -10,7 +10,7 @@ const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAY
 const auth = { authorization: 'Bearer dev:image-recovery' }
 test.use({ serviceWorkers: 'block' })
 
-async function notebook(context: BrowserContext, origin: string) {
+async function notebook(context: BrowserContext, origin: string, useDevSession = true) {
     const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
     const api = `${origin}/api/documents/${doc}/pages/${sheet}`
     const pair = await context.request.post(`${origin}/api/pair`, { headers: auth, data: { label: 'fixture' } })
@@ -21,7 +21,7 @@ async function notebook(context: BrowserContext, origin: string) {
         pages: [{ id: sheet }], createdTime: 1, lastModified: 1,
     }] } })).ok()).toBe(true)
     expect((await context.request.put(`${api}/rm`, { headers, data: Buffer.from(await inkRm(0)) })).ok()).toBe(true)
-    await context.addInitScript(() => {
+    if (useDevSession) await context.addInitScript(() => {
         localStorage.setItem('weft-server-url', location.origin)
         localStorage.setItem('weft-dev-user', 'image-recovery')
         localStorage.setItem('weft-clerk-pk', '')
@@ -273,6 +273,102 @@ test('a failed browser photo transaction is not presented as a saved draft and n
         await expect(page.getByTestId('held-images')).toHaveCount(0)
         expect(writes).toEqual([])
         expect(await n.read()).toEqual({ images: 0, lines: 0 })
+    } finally { await relay.stopAndWait() }
+})
+
+test('a cold Clerk editor pins photo saves to its first verified account', async ({ context, page }) => {
+    const relay = await startTestRelay({ staticDir: 'apps/web/build' })
+    try {
+        const n = await notebook(context, relay.origin, false)
+        await page.addInitScript(() => {
+            let subject = 'image-recovery'
+            const config = 'fixture-publishable-key', issuer = 'https://fixture-issuer.test'
+            localStorage.setItem('weft-server-url', location.origin)
+            localStorage.setItem('weft-clerk-pk', config)
+            const clerk = {
+                get user() { return { id: subject } },
+                get session() {
+                    const account = subject
+                    const claims = { sub: account, iss: issuer, exp: Date.now() / 1000 + 3600 }
+                    return { id: 'sess_' + account, getToken: async () => `fixture.${btoa(JSON.stringify(claims))}.signature` }
+                },
+            }
+            let loaded = false
+            let ready!: () => void
+            const load = new Promise<typeof clerk>(resolve => { ready = () => { loaded = true; resolve(clerk) } })
+            Object.assign(window, {
+                __WEFT_CLERK_MOCK__: {
+                    then: load.then.bind(load),
+                    get user() { return loaded ? clerk.user : undefined },
+                    get session() { return loaded ? clerk.session : undefined },
+                },
+                releasePhotoClerk: () => ready(),
+                switchPhotoAccount: () => {
+                    subject = 'other-photo-account'
+                    const key = `weft-clerk-active/${encodeURIComponent(location.origin)}/${encodeURIComponent(config)}`
+                    const newValue = JSON.stringify(['clerk', issuer, subject])
+                    localStorage.setItem(key, newValue)
+                    window.dispatchEvent(new StorageEvent('storage', { key, newValue }))
+                },
+            })
+        })
+        // Exercise the app's Clerk owner timing against the isolated fixture
+        // relay. The standalone hosted fixture covers signed token verification.
+        await page.route(`${relay.origin}/api/**`, route => {
+            const headers = route.request().headers()
+            if (!headers.authorization?.startsWith('Bearer fixture.')) return route.continue()
+            const claims = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64').toString())
+            return route.continue({ headers: { ...headers, authorization: 'Bearer dev:' + claims.sub } })
+        })
+        const writes: string[] = []
+        page.on('request', req => {
+            if (req.method() === 'PUT' && req.url().startsWith(n.api)) writes.push(req.url())
+        })
+        await page.goto(n.here)
+        await page.waitForFunction(() => !!(window as any).__weftController?.session)
+        await page.evaluate(() => {
+            const w = window as any
+            w.coldPhotoController = w.__weftController
+            w.releasePhotoClerk()
+        })
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await drop(page)
+        await expect.poll(n.read).toEqual({ images: 1, lines: 0 })
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+
+        await page.route(`${n.api}/snapshot-once`, route => route.fulfill({ status: 413 }))
+        await drop(page)
+        await expect(page.getByText('1 image save needs attention')).toBeVisible()
+        const writeCount = writes.length
+        const { held, owner } = await page.evaluate(() => {
+            const controller = (window as any).coldPhotoController
+            return { held: controller.heldImageState.jobs[0].id as string, owner: controller.imageOwner as string }
+        })
+        expect(owner).toBeTruthy()
+        await page.evaluate(() => (window as any).switchPhotoAccount())
+        await expect(page.getByText(/Notebook paused because the connection changed/)).toBeVisible()
+        const result = await page.evaluate(async ({ held, owner, png }) => {
+            const w = window as any
+            const controller = w.coldPhotoController
+            const downloadBlocked = await controller.downloadHeldImage(held).then(() => false, () => true)
+            const removalBlocked = await controller.discardHeldImage(held).then(() => false, () => true)
+            // Explicitly invoke the stale editor's handler despite the UI fence.
+            const file = new File([Uint8Array.from(atob(png), char => char.charCodeAt(0))], 'stale.png', { type: 'image/png' })
+            await w.__weftEditor.putExternalContent({ type: 'files', files: [file] })
+            return {
+                sameController: w.__weftController === controller,
+                sameOwner: controller.imageOwner === owner,
+                scopeFenced: controller.session.opts.imagePublicationScope() === null,
+                downloadBlocked, removalBlocked,
+                localPhotos: (await controller.session.storage.keys('image-photo-v1/')).length,
+            }
+        }, { held, owner, png })
+        expect(result).toEqual({
+            sameController: true, sameOwner: true, scopeFenced: true,
+            downloadBlocked: true, removalBlocked: true, localPhotos: 1,
+        })
+        expect(writes).toHaveLength(writeCount)
+        expect(await n.read()).toEqual({ images: 1, lines: 0 })
     } finally { await relay.stopAndWait() }
 })
 

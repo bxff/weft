@@ -30,6 +30,10 @@ export function transport(): HttpTransport {
     return instance.transport
 }
 
+export function isCurrentTransport(source: Transport): boolean {
+    return source === instance?.transport
+}
+
 /** Close the transport (and its WebSocket) and drop the singleton. Required on
  *  signOut: the WS auths once at connect, so a stale instance keeps an event
  *  stream open as the previous identity. */

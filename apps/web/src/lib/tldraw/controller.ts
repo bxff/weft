@@ -4,7 +4,9 @@
  * editor. Programmatic editor writes go through mergeRemoteChanges (see remote).
  */
 
+import { hostedAccountRequest } from '../auth'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
+import { apiBase } from '../settings'
 import {
     AssetRecordType,
     createShapeId,
@@ -30,6 +32,7 @@ import {
     itemRefKey,
     layerIdToRef,
     shapeOpacity,
+    type DocumentInfo,
     type LayerRef,
     type HeldImage,
     type SyncStatus,
@@ -88,7 +91,7 @@ import {
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { parse as parseFont, type Font } from 'opentype.js'
-import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, uuidv4 } from '../transport'
+import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, uuidv4 } from '../transport'
 import { fetchDataUrl } from '../authedAsset'
 import { getPointsFromDrawSegments } from 'tldraw'
 import { decodeRmPointData } from '@weft/rm-ink'
@@ -190,6 +193,43 @@ export class StudioController {
     private heldImageState: { jobs: HeldImage[]; legacy: boolean } = { jobs: [], legacy: false }
     private heldImageListeners = new Set<(jobs: HeldImage[], legacy: boolean) => void>()
     private imageOwner: string | null = null
+    private imageRelay = ''
+    private imageOwnerBinding?: Promise<void>
+
+    private currentImageScope(): string | null {
+        return !this.disposed && isCurrentTransport(this.opts.transport) && this.imageOwner === libraryCacheScope()
+            ? this.imageOwner : null
+    }
+
+    private canReadImagePage(documents: DocumentInfo[]): boolean {
+        return documents.some(doc => doc.id === this.opts.docId && doc.parent !== 'trash' &&
+            doc.pages?.some(page => page.id === this.opts.pageId))
+    }
+
+    private async bindImageOwner(): Promise<void> {
+        const scope = libraryCacheScope()
+        const active = () => !this.disposed && isCurrentTransport(this.opts.transport) && this.imageRelay === apiBase()
+        if (!scope || this.imageOwner !== null || !active()) return
+        this.imageOwnerBinding ??= (async () => {
+            // A cold Clerk session can finish loading after the offline editor
+            // opens. Use its exact bearer to verify ownership before pinning it.
+            const account = await hostedAccountRequest()
+            if (!account || !active() || !account.stillCurrent() || scope !== libraryCacheScope()) return
+            const response = await fetch(`${account.relay}/api/documents`, {
+                cache: 'no-store',
+                headers: { authorization: `Bearer ${account.token}` },
+                signal: AbortSignal.any([this.replicaUse.signal, AbortSignal.timeout(20_000)]),
+            })
+            if (!response.ok) return
+            const { documents } = await response.json() as { documents: DocumentInfo[] }
+            if (!active() || this.imageOwner !== null || !account.stillCurrent() ||
+                scope !== libraryCacheScope() || (this.photoOwner !== null && this.photoOwner !== scope) ||
+                !this.canReadImagePage(documents)) return
+            this.imageOwner = this.photoOwner = scope
+            void this.session?.reconcile()
+        })().catch(() => {}).finally(() => { this.imageOwnerBinding = undefined })
+        await this.imageOwnerBinding
+    }
 
     watchHeldImages(fn: (jobs: HeldImage[], legacy: boolean) => void): () => void {
         this.heldImageListeners.add(fn)
@@ -198,12 +238,11 @@ export class StudioController {
     }
 
     private async verifyHeldImageAccess(): Promise<() => boolean> {
-        const current = () => !this.disposed && this.imageOwner !== null && this.imageOwner === libraryCacheScope()
+        const current = () => this.currentImageScope() !== null
         if (!current()) throw new Error('Connect with the original account and relay.')
         // Never use the offline/cached manifest to authorize download or discard.
         const docs = await this.opts.transport.listDocuments()
-        if (!current() || !docs.some(doc => doc.id === this.opts.docId && doc.parent !== 'trash' &&
-            doc.pages?.some(page => page.id === this.opts.pageId))) throw new Error('The relay could not verify access to this page.')
+        if (!current() || !this.canReadImagePage(docs)) throw new Error('The relay could not verify access to this page.')
         return current
     }
 
@@ -381,7 +420,8 @@ export class StudioController {
             `weft:open start@ ${(navAt !== undefined ? t0 - navAt : t0).toFixed(0)}ms after nav`,
         )
         this.editor = editor
-        this.photoOwner = libraryCacheScope()
+        this.imageRelay = apiBase()
+        this.imageOwner = this.photoOwner = libraryCacheScope()
         // Device + document metadata (geometry convention, template, pdf index).
         // Not awaited: the session opens from the local replica and needs no
         // network. The cached doclist is adopted synchronously (template/pdf rect
@@ -392,6 +432,7 @@ export class StudioController {
             void cachedDocuments(this.opts.transport).then((docs) => {
                 if (this.disposed) return
                 this.adoptDocs(docs)
+                if (this.imageOwner === null) void this.bindImageOwner()
                 if (this.session) this.onMetaChanged?.()
                 lap('doclist (background)')
             }).catch(() => {})
@@ -436,8 +477,6 @@ export class StudioController {
         ])
         if (this.disposed) return
         const primaryAtOpen = cachePrimary || this.pageLockRelease !== null
-        const imageSaveScope = libraryCacheScope()
-        this.imageOwner = imageSaveScope
         this.sessionOpening = OfflineSession.open(
             storage,
             this.opts.transport,
@@ -448,14 +487,13 @@ export class StudioController {
                 authorUuid: author,
                 // history timeline label; CRDT identity stays authorUuid
                 historyAuthor: 'web',
-                imagePublicationScope: {
-                    key: imageSaveScope,
-                    current: () => imageSaveScope !== null && imageSaveScope === libraryCacheScope(),
-                },
+                imagePublicationScope: () => this.currentImageScope(),
                 onHeldImages: (jobs, legacy) => {
-                    if (this.disposed || imageSaveScope !== libraryCacheScope()) return
-                    this.heldImageState = { jobs, legacy }
-                    for (const listener of this.heldImageListeners) listener(jobs, legacy)
+                    if (this.disposed) return
+                    const current = this.imageOwner === null || this.currentImageScope() !== null
+                    this.heldImageState = current ? { jobs, legacy } : { jobs: [], legacy: false }
+                    const state = this.heldImageState
+                    for (const listener of this.heldImageListeners) listener(state.jobs, state.legacy)
                 },
                 cachePrimary: primaryAtOpen,
                 adoptOrphanAuthor,
@@ -2467,18 +2505,16 @@ export class StudioController {
             const center = content.point ?? this.editor.getViewportPageBounds().center
             const { x, y } = center
             const target = this.listLayers().find((layer) => layer.active)
-            const scope = libraryCacheScope()
-            const ownerIsCurrent = () =>
-                !this.disposed && scope !== null && scope === libraryCacheScope() &&
-                (this.photoOwner === null || this.photoOwner === scope)
-            const checkTarget = () => {
-                if (!ownerIsCurrent()) throw new Error('The notebook account changed')
-                const layers = this.listLayers()
-                if (target ? !layers.some((layer) => layer.key === target.key) : layers.length !== 0) {
-                    throw new Error('The original layer is no longer available')
-                }
-            }
             const insert = async () => {
+                if (this.imageOwner === null) await this.bindImageOwner()
+                const scope = this.currentImageScope()
+                const checkTarget = () => {
+                    if (!scope || scope !== this.currentImageScope()) throw new Error('The notebook account changed')
+                    const layers = this.listLayers()
+                    if (target ? !layers.some((layer) => layer.key === target.key) : layers.length !== 0) {
+                        throw new Error('The original layer is no longer available')
+                    }
+                }
                 const placementAuthority = this.session.imagePlacementAuthority ?? ''
                 const ext = file.type === 'image/jpeg' ? 'jpg' : 'png'
                 const assetUuid = uuidv4()
@@ -2488,6 +2524,7 @@ export class StudioController {
                 let placementAssetHash: string
                 let bytes: Uint8Array
                 try {
+                    if (this.imageOwner === null) throw new Error('Connect to verify the notebook account before saving a photo')
                     checkTarget()
                     const buffer = await file.arrayBuffer()
                     bytes = new Uint8Array(buffer)
