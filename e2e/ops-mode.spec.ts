@@ -860,10 +860,26 @@ test("a finished offline stroke is staged before the relay debounce and survives
   await page.route("**/api/**", route => route.abort("connectionfailed"));
   await drawStroke(page, 150, 150);
   await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  // Keep the old 180 ms editor debounce (and the new relay-only debounce)
+  // from running. Read the committed queue, not just the editor's memory.
+  await page.evaluate(() => {
+    const schedule = window.setTimeout;
+    window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) =>
+      schedule(fn, delay === 180 ? 60_000 : delay, ...args)) as typeof window.setTimeout;
+  });
   await drawStroke(page, 260, 150);
-  await expect.poll(async () => (await drawState(page)).ops).toBe(2);
-  await expect(page.getByTestId("sync-status")).not.toHaveText("saving locally…");
-  await page.reload();
+  await expect.poll(() => page.evaluate(async () => {
+    const session = Reflect.get(window, "__weftController").session;
+    const raw = await session.storage.get(session.pendingKey());
+    return raw ? JSON.parse(new TextDecoder().decode(raw)).length : 0;
+  })).toBe(2);
+  const url = page.url();
+  // Closing without beforeunload simulates the renderer disappearing without
+  // giving the page another opportunity to save the stroke.
+  await page.close({ runBeforeUnload: false });
+  page = await page.context().newPage();
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.goto(url);
   await expect.poll(async () => (await drawState(page)).complete).toBe(2);
   await page.reload();
   await expect.poll(async () => (await drawState(page)).complete).toBe(2);
