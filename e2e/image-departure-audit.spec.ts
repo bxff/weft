@@ -2,14 +2,18 @@ import { test, expect } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
 import { RmDocument } from '../packages/rm-format/src/index'
 useCloudMode()
-const to='/app/22222222-2222-4222-a222-222222222222/bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
 const url='/api/documents/88888888-8888-4888-a888-888888888888/pages/99999999-9999-4999-a999-999999999999/assets/ab1e0001-0000-4000-a000-0000000000ab.png'
 for(const depart of ['stay','depart','failed']) test('native image '+depart,async({page})=>{
  const doc=crypto.randomUUID(), sheet=crypto.randomUUID()
+ const destinationDoc=crypto.randomUUID(), destinationSheet=crypto.randomUUID()
+ const to='/app/'+destinationDoc+'/'+destinationSheet
  const pairing = await page.request.post('/api/pair', { data: { label: 'image departure' } })
  expect(pairing.ok()).toBe(true)
  expect((await page.request.put('/api/documents', { headers: { 'x-device-token': (await pairing.json()).token },
-  data: { documents: [{ id: doc, name: 'Image departure', type: 'notebook', parent: '', pages: [{ id: sheet }] }] },
+  data: { documents: [
+   { id: doc, name: 'Image departure', type: 'notebook', parent: '', pages: [{ id: sheet }] },
+   { id: destinationDoc, name: 'Blank destination', type: 'notebook', parent: '', pages: [{ id: destinationSheet }] },
+  ] },
  })).ok()).toBe(true)
  const base='/api/documents/'+doc+'/pages/'+sheet
  const from=base.replace('/api/documents','/app').replace('/pages','')
