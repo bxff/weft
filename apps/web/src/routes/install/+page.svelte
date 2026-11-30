@@ -110,8 +110,8 @@
         </p>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">1. Enable developer mode.</span>
-            Newer reMarkables gate SSH behind developer mode. On the tablet, open
+            <span style="color: var(--gray-f)">1. Enable developer mode on Paper Pro.</span>
+            The Paper Pro gates SSH behind developer mode. On the tablet, open
             <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span> and turn on
             developer mode. <span style="color: var(--red)">This factory-resets the device.</span>
             Before turning it on, open your important notebooks in the reMarkable desktop or
