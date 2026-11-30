@@ -79,7 +79,7 @@ async function daemonBinary(arch: 'aarch64' | 'armv7'): Promise<string> {
     if (!r.ok) {
         console.error(
             `\ndaemon download failed (${r.status})${r.status === 401 ? ' — bad or expired token' : ''}` +
-                `${r.status === 404 && arch === 'armv7' ? ' — the server has no armv7 release yet' : ''}`,
+                `${r.status === 404 ? ` — the relay has no readable ${arch} release; configure one or run the installer from a source checkout with a local build` : ''}`,
         )
         process.exit(1)
     }
@@ -472,7 +472,7 @@ async function setup(): Promise<void> {
           })()
     console.log(
         CLOUD
-            ? `\nDone. Your tablet now mirrors to ${CLOUD}. Open your notes at weft.page.`
+            ? `\nDone. Your tablet now mirrors to ${CLOUD}. Open your notes on the web app you paired from.`
             : keptUrl
               ? `\nDone. Redeployed and kept your existing settings (still syncing to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
               : `\nDone, but no cloud is configured yet: the tablet won't sync anywhere.\nRun 'weft setup --cloud <url> --token <chd_...>' (or use the web setup page).`,
