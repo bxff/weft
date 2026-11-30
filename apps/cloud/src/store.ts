@@ -2953,8 +2953,8 @@ export class CloudStore {
     });
   }
 
-  /** Raw container bytes by the checkpoint's own seq, not op_seq. Bridge
-   *  callers can fall back when a file is gone; history restoration cannot. */
+  /** Read the container by its checkpoint sequence. The tablet bridge can
+   *  merge without an unavailable base. History restoration requires it. */
   getSnapshotBytes(
     user: string,
     doc: string,
@@ -2968,18 +2968,23 @@ export class CloudStore {
       )
       .get(user, doc, page, snapSeq);
     if (!row) return null;
+    let bytes: Uint8Array;
+    try {
+      bytes = this.readRequiredCheckpoint(row);
+    } catch (error) {
+      // The bridge can merge without absence-based deletions if its base is unavailable.
+      if (!verifyHistory && error instanceof CheckpointUnavailableError) return null;
+      throw error;
+    }
     if (verifyHistory) {
-      const bytes = this.readRequiredCheckpoint(row);
       try {
         const { rm } = this.decodeHistoryCheckpoint(bytes);
         RmDocument.parse(rm);
       } catch (cause) {
         throw new CheckpointUnavailableError(cause);
       }
-      return bytes;
     }
-    const path = this.existingSnapshotPath(row.path);
-    return path ? new Uint8Array(readFileSync(path)) : null;
+    return bytes;
   }
 
   /**

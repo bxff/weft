@@ -5,7 +5,7 @@
  */
 
 import { expect, spyOn, test } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startCloud } from '../src/server'
@@ -768,6 +768,36 @@ test.each(['future', 'before checkpoint', 'another page', 'unsafe head', 'unsafe
         expect(s.reconstructDevicePage(U, D, P)).toEqual(current)
     },
 )
+
+test('a corrupted historical tablet base cannot erase a newer peer stroke', () => {
+    const temp = mkdtempSync(join(tmpdir(), 'weft-tablet-causal-checkpoint-'))
+    try {
+        const dbFile = join(temp, 'relay.db')
+        const store = new CloudStore(dbFile)
+        const old = tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), [{ x: 0, y: 0 }, { x: 20, y: 20 }])
+        const oldCheckpoint = encodeSnapshotFixture(old)
+        store.putSnapshot(U, D, P, oldCheckpoint)
+        const tablet = store.reconstructDevicePage(U, D, P)
+        const snapshots = join(dbFile + '-files', 'snapshots')
+        const oldPath = join(snapshots, readdirSync(snapshots)[0]!)
+
+        // Use a valid container of the same length but a different live item ID.
+        const newer = RmDocument.parse(old)
+        const stroke = newer.blocks.find(block => block.type === 'sceneLineItem')
+        if (!stroke) throw new Error('expected a stroke')
+        stroke.itemId = crdtId(stroke.itemId.part1, stroke.itemId.part2 + 1)
+        const peerCheckpoint = encodeSnapshotFixture(newer.serialize())
+        expect(peerCheckpoint.byteLength).toBe(oldCheckpoint.byteLength)
+        store.putSnapshot(U, D, P, peerCheckpoint)
+        writeFileSync(oldPath, peerCheckpoint)
+
+        const result = store.applyDevicePut(U, D, P, tablet.bytes, tablet.revision)
+        expect(liveLines(store.reconstructDevicePage(U, D, P).bytes)).toBe(2)
+        expect(result.merged).toBe(true)
+    } finally {
+        rmSync(temp, { recursive: true, force: true })
+    }
+})
 
 test('a tablet undo uses its named checkpoint when a newer checkpoint shares the cursor', () => {
     const s = freshStore()
