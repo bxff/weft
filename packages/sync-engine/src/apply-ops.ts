@@ -184,6 +184,7 @@ function applyLocalOps(
         deltas.push({
             op: 'upsert-object', id: shape.shapeId, objType: shape.kind, props: shape.props,
             transform: { x: shape.x, y: shape.y, rotation: shape.rotation },
+            ...(shape.coordinateSpace && { coordinateSpace: shape.coordinateSpace }),
             ...(shape.opacity !== undefined && { opacity: shape.opacity }),
             ...(shape.opacityVersion && { opacityVersion: shape.opacityVersion }),
             rendered: shape.rendered, version: shape.version, renderRevision: shape.renderRevision,
@@ -247,7 +248,8 @@ function applyLocalOps(
                     const edited = mergeShapeOpacity({ ...op.shape, rendered: existing.rendered, state: 'live' }, existing, deletedAt)
                     const opacityWritten = edited.opacity !== undefined && (existing.opacity === undefined ||
                         compareVersion(edited.opacityVersion ?? edited.version, existing.opacityVersion ?? existing.version) > 0)
-                    if (opacityWritten) {
+                    // The stored pose format can change without changing the projected ink.
+                    if (opacityWritten || edited.coordinateSpace !== existing.coordinateSpace) {
                         upsert(mergeBrowserOrder(edited, existing), existing)
                     } else {
                         const next = mergeBrowserOrder(existing, op.shape)

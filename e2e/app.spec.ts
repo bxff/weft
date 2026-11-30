@@ -81,14 +81,14 @@ test('TEMPLATE PICKER (#60/C): choosing Blank clears the underlay and persists v
 test('GEOMETRY PIN: centered-coordinate ink lies inside the page border', async ({ page }) => {
     await page.goto(`/app/${CENTERED}/${CENTERED_PAGE}`)
     await waitForSynced(page)
-    const shapes = page.locator('.tl-shape')
-    await expect.poll(async () => shapes.count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(3)
-
-    const border = page.getByTestId('editor-page-border')
-    await expect(border).toBeVisible({ timeout: 30_000 })
-    const geometry = await border.evaluate((sheet) => {
+    // PageChrome is remounted when metadata/geometry arrives. Measure the
+    // live border and ink in the same paint sample, not from a stale handle.
+    const sample = await page.waitForFunction(() => {
+        const root = document.querySelector('[data-testid="editor-root"]')
+        const sheet = root?.querySelector('[data-testid="editor-page-border"]')
+        const ink = Array.from(root?.querySelectorAll('.tl-shape') ?? [])
+        if (!sheet || getComputedStyle(sheet).visibility !== 'visible' || ink.length < 3) return null
         const rect = sheet.getBoundingClientRect()
-        const ink = Array.from(sheet.closest('[data-testid="editor-root"]')!.querySelectorAll('.tl-shape'))
         return {
             left: rect.left, right: rect.right, width: rect.width, height: rect.height,
             ink: ink.map((shape) => {
@@ -96,7 +96,8 @@ test('GEOMETRY PIN: centered-coordinate ink lies inside the page border', async 
                 return { left: box.left, right: box.right, width: box.width, height: box.height }
             }),
         }
-    })
+    }, undefined, { timeout: 30_000 })
+    const geometry = (await sample.jsonValue())!
     expect(geometry.width).toBeGreaterThan(0)
     expect(geometry.height).toBeGreaterThan(0)
     expect(geometry.ink.length).toBeGreaterThanOrEqual(3)
@@ -258,14 +259,20 @@ test('IMAGE MOVE in tldraw lands on the daemon (tombstone + re-append)', async (
         timeout: 30_000,
     })
     const img = page.locator('.tl-image').first()
-    await expect(img).toBeVisible({ timeout: 30_000 })
-
+    const canvas = page.locator('.tl-canvas')
     await page.keyboard.press('Escape')
-    const box = (await img.boundingBox())!
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-    await page.mouse.down()
-    await page.mouse.move(box.x + box.width / 2 + 120, box.y + box.height / 2 + 60, { steps: 10 })
-    await page.mouse.up()
+    const target = await page.waitForFunction(() => {
+        const canvas = document.querySelector('.tl-canvas')
+        const image = canvas?.querySelector('.tl-image')
+        if (!canvas || !image) return null
+        const area = canvas.getBoundingClientRect()
+        const box = image.getBoundingClientRect()
+        if (box.width === 0 || box.height === 0) return null
+        return { x: box.left - area.left + box.width / 2 + 120, y: box.top - area.top + box.height / 2 + 60 }
+    }, undefined, { timeout: 30_000 })
+    // Let Playwright acquire the current actionable image at pointer-down;
+    // a visibility assertion followed by boundingBox could miss a remount.
+    await img.dragTo(canvas, { targetPosition: (await target.jsonValue())! })
     await page.keyboard.press('Escape')
 
     await expect
