@@ -231,3 +231,23 @@ test('a legacy raw image remains local without blocking ordinary queued edits', 
         expect((await n.read()).images).toBe(0)
     } finally { await relay.stopAndWait() }
 })
+
+test('a refused oversized placement is held and a later image and ink still sync', async ({ context, page }) => {
+    const relay = await startTestRelay({ staticDir: 'apps/web/build' })
+    try {
+        const n = await notebook(context, relay.origin)
+        await ready(page, n.here)
+        let first = true
+        await page.route(`${n.api}/snapshot-once`, async route => {
+            if (!first) return route.continue()
+            first = false
+            return route.fulfill({ status: 413, json: { error: 'too large' } })
+        })
+        await drop(page)
+        await page.getByText('1 image save needs attention').click()
+        await expect(page.getByTestId('held-image')).toContainText('Placement not confirmed')
+        await drop(page)
+        await draw(page)
+        await expect.poll(n.read).toEqual({ images: 1, lines: 1 })
+    } finally { await relay.stopAndWait() }
+})

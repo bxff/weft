@@ -4,7 +4,7 @@ import type { SnapshotIdentity } from './transport'
 export type ImagePublication = Omit<SnapshotIdentity, 'canSend'> & { bytes: Uint8Array; intent?: ImageIntent }
 
 export class ImagePublicationRefused extends Error {
-    constructor(readonly reason: 'authority' | 'asset' | 'uncommitted' | 'unknown') {
+    constructor(readonly reason: 'authority' | 'asset' | 'uncommitted' | 'admission' | 'unknown') {
         super('The relay could not complete this image placement')
     }
 }

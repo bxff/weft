@@ -302,7 +302,7 @@ export class OfflineSession {
                     this.imageIntents.add(key)
                     return true
                 }
-                await hold(key, exact, error.reason === 'uncommitted' || error.reason === 'asset')
+                await hold(key, exact, error.reason === 'uncommitted' || error.reason === 'asset' || error.reason === 'admission')
                 return false
             }
             return true

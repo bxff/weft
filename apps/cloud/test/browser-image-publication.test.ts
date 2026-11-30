@@ -58,6 +58,10 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         expect(wrongHash.status).toBe(409)
         expect((await before()).status).toBe(204)
         const userId = 'image-publisher'
+        cloud.store.setUserQuota(userId, 'created', cloud.store.usageBytes(userId, 'created'))
+        const atQuota = await put()
+        expect(atQuota.status).toBe(507)
+        expect(atQuota.headers.get('x-weft-publication-status')).toBe('uncommitted-admission')
         cloud.store.setUserQuota(userId, 'created', cloud.store.usageBytes(userId, 'created') + packet.length)
         const accepted = await put()
         expect(accepted.status).toBe(200)

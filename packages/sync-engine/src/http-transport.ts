@@ -371,6 +371,13 @@ export class HttpTransport implements Transport {
             }) },
             body: bytes as unknown as BodyInit,
         }, this.base, identity?.canSend)
+        if (identity && (r.status === 507 || r.status === 503) &&
+            r.headers.get('x-weft-publication-status') === 'uncommitted-admission') {
+            throw new ImagePublicationRefused('admission')
+        }
+        // The relay refused this body size, but it has not checked whether
+        // an earlier attempt succeeded. Retain it without asserting absence.
+        if (identity && r.status === 413) throw new ImagePublicationRefused('unknown')
         if (identity && (r.status === 409 || r.status === 404)) {
             const reply = await r.json().catch(() => null) as { code?: unknown } | null
             const reason = reply?.code

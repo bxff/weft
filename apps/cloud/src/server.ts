@@ -343,7 +343,7 @@ export function startCloud(
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-publication-status, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -1816,7 +1816,12 @@ export function startCloud(
             const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
               expectedAuthority === snapshotAuthority,
               () => storageGuard(user, body.bytes.length, doc));
-            if ("rejected" in saved) return saved.rejected;
+            if ("rejected" in saved) {
+              // This gate is only reachable after exact receipt lookup and
+              // the same-authority, unpruned predecessor checks.
+              saved.rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
+              return saved.rejected;
+            }
             if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
             if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
             return json({ seq: saved.seq, merged: saved.merged, authority: snapshotAuthority });
