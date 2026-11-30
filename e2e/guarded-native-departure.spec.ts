@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { createRootText, linearizeRootText, RmDocument } from '../packages/rm-format/src'
+import { createRootText, linearizeRootText, RmDocument, rootTextCharPositions, type CrdtId } from '../packages/rm-format/src'
 import { decodeSnapshot, decodeSnapshotBatch, encodeSnapshot } from '../packages/sync-engine/src/snapshot'
 import { useCloudMode } from './cloud-mode'
 
@@ -268,6 +268,142 @@ for (const fault of ['failed write', 'persisted write with lost reply', 'persist
         }
     })
 }
+
+test('first native text after an ops-only pen save survives a lost receipt and hard reload', async ({ page, browser }) => {
+    const sheet = crypto.randomUUID()
+    const here = `/app/${doc}/${sheet}`
+    const api = `/api/documents/${doc}/pages/${sheet}`
+    const ink = (p: Page) => p.locator('.tl-shape[data-shape-type="draw"]')
+    const sync = page.getByTestId('sync-status')
+    const message = 'Text added after ink'
+    const inspect = (bytes: Uint8Array) => {
+        const rm = RmDocument.parse(bytes)
+        const authors = rm.authorTable()
+        const ref = (id: CrdtId) => [id.part1 === 0 ? null : authors.get(id.part1), id.part2]
+        const text = rm.tree().rootText
+        return {
+            strokes: rm.blocks.flatMap(b => b.type === 'sceneLineItem' && b.line && !b.deletedLength
+                ? [{ id: ref(b.itemId), points: b.line.points }] : []),
+            text: text ? linearizeRootText(text).map(p => p.spans.map(s => s.text).join('')) : [],
+            textIds: text ? rootTextCharPositions(text).filter(c => !c.deleted).map(c => ref(c.id)) : [],
+        }
+    }
+    const relayPage = async () => {
+        const response = await page.request.get(api + '/rm')
+        expect(response.status()).toBe(200)
+        return inspect(await response.body())
+    }
+
+    await page.goto(here)
+    await expect(sync).toHaveText('synced')
+    const pen = page.waitForResponse(r => r.url().endsWith(api + '/ops-batch') &&
+        r.request().method() === 'POST' && r.ok())
+    await page.keyboard.press('d')
+    const box = (await page.locator('.tl-canvas').boundingBox())!
+    await page.mouse.move(box.x + 220, box.y + 220)
+    await page.mouse.down()
+    await page.mouse.move(box.x + 280, box.y + 246, { steps: 8 })
+    await page.mouse.move(box.x + 320, box.y + 220, { steps: 6 })
+    await page.mouse.up()
+    await pen
+    await expect(ink(page)).toHaveCount(1)
+    await expect(sync).toHaveText('synced')
+    expect((await page.request.get(api + '/snapshot')).status()).toBe(204)
+    const before = await relayPage()
+    expect(before.strokes).toHaveLength(1)
+    expect(before.strokes[0]!.id[0]).toEqual(expect.any(String))
+    expect(before.text).toEqual([])
+
+    // The toolbar creates an empty native column before editing. Hold the
+    // pull so this write and the typed content are in the first checkpoint.
+    let pullHeld = false, releasePull!: () => void
+    const holdPull = new Promise<void>(resolve => { releasePull = resolve })
+    await page.route(`**${api}/snapshot`, async route => {
+        if (!pullHeld && route.request().method() === 'GET') {
+            pullHeld = true
+            await holdPull
+        }
+        await route.continue()
+    })
+    let accepted: { seq: number, merged: boolean } | undefined
+    let recovered: typeof accepted
+    let allowRetry = false
+    let frozenText: ReturnType<typeof inspect> | undefined
+    const requests: { id: string | undefined, authority: string | undefined, base: string | undefined, bytes: string }[] = []
+    await page.route(`**${api}/snapshot-batch`, async route => {
+        const request = route.request()
+        const headers = request.headers()
+        const body = request.postDataBuffer()!
+        requests.push({
+            id: headers['x-snapshot-publication-id'], authority: headers['x-weft-save-epoch'],
+            base: headers['x-snapshot-base-seq'], bytes: body.toString('base64'),
+        })
+        if (requests.length === 1) {
+            const batch = decodeSnapshotBatch(body)
+            frozenText = inspect(decodeSnapshot(batch.snapshot).rm)
+            expect(batch.deltas).toHaveLength(0)
+            expect(frozenText.strokes).toEqual(before.strokes)
+            expect(frozenText.text).toEqual([message])
+            expect(frozenText.textIds).toHaveLength(message.length)
+            expect(frozenText.textIds.every(([author]) => typeof author === 'string')).toBe(true)
+            const response = await route.fetch()
+            expect(response.status()).toBe(200)
+            accepted = await response.json()
+            return route.abort('connectionreset')
+        }
+        if (!allowRetry) return route.fulfill({ status: 503 })
+        const response = await route.fetch()
+        expect(response.status()).toBe(200)
+        recovered = await response.json()
+        return route.fulfill({ response })
+    })
+    try {
+        await page.getByTestId('tools.device-text').click()
+        const editor = nativeText(page).locator('.ProseMirror')
+        await expect(editor).toBeFocused()
+        await expect.poll(() => pullHeld).toBe(true)
+        await page.keyboard.type(message)
+        await page.keyboard.press('Escape')
+        await expect(nativeText(page)).toHaveText(message)
+        await expect.poll(() => localNativeDraft(page)).toContain(message)
+        expect(JSON.parse((await localNativeDraft(page))!).publication).toBeUndefined()
+        expect(requests).toEqual([])
+    } finally {
+        releasePull()
+    }
+    await expect.poll(() => accepted).toEqual(expect.objectContaining({ seq: expect.any(Number) }))
+    const frozen = await localNativeDraft(page)
+    expect(JSON.parse(frozen!).publication).toMatchObject({ id: requests[0]!.id, payload: requests[0]!.bytes })
+    expect(await relayPage()).toEqual(frozenText)
+    await page.reload()
+    await expect(nativeText(page)).toHaveText(message)
+    await expect(ink(page)).toHaveCount(1)
+    expect(await localNativeDraft(page)).toBe(frozen)
+    allowRetry = true
+    await expect(sync).toHaveText('synced', { timeout: 20_000 })
+    expect(recovered).toEqual(accepted)
+    expect(requests[0]).toMatchObject({ id: expect.any(String), authority: expect.any(String), base: '0' })
+    expect(requests.length).toBeGreaterThanOrEqual(2)
+    for (const request of requests) expect(request).toEqual(requests[0])
+    expect(await localNativeDraft(page)).toBeNull()
+    expect((await page.request.get(api + '/snapshot')).headers()['x-snapshot-seq']).toBe(String(accepted!.seq))
+    expect(await relayPage()).toEqual(frozenText)
+
+    const observer = await browser.newContext()
+    try {
+        await observer.addInitScript(() => {
+            localStorage.setItem('weft-server-url', location.origin)
+            localStorage.setItem('weft-dev-user', 'e2e')
+            localStorage.setItem('weft-clerk-pk', '')
+        })
+        const replica = await observer.newPage()
+        await replica.goto(page.url())
+        await expect(nativeText(replica)).toHaveText(message)
+        await expect(ink(replica)).toHaveCount(1)
+    } finally {
+        await observer.close()
+    }
+})
 
 test('guarded startup does not read or clear an unattributed legacy browser queue', async ({ page }) => {
     const sheet = crypto.randomUUID()
