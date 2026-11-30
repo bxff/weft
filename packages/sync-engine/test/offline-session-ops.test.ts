@@ -11,7 +11,7 @@ import { MemoryStorage, type StorageEntry } from '../src/storage'
 import { FakeDaemon } from '../src/fake-daemon'
 import type { ViewPatch } from '../src/types'
 import { applyOps, type LocalOp } from '../src/apply-ops'
-import { applyInkDeltas, encodeOp, lineBlockToAddOp } from '../src/ops'
+import { applyInkDeltas, decodeOp, encodeOp, lineBlockToAddOp } from '../src/ops'
 import { RmDocument } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 
@@ -1856,6 +1856,114 @@ test('deferred projection is transferred only for its exact durable generation',
     await peer.disposeAndDrainLocalWrites()
 })
 
+
+test('a lost draft transfer result recovers the committed queue before later edits can overwrite it', async () => {
+    const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+    const storage = new MemoryStorage()
+    const client = await OfflineSession.open(storage, daemon, DOC, PAGE, {
+        clientId: 'client-A', authorUuid: AUTHOR_A, replicaScope: 'account-a@relay-a', onPatch: () => {},
+    })
+    try {
+        await settle(client)
+        const key = client.deferredDraftStorageKey('shape:draft')
+        const bytes = new Uint8Array([1])
+        await storage.set(key, bytes)
+
+        const get = storage.get.bind(storage)
+        let outbox: string | undefined
+        let interruptedRead = false
+        const read = spyOn(storage, 'get').mockImplementation(async key => {
+            if (key === outbox && !interruptedRead) {
+                interruptedRead = true
+                throw new Error('commit check interrupted')
+            }
+            return get(key)
+        })
+        const consume = storage.consume.bind(storage)
+        let signalCommit!: () => void
+        const committed = new Promise<void>(resolve => { signalCommit = resolve })
+        const transfer = spyOn(storage, 'consume').mockImplementationOnce(async (source, destination, mayWrite) => {
+            outbox = destination[0]
+            expect(await consume(source, destination, mayWrite)).toBe(true)
+            signalCommit()
+            throw new Error('commit result lost')
+        })
+        const ops = [shapeOp('shape:draft', 2)]
+        const first = client.applyDeferredDraft([key, bytes], ops, () => true).catch(error => error)
+        await committed
+        try {
+            const independent = client.apply([shapeOp('shape:independent', 3)])
+            const result = await first
+            await independent
+            expect(result).toBe(true)
+            expect(interruptedRead).toBe(true)
+            expect(await client.applyDeferredDraft([key, bytes], ops, () => true)).toBe(false)
+            expect(await storage.get(key)).toBeNull()
+        } finally {
+            transfer.mockRestore()
+            read.mockRestore()
+        }
+        await settle(client)
+        expect(client.currentOverlay.shapes.map(s => s.shapeId).sort()).toEqual(['shape:draft', 'shape:independent'])
+        expect(liveLines(client.document)).toBe(2)
+        const adds = (await daemon.opsSince(DOC, PAGE, 0)).filter(record => decodeOp(record.op).op === 'add')
+        expect(adds).toHaveLength(2)
+    } finally {
+        await client.disposeAndDrainLocalWrites()
+    }
+})
+
+test('closing preserves the durable outbox when its last transfer cannot be verified', async () => {
+    const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+    const storage = new MemoryStorage()
+    const client = await OfflineSession.open(storage, daemon, DOC, PAGE, {
+        clientId: 'client-A', authorUuid: AUTHOR_A, replicaScope: 'account-a@relay-a', onPatch: () => {},
+    })
+    try {
+        await settle(client)
+        const key = client.deferredDraftStorageKey('shape:draft')
+        const bytes = new Uint8Array([1])
+        const ops = [shapeOp('shape:draft', 2)]
+        await storage.set(key, bytes)
+
+        const get = storage.get.bind(storage)
+        let outbox: string | undefined
+        let signalRead!: () => void
+        const reading = new Promise<void>(resolve => { signalRead = resolve })
+        let interruptRead!: () => void
+        const interrupted = new Promise<never>((_resolve, reject) => {
+            interruptRead = () => reject(new Error('storage unavailable'))
+        })
+        const read = spyOn(storage, 'get').mockImplementation(key => {
+            if (key !== outbox) return get(key)
+            signalRead()
+            return interrupted
+        })
+        const consume = storage.consume.bind(storage)
+        const transfer = spyOn(storage, 'consume').mockImplementationOnce(async (source, destination, mayWrite) => {
+            outbox = destination[0]
+            expect(await consume(source, destination, mayWrite)).toBe(true)
+            throw new Error('commit result lost')
+        })
+        try {
+            const first = client.applyDeferredDraft([key, bytes], ops, () => true).catch(error => error)
+            await reading
+            const independent = client.apply([shapeOp('shape:independent', 3)]).catch(error => error)
+            const closed = client.disposeAndDrainLocalWrites()
+            interruptRead()
+            expect(await first).toBeInstanceOf(Error)
+            expect(await independent).toBeInstanceOf(Error)
+            await closed
+            expect(await get(key)).toBeNull()
+            expect(await get(outbox!)).toEqual(new TextEncoder().encode(JSON.stringify(ops)))
+        } finally {
+            transfer.mockRestore()
+            read.mockRestore()
+        }
+    } finally {
+        await client.disposeAndDrainLocalWrites()
+    }
+})
 
 test('deferred draft transfer cannot replace an existing draft even if its source matches', async () => {
     const storage = new MemoryStorage()

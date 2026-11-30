@@ -217,6 +217,62 @@ test('a one-shot draft save failure retries the latest label without another edi
     await expect(label.locator('u')).toHaveText('revised draft')
 })
 
+for (const outcome of ['an aborted transaction', 'a lost commit result'] as const) {
+    test(`an outbox transfer recovers in the open tab after ${outcome}`, async ({ page, request }) => {
+        test.skip(process.env.WEFT_PROJECTION_JOURNAL_PROOF !== '1', 'requires the loopback-only projection-journal-test build')
+        const api = await open(page)
+        let releaseFont!: () => void
+        const fontGate = new Promise<void>(resolve => { releaseFont = resolve })
+        await page.route('**/fonts/projection/WeftOverlayMonoBoldItalic.woff', async route => {
+            await fontGate
+            await route.continue()
+        })
+        const id = 'shape:retry-outbox-draft'
+        try {
+            await create(page, {
+                id, type: 'geo', props: {
+                    richText: { type: 'doc', content: [paragraph([word('durable draft', 'bold', 'italic', 'underline')])] },
+                    geo: 'rectangle', w: 200, h: 110, font: 'mono',
+                },
+            })
+            await expect.poll(() => localProjectionDraft(page, id)).toContain('durable draft')
+            await page.evaluate((outcome) => {
+                const put = IDBObjectStore.prototype.put
+                IDBObjectStore.prototype.put = function (value, key) {
+                    const request = put.call(this, value, key)
+                    if (typeof key !== 'string' || !key.includes('/pending/')) return request
+                    IDBObjectStore.prototype.put = put
+                    const tx = this.transaction
+                    if (outcome === 'an aborted transaction') {
+                        request.addEventListener('success', () => {
+                            tx.abort()
+                            Reflect.set(window, 'projectionOutboxFailureSeen', true)
+                        }, { once: true })
+                    } else {
+                        // The write commits, but the caller receives a failure instead of a result.
+                        tx.oncomplete = () => {
+                            tx.onabort?.call(tx, new Event('abort'))
+                            Reflect.set(window, 'projectionOutboxFailureSeen', true)
+                        }
+                    }
+                    return request
+                }
+            }, outcome)
+            releaseFont()
+            await expect.poll(() => page.evaluate(() => Reflect.get(window, 'projectionOutboxFailureSeen'))).toBe(true)
+            const published = async () => (await shapes(request, api)).filter(shape => shape.shapeId === id)
+            await expect.poll(published, { timeout: 10_000 }).toHaveLength(1)
+            expect(await localProjectionDraft(page, id)).toBeNull()
+            const before = await published()
+            await page.reload()
+            await expect(page.locator('.tl-text-content u')).toHaveText('durable draft')
+            expect(await published()).toEqual(before)
+        } finally {
+            releaseFont()
+        }
+    })
+}
+
 test('a peer winner prevents delayed native projection from publishing a stale draft', async ({ page, request, browser }) => {
     test.skip(process.env.WEFT_PROJECTION_JOURNAL_PROOF !== '1', 'requires the loopback-only projection-journal-test build')
     const api = await open(page)

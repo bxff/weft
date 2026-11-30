@@ -103,6 +103,7 @@ export class OfflineSession {
     private pendingOps: LocalOp[] = []
     private checkpointDirty = false
     private pendingWrites = Promise.resolve()
+    private unverifiedOutboxOnClose = false
     private overlay: OverlayDocument = { shapes: [] }
     private opCursor = 0
     /** Highest snapshot seq applied (bootstrapped from, or published). A newer
@@ -233,7 +234,10 @@ export class OfflineSession {
 
     /** Keep queue mutations ordered while a transfer waits for storage commit. */
     private writePending(fn: () => Promise<void>): Promise<void> {
-        const write = this.pendingWrites.then(fn)
+        const write = this.pendingWrites.then(() => {
+            if (this.unverifiedOutboxOnClose) throw new Error('Could not verify the saved outbox before closing')
+            return fn()
+        })
         this.pendingWrites = write.catch(() => {})
         return write
     }
@@ -456,7 +460,15 @@ export class OfflineSession {
             if (!mayWrite()) return
             const next = [...this.pendingOps, ...ops]
             const destination: StorageEntry = [this.pendingKey(), new TextEncoder().encode(JSON.stringify(next))]
-            if (!await consume(draft, destination, mayWrite)) return
+            try {
+                if (!await consume(draft, destination, mayWrite)) return
+            } catch (error) {
+                // Resolve the outcome under the same writer lock. A consumed
+                // draft can already be in the outbox even if its result was lost.
+                const stored = await this.readOutboxAfterFailedTransfer(destination[0])
+                if (!stored || stored.length !== destination[1].length ||
+                    !stored.every((byte, i) => byte === destination[1][i])) throw error
+            }
             this.pendingOps = next
             this.pendingVersion++
             committed = true
@@ -466,6 +478,22 @@ export class OfflineSession {
             void this.reconcile()
         }
         return committed
+    }
+
+    private async readOutboxAfterFailedTransfer(key: string): Promise<Uint8Array | null> {
+        for (;;) {
+            try {
+                return await this.storage.get(key)
+            } catch (error) {
+                if (this.disposed) {
+                    // A drained write must never overwrite an outbox whose
+                    // last transaction we could not verify before closing.
+                    this.unverifiedOutboxOnClose = true
+                    throw error
+                }
+                await new Promise<void>(resolve => setTimeout(resolve, 1000))
+            }
+        }
     }
 
     private status(s: SyncStatus): void {

@@ -1710,11 +1710,7 @@ export class StudioController {
             this.projectionDraftWriteFailed = true
             this.opts.onStatus?.({ state: 'error', detail: 'Text draft could not be saved' })
             // Persistence must be retryable even while a font fetch is stuck.
-            this.retryProjection(() => {
-                void this.persistProjectionDrafts().then(() => {
-                    if (!this.disposed) this.schedule()
-                }, () => {})
-            })
+            this.retryProjection()
         })
         return work
     }
@@ -1841,12 +1837,27 @@ export class StudioController {
         this.debounce = setTimeout(() => void this.flush().catch(() => {}), 180)
     }
 
-    private retryProjection(run = () => this.schedule()): void {
+    private retryProjection(): void {
         if (this.retryTimer) clearTimeout(this.retryTimer)
         this.retryTimer = setTimeout(() => {
             this.retryTimer = null
-            if (!this.disposed) run()
+            if (!this.canUseScopedSession()) return
+            // A font or outbox retry must also drain writes that failed while a font was blocked.
+            void this.persistProjectionDrafts().then(() => {
+                if (this.canUseScopedSession()) this.schedule()
+            }, () => {})
         }, 2000)
+    }
+
+    private retryShapeProjection(
+        shapeId: string,
+        captured: ReturnType<StudioController['captureShapeEdit']>,
+        opacityWrite: { opacity: number; opacityVersion: OpVersion } | undefined,
+    ): void {
+        this.deferredTextProjection.add(shapeId)
+        this.pendingShapeIds.add(shapeId)
+        if (!this.pendingShapeVersions.has(shapeId)) this.pendingShapeVersions.set(shapeId, captured)
+        if (opacityWrite && !this.pendingOpacityWrites.has(shapeId)) this.pendingOpacityWrites.set(shapeId, opacityWrite)
     }
 
     private hasUnprojectedShape(shapeId: string): boolean {
@@ -2060,23 +2071,30 @@ export class StudioController {
                 ? this.projectShape(shape, orderVersion, opacityWrite, editVersion)
                 : RETRY_TEXT_PROJECTION
             if (op === RETRY_TEXT_PROJECTION) {
-                this.deferredTextProjection.add(shapeId)
-                this.pendingShapeIds.add(shapeId)
-                this.pendingShapeVersions.set(shapeId, captured)
-                if (opacityWrite && !this.pendingOpacityWrites.has(shapeId)) this.pendingOpacityWrites.set(shapeId, opacityWrite)
+                this.retryShapeProjection(shapeId, captured, opacityWrite)
                 retries++
                 continue
             }
             if (op && deferred) {
-                const committed = await this.session.applyDeferredDraft(
-                    [this.session.deferredDraftStorageKey(shapeId), deferred.bytes], [op],
-                    () => this.ownsProjectionDrafts() && !this.disposed &&
-                        this.projectionDrafts.get(shapeId) === deferred &&
-                        this.projectionBaseline(shapeId) === deferred.draft.baseline,
-                )
-                if (committed && this.projectionDrafts.get(shapeId) === deferred) {
-                    this.projectionDrafts.delete(shapeId)
-                    this.projectedShapeIds.add(shapeId)
+                const isCurrentDraft = () => this.ownsProjectionDrafts() && !this.disposed &&
+                    this.projectionDrafts.get(shapeId) === deferred &&
+                    this.projectionBaseline(shapeId) === deferred.draft.baseline
+                try {
+                    const committed = await this.session.applyDeferredDraft(
+                        [this.session.deferredDraftStorageKey(shapeId), deferred.bytes], [op], isCurrentDraft,
+                    )
+                    if (committed && this.projectionDrafts.get(shapeId) === deferred) {
+                        this.projectionDrafts.delete(shapeId)
+                        this.projectedShapeIds.add(shapeId)
+                    }
+                } catch {
+                    // The draft stayed in its journal. Requeue only this
+                    // generation and let the other edits in the batch proceed.
+                    if (this.canUseScopedSession() && this.projectionDrafts.get(shapeId) === deferred &&
+                        !this.pendingDeletes.has(shapeId)) {
+                        this.retryShapeProjection(shapeId, captured, opacityWrite)
+                        retries++
+                    }
                 }
             } else if (op) {
                 ops.push(op)
