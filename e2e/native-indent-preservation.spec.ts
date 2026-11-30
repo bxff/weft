@@ -15,11 +15,12 @@ for (const c of [
     { style: 1, indent: 1, marker: '◦' },
     { style: 1, indent: 2, marker: '-' },
     { style: 5, indent: undefined, marker: '◦' },
-    { style: 1, indent: 2, marker: '1.', convert: true },
+    { style: 1, indent: 2, marker: '1.', listAction: 'ordered' },
+    { style: 1, indent: 2, marker: 'Indented native paragraph edit', listAction: 'remove' },
 ])
     test(JSON.stringify(c), async ({ page, browser }) => {
         const notebook = '22222222-2222-4222-a222-222222222222'
-        const pid = `4321c2d3-0000-4000-a000-00000000000${c.convert ? 4 : (c.indent ?? 3)}`
+        const pid = `4321c2d3-0000-4000-a000-00000000000${c.listAction === 'remove' ? 6 : c.listAction === 'ordered' ? 4 : (c.indent ?? 3)}`
         const author = 'aaaaaaaa-0000-4000-a000-000000000001'
         const source = RmDocument.empty(author)
         createRootText(source)
@@ -68,17 +69,17 @@ for (const c of [
         await expect(column.locator('.ProseMirror')).toBeVisible()
         await page.keyboard.press('End')
         await page.keyboard.type(' edit')
-        if (c.convert) {
+        if (c.listAction) {
             await page.keyboard.press('Home')
             await page.keyboard.press('Shift+End')
-            await page.getByTestId('rich-text.orderedList').click()
+            await page.getByTestId(c.listAction === 'remove' ? 'rich-text.bulletList' : 'rich-text.orderedList').click()
         }
         await page.keyboard.press('Escape')
         await expect
             .poll(async () => await read())
             .toMatchObject({
                 text: 'Indented native paragraph edit',
-                style: c.convert ? 10 : c.style,
+                style: c.listAction === 'ordered' ? 10 : c.style,
             })
         const after = await read()
         const context = await browser.newContext({
@@ -104,7 +105,8 @@ for (const c of [
         expect(after).toEqual({
             ...before,
             text: 'Indented native paragraph edit',
-            style: c.convert ? 10 : c.style,
+            style: c.listAction === 'ordered' ? 10 : c.style,
+            ...(c.listAction === 'remove' ? { indent: undefined, extra: [] } : {}),
         })
     })
 

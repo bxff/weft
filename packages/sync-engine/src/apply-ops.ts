@@ -118,8 +118,8 @@ export type LocalOp =
           inserts?: { afterKey: string | null; text?: string; codes?: number[] }[]
           deleteKeys?: string[]
           /** [anchor char key, ParagraphStyle, wire extra bytes (size /
-           *  indent property pairs) or undefined] LWW sets. */
-          styles?: [string, number, number[] | undefined][]
+           *  indent property pairs) or undefined, clear native indent?] LWW sets. */
+          styles?: [anchor: string, style: number, extra?: number[], clearIndent?: boolean][]
       }
 
 export interface ApplyOptions {
@@ -527,10 +527,11 @@ function applyLocalOps(
                     }
                 }
                 if (op.deleteKeys?.length) deleteText(doc, op.deleteKeys.map(parseKey))
-                for (const [key, style, extra] of op.styles ?? []) {
+                for (const [key, style, extra, clearIndent] of op.styles ?? []) {
                     setParagraphStyle(doc, parseKey(key), style, {
                         authorUuid: opts.authorUuid,
                         ...(extra?.length ? { extra: new Uint8Array(extra) } : {}),
+                        ...(clearIndent ? { clearIndent } : {}),
                     })
                 }
                 break

@@ -71,10 +71,12 @@ export function encodeStyleExtra(props: { size?: number; indent?: number }): Uin
 }
 
 /** Browser style writes control size. Keep all other native property bytes
- * in their original order, including an opaque suffix we cannot interpret. */
+ * in their original order, including an opaque suffix we cannot interpret.
+ * Removing a list explicitly also removes its native indent property. */
 export function paragraphStyleWriteExtra(
     previous: Uint8Array | undefined,
     changes: Uint8Array | undefined,
+    clearIndent = false,
 ): Uint8Array | undefined {
     if (changes?.length && (changes.length !== 7 || changes[0] !== 0x21 || changes[1] !== 2 || changes[2] !== 0x34)) {
         return changes // explicit full style record
@@ -87,7 +89,7 @@ export function paragraphStyleWriteExtra(
         if (previous[offset + 1] === 2) {
             if (!hasSize && changes) out.push(...changes)
             hasSize = true
-        } else {
+        } else if (previous[offset + 1] !== 3 || !clearIndent) {
             out.push(...previous.subarray(offset, offset + 7))
         }
         offset += 7
