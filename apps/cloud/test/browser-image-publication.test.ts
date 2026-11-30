@@ -11,7 +11,9 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
     const dir = mkdtempSync(join(tmpdir(), 'weft-exact-snapshot-'))
     const db = join(dir, 'data.sqlite')
     const old = process.env.CLOUD_DEV_USER
+    const oldCapacity = process.env.WEFT_CAPACITY_BYTES
     process.env.CLOUD_DEV_USER = '1'
+    process.env.WEFT_CAPACITY_BYTES = '1000000'
     let cloud = startCloud({ port: 0, db })
     const doc = crypto.randomUUID(), page = crypto.randomUUID()
     const user = { authorization: 'Bearer dev:image-publisher' }
@@ -77,11 +79,34 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         const head = (await before()).headers.get('x-snapshot-seq')
         expect((await put()).status).toBe(409)
         expect((await before()).headers.get('x-snapshot-seq')).toBe(head)
+
+        const stage = async (base: string) => {
+            const id = crypto.randomUUID()
+            const { packet, assetHash } = await createPacket(id)
+            return () => put({ ...exact, 'x-weft-publication-id': id,
+                'x-weft-publication-asset-sha256': assetHash, 'x-weft-publication-base': base }, packet)
+        }
+        const replay = await stage(head!)
+        const initialReply = await replay()
+        expect(initialReply.status).toBe(200)
+        const receipt = await initialReply.json()
+        const fresh = await stage(String(receipt.seq))
+        expect((await call('/api/documents/load/pages/fill/rm', {
+            method: 'PUT', headers: { authorization: 'Bearer dev:another-user' }, body: new Uint8Array(900_000).fill(7),
+        })).status).toBe(200)
+
+        const duplicate = await replay()
+        expect(duplicate.status).toBe(200)
+        expect(await duplicate.json()).toEqual(receipt)
+        const denied = await fresh()
+        expect(denied.status).toBe(507)
+        expect(await denied.json()).toMatchObject({ reason: 'capacity' })
+        expect((await before()).headers.get('x-snapshot-seq')).toBe(String(receipt.seq))
         cloud.stop()
         cloud = startCloud({ port: 0, db })
         expect((await before()).headers.get('x-weft-snapshot-authority')).not.toBe(epoch)
-        expect((await put({ ...exact, 'x-weft-publication-base': head! })).status).toBe(409)
-        expect((await before()).headers.get('x-snapshot-seq')).toBe(head)
+        expect((await put({ ...exact, 'x-weft-publication-base': String(receipt.seq) })).status).toBe(409)
+        expect((await before()).headers.get('x-snapshot-seq')).toBe(String(receipt.seq))
 
         // Restore the backup from before the accepted packet. The base
         // again matches, which would be dangerous without new authority.
@@ -97,6 +122,8 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         cloud.stop()
         if (old === undefined) delete process.env.CLOUD_DEV_USER
         else process.env.CLOUD_DEV_USER = old
+        if (oldCapacity === undefined) delete process.env.WEFT_CAPACITY_BYTES
+        else process.env.WEFT_CAPACITY_BYTES = oldCapacity
         rmSync(dir, { force: true, recursive: true })
     }
 })

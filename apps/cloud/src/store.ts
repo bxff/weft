@@ -1521,9 +1521,9 @@ export class CloudStore {
 
   /** Receipt lifetime is bounded by normal checkpoint retention. If a receipt
    * disappears the expected predecessor no longer matches, so never reapply. */
-  putSnapshotOnce(user: string, doc: string, page: string, container: Uint8Array,
-    id: string, base: number, assetHash: string,
-  ): { seq: number; merged: boolean; duplicate: boolean } | null {
+  putSnapshotOnce<Rejection>(user: string, doc: string, page: string, container: Uint8Array,
+    id: string, base: number, assetHash: string, admitNew: () => Rejection | null,
+  ): { seq: number; merged: boolean; duplicate: boolean } | Rejection | null {
     const digest = sha256hex(container);
     return withFullDurability(this.db, () => this.publishPage(user, doc, page, () => {
       if (this.isAccountFenced(user)) return null;
@@ -1541,6 +1541,10 @@ export class CloudStore {
         return { seq: receipt.seq, merged, duplicate: true };
       }
       if ((current?.seq ?? 0) !== base) return null;
+      // An existing receipt does not grow storage. Apply write limits only
+      // to new snapshots, under the same lock as receipt lookup and publish.
+      const rejected = admitNew();
+      if (rejected !== null) return rejected;
       // This path is for real browser checkpoints, not the legacy opaque PUT.
       const snapshot = RmDocument.parse(decodeSnapshot(container).rm);
       const placement = [...snapshot.tree().walk()].find(([, item]) => item.kind === "image" &&

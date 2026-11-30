@@ -506,15 +506,12 @@ export function startCloud(
    *  exclusion (server-side backstop so a stale daemon can't leak an excluded
    *  doc), watermark, then the per-user quota of the write's class (files =
    *  sources, else created). */
-  const uploadGuard = (uid: string, doc?: string): Response | null => {
-    if (doc && store.isDocExcluded(uid, doc)) {
-      return json(
-        { error: "this document is excluded from sync", reason: "excluded" },
-        403,
-      );
-    }
-    return atCapacity(uid);
-  };
+  const excludedUpload = (uid: string, doc?: string): Response | null =>
+    doc && store.isDocExcluded(uid, doc)
+      ? json({ error: "this document is excluded from sync", reason: "excluded" }, 403)
+      : null;
+  const uploadGuard = (uid: string, doc?: string): Response | null =>
+    excludedUpload(uid, doc) ?? atCapacity(uid);
   const storageGuard = (
     uid: string,
     incoming: number,
@@ -1810,13 +1807,19 @@ export function startCloud(
           }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
-          { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
           if (guarded) {
-            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!);
+            const excluded = excludedUpload(user, doc);
+            if (excluded) return excluded;
+            const saved = store.putSnapshotOnce(
+              user, doc, page, body.bytes, publication!, base, assetHash!,
+              () => storageGuard(user, body.bytes.length),
+            );
+            if (saved instanceof Response) return saved;
             if (!saved) return json({ error: "Cannot confirm this exact snapshot publication" }, 409);
             if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
             return json({ seq: saved.seq, merged: saved.merged });
           }
+          { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
           // merge-published: concurrent tablet edits (text/anchors) that this
           // client has not seen union in instead of being clobbered
           const { seq, merged } = store.publishPage(user, doc, page, () => {
