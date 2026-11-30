@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -192,7 +192,16 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
       expect(response.status).toBe(200);
       return (await response.json() as { ticket: string }).ticket;
     };
-    const healthy = await downloadWith(await imageTicket());
+    const db = (cloud.store as unknown as { db: Database }).db;
+    // A migrated image row may still need a digest when it is streamed.
+    db.run("UPDATE assets SET etag=NULL WHERE user_id=? AND file=?", [imageUser, imageFile]);
+    const readAsset = spyOn(cloud.store, "getAsset");
+    let legacyTicket: string;
+    try {
+      legacyTicket = await imageTicket();
+      expect(readAsset).not.toHaveBeenCalled();
+    } finally { readAsset.mockRestore(); }
+    const healthy = await downloadWith(legacyTicket);
     const healthyFiles = tarEntries(new Uint8Array(await healthy.arrayBuffer()));
     expect(healthyFiles.get("pages/0/assets/0")).toEqual(Buffer.of(5));
     expect(healthyFiles.has("pages/0/assets/1")).toBe(false);
@@ -200,7 +209,6 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
     expect([...healthyFiles.keys()].at(-1)).toBe("complete.json");
     expect(JSON.parse(healthyFiles.get("complete.json")!.toString())).toEqual({ complete: true });
     const lateTicket = await imageTicket();
-    const db = (cloud.store as unknown as { db: Database }).db;
     db.run("DELETE FROM assets WHERE user_id=? AND doc=? AND page=? AND file=?", [imageUser, imageDoc, imagePage, imageFile]);
     const late = await downloadWith(lateTicket).then(async response => ({
       status: response.status, bytes: new Uint8Array(await response.arrayBuffer()),

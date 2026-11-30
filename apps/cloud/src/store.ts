@@ -1655,7 +1655,7 @@ export class CloudStore {
   readRecoveryPage(
     user: string, doc: string, page: string,
     knownNative: string | null, ifNoneMatch: string | null,
-    { omitNative = false }: { omitNative?: boolean } = {},
+    { assetPresenceOnly = false }: { assetPresenceOnly?: boolean } = {},
   ) {
     return this.db.transaction(() => {
       const snapshot = this.latestSnapshotRow(user, doc, page);
@@ -1695,7 +1695,9 @@ export class CloudStore {
       }
       const assets = [];
       for (const { file, etag } of rows) {
-        if (!required.delete(file)) continue;
+        // Export preflight only needs to know whether the referenced row
+        // exists. The download reads and verifies its bytes in the snapshot.
+        if (!required.delete(file) || assetPresenceOnly) continue;
         const bytes = etag ? null : this.getAsset(user, doc, page, file);
         if (!etag && !bytes) throw new Error("Recovery asset disappeared");
         assets.push({ name: file, sha256: etag ?? sha256hex(bytes!) });
@@ -1705,7 +1707,7 @@ export class CloudStore {
         etag: etagFor(nativeSha256),
         body: {
           revision, snapshotSeq, opSeq, nativeSha256, assetRevision,
-          nativeBase64: omitNative || nativeSha256 === knownNative ? null : Buffer.from(native).toString("base64"),
+          nativeBase64: assetPresenceOnly || nativeSha256 === knownNative ? null : Buffer.from(native).toString("base64"),
           overlay, assets, missingAssets: [...missingAssets],
         },
       };

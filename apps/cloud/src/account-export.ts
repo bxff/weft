@@ -83,7 +83,7 @@ export async function accountExportHasMissingImages(store: CloudStore, user: str
   for (const { doc, page } of libraryPages(visibleLibrary(store, user))) {
     signal.throwIfAborted();
     if (store.isAccountFenced(user)) throw new Error("Account closed during export");
-    const recovery = store.readRecoveryPage(user, doc, page, null, null, { omitNative: true })?.body;
+    const recovery = store.readRecoveryPage(user, doc, page, null, null, { assetPresenceOnly: true })?.body;
     if (recovery?.missingAssets.length) return true;
     await Bun.sleep(0); // yield between pages; unrelated relay requests can progress
   }
