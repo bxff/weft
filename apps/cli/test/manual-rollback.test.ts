@@ -3,14 +3,14 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-runtime-mask-health', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('manual setup restores stock state when activation fails (%s)', failure => {
+test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
         for (const name of [
             'apps/cli/src', 'device/target/aarch64-unknown-linux-musl/release',
             'usr/bin', 'usr/lib/systemd/system/multi-user.target.wants',
-            'usr/lib/systemd/system/xochitl.service.d', 'home/root/weft',
+            'usr/lib/systemd/system/xochitl.service.d', 'home/root/weft', 'run',
         ]) mkdirSync(path(name), { recursive: true })
         const cli = path('apps/cli/src/cli.ts')
         copyFileSync(join(import.meta.dir, '../src/cli.ts'), cli)
@@ -45,11 +45,28 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'auto-succ
         }
         const runtimeMask = failure === 'auto-runtime-mask-health'
         writeFileSync(path(runtimeMask ? 'stock-mask-runtime' : upgrade ? 'stock-mask' : 'stock-active'), '')
-        const activationBusy = failure.endsWith('-activation-busy')
-        if (activationBusy) mkdirSync(path('home/root/weft/setup-activation.lock'))
+        const fallbackBusy = failure.endsWith('-activation-busy')
+        const flockBusy = failure.endsWith('-flock-busy')
+        const staleActivation = failure === 'auto-stale-activation'
+        if (fallbackBusy) mkdirSync(path('run/weft-setup-activation.busy'))
+        if (staleActivation) {
+            mkdirSync(path('home/root/weft/setup-activation.lock'))
+            writeFileSync(path('run/weft-setup-activation.lock'), '')
+        }
+        // Restrict the fake tablet's tools so a host flock does not hide the fallback path.
+        const tools = ['awk', 'cat', 'chmod', 'cmp', 'cp', 'cut', 'grep', 'head', 'ln', 'mkdir', 'mktemp', 'mv', 'rm', 'rmdir', 'sed', 'touch', 'tr']
+        if (process.platform === 'darwin') tools.push('shasum', 'perl')
+        else tools.push('sha256sum')
+        for (const tool of tools) {
+            if (tool === 'mv' && failure === 'release-receipt') continue
+            symlinkSync(Bun.which(tool)!, path(tool))
+        }
         const mock = (name: string, script: string) =>
             writeFileSync(path(name), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
         if (process.platform === 'darwin') mock('sha256sum', 'shasum -a 256 "$@"')
+        if (flockBusy || staleActivation) {
+            mock('flock', 'test "$*" = "-n 9" && test -f /dev/fd/9 && test "${FAILURE%-flock-busy}" = "$FAILURE"')
+        }
         mock('journalctl', 'exit 0')
         mock('sleep', 'exit 0')
         mock('mount', 'exit 0')
@@ -100,7 +117,7 @@ esac
 case "$1" in -fNM|-O) exit 0 ;; esac
 for arg do remote=$arg; done
 rewrite() {
-    sed -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g"
+    sed -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" -e "s|/run/weft-setup-activation|$TABLET/run/weft-setup-activation|g"
 }
 case "$remote" in
     "uname -m"*) echo aarch64; exit 0 ;;
@@ -134,21 +151,21 @@ case "$*" in
         test "$FAILURE" != stop ;;
     "start rm-sync.service") touch "$TABLET/stock-active" ;;
     "restart weft.service")
-        test -d "$TABLET/home/root/weft/setup-activation.lock" || exit 1
+        if [ "$FAILURE" != auto-stale-activation ]; then test -d "$TABLET/run/weft-setup-activation.busy" || exit 1; fi
         case "$FAILURE" in
           auto-vs-release)
             if FAILURE=contest-release "$CLI_BUN" "$CLI_ENTRY" setup --no-auto-reinstall --release tablet-v2.10.0 --cloud https://relay.example --token competing > "$TABLET/contender.log" 2>&1; then exit 1; fi
-            grep -q 'Another setup activation is in progress' "$TABLET/contender.log" || exit 1 ;;
+            grep -q 'Could not lock setup activation' "$TABLET/contender.log" || exit 1 ;;
           release-vs-auto)
             if FAILURE=contest-auto "$CLI_BUN" "$CLI_ENTRY" setup --cloud https://relay.example --token competing > "$TABLET/contender.log" 2>&1; then exit 1; fi
-            grep -q 'Another setup activation is in progress' "$TABLET/contender.log" || exit 1 ;;
+            grep -q 'Could not lock setup activation' "$TABLET/contender.log" || exit 1 ;;
         esac
         { test -f "$TABLET/stock-mask" || test -f "$TABLET/stock-mask-runtime"; } && test ! -f "$TABLET/stock-active" || exit 1
         test "$FAILURE" != restart && test "$FAILURE" != upgrade || exit 1
         case "$FAILURE" in
             auto*) sed -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" "$TABLET/home/root/weft/boot-guard.sh" | /bin/sh ;;
         esac ;;
-    "restart xochitl") test "$FAILURE" != auto-xochitl && test "$FAILURE" != release-xochitl ;;
+    "restart xochitl") case "$FAILURE" in *xochitl) exit 1 ;; esac ;;
 esac
 `)
         const run = Bun.spawnSync([
@@ -157,10 +174,10 @@ esac
             ...(verified ? ['--release', 'tablet-v2.10.0'] : []),
             ...(failure === 'auto-no-config-health' ? [] : ['--cloud', 'https://relay.example', '--token', 'sample']),
         ], {
-            env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: process.env.PACKED_CLI ?? cli },
+            env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: process.env.PACKED_CLI ?? cli },
         })
         const calls = existsSync(path('systemctl.log')) ? readFileSync(path('systemctl.log'), 'utf8') : ''
-        if (failure === 'success' || failure === 'auto-success' || failure === 'release' || failure.includes('-vs-')) {
+        if (failure === 'success' || failure === 'auto-success' || failure === 'release' || failure.includes('-vs-') || staleActivation) {
             expect(run.exitCode).toBe(0)
             expect(existsSync(path('stock-mask'))).toBe(true)
             expect(existsSync(path('stock-active'))).toBe(false)
@@ -190,7 +207,7 @@ esac
                 expect(run.stderr.toString()).toContain('injected receipt write failure')
                 expect(calls).toContain('restart xochitl\nstop weft.service')
                 expect(calls).toContain('start xochitl.service')
-            } else if (failure.endsWith('-xochitl')) expect(calls).toContain('start xochitl.service')
+            } else if (failure.endsWith('xochitl')) expect(calls).toContain('start xochitl.service')
             else expect(calls).not.toContain('restart xochitl')
             if (auto) {
                 expect(readFileSync(path('home/root/weft/boot-guard.sh'), 'utf8')).toBe('original boot guard')
@@ -206,11 +223,14 @@ esac
             expect(readlinkSync(path('usr/lib/systemd/system/multi-user.target.wants/weft.service'))).toBe('/previous/weft.service')
         }
         expect(readdirSync(path('home/root/weft')).filter(name => name.startsWith('setup-stage-'))).toEqual([])
-        expect(existsSync(path('home/root/weft/setup-activation.lock'))).toBe(activationBusy)
-        if (failure === 'auto-config-stage' || activationBusy) expect(calls).toBe('')
+        expect(existsSync(path('home/root/weft/setup-activation.lock'))).toBe(staleActivation)
+        expect(existsSync(path('run/weft-setup-activation.busy'))).toBe(fallbackBusy)
+        if (failure === 'auto-config-stage' || fallbackBusy || flockBusy) expect(calls).toBe('')
+        if (fallbackBusy) expect(run.stderr.toString()).toContain('restart the tablet if setup was interrupted')
+        if (flockBusy) expect(run.stderr.toString()).toContain('another setup may be in progress')
         expect(existsSync(path('gh.log'))).toBe(verified || failure === 'auto-vs-release')
         if (failure.includes('-vs-')) {
-            expect(readFileSync(path('contender.log'), 'utf8')).toContain('Another setup activation is in progress')
+            expect(readFileSync(path('contender.log'), 'utf8')).toContain('Could not lock setup activation')
             const staged = readFileSync(path('scp.log'), 'utf8').trim().split('\n')
             expect(new Set(staged).size).toBe(2)
         }
