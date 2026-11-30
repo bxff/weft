@@ -89,9 +89,11 @@ instance: clear `WEFT_PASSWORD` and set `CLERK_SECRET_KEY` in the root
 empty for same-origin hosting. Clerk is optional and not self-hosted.
 
 The images and packages come from their public registries when building from
-scratch. The app serves its fonts and editor assets from your deployment. The
-public Noto fonts are the default; the optional deployment-specific native
-font profile is not a dependency. Telemetry stays off unless you configure it.
+scratch. The app serves its fonts and editor icons from your deployment.
+The tldraw SDK may fetch translations from its own CDN for non-English
+locales. The public Noto fonts are the default; the optional
+deployment-specific native font profile is not a dependency. Weft's own
+error reporting stays off unless you configure it.
 
 ## 1. Run the relay
 
