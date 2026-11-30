@@ -1170,7 +1170,12 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                             <>Saving this stroke to this browser. Do not reload yet.</>
                         )}
                         {syncDetail.state === 'local-save-failed' && (
-                            <>Could not save this stroke in this browser. Keep this tab open.</>
+                            <>
+                                Could not save this stroke in this browser. Keep this tab open.{' '}
+                                <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
+                                    Retry local save
+                                </button>
+                            </>
                         )}
                         {syncDetail.state === 'pending' && (
                             <>

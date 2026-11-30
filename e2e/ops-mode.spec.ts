@@ -1045,3 +1045,48 @@ test("an older write must not report a completed stroke saved while mixed work i
   await expect.poll(async () => (await drawState(page)).complete).toBe(2);
   await expect(page.locator('.tl-shape[data-shape-type="geo"]')).toHaveCount(1);
 });
+
+test("a rejected local pen save cannot publish before a successful retry", async ({ page }) => {
+  const id = crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.evaluate(() => {
+    const storage = Reflect.get(window, "__weftController").session.storage;
+    const set = storage.set.bind(storage);
+    let injected = false;
+    storage.set = (key: string, bytes: Uint8Array) => {
+      if (key.includes('/pending/') && !injected) {
+        injected = true;
+        return Promise.reject(new DOMException("Synthetic one-shot quota error", "QuotaExceededError"));
+      }
+      return set(key, bytes);
+    };
+  });
+  await drawStroke(page);
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+
+  // Reconnection or a peer event can reconcile even after apply() throws.
+  const custody = await page.evaluate(async () => {
+    const session = Reflect.get(window, "__weftController").session;
+    await session.reconcile();
+    return {
+      inMemory: session.pendingCount,
+      onDisk: !!await session.storage.get(session.pendingKey()),
+    };
+  });
+  expect(await opsCount(page, id)).toBe(0);
+  expect(custody).toEqual({ inMemory: 1, onDisk: false });
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+
+  // Retry the exact queue through the normal editor UI without drawing
+  // anything else or relying on a second navigation to commit it.
+  await page.getByTestId("sync-status").click();
+  await page.getByRole("button", { name: "Retry local save" }).click();
+  await waitForSynced(page);
+  await expect.poll(() => opsCount(page, id)).toBe(2);
+  expect(await drawState(page)).toMatchObject({ complete: 1, ops: 0 });
+  await page.reload();
+  await waitForSynced(page);
+  expect(await drawState(page)).toMatchObject({ complete: 1, ops: 0 });
+  expect(await opsCount(page, id)).toBe(2);
+});

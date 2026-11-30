@@ -101,6 +101,7 @@ export class OfflineSession {
     private pendingOps: LocalOp[] = []
     private checkpointDirty = false
     private pendingWrites = Promise.resolve()
+    private pendingLocallyCommitted = true
     private overlay: OverlayDocument = { shapes: [] }
     private opCursor = 0
     /** Highest snapshot seq applied (bootstrapped from, or published). A newer
@@ -410,10 +411,22 @@ export class OfflineSession {
         return this.pendingOps.length
     }
 
+    /** Reconcile must not publish the in-memory queue until its local write
+     *  commits. A failed write leaves the edits for an explicit save retry or
+     *  a later apply, both of which persist the entire queue. */
+    private async commitPendingEdits(): Promise<void> {
+        this.pendingLocallyCommitted = false
+        await this.persistPending()
+        this.pendingLocallyCommitted = true
+    }
+
     /** Retry saving a staged queue without reapplying its edits. */
     async savePending(): Promise<void> {
-        await this.writePending(() => this.persistPending())
-        if (this.pendingOps.length > 0) void this.reconcile()
+        await this.writePending(() => this.commitPendingEdits())
+        if (!this.disposed && this.pendingOps.length > 0) {
+            this.status({ state: 'pending', ops: this.pendingOps.length })
+            void this.reconcile()
+        }
     }
 
     private localPublishTimer: ReturnType<typeof setTimeout> | undefined
@@ -423,7 +436,7 @@ export class OfflineSession {
         await this.writePending(async () => {
             this.pendingOps.push(...ops)
             this.pendingVersion++
-            await this.persistPending()
+            await this.commitPendingEdits()
         })
         if (this.disposed) return
         this.status({ state: 'pending', ops: this.pendingOps.length })
@@ -525,7 +538,7 @@ export class OfflineSession {
             // A watchdog replacement can start while a prior push is waiting
             // to record its acknowledgement behind a storage transfer.
             await this.pendingWrites
-            if (gen !== this.generation || this.disposed) return
+            if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             // pull BEFORE push: caught up to the head first means a snapshot we
             // publish for an incomplete op reflects all foreign state, and the
             // common case (foreign changes, no local pending) is one round-trip.
@@ -535,9 +548,9 @@ export class OfflineSession {
                 await this.pullOps(gen)
                 await this.pendingWrites
             }
-            if (gen !== this.generation || this.disposed) return
+            if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             await this.pushPendingOps(gen)
-            if (gen !== this.generation || this.disposed) return
+            if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             this.quickRetryBackoff = 1_000
             this.status(
                 this.pendingOps.length
@@ -545,7 +558,7 @@ export class OfflineSession {
                     : { state: 'synced' },
             )
         } catch (e) {
-            if (gen !== this.generation || this.disposed) return
+            if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             if (e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable') {
                 this.status({ state: 'offline', ops: this.pendingOps.length })
             } else {
