@@ -868,6 +868,6 @@ function errorMessage(e: unknown): string {
  *  dropping a genuinely-different concurrent edit to the same id. */
 function shapesEqual(a: OverlayShape, b: OverlayShape): boolean {
     const tuple = (s: OverlayShape) =>
-        JSON.stringify([s.kind, s.props, s.x, s.y, s.rotation, s.opacity, s.opacityVersion, s.rendered, s.renderRevision, s.state, s.browserIndex, s.browserIndexVersion])
+        JSON.stringify([s.kind, s.props, s.x, s.y, s.rotation, s.coordinateSpace, s.opacity, s.opacityVersion, s.rendered, s.renderRevision, s.state, s.browserIndex, s.browserIndexVersion])
     return tuple(a) === tuple(b)
 }
