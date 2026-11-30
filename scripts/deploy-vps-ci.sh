@@ -53,6 +53,9 @@ bun="$HOME/.bun/bin/bun"
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 [[ -x "$bun" && -d "$live" && -d "$base/releases" && -r "$base/env" ]] ||
     fail "Expected Bun, existing Weft source/releases, and the private runtime env."
+# Serialize inspection, publication, and rollback with the manual deployment.
+exec 9>"$base/.relay-deploy.lock"
+flock -n 9 || fail "Another relay deployment holds the host lock."
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 service=(systemctl --user)
 health() {
@@ -131,10 +134,6 @@ if [[ -n "$static" ]]; then check_data_path "$static" CLOUD_STATIC_DIR; fi
 if [[ -n "$tablet_aarch64" ]]; then check_data_path "$tablet_aarch64" WEFT_DAEMON_RELEASE; fi
 if [[ -n "$tablet_armv7" ]]; then check_data_path "$tablet_armv7" WEFT_DAEMON_RELEASE_ARMV7; fi
 
-# The local deployment workflow remains separate. Serialize CI deploys on the
-# host as well, so another still-running CI process cannot race the switch.
-exec 9>"$base/.relay-deploy.lock"
-flock -n 9 || fail "Another relay deployment holds the host lock."
 # Stage beside src so the swap stays on the same filesystem, not under the
 # tablet release directory (which may be a separate mount).
 work=$(mktemp -d "$base/.relay-$sha.XXXXXX")
