@@ -42,6 +42,7 @@ for(const depart of ['stay','depart','failed']) test('native image '+depart,asyn
   await c.createLayer('Other layer')
   c.setActiveLayer(c.listLayers().find((l:any)=>l.label==='Drop origin').ref)
  })
+ // Wait for the two setup layers so the image is the only write under test.
  await expect(page.getByTestId('sync-status')).toHaveText('synced')
  const original=await page.evaluateHandle(()=> (window as any).__weftController)
  const dataTransfer=await page.evaluateHandle(async u=>{

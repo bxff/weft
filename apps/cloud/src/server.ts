@@ -225,7 +225,9 @@ export function startCloud(
       "Set only one of WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted), not both.",
     );
   }
-  const store = new CloudStore(opts.db ?? ":memory:");
+  const dbPath = opts.db ?? ":memory:";
+  const store = new CloudStore(dbPath);
+  store.guardDeletionLedgerStartup(dbPath, process.env);
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
   // so a leaked token can't live forever.
   store.pruneStaleDeviceTokens();
