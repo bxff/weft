@@ -1652,10 +1652,7 @@ export class CloudStore {
       if (this.truncationFloor(user, doc, page) > (snapshot?.op_seq ?? 0)) {
         throw new Error("Recovery checkpoint is below the retained operation floor");
       }
-      const checkpointPath = snapshot ? this.storedBlobPath(snapshot.path, "snapshots") : null;
-      if (snapshot && !checkpointPath) throw new Error("Invalid recovery checkpoint path");
-      const checkpoint = checkpointPath
-        ? decodeSnapshot(new Uint8Array(readFileSync(checkpointPath))) : null;
+      const checkpoint = snapshot ? decodeSnapshot(this.readRequiredCheckpoint(snapshot)) : null;
       const ops = this.opsInRange(user, doc, page, snapshot?.op_seq ?? 0, opSeq);
       const native = blob?.bytes ?? reconstructRm(checkpoint?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR);
       const overlay: OverlayDocument = checkpoint?.overlay ?? (legacyOverlay ? JSON.parse(legacyOverlay) : { shapes: [] });
