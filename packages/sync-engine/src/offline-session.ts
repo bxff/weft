@@ -5,7 +5,7 @@
  */
 
 import { RmDocument } from '@weft/rm-format'
-import { applyOps, type ApplyOptions, type LocalOp } from './apply-ops'
+import { applyOps, layerRefToId, type ApplyOptions, type LocalOp } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
     applyInkDeltas,
@@ -19,6 +19,7 @@ import {
 } from './ops'
 import { decodeSnapshot, encodeSnapshot } from './snapshot'
 import { applyMoveRewrites, auditOverlay, reconcile as reconcilePolicy } from './reconciler'
+import { decodeImagePublication, encodeImagePublication, type ImagePublication, decodeImageIntent, encodeImageIntent, type ImageIntent } from './image-publication'
 import type { KeyValueStorage } from './storage'
 import type { OpRecord, PageEvent, Transport } from './transport'
 import {
@@ -93,12 +94,16 @@ export interface OfflineSessionOptions extends ApplyOptions {
      * never set it (third-party apps should pass their app name).
      */
     historyAuthor?: string
+    imagePublicationScope?: { key: string | null; current: () => boolean }
 }
 
 export class OfflineSession {
     private baseDoc!: RmDocument
     private baseRevision = ''
     private pendingOps: LocalOp[] = []
+    private imagePublication: { key: string; batch: ImagePublication } | undefined
+    private readonly imageIntents = new Map<string, ImageIntent>()
+    private snapshotAuthority: string | null = null
     private checkpointDirty = false
     private pendingWrites = Promise.resolve()
     private overlay: OverlayDocument = { shapes: [] }
@@ -157,6 +162,98 @@ export class OfflineSession {
 
     private pendingKey(): string {
         return this.key(`pending/${this.opts.authorUuid}`)
+    }
+
+    private imagePrefix(): string | null {
+        const scope = this.opts.imagePublicationScope
+        return scope?.key && scope.current() ? `image-publication-v1/${scope.key}/${this.docId}/${this.pageId}/` : null
+    }
+
+    /** A new browser's placement never enters the legacy pending namespace. */
+    async stageImagePlacement(image: ImageIntent): Promise<void> {
+        const prefix = this.imagePrefix()
+        if (!prefix || !this.storage.setStrict) throw new Error('Verified local image storage is required')
+        const key = `${prefix}${this.opts.authorUuid}/${image.assetUuid}`
+        await this.writePending(async () => {
+            await this.storage.setStrict!(key, encodeImageIntent(image))
+            if (prefix !== this.imagePrefix()) throw new Error('Image kept under the original account')
+            this.imageIntents.set(key, image)
+            this.pendingVersion++
+        })
+        this.status({ state: 'pending', ops: this.pendingCount })
+        void this.reconcile()
+    }
+
+    private async pickImagePublication(gen: number): Promise<boolean> {
+        const prefix = this.imagePrefix()
+        if (!prefix) return false
+        const own = `${prefix}${this.opts.authorUuid}/`
+        const active = () => !this.disposed && gen === this.generation && this.imagePrefix() === prefix
+        const send = async (key: string) => {
+            const record = await this.storage.get(key)
+            if (!record || !active()) return false
+            if (record[0] === 0) {
+                const image = decodeImageIntent(record)
+                // Do not prepare on cached contents after restore, or attach
+                // this queued upload to a different relay authority.
+                await this.pullOps(gen, true)
+                if (!active()) return true
+                const authority = this.snapshotAuthority
+                if (!authority || authority !== image.placementAuthority || !this.storage.setStrict) {
+                    throw new Error('Image remains queued: its original relay authority is unavailable')
+                }
+                if (image.layer) {
+                    const id = layerRefToId(this.baseDoc, image.layer)
+                    if (!id || !this.baseDoc.layers().some(layer => layer.nodeId.part1 === id.part1 && layer.nodeId.part2 === id.part2)) {
+                        throw new Error('Image remains queued: its original layer is unavailable')
+                    }
+                }
+                const doc = RmDocument.parse(this.baseDoc.serialize())
+                const overlay = structuredClone(this.overlay)
+                const { complete, deltas } = applyOps(doc, overlay, [image], this.opts)
+                if (complete || deltas.length) throw new Error('Invalid image-only publication')
+                const batch = { id: image.assetUuid, authority, base: this.lastSnapshotSeq,
+                    bytes: encodeSnapshot(doc.serialize(), overlay) }
+                // Replace the intent with immutable wire bytes in one strict
+                // transaction; no predecessor client can scan this key.
+                await this.storage.setStrict(key, encodeImagePublication(batch))
+                this.imageIntents.delete(key)
+                this.pendingVersion++
+                this.imagePublication = { key, batch }
+            } else {
+                this.imagePublication = { key, batch: decodeImagePublication(record) }
+            }
+            if (active()) await this.sendImagePublication(gen)
+            return true
+        }
+        const keys = await this.storage.keys(prefix)
+        for (const key of keys) if (key.startsWith(own) && await send(key)) return true
+        if (!this.cachePrimary || !this.opts.adoptOrphanAuthor) return false
+        for (const key of keys) {
+            if (key.startsWith(own) || !active()) continue
+            let found = false
+            const author = key.slice(prefix.length).split('/')[0]!
+            if (author) await this.opts.adoptOrphanAuthor(author, async () => { found = await send(key) })
+            if (found) return true
+        }
+        return false
+    }
+
+    private async sendImagePublication(gen: number): Promise<void> {
+        const publication = this.imagePublication!
+        const active = () => !this.disposed && gen === this.generation && this.imagePublication === publication && !!this.imagePrefix()
+        if (!active()) return
+        const receipt = await this.transport.putSnapshot!(this.docId, this.pageId, publication.batch.bytes, {
+            ...publication.batch, canSend: active,
+        })
+        if (!active()) return
+        await this.pullOps(gen, true)
+        if (!active()) return
+        if (this.snapshotAuthority !== publication.batch.authority || this.lastSnapshotSeq < receipt.seq) {
+            throw new Error('The image publication is not yet readable from the same relay')
+        }
+        await this.storage.delete(publication.key)
+        if (this.imagePublication === publication) this.imagePublication = undefined
     }
 
     private async load(): Promise<void> {
@@ -345,6 +442,7 @@ export class OfflineSession {
 
     private buildView(): { doc: RmDocument; overlay: OverlayDocument } {
         const key = this.viewKey
+        const pending = this.imageIntents.size ? [...this.pendingOps, ...this.imageIntents.values()] : this.pendingOps
         if (this.viewCache && this.viewCache.key === key) return this.viewCache
         // Fast path: with no pending local ops, the view IS the base — return
         // it directly instead of serialize()+parse(), which dominates first
@@ -355,7 +453,7 @@ export class OfflineSession {
         // which can't be frozen, but freezing the block array stops the main
         // add/remove/replace vector. Safe because base is only ever read or
         // replaced wholesale, never mutated in place.
-        if (this.pendingOps.length === 0) {
+        if (pending.length === 0) {
             if (!Object.isFrozen(this.baseDoc)) {
                 Object.freeze(this.baseDoc.blocks)
                 Object.freeze(this.baseDoc)
@@ -374,23 +472,23 @@ export class OfflineSession {
             incr &&
             incr.base === this.baseDoc &&
             incr.overlayVersion === this.overlayVersion &&
-            incr.applied.length <= this.pendingOps.length &&
-            incr.applied.every((op, i) => op === this.pendingOps[i])
+            incr.applied.length <= pending.length &&
+            incr.applied.every((op, i) => op === pending[i])
         ) {
-            applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
-            incr.applied = [...this.pendingOps]
+            applyOps(incr.doc, incr.overlay, pending.slice(incr.applied.length), this.opts)
+            incr.applied = [...pending]
             this.viewCache = { key, doc: incr.doc, overlay: incr.overlay }
             return this.viewCache
         }
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
-        applyOps(doc, overlay, this.pendingOps, this.opts)
+        applyOps(doc, overlay, pending, this.opts)
         this.viewIncr = {
             doc,
             overlay,
             base: this.baseDoc,
             overlayVersion: this.overlayVersion,
-            applied: [...this.pendingOps],
+            applied: [...pending],
         }
         this.viewCache = { key, doc, overlay }
         return this.viewCache
@@ -406,7 +504,11 @@ export class OfflineSession {
     }
 
     get pendingCount(): number {
-        return this.pendingOps.length
+        return this.pendingOps.length + this.imageIntents.size + Number(!!this.imagePublication)
+    }
+
+    get imagePlacementAuthority(): string | null {
+        return this.imagePrefix() ? this.snapshotAuthority : null
     }
 
     /** Retry saving a staged queue without reapplying its edits. */
@@ -513,6 +615,10 @@ export class OfflineSession {
             // to record its acknowledgement behind a storage transfer.
             await this.pendingWrites
             if (gen !== this.generation || this.disposed) return
+            if (this.pendingOps.length === 0 && await this.pickImagePublication(gen)) {
+                if (!this.disposed) void this.reconcile()
+                return
+            }
             // pull BEFORE push: caught up to the head first means a snapshot we
             // publish for an incomplete op reflects all foreign state, and the
             // common case (foreign changes, no local pending) is one round-trip.
@@ -531,6 +637,7 @@ export class OfflineSession {
                     ? { state: 'pending', ops: this.pendingOps.length }
                     : { state: 'synced' },
             )
+            if (this.imageIntents.size) void this.reconcile()
         } catch (e) {
             if (gen !== this.generation || this.disposed) return
             if (e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable') {
@@ -543,7 +650,7 @@ export class OfflineSession {
             }
             // Un-pushed local edits must not sit out the full 15s retry tick;
             // retry on a short exponential fuse instead. Success resets it above.
-            if (this.pendingOps.length > 0) this.scheduleQuickRetry()
+            if (this.pendingCount > 0) this.scheduleQuickRetry()
         }
     }
 
@@ -568,6 +675,9 @@ export class OfflineSession {
      *  op with a lower seq is never skipped). */
     private async pushPendingOps(gen: number): Promise<void> {
         if (this.pendingOps.length === 0) return
+        if (this.opts.imagePublicationScope && this.pendingOps.some(op => op.type === 'insert-image')) {
+            throw new Error('A legacy image draft cannot safely be replayed by this browser')
+        }
         const ops = [...this.pendingOps]
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
@@ -623,25 +733,27 @@ export class OfflineSession {
     }
 
     /** Stage the snapshot and its operation tail before replacing the current page. */
-    private async pullOps(gen: number): Promise<boolean> {
+    private async pullOps(gen: number, force = false): Promise<boolean> {
         const active = () => gen === this.generation && !this.disposed
         const connection = this.transport.pageEventsConnection
-        const sinceSnapshot = this.bootstrapped ? this.lastSnapshotSeq : undefined
-        let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot)
+        const sinceSnapshot = this.bootstrapped && !force ? this.lastSnapshotSeq : undefined
+        const rememberAuthority = (value: string | null) => { if (active()) this.snapshotAuthority = value }
+        let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot, rememberAuthority)
         if (!active()) return false
         if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot) snap = null
         // A live socket covers edits accepted after this checkpoint was read.
-        const skipTail = sinceSnapshot === undefined && snap?.complete === true &&
+        const skipTail = !force && sinceSnapshot === undefined && snap?.complete === true &&
             connection !== undefined && connection === this.transport.pageEventsConnection &&
             this.pendingOps.length === 0
         let records: OpRecord[]
         try {
-            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? this.opCursor, snap?.seq ?? this.lastSnapshotSeq)
+            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId,
+                snap?.opSeq ?? (force ? 0 : this.opCursor), snap?.seq ?? (force ? 0 : this.lastSnapshotSeq))
         } catch (e) {
             if (!active()) return false
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
-            snap = await this.transport.getSnapshot!(this.docId, this.pageId)
+            snap = await this.transport.getSnapshot!(this.docId, this.pageId, undefined, rememberAuthority)
             if (!active()) return false
             records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0)
         }
@@ -664,9 +776,14 @@ export class OfflineSession {
             nativeBytes = rm
             // The explicit revert can rewind versions. Ordinary checkpoints merge
             // with the existing overlay to retain already-known newer records.
-            this.overlay = snap.revert ? overlay : mergeOverlayDocuments(this.overlay, overlay)
+            this.overlay = snap.revert || force ? overlay : mergeOverlayDocuments(this.overlay, overlay)
             this.opCursor = snap.opSeq
             this.lastSnapshotSeq = snap.seq
+            this.overlayVersion++
+        } else if (force) {
+            this.baseDoc = RmDocument.empty(this.opts.authorUuid)
+            this.overlay = { shapes: [] }
+            this.opCursor = this.lastSnapshotSeq = 0
             this.overlayVersion++
         }
         const snapshotBase = snap ? this.baseDoc : null

@@ -2,11 +2,16 @@ import { test, expect } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
 import { RmDocument } from '../packages/rm-format/src/index'
 useCloudMode()
-const doc='11111111-1111-4111-a111-111111111111'
 const to='/app/22222222-2222-4222-a222-222222222222/bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
 const url='/api/documents/88888888-8888-4888-a888-888888888888/pages/99999999-9999-4999-a999-999999999999/assets/ab1e0001-0000-4000-a000-0000000000ab.png'
 for(const depart of ['stay','depart','failed']) test('native image '+depart,async({page})=>{
- const base='/api/documents/'+doc+'/pages/'+crypto.randomUUID()
+ const doc=crypto.randomUUID(), sheet=crypto.randomUUID()
+ const pairing = await page.request.post('/api/pair', { data: { label: 'image departure' } })
+ expect(pairing.ok()).toBe(true)
+ expect((await page.request.put('/api/documents', { headers: { 'x-device-token': (await pairing.json()).token },
+  data: { documents: [{ id: doc, name: 'Image departure', type: 'notebook', parent: '', pages: [{ id: sheet }] }] },
+ })).ok()).toBe(true)
+ const base='/api/documents/'+doc+'/pages/'+sheet
  const from=base.replace('/api/documents','/app').replace('/pages','')
  let commit!: (value:{status:number,url:string})=>void
  const uploaded=new Promise<{status:number,url:string}>(r=>commit=r)
@@ -30,9 +35,14 @@ for(const depart of ['stay','depart','failed']) test('native image '+depart,asyn
  await page.evaluate(async()=>{
   const c=(window as any).__weftController
   await c.createLayer('Drop origin')
+ })
+ await expect(page.getByTestId('sync-status')).toHaveText('synced')
+ await page.evaluate(async()=>{
+  const c=(window as any).__weftController
   await c.createLayer('Other layer')
   c.setActiveLayer(c.listLayers().find((l:any)=>l.label==='Drop origin').ref)
  })
+ await expect(page.getByTestId('sync-status')).toHaveText('synced')
  const original=await page.evaluateHandle(()=> (window as any).__weftController)
  const dataTransfer=await page.evaluateHandle(async u=>{
   const blob=await (await fetch(u)).blob()

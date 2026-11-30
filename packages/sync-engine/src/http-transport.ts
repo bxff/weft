@@ -4,7 +4,7 @@
  */
 
 import { EngineFailure, type OverlayDocument } from './types'
-import type { DocumentInfo, OpRecord, PageEvent, PutResult, Transport } from './transport'
+import type { DocumentInfo, OpRecord, PageEvent, PutResult, SnapshotIdentity, Transport } from './transport'
 
 /** base64 <-> bytes that works in the browser and Bun (ops are small). */
 function bytesToB64(bytes: Uint8Array): string {
@@ -327,6 +327,7 @@ export class HttpTransport implements Transport {
         doc: string,
         page: string,
         ifSeqGt?: number,
+        onAuthority?: (value: string | null) => void,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
         const r = await this.fetchOk(
             `/api/documents/${doc}/pages/${page}/snapshot`,
@@ -334,6 +335,7 @@ export class HttpTransport implements Transport {
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
         )
+        if (r.ok || r.status === 304) onAuthority?.(r.headers.get('x-weft-snapshot-authority'))
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET snapshot ${r.status}` })
@@ -353,12 +355,20 @@ export class HttpTransport implements Transport {
         return { seq, opSeq, revert, complete, bytes: new Uint8Array(await r.arrayBuffer()) }
     }
 
-    async putSnapshot(doc: string, page: string, bytes: Uint8Array): Promise<{ seq: number; merged?: boolean }> {
-        const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot`, {
+    async putSnapshot(doc: string, page: string, bytes: Uint8Array, identity?: SnapshotIdentity): Promise<{ seq: number; merged?: boolean }> {
+        // A rolled-back relay must return 404, not accept old PUT while
+        // ignoring the protected identity headers on the legacy endpoint.
+        const endpoint = identity ? 'snapshot-once' : 'snapshot'
+        const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/${endpoint}`, {
             method: 'PUT',
-            headers: { 'content-type': 'application/octet-stream' },
+            headers: { 'content-type': 'application/octet-stream', ...(identity && {
+                'x-weft-snapshot-authority': identity.authority,
+                'x-weft-publication-id': identity.id,
+                'x-weft-publication-base': String(identity.base),
+            }) },
             body: bytes as unknown as BodyInit,
-        })
+        }, this.base, identity?.canSend)
+        if (identity && r.status === 409) throw new Error('Image save held: relay history changed or its receipt expired')
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT snapshot ${r.status}` })
         return (await r.json()) as { seq: number; merged?: boolean }
     }

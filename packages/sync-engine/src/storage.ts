@@ -13,6 +13,7 @@ export interface KeyValueStorage {
     getPair(first: string, second: string): Promise<StoragePair>
     /** Check ownership when starting the atomic write, after any storage wait. */
     setPair(first: StorageEntry, second: StorageEntry, mayWrite?: () => boolean): Promise<void>
+    setStrict?(key: string, value: Uint8Array): Promise<void>
     delete(key: string, ...others: string[]): Promise<void>
     keys(prefix: string): Promise<string[]>
     /** Commit both changes together. Required for orphan queue adoption. */
@@ -70,10 +71,16 @@ export class IdbStorage implements KeyValueStorage {
     private async transaction<T>(
         mode: IDBTransactionMode,
         run: (store: IDBObjectStore) => () => T,
+        strict = false,
     ): Promise<T> {
         const db = await this.db
         return new Promise<T>((resolve, reject) => {
-            const transaction = db.transaction(STORE, mode)
+            const transaction = strict ? db.transaction(STORE, mode, { durability: 'strict' }) : db.transaction(STORE, mode)
+            if (strict && transaction.durability !== 'strict') {
+                transaction.abort()
+                reject(new Error('This browser cannot confirm strict local image storage'))
+                return
+            }
             transaction.onabort = () => reject(transaction.error ?? new DOMException('Storage transaction aborted', 'AbortError'))
             let readResult: () => T
             try {
@@ -121,6 +128,12 @@ export class IdbStorage implements KeyValueStorage {
             }
             return () => {}
         })
+    }
+    async setStrict(key: string, value: Uint8Array): Promise<void> {
+        await this.transaction('readwrite', store => {
+            store.put(value, key)
+            return () => {}
+        }, true)
     }
     async delete(key: string, ...others: string[]): Promise<void> {
         await this.transaction('readwrite', (store) => {

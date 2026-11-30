@@ -34,6 +34,13 @@ export interface DocumentInfo {
     }
 }
 
+export interface SnapshotIdentity {
+    id: string
+    authority: string
+    base: number
+    canSend: () => boolean
+}
+
 export interface PageChangedEvent {
     type: 'page.changed'
     doc: string
@@ -103,7 +110,8 @@ export interface Transport {
         doc: string,
         page: string,
         ifSeqGt?: number,
+        onAuthority?: (value: string | null) => void,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Store a whole-page snapshot; returns its seq. */
-    putSnapshot?(doc: string, page: string, bytes: Uint8Array): Promise<{ seq: number; merged?: boolean }>
+    putSnapshot?(doc: string, page: string, bytes: Uint8Array, identity?: SnapshotIdentity): Promise<{ seq: number; merged?: boolean }>
 }

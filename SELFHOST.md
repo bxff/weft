@@ -309,6 +309,15 @@ to survive provider-level loss):
 Restore = stop container, copy the newest snapshot pair back into /data,
 start. Test it once before launch, not during an incident.
 
+When upgrading browser image saves, upgrade the relay before the browser. A
+new browser preserves the placement before sending it and retries the same
+bytes to a relay that accepts that exact publication. It never falls back to
+the older snapshot write route. Replacing the relay process, including for a
+restore or rollback, stops automatic replay of unresolved old placements.
+Their bytes remain in the original browser profile. Do not clear its site data
+while investigating an unresolved save. Restoring files beneath a running relay
+is not supported.
+
 ### Optional tablet recovery checkpoints
 
 Normal tablet sync does not write recovery checkpoints. To capture editable
