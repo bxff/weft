@@ -127,6 +127,63 @@ test('settings: unreachable sync reports do not block sync controls', async ({ p
     await expect(storage.getByTestId('storage-meters')).toBeVisible()
 })
 
+test('settings: a failed sync toggle stays unchanged and can be retried', async ({ page }) => {
+    await enterCloudMode(page, USER)
+    const url = relay.origin + '/api/sync-exclusions'
+    let failure: 'server' | 'network' | null = 'server'
+    await page.route(url, route => {
+        if (route.request().method() !== 'PUT' || !failure) return route.continue()
+        if (failure === 'network') return route.abort()
+        return route.fulfill({ status: 500 })
+    })
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    const checkbox = storage.getByRole('checkbox', { name: 'Cloud Notebook' })
+    const exclusions = async () => {
+        const r = await fetch(url, { headers: AUTH })
+        return (await r.json()).docs
+    }
+    await expect(checkbox).toBeChecked()
+
+    for (const error of ['server', 'network'] as const) {
+        failure = error
+        await checkbox.press('Space')
+        await expect(storage.getByRole('alert')).toHaveText('Could not confirm the sync change. Try again.')
+        await expect(checkbox).toBeChecked()
+        expect(await exclusions()).toEqual([])
+    }
+
+    failure = null
+    await checkbox.click()
+    await expect(checkbox).not.toBeChecked()
+    await expect(storage.getByRole('alert')).toHaveCount(0)
+    expect(await exclusions()).toEqual([DOC])
+
+    await checkbox.click()
+    await expect(checkbox).toBeChecked()
+    expect(await exclusions()).toEqual([])
+})
+
+test('settings: replace old sync controls after another tab changes relay', async ({ page, context }) => {
+    const alternate = await startTestRelay()
+    try {
+        await enterCloudMode(page, USER)
+        await page.goto('/settings')
+        const storage = page.getByTestId('storage-section')
+        await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
+
+        const other = await context.newPage()
+        await other.goto('/settings')
+        await other.getByTestId('cloud-url').fill(alternate.origin)
+        await other.getByTestId('save-connection').click()
+        await expect(storage.getByText('No notebooks or folders to manage yet.')).toBeVisible()
+        await expect(storage.getByRole('checkbox')).toHaveCount(0)
+        await other.close()
+    } finally {
+        alternate.stop()
+    }
+})
+
 test('drawing in cloud mode advances the CLOUD revision', async ({ page }) => {
     const revOf = async () =>
         (
