@@ -62,8 +62,9 @@ Use this from a fresh checkout:
    `apps/web/.env` or your shell's build environment. The root `.env` is
    for Compose; it does not configure the browser build. For the editor on a
    public domain, set your own `PUBLIC_TLDRAW_LICENSE_KEY` in
-   `apps/web/.env` or export it before building. The SDK can send a
-   license-usage request to tldraw for some license types.
+   `apps/web/.env` or export it before building. The SDK may send tldraw a
+   license-usage request that includes the current editor URL and license
+   status. That request is not required to load the editor.
 3. Build and start:
    ```sh
    bun install --frozen-lockfile
@@ -192,6 +193,7 @@ This requires Rust with the target installed, Zig, and `cargo-zigbuild`.
 Use the token from your own setup page. The source installer finds the build
 in `device/target` and does not download a binary. See the
 [tablet installer guide](device/installer/README.md) for setup and safeguards.
+
 To use the packaged setup command for a Paper Pro, serve a trusted aarch64
 `rmsyncd` binary you built or verified yourself. After the build above, run:
 
