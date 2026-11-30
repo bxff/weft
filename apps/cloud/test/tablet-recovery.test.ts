@@ -1,6 +1,9 @@
 import { expect, spyOn, test } from 'bun:test'
 import { RmDocument, crdtId, lww, uuidToBytesLE } from '@weft/rm-format'
-import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
+import { encodeOp, encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { startCloud } from '../src/server'
 
 const user = 'recovery-test'
@@ -150,5 +153,41 @@ test('tablet recovery pins overlay, native content and mutable asset versions', 
         cloud.stop()
         if (previous === undefined) delete process.env.HOST
         else process.env.HOST = previous
+    }
+})
+
+test('tablet recovery refuses a changed overlay in a hash-pinned snapshot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-tablet-recovery-integrity-'))
+    const db = join(dir, 'relay.db')
+    const cloud = startCloud({ port: 0, db })
+    try {
+        const native = RmDocument.empty(author).serialize()
+        const overlay: OverlayDocument = { shapes: [{
+            shapeId: 'shape:example', kind: 'geo', x: 0, y: 0, rotation: 0,
+            props: { text: 'good' }, rendered: [], renderRevision: '',
+            state: 'live', version: { actor: author, ts: 1 },
+        }] }
+        const pages = [{ id: page, template: 'Blank' as const }]
+        expect(cloud.store.restoreRecoveryNotebook(user, {
+            notebook: { id: doc, name: 'Synthetic', pages },
+            pages: [{ id: page, native, overlay, assets: [] }],
+        }, 'synthetic', () => {})).toBe('created')
+        const token = cloud.store.mintDeviceToken(user, 'tablet')
+        const get = () => fetch(
+            `http://127.0.0.1:${cloud.port}/api/documents/${doc}/pages/${page}/rm`,
+            { headers: { ...recovery, 'x-device-token': token } },
+        )
+        expect(await (await get()).json()).toMatchObject({ overlay })
+        const snapshots = join(db + '-files', 'snapshots')
+        const snapshot = join(snapshots, readdirSync(snapshots)[0]!)
+        const changed = encodeSnapshot(native, {
+            shapes: [{ ...overlay.shapes[0]!, props: { text: 'bad!' } }],
+        })
+        expect(changed.byteLength).toBe(encodeSnapshot(native, overlay).byteLength)
+        writeFileSync(snapshot, changed)
+        expect((await get()).status).toBe(503)
+    } finally {
+        cloud.stop()
+        rmSync(dir, { recursive: true, force: true })
     }
 })
