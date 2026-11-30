@@ -1,7 +1,7 @@
 import { createWriteStream } from 'node:fs'
 import { mkdir, open, rename, rm, writeFile } from 'node:fs/promises'
 import { get, type IncomingMessage } from 'node:http'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
 import { openPromise } from 'yauzl'
@@ -51,11 +51,17 @@ function byteEstimate(value: unknown): number | null {
 }
 
 function safeName(name: string): string {
-    const cleaned = [...name.normalize('NFC').replace(/[<>:"/\\|?*\p{Cc}\p{Cf}]/gu, '_')]
-        .slice(0, 60)
-        .join('')
-        .trim()
-        .replace(/[. ]+$/, '')
+    const safe = name.normalize('NFC').replace(/[<>:"/\\|?*\p{Cc}\p{Cf}]/gu, '_')
+    // Keep room for the ID suffix and extension under the 255-byte leaf limit,
+    // even on filesystems that store characters in decomposed form.
+    let leaf = ''
+    let length = 0
+    for (const char of safe) {
+        length += Buffer.byteLength(char.normalize('NFD'))
+        if (length > 180) break
+        leaf += char
+    }
+    const cleaned = leaf.trim().replace(/[. ]+$/, '')
     if (!cleaned) return 'Untitled'
     return /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(cleaned) ? `_${cleaned}` : cleaned
 }
@@ -79,7 +85,11 @@ function readUsb(origin: string, path: string): Promise<IncomingMessage> {
             }
             resolveResponse(response)
         })
+        const connectTimer = setTimeout(() => req.destroy(Error('Could not connect to the stock USB interface')), 10_000)
         req.on('error', reject)
+        req.on('response', () => clearTimeout(connectTimer))
+        req.on('close', () => clearTimeout(connectTimer))
+        req.on('socket', (socket) => socket.once('connect', () => clearTimeout(connectTimer)))
         req.setTimeout(30_000, () => req.destroy(Error('USB transfer timed out (30 seconds without data)')))
     })
 }
@@ -148,30 +158,50 @@ function fingerprint(items: StockItem[]): string {
 async function verifyArchive(filename: string, document: StockItem): Promise<void> {
     const zip = await openPromise(filename, { autoClose: false })
     const entries = new Map<string, number>()
+    const metadataName = `${document.id}.metadata`
+    const contentName = `${document.id}.content`
+    let metadata: Record<string, unknown> | undefined
+    let content: Record<string, unknown> | undefined
     try {
         for await (const entry of zip.eachEntry()) {
             if (entries.has(entry.fileName)) throw Error('Archive contains duplicate entries')
             entries.set(entry.fileName, entry.uncompressedSize)
+            const isHeader = entry.fileName === contentName || entry.fileName === metadataName
+            if (isHeader && entry.uncompressedSize > 16 * 1024 * 1024) throw Error('Native document metadata is unexpectedly large')
             let checksum = 0
+            const chunks: Buffer[] = []
             const stream = await zip.openReadStreamPromise(entry)
-            for await (const chunk of stream) checksum = crc32(chunk, checksum)
+            for await (const chunk of stream) {
+                checksum = crc32(chunk, checksum)
+                if (isHeader) chunks.push(chunk)
+            }
             if (checksum !== entry.crc32) throw Error('Archive checksum did not match')
+            if (isHeader) {
+                const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid native document metadata')
+                if (entry.fileName === contentName) content = parsed as Record<string, unknown>
+                else metadata = parsed as Record<string, unknown>
+            }
         }
     } finally {
         zip.close()
     }
-    if (!entries.get(`${document.id}.metadata`) || !entries.get(`${document.id}.content`)) {
-        throw Error('Archive is missing native document metadata or content')
+    if (metadata?.type !== 'DocumentType' || !content) throw Error('Archive is missing native document metadata or content')
+
+    // Some firmware does not include fileType in the folder listing. Use the
+    // archive itself as well, so a PDF can't pass without its original bytes.
+    const fileType = content.fileType ?? document.fileType
+    if (document.fileType && content.fileType && document.fileType !== content.fileType) {
+        throw Error('Archive document type does not match the tablet listing')
     }
-    if ((document.fileType === 'pdf' || document.fileType === 'epub') &&
-        !entries.get(`${document.id}.${document.fileType}`)) {
+    if ((fileType === 'pdf' || fileType === 'epub') && !entries.get(`${document.id}.${fileType}`)) {
         throw Error('Archive is missing the original document')
     }
 }
 
 async function exportDocument(origin: string, output: string, document: StockItem): Promise<number> {
     const destination = join(output, document.localPath)
-    const temporary = join(dirname(destination), `.${document.id}.partial`)
+    const temporary = join(output, `.${document.id}.partial`)
     try {
         const response = await readUsb(origin, `/download/${document.id}/rmdoc`)
         await pipeline(response, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }))
@@ -220,7 +250,7 @@ export async function backupLibrary(options: { output?: string; dryRun?: boolean
     }
     const scannedAt = new Date().toISOString()
     const report = join(output, 'manifest.json')
-    await writeFile(report, JSON.stringify({ complete: false, scannedAt, status: 'interrupted or still running' }) + '\n', { mode: 0o600, flag: 'wx' })
+    await writeFile(report, JSON.stringify({ downloadComplete: false, scannedAt, status: 'interrupted or still running' }) + '\n', { mode: 0o600, flag: 'wx' })
     for (const folder of folders) await mkdir(join(output, folder.localPath), { recursive: true, mode: 0o700 })
     await mkdir(join(output, 'library'), { recursive: true, mode: 0o700 })
     let total = 0
@@ -252,16 +282,16 @@ export async function backupLibrary(options: { output?: string; dryRun?: boolean
             verificationError = `Could not verify the final library listing: ${describe(error)}`
         }
     }
-    const complete = saved === documents.length && !verificationError
+    const downloadComplete = saved === documents.length && !verificationError
     await writeFile(join(output, '.manifest.partial'), JSON.stringify({
-        complete, scannedAt, totalArchiveBytes: total, saved, overUsbImportLimit: overLimit, verificationError, folders, documents: results,
+        downloadComplete, scannedAt, totalArchiveBytes: total, saved, overUsbImportLimit: overLimit, verificationError, folders, documents: results,
     }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
     await rename(join(output, '.manifest.partial'), report)
     console.log(`Saved ${saved} of ${documents.length} file(s), ${bytes(total)}, to ${output}.`)
     console.log(`Report: ${report}`)
     if (verificationError) console.error(verificationError)
-    if (!complete) console.error('Backup incomplete. Do not enable Developer Mode until missing or changed files are protected.')
-    if (overLimit) console.warn(`${overLimit} archive(s) exceed the documented 100 MB USB import limit. Plan and verify their restore separately before resetting.`)
+    if (!downloadComplete) console.error('Backup incomplete. Do not enable Developer Mode until missing or changed files are protected.')
+    if (overLimit) console.warn(`${overLimit} archive(s) exceed the documented 100 MB USB import limit. Do not reset until you’ve verified a separate restore path for each of them.`)
     console.log('This is a document backup, not a tablet image. Before resetting, re-import a copy over USB and check that it is editable.')
-    return complete
+    return downloadComplete
 }

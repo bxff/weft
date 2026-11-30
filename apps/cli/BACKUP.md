@@ -23,7 +23,8 @@ the Weft installer.
    archive sizes. The backup reports actual transferred bytes by document and
    in total. The destination contains editable native `.rmdoc` archives under
    `library/`, and `manifest.json` records their original names, paths, IDs and
-   any failures.
+   any failures. `downloadComplete` covers export and archive checks only;
+   it does not mean every file can be restored over stock USB.
 3. If the command reports failures, finds no files, or detects a change to the
    library listing, **do not reset based on this run**. Existing backup folders
    aren't overwritten; run again into a new folder after addressing the problem.

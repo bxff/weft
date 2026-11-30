@@ -15,15 +15,17 @@ function entry(id: string, name: string, extra = {}) {
 }
 
 // Tiny synthetic deflated stock-shaped ZIPs; no user's notes or OS ZIP tool.
-function archive(id: string, original?: 'pdf' | 'epub', failCrc = false) {
+function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc = false) {
     const local: Buffer[] = []
     const central: Buffer[] = []
     let offset = 0
     const members = [`${id}.metadata`, `${id}.content`, `${id}/old-page.rm`]
-    if (original) members.push(`${id}.${original}`)
+    if (original && original !== 'missing-pdf') members.push(`${id}.${original}`)
     for (const name of members) {
         const filename = Buffer.from(name)
-        const data = Buffer.from('{}')
+        const data = Buffer.from(name.endsWith('.metadata') ? '{"type":"DocumentType"}'
+            : name.endsWith('.content') ? JSON.stringify({ fileType: original === 'missing-pdf' ? 'pdf' : original ?? 'notebook' })
+            : '{}')
         const compressed = deflateRawSync(data)
         const header = Buffer.alloc(30)
         header.writeUInt32LE(0x04034b50)
@@ -129,7 +131,7 @@ test('saves native documents byte-for-byte, handles names and does not overwrite
         expect(result.stderr).toBe('')
         expect(result.stdout).toContain('Saved 3 of 3 file(s)')
         const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
-        expect(report.complete).toBe(true)
+        expect(report.downloadComplete).toBe(true)
         expect(report.saved).toBe(3)
         expect(report.totalArchiveBytes).toBe(noteBytes.length + pdfBytes.length + secondBytes.length)
         expect(report.folders[0].sourcePath).toEqual(['AUX'])
@@ -149,17 +151,17 @@ test('saves native documents byte-for-byte, handles names and does not overwrite
 test('rejects ZIPs with corrupt data, missing PDF assets or wrong document IDs; never follows redirects', async () => {
     await withTablet((path) => {
         if (path === '/documents/') return Response.json([
-            entry(journal, 'bad checksum'), entry(pdf, 'missing PDF', { fileType: 'pdf' }),
+            entry(journal, 'bad checksum'), entry(pdf, 'missing PDF'),
             entry(second, 'wrong archive'), entry('00d41005-0053-4602-96e9-264c976f1d48', 'redirect'),
         ])
         if (path === `/download/${journal}/rmdoc`) return new Response(archive(journal, undefined, true))
-        if (path === `/download/${pdf}/rmdoc`) return new Response(archive(pdf))
+        if (path === `/download/${pdf}/rmdoc`) return new Response(archive(pdf, 'missing-pdf'))
         if (path === `/download/${second}/rmdoc`) return new Response(archive(journal))
         return new Response('not local', { status: 302, headers: { Location: '/must-not-follow' } })
     }, async (origin, output, requests) => {
         expect(await backupLibrary({ output }, origin)).toBe(false)
         const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
-        expect(report.complete).toBe(false)
+        expect(report.downloadComplete).toBe(false)
         expect(report.documents.map((x: any) => x.error)).toEqual([
             'Archive checksum did not match',
             'Archive is missing the original document',
@@ -168,6 +170,21 @@ test('rejects ZIPs with corrupt data, missing PDF assets or wrong document IDs; 
         ])
         expect(requests).not.toContain('/must-not-follow')
         expect(await readdir(join(output, 'library'))).toEqual([])
+    })
+})
+
+test('keeps duplicate long Unicode names valid on decomposing filesystems', async () => {
+    const name = '👩'.repeat(60)
+    await withTablet((path) => {
+        if (path === '/documents/') return Response.json([entry(journal, name), entry(pdf, name)])
+        return new Response(archive(path.split('/')[2]!))
+    }, async (origin, output) => {
+        expect(await backupLibrary({ output }, origin)).toBe(true)
+        const files = await readdir(join(output, 'library'))
+        expect(files).toHaveLength(2)
+        expect(files.every((file) => Buffer.byteLength(file.normalize('NFD')) <= 255)).toBe(true)
+        const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
+        expect(report.documents.map((row: any) => row.document.sourcePath)).toEqual([[name], [name]])
     })
 })
 
@@ -188,8 +205,29 @@ test('a file changing while the USB export runs prevents a complete backup repor
         : new Response(archive(journal)), async (origin, output) => {
         expect(await backupLibrary({ output }, origin)).toBe(false)
         const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
-        expect(report.complete).toBe(false)
+        expect(report.downloadComplete).toBe(false)
         expect(report.verificationError).toContain('changed during backup')
         expect(report.saved).toBe(1)
+    })
+})
+
+test('a cut-off USB response does not leave a published or partial archive', async () => {
+    const data = archive(journal)
+    await withTablet((path) => {
+        if (path === '/documents/') return Response.json([entry(journal, 'interrupted')])
+        return new Response(new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(data.subarray(0, 32))
+                setTimeout(() => controller.error(Error('fixture disconnected')), 20)
+            },
+        }), { headers: { 'Content-Length': String(data.length + 10_000) } })
+    }, async (origin, output) => {
+        const result = await runCli(origin, '--output', output)
+        expect(result.code).toBe(1)
+        expect(result.stderr).toContain('NOT backed up')
+        const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
+        expect(report.downloadComplete).toBe(false)
+        expect(report.saved).toBe(0)
+        expect(await readdir(join(output, 'library'))).toEqual([])
     })
 })
