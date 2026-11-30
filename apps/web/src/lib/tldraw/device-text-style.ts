@@ -89,6 +89,7 @@ ${SCOPE} .tl-rich-text .ProseMirror > :first-child {
 /* --- lists: hanging indents + markers at the device x offsets --- */
 ${SCOPE} .tl-rich-text ul,
 ${SCOPE} .tl-rich-text ol {
+    --weft-list-origin: 0px;
     list-style: none;
     margin: ${px(body.marginTopInk)} 0 0 0;
     padding: 0;
@@ -96,8 +97,10 @@ ${SCOPE} .tl-rich-text ol {
     counter-reset: weft-ol;
 }
 ${SCOPE} .tl-rich-text li {
+    --weft-list-padding: ${px(bullet.indentInk)};
+    --weft-list-text-x: calc(var(--weft-list-origin) + var(--weft-list-padding));
     position: relative;
-    padding-left: ${px(bullet.indentInk)};
+    padding-left: var(--weft-list-padding);
 }
 ${SCOPE} .tl-rich-text li + li {
     margin-top: ${px(body.marginTopInk)};
@@ -107,6 +110,7 @@ ${SCOPE} .tl-rich-text li > p {
 }
 ${SCOPE} .tl-rich-text li > ul,
 ${SCOPE} .tl-rich-text li > ol {
+    --weft-list-origin: var(--weft-list-text-x);
     margin-top: ${px(body.marginTopInk)};
 }
 ${SCOPE} .tl-rich-text ul > li::before {
@@ -116,7 +120,7 @@ ${SCOPE} .tl-rich-text ul > li::before {
     top: 0;
 }
 ${SCOPE} .tl-rich-text ul ul > li {
-    padding-left: ${px(bullet2.indentInk - bullet.indentInk)};
+    --weft-list-padding: ${px(bullet2.indentInk - bullet.indentInk)};
 }
 ${SCOPE} .tl-rich-text ul ul > li::before {
     content: '\\25E6';
@@ -125,18 +129,34 @@ ${SCOPE} .tl-rich-text ul ul > li::before {
 /* an orphan bullet2 (no parent bullet) stays a flat li; the attr keeps its
    deep indent + hollow marker */
 ${SCOPE} .tl-rich-text li:has(> p[data-device-style='5']):not(li li) {
-    padding-left: ${px(bullet2.indentInk)};
+    --weft-list-padding: ${px(bullet2.indentInk)};
 }
 ${SCOPE} .tl-rich-text li:has(> p[data-device-style='5']):not(li li)::before {
     content: '\\25E6';
     left: ${px(bullet2.marker!.xInk)};
 }
 
+/* A native indent is column-relative. Move only its own paragraph so
+   nested lists keep their normal origin and legacy bullets do not move. */
+${SCOPE} .tl-rich-text ul > li:has(> p:first-child[data-device-marker])::before {
+    content: none;
+}
+${SCOPE} .tl-rich-text ul > li > p[data-device-marker] {
+    position: relative;
+    margin-left: calc(var(--weft-native-text-x) - var(--weft-list-text-x));
+}
+${SCOPE} .tl-rich-text ul > li > p[data-device-marker]::before {
+    content: attr(data-device-marker);
+    position: absolute;
+    left: var(--weft-native-marker-offset);
+    top: 0;
+}
+
 /* --- numbered lists (device styles 10/11): "1." then "a." nested,
        numbers right-aligned before the text like the device --- */
 ${SCOPE} .tl-rich-text ol > li {
     counter-increment: weft-ol;
-    padding-left: ${px(numbered.indentInk)};
+    --weft-list-padding: ${px(numbered.indentInk)};
 }
 ${SCOPE} .tl-rich-text ol > li::before {
     content: counter(weft-ol) '.';
@@ -150,14 +170,14 @@ ${SCOPE} .tl-rich-text ol > li::before {
     font-variant-numeric: proportional-nums;
 }
 ${SCOPE} .tl-rich-text ol ol > li {
-    padding-left: ${px(numbered2.indentInk - numbered.indentInk)};
+    --weft-list-padding: ${px(numbered2.indentInk - numbered.indentInk)};
 }
 ${SCOPE} .tl-rich-text ol ol > li::before {
     content: counter(weft-ol, lower-alpha) '.';
     width: ${px(numbered2.indentInk - numbered.indentInk - 17.1)};
 }
 ${SCOPE} .tl-rich-text li:has(> p[data-device-style='11']):not(li li) {
-    padding-left: ${px(numbered2.indentInk)};
+    --weft-list-padding: ${px(numbered2.indentInk)};
 }
 ${SCOPE} .tl-rich-text li:has(> p[data-device-style='11']):not(li li)::before {
     content: counter(weft-ol, lower-alpha) '.';

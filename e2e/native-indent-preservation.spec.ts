@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test'
 import { CLOUD_ORIGIN, E2E_USER, useCloudMode } from './cloud-mode'
 import { devicePut, deviceToken } from './device-blob'
 import {
+    crdtId,
     crdtIdKey,
     createRootText,
     deleteText,
@@ -9,6 +10,7 @@ import {
     insertText,
     linearizeRootText,
     RmDocument,
+    setParagraphStyle,
 } from '../packages/rm-format/src/index'
 useCloudMode()
 for (const c of [
@@ -143,4 +145,62 @@ test('typing into a flat native bullet preserves the tombstoned style register',
     const saved = RmDocument.parse(await response.body()).tree().rootText!
     expect(linearizeRootText(saved)[0]).toMatchObject({ style: 1, indentLevel: 0 })
     expect(saved.styles.get(shadow)).toEqual(style)
+})
+
+
+test('native bullet markers and text stay aligned when editing', async ({ page }) => {
+    const notebook = '22222222-2222-4222-a222-222222222222'
+    const pid = crypto.randomUUID()
+    const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
+    const rows = [
+        { text: 'Ordinary bullet', style: 4, marker: '•' },
+        { text: 'Nested native bullet', style: 1, indent: 2, marker: '-' },
+        { text: 'Break before an orphan', style: 1 },
+        { text: 'Orphan native bullet', style: 1, indent: 2, marker: '-' },
+        { text: 'Break before a legacy list', style: 1 },
+        { text: 'Legacy deep bullet', style: 5, marker: '◦' },
+        { text: 'Native bullet under legacy', style: 1, indent: 1, marker: '◦' },
+    ]
+    const source = RmDocument.empty(authorUuid)
+    createRootText(source)
+    const first = insertText(source, null, rows.map(({ text }) => text).join('\n'), { authorUuid })
+    let offset = 0
+    for (const { text, style, indent } of rows) {
+        const anchor = offset === 0 ? crdtId(0, 0) : crdtId(first.part1, first.part2 + offset - 1)
+        setParagraphStyle(source, anchor, style, { authorUuid, extra: encodeStyleExtra({ indent }) })
+        offset += text.length + 1
+    }
+    await devicePut(await deviceToken(), notebook, pid, source.serialize())
+    await page.goto(`/app/${notebook}/${pid}`)
+    const column = page.locator('.tl-shape[data-shape-type="device-text"]')
+    const originalX = new Map<string, number>()
+    for (const { text, marker } of rows) {
+        if (!marker) continue
+        const glyph = column.locator('svg text').filter({ hasText: new RegExp('^' + text + '$') })
+        await expect(glyph.locator('..').locator('text').first()).toHaveText(marker)
+        originalX.set(text, await glyph.evaluate(el => {
+            const glyph = el as unknown as SVGTextElement
+            return glyph.getStartPositionOfChar(0).matrixTransform(glyph.getScreenCTM()!).x
+        }))
+    }
+    await page.evaluate(() => {
+        const editor = (window as unknown as { __weftEditor: { setEditingShape(id: string): void } }).__weftEditor
+        editor.setEditingShape('shape:device-text')
+    })
+    for (const { text, marker } of rows) {
+        if (!marker) continue
+        const paragraph = column.locator('.ProseMirror li > p').filter({ hasText: new RegExp('^' + text + '$') })
+        const rendered = await paragraph.evaluate(el => {
+            const range = document.createRange()
+            range.setStart(el.firstChild!, 0)
+            range.setEnd(el.firstChild!, 1)
+            return {
+                x: range.getBoundingClientRect().left,
+                marks: [el, el.parentElement!].map(node => getComputedStyle(node, '::before').content)
+                    .filter(content => content !== 'none'),
+            }
+        })
+        expect.soft(rendered.marks, text).toEqual([JSON.stringify(marker)])
+        expect.soft(Math.abs(originalX.get(text)! - rendered.x), text).toBeLessThan(2)
+    }
 })

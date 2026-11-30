@@ -1,4 +1,6 @@
+import { RM_SCALE } from '@weft/rm-ink'
 import { parseDeviceIndent } from './device-text-richtext'
+import { indentMetrics } from './text-metrics'
 import {
     commands,
     Extension,
@@ -30,10 +32,21 @@ const DeviceStyleAttr = Extension.create({
                         default: null,
                         parseHTML: (el: HTMLElement) =>
                             parseDeviceIndent(el.getAttribute('data-device-indent')) ?? null,
-                        renderHTML: (attrs: Record<string, unknown>) =>
-                            attrs.deviceIndent == null
-                                ? {}
-                                : { 'data-device-indent': String(attrs.deviceIndent) },
+                        renderHTML: (attrs: Record<string, unknown>) => {
+                            const indent = parseDeviceIndent(attrs.deviceIndent)
+                            if (indent === undefined) return {}
+                            const wireIndent = { 'data-device-indent': String(indent) }
+                            if (indent === 0 || (attrs.deviceStyle !== 0 && attrs.deviceStyle !== 1)) {
+                                return wireIndent
+                            }
+                            const { indentInk, marker } = indentMetrics(indent)
+                            return {
+                                ...wireIndent,
+                                'data-device-marker': marker!.glyph,
+                                style: `--weft-native-text-x: ${indentInk * RM_SCALE}px;` +
+                                    `--weft-native-marker-offset: ${(marker!.xInk - indentInk) * RM_SCALE}px`,
+                            }
+                        },
                     },
                     deviceStyle: {
                         default: null,
