@@ -549,7 +549,7 @@ function link(): void {
         throw Error('Usage: weft link --cloud https://your-host --token chd_... [--host root@10.11.99.1]')
     }
     const url = URL.canParse(CLOUD) ? new URL(CLOUD) : null
-    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
         throw Error('Use a Weft relay URL without credentials, a query, or a fragment. Nothing changed.')
     }
     if (/[^!-~]/.test(TOKEN)) throw Error('The device token contains invalid characters. Nothing changed.')

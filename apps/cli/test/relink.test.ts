@@ -121,7 +121,9 @@ case "$CASE" in *health) exit 1 ;; esac
 
 test.each([
     ['https://user:pass@relay.example', token],
+    ['https://relay.example?', token],
     ['https://relay.example?key=private', token],
+    ['https://relay.example#', token],
     ['https://relay.example#private', token],
     ['not-a-relay', token],
     ['https://relay.example', 'bad token'],
