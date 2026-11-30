@@ -17,8 +17,8 @@ test('stock USB backup is recommended, with no reset directions until acknowledg
     await expect(yes).toBeChecked()
     await expect(reset).toHaveCount(0)
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
-    await expect(backup.getByText('bun apps/cli/src/cli.ts backup --dry-run --output "reMarkable backup"')).toBeVisible()
-    await expect(backup.getByText('bun apps/cli/src/cli.ts backup --output "reMarkable backup"')).toBeVisible()
+    await expect(backup.getByText('bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"')).toBeVisible()
+    await expect(backup.getByText('bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"')).toBeVisible()
     await expect(backup.getByText('This website can’t see its free space', { exact: false })).toBeVisible()
     await expect(backup.getByRole('link', { name: 'turn on the stock USB web interface' })).toHaveAttribute(
         'href',

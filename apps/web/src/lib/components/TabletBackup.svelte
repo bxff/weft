@@ -39,11 +39,11 @@
             with Bun installed, run <code class="wf-icode">bun install</code>, then:
         </p>
         <div class="my-2">
-            <code class="wf-code"><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "reMarkable backup"</span></code>
+            <code class="wf-code"><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
         </div>
         <p class="my-2">
             The scan shows tablet-reported sizes where available, not final archive sizes.
-            Replace <code class="wf-icode">"reMarkable backup"</code> with a new folder on your
+            Replace <code class="wf-icode">"$HOME/reMarkable backup"</code> with a new folder on your
             chosen drive, outside the source checkout. This website can’t see its free space, but the CLI can check it.
         </p>
         <p class="my-2">
