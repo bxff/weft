@@ -113,23 +113,19 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
       open();
       const path = "pages/" + i++;
       const recovery = store.readRecoveryPage(user, doc, page, null, null)?.body;
-      const assets = store.listAssets(user, doc, page);
-      const available = new Set(assets);
-      if (recovery?.missingAssets.length ||
-          recovery?.assets.some(({ name }) => !available.has(name))) {
-        throw new Error("A referenced notebook image is missing");
-      }
+      if (recovery?.missingAssets.length) throw new Error("A referenced notebook image is missing");
+      // Account storage may hold uploads that were never placed on this page,
+      // or bytes once referenced by an image that has since been removed.
+      const assets = recovery?.assets ?? [];
       const { nativeBase64, ...pageState } = recovery ?? {};
       yield* tarEntry(path + "/page.json", json({
-        doc, page, assetFiles: assets, ...pageState,
+        doc, page, assetFiles: assets.map(({ name }) => name), ...pageState,
         overlay: recovery?.overlay ?? JSON.parse(store.getOverlay(user, doc, page) ?? '{"shapes":[]}'),
       }), open);
       if (nativeBase64) yield* tarEntry(path + "/native.rm", Buffer.from(nativeBase64, "base64"), open);
-      const referenced = new Map(recovery?.assets.map(({ name, sha256 }) => [name, sha256]));
-      for (const [index, name] of assets.entries()) {
+      for (const [index, { name, sha256 }] of assets.entries()) {
         const bytes = store.getAsset(user, doc, page, name);
-        const expected = referenced.get(name);
-        if (!bytes || (expected && new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== expected)) {
+        if (!bytes || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== sha256) {
           throw new Error("A notebook asset changed during export");
         }
         yield* tarEntry(path + "/assets/" + index, bytes, open);
@@ -185,12 +181,14 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
         if (!done) controller.enqueue(value);
         else { close(); controller.close(); }
       } catch (error) {
+        if (ended) return;
         close();
         throw error;
       }
     },
     async cancel() {
-      try { await generator.return(undefined); } finally { close(); }
+      close();
+      await generator.return(undefined);
     },
   }, { highWaterMark: 0 });
 }

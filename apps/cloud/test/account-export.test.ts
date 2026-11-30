@@ -44,6 +44,22 @@ function tarEntries(archive: Uint8Array) {
   throw new Error("truncated archive");
 }
 
+function nativePageWithImage() {
+  const imageAuthor = "aaaaaaaa-0000-4000-a000-000000000001";
+  const imageId = "bbbbbbbb-0000-4000-a000-000000000002";
+  const imageFile = imageId + ".png";
+  const withImage = RmDocument.empty(imageAuthor);
+  withImage.blocks.push({
+    type: "sceneImageInfo", extraData: new Uint8Array(), version: { min: 1, current: 1 },
+    images: [{ uuid: imageId, filename: lww(crdtId(1, 11), imageFile), flags: lww(crdtId(1, 12), Uint8Array.of(17, 0)) }],
+  });
+  withImage.appendImage({
+    kind: "image", uuid: lww(crdtId(1, 12), uuidToBytesLE(imageId)), timestamp: crdtId(0, 0),
+    vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
+  }, { authorUuid: imageAuthor });
+  return { withImage, imageFile };
+}
+
 function relayFixture(enabled: boolean, validConfig = true) {
   const root = mkdtempSync(join(tmpdir(), "weft-notebook-export-"));
   const env = {
@@ -151,7 +167,8 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
     expect(JSON.parse(files.get("documents.json")!.toString())).toEqual({ documents: [{ id: "own", pages: [{ id: "page" }] }] });
     expect(files.get("pages/0/native.rm")).toEqual(Buffer.from(native));
     expect(JSON.parse(files.get("pages/0/page.json")!.toString()).overlay).toEqual({ shapes: [{ type: "text" }] });
-    expect(files.get("pages/0/assets/0")).toEqual(Buffer.from([7]));
+    expect(files.has("pages/0/assets/0")).toBe(false);
+    expect(JSON.parse(files.get("pages/0/page.json")!.toString()).assetFiles).toEqual([]);
     expect(files.get("sources/0/content")).toEqual(Buffer.from([0, 17, 255]));
     expect(files.has("pages/1/native.rm")).toBe(false);
     expect(files.has("sources/1/content")).toBe(false);
@@ -160,18 +177,7 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
     // orphan that appears after a healthy preflight must break the download.
     const imageUser = "user_synthetic_image_export";
     const imageDoc = "image-book", imagePage = "page";
-    const imageAuthor = "aaaaaaaa-0000-4000-a000-000000000001";
-    const imageId = "bbbbbbbb-0000-4000-a000-000000000002";
-    const imageFile = imageId + ".png";
-    const withImage = RmDocument.empty(imageAuthor);
-    withImage.blocks.push({
-      type: "sceneImageInfo", extraData: new Uint8Array(), version: { min: 1, current: 1 },
-      images: [{ uuid: imageId, filename: lww(crdtId(1, 11), imageFile), flags: lww(crdtId(1, 12), Uint8Array.of(17, 0)) }],
-    });
-    withImage.appendImage({
-      kind: "image", uuid: lww(crdtId(1, 12), uuidToBytesLE(imageId)), timestamp: crdtId(0, 0),
-      vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
-    }, { authorUuid: imageAuthor });
+    const { withImage, imageFile } = nativePageWithImage();
     const imageExport = () => post(jwt(imageUser));
     cloud.store.putDocuments(imageUser, JSON.stringify({ documents: [{ id: imageDoc, pages: [{ id: imagePage }] }] }));
     cloud.store.putPage(imageUser, imageDoc, imagePage, "", withImage.serialize(), "fixture");
@@ -180,6 +186,7 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
     expect(await refused.json()).toEqual({ error: "export-missing-images" });
 
     cloud.store.putAsset(imageUser, imageDoc, imagePage, imageFile, Uint8Array.of(5));
+    cloud.store.putAsset(imageUser, imageDoc, imagePage, "unplaced.png", Uint8Array.of(88));
     const imageTicket = async () => {
       const response = await imageExport();
       expect(response.status).toBe(200);
@@ -188,6 +195,8 @@ test("signed owner downloads a completed, scoped archive; missing images fail cl
     const healthy = await downloadWith(await imageTicket());
     const healthyFiles = tarEntries(new Uint8Array(await healthy.arrayBuffer()));
     expect(healthyFiles.get("pages/0/assets/0")).toEqual(Buffer.of(5));
+    expect(healthyFiles.has("pages/0/assets/1")).toBe(false);
+    expect(JSON.parse(healthyFiles.get("pages/0/page.json")!.toString()).assetFiles).toEqual([imageFile]);
     expect([...healthyFiles.keys()].at(-1)).toBe("complete.json");
     expect(JSON.parse(healthyFiles.get("complete.json")!.toString())).toEqual({ complete: true });
     const lateTicket = await imageTicket();
@@ -223,17 +232,18 @@ test("an export is a stable library snapshot across document, page, asset, and t
   try {
     const store = cloud.store;
     const prior = { documents: [{ id: "note", name: "before", pages: [{ id: "page" }] }] };
-    const native = RmDocument.empty("aaaaaaaa-0000-4000-a000-000000000001").serialize();
+    const { withImage, imageFile } = nativePageWithImage();
+    const native = withImage.serialize();
     store.putDocuments(owner, JSON.stringify(prior));
     store.putPage(owner, "note", "page", "", native, "before");
     store.putOverlay(owner, "note", "page", '{"shapes":[{"id":"before"}]}');
-    store.putAsset(owner, "note", "page", "example.png", Uint8Array.of(1));
+    store.putAsset(owner, "note", "page", imageFile, Uint8Array.of(1));
     store.putTemplate(owner, "template", "image/png", Uint8Array.of(3));
     const reader = streamNotebookExport(store, owner, () => finished++).getReader();
     chunks.push((await reader.read()).value!);
     store.putDocuments(owner, JSON.stringify({ documents: [{ ...prior.documents[0], name: "after" }] }));
     store.putOverlay(owner, "note", "page", '{"shapes":[{"id":"after"}]}');
-    store.putAsset(owner, "note", "page", "example.png", Uint8Array.of(2));
+    store.putAsset(owner, "note", "page", imageFile, Uint8Array.of(2));
     store.putTemplate(owner, "template", "image/svg+xml", Uint8Array.of(4));
     for (;;) {
       const part = await reader.read();
@@ -260,6 +270,18 @@ test("a retired source cannot yield a completed archive of mixed revisions", asy
     const stream = streamNotebookExport(cloud.store, owner, () => finished++);
     cloud.store.putFile(owner, "note", Uint8Array.of(2));
     await expect(new Response(stream).arrayBuffer()).rejects.toThrow("A source file changed");
+    expect(finished).toBe(1);
+  } finally { close(); }
+});
+
+
+test("canceling a partial download releases the SQLite snapshot immediately", async () => {
+  const { cloud, close } = relayFixture(true);
+  let finished = 0;
+  try {
+    const reader = streamNotebookExport(cloud.store, owner, () => finished++).getReader();
+    expect((await reader.read()).done).toBe(false);
+    await reader.cancel();
     expect(finished).toBe(1);
   } finally { close(); }
 });
