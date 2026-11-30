@@ -13,7 +13,16 @@
  * session open (recency) and close (size) so the sweep can total without
  * reading hundreds of MB.
  */
+import type { KeyValueStorage } from '@weft/sync-engine'
 import { idb } from './idb'
+
+type ReplicaScope = {
+    storage: KeyValueStorage
+    owner?: string
+    current: () => boolean
+}
+const legacy: ReplicaScope = { storage: idb, current: () => true }
+export const replicaLockKey = (key: string, owner?: string) => owner ? `guarded-v1/${owner}/${key}` : key
 
 const INDEX_KEY = 'meta/replica-index'
 export const MAX_BYTES = 200 * 1024 * 1024
@@ -34,30 +43,30 @@ const encoder = new TextEncoder()
 // index hasn't caught up, so it never deletes the replica being edited. Marked
 // synchronously by the controller on open/dispose.
 const inUse = new Set<string>()
-export function markReplicaInUse(doc: string, page: string): void {
-    inUse.add(`${doc}/${page}`)
+export function markReplicaInUse(doc: string, page: string, owner?: string): void {
+    inUse.add(replicaLockKey(`${doc}/${page}`, owner))
 }
-export function clearReplicaInUse(doc: string, page: string): void {
-    inUse.delete(`${doc}/${page}`)
+export function clearReplicaInUse(doc: string, page: string, owner?: string): void {
+    inUse.delete(replicaLockKey(`${doc}/${page}`, owner))
 }
 
 // All index read-modify-writes serialize through this chain. The index is one
 // IDB key updated by three async callers (open, close, sweep); without
 // serialization their read/write windows interleave and lose updates.
-let indexChain: Promise<unknown> = Promise.resolve()
-function withIndex<T>(fn: (index: ReplicaIndex) => Promise<T> | T): Promise<T> {
-    const run = indexChain.then(async () => {
-        const index = await readIndex()
-        return fn(index)
+const indexChains = new WeakMap<KeyValueStorage, Promise<unknown>>()
+function withIndex<T>(scope: ReplicaScope, fn: (index: ReplicaIndex) => Promise<T> | T): Promise<T | undefined> {
+    const run = (indexChains.get(scope.storage) ?? Promise.resolve()).then(async () => {
+        if (!scope.current()) return
+        const index = await readIndex(scope.storage)
+        if (scope.current()) return fn(index)
     })
-    // keep the chain alive regardless of this link's outcome
-    indexChain = run.catch(() => undefined)
+    indexChains.set(scope.storage, run.catch(() => undefined))
     return run
 }
 
-async function readIndex(): Promise<ReplicaIndex> {
+async function readIndex(storage: KeyValueStorage): Promise<ReplicaIndex> {
     try {
-        const raw = await idb.get(INDEX_KEY)
+        const raw = await storage.get(INDEX_KEY)
         if (!raw) return {}
         return JSON.parse(decoder.decode(raw)) as ReplicaIndex
     } catch {
@@ -65,17 +74,17 @@ async function readIndex(): Promise<ReplicaIndex> {
     }
 }
 
-async function writeIndex(index: ReplicaIndex): Promise<void> {
-    await idb.set(INDEX_KEY, encoder.encode(JSON.stringify(index)))
+async function writeIndex(scope: ReplicaScope, index: ReplicaIndex): Promise<void> {
+    if (scope.current()) await scope.storage.set(INDEX_KEY, encoder.encode(JSON.stringify(index)))
 }
 
 /** Bump a replica's recency — called when a page session opens. */
-export async function noteReplicaOpened(doc: string, page: string): Promise<void> {
+export async function noteReplicaOpened(doc: string, page: string, scope = legacy): Promise<void> {
     try {
-        await withIndex(async (index) => {
+        await withIndex(scope, async (index) => {
             const key = `${doc}/${page}`
             index[key] = { at: Date.now(), bytes: index[key]?.bytes ?? 0 }
-            await writeIndex(index)
+            await writeIndex(scope, index)
         })
     } catch {
         // the index is an optimization; sweep sizes unindexed replicas itself
@@ -83,30 +92,31 @@ export async function noteReplicaOpened(doc: string, page: string): Promise<void
 }
 
 /** Record a replica's final size — called when a page session closes. */
-export async function noteReplicaClosed(doc: string, page: string): Promise<void> {
+export async function noteReplicaClosed(doc: string, page: string, scope = legacy): Promise<void> {
     try {
-        const bytes = await replicaBytes(`${doc}/${page}`)
-        await withIndex(async (index) => {
+        if (!scope.current()) return
+        const bytes = await replicaBytes(scope.storage, `${doc}/${page}`)
+        await withIndex(scope, async (index) => {
             index[`${doc}/${page}`] = { at: Date.now(), bytes }
-            await writeIndex(index)
+            await writeIndex(scope, index)
         })
     } catch {
         // best-effort
     }
 }
 
-async function replicaBytes(key: string): Promise<number> {
-    const [base, state] = await idb.getPair(`page/${key}/base`, `page/${key}/state`)
+async function replicaBytes(storage: KeyValueStorage, key: string): Promise<number> {
+    const [base, state] = await storage.getPair(`page/${key}/base`, `page/${key}/state`)
     return (base?.length ?? 0) + (state?.length ?? 0)
 }
 
 /** True when this replica holds bytes that exist nowhere else. */
-async function hasPendingWork(key: string): Promise<boolean> {
+async function hasPendingWork(storage: KeyValueStorage, key: string): Promise<boolean> {
     // unflushed ops live under per-author keys: any pending queue on this page
     // is unpushed local work, never sweep it.
-    const pending = await idb.keys(`page/${key}/pending/`)
+    const pending = await storage.keys(`page/${key}/pending/`)
     if (pending.length > 0) return true
-    const raw = await idb.get(`page/${key}/state`)
+    const raw = await storage.get(`page/${key}/state`)
     if (!raw) return false
     try {
         const state = JSON.parse(decoder.decode(raw)) as {
@@ -136,29 +146,30 @@ export async function useReplica(key: string, signal: AbortSignal): Promise<void
     })
 }
 
-async function evictIdleReplica(key: string): Promise<boolean> {
+async function evictIdleReplica(scope: ReplicaScope, key: string): Promise<boolean> {
+    const lockKey = replicaLockKey(key, scope.owner)
     const remove = async () => {
-        if (inUse.has(key) || await hasPendingWork(key)) return false
-        await idb.delete(`page/${key}/base`, `page/${key}/state`)
+        if (!scope.current() || inUse.has(lockKey) || await hasPendingWork(scope.storage, key) || !scope.current()) return false
+        await scope.storage.delete(`page/${key}/base`, `page/${key}/state`)
         return true
     }
     const locks = globalThis.navigator?.locks
     // A persistent cache can be open in another tab. Without Web Locks the
     // browser still manages its own storage quota; only sweep private memory.
     if (!locks) return typeof indexedDB === 'undefined' && await remove()
-    return locks.request(useLockName(key), { ifAvailable: true }, use => {
+    return locks.request(useLockName(lockKey), { ifAvailable: true }, use => {
         if (!use) return false
         // Also respect editors opened before shared-use leases were introduced.
-        return locks.request(primaryLockName(key), { ifAvailable: true }, primary => primary ? remove() : false)
+        return locks.request(primaryLockName(lockKey), { ifAvailable: true }, primary => primary ? remove() : false)
     })
 }
 
 /** Run the sweep. Returns what it removed (for tests/telemetry). */
-export async function sweepReplicas(): Promise<{ swept: number; bytes: number }> {
+export async function sweepReplicas(scope = legacy): Promise<{ swept: number; bytes: number }> {
     try {
-        return await withIndex(async (index) => {
+        return await withIndex(scope, async (index) => {
             // the real replica set, from the store itself (the index may lag)
-            const keys = await idb.keys('page/')
+            const keys = await scope.storage.keys('page/')
             const replicas = new Set<string>()
             for (const k of keys) {
                 const m = /^page\/(.+)\/(base|state)$/.exec(k)
@@ -174,18 +185,30 @@ export async function sweepReplicas(): Promise<{ swept: number; bytes: number }>
             }
             for (const key of replicas) {
                 if (!index[key] || index[key].bytes === 0) {
-                    index[key] = { at: index[key]?.at ?? 0, bytes: await replicaBytes(key) }
+                    index[key] = { at: index[key]?.at ?? 0, bytes: await replicaBytes(scope.storage, key) }
                     indexDirty = true
                 }
             }
             let total = Object.values(index).reduce((n, e) => n + e.bytes, 0)
             let swept = 0
             let sweptBytes = 0
-            if (total > MAX_BYTES) {
+            // Guarded DBs share browser origin quota with the legacy DB and
+            // other caches. Free usable headroom while touching only this scope.
+            let quotaExcess = 0
+            if (scope.owner) {
+                try {
+                    const { usage, quota } = await navigator.storage?.estimate?.() ?? {}
+                    if (typeof usage === 'number' && typeof quota === 'number' && quota > 0 && usage > quota * 0.9) {
+                        quotaExcess = Math.ceil(usage - quota * 0.8)
+                    }
+                } catch { /* Keep the ordinary fixed cap if estimates are unavailable. */ }
+            }
+            const target = Math.min(TARGET_BYTES, Math.max(0, total - quotaExcess))
+            if (total > MAX_BYTES || quotaExcess > 0) {
                 const oldestFirst = Object.entries(index).sort((a, b) => a[1].at - b[1].at)
                 for (const [key, entry] of oldestFirst) {
-                    if (total <= TARGET_BYTES) break
-                    if (!await evictIdleReplica(key)) continue
+                    if (total <= target || !scope.current()) break
+                    if (!await evictIdleReplica(scope, key)) continue
                     delete index[key]
                     indexDirty = true
                     total -= entry.bytes
@@ -193,10 +216,22 @@ export async function sweepReplicas(): Promise<{ swept: number; bytes: number }>
                     sweptBytes += entry.bytes
                 }
             }
-            if (indexDirty) await writeIndex(index)
+            if (indexDirty) await writeIndex(scope, index)
             return { swept, bytes: sweptBytes }
-        })
+        }) ?? { swept: 0, bytes: 0 }
     } catch {
         return { swept: 0, bytes: 0 } // a broken sweep must never break the app
     }
+}
+
+// A long-lived editor can open many pages. Avoid re-enumerating a scoped
+// persistent cache on every route change while still checking after startup.
+const lastScopedSweep = new WeakMap<KeyValueStorage, number>()
+export async function scheduleScopedReplicaSweep(scope: ReplicaScope): Promise<void> {
+    if (!scope.owner || !scope.current()) return
+    const now = Date.now()
+    const last = lastScopedSweep.get(scope.storage)
+    if (last !== undefined && now - last < 60_000) return
+    lastScopedSweep.set(scope.storage, now)
+    await sweepReplicas(scope)
 }

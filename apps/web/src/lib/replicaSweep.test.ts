@@ -4,6 +4,7 @@
  */
 import { test, expect, beforeEach } from 'bun:test'
 import { idb } from './idb'
+import { MemoryStorage } from '@weft/sync-engine'
 import {
     sweepReplicas,
     noteReplicaClosed,
@@ -99,4 +100,23 @@ test('under the cap, nothing is swept', async () => {
     const { swept } = await sweepReplicas()
     expect(swept).toBe(0)
     expect(await idb.get('page/small/p/base')).not.toBeNull()
+})
+
+test('a scoped sweep called from a retired account does not reclaim its old cache', async () => {
+    const storage = new MemoryStorage()
+    const base = Uint8Array.of(42)
+    const state = enc.encode('{}')
+    await storage.setPair(['page/notebook/page/base', base], ['page/notebook/page/state', state])
+    await storage.set('meta/replica-index', enc.encode(JSON.stringify({ 'notebook/page': { at: 1, bytes: MAX_BYTES + 1 } })))
+    let selected = true
+    const keys = storage.keys.bind(storage)
+    storage.keys = async prefix => {
+        const result = await keys(prefix)
+        if (prefix === 'page/notebook/page/pending/') selected = false
+        return result
+    }
+    const scope = { storage, owner: 'synthetic-scope', current: () => selected }
+    expect(await sweepReplicas(scope)).toEqual({ swept: 0, bytes: 0 })
+    expect(selected).toBe(false)
+    expect(await storage.getPair('page/notebook/page/base', 'page/notebook/page/state')).toEqual([base, state])
 })
