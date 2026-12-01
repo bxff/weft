@@ -14,11 +14,84 @@ const PAGE: &str = "11111111-1111-4111-a111-111111111111/22222222-2222-4222-a222
 const META: &str = "11111111-1111-4111-a111-111111111111.metadata";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+const CURRENT_STOCK: &str = r#"
+  <interface name="no.remarkable.sync.Synchronizer">
+    <method name="execute"><arg type="(asasasb)"/></method>
+    <method name="releaseEntryLock"><arg type="(ay)"/></method>
+    <method name="authTokenChanged"><arg type="(bay(is))"/></method>
+    <method name="networkAvailabilityChanged"><arg type="b"/></method>
+    <method name="setProtocolFlag"><arg type="u"/></method>
+    <method name="setAvailableDiskSpace"><arg type="x"/></method>
+    <method name="requestAbortAndCleanup"/>
+    <signal name="documentFinished"><arg type="(ay)"/><arg type="a(ay)"/><arg type="a(ay)"/></signal>
+    <signal name="syncStatusChanged"><arg type="(i)"/><arg type="s"/></signal>
+    <signal name="syncProgressChanged"><arg type="(iidiibi)"/></signal>
+    <signal name="documentProgress"><arg type="(ay)"/><arg type="d"/><arg type="(i)"/></signal>
+    <signal name="pathsDeleted"><arg type="a(ay)"/></signal>
+    <signal name="inactiveEntriesChanged"><arg type="a(ay)" name="entries"/></signal>
+    <signal name="entryFailed"><arg type="(ay)"/></signal>
+    <signal name="updateRequired"/>
+    <signal name="requestTokenRefresh"/>
+  </interface>"#;
+const LEGACY_STOCK: &str = r#"
+  <interface name="no.remarkable.sync.Synchronizer">
+    <method name="execute"><arg type="s"/><arg type="(asasasb)"/></method>
+    <method name="releaseEntryLock"><arg type="s"/></method>
+    <signal name="documentFinished"><arg type="(ay)"/><arg type="a(ay)"/><arg type="a(ay)"/></signal>
+    <signal name="isSyncingChanged"><arg type="b"/></signal>
+  </interface>"#;
+
 #[test]
-fn selects_profile_only_for_the_supported_current_build() {
-    assert_eq!(Profile::for_firmware("20261028104944"), Profile::Current);
-    for version in ["", "3.29.1.0", "20261028104943", "20261028104945"] {
-        assert_eq!(Profile::for_firmware(version), Profile::Legacy);
+fn selects_supported_interfaces_without_firmware_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let stock = temp.path().join("rm-sync");
+    assert!(Profile::detect(&stock).is_err());
+    for (xml, expected) in [
+        (CURRENT_STOCK, Profile::Current),
+        (LEGACY_STOCK, Profile::Legacy),
+    ] {
+        let bytes = format!("\0future build label\0<interface name=\"something.else\"/>\0{xml}\0");
+        fs::write(&stock, bytes).unwrap();
+        assert_eq!(Profile::detect(&stock).unwrap(), expected);
+    }
+    let updated = CURRENT_STOCK
+        .replace("\"(bay(is))\"", "'(bay((i)s))'")
+        .replace("type=\"a(ay)\"/>", "type='(aay)'/>")
+        .replace(
+            "</interface>",
+            "<method name='newOptionalMethod'/></interface>",
+        );
+    assert_eq!(
+        Profile::from_stock_interface(updated.as_bytes()),
+        Some(Profile::Current)
+    );
+    let prefixed = [
+        b"\xff\xfe<interface name='unrelated'/>".as_slice(),
+        updated.as_bytes(),
+    ].concat();
+    assert_eq!(
+        Profile::from_stock_interface(&prefixed),
+        Some(Profile::Current)
+    );
+}
+
+#[test]
+fn rejects_missing_partial_or_incompatible_interfaces() {
+    for xml in [
+        String::new(),
+        CURRENT_STOCK.replace("no.remarkable.sync.Synchronizer", "another.interface"),
+        CURRENT_STOCK.replace("execute", "renamedExecute"),
+        CURRENT_STOCK.replace("(asasasb)", "(ssb)"),
+        CURRENT_STOCK.replace("(bay(is))", "(bay)"),
+        CURRENT_STOCK.replace("type=\"(ay)\"", "direction=\"out\" type=\"(ay)\""),
+        CURRENT_STOCK.replace("syncProgressChanged", "unrelatedProgressChanged"),
+        CURRENT_STOCK.replace("</interface>", ""),
+        LEGACY_STOCK
+            .replace("type=\"(ay)\"", "type=\"s\"")
+            .replace("type=\"a(ay)\"", "type=\"as\""),
+        format!("{CURRENT_STOCK}\0{LEGACY_STOCK}"),
+    ] {
+        assert_eq!(Profile::from_stock_interface(xml.as_bytes()), None, "{xml}");
     }
 }
 
