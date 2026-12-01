@@ -1942,7 +1942,7 @@ export function startCloud(
             head: range.head,
             snapshotSeq: range.snapshotSeq,
             floor: range.floor,
-          });
+          }, 200, { "x-weft-snapshot-authority": snapshotAuthority });
         }
       }
 

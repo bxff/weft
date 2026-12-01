@@ -321,11 +321,19 @@ export class HttpTransport implements Transport {
         return { firstSeq, lastSeq }
     }
 
-    async opsSince(doc: string, page: string, sinceSeq: number, snapshotSeq?: number): Promise<OpRecord[]> {
+    async opsSince(
+        doc: string,
+        page: string,
+        sinceSeq: number,
+        snapshotSeq?: number,
+        observeAuthority?: (authority: string | undefined) => void,
+    ): Promise<OpRecord[]> {
         const records: OpRecord[] = []
         let cursor = sinceSeq
         let head: number | undefined
         let unstamped = false
+        // Each page of the bounded range must come from the same authority.
+        let authority: string | null | undefined
         for (;;) {
             const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`)
             if (r.status === 410) {
@@ -337,6 +345,10 @@ export class HttpTransport implements Transport {
                 })
             }
             if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET ops ${r.status}` })
+            if (observeAuthority) {
+                const replyAuthority = r.headers.get('x-weft-snapshot-authority') || null
+                authority = authority === undefined || authority === replyAuthority ? replyAuthority : null
+            }
             const body = (await r.json()) as {
                 head?: number
                 snapshotSeq?: number
@@ -378,6 +390,7 @@ export class HttpTransport implements Transport {
                 throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: latest.seq })
             }
         }
+        observeAuthority?.(unstamped ? undefined : authority ?? undefined)
         return records
     }
 
@@ -385,6 +398,7 @@ export class HttpTransport implements Transport {
         doc: string,
         page: string,
         ifSeqGt?: number,
+        observeAuthority?: (authority: string | undefined) => void,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
         const r = await this.fetchOk(
             `/api/documents/${doc}/pages/${page}/snapshot`,
@@ -392,6 +406,9 @@ export class HttpTransport implements Transport {
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
         )
+        if (r.ok || r.status === 304) {
+            observeAuthority?.(r.headers.get('x-weft-snapshot-authority') || undefined)
+        }
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET snapshot ${r.status}` })

@@ -94,15 +94,24 @@ export interface Transport {
         author: string | null,
     ): Promise<{ firstSeq: number; lastSeq: number }>
     /** Ops for a page with seq strictly greater than `sinceSeq`, in order. */
-    opsSince?(doc: string, page: string, sinceSeq: number, snapshotSeq?: number): Promise<OpRecord[]>
+    opsSince?(
+        doc: string,
+        page: string,
+        sinceSeq: number,
+        snapshotSeq?: number,
+        observeAuthority?: (authority: string | undefined) => void,
+    ): Promise<OpRecord[]>
     /** Latest whole-page snapshot, or null. `opSeq` is the op-log head folded
      *  into it: reconstruct = these bytes + opsSince(opSeq). `ifSeqGt` makes
      *  the fetch conditional: null when the latest seq is not greater, so
-     *  steady-state pulls skip re-downloading a snapshot already held. */
+     *  steady-state pulls skip re-downloading a snapshot already held.
+     *  observeAuthority receives the generation from this request, including
+     *  when the reply carries no snapshot bytes. */
     getSnapshot?(
         doc: string,
         page: string,
         ifSeqGt?: number,
+        observeAuthority?: (authority: string | undefined) => void,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Store a whole-page snapshot; returns its seq. */
     putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string): Promise<{ seq: number; merged?: boolean }>
