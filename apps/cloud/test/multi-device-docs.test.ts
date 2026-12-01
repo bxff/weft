@@ -215,3 +215,77 @@ test('a LIVE child of a tombstoned folder clamps to root (stays reachable)', () 
     expect(m.get('c')?.deleted).toBeUndefined()
     expect((m.get('c') as unknown as { parent: string }).parent).toBe('') // clamped: visible at root
 })
+
+const notebook = (ids: string[], modified: number) =>
+    doc('shared', 'Notebook', modified, { pages: ids.map(id => ({ id })) })
+const pageOrder = (s: CloudStore) =>
+    (stored(s).get('shared') as unknown as { pages: { id: string }[] }).pages.map(p => p.id)
+
+test('a stale sibling writing newer ink cannot retire a page or undo a deliberate reorder', () => {
+    const s = freshStore()
+    push(s, KEY_A, [notebook(['first', 'second'], 100)])
+    push(s, KEY_B, [notebook(['first', 'second'], 100)])
+    push(s, KEY_A, [notebook(['second', 'new', 'first'], 200)])
+    push(s, KEY_B, [notebook(['first', 'second'], 999)])
+    expect(pageOrder(s)).toEqual(['second', 'new', 'first'])
+    // B intentionally deletes a page it observed; not the unseen 'new'.
+    push(s, KEY_B, [notebook(['second'], 1000)])
+    expect(pageOrder(s)).toEqual(['second', 'new'])
+    // New pairing is not permission to revive the deleted page.
+    s.dropDeviceState(U, KEY_A)
+    push(s, KEY_A, [notebook(['second', 'new', 'first'], 1001)])
+    push(s, KEY_A, [notebook(['second', 'new', 'first', 'next'], 1002)])
+    expect(pageOrder(s)).toEqual(['second', 'new', 'next'])
+})
+
+test('a stale tablet can reorder its known pages without moving a sibling page', () => {
+    const s = freshStore()
+    push(s, KEY_A, [notebook(['first', 'second'], 100)])
+    push(s, KEY_B, [notebook(['first', 'second'], 100)])
+    push(s, KEY_A, [notebook(['first', 'new', 'second'], 200)])
+    push(s, KEY_B, [notebook(['second', 'first'], 300)])
+    expect(pageOrder(s)).toEqual(['second', 'new', 'first'])
+})
+
+test('old devices report a baseline only; a blank or invalid sample does not erase it', () => {
+    const s = freshStore()
+    s.putDocuments(U, JSON.stringify({ documents: [notebook(['first', 'second'], 100)] }))
+    push(s, KEY_B, [notebook(['first'], 200)])
+    push(s, null, [notebook(['first'], 300)])
+    expect(pageOrder(s)).toEqual(['first', 'second'])
+    push(s, KEY_B, [notebook([], 400)])
+    push(s, KEY_B, [notebook(['first', 'first'], 500)])
+    expect(pageOrder(s)).toEqual(['first', 'second'])
+    // The first report never actually saw 'second', but its subsequent
+    // local addition can still be published with 'second' intact.
+    push(s, KEY_B, [notebook(['first', 'third'], 600)])
+    expect(pageOrder(s)).toEqual(['first', 'second', 'third'])
+})
+
+test('a retired page stays retired after reopening, even after the old tablet re-pairs', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'weft-catalogue-reopen-')), 'catalogue.db')
+    let relay = new CloudStore(path)
+    const close = () => (relay as unknown as { db: { close(): void } }).db.close()
+    try {
+        const both = notebook(['first', 'retired'], 100)
+        push(relay, KEY_A, [both])
+        push(relay, KEY_B, [both])
+        push(relay, KEY_A, [notebook(['first'], 200)])
+        expect(pageOrder(relay)).toEqual(['first'])
+        close()
+        relay = new CloudStore(path)
+
+        // Retry the deletion after reconnect, and reset B's device identity.
+        push(relay, KEY_A, [notebook(['first'], 201)])
+        relay.dropDeviceState(U, KEY_B)
+        const newKey = 'c'.repeat(64)
+        push(relay, newKey, [notebook(['first', 'retired'], 300)])
+        push(relay, newKey, [notebook(['first', 'retired', 'from-b'], 301)])
+        push(relay, KEY_A, [notebook(['first', 'from-a'], 302)])
+        expect(pageOrder(relay)).toEqual(['first', 'from-b', 'from-a'])
+        push(relay, newKey, [notebook(['first', 'from-b'], 303)])
+        expect(pageOrder(relay)).toEqual(['first', 'from-b', 'from-a'])
+    } finally {
+        close()
+    }
+})
