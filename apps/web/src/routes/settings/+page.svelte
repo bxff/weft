@@ -5,7 +5,7 @@
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
-    import NotebookExport from '$lib/components/NotebookExport.svelte'
+    import AccountDataControls from '$lib/components/AccountDataControls.svelte'
     import WeftPlusBilling from '$lib/components/WeftPlusBilling.svelte'
 
     let selfHost = $state(false)
@@ -309,7 +309,7 @@
                 <button onclick={() => void signOut().then(refreshUser)} class="wf-link mt-4 cursor-pointer">
                     Sign out →
                 </button>
-                <NotebookExport />
+                <AccountDataControls />
                 {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
                     <WeftPlusBilling />
                 {/if}

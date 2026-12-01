@@ -92,11 +92,10 @@ worker.addEventListener('install', (event) => {
         const cache = await caches.open(cacheName)
         try {
             await stageAsset(cache, environment, stableHashes[environment])
-            // Never activate a shell-only cache over one that may already work offline.
-            if (previousName) {
-                for (let i = 0; i < assets.length; i += 4) {
-                    await Promise.all(assets.slice(i, i + 4).map(path => stageAsset(cache, path, stableHashes[path], previousName)))
-                }
+            // Resource Timing can omit earlier loads on the first visit.
+            // Complete the verified editor cache before publishing its shell.
+            for (let i = 0; i < assets.length; i += 4) {
+                await Promise.all(assets.slice(i, i + 4).map(path => stageAsset(cache, path, stableHashes[path], previousName)))
             }
             // A cached shell must keep its own environment even if the
             // network is available by the time its modules are requested.
@@ -105,7 +104,7 @@ worker.addEventListener('install', (event) => {
             const priorShell = wasPresent ? await cache.match(shell) : undefined
             const priorActivation = priorShell?.headers.get(activationHeader)
             if (priorActivation) headers.set(activationHeader, priorActivation)
-            if (previousName) headers.set(stagedHeader, '1')
+            headers.set(stagedHeader, '1')
             const pinned = source.replaceAll(`"${environment}"`, `"${environment}${offlineEnvironmentQuery}"`)
             await cache.put(shell, new Response(pinned, { headers }))
         } catch (error) {

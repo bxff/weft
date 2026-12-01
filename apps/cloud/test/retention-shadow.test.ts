@@ -179,19 +179,34 @@ test("the offline observer compares Free expiry with cap pressure and a tablet-o
         expect((await runRetentionShadow(db, pressure)).window.admission).toBe("pause");
         update.run(original, ...ids);
       }
-      // A newer relay can retain more checkpoint metadata than this observer
-      // knows how to interpret. Equal canonical bytes must not hide drift.
+      // A lineage-only change carries quota and affects future text replay
+      // even though it leaves the native checkpoint bytes unchanged.
       const currentDb = new Database(db);
       try {
+        const sql = "UPDATE page_snapshots SET text_lineage=? WHERE user_id=? AND doc=? AND page=?";
+        const lineage = JSON.stringify({ [crypto.randomUUID() + ":1"]: { clock: 2 } });
+        currentDb.query(sql).run(lineage, ...ids);
+        const changed = await runRetentionShadow(db, { ...projected, now: at51 });
+        expect(changed.usedBytes - capture.usedBytes).toBe(Buffer.byteLength(lineage));
+        expect(changed.docs.reduce((bytes, doc) => bytes + doc.meteredBytes, 0)).toBe(changed.usedBytes);
+        expect(changed.window.candidates).toEqual([notebook.id]);
+        archive.query(sql).run(lineage, ...ids);
+        expect((await runRetentionShadow(db, { ...projected, now: at51 })).window.candidates).toEqual([notebook.id, pdf.id]);
+        currentDb.query(sql).run(null, ...ids);
+        archive.query(sql).run(null, ...ids);
+        // Guard enrollment changes the relay's future write behavior, but is
+        // not part of the native image the tablet acknowledges.
         for (const copy of [currentDb, archive]) {
-          if (!copy.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='text_lineage'").get()) {
-            copy.run("ALTER TABLE page_snapshots ADD COLUMN text_lineage TEXT");
+          if (!copy.query("SELECT 1 FROM pragma_table_info('assets') WHERE name='guarded_write'").get()) {
+            copy.run("ALTER TABLE assets ADD COLUMN guarded_write INTEGER NOT NULL DEFAULT 0");
           }
         }
-        const lineage = archive.query("UPDATE page_snapshots SET text_lineage=? WHERE user_id=? AND doc=? AND page=?");
-        lineage.run('{"synthetic:1":{"clock":2}}', ...ids);
-        expect((await runRetentionShadow(db, { ...projected, now: at51 })).window.candidates).toEqual([notebook.id]);
-        lineage.run(null, ...ids);
+        const guard = archive.query("UPDATE assets SET guarded_write=? WHERE user_id=? AND doc=? AND page=? AND file=?");
+        guard.run(1, ...ids, attachment);
+        const assetGuardDrift = await runRetentionShadow(db, { ...projected, now: at51 });
+        expect(assetGuardDrift.docs.find(row => row.doc === pdf.id)?.revision).toBe(evidence[1]!.tablet.revision);
+        expect(assetGuardDrift.window.candidates).toEqual([notebook.id]);
+        guard.run(0, ...ids, attachment);
       } finally { currentDb.close(); }
       const current = JSON.parse(cloud.store.getDocuments(USER));
       const renamed = structuredClone(current);
