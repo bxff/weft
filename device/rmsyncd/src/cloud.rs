@@ -74,6 +74,9 @@ async fn ws_wake_loop(
                 // (idempotent), otherwise a server-side fix waits for the tablet
                 // tree to change before it sees a push.
                 *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = None;
+                // An asset change sent while disconnected is not in the page
+                // feed. Compare its current marker as soon as we reconnect.
+                wake_assets.notify_one();
                 // Heartbeat: a wifi-sleep half-open TCP leaves next() blocking
                 // forever with no Close/Err, killing the fast path for the whole
                 // process life. Ping every PING; a Ping unanswered by the next
@@ -159,6 +162,10 @@ struct CloudState {
     /// Last asset generation applied independently of native page revisions.
     #[serde(default)]
     pulled_asset_revisions: HashMap<String, String>,
+    /// Asset catalogues applied to live notebooks in this process. Not a
+    /// recovery certificate; re-scan on startup if any files went missing.
+    #[serde(skip)]
+    live_asset_revisions: HashMap<String, String>,
     /// Durable recovery/asset generations observed this run; populated lazily.
     #[serde(skip)]
     protected: HashMap<String, (String, String)>,
@@ -397,7 +404,10 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                 // Remote doc-list change (rename/move/template/open): apply it to
                 // xochitl immediately instead of on the fallback tick.
                 _ = wake_docs.notified() => {
-                    pull_documents(&state, &client, &config, &mut cloud).await;
+                    if pull_documents(&state, &client, &config, &mut cloud).await {
+                        sweep_etag = None;
+                        wake_assets.notify_one();
+                    }
                     pull_last_opened(&state, &client, &config).await;
                 }
                 _ = tick.tick() => {
@@ -407,7 +417,10 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                     // Pull cloud doc-list edits before pushing local state, so the
                     // push reflects the merged result and a concurrent web edit
                     // isn't clobbered by our whole-list push.
-                    pull_documents(&state, &client, &config, &mut cloud).await;
+                    if pull_documents(&state, &client, &config, &mut cloud).await {
+                        sweep_etag = None;
+                        wake_assets.notify_one();
+                    }
                     // Fold web opens into .metadata (max-register) before the
                     // doc-list push so the pushed list carries the merged recency.
                     pull_last_opened(&state, &client, &config).await;
@@ -1069,13 +1082,17 @@ async fn reconcile_pulls(
     cloud: &mut CloudState,
     docs: &[crate::store::DocEntry],
     etag: &mut Option<String>,
+    sync_live_assets: bool,
 ) {
     let recovery_enabled = cloud.recovery_root.is_some();
-    let inventory = read_revisions(client, config, etag.as_deref(), recovery_enabled).await;
+    // Use the existing asset-aware inventory independently of whether
+    // recovery sidecars are enabled. It contains markers, not asset bytes.
+    let include_assets = sync_live_assets || recovery_enabled;
+    let inventory = read_revisions(client, config, etag.as_deref(), include_assets).await;
     let (fresh_etag, body) = match inventory {
         Some((tag, Some(body))) => (tag, body),
         Some((_, None)) => return, // unchanged
-        None if recovery_enabled => {
+        None if include_assets => {
             // Recovery index limits or faults must not disable the ordinary
             // divergence repair. Do not memoize this fallback for recovery.
             let Some((_, Some(body))) = read_revisions(client, config, None, false).await else {
@@ -1088,9 +1105,7 @@ async fn reconcile_pulls(
     let Some(pages) = body.get("pages").and_then(|v| v.as_object()) else {
         return;
     };
-    let asset_markers = recovery_enabled
-        .then(|| body.get("assets").and_then(|v| v.as_object()))
-        .flatten();
+    let asset_markers = body.get("assets").and_then(|v| v.as_object());
     let mut all_ok = true;
     let mut capture = Vec::new();
     for doc in docs {
@@ -1110,7 +1125,16 @@ async fn reconcile_pulls(
             {
                 all_ok = false;
             }
-            if needs_recovery(cloud, &key, cloud_rev, asset_marker) {
+            if let Some(marker) = asset_marker.filter(|marker| sync_live_assets && !marker.is_empty()) {
+                if cloud.live_asset_revisions.get(&key).map(String::as_str) != Some(marker) {
+                    if reconcile_live_assets(state, client, config, cloud, &doc.id, &page.id).await {
+                        cloud.live_asset_revisions.insert(key.clone(), marker.to_owned());
+                    } else {
+                        all_ok = false;
+                    }
+                }
+            }
+            if recovery_enabled && needs_recovery(cloud, &key, cloud_rev, asset_marker) {
                 capture.push((
                     key,
                     doc.id.as_str(),
@@ -1226,7 +1250,7 @@ async fn reconcile_current_pulls(
     let mut docs = state.store.list_documents();
     let excluded = expand_exclusions(&docs, &cloud.exclusions.iter().cloned().collect());
     docs.retain(|d| !excluded.contains(&d.id));
-    reconcile_pulls(state, client, config, cloud, &docs, etag).await;
+    reconcile_pulls(state, client, config, cloud, &docs, etag, true).await;
 }
 
 /// Full reconcile: walk every local document/page and push anything the cloud
@@ -1284,7 +1308,7 @@ async fn reconcile_all(
     // phase 1b: the self-healing pull sweep (see reconcile_pulls). After the
     // pushes so a local unpushed edit is never clobbered by an older cloud
     // state — it has already been union-merged server-side by now.
-    reconcile_pulls(state, client, config, cloud, &docs, sweep_etag).await;
+    reconcile_pulls(state, client, config, cloud, &docs, sweep_etag, true).await;
     // Re-push sources the cloud EVICTED (#81 LRU). The server drops the coldest
     // resident sources to fit hotter ones; our push dedup (cloud.files) would
     // otherwise never re-push an evicted-but-now-hot doc (it thinks it's synced).
@@ -1417,12 +1441,12 @@ async fn pull_asset(
         }
         None
     } else {
-        let before = read_asset_hash(&local)?;
-        if before.is_some() {
-            // Ordinary sync retains its original filename-immutable behavior.
+        if local.try_exists().ok()? {
+            // Ordinary sync only fills missing assets. Do not hash existing
+            // files on every asset-aware inventory scan.
             return Some((false, mtime_ms(&local)));
         }
-        before
+        None
     };
     let url = format!(
         "{}/api/documents/{doc}/pages/{page}/assets/{name}",
@@ -1563,6 +1587,35 @@ async fn pull_assets(
         }
     }
     complete.then_some(())
+}
+
+/// Recheck missing live files even when the native page bytes didn't change.
+async fn reconcile_live_assets(
+    state: &AppState,
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    cloud: &mut CloudState,
+    doc: &str,
+    page: &str,
+) -> bool {
+    if !crate::store::safe_id(doc) || !crate::store::safe_id(page)
+        || !state.store.page_path(doc, page).is_file()
+    {
+        return false;
+    }
+    let mut changed = Vec::new();
+    if pull_assets(state, client, config, cloud, doc, page, None, None, &mut changed, None)
+        .await
+        .is_none()
+    {
+        return false;
+    }
+    if let Some(conn) = &state.dbus {
+        if !changed.is_empty() {
+            crate::dbus::trigger_reload(conn, doc, &changed).await;
+        }
+    }
+    true
 }
 
 /// Does the on-disk page hold content the cloud has never seen? True when
@@ -2187,7 +2240,7 @@ async fn pull_documents(
     client: &reqwest::Client,
     config: &CloudConfig,
     cloud: &mut CloudState,
-) {
+) -> bool {
     let url = format!("{}/api/documents", config.url);
     let Ok(r) = client
         .get(&url)
@@ -2195,14 +2248,15 @@ async fn pull_documents(
         .send()
         .await
     else {
-        return;
+        return false;
     };
     let Ok(body) = r.json::<serde_json::Value>().await else {
-        return;
+        return false;
     };
     let Some(docs) = body.get("documents").and_then(|v| v.as_array()) else {
-        return;
+        return false;
     };
+    let mut created_any = false;
     for d in docs {
         let id = d.get("id").and_then(|v| v.as_str()).unwrap_or_default();
         let name = d.get("name").and_then(|v| v.as_str()).unwrap_or_default();
@@ -2264,6 +2318,7 @@ async fn pull_documents(
                 !page.is_empty() && state.store.create_notebook(id, name, parent, page, tpl)
             };
             if created {
+                created_any = true;
                 eprintln!("cloud: created {kind} {id} ({name})");
                 meta_changed = true;
             }
@@ -2317,6 +2372,7 @@ async fn pull_documents(
             }
         }
     }
+    created_any
 }
 
 #[cfg(test)]
@@ -2840,7 +2896,7 @@ mod tests {
             .write_asset(STAMP_DOC, STAMP_PAGE, fname, b"unsent local")
             .unwrap();
         let mut etag = None;
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         let fallback = path.join(format!("{}.asset", crate::store::sha256_hex(old)));
         assert_eq!(std::fs::read(&fallback).unwrap(), old);
         let protected = recovery::load(&path).unwrap();
@@ -2857,7 +2913,7 @@ mod tests {
         assert!(!cloud.assets.contains_key(&format!("{key}/{fname}")));
 
         // No new page fetch when only the sweep request revalidates.
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         assert_eq!(page_hits.load(Ordering::Relaxed), 1);
 
         // Valid JSON can silently lose overlay data without affecting the
@@ -2881,7 +2937,7 @@ mod tests {
         cloud.protected.clear();
         cloud.pulled_asset_revisions.clear();
         etag = None;
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         assert_eq!(page_hits.load(Ordering::Relaxed), 2);
         assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), original);
         state
@@ -2906,7 +2962,7 @@ mod tests {
         cloud.protected.clear();
         cloud.pulled_asset_revisions.clear();
         etag = None;
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         assert_eq!(page_hits.load(Ordering::Relaxed), 3);
         assert!(!native_asset.exists());
         assert_eq!(std::fs::read(&fallback).unwrap(), old);
@@ -2919,7 +2975,7 @@ mod tests {
         // Same native and semantic revisions, but independently changed asset.
         variant.store(2, Ordering::Relaxed);
         stale_asset.store(true, Ordering::Relaxed);
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         assert!(!native_asset.exists());
         assert_eq!(std::fs::read(&fallback).unwrap(), old);
         assert_eq!(recovery::load(&path).unwrap().etag, "\"checkpoint-1\"");
@@ -2929,7 +2985,7 @@ mod tests {
         stale_asset.store(false, Ordering::Relaxed);
         let blocked = path.join(".weft-tmp-checkpoint.json");
         std::fs::create_dir(&blocked).unwrap();
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         assert!(!native_asset.exists());
         assert_eq!(recovery::load(&path).unwrap().etag, "\"checkpoint-1\"");
         assert_eq!(std::fs::read(&fallback).unwrap(), old);
@@ -2944,7 +3000,7 @@ mod tests {
         // Fail after the new manifest is visible, but before its directory
         // entry is confirmed durable. Until repair, only generation 1 is protected.
         recovery::fail_next_directory_sync(&path);
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         assert_eq!(recovery::load(&path).unwrap().etag, "\"checkpoint-2\"");
         assert_eq!(cloud.protected[&key].1, "assets-1");
         assert_eq!(cloud.pulled_asset_revisions[&key], "assets-1");
@@ -2953,14 +3009,14 @@ mod tests {
         // A real 304 must not acknowledge the renamed manifest if the
         // repairing fsync also fails. On the next 304 repair and acknowledge.
         recovery::fail_next_directory_sync(&path);
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         assert_eq!(
             page_not_modified.load(Ordering::Relaxed),
             not_modified_before + 1
         );
         assert_eq!(cloud.protected[&key].1, "assets-1");
         assert_eq!(cloud.pulled_asset_revisions[&key], "assets-1");
-        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
         assert_eq!(
             page_not_modified.load(Ordering::Relaxed),
             not_modified_before + 2
