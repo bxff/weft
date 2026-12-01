@@ -4,7 +4,8 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-previous=2d8a29fd23372f4a53a7b549376cd561ef08cf7d
+previous=${WEFT_UPGRADE_FROM:-2d8a29fd23372f4a53a7b549376cd561ef08cf7d}
+[[ "$previous" =~ ^[0-9a-f]{40}$ ]] || { echo "WEFT_UPGRADE_FROM must be a full commit SHA." >&2; exit 1; }
 export WEFT_UPGRADE_COMMIT="$(git -C "$root" rev-parse HEAD)"
 export WEFT_UPGRADE_TAG=selfhost-v0.0.1000000
 if [[ "$WEFT_UPGRADE_COMMIT" = "$previous" ]]; then
@@ -77,7 +78,7 @@ node "$root/scripts/selfhost-smoke.mjs" "$origin"
 
 test "$(git rev-parse HEAD)" = "$WEFT_UPGRADE_COMMIT"
 updated=$("${compose[@]}" ps -q cloud)
-test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$updated")" = "$WEFT_UPGRADE_COMMIT"
+test "$(docker inspect --format '{{index .Config.Labels "page.weft.selfhost.revision"}}' "$updated")" = "$WEFT_UPGRADE_COMMIT"
 started=$(docker inspect --format '{{.State.StartedAt}}' "$updated")
 # A scheduler that made its decision before this upgrade must not restart it.
 if WEFT_UPGRADE_EXPECT_FROM="$previous" bash "$root/scripts/selfhost-upgrade.sh" "$WEFT_UPGRADE_TAG" "$WEFT_UPGRADE_COMMIT"; then

@@ -83,8 +83,9 @@ if(args[0]==='compose'){
     output(args.includes('{{.Id}}')?current:process.env.MOCK_TARGET);
   }else{
     const labels={'com.docker.compose.oneoff':'False'};
-    if(current===changed) labels['org.opencontainers.image.revision']=process.env.MOCK_TARGET;
-    else if(process.env.MOCK_DEPLOYED) labels['org.opencontainers.image.revision']=process.env.MOCK_DEPLOYED;
+    labels['org.opencontainers.image.revision']='inherited-bun-image-revision';
+    if(current===changed) labels['page.weft.selfhost.revision']=process.env.MOCK_TARGET;
+    else if(process.env.MOCK_DEPLOYED) labels['page.weft.selfhost.revision']=process.env.MOCK_DEPLOYED;
     output(JSON.stringify([{Image:'sha256:'+'d'.repeat(64),State:{Running:true},Config:{
       Labels:labels,Env:['CLOUD_DB=/data/weft.db','CLOUD_STATIC_DIR=/web']
     },Mounts:[{Destination:'/data',Type:'volume',Name:'weft-upgrade-fixture_cloud-data',RW:true},

@@ -106,7 +106,9 @@ jq -e --arg root "$root" --arg volume "$volume" '
     and ((.Config.Cmd // []) | join(" ") | test("--(db|static-dir)([= \t]|$)") | not)
 ' <<< "$old_mounts" >/dev/null || fail 'the running relay does not match the expected data and web mounts'
 old_image=$(jq -r '.[0].Image' <<< "$old_mounts")
-deployed=$(jq -r '.[0].Config.Labels["org.opencontainers.image.revision"] // ""' <<< "$old_mounts")
+# Base images can supply org.opencontainers.image.revision; only our
+# namespaced label marks a deployment managed by this updater.
+deployed=$(jq -r '.[0].Config.Labels["page.weft.selfhost.revision"] // ""' <<< "$old_mounts")
 unset old_mounts
 [[ -z "$deployed" || "$deployed" == "$prior" ]] || fail 'checkout does not match the running managed release'
 if [[ -n "${WEFT_UPGRADE_EXPECT_FROM:-}" && "$deployed" != "$prior" ]]; then
@@ -143,7 +145,8 @@ done
 (cd "$stage"; umask 022; bun install --frozen-lockfile; bun run --cwd apps/web build)
 [[ -s "$stage/apps/web/build/index.html" && -s apps/web/build/index.html ]] || fail 'the previous and target editor builds must both exist'
 artifact="weft-local:sha-$revision"
-docker build --label "org.opencontainers.image.revision=$revision" -t "$artifact" -f "$stage/apps/cloud/Dockerfile" "$stage"
+docker build --label "page.weft.selfhost.revision=$revision" \
+    --label "org.opencontainers.image.revision=$revision" -t "$artifact" -f "$stage/apps/cloud/Dockerfile" "$stage"
 
 # Re-check the deployment after the build, then freeze the only data writer.
 clean
@@ -182,7 +185,7 @@ docker tag "$artifact" "$new_image"
 compose up -d --no-deps --no-build --pull never --force-recreate cloud
 new_id=$(compose ps -q cloud)
 [[ "$new_id" =~ ^[a-f0-9]{12,64}$ && "$new_id" != "$old_id" ]] || fail 'expected a new cloud container'
-[[ "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$new_id")" == "$revision" ]] || fail 'cloud did not start the pinned image'
+[[ "$(docker inspect --format '{{index .Config.Labels "page.weft.selfhost.revision"}}' "$new_id")" == "$revision" ]] || fail 'cloud did not start the pinned image'
 for ((attempt=0; attempt<30; attempt++)); do
     if health "$new_id"; then
         rm -- "$state/activation-pending"

@@ -44,8 +44,10 @@ release notes rather than assuming this optional channel covers every fix.
    describing the build and changes. Leave the repository-wide “latest”
    release selection alone; tablet releases are separate.
 2. Exercise the actual old-to-new Compose upgrade for **each** source commit
-   you plan to allow. Check that the data directory, paired device, and
-   queued browser edits survive. Do not list any path that requires a data
+   you plan to allow. The CI smoke can be run against another supported
+   predecessor with `WEFT_UPGRADE_FROM=<old SHA> bash scripts/test-selfhost-upgrade.sh`
+   from the checked-out candidate. Check that the data directory, paired
+   device, and queued browser edits survive. Do not list any path that requires a data
    migration or new settings, or changes the device/browser sync protocol.
 3. Review a PR to add `{"from":"<old SHA>","tag":"<tag>","commit":"<new SHA>"}`
    to [selfhost-updates.json](selfhost-updates.json). Use full commit SHAs;
