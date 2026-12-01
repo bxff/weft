@@ -116,5 +116,10 @@ export interface Transport {
         onAuthority?: (value: string | null) => void,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Store a whole-page snapshot; returns its seq. */
-    putSnapshot?(doc: string, page: string, bytes: Uint8Array, identity?: SnapshotIdentity): Promise<{ seq: number; merged?: boolean; authority?: string }>
+    putSnapshot?(
+        doc: string,
+        page: string,
+        bytes: Uint8Array,
+        basis?: string | SnapshotIdentity,
+    ): Promise<{ seq: number; merged?: boolean; authority?: string }>
 }

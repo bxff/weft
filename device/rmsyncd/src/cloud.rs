@@ -1731,13 +1731,10 @@ fn has_unpushed_local(local_rev: &str, last_pushed: Option<&str>) -> bool {
     !local_rev.is_empty() && last_pushed != Some(local_rev)
 }
 
-/// Pull one page from the cloud onto the tablet. Returns `true` if the change
-/// was durably applied OR intentionally skipped (already have the revision, or
-/// a concurrent local edit is newer) — i.e. the caller may safely advance its
-/// `since` cursor past it. Returns `false` on a transient failure (network,
-/// non-200, body read, or local write IO error): the caller must NOT advance
-/// the cursor, so the change is re-fetched next tick instead of being silently
-/// lost (#73 — web->tablet data loss).
+/// Pull one page from the cloud onto the tablet. Returns `true` if the
+/// revision is applied or already acknowledged. Returns `false` if it
+/// still needs reconciliation, including when a local edit interrupts the
+/// write. The caller must keep the change pending in that case.
 async fn pull_page(
     state: &AppState,
     client: &reqwest::Client,
@@ -2045,7 +2042,7 @@ async fn pull_page_inner(
                 "cloud: {doc}/{page} changed locally mid-pull (on-disk {}); will resync",
                 &current[..current.len().min(12)]
             );
-            return true;
+            return false;
         }
         Err(WriteError::Io(e)) => {
             eprintln!("cloud: local write of {doc}/{page} failed: {e}");
@@ -2993,6 +2990,155 @@ mod tests {
         assert_eq!(cloud.since, 3);
         assert_eq!(first_requests.load(Ordering::Relaxed), 2);
         assert_eq!(second_requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_pull_keeps_feed_cursor_until_the_merged_page_is_on_disk() {
+        stale_pull_retries(false).await;
+    }
+
+    #[tokio::test]
+    async fn stale_pull_keeps_sweep_validator_until_the_merged_page_is_on_disk() {
+        stale_pull_retries(true).await;
+    }
+
+    async fn stale_pull_retries(sweep: bool) {
+        use axum::{
+            body::Bytes,
+            extract::Query,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        const BASE: &[u8] = b"original drawing";
+        const LOCAL: &[u8] = b"original drawing and tablet stroke";
+        const REMOTE: &[u8] = b"original drawing and browser stroke";
+        const MERGED: &[u8] = b"original drawing and tablet stroke and browser stroke";
+        const OLD_REV: &str = "ops:1+1";
+        const REMOTE_REV: &str = "ops:2+1";
+        const MERGED_REV: &str = "ops:3+1";
+        const OLD_ETAG: &str = "\"previous-inventory\"";
+        const ETAG: &str = "\"drawing-inventory\"";
+
+        let (_dir, store) = stamped_store();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let page_path = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir_all(page_path.parent().unwrap()).unwrap();
+        std::fs::write(&page_path, BASE).unwrap();
+        let inventory = serde_json::json!({ "pages": { (key.clone()): REMOTE_REV } });
+        let local_write_pending = Arc::new(AtomicBool::new(true));
+        let merged = Arc::new(AtomicBool::new(false));
+        let merged_on_get = merged.clone();
+        let merged_on_put = merged.clone();
+        let relay = Router::new()
+            .route(
+                "/api/changes",
+                get(|Query(query): Query<HashMap<String, u64>>| async move {
+                    let changes = if query["since"] == 0 {
+                        vec![serde_json::json!({
+                            "seq": 1, "doc": STAMP_DOC, "page": STAMP_PAGE, "revision": REMOTE_REV,
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    Json(serde_json::json!({ "changes": changes }))
+                }),
+            )
+            .route(
+                "/api/revisions",
+                get(move |headers: HeaderMap| {
+                    let inventory = inventory.clone();
+                    async move {
+                        if headers.get("if-none-match").is_some_and(|tag| tag == ETAG) {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        ([("etag", ETAG)], Json(inventory)).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/documents/{doc}/pages/{page}/rm",
+                get(move || {
+                    // The pull reads and hashes the page before requesting it.
+                    // Flush a local stroke before releasing the relay response.
+                    if local_write_pending.swap(false, Ordering::SeqCst) {
+                        std::fs::write(&page_path, LOCAL).unwrap();
+                    }
+                    let (revision, bytes) = if merged_on_get.load(Ordering::SeqCst) {
+                        (MERGED_REV, MERGED)
+                    } else {
+                        (REMOTE_REV, REMOTE)
+                    };
+                    async move { ([("x-rm-revision", revision)], bytes) }
+                })
+                .put(move |headers: HeaderMap, body: Bytes| {
+                    assert_eq!(headers["x-base-revision"], OLD_REV);
+                    assert_eq!(body.as_ref(), LOCAL);
+                    merged_on_put.store(true, Ordering::SeqCst);
+                    async {
+                        Json(serde_json::json!({ "revision": MERGED_REV, "merged": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: String::new(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let docs = store.list_documents();
+        assert_eq!(docs[0].pages[0].id, STAMP_PAGE);
+        let state_path = store.xochitl_dir.join("cloud-state.json");
+        let state = AppState {
+            templates_dir: store.xochitl_dir.clone(),
+            store,
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+        };
+        let client = reqwest::Client::new();
+        let mut cloud = CloudState::default();
+        let mut etag = sweep.then(|| OLD_ETAG.to_owned());
+        let original_hash = crate::store::sha256_hex(BASE);
+        cloud.revisions.insert(key.clone(), OLD_REV.into());
+        cloud.pushed.insert(key.clone(), original_hash.clone());
+
+        for expected_bytes in [LOCAL, MERGED] {
+            if sweep {
+                reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
+            } else {
+                pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
+                assert!(save(&state_path, &cloud));
+                cloud = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            }
+            let (bytes, hash) = state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap();
+            assert_eq!(bytes, expected_bytes);
+            if expected_bytes == LOCAL {
+                assert_eq!(cloud.revisions[&key], OLD_REV);
+                assert_eq!(cloud.pushed[&key], original_hash);
+                assert_eq!(cloud.since, 0, "feed must keep the unwritten revision pending");
+                assert_eq!(
+                    etag.as_deref(),
+                    sweep.then_some(OLD_ETAG),
+                    "sweep must keep the unwritten revision pending"
+                );
+                assert!(!merged.load(Ordering::SeqCst));
+            } else {
+                assert_eq!(cloud.revisions[&key], MERGED_REV);
+                assert_eq!(cloud.pushed[&key], hash);
+                assert_eq!(cloud.since, u64::from(!sweep));
+                assert_eq!(etag.as_deref(), sweep.then_some(ETAG));
+                assert!(merged.load(Ordering::SeqCst));
+            }
+        }
         server.abort();
     }
 

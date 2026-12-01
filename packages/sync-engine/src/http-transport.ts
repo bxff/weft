@@ -427,18 +427,29 @@ export class HttpTransport implements Transport {
         return { seq, opSeq, revert, complete, bytes: new Uint8Array(await r.arrayBuffer()) }
     }
 
-    async putSnapshot(doc: string, page: string, bytes: Uint8Array, identity?: SnapshotIdentity): Promise<{ seq: number; merged?: boolean; authority?: string }> {
+    async putSnapshot(
+        doc: string,
+        page: string,
+        bytes: Uint8Array,
+        basis?: string | SnapshotIdentity,
+    ): Promise<{ seq: number; merged?: boolean; authority?: string }> {
+        const identity = typeof basis === 'object' ? basis : undefined
+        const baseRevision = typeof basis === 'string' ? basis : undefined
         // A rolled-back relay must return 404, not accept old PUT while
         // ignoring the protected identity headers on the legacy endpoint.
         const endpoint = identity ? 'snapshot-once' : 'snapshot'
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/${endpoint}`, {
             method: 'PUT',
-            headers: { 'content-type': 'application/octet-stream', ...(identity && {
-                'x-weft-snapshot-authority': identity.authority,
-                'x-weft-publication-id': identity.id,
-                'x-weft-publication-base': String(identity.base),
-                'x-weft-publication-asset-sha256': identity.assetHash,
-            }) },
+            headers: {
+                'content-type': 'application/octet-stream',
+                ...(baseRevision ? { 'x-base-revision': baseRevision } : {}),
+                ...(identity && {
+                    'x-weft-snapshot-authority': identity.authority,
+                    'x-weft-publication-id': identity.id,
+                    'x-weft-publication-base': String(identity.base),
+                    'x-weft-publication-asset-sha256': identity.assetHash,
+                }),
+            },
             body: bytes as unknown as BodyInit,
         }, this.base, identity?.canSend)
         if (identity && (r.status === 507 || r.status === 503) &&
