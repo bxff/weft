@@ -161,7 +161,7 @@ export class NativeBranchConflict extends Error {
   }
 }
 
-type NativeBranchProof = { head: string; baseSha256: string };
+type NativeBranchProof = { head: string; baseSha256: string; deviceDigest: string };
 
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
@@ -236,6 +236,7 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["page_snapshots", "size", "created"],
   ["page_op_batch_receipts", null, "created"],
   ["page_snapshot_receipts", null, "created"],
+  ["page_native_branch_receipts", null, "created"],
 ];
 
 function snapshotUsageSize(prefix = ""): string {
@@ -517,6 +518,30 @@ export class CloudStore {
                 SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
             ) BEGIN
                 DELETE FROM page_op_batch_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            CREATE TABLE IF NOT EXISTS page_native_branch_receipts (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
+                capture_id TEXT NOT NULL, request_hash TEXT NOT NULL,
+                op_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, merged INTEGER NOT NULL,
+                PRIMARY KEY (user_id, doc, page, capture_id)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS page_native_branch_receipts_after_ops_delete
+            AFTER DELETE ON page_ops WHEN NOT EXISTS (
+                SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) AND NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_native_branch_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            CREATE TRIGGER IF NOT EXISTS page_native_branch_receipts_after_snapshot_delete
+            AFTER DELETE ON page_snapshots WHEN NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) AND NOT EXISTS (
+                SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_native_branch_receipts
                 WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
             END;
             -- Truncation floor: the highest op seq retention deleted for a page
@@ -1645,16 +1670,33 @@ export class CloudStore {
 
   applyNativeBranch(
     user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
-    originClient: string, proof: NativeBranchProof, checkStorage: (before: number, after: number) => void,
-  ): { revision: string; changed: boolean; merged: boolean } {
-    return this.publishPage(user, doc, page, () => {
+    originClient: string, proof: NativeBranchProof,
+    checkAdmission: () => void, checkStorage: (before: number, after: number) => void,
+  ): { revision: string; changed: boolean; merged: boolean; branchSha256: string } {
+    const branchSha256 = sha256hex(bytes);
+    const captureId = sha256hex(Buffer.from(JSON.stringify([
+      proof.deviceDigest, baseRevision, proof.baseSha256, proof.head, branchSha256,
+    ])));
+    return this.publishGuardedPage(user, doc, page, () => {
       if (!this.isOpModePage(user, doc, page)) {
         throw new NativeBranchConflict("native-base-unproven");
       }
       const current = this.reconstructDevicePage(user, doc, page);
+      const prior = this.db.query<
+        { op_seq: number; snapshot_seq: number; merged: number }, [string, string, string, string, string]
+      >(`SELECT op_seq, snapshot_seq, merged FROM page_native_branch_receipts
+          WHERE user_id=? AND doc=? AND page=? AND capture_id=? AND request_hash=?`)
+        .get(user, doc, page, captureId, branchSha256);
+      if (prior) {
+        return {
+          kind: "accepted", revision: opMarker(prior.op_seq, prior.snapshot_seq),
+          changed: false, merged: prior.merged === 1, branchSha256,
+        };
+      }
       if (proof.head !== current.revision) {
         throw new NativeBranchConflict("native-head-changed");
       }
+      checkAdmission();
       const base = baseRevision === current.revision ? current.bytes
         : this.hasPublishedNativeBase(user, doc, page, baseRevision)
           ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
@@ -1671,8 +1713,8 @@ export class CloudStore {
         throw new NativeBranchConflict("unsupported-native-branch");
       }
       const { operations, newInk } = staged;
+      const usage = this.usageBytes(user, "created");
       if (operations.length) {
-        const usage = this.usageBytes(user, "created");
         const stagedCount = this.stagedPageFiles!.length;
         this.appendOps(user, doc, page, operations.map(encodeOp), DEVICE_BRIDGE_AUTHOR);
         if (!preservesStagedInk(head, this.reconstructDevicePage(user, doc, page).bytes, operations, newInk)) {
@@ -1681,13 +1723,20 @@ export class CloudStore {
         if (this.stagedPageFiles!.length > stagedCount) {
           this.pruneSupersededSnapshots(user, doc, page);
         }
-        checkStorage(usage, this.usageBytes(user, "created"));
         this.recordOpChange(user, doc, page, originClient);
       }
+      const opSeq = this.latestOpSeq(user, doc, page);
+      const snapshotSeq = this.latestSnapshotSeq(user, doc, page);
+      const merged = Buffer.compare(current.bytes, base) !== 0;
+      this.db.run(`
+        INSERT INTO page_native_branch_receipts
+         (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `, [user, doc, page, captureId, branchSha256, opSeq, snapshotSeq, merged ? 1 : 0]);
+      checkStorage(usage, this.usageBytes(user, "created"));
       return {
-        revision: this.deviceRevision(user, doc, page),
-        changed: operations.length > 0,
-        merged: Buffer.compare(current.bytes, base) !== 0,
+        kind: "accepted", revision: opMarker(opSeq, snapshotSeq),
+        changed: operations.length > 0, merged, branchSha256,
       };
     });
   }
