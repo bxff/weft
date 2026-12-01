@@ -607,7 +607,8 @@ async fn send_upload(
             } else {
                 serde_json::Value::Null
             };
-            if matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+            // Include reverse-proxy connection and timeout failures.
+            if matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=524)
                 && body.get("reason").and_then(|v| v.as_str()) != Some("capacity")
             {
                 cloud.transient_upload_failure = true;
