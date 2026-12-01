@@ -1,5 +1,5 @@
 import type { DocumentInfo } from '@weft/sync-engine'
-import { localPreferenceOwner } from './auth'
+import { libraryViewScope, localPreferenceOwner } from './auth'
 import { connection } from './settings'
 
 export function libraryCacheScope(): string | null {
@@ -11,7 +11,7 @@ export function libraryCacheScope(): string | null {
     }
 }
 
-export function readCachedDocumentList(scope = libraryCacheScope()): DocumentInfo[] | null {
+export function readCachedDocumentList(scope = libraryViewScope()): DocumentInfo[] | null {
     if (!scope) return null
     try {
         const raw = localStorage.getItem(`weft-docs-cache/${scope}`)

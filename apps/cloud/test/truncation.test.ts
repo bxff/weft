@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BelowFloorError, CloudStore, CheckpointUnavailableError } from "../src/store";
 import { startCloud, type CloudServer } from "../src/server";
-import { Pen, PenColor, RmDocument, crdtId } from "@weft/rm-format";
+import { Pen, PenColor, RmDocument, crdtId, createRootText, insertText } from "@weft/rm-format";
 import { polylineToPoints, type Xy } from "@weft/rm-ink/pure";
 import {
   applyOps,
@@ -497,11 +497,13 @@ test("POST /clear-history: live bytes identical, storage freed, old points gone,
     opsDeleted: number;
     snapshotsDeleted: number;
     floor: number;
+    olderCheckpointsRetained: boolean;
   };
   // Clear history retains the head op. Usage counter updates are not ops.
   expect(body.opsDeleted).toBe(opsBefore - 1);
   expect(body.snapshotsDeleted).toBeGreaterThan(0); // the old checkpoints
   expect(body.floor).toBeGreaterThan(0);
+  expect(body.olderCheckpointsRetained).toBe(true); // boundary checkpoint
 
   // the live page is byte-identical
   const liveAfter = await (
@@ -533,7 +535,9 @@ test("POST /clear-history: live bytes identical, storage freed, old points gone,
     `${base}/api/documents/${DOC}/pages/${PAGE}/clear-history`,
     { method: "POST", headers: h() },
   );
-  expect(((await again.json()) as { opsDeleted: number }).opsDeleted).toBe(0);
+  expect(await again.json()).toEqual({
+    opsDeleted: 0, snapshotsDeleted: 0, floor: body.floor, olderCheckpointsRetained: true,
+  });
   // and the retained tail still streams fine from the floor
   expect(
     (
@@ -545,6 +549,129 @@ test("POST /clear-history: live bytes identical, storage freed, old points gone,
   ).toBe(200);
 });
 
+
+test("POST /clear-history preserves the rewound state at the retained boundary", async () => {
+  const doc = "clear-after-rewind";
+  const page = "page";
+  const endpoint = `${base}/api/documents/${doc}/pages/${page}`;
+  const store = server.store;
+  const add = (id: string) => store.appendOps(USER, doc, page, [encodeOp({
+    op: "upsert-object", id, objType: "note", props: {},
+    transform: { x: 0, y: 0, rotation: 0 }, rendered: [],
+    version: { ts: 1, actor: "browser" },
+  })], "browser").lastSeq;
+  const at = async (seq: number) => {
+    const response = await fetch(endpoint + "/at?seq=" + seq, { headers: h() });
+    expect(response.status).toBe(200);
+    return decodeSnapshot(new Uint8Array(await response.arrayBuffer())).overlay.shapes.map(shape => shape.shapeId);
+  };
+
+  const first = add("kept");
+  const beforeRewind = add("rewound-away");
+  const rewind = await fetch(endpoint + "/revert", {
+    method: "POST", headers: h({ "content-type": "application/json" }),
+    body: JSON.stringify({ toSeq: first }),
+  });
+  expect(rewind.status).toBe(200);
+  const rewindHead = store.latestOpSeq(USER, doc, page);
+  const boundary = add("added-after-rewind");
+  const head = add("latest");
+  expect(await at(boundary)).toEqual(["kept", "added-after-rewind"]);
+
+  // Normal retention writes a checkpoint at an earlier cursor than the
+  // rewind, but the retained rewind must still replace the edits before it.
+  store.compact(USER, doc, page, { keepAll: false, keepRecentOps: head - beforeRewind });
+  expect(store.truncationFloor(USER, doc, page)).toBe(first);
+  const afterRetention = await at(rewindHead);
+  const clear = await fetch(endpoint + "/clear-history", { method: "POST", headers: h() });
+  expect(clear.status).toBe(200);
+  expect(await clear.json()).toMatchObject({ floor: boundary, olderCheckpointsRetained: true });
+  expect({
+    afterRetention,
+    atBoundaryAfterClear: await at(boundary),
+    liveAfterClear: (await (await fetch(endpoint + "/overlay", { headers: h() })).json()).shapes.map(
+      (shape: { shapeId: string }) => shape.shapeId,
+    ),
+  }).toEqual({
+    afterRetention: ["kept"],
+    atBoundaryAfterClear: ["kept", "added-after-rewind"],
+    liveAfterClear: ["kept", "added-after-rewind", "latest"],
+  });
+});
+
+test("POST /clear-history reports retained same-cursor tablet checkpoints without changing them", async () => {
+  const DOC = "clear-tablet";
+  const PAGE = "clear-tablet";
+  const token = server.store.mintDeviceToken(USER, "clear history tablet");
+  const endpoint = `${base}/api/documents/${DOC}/pages/${PAGE}`;
+  const deviceHeaders = { "x-device-token": token };
+  const native = RmDocument.empty(WEB_AUTHOR);
+  const put = (revision?: string) => fetch(endpoint + "/rm", {
+    method: "PUT",
+    headers: { ...deviceHeaders, ...(revision ? { "x-base-revision": revision } : {}) },
+    body: native.serialize() as unknown as BodyInit,
+  });
+  const history = () => fetch(endpoint + "/history", { headers: h() });
+  const clear = async () => {
+    const response = await fetch(endpoint + "/clear-history", { method: "POST", headers: h() });
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+
+  expect((await put()).status).toBe(200);
+  const seeded = await (await history()).json();
+  expect(seeded.points).toHaveLength(1);
+  expect(await clear()).toEqual({
+    opsDeleted: 0, snapshotsDeleted: 0, floor: 0, olderCheckpointsRetained: false,
+  });
+
+  const first = await fetch(endpoint + "/rm", { headers: deviceHeaders });
+  const tokenAtFirst = first.headers.get("x-rm-revision")!;
+  createRootText(native);
+  insertText(native, null, "tablet edit", { authorUuid: WEB_AUTHOR });
+  expect((await put(tokenAtFirst)).status).toBe(200);
+  const before = await (await history()).json();
+  expect(before.head).toBe(0);
+  expect(before.points.map(({ kind }: { kind: string }) => kind)).toEqual(["snapshot", "snapshot"]);
+  const bytesBefore = await (await fetch(endpoint + "/rm", { headers: deviceHeaders })).arrayBuffer();
+  const quotaBefore = server.store.usageBytes(USER, "created");
+
+  expect(await clear()).toEqual({
+    opsDeleted: 0, snapshotsDeleted: 0, floor: 0, olderCheckpointsRetained: true,
+  });
+  expect(await (await history()).json()).toEqual(before);
+  expect(server.store.usageBytes(USER, "created")).toBe(quotaBefore);
+  expect(await (await fetch(endpoint + "/rm", { headers: deviceHeaders })).arrayBuffer()).toEqual(bytesBefore);
+  expect(server.store.getSnapshotBytes(USER, DOC, PAGE, seeded.points[0].snapSeq)).not.toBeNull();
+});
+
+test("POST /clear-history reports a sole checkpoint older than the live head", async () => {
+  const doc = "clear-single-checkpoint";
+  const page = "page";
+  const endpoint = `${base}/api/documents/${doc}/pages/${page}`;
+  const snapSeq = server.store.putSnapshot(USER, doc, page,
+    encodeSnapshot(RmDocument.empty(WEB_AUTHOR).serialize(), { shapes: [] }));
+  server.store.appendOps(USER, doc, page, [encodeOp({
+    op: "delete-object", id: "removed-object", version: { ts: 1, actor: "browser" },
+  })], "browser");
+  const history = () => fetch(endpoint + "/history", { headers: h() }).then(r => r.json());
+  const before = await history();
+  expect(before.head).toBeGreaterThan(0);
+  expect(before.points.filter(({ kind }: { kind: string }) => kind === "snapshot")).toEqual([
+    expect.objectContaining({ seq: 0, snapSeq }),
+  ]);
+  const response = await fetch(endpoint + "/clear-history", { method: "POST", headers: h() });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    opsDeleted: 0, snapshotsDeleted: 0, floor: 0, olderCheckpointsRetained: true,
+  });
+  expect(await history()).toEqual(before);
+  const restore = await fetch(endpoint + "/revert", {
+    method: "POST", headers: h({ "content-type": "application/json" }),
+    body: JSON.stringify({ toSnapshot: snapSeq }),
+  });
+  expect(restore.status).toBe(200);
+});
 
 test("missing or corrupt history checkpoint refuses reads, reverts and trimming until restored", async () => {
   const dir = mkdtempSync(join(tmpdir(), "weft-required-checkpoint-"));

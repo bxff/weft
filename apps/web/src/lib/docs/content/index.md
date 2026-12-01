@@ -15,6 +15,8 @@ In Device text, press `Tab` to nest a bullet under the previous item, or
 
 The source is public. You can sign up for the free hosted beta or run Weft yourself.
 On the hosted install page, agree to the [Hosted Terms](/terms) before generating a pairing command.
+After running it, leave the tablet awake and on Wi-Fi, then [check your library](/library?setup=1).
+Notebook names can appear before their pages and files finish uploading.
 Read the [Privacy Notice](/privacy) to see what sync sends to the relay and
 how that data is handled. Neither applies to independently self-hosted Weft.
 

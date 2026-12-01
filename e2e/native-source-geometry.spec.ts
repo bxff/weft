@@ -99,11 +99,13 @@ for (const scenario of ['cold', 'resized', 'dense reopen'] as const) {
     })
 }
 
-async function openNativeImage(page: Page, beforeOpen?: (asset: string) => Promise<void>, count = 1, withInk = false) {
+async function openNativeImage(page: Page, {
+  beforeOpen, count = 1, withInk = false, sharedAsset = false,
+}: { beforeOpen?: (asset: string) => Promise<void>; count?: number; withInk?: boolean; sharedAsset?: boolean } = {}) {
   const { Pen, PenColor, RmDocument, crdtId, lww, uuidToBytesLE } = await import("../packages/rm-format/src/index");
   const doc = "11111111-1111-4111-a111-111111111111";
   const sheet = crypto.randomUUID();
-  const photos = Array.from({ length: count }, () => crypto.randomUUID());
+  const photos = Array.from({ length: sharedAsset ? 1 : count }, () => crypto.randomUUID());
   const asset = photos[0]!;
   const author = "aaaaaaaa-0000-4000-a000-000000000001";
   const rm = RmDocument.empty(author);
@@ -118,7 +120,8 @@ async function openNativeImage(page: Page, beforeOpen?: (asset: string) => Promi
   rm.blocks.push({type: "sceneImageInfo", version: { min: 3, current: 3 }, extraData: new Uint8Array(),
     images: photos.map((uuid, i) => ({ uuid, filename: lww(crdtId(1, 50 + i), uuid + '.png'),
       flags: lww(crdtId(1, 60 + i), new Uint8Array([17, 0])) })) });
-  for (const [i, uuid] of photos.entries()) {
+  for (let i = 0; i < count; i++) {
+    const uuid = photos[sharedAsset ? 0 : i]!
     const x = i * 200;
     rm.appendImage({ kind: 'image', uuid: lww(crdtId(1, 70 + i), uuidToBytesLE(uuid)), timestamp: crdtId(0, 0),
       vertices: [x,200,0,0,x+100,200,1,0,x+100,300,1,1,x,300,0,1],
@@ -134,6 +137,93 @@ async function openNativeImage(page: Page, beforeOpen?: (asset: string) => Promi
   await page.goto(`/app/${doc}/${sheet}`);
   return { doc, sheet, asset, photos, token }
 }
+
+test('placements sharing a native photo stay independent through drag, Undo and offline reload', async ({ page, context }) => {
+    const { RmDocument } = await import('../packages/rm-format/src/index')
+    const { doc, sheet } = await openNativeImage(page, { count: 2, sharedAsset: true })
+    const endpoint = `/api/documents/${doc}/pages/${sheet}/rm`
+    const native = async () => {
+        const bytes = new Uint8Array(await (await page.request.get(endpoint)).body())
+        const rm = RmDocument.parse(bytes)
+        return [...rm.tree().walk()].flatMap(([id, item]) => item.kind === 'image'
+            ? [{ clock: id.part2, x: Math.round(item.vertices[0]!) }] : []).sort((a, b) => a.x - b.x)
+    }
+    const images = () => page.evaluate(() => {
+        const editor = (window as unknown as { __weftEditor?: Editor }).__weftEditor
+        return editor?.getCurrentPageShapes().flatMap(shape => shape.type === 'image'
+            ? [{ id: shape.id, x: shape.x }] : []).sort((a, b) => a.x - b.x) ?? []
+    })
+    const drag = async (id: string) => {
+        const center = await page.evaluate(shapeId => {
+            const { __weftEditor: editor } = window as unknown as { __weftEditor: Editor }
+            return editor.pageToScreen(editor.getShapePageBounds(shapeId as never)!.center)
+        }, id)
+        await page.mouse.move(center.x, center.y)
+        await page.mouse.down()
+        await page.mouse.move(center.x + 48, center.y, { steps: 8 })
+        await page.mouse.up()
+    }
+
+    await expect.poll(async () => (await images()).length).toBe(2)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    const [left, right] = await images()
+    const [originalLeft, originalRight] = await native()
+    await drag(left!.id)
+    await expect.poll(async () => (await native())[0]?.x).toBeGreaterThan(originalLeft!.x)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    expect((await native())[1]).toEqual(originalRight)
+    expect((await images()).map(image => image.id)).toEqual([left!.id, right!.id])
+
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect.poll(async () => (await native()).map(image => image.x)).toEqual([originalLeft!.x, originalRight!.x])
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+
+    await context.route('**/api/**', route => route.abort('connectionfailed'))
+    await drag(right!.id)
+    await expect.poll(async () => (await images())[1]?.x).toBeGreaterThan(right!.x)
+    await expect(page.getByTestId('sync-status')).toHaveText(/offline/i)
+    const offlinePositions = (await images()).map(image => image.x)
+    expect(offlinePositions[0]).toBe(left!.x)
+
+    await page.reload()
+    await expect.poll(async () => (await images()).map(image => Math.round(image.x)))
+        .toEqual(offlinePositions.map(Math.round))
+    await context.unroute('**/api/**')
+    await expect.poll(async () => (await native())[1]?.x).toBeGreaterThan(originalRight!.x)
+    expect((await native())[0]?.x).toBe(originalLeft!.x)
+})
+
+test('undoing a pending photo deletion keeps the native item and Redo still erases it', async ({ page }) => {
+    const { RmDocument } = await import('../packages/rm-format/src/index')
+    const { doc, sheet } = await openNativeImage(page)
+    const path = `/api/documents/${doc}/pages/${sheet}/rm`
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    await expect(page.locator('.tl-image')).toHaveCount(1)
+    const before = await (await page.request.get(path)).body()
+
+    await page.evaluate(async () => {
+        const { __weftEditor: editor, __weftController: controller } = window as unknown as {
+            __weftEditor: Editor
+            __weftController: { saveBeforeNavigation(): Promise<void>; session: { reconcile(): Promise<void> } }
+        }
+        const image = editor.getCurrentPageShapes().find(shape => shape.type === 'image')!
+        editor.markHistoryStoppingPoint('erase native photo')
+        editor.deleteShapes([image.id])
+        editor.store._flushHistory()
+        editor.undo()
+        editor.store._flushHistory()
+        await controller.saveBeforeNavigation()
+        await controller.session.reconcile()
+    })
+    await expect(page.locator('.tl-image')).toHaveCount(1)
+    expect(await (await page.request.get(path)).body()).toEqual(before)
+
+    await page.evaluate(() => (window as unknown as { __weftEditor: Editor }).__weftEditor.redo())
+    await expect.poll(async () => {
+        const bytes = new Uint8Array(await (await page.request.get(path)).body())
+        return [...RmDocument.parse(bytes).tree().walk()].filter(([, item]) => item.kind === 'image').length
+    }).toBe(0)
+})
 
 test('packing the accepted photo into a checkpoint leaves its browser move undoable', async ({ page }) => {
     const { RmDocument } = await import('../packages/rm-format/src/index')
@@ -206,7 +296,7 @@ test('packing the accepted photo into a checkpoint leaves its browser move undoa
 
 test('flushing a different photo keeps Undo behind a deferred tablet change', async ({ page }) => {
     const { RmDocument, bytesToUuidLE } = await import('../packages/rm-format/src/index')
-    const { doc, sheet, photos, token } = await openNativeImage(page, undefined, 3)
+    const { doc, sheet, photos, token } = await openNativeImage(page, { count: 3 })
     const [moved, selected, witness] = photos as [string, string, string]
     const path = `/api/documents/${doc}/pages/${sheet}/rm`
     const canvas = () => page.evaluate(() => {
@@ -310,14 +400,14 @@ for (const status of ['settled', 'in flight'] as const) {
         const gate = new Promise<void>(resolve => { releaseRequest = resolve })
         let requestStarted = false
         try {
-            const { doc, sheet, asset, token } = await openNativeImage(page, async original => {
+            const { doc, sheet, asset, token } = await openNativeImage(page, { beforeOpen: async original => {
                 if (status !== 'in flight') return
                 await page.route(`**/assets/${original}.png`, async route => {
                     requestStarted = true
                     await gate
                     await route.fulfill({ body: originalBytes, contentType: 'image/png' })
                 })
-            })
+            } })
             const images = (tab = page) => tab.evaluate(() => {
                 const editor = (window as unknown as { __weftEditor?: Editor }).__weftEditor
                 return editor?.getCurrentPageShapesSorted().flatMap(shape => {
@@ -453,7 +543,7 @@ for (const rename of [false, true]) {
 
 for (const kind of ['group', 'frame'] as const) {
     test(`reparenting tablet ink and a photo into a ${kind} preserves their bytes`, async ({ page }) => {
-        const { doc, sheet } = await openNativeImage(page, undefined, 1, true)
+        const { doc, sheet } = await openNativeImage(page, { withInk: true })
         const group = 'shape:pose-preserving-reparent' as const
         const api = `/api/documents/${doc}/pages/${sheet}`
 
