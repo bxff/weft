@@ -641,14 +641,14 @@ export class OfflineSession {
      *  primary or not — the key is per-author, so there is no contention).
      *  An empty queue DELETES the key: orphan scans and the replica sweep
      *  then see a clean page. */
-    private async persistPending(): Promise<void> {
-        if (this.pendingOps.length === 0) {
+    private async persistPending(ops = this.pendingOps): Promise<void> {
+        if (ops.length === 0) {
             await this.storage.delete(this.pendingKey())
             return
         }
         await this.storage.set(
             this.pendingKey(),
-            encodePending(this.pendingOps, this.publication, this.pendingRelayAuthority),
+            encodePending(ops, this.publication, this.pendingRelayAuthority),
         )
     }
 
@@ -1399,14 +1399,17 @@ export class OfflineSession {
             // The watchdog may have replaced this run during the relay call
             // or while this acknowledgement waited for a queue transfer.
             if (gen !== this.generation || this.disposed) return
+            const remaining = this.pendingOps.slice(ops.length)
+            // With no accepted deltas the snapshot is still wholly pending.
+            // Keep the live queue retryable if the local write fails.
+            if (blobs.length === 0) await this.persistPending(remaining)
             this.baseDoc = doc
             this.overlay = overlay
-            this.pendingOps = this.pendingOps.slice(ops.length)
+            this.pendingOps = remaining
             this.pendingVersion++
             this.overlayVersion++
             committed = true
-            // Drop acknowledged ops durably before publishing the snapshot.
-            await this.persistPending()
+            if (blobs.length > 0) await this.persistPending()
         })
         if (!committed) return
         await this.persist(gen)

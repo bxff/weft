@@ -8,6 +8,7 @@
 import {
   BelowFloorError,
   CheckpointUnavailableError,
+  UnsupportedEraseFold,
   SharedTabletBaseUnavailable,
   SharedTabletInkConflict,
   CloudStore,
@@ -549,6 +550,19 @@ export function startCloud(
   ): Response | null =>
     uploadGuard(uid, doc) ??
     (overQuota(uid, cls, incoming) ? quotaError(uid, cls) : null);
+  const respondToAdmission = <T>(write: () => T): T | Response => {
+    try { return write(); }
+    catch (error) {
+      if (error instanceof Response) return error;
+      throw error;
+    }
+  };
+  const checkRetainedCheckpointQuota = (user: string) => (before: number, after: number) => {
+    const limit = quotaFor(user, "created");
+    if (limit > 0 && after > before && after > limit) throw quotaError(user, "created", before);
+  };
+  const withCheckpointEraseQuota = <T>(user: string, doc: string, page: string, write: () => T): T | Response =>
+    respondToAdmission(() => store.publishWithCheckpointEraseQuota(user, doc, page, write, checkRetainedCheckpointQuota(user)));
   const overHeader = (req: Request, cap: number) =>
     Number(req.headers.get("content-length") ?? 0) > cap;
 
@@ -1624,7 +1638,7 @@ export function startCloud(
           string,
           string,
         ];
-        return json({ files: store.listAssets(user, doc, page) });
+        return json(store.assetCatalogue(user, doc, page));
       }
 
       // New browsers never upload to the legacy writable route. An old
@@ -1655,6 +1669,32 @@ export function startCloud(
           emit(user, { type: "page.asset.changed", doc, page, file });
         }
         return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+      }
+
+      const conditionalAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)\/replace$/.exec(path);
+      if (conditionalAsset && req.method === "PUT") {
+        const { doc, page } = pageParams(conditionalAsset);
+        const file = conditionalAsset[3]!;
+        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+          return json({ error: "bad asset filename" }, 400);
+        }
+        if (auth.via !== "device") return json({ error: "Device session required" }, 403);
+        const ifMatch = req.headers.get("if-match");
+        const ifNoneMatch = req.headers.get("if-none-match");
+        const predecessor = ifMatch === null ? undefined : /^"([a-f0-9]{64})"$/.exec(ifMatch)?.[1];
+        if (!(predecessor && ifNoneMatch === null) && !(ifMatch === null && ifNoneMatch === "*")) {
+          return json({ error: "invalid asset predecessor condition" }, 400);
+        }
+        const denied = excludedUpload(user, doc);
+        if (denied) return denied;
+        const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
+        if ("error" in body) return body.error;
+        const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, predecessor ?? null,
+          growth => storageGuard(user, growth, doc));
+        if (saved.kind === "blocked") return saved.response;
+        if (saved.kind === "stale") return json({ error: "asset predecessor changed", reason: "asset-predecessor" }, 412);
+        if (saved.changed) emit(user, { type: "page.asset.changed", doc, page, file });
+        return json({ ok: true }, 200, { etag: quoteEtag(saved.digest) });
       }
 
       const assetMatch =
@@ -1929,16 +1969,20 @@ export function startCloud(
               ops.push(new Uint8Array(bytes));
             }
             const author = typeof payload!.author === "string" ? payload!.author : null;
+            const receiptStorage = guarded ? saveReceiptBytes(user, doc, page) : 0;
             store.seedSnapshotFromBlob(user, doc, page);
             {
               const g = storageGuard(
                 user,
-                ops.reduce((n, o) => n + o.length, guarded ? saveReceiptBytes(user, doc, page) : 0),
+                ops.reduce((n, o) => n + o.length, receiptStorage),
                 doc,
               );
               if (g) return g;
             }
-            const range = store.appendOps(user, doc, page, ops, author);
+            const range = store.appendBrowserOps(user, doc, page, ops, author, () => {
+              const guard = storageGuard(user, receiptStorage, doc);
+              if (guard) throw guard;
+            });
             if (ops.length > 0) {
               // record a change row so the codec-dumb daemon pulls these
               // ops down to the tablet (it GETs /rm = reconstructed).
@@ -1969,7 +2013,7 @@ export function startCloud(
               throw error;
             }
           } else {
-            const result = store.publishPage(user, doc, page, append);
+            const result = respondToAdmission(() => store.publishPage(user, doc, page, append));
             if (result instanceof Response) return result;
             range = result;
           }
@@ -2041,14 +2085,15 @@ export function startCloud(
           }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
-          const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
-            expectedAuthority === snapshotAuthority,
-            () => storageGuard(user, body.bytes.length));
-          if ("rejected" in saved) {
+          const saved = withCheckpointEraseQuota(user, doc, page, () =>
+            store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+              expectedAuthority === snapshotAuthority, () => storageGuard(user, body.bytes.length)));
+          if (saved instanceof Response || "rejected" in saved) {
             // This gate is only reachable after exact receipt lookup and
             // the same-authority, unpruned predecessor checks.
-            saved.rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
-            return saved.rejected;
+            const rejected = saved instanceof Response ? saved : saved.rejected;
+            rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
+            return rejected;
           }
           if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
           if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
@@ -2083,7 +2128,7 @@ export function startCloud(
           }
           const body = await readBytes(req, isBatch ? 2 * MAX_RM : MAX_RM, touchDevice);
           if ("error" in body) return body.error;
-          let batch;
+          let batch: ReturnType<typeof decodeSnapshotBatch> | undefined;
           if (isBatch) {
             try {
               batch = decodeSnapshotBatch(body.bytes);
@@ -2096,14 +2141,16 @@ export function startCloud(
               body.bytes.length - batch.snapshot.length > MAX_RM
             ) return json({ error: "snapshot batch too large" }, 413);
           }
-          const result = store.publishSnapshot(
+          const result = respondToAdmission(() => store.publishSnapshot(
             user, doc, page, body.bytes, publication,
             () => storageGuard(user, body.bytes.length + (publication ? saveReceiptBytes(user, doc, page) : 0), doc),
             batch, req.method === "PUT" ? req.headers.get("x-base-revision") ?? "" : "",
-          );
+            checkRetainedCheckpointQuota(user),
+          ));
           const receiptHeaders = publication ? {
             "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
           } : {};
+          if (result instanceof Response) return result;
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
@@ -2268,7 +2315,7 @@ export function startCloud(
           toSeq?: unknown;
           toSnapshot?: unknown;
         };
-        const result = store.publishPage(user, doc, page, () => {
+        const result = withCheckpointEraseQuota(user, doc, page, () => {
           store.seedSnapshotFromBlob(user, doc, page);
           // Restore to a stored CHECKPOINT by its snapshot seq. Op seqs cannot
           // address tablet-authored history (every daemon push folds a snapshot
@@ -2405,19 +2452,24 @@ export function startCloud(
           if (req.method === "PUT") {
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
-            let proof: { head: string; baseSha256: string } | undefined;
+            const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
+            let proof: { head: string; baseSha256: string; deviceDigest: string } | undefined;
             if (uploadBranch) {
-              if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
+              if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
               const head = /^"(ops:\d+\+\d+)"$/.exec(req.headers.get("if-match") ?? "")?.[1];
               const baseSha256 = req.headers.get("x-weft-native-base-sha256") ?? "";
               if (!head || !/^[0-9a-f]{64}$/.test(baseSha256) ||
                   !/^(ops:\d+\+\d+|[0-9a-f]{64})$/.test(base)) {
                 return json({ error: "Invalid native branch proof" }, 400);
               }
-              proof = { head, baseSha256 };
+              proof = { head, baseSha256, deviceDigest: new Bun.CryptoHasher("sha256").update(branchToken).digest("hex") };
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
+            // A staged upload can spend time reading its body after authentication.
+            if (branchToken && store.userForDeviceToken(branchToken) !== user) {
+              return json({ error: "unauthorized" }, 401);
+            }
             const sharedTablet = auth.via === "device" &&
               (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
             // First upload (nothing to merge) is still a blob. The first
@@ -2426,7 +2478,7 @@ export function startCloud(
             // they were.
             if (store.isOpModePage(user, doc, page) ||
                 (sharedTablet && store.hasLegacyPage(user, doc, page))) {
-              const guard = uploadGuard(user, doc);
+              const guard = proof ? excludedUpload(user, doc) : uploadGuard(user, doc);
               if (guard) return guard;
               const limit = quotaFor(user, "created");
               let result;
@@ -2437,7 +2489,10 @@ export function startCloud(
                   }
                 };
                 result = proof
-                  ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, checkStorage)
+                  ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, () => {
+                      const capacity = atCapacity(user);
+                      if (capacity) throw capacity;
+                    }, checkStorage)
                   : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
@@ -2476,9 +2531,8 @@ export function startCloud(
               // merged: the stored state holds content the tablet's bytes
               // lack (server-side union of concurrent web edits) — the
               // daemon pulls right back so the tablet converges now.
-              if (uploadBranch) {
-                const branchSha256 = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
-                return json({ revision: result.revision, merged: result.merged, branchSha256 });
+              if ("branchSha256" in result) {
+                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256 });
               }
               return json({ revision: result.revision, merged: result.merged });
             }
@@ -2549,6 +2603,9 @@ export function startCloud(
       if (err instanceof CheckpointUnavailableError) {
         console.error("weft-cloud: checkpoint unavailable", err.cause);
         return json({ error: "required checkpoint is unavailable; try again after it is restored" }, 503);
+      }
+      if (err instanceof UnsupportedEraseFold) {
+        return json({ error: "unresolved-checkpoint-fold" }, 422);
       }
       if (err instanceof NativeBranchConflict) {
         return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);
