@@ -124,19 +124,44 @@ test('a browser retires an accepted native snapshot after the relay pauses new g
         expect(relay.store.reconstructDevicePage(USER, DOC, PAGE)).toEqual(revision)
         expect(relay.store.changesSince(USER, 0)).toEqual(changes)
 
-        await editor.apply([{ type: 'create-layer', label: 'Held while paused' }])
-        await editor.reconcile()
-        expect(resumed).toHaveLength(mismatchedAttempts + 1)
-        expect(editor.pendingCount).toBe(1)
-        expect(await storage.get(pendingKey)).not.toBeNull()
-        expect(relay.store.reconstructDevicePage(USER, DOC, PAGE)).toEqual(revision)
-
         const legacy = RmDocument.parse(revision.bytes)
         legacy.createLayer('Legacy writer while paused', { authorUuid: AUTHOR })
         expect(await source.putSnapshot(DOC, PAGE, encodeSnapshot(legacy.serialize(), { shapes: [] })))
             .toMatchObject({ seq: expect.any(Number) })
-        expect(RmDocument.parse(relay.store.reconstructDevicePage(USER, DOC, PAGE).bytes).blocks)
-            .toContainEqual(expect.objectContaining({ type: 'treeNode', label: expect.objectContaining({ value: 'Legacy writer while paused' }) }))
+        const later = relay.store.reconstructDevicePage(USER, DOC, PAGE)
+        const ordinaryLayer = expect.objectContaining({
+            type: 'treeNode', label: expect.objectContaining({ value: 'Legacy writer while paused' }),
+        })
+        expect(RmDocument.parse(later.bytes).blocks).toContainEqual(ordinaryLayer)
+        await editor.reconcile()
+        expect(editor.document.blocks).toContainEqual(ordinaryLayer)
+        expect(editor.pendingCount).toBe(0)
+
+        const startedTail = Promise.withResolvers<void>()
+        const resumeTail = Promise.withResolvers<void>()
+        const readTail = source.opsSince.bind(source)
+        source.opsSince = async (...args) => {
+            startedTail.resolve()
+            await resumeTail.promise
+            return readTail(...args)
+        }
+        const refreshing = editor.reconcile()
+        try {
+            await startedTail.promise
+            // A clean read can start before a new local edit reaches the queue.
+            await editor.apply([{ type: 'create-layer', label: 'Held while paused' }])
+        } finally {
+            resumeTail.resolve()
+            source.opsSince = readTail
+        }
+        await refreshing
+        await editor.reconcile()
+        expect(resumed).toHaveLength(mismatchedAttempts + 1)
+        expect(editor.pendingCount).toBe(1)
+        const held = await storage.get(pendingKey)
+        expect(held).not.toBeNull()
+        expect(JSON.parse(new TextDecoder().decode(held!))).not.toHaveProperty('publication')
+        expect(relay.store.reconstructDevicePage(USER, DOC, PAGE)).toEqual(later)
     } finally {
         editor?.dispose()
         source.close()

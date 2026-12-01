@@ -175,6 +175,7 @@ export class OfflineSession {
     private pendingOps: LocalOp[] = []
     private publication: BrowserPublication | undefined
     private checkpointRelayAuthority: string | null = null
+    private admittingRelayAuthority: string | null = null
     private pendingRelayAuthority: string | null | undefined
     private confirmedPrefix = 0
     private readonly parkedRepairs = new Set<string>()
@@ -1236,7 +1237,8 @@ export class OfflineSession {
         await this.writePending(async () => {
             if (this.disposed || gen !== this.generation || !this.pendingOps.length || this.publication) return
             const relayEpoch = this.checkpointRelayAuthority
-            if (this.tracksRelayAuthority && (!relayEpoch || this.pendingRelayAuthority !== relayEpoch)) {
+            if (this.tracksRelayAuthority && (!relayEpoch || this.pendingRelayAuthority !== relayEpoch ||
+                this.admittingRelayAuthority !== relayEpoch)) {
                 throw this.heldForRelayAuthority()
             }
             if (this.pendingOps.some(op => op.type === 'edit-root-text' && !op.textIntentId && (
@@ -1497,18 +1499,21 @@ export class OfflineSession {
         let legacyPhotoTail = false
         let tailScope: string | undefined
         let observed: string | null | undefined
+        let admittingAuthority: string | null = null
         const expectedAuthority = receiptFold?.authority
         const trackGuardedAuthority = this.tracksRelayAuthority || expectedAuthority !== undefined
         const observeSnapshot = (stamp: string | undefined, scope?: string, guardedSave?: boolean) => {
             snapshotAuthority = stamp
             snapshotScope = scope
             if (!trackGuardedAuthority) return
-            // Paused relays can confirm a previously accepted receipt. The
-            // receipt's authority still has to match the snapshot and tail.
-            const authority = guardedSave || expectedAuthority !== undefined ? stamp ?? null : null
+            // A paused relay can prove a receipt or keep a clean, already
+            // confirmed checkpoint current. Neither path enables fresh writes.
+            const sameCleanCheckpoint = !this.pendingOps.length && stamp === this.checkpointRelayAuthority
+            const authority = guardedSave || expectedAuthority !== undefined || sameCleanCheckpoint ? stamp ?? null : null
             if ((expectedAuthority !== undefined && authority !== expectedAuthority) ||
                 (observed !== undefined && observed !== authority)) throw this.heldForRelayAuthority()
             observed = authority
+            admittingAuthority = guardedSave ? authority : null
         }
         const observeTail = (stamp: string | undefined, scope?: string, legacyWithoutAuthority = false) => {
             tailAuthority = stamp
@@ -1742,6 +1747,7 @@ export class OfflineSession {
         const photoMetadataChanged = !guardedView &&
             (oldImageAuthority?.scope !== this.cachedImageAuthority?.scope ||
                 oldImageAuthority?.authority !== this.cachedImageAuthority?.authority)
+        this.admittingRelayAuthority = admittingAuthority
         receiptFold?.complete?.()
         let repaintNeeded = false
         const observeConfirmed = (callback: () => void) => {
