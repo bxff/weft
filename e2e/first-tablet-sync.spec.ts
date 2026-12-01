@@ -16,7 +16,7 @@ test('install, tablet contact, empty list, and arriving notebook are distinct', 
     const pairing = page.waitForResponse((r) => r.url().endsWith('/api/pair'))
     await page.getByRole('button', { name: 'Generate my token' }).click()
     const { token } = await (await pairing).json()
-    await expect(page.getByText('Command ready, not yet installed.')).toBeVisible()
+    await expect(page.getByText('Command ready.', { exact: false })).toBeVisible()
 
     await page.getByRole('link', { name: 'Check your library' }).click()
     await expect(page.getByRole('heading', { name: 'Waiting for your tablet' })).toBeVisible()
@@ -65,13 +65,16 @@ test('old relay shows neutral copy instead of asking users to set up again', asy
     await expect(page.getByRole('heading', { name: 'Set up your tablet to sync' })).toHaveCount(0)
 })
 
-test('capacity refusals explain why no setup command was generated', async ({ page }) => {
-    await page.route('**/api/pair', (route) => route.fulfill({ status: 503, json: { reason: 'capacity' } }))
-    await page.goto('/install')
-    await page.getByRole('button', { name: 'Generate my token' }).click()
-    await expect(page.getByText('This Weft server is at capacity.', { exact: false })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Copy' })).toBeDisabled()
-})
+for (const status of [503, 507]) {
+    test(`capacity refusal ${status} stops setup before reset`, async ({ page }) => {
+        await page.route('**/api/pair', (route) => route.fulfill({ status, json: { reason: 'capacity' } }))
+        await page.goto('/install')
+        await page.getByRole('button', { name: 'Generate my token' }).click()
+        await expect(page.getByRole('alert')).toContainText('This Weft server is at capacity.')
+        await expect(page.getByRole('button', { name: 'Copy' })).toBeDisabled()
+        await expect(page.getByText('Command ready.', { exact: false })).toHaveCount(0)
+    })
+}
 
 test('a malformed successful response leaves tablet setup unprepared and can be retried', async ({ page }) => {
     await page.route('**/api/pair', route => route.fulfill({ json: { token: {} } }), { times: 1 })

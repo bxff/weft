@@ -4,7 +4,7 @@
 </script>
 
 <section class="my-4" aria-labelledby="backup-heading">
-    <h2 id="backup-heading" style="color: var(--gray-f)">1. Back up your notebooks over USB.</h2>
+    <h2 id="backup-heading" style="color: var(--gray-f)">2. Back up your notebooks over USB.</h2>
     <p class="my-2">
         Enabling Developer Mode on Paper Pro <strong>factory-resets the tablet</strong>.
         Anything you haven’t backed up can be lost.

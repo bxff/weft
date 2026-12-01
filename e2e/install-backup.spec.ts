@@ -1,16 +1,18 @@
 import { expect, test } from '@playwright/test'
 
-test('stock USB backup is recommended, with no reset directions until acknowledged', async ({ page }) => {
+test('reset directions require both a prepared command and a backup acknowledgement', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('weft-dev-user', 'backup-flow-fixture'))
+    await page.route('**/api/pair', route => route.fulfill({ json: { token: 'chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } }))
     const deviceRequests: string[] = []
     await page.route('http://10.11.99.1/**', route => {
         deviceRequests.push(route.request().url())
         return route.abort()
     })
     await page.goto('/install')
-    const backup = page.getByRole('region', { name: '1. Back up your notebooks over USB.' })
+    const backup = page.getByRole('region', { name: '2. Back up your notebooks over USB.' })
     const yes = backup.getByRole('radio', { name: 'Yes (recommended)' })
     const no = backup.getByRole('radio', { name: 'No', exact: true })
-    const reset = page.getByText('2. Enable Developer Mode on Paper Pro.')
+    const reset = page.getByText('3. Enable Developer Mode on Paper Pro.')
     const verified = backup.getByRole('checkbox', { name: 'I’ve reviewed the backup coverage and protected the files I need.' })
     const skipped = backup.getByRole('checkbox', { name: 'I have a backup I can restore, or my tablet is empty.' })
 
@@ -35,6 +37,8 @@ test('stock USB backup is recommended, with no reset directions until acknowledg
     )
 
     await verified.check()
+    await expect(reset).toHaveCount(0)
+    await page.getByRole('button', { name: 'Generate my token' }).click()
     await expect(reset).toBeVisible()
     await no.check()
     await expect(skipped).not.toBeChecked()
@@ -56,12 +60,12 @@ test('stock USB backup is recommended, with no reset directions until acknowledg
 
 test('a pairing token is available before acknowledging the backup', async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem('weft-dev-user', 'backup-flow-fixture'))
-    await page.route('**/api/pair', route => route.fulfill({ json: { token: 'fake-setup-token' } }))
+    await page.route('**/api/pair', route => route.fulfill({ json: { token: 'chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } }))
 
     await page.goto('/install')
-    const reset = page.getByText('2. Enable Developer Mode on Paper Pro.')
+    const reset = page.getByText('3. Enable Developer Mode on Paper Pro.')
     await expect(reset).toHaveCount(0)
     await page.getByRole('button', { name: 'Generate my token' }).click()
-    await expect(page.locator('.installer-cmd')).toContainText('fake-setup-token')
+    await expect(page.locator('.installer-cmd')).toContainText('chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
     await expect(reset).toHaveCount(0)
 })

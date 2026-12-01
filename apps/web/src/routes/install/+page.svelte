@@ -109,8 +109,8 @@
         <p class="my-4">
             This installs the weft sync agent on your tablet so its notebooks sync to your
             weft account. The app itself runs here on the website, from anywhere; nothing is
-            hosted on the tablet. You can get the install command at any time; back up your
-            notebooks before enabling Developer Mode.
+            hosted on the tablet. <span style="color: var(--gray-b)">Sign in first</span>, then
+            run the one-liner below over USB.
         </p>
 
         <p class="my-4">
@@ -123,26 +123,92 @@
             the device under Settings &rsaquo; Help &rsaquo; Copyrights and licenses.
         </p>
 
+        <p class="my-4">
+            <span style="color: var(--gray-f)">1. Get ready on your computer.</span>
+            Check that <code class="wf-icode">bunx --version</code> and <code class="wf-icode">ssh -V</code>
+            work in your terminal. You'll need <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
+            and the OpenSSH client. Sign in and generate your setup command before changing anything on the tablet.
+        </p>
+
+        <p class="my-2 text-[13px]" style="color: var(--gray-7)">
+            Syncing to <span style="color: var(--gray-b)">{server || 'no server set'}</span>.
+            Self-hosting? Point at your own server in
+            <a href="/settings" class="wf-link">Settings → Server</a>.
+            {#if !hostedPairing}
+                See the <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md#install-the-tablet" class="wf-link">self-hosted tablet instructions</a>
+                if your relay does not serve a tablet binary.
+            {/if}
+        </p>
+
+        <p class="my-4">
+            If you connect to hosted Weft, the tablet sends synced notebooks and related files
+            to the weft.page relay. Hosted sync is not end-to-end encrypted.
+            Read the <a href="/privacy" class="wf-link">Privacy Notice</a> before connecting.
+        </p>
+
+        {#if !ready}
+            <p class="my-2 text-[13px] text-gray-7">Checking whether you're signed in…</p>
+        {:else if !token && !userLabel && clerkEnabled()}
+            <div class="my-3 flex items-center gap-3">
+                <button type="button" class="wf-cta" onclick={() => void signIn('/install')}>Sign in or sign up</button>
+                <span class="text-[13px]" style="color: var(--gray-7)">
+                    to prepare your setup command.
+                </span>
+            </div>
+        {:else if !token && !userLabel}
+            <div class="my-3 flex items-center gap-3">
+                <a href="/login?next=/install" class="wf-cta">Log in</a>
+                <span class="text-[13px]" style="color: var(--gray-7)">
+                    to your self-hosted server to prepare your setup command.
+                </span>
+            </div>
+        {:else if !token}
+            {#if hostedPairing}
+                <div class="my-3">
+                    <input id="accept-hosted-terms" type="checkbox" bind:checked={acceptTerms} />
+                    <label for="accept-hosted-terms">I agree to the Hosted Terms.</label>
+                    <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a>
+                    ·
+                    <a href="/privacy" class="wf-link">Privacy Notice</a>
+                </div>
+            {/if}
+            <div class="my-3 flex items-center gap-3">
+                <button type="button" class="wf-cta disabled:opacity-50" onclick={generate} disabled={minting || (hostedPairing && !acceptTerms)} data-testid="generate-setup">
+                    {minting ? 'Generating…' : 'Generate my token'}
+                </button>
+                <span class="text-[13px]" style="color: var(--gray-7)">
+                    prepares the command for your account.
+                </span>
+            </div>
+            {#if mintError}<p role="alert" class="my-2 text-[13px]" style="color: var(--red)">{mintError}</p>{/if}
+        {:else}
+            <p class="my-2 text-[12px]" style="color: var(--gray-6)">
+                Command ready. Back up your notebooks before enabling Developer Mode on Paper Pro.
+            </p>
+        {/if}
+
         <TabletBackup bind:acknowledged={backupConfirmed} />
 
-        {#if backupConfirmed}
+        {#if token && backupConfirmed}
             <p class="my-4">
-                <span style="color: var(--gray-f)">2. Enable Developer Mode on Paper Pro.</span>
+                <span style="color: var(--gray-f)">3. Enable Developer Mode on Paper Pro.</span>
                 Open <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
                 and turn on Developer Mode. <span style="color: var(--red)">This factory-resets the device.</span>
                 <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
             </p>
+        {:else if backupConfirmed}
+            <p class="my-4">Generate the setup command above to see the Developer Mode steps.</p>
         {/if}
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">3. Get the SSH password.</span>
+            <span style="color: var(--gray-f)">4. Get the SSH password.</span>
             On Paper Pro, once developer mode is on, open
             <span style="color: var(--gray-b)">Settings › General › Help › About › Copyrights and Licenses</span>
             and find the SSH username and password under “General Information.”
         </p>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">4. Connect it to this computer.</span>
+            <span style="color: var(--gray-f)">5. Connect it to this computer.</span>
             Start with USB (<code class="wf-icode">10.11.99.1</code>). Only use the tablet's
             Wi-Fi IP if SSH over Wi-Fi is already enabled. It is off by default on Paper Pro.
         </p>
@@ -161,7 +227,7 @@
         </label>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">5. Options.</span>
+            <span style="color: var(--gray-f)">Options.</span>
             Sensible defaults; adjust only if you need to.
         </p>
         <div class="my-4 flex flex-col gap-3 text-[14px]">
@@ -187,25 +253,9 @@
 
         <p class="my-4">
             <span style="color: var(--gray-f)">6. Run the installer.</span>
-            This generates one command (with the server and your account baked in) that
-            installs the daemon and connects the tablet to your weft account. Run it in a
-            terminal; you'll be asked for the SSH password once.
-        </p>
-
-        <p class="my-2 text-[13px]" style="color: var(--gray-7)">
-            Syncing to <span style="color: var(--gray-b)">{server || 'no server set'}</span>.
-            Self-hosting? Point at your own server in
-            <a href="/settings" class="wf-link">Settings → Server</a>.
-            {#if !hostedPairing}
-                See the <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md#install-the-tablet" class="wf-link">self-hosted tablet instructions</a>
-                if your relay does not serve a tablet binary.
-            {/if}
-        </p>
-
-        <p class="my-4">
-            If you connect to hosted Weft, the tablet sends synced notebooks and related files
-            to the weft.page relay. Hosted sync is not end-to-end encrypted.
-            Read the <a href="/privacy" class="wf-link">Privacy Notice</a> before connecting.
+            After restoring and checking your documents, connect the tablet by USB and run the command in your terminal.
+            You'll be asked for the tablet's SSH password. Keep the command private: it contains
+            the tablet's sync credential.
         </p>
 
         <!-- The command is always visible; signing in just fills the <TOKEN>. -->
@@ -215,48 +265,6 @@
                 {copied ? 'Copied!' : 'Copy'}
             </button>
         </div>
-
-        {#if !ready}
-            <p class="my-2 text-[13px] text-gray-7">Checking whether you're signed in…</p>
-        {:else if !token && !userLabel && clerkEnabled()}
-            <div class="my-3 flex items-center gap-3">
-                <button type="button" class="wf-cta" onclick={() => void signIn()}>Sign in or sign up</button>
-                <span class="text-[13px]" style="color: var(--gray-7)">
-                    to fill in <code class="wf-icode">&lt;TOKEN&gt;</code> with your account token.
-                </span>
-            </div>
-        {:else if !token && !userLabel}
-            <div class="my-3 flex items-center gap-3">
-                <a href="/login" class="wf-cta">Log in</a>
-                <span class="text-[13px]" style="color: var(--gray-7)">
-                    to your self-hosted server to fill in <code class="wf-icode">&lt;TOKEN&gt;</code>.
-                </span>
-            </div>
-        {:else if !token}
-            {#if hostedPairing}
-                <div class="my-3">
-                    <input id="accept-hosted-terms" type="checkbox" bind:checked={acceptTerms} />
-                    <label for="accept-hosted-terms">I agree to the Hosted Terms.</label>
-                    <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a>
-                    ·
-                    <a href="/privacy" class="wf-link">Privacy Notice</a>
-                </div>
-            {/if}
-            <div class="my-3 flex items-center gap-3">
-                <button type="button" class="wf-cta disabled:opacity-50" onclick={generate} disabled={minting || (hostedPairing && !acceptTerms)} data-testid="generate-setup">
-                    {minting ? 'Generating…' : 'Generate my token'}
-                </button>
-                <span class="text-[13px]" style="color: var(--gray-7)">
-                    fills in <code class="wf-icode">&lt;TOKEN&gt;</code> above.
-                    {#if mintError}<span style="color: var(--red)"> {mintError}</span>{/if}
-                </span>
-            </div>
-        {:else}
-            <p class="my-2 text-[12px]" style="color: var(--gray-6)">
-                Command ready, not yet installed. Run it in your terminal. Keep the command
-                private: it contains the tablet's sync credential.
-            </p>
-        {/if}
 
         <p class="my-4">
             <span style="color: var(--gray-f)">7. Check your first sync.</span>
