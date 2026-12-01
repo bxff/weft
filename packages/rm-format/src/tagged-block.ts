@@ -235,17 +235,25 @@ export class TaggedBlockReader {
     }
 
     /** String subblock optionally followed by an int format code. */
-    readStringWithFormat(index: number): [string, number | null] {
+    readStringWithFormat(index: number): [string, number | null, Uint8Array?] {
         this.beginSubblock(index)
+        const start = this.data.tell()
         const length = this.data.readVaruint()
         const isAscii = this.data.readBool()
         if (!isAscii) throw new Error('expected is_ascii flag')
-        const str = new TextDecoder('utf-8').decode(this.data.readBytes(length))
+        const bytes = this.data.readBytes(length)
+        const str = new TextDecoder('utf-8').decode(bytes)
         let fmt: number | null = null
         if (this.data.checkTag(2, TagType.Byte4)) fmt = this.readInt(2)
         const extra = this.endSubblock()
         if (extra.length > 0) throw new BlockOverflowError('string subblock leftover')
-        return [str, fmt]
+        // TextDecoder strips the leading UTF-8 marker. The format-code
+        // writer emits an empty string even if the native value had text.
+        const hasBom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+        if (!hasBom && (fmt === null || length === 0)) return [str, fmt]
+        const end = this.data.tell()
+        this.data.seek(start)
+        return [str, fmt, this.data.readBytes(end - start)]
     }
 
     readIntPair(index: number): [number, number] {

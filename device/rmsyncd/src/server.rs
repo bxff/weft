@@ -3,7 +3,6 @@
 
 use axum::{extract::State, routing::get, Json, Router};
 use serde_json::json;
-use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use crate::store::{Store};
@@ -11,7 +10,7 @@ use crate::store::{Store};
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
-    pub dbus: Option<Arc<zbus::Connection>>,
+    pub dbus: Option<crate::dbus::Bus>,
     /// Page-change events from the watcher; consumed by the cloud sync loop.
     pub events: broadcast::Sender<String>,
     pub firmware: String,

@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { applyOps } from '../src/apply-ops'
+import { applyOps, type ImageMoveOp } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
 import {
     RmDocument,
@@ -93,6 +93,41 @@ describe('move-image', () => {
         applyOps(a, { shapes: [] }, ops, { authorUuid: AUTHOR })
         applyOps(b, { shapes: [] }, ops, { authorUuid: AUTHOR })
         expect(a.serialize()).toEqual(b.serialize()) // deterministic
+    })
+
+    test('records exact replacements for two placements of the same asset and geometry', () => {
+        const { doc, itemRef: first } = imageDoc()
+        const source = doc.blocks.find(block => block.type === 'sceneImageItem') as SceneImageItemBlock
+        const copy = doc.appendImage(source.image!, { authorUuid: AUTHOR, parentId: source.parentId })
+        const second = new RefResolver(doc).toRef(copy.itemId)!
+        const ops: ImageMoveOp[] = [second, first].map(item => ({
+            type: 'move-image', item, vertices: source.image!.vertices,
+        }))
+
+        const { complete, imageMoves } = applyOps(doc, { shapes: [] }, ops, { authorUuid: AUTHOR })
+        const resolver = new RefResolver(doc)
+        const live = doc.blocks.flatMap(block => block.type === 'sceneImageItem' && !block.deletedLength
+            ? [resolver.toRef(block.itemId)] : [])
+        expect(complete).toBe(false)
+        expect(live).toHaveLength(2)
+        expect(live.map(ref => ref?.clock)).not.toContain(first.clock)
+        expect(live.map(ref => ref?.clock)).not.toContain(second.clock)
+        expect(ops.map(op => imageMoves?.get(op))).toEqual(live)
+        expect(imageMoves?.get(ops[0]!)).not.toEqual(imageMoves?.get(ops[1]!))
+    })
+
+    test('leaves ambiguous native item references alone', () => {
+        const { doc, itemRef } = imageDoc()
+        const source = doc.blocks.find(block => block.type === 'sceneImageItem') as SceneImageItemBlock
+        doc.blocks.push({ ...source })
+        const vertices = [...source.image!.vertices]
+        const before = doc.serialize()
+        const { complete, imageMoves } = applyOps(doc, { shapes: [] }, [{ type: 'move-image', item: itemRef, vertices }], {
+            authorUuid: AUTHOR,
+        })
+        expect(complete).toBe(false)
+        expect(imageMoves).toBeUndefined()
+        expect(doc.serialize()).toEqual(before)
     })
 
     test('unknown ref is a no-op (item erased remotely before our move landed)', () => {
