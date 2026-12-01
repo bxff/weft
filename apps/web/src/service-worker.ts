@@ -7,12 +7,15 @@ const cacheName = cachePrefix + version
 const shell = `${base}/app/shell/shell.html`
 const cleanShell = `${base}/app/shell/shell`
 const environment = `${base}/_app/env.js`
+const offlineEnvironmentQuery = `?weft-offline=${encodeURIComponent(version)}`
+const manifestPath = `${base}/_app/offline-notebook.json`
+const entryPaths = ['start', 'app'].map(name => build.find(path => path.startsWith(`${base}/_app/immutable/entry/${name}.`)))
 const immutable = new Set(build.filter((path) => path.startsWith(`${base}/_app/immutable/`)))
 const fonts = files.filter((path) => path.startsWith(`${base}/fonts/`) && /\.(?:[ot]tf|woff2?)$/.test(path))
 const publicAssets = new Set([environment, ...immutable, ...fonts])
 
-async function fetchPublicFile(path: string, alreadyRequested = false): Promise<Response> {
-    const cache = alreadyRequested || immutable.has(path) ? 'force-cache'
+async function fetchPublicFile(path: string, alreadyRequested = false, refresh = false): Promise<Response> {
+    const cache = refresh ? 'reload' : alreadyRequested || immutable.has(path) ? 'force-cache'
         : path === shell || path === environment ? 'reload' : 'default'
     const options: RequestInit = { credentials: 'omit', redirect: 'error', cache }
     let response: Response
@@ -36,20 +39,70 @@ async function fetchPublicFile(path: string, alreadyRequested = false): Promise<
     return response
 }
 
+async function notebookManifest(): Promise<{ assets: string[]; stableHashes: Record<string, string> }> {
+    const response = await fetch(manifestPath, { credentials: 'omit', redirect: 'error', cache: 'reload' })
+    if (!response.ok) throw new Error('Missing offline notebook manifest')
+    const manifest = await response.json() as {
+        version?: unknown
+        assets?: unknown
+        stableHashes?: Record<string, string>
+    }
+    const { assets, stableHashes } = manifest
+    if (manifest.version !== version || !Array.isArray(assets) ||
+        !entryPaths.every(path => !!path && assets.includes(path)) ||
+        !assets.every((path): path is string => typeof path === 'string' && path !== environment && publicAssets.has(path)) ||
+        ![environment, ...assets.filter(path => !immutable.has(path))]
+            .every(path => /^[a-f0-9]{64}$/.test(stableHashes?.[path] ?? ''))) {
+        throw new Error('The offline notebook manifest is not for this build')
+    }
+    return { assets: [...new Set(assets)], stableHashes: stableHashes! }
+}
+
+async function matchesBuild(response: Response, hash: string): Promise<boolean> {
+    const bytes = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer())
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('') === hash
+}
+
+async function stageAsset(cache: Cache, path: string, hash?: string, previous?: Cache): Promise<void> {
+    const old = await previous?.match(path)
+    // Reuse immutable URLs. A stable filename is safe only when its bytes
+    // match, even if the response was freshly downloaded during a rollout.
+    const response = old && (!hash || await matchesBuild(old, hash)) ? old : await fetchPublicFile(path, false, !!hash)
+    if (hash && response !== old && !await matchesBuild(response, hash)) {
+        throw new Error(`Offline notebook asset is not from this build: ${path}`)
+    }
+    await cache.put(path, response)
+}
+
 worker.addEventListener('install', (event) => {
     event.waitUntil((async () => {
         const html = await fetchPublicFile(shell)
         const source = await html.clone().text()
-        const matchesBuild = ['start', 'app'].every((name) => {
-            const entry = build.find((path) => path.startsWith(`${base}/_app/immutable/entry/${name}.`))
-            return entry && source.includes(entry.slice(entry.lastIndexOf('/') + 1))
-        })
-        if (!matchesBuild) {
+        if (!entryPaths.every(entry => entry && source.includes(entry.slice(entry.lastIndexOf('/') + 1)))) {
             throw new Error('The notebook shell and editor assets are from different builds')
         }
+        const { assets, stableHashes } = await notebookManifest()
+        const previousName = (await caches.keys()).find(key => key !== cacheName && key.startsWith(cachePrefix))
         const cache = await caches.open(cacheName)
-        await cache.put(environment, await fetchPublicFile(environment))
-        await cache.put(shell, html)
+        try {
+            await stageAsset(cache, environment, stableHashes[environment])
+            // Never activate a shell-only cache over one that may already work offline.
+            if (previousName) {
+                const previous = await caches.open(previousName)
+                for (let i = 0; i < assets.length; i += 4) {
+                    await Promise.all(assets.slice(i, i + 4).map(path => stageAsset(cache, path, stableHashes[path], previous)))
+                }
+            }
+            // A cached shell must keep its own environment even if the
+            // network is available by the time its modules are requested.
+            const headers = new Headers(html.headers)
+            for (const name of ['content-encoding', 'content-length', 'etag']) headers.delete(name)
+            const pinned = source.replaceAll(`"${environment}"`, `"${environment}${offlineEnvironmentQuery}"`)
+            await cache.put(shell, new Response(pinned, { headers }))
+        } catch (error) {
+            await caches.delete(cacheName).catch(() => {})
+            throw error
+        }
     })())
 })
 
@@ -122,6 +175,13 @@ worker.addEventListener('fetch', (event) => {
                 return (await cached(shell)) ?? Response.error()
             }
         })())
+    } else if (url.pathname === environment && url.search === offlineEnvironmentQuery) {
+        event.respondWith(cached(environment).then(response => response ?? Response.error()))
+    } else if (!url.search && url.pathname === environment) {
+        // An online navigation may load a newer HTML build while the old
+        // worker is still active. Never inject that old worker's environment
+        // into the new page, or replace the old cache's own offline copy.
+        event.respondWith(fetchPublicFile(environment).catch(async () => (await cached(environment)) ?? Response.error()))
     } else if (!url.search && publicAssets.has(url.pathname)) {
         event.respondWith(cacheAsset(url.pathname).catch(() => fetch(request)))
     }

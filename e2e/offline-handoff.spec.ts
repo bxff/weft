@@ -1,0 +1,180 @@
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { join } from 'node:path'
+import { expect, test, type Page } from '@playwright/test'
+
+const DOC = '11111111-1111-4111-a111-111111111111'
+const SHEET = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+const AUTH = 'Bearer dev:e2e'
+const BUILD = join(process.cwd(), 'apps/web/build')
+const manifestUrl = '/_app/offline-notebook.json'
+const environment = '/_app/env.js'
+const worker = '/service-worker.js'
+const shell = '/app/shell/shell.html'
+const note = `/app/${DOC}/${SHEET}`
+
+/** Two real browser asset generations from the production build. Reversioning
+ * one hashed entry makes it unavailable from the first cache. The dedicated
+ * local origin swaps releases without rewriting the user's notebook/API data. */
+test('offline release handoff stages the next editor before retiring the visited one', async ({ context, page, baseURL }) => {
+    const manifest = JSON.parse(await readFile(join(BUILD, manifestUrl), 'utf8')) as { version: string; assets: string[]; stableHashes: Record<string, string> }
+    const oldEntry = manifest.assets.find(path => path.startsWith('/_app/immutable/entry/start.'))!
+    const nextEntry = oldEntry.replace(/(start\.)[^.]+(\.js)$/, '$1handoff-next$2')
+    expect(nextEntry).not.toBe(oldEntry)
+    const nextVersion = `${manifest.version}-next`
+    const [builtWorker, builtShell, start, env] = await Promise.all(
+        [worker, shell, oldEntry, environment].map(path => readFile(join(BUILD, path), 'utf8')),
+    )
+    const envFor = (version: string) => env + `\n// ${version}`
+    let next = false
+    let rejectEntry = true
+    let requestedNextEntry = 0
+    const server = createServer(async (request, response) => {
+        try {
+            const url = new URL(request.url!, 'http://localhost')
+            const path = url.pathname
+            response.setHeader('cache-control', 'no-cache')
+            const respond = (type: string, data: string | Uint8Array) => {
+                response.setHeader('content-type', type)
+                response.end(data)
+            }
+            if (path === worker) {
+                return respond('text/javascript', next
+                    ? builtWorker.replaceAll(manifest.version, nextVersion).replaceAll(oldEntry, nextEntry)
+                    : builtWorker)
+            }
+            if (path === environment) return respond('text/javascript', envFor(next ? nextVersion : manifest.version))
+            if (path === manifestUrl) {
+                const version = next ? nextVersion : manifest.version
+                const assets = next ? manifest.assets.map(path => path === oldEntry ? nextEntry : path) : manifest.assets
+                const stableHashes = {
+                    ...manifest.stableHashes,
+                    [environment]: createHash('sha256').update(envFor(version)).digest('hex'),
+                }
+                return respond('application/json', JSON.stringify({ version, assets, stableHashes }))
+            }
+            if (path === note || path === shell) {
+                return respond('text/html', next ? builtShell.replaceAll(oldEntry, nextEntry) : builtShell)
+            }
+            if (path === nextEntry) {
+                requestedNextEntry++
+                if (rejectEntry) {
+                    response.statusCode = 503
+                    return response.end('not staged yet')
+                }
+                return respond('text/javascript', start + '\n// next startup module')
+            }
+            if (path.startsWith('/api/')) {
+                const headers: Record<string, string> = { authorization: AUTH }
+                for (const name of ['x-if-snapshot-seq-gt', 'if-none-match']) {
+                    const value = request.headers[name]
+                    if (typeof value === 'string') headers[name] = value
+                }
+                const upstream = await fetch(baseURL! + url.pathname + url.search, { headers })
+                response.statusCode = upstream.status
+                for (const [name, value] of upstream.headers) {
+                    if (name.startsWith('x-') || name === 'etag') response.setHeader(name, value)
+                }
+                return respond(upstream.headers.get('content-type') ?? 'application/octet-stream', new Uint8Array(await upstream.arrayBuffer()))
+            }
+            if (/^\/(?:_app\/immutable\/|fonts\/)[\w./-]+$/.test(path) && !path.includes('..')) {
+                return respond(path.endsWith('.css') ? 'text/css'
+                    : /\.m?js$/.test(path) ? 'text/javascript'
+                    : 'application/octet-stream', await readFile(join(BUILD, path)))
+            }
+            response.statusCode = 404
+            response.end()
+        } catch {
+            response.statusCode = 404
+            response.end()
+        }
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const status = (tab: Page) => tab.getByTestId('sync-status')
+    const controller = (tab: Page) => tab.waitForFunction(() => !!navigator.serviceWorker.controller)
+    const cacheVersions = (tab: Page) => tab.evaluate(async () => (await caches.keys()).map(key => key.split(':').at(-1)))
+    const shapes = (tab: Page) => tab.locator('.tl-canvas .tl-shape').count()
+    const clearHttp = async (tab: Page) => {
+        const session = await context.newCDPSession(tab)
+        await session.send('Network.clearBrowserCache')
+        await session.detach()
+    }
+    const update = (tab: Page) => tab.evaluate(async () => {
+        const registration = await navigator.serviceWorker.getRegistration()
+        await registration!.update()
+    })
+    try {
+        await context.addInitScript(origin => {
+            localStorage.setItem('weft-server-url', origin)
+            localStorage.setItem('weft-dev-user', 'e2e')
+            localStorage.setItem('weft-clerk-pk', '')
+        }, origin)
+        await page.goto(origin + note)
+        await expect(status(page)).toHaveText('synced')
+        await controller(page)
+        await expect.poll(() => shapes(page)).toBeGreaterThan(0)
+        const initialShapes = await shapes(page)
+        await expect.poll(() => page.evaluate(async () => {
+            const [name] = await caches.keys()
+            return (await (await caches.open(name!)).keys()).length
+        })).toBeGreaterThan(25)
+        expect(await cacheVersions(page)).toEqual([manifest.version])
+
+        next = true
+        await update(page)
+        await expect.poll(() => requestedNextEntry).toBe(1)
+        await page.waitForFunction(async () => {
+            const registration = await navigator.serviceWorker.getRegistration()
+            return !registration?.installing && !registration?.waiting
+        })
+        expect(await cacheVersions(page)).toEqual([manifest.version])
+
+        // The still-active first worker must serve current online environment,
+        // but keep the old environment paired with its cached offline HTML.
+        const releases = await page.evaluate(async ({ path, version }) => Promise.all([
+            fetch(path).then(response => response.text()),
+            fetch(path + '?weft-offline=' + version).then(response => response.text()),
+        ]), { path: environment, version: manifest.version })
+        expect(releases[0]).toContain('// ' + nextVersion)
+        expect(releases[1]).toContain('// ' + manifest.version)
+        expect(releases[1]).not.toContain('// ' + nextVersion)
+
+        await clearHttp(page)
+        await page.close()
+        await context.setOffline(true)
+        const oldOffline = await context.newPage()
+        await oldOffline.goto(origin + note)
+        await expect(status(oldOffline)).toHaveText('offline')
+        await expect.poll(() => shapes(oldOffline)).toBe(initialShapes)
+
+        rejectEntry = false
+        await context.setOffline(false)
+        await update(oldOffline)
+        await oldOffline.waitForFunction(async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state === 'installed')
+        expect(await cacheVersions(oldOffline)).toEqual([manifest.version, nextVersion])
+        const stagedPaths = await oldOffline.evaluate(async () => {
+            const name = (await caches.keys()).find(key => key.endsWith('-next'))!
+            const cache = await caches.open(name)
+            return (await cache.keys()).map(request => new URL(request.url).pathname)
+        })
+        expect(stagedPaths).toContain(nextEntry)
+
+        // No new-version editor has ever opened. Its first visit is offline,
+        // after closing the old tabs and clearing the ordinary HTTP cache.
+        await clearHttp(oldOffline)
+        await oldOffline.close()
+        await context.setOffline(true)
+        const fresh = await context.newPage()
+        await fresh.goto(origin + note)
+        await expect(status(fresh)).toHaveText('offline')
+        await expect.poll(() => shapes(fresh)).toBe(initialShapes)
+        await expect.poll(() => cacheVersions(fresh)).toEqual([nextVersion])
+        expect(requestedNextEntry).toBe(2)
+        await fresh.close()
+    } finally {
+        server.closeAllConnections()
+        await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+})
