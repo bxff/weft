@@ -1066,7 +1066,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
             />
             </div>
             {pageBlocked && (openProblem === null ? (
-                <p role="status" className="wf-editor-opening wf-editor-surface">Opening this page</p>
+                <p role="status" className="wf-editor-opening wf-editor-surface z-[10000]">Opening this page</p>
             ) : (
                 <div
                     role="alert"

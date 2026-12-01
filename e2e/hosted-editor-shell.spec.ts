@@ -99,6 +99,7 @@ test('library navigation keeps the workspace light while the notebook opens', as
         await expect(opening).toBeVisible()
         await expect(opening).toHaveCSS('background-color', 'rgb(249, 250, 251)')
         await expect(inactive).toHaveCount(1)
+        await page.getByRole('link', { name: '← Files', exact: true }).click({ trial: true })
     } finally {
         resume.resolve()
     }

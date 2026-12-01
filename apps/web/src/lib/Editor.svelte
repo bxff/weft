@@ -218,7 +218,7 @@
 {/if}
 
 {#if loadingEditor && !downloadFailed}
-    <p role="status" class="wf-editor-opening">Opening this page</p>
+    <p role="status" class="wf-editor-opening pointer-events-none z-10">Opening this page</p>
 {:else if downloadFailed}
     <div role="alert" class="fixed bottom-4 left-1/2 z-[500] -translate-x-1/2 rounded bg-white px-3 py-2 text-black">
         Could not load the editor.
