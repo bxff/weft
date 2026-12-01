@@ -19,7 +19,7 @@
 
 import {
     BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, isEndMarker, mergeLegacyRootTextInto, mergeRootTextInto,
-    rootTextStateKey, rootTextUnresolvedMergeSlots, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
+    rootTextStateKey, rootTextUnresolvedMergeSlots, verifyOpaqueRootText, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
     type SceneImageInfoBlock, type SceneImageItemBlock, type SceneLineItemBlock,
     type SceneTombstoneItemBlock, type TreeNodeBlock, type RootTextMergeLineage,
 } from '@weft/rm-format'
@@ -1086,6 +1086,8 @@ export function mergeForSnapshot(
     const baseDoc = RmDocument.parse(baseRm)
     const otherDoc = RmDocument.parse(otherRm)
     const tabletBase = typeof absence === 'object' && 'baseRm' in absence ? absence.baseRm : null
+    // Only a tablet editing the exact accepted native bytes can replace an unknown text block.
+    if (tabletBase !== otherRm) verifyOpaqueRootText(baseDoc, otherDoc)
     const originalAuthors = tabletBase && tabletBase !== otherRm &&
         otherDoc.blocks.some((block) => block.type === 'sceneImageItem' && block.image && !block.deletedLength)
         ? baseDoc.authorTable()

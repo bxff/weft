@@ -420,7 +420,7 @@ export function mergeLegacyRootTextInto(base: RmDocument, other: RmDocument): vo
     mergeRootText(base, other, undefined, true)
 }
 
-function verifyOpaqueRootText(base: RmDocument, other: RmDocument): void {
+export function verifyOpaqueRootText(base: RmDocument, other: RmDocument): void {
     const unknown = (doc: RmDocument) => doc.blocks.filter(
         (block): block is RawBlock => block.type === 'raw' && block.blockType === BlockType.RootText,
     )
