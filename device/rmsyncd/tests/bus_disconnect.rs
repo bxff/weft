@@ -37,6 +37,8 @@ fn daemon(dir: &Path, address: &str) -> Command {
         .arg(dir.join("xochitl"))
         .arg("--cloud-config")
         .arg(dir.join("absent.json"))
+        .arg("--stock-sync-binary")
+        .arg(dir.join("stock"))
         .kill_on_drop(true);
     command
 }
@@ -84,6 +86,12 @@ async fn wait_for_service(address: &str) {
 async fn daemon_exits_when_its_bus_dies_and_can_claim_the_service_again() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("xochitl")).unwrap();
+    std::fs::write(dir.path().join("stock"), r#"<interface name="no.remarkable.sync.Synchronizer">
+      <method name="execute"><arg type="s"/><arg type="(asasasb)"/></method>
+      <method name="releaseEntryLock"><arg type="s"/></method>
+      <signal name="documentFinished"><arg type="(ay)"/><arg type="a(ay)"/><arg type="a(ay)"/></signal>
+      <signal name="isSyncingChanged"><arg type="b"/></signal>
+    </interface>"#).unwrap();
     let socket = dir.path().join("dbus");
     let address = format!("unix:path={}", socket.display());
     let mut bus = private_bus(&address).await;
@@ -111,6 +119,18 @@ async fn daemon_exits_when_its_bus_dies_and_can_claim_the_service_again() {
     assert!(restarted.try_wait().unwrap().is_none());
     restarted.kill().await.unwrap();
     new_bus.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_interface_exits_before_claiming_a_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("stock"), b"unrecognized interface").unwrap();
+    let address = format!("unix:path={}", dir.path().join("absent-bus").display());
+    let output = daemon(dir.path(), &address).output().await.unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unrecognized stock sync D-Bus interface")
+    );
 }
 
 async fn assert_failure(daemon: &mut Child, failure: &str) {
