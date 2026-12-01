@@ -150,7 +150,7 @@ async function dropThumbCache(path: string): Promise<void> {
 }
 
 /** Fetch a thumbnail path: cached copy now, background revalidation behind. */
-export async function fetchThumbnail(path: string): Promise<ThumbnailResult> {
+export async function fetchThumbnail(path: string, beforeRevalidate?: Promise<void>): Promise<ThumbnailResult> {
     const relay = apiBase()
     const scope = libraryViewScope()
     if (!scope) return { url: null, fresh: Promise.resolve(undefined) }
@@ -168,6 +168,8 @@ export async function fetchThumbnail(path: string): Promise<ThumbnailResult> {
         const url = thumbUrlFor(key, cached.etag, cached.bytes)
         const fresh = (async (): Promise<string | null | undefined> => {
             try {
+                if (beforeRevalidate) await beforeRevalidate
+                if (!stillSelected()) return undefined
                 const headers = await thumbHeaders()
                 if (!headers) return undefined
                 if (cached.etag) headers['if-none-match'] = cached.etag

@@ -87,6 +87,7 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
     let provider = 'alpha' as 'alpha' | 'beta' | null
     let providerGate: Promise<void> | undefined
     let documentsGate: Promise<void> | undefined
+    let socketGate: Promise<void> | undefined
     let holdDocumentsFor: 'alpha' | 'beta' | undefined
     let network = true
     let tokenMode: 'valid' | 'missing' | 'error' = 'valid'
@@ -136,6 +137,7 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
             provider = null
             return route.fulfill({ status: 204 })
         }
+        if (url.pathname === '/api/ws-ticket' && socketGate) await socketGate
         if (url.pathname === '/api/documents' && documentsGate &&
             (!holdDocumentsFor || route.request().headers().authorization === 'Bearer ' + fixture[holdDocumentsFor])) {
             heldDocuments++
@@ -153,6 +155,7 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
         setProvider(owner: typeof provider) { provider = owner },
         setTokenMode(mode: typeof tokenMode) { tokenMode = mode },
         setNetwork(value: boolean) { network = value },
+        setSocketGate(gate: Promise<void>) { socketGate = gate },
         setGates(auth?: Promise<void>, docs?: Promise<void>, owner?: 'alpha' | 'beta') {
             providerGate = auth
             documentsGate = docs
@@ -210,6 +213,94 @@ for (const stage of stages) {
         }
     })
 }
+
+test('a warm cover paints and revalidates even if the initial socket is slow', async ({ page, context }) => {
+    const fixture = await relay('clerk')
+    const socket = Promise.withResolvers<void>()
+    try {
+        const mock = await clerkFixture(context, fixture)
+        await page.goto(fixture.origin + '/library')
+        const cover = page.getByRole('link', { name: /Notebook alpha/ }).locator('img')
+        await expect(cover).toBeVisible()
+        const baseline = mock.counts().cover304
+        mock.setSocketGate(socket.promise)
+        await page.reload()
+        await expect(cover).toBeVisible()
+        // No socket yet: the grace still has a finite timeout for validation.
+        await expect.poll(() => mock.counts().cover304).toBeGreaterThan(baseline)
+        const afterFallback = mock.counts().cover304
+        socket.resolve()
+        // Opening after that real gap must still run one catch-up validation.
+        await expect.poll(() => mock.counts().cover304).toBeGreaterThan(afterFallback)
+        await expect(cover).toBeVisible()
+    } finally {
+        socket.resolve()
+        await fixture.close()
+    }
+})
+
+test('initial cover misses, document changes and reconnects still refresh covers', async ({ page, context }) => {
+    const fixture = await relay('clerk')
+    const firstSocket = Promise.withResolvers<void>()
+    const reconnect = Promise.withResolvers<void>()
+    try {
+        const mock = await clerkFixture(context, fixture)
+        mock.setProvider('beta')
+        mock.setSocketGate(firstSocket.promise)
+        await page.addInitScript(() => {
+            const NativeSocket = WebSocket
+            window.WebSocket = class extends NativeSocket {
+                constructor(...args: ConstructorParameters<typeof WebSocket>) {
+                    super(...args)
+                    Object.assign(window, { disconnectFixtureSocket: () => this.close() })
+                }
+            }
+        })
+        const request = await Promise.all([
+            page.waitForResponse(r => r.url().endsWith(THUMB) && r.status() === 204),
+            page.goto(fixture.origin + '/library'),
+        ])
+        expect(request[0].request().headers()['if-none-match']).toBeUndefined()
+        const cover = page.getByRole('link', { name: /Notebook beta/ }).locator('img')
+        await expect(cover).toHaveCount(0)
+
+        const authorization = 'Bearer ' + fixture.beta
+        const upload = async (png: string) => {
+            const result = await fetch(fixture.origin + THUMB, {
+                method: 'PUT', headers: { authorization, 'content-type': 'image/png' },
+                body: Buffer.from(png, 'base64'),
+            })
+            expect(result.ok).toBe(true)
+        }
+        await upload('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgsPQEAAC/AIO6oa2NAAAAAElFTkSuQmCC')
+        firstSocket.resolve()
+        await expect(cover).toHaveJSProperty('naturalWidth', 1)
+        const beforeUpdate = await cover.getAttribute('src')
+        await upload('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4b+kJAAO8AYLQqderAAAAAElFTkSuQmCC')
+        const update = await fetch(fixture.origin + '/api/documents', {
+            method: 'PUT', headers: { authorization, 'content-type': 'application/json' },
+            body: JSON.stringify({ documents: [{ id: DOC, name: 'Notebook beta edited',
+                parent: '', type: 'notebook', lastModified: Date.now(), pages: [{ id: PAGE }] }] }),
+        })
+        expect(update.ok).toBe(true)
+        await expect(cover).not.toHaveAttribute('src', beforeUpdate!)
+        await expect(cover).toHaveJSProperty('naturalWidth', 1)
+
+        const beforeReconnect = await cover.getAttribute('src')
+        mock.setSocketGate(reconnect.promise)
+        await page.evaluate(() => (window as Window & {
+            disconnectFixtureSocket: () => void
+        }).disconnectFixtureSocket())
+        await upload('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNosPQEAAI/AQO+5m7/AAAAAElFTkSuQmCC')
+        reconnect.resolve()
+        await expect(cover).not.toHaveAttribute('src', beforeReconnect!)
+        await expect(cover).toHaveJSProperty('naturalWidth', 1)
+    } finally {
+        firstSocket.resolve()
+        reconnect.resolve()
+        await fixture.close()
+    }
+})
 
 for (const mode of ['missing', 'error'] as const) {
     test(`provider-confirmed owner keeps its warm cover when token refresh is ${mode}`, async ({ page, context }) => {

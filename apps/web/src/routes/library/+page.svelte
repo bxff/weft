@@ -16,6 +16,7 @@
     let unauthorized = $state(false)
     let loaded = $state(false)
     let thumbnailRefresh = $state(0)
+    let beforeCoverRevalidate = $state<Promise<void> | undefined>(undefined)
     // The open folder lives in the URL (?folder=...) so leaving for a note and
     // returning lands in the same folder.
     let currentFolder = $state(page.url.searchParams.get('folder') ?? '')
@@ -88,6 +89,18 @@
         leaving = () => relayWatcher.abort()
         watchRelayChange(reopen, relayWatcher.signal)
         const source = transport()
+        // A warm cover can paint immediately. Give the first socket catch-up
+        // a short chance to replace, rather than duplicate, its background
+        // GET. Missing images never wait; a slow/absent socket cannot stall a
+        // warm revalidation once this deadline has passed.
+        let allowCoverValidation = () => {}
+        beforeCoverRevalidate = new Promise<void>(resolve => (allowCoverValidation = resolve))
+        const coverDeadline = setTimeout(allowCoverValidation, 120)
+        const revalidateCovers = () => {
+            clearTimeout(coverDeadline)
+            allowCoverValidation()
+        }
+        if (source.pageEventsConnection) revalidateCovers()
         const checkAccount = (readNewAccount = false) => {
             if (relayWatcher.signal.aborted) return
             const previous = viewScope
@@ -125,10 +138,12 @@
             // New content may include thumbnails that previously 404'd.
             clearAssetMisses()
             thumbnailRefresh++
+            revalidateCovers()
             void loadDocuments(source, false, relayWatcher.signal)
         })
         return () => {
             relayWatcher.abort()
+            revalidateCovers()
             stopAccountWatch?.()
             unsubscribe()
         }
@@ -667,6 +682,7 @@
                                 <AuthImg
                                     paths={thumbPaths}
                                     refreshKey={thumbnailRefresh}
+                                    beforeRevalidate={beforeCoverRevalidate}
                                     alt=""
                                     class="absolute inset-0 h-full w-full object-cover object-top"
                                     placeholder={doc.name}
