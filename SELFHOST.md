@@ -95,6 +95,57 @@ locales. The public Noto fonts are the default; the optional
 deployment-specific native font profile is not a dependency. Weft's own
 error reporting stays off unless you configure it.
 
+## Upgrade a same-origin Compose installation
+
+Self-hosted Weft does not check for or install updates by default. Check the
+[releases](https://github.com/bxff/weft/releases), read the notes for your
+starting version, and use the listed stable `selfhost-vMAJOR.MINOR.PATCH` tag
+and **full commit SHA**. For the setup above, run this from the same checkout
+and Docker context you used to start `cloud`. Before your first managed upgrade, make sure your
+checkout matches the code currently serving traffic:
+
+```sh
+bash scripts/selfhost-upgrade.sh <release-tag> <full-commit-sha>
+```
+
+If your checkout predates the helper, obtain `scripts/selfhost-upgrade.sh`
+from the exact release you intend to deploy. Run it with `bash /path/to/selfhost-upgrade.sh …`
+**from your existing deployment checkout**; don't change that checkout to a
+new release before running it. A full Git clone, Bash, Bun, Docker Compose v2,
+and `jq` are required. The helper keeps Git detached at the verified release
+after it switches. Use the same `COMPOSE_PROJECT_NAME` and environment on
+subsequent runs. Set `WEFT_COMPOSE_OVERRIDES` to any additional Compose files
+used for `cloud` (absolute paths separated by colons, in the same order).
+`WEFT_HEALTH_URL` optionally adds a health check through your own proxy. The
+helper does not update Caddy, the other services, or tablet binaries.
+
+The helper builds the editor and relay from that commit before taking the
+current relay offline. It keeps your root `.env` and existing browser env
+files, including your own tldraw and Clerk settings. Keep the same public URL
+and login mode so browsers and tablets continue talking to the same relay.
+Tell other users before restarting and let tabs finish syncing for upgrades
+whose notes call for it; a server backup cannot recover unsent browser edits.
+
+The relay stays offline while the helper copies its entire `/data` volume,
+including SQLite and notebook files, and checks the copied database. Keep
+space for that copy and the new build on the host. The previous image tag,
+web build, and data are recorded under `.weft-upgrade/backups/`. Backups and
+retained images accumulate: monitor usage and remove older verified copies
+and their local image tags deliberately. A failure before
+activation restarts the previous container. A failure during activation
+leaves a marker and the backup for operator review. The helper never restores
+over data automatically: a new version may already have migrated the database
+or accepted writes. Keep independent backups and do not remove an upgrade lock
+or pending marker until you have checked the running version and its data.
+
+This path targets the standard same-origin source build using a named
+`/data` volume. Upgrade other layouts, externally managed deletion ledgers,
+and standalone web/relay deployments separately with the release notes.
+
+If you want unattended updates, see [the opt-in update channel](SELFHOST_UPDATE_CHANNEL.md).
+It can install only publisher-approved exact transitions. First run one
+manual upgrade so the running image has a verifiable revision label.
+
 ## 1. Run the relay
 
 The relay needs persistent SQLite storage and a process that can keep
