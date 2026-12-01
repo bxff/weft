@@ -29,6 +29,7 @@ import {
 import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
+import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
@@ -227,6 +228,7 @@ export function startCloud(
     /** Constructor-only public key for a signed synthetic Clerk session. */
     testClerkJwtKey?: string;
     testAccountDeletionRetryMs?: number;
+    testBillingProvider?: BillingProvider;
     experimentalNativeBranch?: boolean;
   } = {},
 ): CloudServer {
@@ -248,6 +250,8 @@ export function startCloud(
   const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
   const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
     !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
+  const billingPreview = createBillingPreview(process.env, opts.testBillingProvider);
+  const billingHeaders = { "cache-control": "private, no-store" };
   const activeExports = new Set<string>();
   // One outstanding ticket per account, consumed before its browser download.
   // Standard browser downloads cannot attach an Authorization header.
@@ -796,6 +800,13 @@ export function startCloud(
       if (deleteAccount && (!deletionConfig || req.headers.get("origin") !== deletionConfig.origin)) {
         return json({ error: "not found" }, 404, deletionHeaders);
       }
+
+      const billingStatus = path === "/api/account/billing/status";
+      const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
+      if (billingPath && (!billingPreview || req.headers.get("origin") !== billingPreview.origin)) {
+        return json({ error: "not found" }, 404, billingHeaders);
+      }
+
       if ((path === "/api/account/export" || path === "/api/account/export/download") &&
           (!accountExport || req.headers.get("origin") !== accountOrigin)) {
         return json({ error: "not found" }, 404, exportHeaders);
@@ -854,7 +865,7 @@ export function startCloud(
       }
       if (!auth) return json({ error: "unauthorized" }, 401);
       const user = auth.userId;
-      if (!deleteAccount && path !== "/api/account/export" && store.isAccountFenced(user)) {
+      if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
         return json({ error: "account-closed" }, 410, deletionHeaders);
       }
       // Tablet SYNC-LOOP heartbeat (per device — one live tablet must not
@@ -921,6 +932,21 @@ export function startCloud(
         if (!job) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
         if (!job.completed) return json({ status: "pending" }, 202, deletionHeaders);
         return new Response(null, { status: 204, headers: { ...CORS, ...deletionHeaders } });
+      }
+
+      if (billingPath && billingPreview) {
+        if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== billingPreview.origin ||
+            auth.clerkIssuer !== billingPreview.issuer) return json({ error: "not found" }, 404, billingHeaders);
+        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+        try {
+          const state = billingStatus
+            ? await billingPreview.status(user)
+            : await billingPreview.cancelAtPeriodEnd(user, () => !req.signal.aborted && !store.isAccountFenced(user));
+          if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+          return json(state, state.plan === "unknown" ? 503 : 200, billingHeaders);
+        } catch {
+          return json({ plan: "unknown", checkout: false }, 503, billingHeaders);
+        }
       }
 
       if (path === "/api/account/export" && req.method === "POST") {
