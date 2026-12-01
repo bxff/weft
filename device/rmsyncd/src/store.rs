@@ -48,6 +48,10 @@ pub struct DocEntry {
     #[serde(rename = "type")]
     pub kind: String, // "notebook" | "pdf" | "epub" | "folder"
     pub pages: Vec<PageEntry>,
+    /// Positive evidence of native page removal; missing entries alone cannot
+    /// stand for deletion (older clients skipped unreadable .content entries).
+    #[serde(skip)]
+    pub native_deleted_pages: Vec<String>,
     #[serde(rename = "lastModified", skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<u64>,
     /// .metadata createdTime (epoch ms).
@@ -204,6 +208,7 @@ impl Store {
                     parent,
                     kind: "folder".into(),
                     pages: vec![],
+                    native_deleted_pages: vec![],
                     last_modified,
                     created_time,
                     last_opened: None,
@@ -265,12 +270,18 @@ impl Store {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(1872.0),
             });
+            let native_deleted_pages = if kind == "notebook" {
+                deleted_notebook_pages(&content)
+            } else {
+                Vec::new()
+            };
             out.push(DocEntry {
                 id,
                 name,
                 parent,
                 kind,
                 pages,
+                native_deleted_pages,
                 last_modified,
                 created_time,
                 last_opened,
@@ -932,6 +943,33 @@ impl Store {
     }
 }
 
+/// Old and malformed content has no positive removal authority.
+fn deleted_notebook_pages(content: &serde_json::Value) -> Vec<String> {
+    let Some(pages) = content.pointer("/cPages/pages").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut deleted = Vec::new();
+    for page in pages {
+        let Some(id) = page
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| safe_id(id))
+        else {
+            return Vec::new();
+        };
+        if !seen.insert(id) {
+            return Vec::new();
+        }
+        if let Some(value) = page.pointer("/deleted/value") {
+            if value.as_u64() == Some(1) {
+                deleted.push(id.to_string());
+            }
+        }
+    }
+    deleted
+}
+
 fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<PageEntry> {
     let mut pages = Vec::new();
     let is_notebook = content.get("fileType").and_then(|v| v.as_str()) == Some("notebook");
@@ -1051,6 +1089,24 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_deleted_pages_need_explicit_registers_in_a_complete_v2_catalogue() {
+        let content = |pages| serde_json::json!({"cPages": {"pages": pages}});
+        assert_eq!(deleted_notebook_pages(&content(serde_json::json!([
+            {"id":"confirmed","deleted":{"value":1}},
+            {"id":"false","deleted":{"value":0}},
+            {"id":"bool","deleted":{"value":true}},
+            {"id":"live"}
+        ]))), vec!["confirmed"]);
+        for invalid in [
+            serde_json::json!([{"id":"confirmed","deleted":{"value":1}}, {}]),
+            serde_json::json!([{"id":"confirmed","deleted":{"value":1}}, {"id":"confirmed"}]),
+        ] {
+            assert!(deleted_notebook_pages(&content(invalid)).is_empty());
+        }
+        assert!(deleted_notebook_pages(&serde_json::json!({"pages":["legacy"]})).is_empty());
+    }
 
     #[test]
     fn touch_metadata_advances_recency_even_when_the_clock_does_not() {
