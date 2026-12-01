@@ -295,6 +295,20 @@ test('initial cover misses, document changes and reconnects still refresh covers
         reconnect.resolve()
         await expect(cover).not.toHaveAttribute('src', beforeReconnect!)
         await expect(cover).toHaveJSProperty('naturalWidth', 1)
+
+        const missingCoverPage = crypto.randomUUID()
+        const missingCover = page.waitForResponse(response =>
+            response.url().endsWith(`/${missingCoverPage}/thumbnail`) && response.status() === 204,
+        )
+        const changeCover = await fetch(fixture.origin + '/api/documents', {
+            method: 'PUT', headers: { authorization, 'content-type': 'application/json' },
+            body: JSON.stringify({ documents: [{ id: DOC, name: 'Notebook beta edited',
+                parent: '', type: 'notebook', lastModified: Date.now() + 1, coverPage: missingCoverPage,
+                pages: [{ id: PAGE }, { id: missingCoverPage }] }] }),
+        })
+        expect(changeCover.ok).toBe(true)
+        await missingCover
+        await expect(cover).toHaveCount(0)
     } finally {
         firstSocket.resolve()
         reconnect.resolve()

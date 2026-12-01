@@ -679,14 +679,16 @@
                                 class="relative aspect-[3/4] overflow-hidden border transition group-hover:border-[var(--gray-f)]"
                                 style="border-color: var(--gray-2); border-radius: var(--radius); background-color: var(--gray-1)"
                             >
-                                <AuthImg
-                                    paths={thumbPaths}
-                                    refreshKey={thumbnailRefresh}
-                                    beforeRevalidate={beforeCoverRevalidate}
-                                    alt=""
-                                    class="absolute inset-0 h-full w-full object-cover object-top"
-                                    placeholder={doc.name}
-                                />
+                                {#key `${viewScope}/${coverPageId}`}
+                                    <AuthImg
+                                        paths={thumbPaths}
+                                        refreshKey={thumbnailRefresh}
+                                        beforeRevalidate={beforeCoverRevalidate}
+                                        alt=""
+                                        class="absolute inset-0 h-full w-full object-cover object-top"
+                                        placeholder={doc.name}
+                                    />
+                                {/key}
                                 {#if doc.type !== 'notebook'}
                                     <span class="absolute top-2 right-2 border px-1.5 py-0.5 text-gray-7" style="background: var(--gray-0); border-color: var(--gray-3); border-radius: 2px; font-size: 9.5px">
                                         {doc.type}
