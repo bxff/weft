@@ -140,6 +140,8 @@ export interface Transport {
     /** Send a previously staged publication, with no legacy fallback. */
     readonly usesRelayIncarnation?: boolean
     publishBrowserSave?(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt>
+    guardedTextAliases?(doc: string, page: string, seq: number, authority: string):
+        Promise<Readonly<Record<string, string>> | undefined>
     /** Store a whole-page snapshot; returns its seq. */
     putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string): Promise<{ seq: number; merged?: boolean }>
     putImageSnapshot?(doc: string, page: string, bytes: Uint8Array, identity: ImageSnapshotIdentity):

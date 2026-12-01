@@ -495,3 +495,19 @@ device link. The relay returns the original acceptance even if newer edits
 have changed the page. To see what is on the page now, read its current
 revision. If the relay refuses the request because the head changed, keep
 both files and inspect the relay page before preparing a new capture.
+
+### Explicit GitHub release install
+
+Once a stable tablet release is published, opt in from a computer with a
+trusted, signed-in GitHub CLI:
+
+```sh
+bunx @bxff/weft setup --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
+```
+
+This checks the exact binary's GitHub provenance, architecture, release tag
+and source commit before uploading it. Verified installs use the manual
+rollback path and reject older releases or changes to a previously installed
+version's source or binary. The first verified install establishes the
+version floor; legacy deployments have no verified version receipt. Plain
+`setup` still uses the existing source/relay install path.

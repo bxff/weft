@@ -103,7 +103,10 @@ const END = '__end'
  * device's render tie-break for concurrent same-origin inserts. This is NOT
  * crdtIdCompare (ascending author,clock), which is the file layout order.
  */
-export function toposortItems<T>(items: CrdtSequenceItem<T>[]): CrdtId[] {
+export function toposortItems<T>(
+    items: CrdtSequenceItem<T>[],
+    precedes = (a: CrdtId, b: CrdtId) => a.part1 > b.part1 || (a.part1 === b.part1 && a.part2 < b.part2),
+): CrdtId[] {
     if (items.length === 0) return []
 
     const byKey = new Map<string, CrdtSequenceItem<T>>()
@@ -150,7 +153,7 @@ export function toposortItems<T>(items: CrdtSequenceItem<T>[]): CrdtId[] {
         if (a === END || b === START) return false
         const ia = byKey.get(a)!.itemId
         const ib = byKey.get(b)!.itemId
-        return ib.part1 - ia.part1 < 0 || (ib.part1 === ia.part1 && ia.part2 < ib.part2)
+        return precedes(ia, ib)
     }
 
     // Binary min-heap of ready nodes keyed by `better` (a precedes b). Real
