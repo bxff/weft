@@ -9,24 +9,25 @@ async function withReplies(
     method: string,
     resource: string,
     replies: Response[],
-    exercise: (client: HttpTransport) => Promise<void>,
+    exercise: (client: HttpTransport, requestHeaders: Headers[]) => Promise<void>,
 ): Promise<void> {
-    let delivered = 0
+    const requestHeaders: Headers[] = []
     const server = Bun.serve({
         hostname: '127.0.0.1',
         port: 0,
         fetch(request) {
             const path = new URL(request.url).pathname
             if (request.method === method && path === `/api/documents/${doc}/pages/${page}/${resource}`) {
-                return replies[delivered++] ?? new Response(null, { status: 500 })
+                requestHeaders.push(new Headers(request.headers))
+                return replies[requestHeaders.length - 1] ?? new Response(null, { status: 500 })
             }
             return new Response(null, { status: 404 })
         },
     })
     const client = new HttpTransport({ baseUrl: server.url.origin })
     try {
-        await exercise(client)
-        expect(delivered).toBe(replies.length)
+        await exercise(client, requestHeaders)
+        expect(requestHeaders).toHaveLength(replies.length)
     } finally {
         client.close()
         server.stop(true)
@@ -125,9 +126,11 @@ test('snapshot writes acknowledge only a positive safe sequence and optional mer
         Response.json({ seq: 4, merged: 'false' }),
         Response.json(null),
         new Response(null, { status: 204 }),
-    ], async (client) => {
+    ], async (client, requestHeaders) => {
         const write = () => client.putSnapshot(doc, page, bytes)
-        expect(await write()).toEqual({ seq: 1 })
+        expect(await client.putSnapshot(doc, page, bytes, 'ops:10+2')).toEqual({ seq: 1 })
+        expect(requestHeaders[0]!.get('x-base-revision')).toBe('ops:10+2')
+        expect(requestHeaders[0]!.get('x-weft-publication-id')).toBeNull()
         expect(await write()).toEqual({ seq: 2, merged: false })
         expect(await write()).toEqual({ seq: 3, merged: true })
         for (let i = 0; i < 5; i++) await expect(write()).rejects.toMatchObject(invalid)
@@ -140,11 +143,13 @@ test('image publications require a snapshot sequence and relay authority togethe
         Response.json({ seq: 4 }),
         Response.json({ authority: 'relay' }),
         Response.json({ seq: 4, authority: 'relay' }),
-    ], async (client) => {
+    ], async (client, requestHeaders) => {
         const identity = { id: 'test', authority: 'relay', base: 3, assetHash: 'test', canSend: () => true }
         const write = () => client.putSnapshot(doc, page, bytes, identity)
         await expect(write()).rejects.toMatchObject(invalid)
         await expect(write()).rejects.toMatchObject(invalid)
         expect(await write()).toEqual({ seq: 4, authority: 'relay' })
+        expect(requestHeaders[2]!.get('x-weft-publication-id')).toBe(identity.id)
+        expect(requestHeaders[2]!.get('x-base-revision')).toBeNull()
     })
 })
