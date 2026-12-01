@@ -38,7 +38,8 @@ export function stagedInkAdditions(
     const incoming = RmDocument.parse(branch);
     if ([original, incoming].some(doc => doc.blocks.some(block => block.type === "raw"))) return null;
     const authors = incoming.authorTable();
-    for (const [slot, author] of original.authorTable()) {
+    const originalAuthors = original.authorTable();
+    for (const [slot, author] of originalAuthors) {
       if (authors.get(slot) !== author) return null;
     }
     const structure = (doc: RmDocument) => writeBlocks(doc.blocks.filter(block =>
@@ -56,8 +57,13 @@ export function stagedInkAdditions(
     const headAuthors = head.authorTable();
     const refKey = (doc: RmDocument, id: CrdtId, slots: ReadonlyMap<number, string>) =>
       keyOf(idToOpRef(doc, id, slots));
-    const occupied = new Set(head.blocks.flatMap(block => "itemId" in block
-      ? [refKey(head, block.itemId, headAuthors)] : []));
+    // An ID from the capture's base remains reserved after a concurrent deletion.
+    const occupied = new Set([
+      ...original.blocks.flatMap(block => "itemId" in block
+        ? [refKey(original, block.itemId, originalAuthors)] : []),
+      ...head.blocks.flatMap(block => "itemId" in block
+        ? [refKey(head, block.itemId, headAuthors)] : []),
+    ]);
     const layers = new Set(head.layers().map(({ nodeId }) => refKey(head, nodeId, headAuthors)));
     const origins = new Map(head.blocks.flatMap(block =>
       "itemId" in block && "parentId" in block

@@ -233,6 +233,43 @@ test('a separately staged ink branch merges from its pinned base, never the live
     }
 })
 
+test('staged ink cannot reuse an item ID deleted from the relay head', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:' })
+    const store = relay.store
+    try {
+        const empty = RmDocument.empty(TABLET_AUTHOR).serialize()
+        const original = tabletDraw(empty, [{ x: 10, y: 10 }, { x: 20, y: 20 }])
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(original))
+        const base = store.reconstructDevicePage(U, D, P)
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(empty))
+        const current = store.reconstructDevicePage(U, D, P)
+        const changes = store.changesSince(U, 0)
+
+        const staged = RmDocument.parse(base.bytes)
+        const baseLine = staged.blocks.find(block => block.type === 'sceneLineItem')!
+        const reused = structuredClone(baseLine)
+        reused.line!.points = reused.line!.points.map(point => ({ ...point, x: point.x + 100 }))
+        staged.blocks.push(reused)
+
+        const reply = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`, {
+            method: 'PUT',
+            headers: {
+                'x-device-token': store.mintDeviceToken(U, 'test tablet'),
+                'x-base-revision': base.revision,
+                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(base.bytes).digest('hex'),
+                'if-match': `"${current.revision}"`,
+            },
+            body: staged.serialize() as unknown as BodyInit,
+        })
+        expect(reply.status).toBe(422)
+        expect(await reply.json()).toEqual({ error: 'unsupported-native-branch' })
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(current)
+        expect(store.changesSince(U, 0)).toEqual(changes)
+    } finally {
+        relay.stop()
+    }
+})
+
 test('a tablet glyph PUT is incomplete -> publishes a snapshot', () => {
     const s = freshStore()
     const doc = RmDocument.empty(WEB_AUTHOR)
