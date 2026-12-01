@@ -28,7 +28,6 @@ import {
     type TLShape,
     type TLRichText,
     type TLShapeId,
-    type TLRichText,
 } from 'tldraw'
 import {
     OfflineSession,
@@ -1815,9 +1814,9 @@ export class StudioController {
         return work
     }
 
-    private captureProjectionDraft(shape: TLShape, stamp: OpVersion): void {
+    private captureProjectionDraft(shape: TLShape, stamp: OpVersion, projectionFailed = false): void {
         if (!this.ownsProjectionDrafts() || !this.draftSupported(shape) ||
-            (!this.projectionDrafts.has(shape.id) && this.projectionReady(shape))) return
+            (!projectionFailed && !this.projectionDrafts.has(shape.id) && this.projectionReady(shape))) return
         const draft: ProjectionDraft = {
             shape, stamp, baseline: this.projectionDrafts.get(shape.id)?.draft.baseline ??
                 this.projectionBaseline(shape.id),
@@ -2221,6 +2220,9 @@ export class StudioController {
                 : RETRY_TEXT_PROJECTION
             if (op === RETRY_TEXT_PROJECTION) {
                 this.retryShapeProjection(shapeId, captured, opacityWrite)
+                // A loaded face can still fail layout. Preserve the pending
+                // edit just as we do when its face is unavailable.
+                if (!deferred) this.captureProjectionDraft(shape, editVersion, true)
                 retries++
                 continue
             }
@@ -2232,9 +2234,17 @@ export class StudioController {
                     const committed = await this.session.applyDeferredDraft(
                         [this.session.deferredDraftStorageKey(shapeId), deferred.bytes], [op], isCurrentDraft,
                     )
-                    if (committed && this.projectionDrafts.get(shapeId) === deferred) {
+                    if (this.projectionDrafts.get(shapeId) !== deferred) continue
+                    if (committed) {
                         this.projectionDrafts.delete(shapeId)
                         this.projectedShapeIds.add(shapeId)
+                    } else if (this.canUseScopedSession() &&
+                        this.projectionBaseline(shapeId) !== deferred.draft.baseline) {
+                        // An in-flight pull can change the base while the
+                        // transaction is starting. Keep the refused draft
+                        // available for recovery and display the peer edit.
+                        this.parkProjectionDraft(deferred.draft)
+                        this.reconcileToSessionState()
                     }
                 } catch {
                     // The draft stayed in its journal. Requeue only this

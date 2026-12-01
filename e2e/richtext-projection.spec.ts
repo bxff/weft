@@ -340,6 +340,75 @@ test('a peer winner prevents delayed native projection from publishing a stale d
     }
 })
 
+test('a peer winner during the draft transfer leaves a recoverable conflict', async ({ page, request, browser }) => {
+    test.skip(process.env.WEFT_PROJECTION_JOURNAL_PROOF !== '1', 'requires the loopback-only projection-journal-test build')
+    const api = await open(page)
+    const face = '**/fonts/projection/WeftOverlayMonoBoldItalic.woff'
+    await page.route(face, route => route.fulfill({ status: 503 }))
+    const id = 'shape:transfer-conflict'
+    const label = (text: string, ...marks: string[]) => ({
+        id, type: 'geo', props: {
+            richText: { type: 'doc', content: [paragraph([word(text, ...marks)])] },
+            geo: 'rectangle', w: 200, h: 110, font: 'mono',
+        },
+    })
+    await create(page, label('held draft', 'bold', 'italic', 'underline'))
+    await expect.poll(() => localProjectionDraft(page, id)).not.toBeNull()
+    await page.evaluate(() => {
+        const w = window as any
+        const storage = w.__weftController.session.storage
+        const consume = storage.consume.bind(storage)
+        storage.consume = async (...args: Parameters<typeof consume>) => {
+            storage.consume = consume
+            await new Promise<void>(resolve => { w.releaseProjectionTransfer = resolve })
+            return consume(...args)
+        }
+    })
+    let readStarted!: () => void
+    let allowRead!: () => void
+    const started = new Promise<void>(resolve => { readStarted = resolve })
+    const readGate = new Promise<void>(resolve => { allowRead = resolve })
+    await page.route(url => url.pathname === api + '/ops', async route => {
+        readStarted()
+        await readGate
+        return route.continue()
+    })
+    await page.evaluate(() => { void (window as any).__weftController.session.reconcile() })
+    await started
+    const peer = await browser.newPage({ serviceWorkers: 'block' })
+    const release = () => page.evaluate(() => (window as any).releaseProjectionTransfer?.())
+    try {
+        await page.unroute(face)
+        await page.waitForFunction(() => !!(window as any).releaseProjectionTransfer)
+        await peer.addInitScript(() => {
+            localStorage.setItem('weft-server-url', location.origin)
+            localStorage.setItem('weft-clerk-pk', '')
+            localStorage.setItem('weft-dev-user', 'e2e')
+        })
+        await peer.goto(page.url())
+        await expect(peer.getByTestId('sync-status')).toHaveText('synced', { timeout: 15_000 })
+        await create(peer, label('peer winner'))
+        await expect.poll(async () => (await shapes(request, api)).find(shape => shape.shapeId === id)?.rendered.length ?? 0)
+            .toBeGreaterThan(0)
+        allowRead()
+        await expect.poll(() => page.evaluate(shapeId => {
+            const shape = (window as any).__weftController.session.currentOverlay.shapes.find((s: any) => s.shapeId === shapeId)
+            return JSON.stringify(shape?.props) ?? ''
+        }, id)).toContain('peer winner')
+        const winningShape = (await shapes(request, api)).find(shape => shape.shapeId === id)
+
+        await release()
+        await expect(page.getByTestId('sync-status')).toHaveText('sync problem')
+        await expect(page.getByTestId('canvas').getByText('peer winner', { exact: true })).toBeVisible()
+        expect(await localProjectionDraft(page, id)).toContain('held draft')
+        expect((await shapes(request, api)).find(shape => shape.shapeId === id)).toEqual(winningShape)
+    } finally {
+        allowRead()
+        await release()
+        await peer.close()
+    }
+})
+
 test('a scoped editor preserves unowned legacy queue bytes without taking them over', async ({ page, request }) => {
     test.skip(process.env.WEFT_PROJECTION_JOURNAL_PROOF !== '1', 'requires the loopback-only projection-journal-test build')
     const doc = crypto.randomUUID()
@@ -485,7 +554,9 @@ test('a genuine sole hard break does not shift the tablet erase target', async (
 
 test('a transient layout failure holds the whole labelled shape until it can retry', async ({ page, request }) => {
     const api = await open(page)
-    await page.evaluate(() => {
+    await page.evaluate(async () => {
+        const controller = (window as unknown as { __weftController: { ensureFont(): Promise<unknown> } }).__weftController
+        if (!await controller.ensureFont()) throw new Error('The projection font must be ready before blocking layout')
         const proto = HTMLCanvasElement.prototype
         const original = proto.getContext
         const w = window as unknown as { restoreProjectionContext: () => void; layoutAttempts: number }
@@ -507,6 +578,12 @@ test('a transient layout failure holds the whole labelled shape until it can ret
         .toBeGreaterThan(0)
     const find = async () => (await shapes(request, api)).find((item) => item.shapeId === 'shape:layout-retry')
     expect(await find()).toBeUndefined()
-    await page.evaluate(() => (window as unknown as { restoreProjectionContext: () => void }).restoreProjectionContext())
+    if (process.env.WEFT_PROJECTION_JOURNAL_PROOF === '1') {
+        await expect.poll(() => localProjectionDraft(page, 'shape:layout-retry')).toContain('underline')
+        await page.reload()
+        await expect(page.locator('.tl-text-content u')).toHaveText('R')
+    } else {
+        await page.evaluate(() => (window as unknown as { restoreProjectionContext: () => void }).restoreProjectionContext())
+    }
     await expect.poll(async () => (await find())?.rendered.map((item) => item.partKey)).toContain('label:glyph:0')
 })
