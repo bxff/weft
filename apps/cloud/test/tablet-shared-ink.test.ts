@@ -208,8 +208,15 @@ test('shared mode promotion does not acknowledge unseen bases, quota failures, o
         // before this relay could preserve a common base.
         const wrong = await service.put(b, edit(earlier, 300, AUTHOR_B), old)
         expect(wrong.status).toBe(422)
-        const noBase = await service.put(a, changed, '')
+        // A fresh or re-paired tablet has an empty base. Identical bytes
+        // establish a safe base, but a differing local file must stay pending.
+        const identical = await service.put(b, original, '')
+        expect(identical.status).toBe(200)
+        expect(await identical.json()).toMatchObject({ revision: legacy })
+        const repaired = await service.pair()
+        const noBase = await service.put(repaired, edit(original, 400, AUTHOR_B), '')
         expect(noBase.status).toBe(422)
+        expect(await noBase.json()).toMatchObject({ reason: 'missing-tablet-base' })
         const inspectLegacy = async () => {
             const page = await service.page()
             expect(page.headers.get('x-rm-revision')).toBe(legacy)
