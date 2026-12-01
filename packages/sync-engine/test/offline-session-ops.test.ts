@@ -10,6 +10,7 @@ import { OfflineSession } from '../src/offline-session'
 import { MemoryStorage, type StorageEntry } from '../src/storage'
 import { FakeDaemon } from '../src/fake-daemon'
 import type { ViewPatch } from '../src/types'
+import type { Transport } from '../src/transport'
 import { applyOps, type LocalOp } from '../src/apply-ops'
 import { applyInkDeltas, encodeOp, idToOpRef, lineBlockToAddOp, OP_END, type AddItemOp } from '../src/ops'
 import { encodeSnapshot } from '../src/snapshot'
@@ -99,7 +100,18 @@ describe('OfflineSession op-mode', () => {
         let connection = {}
         Object.defineProperty(daemon, 'pageEventsConnection', { get: () => connection })
         let authority = 'first-relay'
-        Object.defineProperty(daemon, 'snapshotAuthority', { get: () => authority })
+        let tailAuthority: string | undefined
+        const getSnapshot = daemon.getSnapshot.bind(daemon)
+        const opsSince = daemon.opsSince.bind(daemon)
+        const transport: Transport = daemon
+        transport.getSnapshot = async (doc, page, since, observeAuthority) => {
+            observeAuthority?.(authority)
+            return getSnapshot(doc, page, since)
+        }
+        transport.opsSince = async (doc, page, since, _snapshotSeq, observeAuthority) => {
+            observeAuthority?.(tailAuthority ?? authority)
+            return opsSince(doc, page, since)
+        }
         const session = await openSession(daemon, new MemoryStorage(), 'reader', AUTHOR_A)
         try {
             await settle(session)
@@ -154,6 +166,18 @@ describe('OfflineSession op-mode', () => {
             await daemon.appendOps(DOC, PAGE, [encodeOp(add(15))], 'new-relay')
             await settle(session)
             expect(liveLines(session.document)).toBe(4)
+
+            // An old-generation snapshot reply and a replacement relay's
+            // same-numbered tail do not establish continuity, even if the
+            // existing event socket was connected to a different host.
+            await daemon.appendOps(DOC, PAGE, [encodeOp({
+                op: 'tombstone', id: { author: AUTHOR_B, clock: 16 },
+            })], 'older-ops')
+            await settle(session)
+            tailAuthority = 'other-relay'
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(16))], 'other-relay')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(5)
         } finally {
             session.dispose()
         }

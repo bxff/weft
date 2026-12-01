@@ -709,8 +709,11 @@ export class OfflineSession {
         const active = () => gen === this.generation && !this.disposed
         const connection = this.transport.pageEventsConnection
         const sinceSnapshot = this.bootstrapped ? this.lastSnapshotSeq : undefined
-        let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot)
-        let observedAuthority = this.transport.snapshotAuthority
+        let snapshotAuthority: string | undefined
+        let tailAuthority: string | undefined
+        const observeSnapshot = (authority: string | undefined) => { snapshotAuthority = authority }
+        const observeTail = (authority: string | undefined) => { tailAuthority = authority }
+        let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot, observeSnapshot)
         if (!active()) return false
         if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot) snap = null
         // A live socket covers edits accepted after this checkpoint was read.
@@ -719,21 +722,21 @@ export class OfflineSession {
             this.pendingOps.length === 0
         let records: OpRecord[]
         try {
-            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? this.opCursor, snap?.seq ?? this.lastSnapshotSeq)
+            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? this.opCursor, snap?.seq ?? this.lastSnapshotSeq, observeTail)
         } catch (e) {
             if (!active()) return false
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
-            snap = await this.transport.getSnapshot!(this.docId, this.pageId)
-            observedAuthority = this.transport.snapshotAuthority
+            snapshotAuthority = tailAuthority = undefined
+            snap = await this.transport.getSnapshot!(this.docId, this.pageId, undefined, observeSnapshot)
             if (!active()) return false
-            records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0)
+            records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0, observeTail)
         }
         while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
 
         const liveConnection = connection === this.transport.pageEventsConnection ? connection : undefined
-        const authority = observedAuthority === this.transport.snapshotAuthority ? observedAuthority : undefined
+        const authority = snapshotAuthority === tailAuthority ? snapshotAuthority : undefined
         if (liveConnection !== this.recentInkConnection || authority !== this.recentInkAuthority) {
             this.recentInkErases.clear()
         }
