@@ -164,6 +164,8 @@ export interface OfflineSessionOptions extends ApplyOptions {
     /** Photo intents and exact requests remain accessible across editor modes. */
     imageStorage?: KeyValueStorage
     imagePublicationScope?: () => string | null
+    /** Validate the actual bearer immediately before a scoped photo write. */
+    imagePublicationBearerAllowed?: (bearer: string | null | undefined) => boolean
     onHeldImages?: (jobs: HeldImage[], legacy: boolean) => void
 }
 
@@ -274,6 +276,10 @@ export class OfflineSession {
     }
 
     private photoKey(key: string): string { return `image-photo-v1/${key}` }
+
+    private photoBearerAllowed(bearer: string | null | undefined): boolean {
+        return this.opts.imagePublicationBearerAllowed?.(bearer) ?? true
+    }
 
     private get photoStorage(): KeyValueStorage {
         return this.opts.imageStorage ?? this.storage
@@ -388,7 +394,7 @@ export class OfflineSession {
                 }
                 try {
                     await this.transport.putPlacementAsset(this.docId, this.pageId, image.filename, photo,
-                        authority, image.placementAssetHash, ready)
+                        authority, image.placementAssetHash, bearer => ready() && this.photoBearerAllowed(bearer))
                 } catch (error) {
                     if (!ready()) return false
                     if (!(error instanceof ImagePublicationRefused)) throw error
@@ -467,9 +473,9 @@ export class OfflineSession {
         const publication = this.imagePublication!
         const active = () => !this.disposed && gen === this.generation &&
             this.imagePublication === publication && this.imagePrefix() === prefix
-        if (!active()) return
+        if (!active() || !publication.key.startsWith(prefix)) return
         const receipt = await this.transport.putImageSnapshot!(this.docId, this.pageId, publication.batch.bytes, {
-            ...publication.batch, canSend: () => active() && ready(),
+            ...publication.batch, canSend: bearer => active() && ready() && this.photoBearerAllowed(bearer),
         })
         if (!active()) return
         if (!Number.isSafeInteger(receipt.seq) || receipt.seq <= publication.batch.base) {
@@ -1560,7 +1566,12 @@ export class OfflineSession {
         // Their unstamped operations must never become part of a photo.
         const checkpointAlone = skipTail || (legacyPhotoTail && records.length === 0)
         const imageAuthority = checkpointAlone ? snapshotAuthority : inkAuthority
-        if (forcePhotoCheckpoint && !isImagePublicationAuthority(imageAuthority)) {
+        const verifiedSnapshotScope = snapshotScope === this.opts.eraseEvidenceScope?.() &&
+            (!scopeAtStart || scopeAtStart === snapshotScope) ? snapshotScope : undefined
+        const scope = verifiedSnapshotScope === tailScope ? verifiedSnapshotScope : undefined
+        const photoReadScope = skipTail ? verifiedSnapshotScope : scope
+        const verifiedPhotoOwner = !this.opts.eraseEvidenceScope || photoReadScope !== undefined
+        if (forcePhotoCheckpoint && (!verifiedPhotoOwner || !isImagePublicationAuthority(imageAuthority))) {
             this.snapshotAuthority = null
             return false
         }
@@ -1579,8 +1590,6 @@ export class OfflineSession {
         const guardedView = !!(this.opts.guardedSaves || receiptFold)
         const canonicalGuarded = guardedView && (reset || !!snap || records.length > 0 || this.parkedRepairs.size > 0)
         const liveConnection = connection === this.transport.pageEventsConnection ? connection : undefined
-        const scope = snapshotScope === tailScope && snapshotScope === this.opts.eraseEvidenceScope?.() &&
-            (!scopeAtStart || scopeAtStart === snapshotScope) ? snapshotScope : undefined
         const resumed = ((!snap && !forcePhotoCheckpoint) || unchangedPhotoFrontier) &&
             !resetInkHistory && previousEvidence && scope && inkAuthority &&
             previousEvidence.scope === scope && previousEvidence.authority === inkAuthority &&
@@ -1669,7 +1678,7 @@ export class OfflineSession {
                 if (diff.foreignAdds.length) notifyPatch({ type: 'ink-added', items: diff.foreignAdds })
                 if (diff.foreignDeletes.length) notifyPatch({ type: 'ink-removed', items: diff.foreignDeletes })
             }
-            if (snap || canonicalGuarded) {
+            if (snap || reset || canonicalGuarded) {
                 const patch = { type: 'document-replaced' } as const
                 if (notifyBatch) notifyBatch([patch])
                 else notifyPatch(patch)
@@ -1694,7 +1703,8 @@ export class OfflineSession {
             ? { scope, authority: inkAuthority, snapshotSeq: this.lastSnapshotSeq, opCursor: this.opCursor, keys: [...this.recentInkErases] }
             : undefined
         const sameImageScope = !!imageScope && this.imagePrefix() === imageScope
-        this.snapshotAuthority = sameImageScope && isImagePublicationAuthority(imageAuthority) ? imageAuthority : null
+        this.snapshotAuthority = sameImageScope && verifiedPhotoOwner && isImagePublicationAuthority(imageAuthority)
+            ? imageAuthority : null
         const oldImageAuthority = this.cachedImageAuthority
         this.cachedImageAuthority = imageScope && this.snapshotAuthority
             ? { scope: imageScope, authority: this.snapshotAuthority }
