@@ -376,3 +376,32 @@ Disabling capture, changing the link, or deleting data from the relay does
 not delete local backups. To remove them, stop the daemon and delete the
 recovery directory deliberately; ordinary notebook and sync state are
 separate. Recovery is supplementary, not a replacement for a separate backup.
+
+#### Recover editable shapes on an existing tablet duplicate
+
+Tablet Duplicate creates a separate notebook. Its native page bytes do not
+identify which editable Weft state to copy. A folder move retains the original
+notebook identity and the overlay stays with it.
+
+The `restore-duplicate` command can attach the editable overlay from a selected
+source notebook on this relay to an already synced duplicate. Use it before
+opening the duplicate in the browser or editing it. Both notebooks must have
+1–32 blank-template pages, with an unambiguous byte-for-byte match for every
+page. This command supports up to 16 MiB per notebook and requires complete
+source checkpoints. Pages with images, assets, or existing destination
+browser state are outside this command. Only checkpoints still present on the
+relay are eligible.
+
+Set `WEFT_RESTORE_API_KEY` to an API key for the account containing both
+notebooks. Pass their IDs explicitly and preview which pages and source
+revisions the relay will use.
+
+```sh
+weft restore-duplicate --cloud "$CLOUD" --source "$SOURCE_UUID" --target "$DUPLICATE_UUID" --dry-run
+```
+
+Review the mapping, then repeat the command with `--checkpoint DIGEST` in place
+of `--dry-run`. The relay applies the whole mapping only if it still matches
+that digest. Neither notebook's native bytes are replaced. If the relay
+connection drops during apply, repeat the command with the same digest for
+confirmation.
