@@ -10,8 +10,10 @@ import { OfflineSession } from '../src/offline-session'
 import { MemoryStorage, type StorageEntry } from '../src/storage'
 import { FakeDaemon } from '../src/fake-daemon'
 import type { ViewPatch } from '../src/types'
+import type { Transport } from '../src/transport'
 import { applyOps, type LocalOp } from '../src/apply-ops'
-import { applyInkDeltas, decodeOp, encodeOp, lineBlockToAddOp } from '../src/ops'
+import { applyInkDeltas, decodeOp, encodeOp, idToOpRef, lineBlockToAddOp, OP_END, type AddItemOp } from '../src/ops'
+import { encodeSnapshot } from '../src/snapshot'
 import { RmDocument } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 
@@ -92,6 +94,95 @@ async function settle(...sessions: OfflineSession[]) {
 }
 
 describe('OfflineSession op-mode', () => {
+    test('remembers an unseen erase across pulls and accepts actual same-ID ink from a new checkpoint', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        let connection = {}
+        Object.defineProperty(daemon, 'pageEventsConnection', { get: () => connection })
+        let authority = 'first-relay'
+        let tailAuthority: string | undefined
+        const getSnapshot = daemon.getSnapshot.bind(daemon)
+        const opsSince = daemon.opsSince.bind(daemon)
+        const transport: Transport = daemon
+        transport.getSnapshot = async (doc, page, since, observeAuthority) => {
+            observeAuthority?.(authority)
+            return getSnapshot(doc, page, since)
+        }
+        transport.opsSince = async (doc, page, since, _snapshotSeq, observeAuthority) => {
+            observeAuthority?.(tailAuthority ?? authority)
+            return opsSince(doc, page, since)
+        }
+        const session = await openSession(daemon, new MemoryStorage(), 'reader', AUTHOR_A)
+        try {
+            await settle(session)
+            const parent = idToOpRef(session.document, session.document.defaultLayerId()!)
+            const add = (clock: number): AddItemOp => ({
+                op: 'add', id: { author: AUTHOR_B, clock }, parent, left: OP_END, right: OP_END,
+                payload: {
+                    kind: 'line', tool: 2, color: 0, startingLength: 0, thicknessScale: 1, moveId: null,
+                    points: [{ x: 10, y: 10, speed: 0, direction: 0, width: 6, pressure: 255 }],
+                },
+            })
+            await daemon.appendOps(DOC, PAGE, [12, 13].map(clock =>
+                encodeOp({ op: 'tombstone', id: { author: AUTHOR_B.toUpperCase(), clock } })), 'other-tab')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(0)
+
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(12))], 'delayed-tab')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(0)
+            const retired = session.document.blocks.find(block => block.type === 'sceneLineItem')!
+            const previousSlot = retired.itemId.part1
+
+            // Actual native Redo came from a newer checkpoint. Its file-local
+            // author slot can differ from the one chosen during normal replay.
+            const native = RmDocument.empty(AUTHOR_B)
+            applyInkDeltas(native, [add(12)])
+            expect(native.blocks.find(block => block.type === 'sceneLineItem')!.itemId.part1).not.toBe(previousSlot)
+            await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(native.serialize(), { shapes: [] }))
+            await settle(session)
+            expect(liveLines(session.document)).toBe(1)
+
+            // Unmatched evidence for the previous checkpoint cannot suppress
+            // operations after the relay installed the new one.
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(13))], 'post-checkpoint')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(2)
+
+            await daemon.appendOps(DOC, PAGE, [encodeOp({
+                op: 'tombstone', id: { author: AUTHOR_B, clock: 14 },
+            })], 'old-connection')
+            await settle(session)
+            connection = {}
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(14))], 'new-connection')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(3)
+
+            await daemon.appendOps(DOC, PAGE, [encodeOp({
+                op: 'tombstone', id: { author: AUTHOR_B, clock: 15 },
+            })], 'old-relay')
+            await settle(session)
+            authority = 'replacement-relay'
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(15))], 'new-relay')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(4)
+
+            // An old-generation snapshot reply and a replacement relay's
+            // same-numbered tail do not establish continuity, even if the
+            // existing event socket was connected to a different host.
+            await daemon.appendOps(DOC, PAGE, [encodeOp({
+                op: 'tombstone', id: { author: AUTHOR_B, clock: 16 },
+            })], 'older-ops')
+            await settle(session)
+            tailAuthority = 'other-relay'
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(16))], 'other-relay')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(5)
+        } finally {
+            session.dispose()
+        }
+    })
+
     test('a stable local edit persists before an in-flight relay read returns', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         const storage = new MemoryStorage()
@@ -117,6 +208,70 @@ describe('OfflineSession op-mode', () => {
             expect(session.pendingCount).toBe(0)
         } finally {
             release.resolve()
+            session.dispose()
+        }
+    })
+
+    test('snapshot publication uses the confirmed checkpoint before appending local operations', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const { encodeSnapshot } = await import('../src/snapshot')
+        const blank = RmDocument.empty(AUTHOR_B)
+        const { seq } = await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(blank.serialize(), { shapes: [] }))
+        const { deltas } = applyOps(blank, { shapes: [] }, [shapeOp('shape:peer')], { authorUuid: AUTHOR_B })
+        const { lastSeq } = await daemon.appendOps(DOC, PAGE, deltas.map(encodeOp), AUTHOR_B)
+
+        const put = daemon.putSnapshot.bind(daemon)
+        const submitted: Array<{ baseRevision?: string; latestOp?: number }> = []
+        daemon.putSnapshot = async (doc: string, page: string, bytes: Uint8Array, baseRevision?: string) => {
+            const ops = await daemon.opsSince(doc, page, 0)
+            submitted.push({ baseRevision, latestOp: ops.at(-1)?.seq })
+            return put(doc, page, bytes)
+        }
+        const session = await openSession(daemon, new MemoryStorage(), 'writer', AUTHOR_A)
+        try {
+            await settle(session)
+            await session.apply([shapeOp('shape:local'), { type: 'create-layer', label: 'Notes' }])
+            await settle(session)
+            expect(submitted).toHaveLength(1)
+            expect(submitted[0]!.baseRevision).toBe(`ops:${lastSeq}+${seq}`)
+            expect(submitted[0]!.latestOp).toBeGreaterThan(lastSeq)
+            await session.apply([{ type: 'create-layer', label: 'Second' }])
+            await settle(session)
+            expect(submitted).toHaveLength(2)
+            expect(submitted[1]!.baseRevision).toBeUndefined()
+        } finally {
+            session.dispose()
+        }
+    })
+
+    test.each([false, true])('only persisted observed snapshot provenance is reused (observed=%s)', async observed => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const { encodeSnapshot } = await import('../src/snapshot')
+        const bytes = RmDocument.empty(AUTHOR_B).serialize()
+        const overlay = { shapes: [] }
+        const { seq } = await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(bytes, overlay))
+        const storage = new MemoryStorage()
+        const key = `page/${DOC}/${PAGE}`
+        const state = {
+            overlay, baseRevision: '', opCursor: 0, lastSnapshotSeq: seq,
+            ...(observed ? { observedSnapshotSeq: seq } : {}),
+        }
+        await storage.setPair([`${key}/base`, bytes], [`${key}/state`, new TextEncoder().encode(JSON.stringify(state))])
+        const put = daemon.putSnapshot.bind(daemon)
+        const submitted: (string | undefined)[] = []
+        daemon.putSnapshot = async (doc: string, page: string, data: Uint8Array, baseRevision?: string) => {
+            submitted.push(baseRevision)
+            return put(doc, page, data)
+        }
+        const session = await openSession(daemon, storage, 'writer', AUTHOR_A)
+        try {
+            await settle(session)
+            await session.apply([{ type: 'create-layer', label: 'Notes' }])
+            await settle(session)
+            expect(submitted).toEqual([observed ? `ops:0+${seq}` : undefined])
+        } finally {
             session.dispose()
         }
     })
