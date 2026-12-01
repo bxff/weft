@@ -96,6 +96,7 @@ export {
     insertText,
     insertFormatCode,
     deleteText,
+    assertNativeTextDeletion,
     setParagraphStyle,
     planFormatEdits,
     mergeRootTextInto,

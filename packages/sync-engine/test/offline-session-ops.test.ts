@@ -9,10 +9,11 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { OfflineSession } from '../src/offline-session'
 import { MemoryStorage, type StorageEntry } from '../src/storage'
 import { FakeDaemon } from '../src/fake-daemon'
+import { encodeSnapshot } from '../src/snapshot'
 import type { ViewPatch } from '../src/types'
 import { applyOps, type LocalOp } from '../src/apply-ops'
 import { applyInkDeltas, encodeOp, lineBlockToAddOp } from '../src/ops'
-import { RmDocument } from '@weft/rm-format'
+import { createRootText, crdtIdKey, insertText, RmDocument, RootTextWireConflict, TaggedBlockWriter } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 
 const DOC = 'doc-1'
@@ -92,6 +93,58 @@ async function settle(...sessions: OfflineSession[]) {
 }
 
 describe('OfflineSession op-mode', () => {
+    test('refuses a new unsupported text deletion and preserves the same operation from an older queue', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        const original = RmDocument.empty(AUTHOR_A)
+        createRootText(original)
+        const first = insertText(original, null, 'Alpha', { authorUuid: AUTHOR_A })
+        const canonical = original.serialize()
+        const wire = new TaggedBlockWriter()
+        wire.data.writeVaruint(5)
+        wire.data.writeBool(true)
+        wire.data.writeBytes(new TextEncoder().encode('Alpha'))
+        wire.writeInt(3, 12)
+        original.rootTextBlock!.textItems[0]!.valueWire = { decoded: 'Alpha', bytes: wire.getBytes() }
+        const overlay = { shapes: [] }
+        const snapshot = await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(original.serialize(), overlay))
+        const storage = new MemoryStorage()
+        const prefix = `page/${DOC}/${PAGE}`
+        const pending = `${prefix}/pending/${AUTHOR_A}`
+        const op: LocalOp = { type: 'edit-root-text', deleteKeys: [crdtIdKey(first)] }
+        const priorQueue = new TextEncoder().encode(JSON.stringify([op]))
+        let session = await openSession(daemon, storage, 'native-value', AUTHOR_A)
+        try {
+            await settle(session)
+            expect(session.document.rootTextBlock!.textItems[0]!.value).toBe('Alpha')
+            await expect(session.apply([op])).rejects.toBeInstanceOf(RootTextWireConflict)
+            expect(await storage.get(pending)).toBeNull()
+            expect(session.pendingCount).toBe(0)
+
+            session.dispose()
+            // Simulate an already-saved draft from a client without the guard.
+            await storage.setPair([`${prefix}/base`, original.serialize()], [
+                `${prefix}/state`, new TextEncoder().encode(JSON.stringify({
+                    baseRevision: `ops:0+${snapshot.seq}`, overlay, opCursor: 0, lastSnapshotSeq: snapshot.seq,
+                })),
+            ])
+            await storage.set(pending, priorQueue)
+            session = await openSession(daemon, storage, 'native-value', AUTHOR_A)
+            expect(session.document.rootTextBlock!.textItems[0]!.value).toBe('Alpha')
+            await settle(session)
+            expect(await storage.get(pending)).toEqual(priorQueue)
+            expect((await daemon.getSnapshot(DOC, PAGE))?.seq).toBe(snapshot.seq)
+
+            // A later compatible checkpoint makes the retained draft replayable.
+            await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(canonical, overlay))
+            await settle(session)
+            expect(session.pendingCount).toBe(0)
+            expect(await storage.get(pending)).toBeNull()
+        } finally {
+            session.dispose()
+        }
+    })
+
+
     test('accepted ink replays without parsing the resident page or rewriting its opaque blocks', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         daemon.subscribe = () => () => {}

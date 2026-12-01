@@ -4,7 +4,7 @@
  * KeyValueStorage; reconcile() syncs with the tablet as a peer, tolerant of any offline duration.
  */
 
-import { RmDocument } from '@weft/rm-format'
+import { assertNativeTextDeletion, RmDocument, RootTextWireConflict } from '@weft/rm-format'
 import { applyOps, type ApplyOptions, type LocalOp } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
@@ -328,7 +328,9 @@ export class OfflineSession {
      */
     private pendingVersion = 0
     private overlayVersion = 0
-    private viewCache: { key: string; doc: RmDocument; overlay: OverlayDocument } | null = null
+    private viewCache: {
+        key: string; doc: RmDocument; overlay: OverlayDocument; wireConflict?: RootTextWireConflict
+    } | null = null
     /** Working copy for the pending slow path: base+overlay identity it was
      *  built from, plus the exact pending ops already applied to it. */
     private viewIncr: {
@@ -345,7 +347,17 @@ export class OfflineSession {
         return `${this.baseRevision}|${this.pendingVersion}|${this.overlayVersion}`
     }
 
-    private buildView(): { doc: RmDocument; overlay: OverlayDocument } {
+    private acceptedView(key: string, wireConflict?: RootTextWireConflict) {
+        if (!Object.isFrozen(this.baseDoc)) {
+            Object.freeze(this.baseDoc.blocks)
+            Object.freeze(this.baseDoc)
+        }
+        return this.viewCache = {
+            key, doc: this.baseDoc, overlay: structuredClone(this.overlay), ...(wireConflict && { wireConflict }),
+        }
+    }
+
+    private buildView(): NonNullable<typeof this.viewCache> {
         const key = this.viewKey
         if (this.viewCache && this.viewCache.key === key) return this.viewCache
         // Fast path: with no pending local ops, the view IS the base — return
@@ -357,45 +369,46 @@ export class OfflineSession {
         // which can't be frozen, but freezing the block array stops the main
         // add/remove/replace vector. Safe because base is only ever read or
         // replaced wholesale, never mutated in place.
-        if (this.pendingOps.length === 0) {
-            if (!Object.isFrozen(this.baseDoc)) {
-                Object.freeze(this.baseDoc.blocks)
-                Object.freeze(this.baseDoc)
+        if (this.pendingOps.length === 0) return this.acceptedView(key)
+        try {
+            // Incremental slow path: pending ops only append between builds (a
+            // push that drops a prefix also replaces baseDoc, caught by the
+            // reference check above), and ops apply sequentially, so
+            // apply(prefix) then apply(tail) == apply(all). Reuse the working
+            // copy and apply only the tail; any mismatch falls back to a full
+            // rebuild below.
+            const incr = this.viewIncr
+            if (
+                incr &&
+                incr.base === this.baseDoc &&
+                incr.overlayVersion === this.overlayVersion &&
+                incr.applied.length <= this.pendingOps.length &&
+                incr.applied.every((op, i) => op === this.pendingOps[i])
+            ) {
+                applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
+                incr.applied = [...this.pendingOps]
+                this.viewCache = { key, doc: incr.doc, overlay: incr.overlay }
+                return this.viewCache
             }
-            this.viewCache = { key, doc: this.baseDoc, overlay: structuredClone(this.overlay) }
+            const doc = RmDocument.parse(this.baseDoc.serialize())
+            const overlay = structuredClone(this.overlay)
+            applyOps(doc, overlay, this.pendingOps, this.opts)
+            this.viewIncr = {
+                doc,
+                overlay,
+                base: this.baseDoc,
+                overlayVersion: this.overlayVersion,
+                applied: [...this.pendingOps],
+            }
+            this.viewCache = { key, doc, overlay }
             return this.viewCache
+        } catch (error) {
+            if (!(error instanceof RootTextWireConflict)) throw error
+            // A previous client or a new remote base can leave an edit we
+            // cannot replay. Keep its queue and render the accepted page.
+            this.viewIncr = null
+            return this.acceptedView(key, error)
         }
-        // Incremental slow path: pending ops only append between builds (a
-        // push that drops a prefix also replaces baseDoc, caught by the
-        // reference check above), and ops apply sequentially, so
-        // apply(prefix) then apply(tail) == apply(all). Reuse the working
-        // copy and apply only the tail; any mismatch falls back to a full
-        // rebuild below.
-        const incr = this.viewIncr
-        if (
-            incr &&
-            incr.base === this.baseDoc &&
-            incr.overlayVersion === this.overlayVersion &&
-            incr.applied.length <= this.pendingOps.length &&
-            incr.applied.every((op, i) => op === this.pendingOps[i])
-        ) {
-            applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
-            incr.applied = [...this.pendingOps]
-            this.viewCache = { key, doc: incr.doc, overlay: incr.overlay }
-            return this.viewCache
-        }
-        const doc = RmDocument.parse(this.baseDoc.serialize())
-        const overlay = structuredClone(this.overlay)
-        applyOps(doc, overlay, this.pendingOps, this.opts)
-        this.viewIncr = {
-            doc,
-            overlay,
-            base: this.baseDoc,
-            overlayVersion: this.overlayVersion,
-            applied: [...this.pendingOps],
-        }
-        this.viewCache = { key, doc, overlay }
-        return this.viewCache
     }
 
     /** Local view = base with pending ops applied. */
@@ -434,6 +447,15 @@ export class OfflineSession {
     /** Apply local edits: durability never waits for the optional relay coalescing window. */
     async apply(ops: LocalOp[], publishDelayMs = 0): Promise<void> {
         await this.writePending(async () => {
+            const cached = this.viewCache
+            if (cached?.key === this.viewKey && cached.wireConflict) throw cached.wireConflict
+            if (ops.some(op => op.type === 'edit-root-text' && op.deleteKeys?.length) &&
+                this.baseDoc.rootTextBlock?.textItems.some(item => item.valueWire)) {
+                const view = this.buildView()
+                if (view.wireConflict) throw view.wireConflict
+                const keys = new Set(ops.flatMap(op => op.type === 'edit-root-text' ? op.deleteKeys ?? [] : []))
+                assertNativeTextDeletion(view.doc, keys)
+            }
             this.pendingOps.push(...ops)
             this.pendingVersion++
             await this.commitPendingEdits()

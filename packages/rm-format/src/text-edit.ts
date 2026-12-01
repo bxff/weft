@@ -133,6 +133,18 @@ function insertTextItem(
  * are split so untouched characters keep their exact implicit ids; deleted
  * spans keep theirs too (deletedLength) — anchors may point at them.
  */
+/** Validate a browser deletion before saving it in the pending edit queue. */
+export function assertNativeTextDeletion(doc: RmDocument, keys: ReadonlySet<string>): void {
+    for (const item of doc.rootTextBlock?.textItems ?? []) {
+        if (!item.valueWire) continue
+        for (const char of expandItem(item as CrdtSequenceItem<string | number>)) {
+            if (keys.has(crdtIdKey(char.itemId))) {
+                throw new RootTextWireConflict('Removing this text would discard native value bytes')
+            }
+        }
+    }
+}
+
 export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
