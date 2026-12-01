@@ -250,7 +250,7 @@ test('asset creation and replacement are conditional and an unknown reply can sa
     }
 })
 
-test('legacy image uploads can create and retry without overwriting a newer version', async () => {
+test('legacy uploads replace legacy images until a modern writer claims the filename', async () => {
     const cloud = startCloud({ port: 0, db: ':memory:' })
     const named = `http://127.0.0.1:${cloud.port}/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
     const account = 'legacy-tablet-assets'
@@ -261,9 +261,12 @@ test('legacy image uploads can create and retry without overwriting a newer vers
         const created = await put('first image')
         expect(created.status).toBe(200)
         expect(await created.json()).toEqual({ ok: true })
+        const oldUpdate = await put('legacy replacement')
+        expect(oldUpdate.status).toBe(200)
+        expect(await oldUpdate.json()).toEqual({ ok: true })
         const first = await fetch(named, { headers: modern })
         const etag = first.headers.get('etag')!
-        expect(await first.text()).toBe('first image')
+        expect(await first.text()).toBe('legacy replacement')
 
         const replacement = await fetch(named + '/replace', {
             method: 'PUT', headers: { ...modern, 'if-match': etag }, body: 'next image',
@@ -272,7 +275,7 @@ test('legacy image uploads can create and retry without overwriting a newer vers
         await replacement.text()
         const charged = cloud.store.usageBytes(account, 'created')
 
-        const stale = await put('first image')
+        const stale = await put('legacy replacement')
         expect(stale.status).toBe(409)
         expect(await stale.json()).toMatchObject({ reason: 'asset-exists' })
         expect(await (await fetch(named, { headers: modern })).text()).toBe('next image')
