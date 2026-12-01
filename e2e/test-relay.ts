@@ -4,13 +4,13 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 /** Start a private relay for tests that switch away from the application's origin. */
-export async function startTestRelay() {
+export async function startTestRelay(env: NodeJS.ProcessEnv = {}) {
     const child = spawn(
         join(homedir(), '.bun/bin/bun'),
         ['apps/cloud/src/server.ts', '--port', '0', '--db', ':memory:'],
         {
             cwd: join(import.meta.dirname, '..'),
-            env: { ...process.env, CLOUD_DEV_USER: '1', HOST: '127.0.0.1' },
+            env: { ...process.env, CLOUD_DEV_USER: '1', HOST: '127.0.0.1', ...env },
             stdio: ['ignore', 'pipe', 'inherit'],
         },
     )

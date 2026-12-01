@@ -154,7 +154,7 @@ export class HttpTransport implements Transport {
         ws.onerror = () => ws.close()
     }
 
-    private async fetchOk(path: string, init: RequestInit = {}, baseUrl = this.base, canSend?: () => boolean): Promise<Response> {
+    private async fetchOk(path: string, init: RequestInit = {}, baseUrl = this.base, canSend?: (token: string | null | undefined) => boolean): Promise<Response> {
         const lifetime = this.lifetime.signal
         lifetime.throwIfAborted()
         // One deadline covers credential refresh, the request, and its response body.
@@ -184,7 +184,7 @@ export class HttpTransport implements Transport {
         }
         // The token can win the race just before cancellation.
         if (signal.aborted) throw abortFailure()
-        if (canSend && !canSend()) throw new EngineFailure({ _tag: 'Unauthorized' })
+        if (canSend && !canSend(token)) throw new EngineFailure({ _tag: 'Unauthorized' })
         if (token) {
             init.headers = { ...(init.headers as Record<string, string>), authorization: `Bearer ${token}` }
         }
@@ -205,8 +205,8 @@ export class HttpTransport implements Transport {
     }
 
     /** Owner-only setup hint; not an upload-completion check. */
-    async tabletSetup(signal: AbortSignal): Promise<{ state: 'not-started' | 'waiting' | 'contacted'; active: boolean } | null> {
-        const r = await this.fetchOk('/api/tablet-setup', { signal, cache: 'no-store' })
+    async tabletSetup(signal: AbortSignal, canSend?: (token: string | null | undefined) => boolean): Promise<{ state: 'not-started' | 'waiting' | 'contacted'; active: boolean } | null> {
+        const r = await this.fetchOk('/api/tablet-setup', { signal, cache: 'no-store' }, this.base, canSend)
         if (r.status === 404 || (r.ok && !r.headers.get('content-type')?.includes('application/json'))) {
             return null // older relays can return a 404 or fall back to their SPA
         }
@@ -218,11 +218,11 @@ export class HttpTransport implements Transport {
         return null
     }
 
-    async listDocuments(): Promise<DocumentInfo[]> {
+    async listDocuments(canSend?: (token: string | null | undefined) => boolean): Promise<DocumentInfo[]> {
         const r = await this.fetchOk('/api/documents', {
             cache: 'no-store',
             ...(this.opts.documentListBaseUrl !== undefined && { credentials: 'omit' }),
-        }, this.opts.documentListBaseUrl)
+        }, this.opts.documentListBaseUrl, canSend)
         if (!r.ok) {
             throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET /api/documents ${r.status}` })
         }
