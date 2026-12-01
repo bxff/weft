@@ -178,7 +178,9 @@ export function scopedDocuments(
                 const docs = await selected.listDocuments((token) => {
                     if (!isCurrent(scope)) return false
                     if (!token) {
-                        if (scope && !isKnownSignedOut()) {
+                        const confirmed = libraryViewScope()
+                        if (confirmed && !isKnownSignedOut()) {
+                            requestedScope = confirmed
                             throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Could not refresh the selected account' })
                         }
                         return false
@@ -201,9 +203,13 @@ export function scopedDocuments(
                     clearCachedDocumentList(requestedScope)
                     throw error
                 }
-                if (requestedScope) {
-                    const docs = readCachedDocumentList(requestedScope)
-                    if (docs) return { scope: requestedScope, docs }
+                // Provider confirmation during a failed cold token refresh is
+                // enough to reopen that cache, but no response was attributed
+                // to this newly known scope and no request was authorized by it.
+                const cachedScope = requestedScope ?? libraryViewScope()
+                if (cachedScope && isCurrent(cachedScope) && !isKnownSignedOut()) {
+                    const docs = readCachedDocumentList(cachedScope)
+                    if (docs) return { scope: cachedScope, docs }
                 }
                 throw error
             }

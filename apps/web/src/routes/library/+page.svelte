@@ -55,7 +55,7 @@
         } catch (failure) {
             if (signal?.aborted || signingOut || (startedScope !== null && startedScope !== libraryViewScope())) return
             const wasUnauthorized = failure instanceof EngineFailure && failure.error._tag === 'Unauthorized'
-            unauthorized = wasUnauthorized && (isKnownSignedOut() || viewScope === null)
+            unauthorized = wasUnauthorized
             if (wasUnauthorized) {
                 docs = []
                 viewScope = null
