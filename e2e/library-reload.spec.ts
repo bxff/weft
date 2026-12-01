@@ -87,6 +87,7 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
     let provider = 'alpha' as 'alpha' | 'beta' | null
     let providerGate: Promise<void> | undefined
     let documentsGate: Promise<void> | undefined
+    let holdDocumentsFor: 'alpha' | 'beta' | undefined
     let network = true
     let tokenMode: 'valid' | 'missing' | 'error' = 'valid'
     let cover304 = 0
@@ -104,7 +105,14 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
             contentType: 'application/javascript',
             body: `export class Clerk {
                 listeners=new Set()
-                async load() { Object.assign(this, await (await fetch('/fixture/provider')).json()) }
+                async load() {
+                    Object.assign(this, await (await fetch('/fixture/provider')).json())
+                    window.fixtureLibraryClerk=this
+                }
+                selectFixtureAccount(owner) {
+                    this.owner=owner
+                    for(const fn of this.listeners) fn()
+                }
                 get user() { return this.owner ? {id:this.owner,username:this.owner,
                     primaryEmailAddress:{emailAddress:this.owner+'@example.invalid'}} : null }
                 get session() { return this.owner ? {id:'session-'+this.owner, getToken:async()=>{
@@ -128,7 +136,11 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
             provider = null
             return route.fulfill({ status: 204 })
         }
-        if (url.pathname === '/api/documents' && documentsGate) { heldDocuments++; await documentsGate }
+        if (url.pathname === '/api/documents' && documentsGate &&
+            (!holdDocumentsFor || route.request().headers().authorization === 'Bearer ' + fixture[holdDocumentsFor])) {
+            heldDocuments++
+            await documentsGate
+        }
         if (url.pathname.startsWith('/api/') && !network) return route.abort('connectionfailed')
         if (url.pathname === THUMB && route.request().headers()['if-none-match']) {
             const response = await route.fetch()
@@ -141,7 +153,11 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
         setProvider(owner: typeof provider) { provider = owner },
         setTokenMode(mode: typeof tokenMode) { tokenMode = mode },
         setNetwork(value: boolean) { network = value },
-        setGates(auth?: Promise<void>, docs?: Promise<void>) { providerGate = auth; documentsGate = docs },
+        setGates(auth?: Promise<void>, docs?: Promise<void>, owner?: 'alpha' | 'beta') {
+            providerGate = auth
+            documentsGate = docs
+            holdDocumentsFor = owner
+        },
         counts: () => ({ cover304, heldProvider, heldDocuments }),
     }
 }
@@ -292,6 +308,41 @@ test('the first upgraded Clerk load does not read a legacy cache without tenant 
         await expect(page.getByRole('link', { name: /Notebook alpha/ }).locator('img')).toBeVisible()
     } finally {
         docsGate.resolve()
+        await fixture.close()
+    }
+})
+
+test('an old in-flight first library request cannot clear or seed the next account’s view', async ({ page, context }) => {
+    const fixture = await relay('clerk')
+    const oldRequest = Promise.withResolvers<void>()
+    try {
+        const mock = await clerkFixture(context, fixture)
+        mock.setGates(undefined, oldRequest.promise, 'alpha')
+        await page.goto(fixture.origin + '/library')
+        await expect.poll(() => mock.counts().heldDocuments).toBeGreaterThan(0)
+        const oldCompleted = page.waitForResponse(r => r.url().endsWith('/api/documents') &&
+            r.request().headers().authorization === 'Bearer ' + fixture.alpha)
+        mock.setProvider('beta')
+        await page.evaluate(({ issuer, provider, relay }) => {
+            localStorage.setItem(`weft-clerk-active/${encodeURIComponent(relay)}/${encodeURIComponent(provider)}`,
+                JSON.stringify(['clerk', issuer, 'beta']))
+            const fixtureWindow = window as Window & {
+                fixtureLibraryClerk: { selectFixtureAccount(owner: string): void }
+            }
+            fixtureWindow.fixtureLibraryClerk.selectFixtureAccount('beta')
+        }, { issuer: fixture.issuer, provider: PROVIDER, relay: fixture.origin })
+        const beta = page.getByRole('link', { name: /Notebook beta/ })
+        await expect(beta).toBeVisible()
+        oldRequest.resolve()
+        expect((await oldCompleted).ok()).toBe(true)
+        await expect(beta).toBeVisible()
+        await expect(page.getByText('beta@example.invalid', { exact: true })).toBeVisible()
+        await expect(page.getByRole('link', { name: /Notebook alpha/ })).toHaveCount(0)
+        await expect(page.getByText('Sign in to see your notebooks')).toHaveCount(0)
+        expect(await page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('weft-docs-cache/'))
+            .map(k => localStorage.getItem(k)).some(raw => raw?.includes('Notebook alpha')))).toBe(false)
+    } finally {
+        oldRequest.resolve()
         await fixture.close()
     }
 })

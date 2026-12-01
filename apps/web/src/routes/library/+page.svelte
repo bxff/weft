@@ -2,7 +2,7 @@
     import { onMount } from 'svelte'
     import { page } from '$app/state'
     import { replaceState } from '$app/navigation'
-    import { transport, cachedDocuments, scopedDocuments } from '$lib/transport'
+    import { transport, cachedDocuments, scopedDocuments, LibrarySelectionChanged } from '$lib/transport'
     import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import { readCachedDocumentList } from '$lib/library-cache'
     import { clerkEnabled, signIn, signOut, ensureClerk, isKnownSignedOut, libraryViewScope, libraryUserLabel } from '$lib/auth'
@@ -31,15 +31,21 @@
     let checkingAccount = $state(true)
     let signingOut = $state(false)
     let leaving = () => {}
+    let rejectedScope: string | null = null
 
     function paintSelectedAccount() {
         const scope = libraryViewScope()
+        if (scope !== null && scope === rejectedScope) return
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
             viewScope = scope
             const cached = readCachedDocumentList(scope)
             docs = cached ?? []
             loaded = cached !== null
+            if (scope !== null) {
+                unauthorized = false
+                error = null
+            }
         }
     }
 
@@ -48,22 +54,25 @@
         try {
             const { scope, docs: fresh } = await scopedDocuments(source, refresh)
             if (signal?.aborted || signingOut || scope !== libraryViewScope()) return
+            rejectedScope = null
             paintSelectedAccount()
             docs = fresh
             unauthorized = false
             error = null
+            loaded = true
         } catch (failure) {
-            if (signal?.aborted || signingOut || (startedScope !== null && startedScope !== libraryViewScope())) return
+            if (signal?.aborted || signingOut || failure instanceof LibrarySelectionChanged ||
+                (startedScope !== null && startedScope !== libraryViewScope())) return
             const wasUnauthorized = failure instanceof EngineFailure && failure.error._tag === 'Unauthorized'
             unauthorized = wasUnauthorized
             if (wasUnauthorized) {
+                rejectedScope = libraryViewScope()
                 docs = []
                 viewScope = null
                 userLabel = null
             }
             error = String(failure)
-        } finally {
-            if (!signal?.aborted && !signingOut) loaded = true
+            loaded = true
         }
     }
 
@@ -78,29 +87,36 @@
         }
         leaving = () => relayWatcher.abort()
         watchRelayChange(reopen, relayWatcher.signal)
-        const checkAccount = () => {
+        const source = transport()
+        const checkAccount = (readNewAccount = false) => {
             if (relayWatcher.signal.aborted) return
+            const previous = viewScope
             const next = libraryViewScope()
-            if (viewScope !== null && next !== viewScope && (next !== null || isKnownSignedOut())) reopen()
-            else paintSelectedAccount()
+            if (previous !== null && next !== previous && (next !== null || isKnownSignedOut())) reopen()
+            else {
+                paintSelectedAccount()
+                if (readNewAccount && next !== null && next !== previous && next !== rejectedScope) {
+                    void loadDocuments(source, false, relayWatcher.signal)
+                }
+            }
         }
         const provider = clerkPublishableKey()
         window.addEventListener('storage', () => {
             if (clerkPublishableKey() !== provider) reopen()
-            else checkAccount()
+            else checkAccount(true)
         }, { signal: relayWatcher.signal })
         clearAssetMisses()
         paintSelectedAccount()
-        const source = transport()
-        void loadDocuments(source, false, relayWatcher.signal)
+        let firstReadSettled = false
+        void loadDocuments(source, false, relayWatcher.signal).finally(() => (firstReadSettled = true))
         let stopAccountWatch: void | (() => void)
         if (clerkEnabled()) {
             void ensureClerk().then((clerk) => {
                 if (relayWatcher.signal.aborted) return
                 // The SDK can confirm the same owner before a fresh token
                 // or library GET finishes. Reuse just that owner's cache now.
-                checkAccount()
-                if (!relayWatcher.signal.aborted) stopAccountWatch = clerk?.addListener(checkAccount)
+                checkAccount(firstReadSettled)
+                if (!relayWatcher.signal.aborted) stopAccountWatch = clerk?.addListener(() => checkAccount(true))
             }).catch(() => {}).finally(() => {
                 if (!relayWatcher.signal.aborted) checkingAccount = false
             })

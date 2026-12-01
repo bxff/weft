@@ -140,9 +140,12 @@ interface DocumentListState {
 type ScopedDocuments = { scope: string; docs: DocumentInfo[] }
 const documentLists = new WeakMap<HttpTransport, DocumentListState>()
 
+/** The request no longer belongs to the selected view. Not a relay refusal. */
+export class LibrarySelectionChanged extends Error {}
+
 export async function cachedDocuments(source: Transport = transport(), refresh = false): Promise<DocumentInfo[]> {
     const { scope, docs } = await scopedDocuments(source, refresh)
-    if (scope !== libraryViewScope()) throw new EngineFailure({ _tag: 'Unauthorized' })
+    if (scope !== libraryViewScope()) throw new LibrarySelectionChanged()
     return docs
 }
 
@@ -154,8 +157,7 @@ export function scopedDocuments(
 ): Promise<ScopedDocuments> {
     const scope = libraryViewScope()
     const selected = instance?.transport
-    const unauthorized = () => new EngineFailure({ _tag: 'Unauthorized' })
-    if (!selected || source !== selected) return Promise.reject(unauthorized())
+    if (!selected || source !== selected) return Promise.reject(new LibrarySelectionChanged())
     const isCurrent = (owner: string | null) =>
         selected === instance?.transport && (owner === null || owner === libraryViewScope())
 
@@ -176,7 +178,7 @@ export function scopedDocuments(
             let requestedScope = scope
             try {
                 const docs = await selected.listDocuments((token) => {
-                    if (!isCurrent(scope)) return false
+                    if (!isCurrent(scope)) throw new LibrarySelectionChanged()
                     if (!token) {
                         const confirmed = libraryViewScope()
                         if (confirmed && !isKnownSignedOut()) {
@@ -188,16 +190,17 @@ export function scopedDocuments(
                     // Pin the response to the credential actually sent, even
                     // when the request started before an account was known.
                     const owner = libraryViewScope(token)
-                    if (!owner || (scope !== null && scope !== owner)) return false
+                    if (!owner || (scope !== null && scope !== owner)) throw new LibrarySelectionChanged()
                     requestedScope = owner
                     return true
                 })
-                if (!requestedScope || !isCurrent(requestedScope)) throw unauthorized()
+                if (!requestedScope || !isCurrent(requestedScope)) throw new LibrarySelectionChanged()
                 if (revision !== list.revision) continue
                 cacheDocumentList(requestedScope, docs)
                 return { scope: requestedScope, docs }
             } catch (error) {
-                if (!isCurrent(requestedScope)) throw unauthorized()
+                if (!isCurrent(requestedScope)) throw new LibrarySelectionChanged()
+                if (error instanceof LibrarySelectionChanged) throw error
                 if (revision !== list.revision) continue
                 if (error instanceof EngineFailure && error.error._tag === 'Unauthorized') {
                     clearCachedDocumentList(requestedScope)
@@ -214,7 +217,7 @@ export function scopedDocuments(
                 throw error
             }
         }
-        throw unauthorized()
+        throw new LibrarySelectionChanged()
     }
     const list = state
     const request = read(list).finally(() => list.pending.delete(scope))
