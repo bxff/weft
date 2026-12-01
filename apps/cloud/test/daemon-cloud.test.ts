@@ -308,6 +308,75 @@ for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'capacity',
     }, 15_000)
 }
 
+itDaemon('an oversized new source cannot block a resident PDF replacement at quota', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-source-replacement-'))
+    const tabletStore = join(root, 'xochitl')
+    const config = join(root, 'cloud.json')
+    const user = 'source-replacement-quota'
+    const headers = { authorization: 'Bearer dev:' + user }
+    const resident = crypto.randomUUID()
+    const newcomer = crypto.randomUUID()
+    const file = (id: string) => '/api/documents/' + id + '/file'
+    const before = '%PDF-1.4\n% original\n%%EOF'
+    const after = '%PDF-1.4\n% replaced\n%%EOF'
+    const pair = await fetch(cloudUrl + '/api/pair', { method: 'POST', headers, body: '{}' })
+    const { token } = await pair.json() as { token: string }
+    cloud.store.setUserQuota(user, 'sources', before.length)
+    const writePdf = (id: string, payload: string, lastOpened: number) => {
+        mkdirSync(join(tabletStore, id), { recursive: true })
+        writeFileSync(join(tabletStore, id + '.metadata'), JSON.stringify({
+            visibleName: id, parent: '', type: 'DocumentType',
+            lastOpened: String(lastOpened), lastModified: String(lastOpened),
+        }))
+        writeFileSync(join(tabletStore, id + '.content'), JSON.stringify({
+            fileType: 'pdf', formatVersion: 2, cPages: { pages: [{ id: crypto.randomUUID() }] },
+        }))
+        writeFileSync(join(tabletStore, id + '.pdf'), payload)
+    }
+    const attempts: { path: string; status: number }[] = []
+    const gate = Bun.serve({
+        hostname: '127.0.0.1', port: 0,
+        async fetch(req) {
+            const { pathname, search } = new URL(req.url)
+            if (pathname === '/ws') return new Response(null, { status: 503 })
+            const response = await fetch(new Request(cloudUrl + pathname + search, req))
+            if (req.method === 'PUT' && (pathname === file(resident) || pathname === file(newcomer))) {
+                attempts.push({ path: pathname, status: response.status })
+            }
+            return response
+        },
+    })
+    writeFileSync(config, JSON.stringify({ url: 'http://127.0.0.1:' + gate.port, token }))
+    const start = () => spawn([DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', tabletStore,
+        '--templates-dir', join(root, 'templates'), '--cloud-config', config],
+    { env: { ...process.env, CLOUD_PULL_SECS: '1' }, stderr: 'ignore' })
+    const storedSource = async () => (await fetch(cloudUrl + file(resident), { headers })).text()
+    writePdf(resident, before, Date.now() - 1000)
+    let child = start()
+    try {
+        await until(async () => attempts.length >= 1 && await storedSource() === before ? true : null)
+        child.kill()
+        await child.exited
+        writeFileSync(join(tabletStore, resident + '.pdf'), after)
+        writePdf(newcomer, '%PDF-1.4\n%' + ' '.repeat(256) + '\n%%EOF', Date.now())
+        child = start()
+        await until(async () => attempts.length >= 3 && await storedSource() === after ? true : null, 5000)
+
+        expect(attempts).toEqual([
+            { path: file(resident), status: 200 },
+            { path: file(newcomer), status: 507 },
+            { path: file(resident), status: 200 },
+        ])
+        const usage = await fetch(cloudUrl + '/api/usage', { headers })
+        expect((await usage.json()).sources).toMatchObject({ bytes: after.length, limit: before.length })
+    } finally {
+        child.kill()
+        await child.exited
+        gate.stop(true)
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 30_000)
+
 itDaemon('daemon -> cloud: the local store (page + asset) is mirrored up', async () => {
     const expected = new Uint8Array(readFileSync(pagePath))
     const inCloud = await until(async () => {
