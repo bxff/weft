@@ -6,6 +6,7 @@
 
 import { test, expect, type Page } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
+import { RM_SCALE } from '../packages/rm-ink/src/index'
 
 useCloudMode()
 
@@ -143,6 +144,55 @@ test('PDF page opens, shows underlay, and accepts ink (creates the .rm)', async 
         )
         .toBe(200)
     await page.screenshot({ path: 'e2e/artifacts/pdf.png' })
+})
+
+test('an inserted PDF note uses the native notebook border between source pages', async ({ page }) => {
+    const root = page.getByTestId('editor-root')
+    const border = root.getByTestId('editor-page-border')
+    const pdf = root.locator('img[src^="data:image/jpeg"]')
+    const template = root.getByTestId('template-underlay')
+    const strip = page.getByTestId('page-strip')
+    const pdfPointToInk = 227 / 72
+
+    const expectSource = async (width: number, height: number) => {
+        await expect(template).toHaveCount(0)
+        await expect(pdf).toBeVisible()
+        await expect.poll(() => pdf.evaluate((image: HTMLImageElement) => [
+            image.naturalWidth, image.naturalHeight,
+        ])).toEqual([width * 2, height * 2])
+        const borderWidth = width * pdfPointToInk * RM_SCALE
+        const rect = await border.evaluate(el => ({ x: el.style.left, w: el.style.width }))
+        // The editor suppresses page rect updates smaller than one CSS pixel.
+        expect(Math.abs(parseFloat(rect.w) - borderWidth)).toBeLessThan(1)
+        expect(await pdf.evaluate(el => ({ x: el.style.left, w: el.style.width }))).toEqual(rect)
+    }
+
+    await page.goto(`/app/${PDF}/${PDF_PAGE}`)
+    await expectSource(445, 594) // redir 0 must still select the first source page
+
+    await strip.getByRole('link', { name: '›' }).click()
+    await expect(strip).toContainText('2 / 3')
+    await waitForSynced(page)
+    await expect(pdf).toHaveCount(0)
+    await expect(template).toBeVisible()
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(2216 * RM_SCALE)
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.height))).toBeCloseTo(3600 * RM_SCALE)
+
+    const ink = root.locator('.tl-shape[data-shape-type="draw"]:visible').first()
+    await expect(ink).toBeVisible()
+    const [pageBox, inkBox] = await Promise.all([border.boundingBox(), ink.boundingBox()])
+    expect(inkBox!.x).toBeGreaterThan(pageBox!.x)
+    expect(inkBox!.x + inkBox!.width).toBeLessThan(pageBox!.x + pageBox!.width)
+
+    await strip.getByRole('link', { name: '›' }).click()
+    await expect(strip).toContainText('3 / 3')
+    await expectSource(560, 400) // the second source page is rotated 90 degrees
+
+    await strip.getByRole('link', { name: '‹' }).click()
+    await expect(strip).toContainText('2 / 3')
+    await expect(template).toBeVisible()
+    await expect(pdf).toHaveCount(0)
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(2216 * RM_SCALE)
 })
 
 test('IMAGE page renders the embedded photo as a tldraw image shape (E26)', async ({ page }) => {
