@@ -556,6 +556,7 @@ export class StudioController {
                 ...(this.interruptedImageRecovery === 'enabled' && {
                     imageStorage: storage,
                     imagePublicationScope: () => this.currentImageScope(),
+                    imagePublicationBearerAllowed: bearer => !!bearer && libraryViewScope(bearer) !== null,
                     onHeldImages: (jobs: HeldImage[], legacy: boolean) => {
                         if (this.disposed) return
                         const current = this.imageOwner === null || this.currentImageScope() !== null
