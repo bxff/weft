@@ -184,13 +184,17 @@ test('an operation range crossing relay authorities provides no continuity recei
         Response.json(body(2), { headers: { 'x-weft-snapshot-authority': 'new' } }),
         Response.json(body(2), { headers: { 'x-weft-snapshot-authority': 'new' } }),
         Response.json(body(2)),
+        Response.json({ snapshotSeq: 1, ops: [] }),
     ], async (client) => {
         const authorities: [string | undefined, boolean | undefined][] = []
-        const observe = (authority: string | undefined, legacy?: boolean) => { authorities.push([authority, legacy]) }
+        const observe = (authority: string | undefined, _scope?: string, legacy?: boolean) => {
+            authorities.push([authority, legacy])
+        }
         expect((await client.opsSince(doc, page, 0, 1, observe)).map(op => op.seq)).toEqual([1, 2])
         expect((await client.opsSince(doc, page, 1, 1, observe)).map(op => op.seq)).toEqual([2])
         expect((await client.opsSince(doc, page, 1, 1, observe)).map(op => op.seq)).toEqual([2])
-        expect(authorities).toEqual([[undefined, false], ['new', false], [undefined, true]])
+        expect(await client.opsSince(doc, page, 2, 1, observe)).toEqual([])
+        expect(authorities).toEqual([[undefined, false], ['new', false], [undefined, true], [undefined, false]])
     })
 })
 

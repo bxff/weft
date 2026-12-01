@@ -13,7 +13,8 @@ production environment and deploy the frontend. An unset value keeps the
 original hosted upload path. Same-origin installations and self-hosted relay
 overrides enable recovery by default when the browser supports it.
 Earlier photo-capable relays can still place the photo if the checkpoint is
-authoritative and its unstamped operation tail is empty.
+authoritative and its empty operation tail includes the checkpoint sequence
+and operation head.
 
 With recovery enabled, the browser does not fall back to the old write routes. If the relay is
 rolled back, a new drop remains on the original browser and is shown as not

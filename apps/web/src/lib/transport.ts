@@ -17,6 +17,7 @@ export function transport(): HttpTransport {
         const transport = new HttpTransport({
             baseUrl: relay,
             documentListBaseUrl: isManagedHosted() ? window.location.origin : undefined,
+            scopeForBearer: libraryViewScope,
             getAuthToken: async () => {
                 if (connection().cloudUrl !== relay) throw new EngineFailure({ _tag: 'Unauthorized' })
                 const token = await getAuthToken()

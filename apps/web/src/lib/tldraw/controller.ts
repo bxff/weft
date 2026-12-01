@@ -526,6 +526,11 @@ export class StudioController {
                 }),
                 cachePrimary: primaryAtOpen,
                 adoptOrphanAuthor,
+                eraseEvidenceScope: () => {
+                    if (this.disposed || connection().cloudUrl !== openedRelay) return null
+                    const current = libraryViewScope()
+                    return this.deviceTextScope === null || this.deviceTextScope === current ? current : null
+                },
                 onPatch: (patch) => this.onPatches([patch]),
                 onPatchBatch: (patches) => this.onPatches(patches),
                 onStatus: (status) => {

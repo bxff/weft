@@ -11,6 +11,8 @@ import {
     applyInkDeltas,
     decodeOp,
     encodeOp,
+    isRetainedInkEraseKey,
+    MAX_RECENT_INK_ERASES,
     mergeOverlayOp,
     mergeOverlayDocuments,
     type AddItemOp,
@@ -51,6 +53,25 @@ interface PersistedState {
     observedSnapshotSeq?: number
     /** The relay identity verified for this cached page and account. */
     imageAuthority?: ScopedImageAuthority
+    /** Unmatched erases that the native base cannot encode on its own. */
+    inkEraseEvidence?: InkEraseEvidence
+}
+
+interface InkEraseEvidence {
+    scope: string
+    authority: string
+    snapshotSeq: number
+    opCursor: number
+    keys: string[]
+}
+
+function validInkEraseEvidence(evidence: InkEraseEvidence | undefined, snapshotSeq: number, opCursor: number) {
+    return evidence && typeof evidence.scope === 'string' && evidence.scope.length > 0 &&
+        typeof evidence.authority === 'string' && evidence.authority.length > 0 &&
+        Number.isSafeInteger(snapshotSeq) && snapshotSeq >= 0 && evidence.snapshotSeq === snapshotSeq &&
+        Number.isSafeInteger(opCursor) && opCursor > 0 && evidence.opCursor === opCursor &&
+        Array.isArray(evidence.keys) && evidence.keys.length > 0 && evidence.keys.length <= MAX_RECENT_INK_ERASES &&
+        evidence.keys.every(isRetainedInkEraseKey)
 }
 
 export type SyncStatus =
@@ -106,6 +127,8 @@ export interface OfflineSessionOptions extends ApplyOptions {
     historyAuthor?: string
     imagePublicationScope?: () => string | null
     onHeldImages?: (jobs: HeldImage[], legacy: boolean) => void
+    /** Current account and relay, when they still own this editor. */
+    eraseEvidenceScope?: () => string | null
 }
 
 export class OfflineSession {
@@ -133,6 +156,7 @@ export class OfflineSession {
     private recentInkErases = new Set<string>()
     private recentInkConnection: object | undefined
     private recentInkAuthority: string | undefined
+    private inkEraseEvidence: InkEraseEvidence | undefined
     private observedSnapshotSeq: number | undefined
     private bootstrapped = false
     private inflight: Promise<void> | null = null
@@ -429,6 +453,10 @@ export class OfflineSession {
             this.lastSnapshotSeq = state.lastSnapshotSeq ?? 0
             if (state.observedSnapshotSeq === this.lastSnapshotSeq) {
                 this.observedSnapshotSeq = state.observedSnapshotSeq
+                if (this.opts.eraseEvidenceScope &&
+                    validInkEraseEvidence(state.inkEraseEvidence, this.lastSnapshotSeq, this.opCursor)) {
+                    this.inkEraseEvidence = state.inkEraseEvidence
+                }
             }
             // a persisted replica is already bootstrapped (it has a cursor +
             // base); pull resumes from opCursor.
@@ -460,6 +488,7 @@ export class OfflineSession {
             lastSnapshotSeq: this.lastSnapshotSeq,
             ...(this.observedSnapshotSeq !== undefined ? { observedSnapshotSeq: this.observedSnapshotSeq } : {}),
             ...(this.cachedImageAuthority && { imageAuthority: this.cachedImageAuthority }),
+            ...(this.inkEraseEvidence ? { inkEraseEvidence: this.inkEraseEvidence } : {}),
         }
         const stateBytes = new TextEncoder().encode(JSON.stringify(state))
         const write = this.storage.setPair([this.key('base'), base], [this.key('state'), stateBytes], active)
@@ -987,7 +1016,10 @@ export class OfflineSession {
                 baseRevision,
             )
             if (!merged && gen === this.generation && !this.disposed) {
-                if (seq > this.lastSnapshotSeq) this.recentInkErases.clear()
+                if (seq > this.lastSnapshotSeq) {
+                    this.recentInkErases.clear()
+                    this.inkEraseEvidence = undefined
+                }
                 this.lastSnapshotSeq = Math.max(this.lastSnapshotSeq, seq)
                 await this.persist(gen) // record the published seq durably
             }
@@ -1000,15 +1032,32 @@ export class OfflineSession {
         const connection = this.transport.pageEventsConnection
         const imageScope = this.imagePrefix()
         const cachedAuthority = this.imagePlacementAuthority
+        const scopeAtStart = this.opts.eraseEvidenceScope?.()
+        const previousEvidence = this.inkEraseEvidence
         let sinceSnapshot = this.bootstrapped && !force ? this.lastSnapshotSeq : undefined
-        const observed: { snapshot?: string | undefined; tail?: string | undefined; legacyTail?: boolean } = {}
-        const observeSnapshot = (authority: string | undefined) => { observed.snapshot = authority }
-        const observeTail = (authority: string | undefined, legacyWithoutAuthority = false) => {
-            observed.tail = authority
-            observed.legacyTail = legacyWithoutAuthority
+        let snapshotAuthority: string | undefined
+        let snapshotScope: string | undefined
+        let tailAuthority: string | undefined
+        let tailScope: string | undefined
+        let legacyPhotoTail = false
+        const observeSnapshot = (authority: string | undefined, scope?: string) => {
+            snapshotAuthority = authority
+            snapshotScope = scope
         }
-        const belongsToNewImageAuthority = () => imageScope !== null &&
-            isImagePublicationAuthority(observed.snapshot) && observed.snapshot !== cachedAuthority
+        const observeTail = (authority: string | undefined, scope?: string, legacyWithoutAuthority = false) => {
+            tailAuthority = authority
+            tailScope = scope
+            legacyPhotoTail = legacyWithoutAuthority
+        }
+        const belongsToNewImageAuthority = () => {
+            // Enabling photo recovery can encounter a checkpoint whose scope
+            // and authority were already proven by erase recovery alone.
+            const eraseAuthority = previousEvidence && snapshotScope === previousEvidence.scope &&
+                snapshotScope === this.opts.eraseEvidenceScope?.() && (!scopeAtStart || scopeAtStart === snapshotScope)
+                ? previousEvidence.authority : undefined
+            return imageScope !== null && isImagePublicationAuthority(snapshotAuthority) &&
+                snapshotAuthority !== (cachedAuthority ?? eraseAuthority)
+        }
         let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot, observeSnapshot)
         if (!active()) return false
         if (sinceSnapshot !== undefined && belongsToNewImageAuthority()) {
@@ -1018,7 +1067,11 @@ export class OfflineSession {
             snap = await this.transport.getSnapshot!(this.docId, this.pageId, undefined, observeSnapshot)
             if (!active()) return false
         }
-        if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot) snap = null
+        let resetInkHistory = false
+        if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot) {
+            resetInkHistory = true
+            snap = null
+        }
         // A live socket covers edits accepted after this checkpoint was read.
         let skipTail = !force && sinceSnapshot === undefined && snap?.complete === true &&
             connection !== undefined && connection === this.transport.pageEventsConnection &&
@@ -1031,8 +1084,9 @@ export class OfflineSession {
             if (!active()) return false
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
-            observed.snapshot = observed.tail = undefined
-            observed.legacyTail = false
+            resetInkHistory = true
+            snapshotAuthority = snapshotScope = tailAuthority = tailScope = undefined
+            legacyPhotoTail = false
             skipTail = false
             snap = await this.transport.getSnapshot!(this.docId, this.pageId, undefined, observeSnapshot)
             if (!active()) return false
@@ -1043,8 +1097,21 @@ export class OfflineSession {
         if (!active()) return false
 
         const liveConnection = connection === this.transport.pageEventsConnection ? connection : undefined
-        const authority = observed.snapshot === observed.tail ? observed.snapshot : undefined
-        if (liveConnection !== this.recentInkConnection || authority !== this.recentInkAuthority) {
+        const authority = snapshotAuthority === tailAuthority ? snapshotAuthority : undefined
+        const scope = snapshotScope === tailScope && snapshotScope === this.opts.eraseEvidenceScope?.() &&
+            (!scopeAtStart || scopeAtStart === snapshotScope) ? snapshotScope : undefined
+        // A reopened editor may pull before its socket connects. Only the
+        // same authenticated relay range can extend the saved evidence.
+        const resumed = !force && !snap && !resetInkHistory && previousEvidence && scope && authority &&
+            previousEvidence.scope === scope && previousEvidence.authority === authority &&
+            previousEvidence.snapshotSeq === this.lastSnapshotSeq && previousEvidence.opCursor === this.opCursor &&
+            this.observedSnapshotSeq === this.lastSnapshotSeq
+        const scopedCarry = !this.opts.eraseEvidenceScope || (scope !== undefined && (!resetInkHistory || snap !== null))
+        const carryErases = (liveConnection !== undefined && authority !== undefined && scopedCarry) || Boolean(resumed)
+        if (resumed) {
+            this.recentInkErases = new Set(previousEvidence.keys)
+        } else if (this.opts.eraseEvidenceScope || resetInkHistory ||
+            liveConnection !== this.recentInkConnection || authority !== this.recentInkAuthority) {
             this.recentInkErases.clear()
         }
         this.recentInkConnection = liveConnection
@@ -1085,10 +1152,13 @@ export class OfflineSession {
         const priorInk = snap && !publishReplacement && batch.some(op => op.op === 'add' || op.op === 'tombstone')
             ? snapshotKnownState(this.baseDoc) : null
         if (records.length) {
-            this.applyOpBatch(batch, liveConnection !== undefined && authority !== undefined, collectReplacement)
+            this.applyOpBatch(batch, carryErases, collectReplacement)
             this.opCursor = records[records.length - 1]!.seq
         }
         if (snap || this.lastSnapshotSeq === 0) this.observedSnapshotSeq = this.lastSnapshotSeq
+        this.inkEraseEvidence = scope && authority && this.recentInkErases.size && this.observedSnapshotSeq === this.lastSnapshotSeq
+            ? { scope, authority, snapshotSeq: this.lastSnapshotSeq, opCursor: this.opCursor, keys: [...this.recentInkErases] }
+            : undefined
         const replayedInk = snapshotBase && snapshotBase !== this.baseDoc
         const repaired = snap ? this.runAudit(collectReplacement, {
             previous: replayedInk ? snapshotBase : previous,
@@ -1109,8 +1179,8 @@ export class OfflineSession {
         const sameImageScope = !!imageScope && this.imagePrefix() === imageScope
         // An unstamped legacy tail can use the checkpoint's authority only
         // when it contributed no operations to the photo's source state.
-        const checkpointAlone = skipTail || (observed.legacyTail && records.length === 0)
-        const imageAuthority = checkpointAlone ? observed.snapshot : authority
+        const checkpointAlone = skipTail || (legacyPhotoTail && records.length === 0)
+        const imageAuthority = checkpointAlone ? snapshotAuthority : authority
         this.snapshotAuthority = sameImageScope && isImagePublicationAuthority(imageAuthority) ? imageAuthority : null
         const authorityChanged = sameImageScope
             ? this.snapshotAuthority !== cachedAuthority ||
@@ -1121,7 +1191,8 @@ export class OfflineSession {
                 ? { scope: imageScope, authority: this.snapshotAuthority }
                 : undefined
         }
-        if (first || replacing || records.length || this.checkpointDirty || authorityChanged) {
+        if (first || replacing || records.length || this.checkpointDirty || authorityChanged ||
+            (previousEvidence && !this.inkEraseEvidence)) {
             await this.persist(gen, records.length || repaired ? undefined : nativeBytes)
         }
         if (!active()) return false

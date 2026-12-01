@@ -844,11 +844,12 @@ const hostedImageBuilds = process.env.WEFT_HOSTED_IMAGE_BUILDS
 const hostedFrontendPort = '17600'
 const hostedRelayPort = '17603'
 
-for (const mode of ['default', 'enabled', 'rollback', 'self-host override'] as const) {
+for (const mode of ['default', 'enabled', 'previous default', 'rollback', 'self-host override'] as const) {
     test(`managed hosted image recovery uses the configured upload path: ${mode}`, async ({ context, page }) => {
-        const previousRelay = mode === 'default' || mode === 'rollback'
-        const defaultBuild = mode === 'default' || mode === 'self-host override'
-        test.skip(!hostedImageBuilds || (previousRelay && !previous), 'Build the hosted variants and the previous relay')
+        const previousRelay = mode === 'previous default' || mode === 'rollback'
+        const defaultBuild = mode === 'default' || mode === 'previous default' || mode === 'self-host override'
+        test.skip(!hostedImageBuilds, 'Build the hosted default and opt-in variants')
+        test.skip(previousRelay && !previous, 'Set WEFT_PREVIOUS_RELEASE to the previous source checkout')
         const relay = await startTestRelay({}, {
             port: hostedRelayPort,
             ...(previousRelay && { sourceRoot: previous! }),
@@ -860,6 +861,13 @@ for (const mode of ['default', 'enabled', 'rollback', 'self-host override'] as c
                 staticDir: join(hostedImageBuilds!, defaultBuild ? 'default' : 'enabled'),
             })
             const n = await notebook(context, relay.origin, false)
+            if (!previousRelay) {
+                const snapshot = await context.request.get(`${n.api}/snapshot`, { headers: auth })
+                const ops = await context.request.get(`${n.api}/ops?since=0`, { headers: auth })
+                const authority = snapshot.headers()['x-weft-snapshot-authority']
+                expect(authority).toMatch(/^[a-f0-9-]{36}$/)
+                expect(ops.headers()['x-weft-snapshot-authority']).toBe(authority)
+            }
             await context.addInitScript(override => {
                 if (override) localStorage.setItem('weft-server-url', override)
                 else localStorage.removeItem('weft-server-url')
@@ -887,8 +895,9 @@ for (const mode of ['default', 'enabled', 'rollback', 'self-host override'] as c
             } else {
                 await expect.poll(n.read).toEqual({ images: 1, lines: 0 })
                 await expect(page.getByTestId('sync-status')).toHaveText('synced')
-                const assetPath = mode === 'default' ? '/assets/' : '/placement-assets/'
-                expect(writes).toEqual([expect.stringContaining(assetPath), mode === 'default' ? '/snapshot' : '/snapshot-once'])
+                const legacy = mode === 'default' || mode === 'previous default'
+                const assetPath = legacy ? '/assets/' : '/placement-assets/'
+                expect(writes).toEqual([expect.stringContaining(assetPath), legacy ? '/snapshot' : '/snapshot-once'])
             }
         } finally {
             await frontend?.stopAndWait()
