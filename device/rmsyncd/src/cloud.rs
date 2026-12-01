@@ -6,7 +6,6 @@
 use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
@@ -1384,21 +1383,6 @@ fn recovery_dir(cloud: &CloudState, doc: &str, page: &str) -> Option<PathBuf> {
     recovery::page_dir(cloud.recovery_root.as_deref()?, doc, page)
 }
 
-fn asset_hash(path: &std::path::Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(hex::encode(hasher.finalize()))
-}
-
-fn read_asset_hash(path: &std::path::Path) -> Option<Option<String>> {
-    match asset_hash(path) {
-        Ok(hash) => Some(Some(hash)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
-    }
-}
-
 /// Ordinary sync installs missing assets. Recovery verifies the manifest and
 /// writes only to its sidecar, never into the live notebook.
 async fn pull_asset(
@@ -1418,7 +1402,7 @@ async fn pull_asset(
     }
     let local = store.xochitl_dir.join(doc).join(page).join(name);
     let mut sidecar = sidecar;
-    let before = if let Some(hash) = expected {
+    if let Some(hash) = expected {
         let (dir, staged) = sidecar.as_mut()?;
         if recovery::has_asset(dir, hash) {
             return Some((false, None));
@@ -1439,15 +1423,14 @@ async fn pull_asset(
             recovery::save_asset(dir, hash, &bytes, budget).ok()?;
             return Some((false, None));
         }
-        None
     } else {
-        if local.try_exists().ok()? {
-            // Ordinary sync only fills missing assets. Do not hash existing
-            // files on every asset-aware inventory scan.
-            return Some((false, mtime_ms(&local)));
+        // Only a regular file satisfies the ordinary sync scan.
+        match std::fs::metadata(&local) {
+            Ok(meta) if meta.is_file() => return Some((false, None)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
         }
-        None
-    };
+    }
     let url = format!(
         "{}/api/documents/{doc}/pages/{page}/assets/{name}",
         config.url
@@ -1497,7 +1480,7 @@ async fn pull_asset(
         // Never acknowledge a sidecar fetch as a local device asset upload.
         return Some((false, None));
     }
-    if read_asset_hash(&local)? != before {
+    if local.try_exists().ok()? {
         return None;
     }
     store.write_asset(doc, page, name, &bytes).ok()?;
@@ -1604,18 +1587,15 @@ async fn reconcile_live_assets(
         return false;
     }
     let mut changed = Vec::new();
-    if pull_assets(state, client, config, cloud, doc, page, None, None, &mut changed, None)
+    let complete = pull_assets(state, client, config, cloud, doc, page, None, None, &mut changed, None)
         .await
-        .is_none()
-    {
-        return false;
-    }
+        .is_some();
     if let Some(conn) = &state.dbus {
         if !changed.is_empty() {
             crate::dbus::trigger_reload(conn, doc, &changed).await;
         }
     }
-    true
+    complete
 }
 
 /// Does the on-disk page hold content the cloud has never seen? True when
