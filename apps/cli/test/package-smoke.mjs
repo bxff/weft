@@ -27,6 +27,11 @@ try {
     const help = run(join(consumer, 'node_modules/.bin/weft'), ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
     for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook']) assert.ok(help.includes(subcommand))
+    const dryRelink = run(join(consumer, 'node_modules/.bin/weft'), [
+        'link', '--cloud', 'https://relay.example', '--token', 'test-token', '--dry-run',
+    ], consumer)
+    assert.match(dryRelink, /Dry run: would update the link/)
+    assert.ok(!dryRelink.includes('test-token'))
     console.log(`CLI smoke passed: ${archives[0]}`)
 } finally {
     rmSync(scratch, { recursive: true, force: true })

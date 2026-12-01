@@ -19,10 +19,11 @@ const USER = 'e2e'
 const AUTH = { authorization: `Bearer dev:${USER}` }
 const STORE = join(ROOT, '.dev-store')
 
-// Pages with ink that must exist before tests run; PDF/EPUB pages have no .rm and aren't gated on.
+// Pages with ink that must exist before tests run.
 const SEEDED_PAGES: [string, string][] = [
     ['11111111-1111-4111-a111-111111111111', 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'],
     ['22222222-2222-4222-a222-222222222222', 'bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'],
+    ['33333333-3333-4333-a333-333333333333', 'cccc0001-0000-4000-a000-0000000000cc'],
     ['44444444-4444-4444-a444-444444444444', 'dddddddd-dddd-4ddd-addd-dddddddddddd'],
     ['88888888-8888-4888-a888-888888888888', '99999999-9999-4999-a999-999999999999'],
     ['bbbb0001-0000-4000-a000-0000000000bb', 'bbbb0002-0000-4000-a000-0000000000bb'],

@@ -42,3 +42,6 @@ apps/web/static/fonts/rm-device/
 
 # Deployment-supplied font assets, never kept in source.
 apps/web/static/fonts/native-profile/
+
+# Self-host upgrade staging, locks and private database backups.
+/.weft-upgrade/

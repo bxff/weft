@@ -104,7 +104,7 @@ const uiOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { StudioController, type PageGeometry, type PageMeta } from './controller'
+import { StudioController, pdfSourcePageIndex, type PageGeometry, type PageMeta } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
@@ -305,6 +305,7 @@ function PageChrome({
     docId: string
     onPdfSize?: (w: number, h: number) => void
 }) {
+    const pdfIndex = pdfSourcePageIndex(meta)
     const [pdfImage, setPdfImage] = useState<string | null>(null)
     const [templateSrc, setTemplateSrc] = useState<string | null>(null)
     // source PDF is tablet-only (not on the cloud): show a banner instead of a
@@ -387,7 +388,7 @@ function PageChrome({
         // pagination) and /file serves it with PDF preference. An epub that
         // was never opened has no conversion yet -> pdf.js throws -> no
         // underlay until the device generates it.
-        if ((meta.docType !== 'pdf' && meta.docType !== 'epub') || meta.fileIndex === null) return
+        if (pdfIndex === null) return
         let cancelled = false
         setPdfImage(null)
         setSourceCold(false)
@@ -421,7 +422,7 @@ function PageChrome({
                 // (the "second time is still slow" report). IndexedDB holds them
                 // all, so a revisit is an instant cache read.
                 const rev = source.etag || 'norev'
-                const stalePrefix = `pdfimg4/${scope}/${docId}/${meta.fileIndex}/`
+                const stalePrefix = `pdfimg4/${scope}/${docId}/${pdfIndex}/`
                 const cacheKey = `${stalePrefix}${rev}`
                 const cached = scope ? await idb.get(cacheKey) : null
                 if (!active()) return
@@ -457,11 +458,11 @@ function PageChrome({
                 let page
                 const proxy = getCachedPdf(docKey, openDoc)
                 try {
-                    page = await proxy.then((d) => d.getPage(meta.fileIndex! + 1))
+                    page = await proxy.then((d) => d.getPage(pdfIndex + 1))
                 } catch {
                     evictCachedPdfIf(docKey, proxy)
                     page = await getCachedPdf(docKey, openDoc).then((d) =>
-                        d.getPage(meta.fileIndex! + 1),
+                        d.getPage(pdfIndex + 1),
                     )
                 }
                 if (!active()) return
@@ -500,7 +501,7 @@ function PageChrome({
         return () => {
             cancelled = true
         }
-    }, [meta.docType, meta.fileIndex, docId])
+    }, [meta.docType, pdfIndex, docId])
 
     return (
         <>

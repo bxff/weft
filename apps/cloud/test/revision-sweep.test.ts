@@ -60,12 +60,12 @@ test('revision sweep never mixes heads across a concurrent committed update', ()
                     const result = Reflect.apply(target[property], target, args)
                     if (!committed) {
                         committed = true
-                        peer.transaction(() => {
+                        writer.publishPage('u', 'doc', 'a', () => {
                             for (const page of ['a', 'b']) {
                                 writer.appendOps('u', 'doc', page, [operation], 'peer')
                                 writer.putSnapshot('u', 'doc', page, bytes)
                             }
-                        })()
+                        })
                     }
                     return result
                 }
