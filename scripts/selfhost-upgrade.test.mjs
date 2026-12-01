@@ -28,12 +28,13 @@ function fixture(t) {
   const mock = join(cwd, 'mock')
   const disk = join(cwd, 'disk')
   mkdirSync(join(dir, 'apps/web'), { recursive: true })
-  mkdirSync(join(dir, 'apps/cloud'), { recursive: true })
+  mkdirSync(join(dir, 'apps/cloud/src'), { recursive: true })
   mkdirSync(mock)
   mkdirSync(join(disk, 'data/weft.db-files'), { recursive: true })
   cpSync(join(repo, 'docker-compose.yml'), join(dir, 'docker-compose.yml'))
   cpSync(join(repo, 'docker-compose.selfhost.yml'), join(dir, 'docker-compose.selfhost.yml'))
   writeFileSync(join(dir, 'apps/cloud/Dockerfile'), 'FROM scratch\n')
+  writeFileSync(join(dir, 'apps/cloud/src/server.ts'), 'export {}\n')
   writeFileSync(join(dir, 'apps/web/package.json'), '{}\n')
   writeFileSync(join(dir, '.gitignore'), '.env\nbuild/\n.weft-upgrade/\n')
   writeFileSync(join(dir, 'app-revision'), 'old\n')
@@ -95,7 +96,14 @@ if(args[0]==='compose'){
 else if(args[0]==='cp'){
   if(mode==='copy-fail') failure(41);
   fs.cpSync(p.join(d,'data'),args[2],{recursive:true});
-}else if(!['build','tag','start','stop','exec'].includes(args[0])) failure(2);
+}else if(args[0]==='build'){
+  const context=args.at(-1);
+  // A regular non-root container user must read sources copied by Docker.
+  for(const dir of ['apps','apps/cloud','apps/cloud/src']){
+    if((fs.statSync(p.join(context,dir)).mode&0o005)!==0o005) failure(43);
+  }
+  if((fs.statSync(p.join(context,'apps/cloud/src/server.ts')).mode&0o004)===0) failure(44);
+}else if(!['tag','start','stop','exec'].includes(args[0])) failure(2);
 `)
   const realBun = run('which', ['bun'], cwd).stdout.trim()
   writeFileSync(join(mock, 'bun'), `#!/usr/bin/env bash

@@ -131,7 +131,9 @@ fi
 
 # Stage exact inputs and copy the existing browser build settings.
 stage=$(mktemp -d "$state/stage.XXXXXXXX")
-git archive "$revision" | tar -x -C "$stage"
+# Keep the outer staging directory private, but do not strip read/traverse
+# permissions on sources copied into the image, which runs as USER bun.
+git -c tar.umask=0022 archive "$revision" | (umask 022; tar -x -C "$stage")
 new_config=$(configuration "$stage" config --format json | validate_config) || fail 'target no longer supports the standard deployment; upgrade manually from its release notes'
 [[ "$(jq -r .project <<< "$new_config")" == "$project" && "$(jq -r .data <<< "$new_config")" == "$volume" ]] ||
     fail 'target changes the Compose project or data volume'
