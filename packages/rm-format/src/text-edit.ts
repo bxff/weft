@@ -11,7 +11,7 @@ import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence'
 import type { Text } from './scene-items'
 import { expandItem, paragraphStyleWriteExtra } from './text-doc'
 import type { RmDocument } from './document'
-import { uuidToBytesLE, effectiveRootTextWidth, type RootTextBlock, type TextItem } from './blocks'
+import { uuidToBytesLE, effectiveRootTextWidth, RootTextWireConflict, type RootTextBlock, type TextItem } from './blocks'
 
 const ZERO = crdtId(0, 0)
 const EMPTY = new Uint8Array(0)
@@ -150,6 +150,7 @@ function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
             out.push(item)
             continue
         }
+        if (item.valueWire) throw new RootTextWireConflict('Removing this text would discard native value bytes')
         // split the run into kept / tombstoned segments, preserving ids
         let seg: CrdtSequenceItem<string | number>[] = []
         let segDeleted: boolean | null = null
@@ -377,8 +378,35 @@ export function rootTextUnresolvedMergeSlots(base: RmDocument, other: RmDocument
  * keeps its own column position.
  */
 export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
-    const ob = other.rootTextBlock
-    if (!ob) return
+    const current = base.rootTextBlock
+    const incoming = other.rootTextBlock
+    if (!incoming) return
+    if (!current?.textItems.some(item => item.valueWire) && !incoming.textItems.some(item => item.valueWire)) {
+        mergeRootText(base, other, incoming)
+        return
+    }
+
+    // Merging may discover a wire conflict after author remaps or additions.
+    // Keep those edits private until the merge can finish without losing bytes.
+    const draft = base.forkForInkEdits()
+    if (current) draft.blocks[base.blocks.indexOf(current)] = {
+        ...current, textItems: [...current.textItems],
+        text: { ...current.text, styles: new Map(current.text.styles) },
+    }
+    mergeRootText(draft, other, incoming)
+    for (const [index, block] of draft.blocks.entries()) base.blocks[index] = block
+}
+
+function assertSameWire(existing: TextItem | undefined, incoming: TextItem): void {
+    const left = existing?.valueWire?.bytes
+    const right = incoming.valueWire!.bytes
+    if (!left || left.length !== right.length || !left.every((byte, index) => byte === right[index]) ||
+        existing?.deletedLength !== incoming.deletedLength) {
+        throw new RootTextWireConflict('Merging this text would discard native value bytes')
+    }
+}
+
+function mergeRootText(base: RmDocument, other: RmDocument, ob: RootTextBlock): void {
     // AUTHOR REMAP (E2): item ids are (authorIndex, clock) with FILE-LOCAL
     // indices. Copying another file's items verbatim hands xochitl ids whose
     // author index means a different (or no) author here — the device then
@@ -511,21 +539,29 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
     let clockMax = base.maxClock()
     const clockMap = new Map<string, CrdtId>()
     const followClock = (id: CrdtId): CrdtId => clockMap.get(crdtIdKey(id)) ?? id
-    const existingShape = new Set(
-        bb.textItems.map(
-            (i) =>
-                `${i.itemId.part1}|${crdtIdKey(i.leftId)}|${crdtIdKey(i.rightId)}|${i.deletedLength}|${JSON.stringify(i.value ?? null)}`,
-        ),
-    )
+    const shapeKey = (item: TextItem) =>
+        `${item.itemId.part1}|${crdtIdKey(item.leftId)}|${crdtIdKey(item.rightId)}|${item.deletedLength}|${JSON.stringify(item.value ?? null)}`
+    const existingShape = new Map(bb.textItems.map(item => [shapeKey(item), item]))
+    const existingIds = ob.textItems.some(item => item.valueWire)
+        ? new Map(bb.textItems.map(item => [crdtIdKey(item.itemId), item])) : null
     const toDelete: CrdtId[] = []
     for (const rawItem of ob.textItems) {
         let item = remapItem(rawItem)
         item = { ...item, leftId: followClock(item.leftId), rightId: followClock(item.rightId) }
         const chars = [...expandItem(item as CrdtSequenceItem<string | number>)]
         const unseen = chars.filter((c) => !baseState.has(crdtIdKey(c.itemId)))
+        if (item.valueWire && unseen.length < chars.length) {
+            if (unseen.length) throw new RootTextWireConflict('Splitting this text would discard native value bytes')
+            assertSameWire(existingIds?.get(crdtIdKey(item.itemId)), item)
+            continue
+        }
         if (unseen.length === chars.length) {
-            const shape = `${item.itemId.part1}|${crdtIdKey(item.leftId)}|${crdtIdKey(item.rightId)}|${item.deletedLength}|${JSON.stringify(item.value ?? null)}`
-            if (existingShape.has(shape)) continue // republished identical edit
+            const shape = shapeKey(item)
+            const existing = existingShape.get(shape)
+            if (existing) {
+                if (item.valueWire) assertSameWire(existing, item)
+                continue
+            }
             const span =
                 item.deletedLength > 0
                     ? item.deletedLength
@@ -544,7 +580,7 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
             }
             clockMax = Math.max(clockMax, item.itemId.part2 + span - 1)
             bb.textItems.push(item)
-            existingShape.add(shape)
+            existingShape.set(shape, item)
             continue
         }
         for (const c of chars) {

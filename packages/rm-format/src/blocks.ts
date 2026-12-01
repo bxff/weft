@@ -190,7 +190,11 @@ export interface TextItem {
     deletedLength: number
     /** string fragment | format code | null (no value subblock on wire). */
     value: string | number | null
+    /** Value body with bytes outside the canonical string/format encoding. */
+    valueWire?: { decoded: string | number; bytes: Uint8Array }
 }
+
+export class RootTextWireConflict extends Error {}
 
 /** Any block we could not fully parse: preserved verbatim. */
 export interface RawBlock extends BlockBase {
@@ -613,14 +617,13 @@ function readRootText(reader: TaggedBlockReader, version: BlockVersion): RootTex
         const leftId = reader.readId(3)
         const rightId = reader.readId(4)
         const deletedLength = reader.readInt(5)
-        let value: string | number | null = null
-        if (reader.hasSubblock(6)) {
-            const [text, fmt] = reader.readStringWithFormat(6)
-            value = fmt !== null ? fmt : text
-        }
+        const field = reader.hasSubblock(6) ? reader.readRootTextValue(6) : null
         const itemExtra = reader.endSubblock()
         if (itemExtra.length > 0) throw new Error('text item leftover')
-        textItems.push({ itemId, leftId, rightId, deletedLength, value })
+        textItems.push({
+            itemId, leftId, rightId, deletedLength, value: field?.value ?? null,
+            ...(field?.original && { valueWire: { decoded: field.value, bytes: field.original } }),
+        })
     }
     assertEmpty(reader.endSubblock(), 'rootText 2.1.1')
     assertEmpty(reader.endSubblock(), 'rootText 2.1')
@@ -919,7 +922,12 @@ function writeBlockBody(writer: TaggedBlockWriter, block: RmBlock): void {
                                 writer.writeId(3, item.leftId)
                                 writer.writeId(4, item.rightId)
                                 writer.writeInt(5, item.deletedLength)
-                                if (item.value !== null) {
+                                if (item.valueWire) {
+                                    if (item.value !== item.valueWire.decoded) {
+                                        throw new RootTextWireConflict('Editing this text value would discard native bytes')
+                                    }
+                                    writer.writeBytesSubblock(6, item.valueWire.bytes)
+                                } else if (item.value !== null) {
                                     if (typeof item.value === 'number') {
                                         writer.writeStringWithFormat(6, '', item.value)
                                     } else {

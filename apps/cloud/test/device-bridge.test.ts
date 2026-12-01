@@ -1293,6 +1293,38 @@ test.each(['browser', 'tablet'] as const)('an ambiguous %s text author cannot re
     }
 })
 
+test('a conflicting native text value leaves the relay page available for older tablets', async () => {
+    const relay = startCloud({ port: 0 })
+    const store = relay.store
+    const accepted = RmDocument.empty(TABLET_AUTHOR)
+    createRootText(accepted)
+    insertText(accepted, null, 'A', { authorUuid: TABLET_AUTHOR })
+    const incoming = RmDocument.parse(accepted.serialize())
+    const value = new TaggedBlockWriter()
+    value.data.writeVaruint(5)
+    value.data.writeBool(true)
+    value.data.writeBytes(new TextEncoder().encode('Alpha'))
+    value.writeInt(3, 7)
+    Object.assign(accepted.rootTextBlock!.textItems[0]!, {
+        value: 'Alpha', valueWire: { decoded: 'Alpha', bytes: value.getBytes() },
+    })
+    store.putSnapshot(U, D, P, encodeSnapshotFixture(accepted.serialize()))
+    const head = store.reconstructDevicePage(U, D, P)
+    const token = store.mintDeviceToken(U, 'test tablet')
+    try {
+        const reply = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/rm`, {
+            method: 'PUT',
+            headers: { 'x-device-token': token, 'x-base-revision': 'ops:0' },
+            body: incoming.serialize() as unknown as BodyInit,
+        })
+        expect(reply.status).toBe(422)
+        expect(await reply.json()).toEqual({ error: 'unsupported-native-text-value' })
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(head)
+    } finally {
+        relay.stop()
+    }
+})
+
 test.each(['browser', 'tablet'] as const)('a stale %s save adopts the newer native text width', publisher => {
     const store = freshStore()
     const original = RmDocument.empty(TABLET_AUTHOR)

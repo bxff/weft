@@ -105,3 +105,4 @@ export {
     type FormatPlan,
     type CodePointDiff,
 } from './text-edit'
+export { RootTextWireConflict } from './blocks'

@@ -234,18 +234,37 @@ export class TaggedBlockReader {
         })
     }
 
-    /** String subblock optionally followed by an int format code. */
-    readStringWithFormat(index: number): [string, number | null] {
+    /** Root text values can carry a format code or fields newer than this reader. */
+    readRootTextValue(index: number): { value: string | number; original?: Uint8Array } {
         this.beginSubblock(index)
+        const start = this.data.tell()
         const length = this.data.readVaruint()
-        const isAscii = this.data.readBool()
-        if (!isAscii) throw new Error('expected is_ascii flag')
-        const str = new TextDecoder('utf-8').decode(this.data.readBytes(length))
-        let fmt: number | null = null
-        if (this.data.checkTag(2, TagType.Byte4)) fmt = this.readInt(2)
+        const lengthBytes = this.data.tell() - start
+        const flag = this.data.readUint8()
+        if (!flag) throw new Error('expected is_ascii flag')
+        const bytes = this.data.readBytes(length)
+        let text: string
+        let validUtf8 = true
+        try {
+            text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        } catch {
+            text = new TextDecoder('utf-8').decode(bytes)
+            validUtf8 = false
+        }
+        const formatStart = this.data.tell()
+        const format = this.subblockBytesRemaining() > 0 && this.data.checkTag(2, TagType.Byte4) ? this.readInt(2) : null
+        const formatBytes = this.data.tell() - formatStart
         const extra = this.endSubblock()
-        if (extra.length > 0) throw new BlockOverflowError('string subblock leftover')
-        return [str, fmt]
+        const value = format ?? text
+        const hasBom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+        const expectedLengthBytes = length === 0 ? 1 : 1 + Math.floor(Math.log2(length) / 7)
+        if (flag === 1 && lengthBytes === expectedLengthBytes && validUtf8 && !hasBom && extra.length === 0 &&
+            (format === null || (bytes.length === 0 && formatBytes === 5))) return { value }
+
+        // Preserve the entire body when the ordinary writer would normalize it.
+        const end = this.data.tell()
+        this.data.seek(start)
+        return { value, original: this.data.readBytes(end - start) }
     }
 
     readIntPair(index: number): [number, number] {
