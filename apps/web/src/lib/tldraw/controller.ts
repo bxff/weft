@@ -304,6 +304,7 @@ export class StudioController {
     private browserOrderTies = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
     private browserOrderNeedsRefresh = false
     private pendingImageMoves = new Set<TLShapeId>()
+    private readonly stagedImageMoves = new Map<string, { moveId: string; key: string; vertices: number[] }>()
     private pendingDeletes = new Map<string, OpVersion>()
     private pendingShapeVersions = new Map<string, { stamp: OpVersion; revision?: string }>()
     private issuedShapeVersions = new Map<string, number>()
@@ -1010,6 +1011,7 @@ export class StudioController {
      *  creates new/changed shapes; at first open the editor is empty so this is
      *  a full create. */
     private reconcileToSessionState(): void {
+        this.refreshStagedImageBindings()
         const overlay = this.session.currentOverlay
         const unreadable = new Set(overlay.shapes.filter(s => !this.canRenderOverlayShape(s)).map(s => s.shapeId))
         const wantOverlay = new Set(overlay.shapes.filter(s => !unreadable.has(s.shapeId)).map(s => s.shapeId))
@@ -1923,7 +1925,9 @@ export class StudioController {
                 const [key] = entry
                 this.dropInkBinding(key)
                 const [authorUuid, clock] = splitKey(key)
-                ops.push({ type: 'remove-ink', items: [{ authorUuid, clock }] })
+                const afterImageMove = this.pendingImagePredecessor(shapeId)
+                ops.push({ type: 'remove-ink', items: [{ authorUuid, clock }], ...(afterImageMove && { afterImageMove }) })
+                this.stagedImageMoves.delete(shapeId)
             }
         }
         this.pendingDeletes.clear()
@@ -2603,31 +2607,63 @@ export class StudioController {
             [0, 1],
         ]
         const vertices = corners.flatMap((c, i) => [c.x, c.y, uv[i]![0]!, uv[i]![1]!])
-        return { type: 'move-image', item: { authorUuid, clock }, vertices }
+        const afterImageMove = this.pendingImagePredecessor(shapeId)
+        return {
+            type: 'move-image', moveId: uuidv4(), item: { authorUuid, clock }, vertices,
+            ...(afterImageMove && { afterImageMove }),
+        }
+    }
+
+    private pendingImagePredecessor(shapeId: string): string | undefined {
+        const pending = this.stagedImageMoves.get(shapeId)
+        if (pending && this.session.imageMoveTarget(pending.moveId) !== undefined) return pending.moveId
     }
 
     /** Keep the editor shape (and its Undo history) bound to the exact
-     * replacement minted for its move. One asset may have many placements. */
+     * replacement, including when a pulled checkpoint changes its CRDT ref. */
     private rebindMovedImages(moves: ReadonlyMap<string, ImageMoveOp>): void {
-        let needsRefresh = false
         for (const [shapeId, op] of moves) {
-            const oldKey = itemRefKey(op.item)
-            const replacement = this.session.imageMoveTarget(op)
-            const newKey = replacement && itemRefKey(replacement)
-            const boundShape = this.inkShapes.get(oldKey)
-            if (!newKey || boundShape !== shapeId || this.inkShapes.has(newKey)) {
-                needsRefresh = true
+            const key = this.stagedImageMoves.get(shapeId)?.key ?? itemRefKey(op.item)
+            if (op.moveId) this.stagedImageMoves.set(shapeId, { moveId: op.moveId, key, vertices: op.vertices })
+        }
+        if (this.refreshStagedImageBindings()) this.reconcileToSessionState()
+    }
+
+    private refreshStagedImageBindings(): boolean {
+        const remaps: { shapeId: TLShapeId; newKey: string; offset?: AnchorOffset; vertices: number[] }[] = []
+        const discarded: TLShapeId[] = []
+        for (const [id, staged] of this.stagedImageMoves) {
+            const shapeId = this.inkShapes.get(staged.key)
+            const target = this.session.imageMoveTarget(staged.moveId)
+            if (shapeId !== id || target === undefined) {
+                this.stagedImageMoves.delete(id)
                 continue
             }
-            const off = this.inkShapeOff.get(oldKey)
-            this.dropInkBinding(oldKey)
-            this.inkShapes.set(newKey, boundShape)
-            this.inkImageQuads.set(newKey, op.vertices)
-            if (off) this.inkShapeOff.set(newKey, off)
+            const newKey = target && itemRefKey(target)
+            if (newKey === staged.key) continue
+            const offset = this.inkShapeOff.get(staged.key)
+            this.dropInkBinding(staged.key)
+            if (newKey) {
+                remaps.push({ shapeId, newKey, ...(offset && { offset }), vertices: staged.vertices })
+                staged.key = newKey
+            } else {
+                discarded.push(shapeId)
+                this.stagedImageMoves.delete(id)
+            }
         }
-        // If the source disappeared, render the current document without
-        // borrowing a shape ID from some other placement of the same photo.
-        if (needsRefresh) this.reconcileToSessionState()
+        // Release all old keys before installing any of the replacements.
+        for (const { shapeId, newKey, offset, vertices } of remaps) {
+            if (this.inkShapes.has(newKey)) {
+                discarded.push(shapeId)
+                this.stagedImageMoves.delete(shapeId)
+                continue
+            }
+            this.inkShapes.set(newKey, shapeId)
+            this.inkImageQuads.set(newKey, vertices)
+            if (offset) this.inkShapeOff.set(newKey, offset)
+        }
+        if (discarded.length) this.remote(() => this.hideUnreadableShapes(discarded))
+        return discarded.length > 0
     }
 
     /** Bake user move/resize/rotate of tablet ink into the doc: one

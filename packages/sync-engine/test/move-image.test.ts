@@ -100,8 +100,8 @@ describe('move-image', () => {
         const source = doc.blocks.find(block => block.type === 'sceneImageItem') as SceneImageItemBlock
         const copy = doc.appendImage(source.image!, { authorUuid: AUTHOR, parentId: source.parentId })
         const second = new RefResolver(doc).toRef(copy.itemId)!
-        const ops: ImageMoveOp[] = [second, first].map(item => ({
-            type: 'move-image', item, vertices: source.image!.vertices,
+        const ops: ImageMoveOp[] = [second, first].map((item, index) => ({
+            type: 'move-image', moveId: String(index), item, vertices: source.image!.vertices,
         }))
 
         const { complete, imageMoves } = applyOps(doc, { shapes: [] }, ops, { authorUuid: AUTHOR })
@@ -112,8 +112,36 @@ describe('move-image', () => {
         expect(live).toHaveLength(2)
         expect(live.map(ref => ref?.clock)).not.toContain(first.clock)
         expect(live.map(ref => ref?.clock)).not.toContain(second.clock)
-        expect(ops.map(op => imageMoves?.get(op))).toEqual(live)
-        expect(imageMoves?.get(ops[0]!)).not.toEqual(imageMoves?.get(ops[1]!))
+        expect(ops.map(op => imageMoves?.get(op.moveId!)?.target)).toEqual(live)
+        expect(imageMoves?.get(ops[0]!.moveId!)).not.toEqual(imageMoves?.get(ops[1]!.moveId!))
+    })
+
+    test('a queued follow-up can replay from an older cached checkpoint', () => {
+        const { doc: older, itemRef: original } = imageDoc()
+        const newer = RmDocument.parse(older.serialize())
+        const vertices = [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1, 0, 10, 0, 1]
+        const { imageMoves } = applyOps(newer, { shapes: [] }, [
+            { type: 'move-image', moveId: 'first', item: original, vertices },
+        ], { authorUuid: AUTHOR })
+        const target = imageMoves!.get('first')!.target
+        const last = vertices.map((value, i) => i % 4 === 0 ? value + 30 : value)
+        for (const doc of [older, newer]) {
+            applyOps(doc, { shapes: [] }, [{
+                type: 'move-image', item: target, originalImageItem: original, vertices: last,
+            }], { authorUuid: AUTHOR })
+            expect(doc.blocks.flatMap(block => block.type === 'sceneImageItem' && block.image && !block.deletedLength
+                ? [block.image.vertices] : [])).toEqual([last])
+        }
+    })
+
+    test('a follow-up never uses its speculative ref when the previous move cannot be proven', () => {
+        const { doc, itemRef } = imageDoc()
+        const bytes = doc.serialize()
+        applyOps(doc, { shapes: [] }, [
+            { type: 'move-image', moveId: 'later', item: itemRef, afterImageMove: 'missing', vertices: [] },
+            { type: 'remove-ink', afterImageMove: 'missing', items: [itemRef] },
+        ], { authorUuid: AUTHOR })
+        expect(doc.serialize()).toEqual(bytes)
     })
 
     test('leaves ambiguous native item references alone', () => {

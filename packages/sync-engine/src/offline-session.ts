@@ -5,7 +5,7 @@
  */
 
 import { RmDocument } from '@weft/rm-format'
-import { applyOps, layerRefToId, type ApplyOptions, type ImageMoveOp, type LocalOp } from './apply-ops'
+import { applyOps, layerRefToId, type ApplyOptions, type ApplyResult, type LocalOp } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
     applyInkDeltas,
@@ -548,7 +548,7 @@ export class OfflineSession {
         base: RmDocument
         overlayVersion: number
         applied: LocalOp[]
-        imageMoves: Map<ImageMoveOp, ItemRef> | undefined
+        imageMoves: ApplyResult['imageMoves']
     } | null = null
 
     /** Cheap change-detection key: any content-affecting mutation moves it.
@@ -591,11 +591,8 @@ export class OfflineSession {
             incr.applied.length <= this.pendingOps.length &&
             incr.applied.every((op, i) => op === this.pendingOps[i])
         ) {
-            const { imageMoves } = applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
-            if (imageMoves) {
-                incr.imageMoves ??= new Map()
-                for (const [op, ref] of imageMoves) incr.imageMoves.set(op, ref)
-            }
+            const tail = this.pendingOps.slice(incr.applied.length)
+            incr.imageMoves = applyOps(incr.doc, incr.overlay, tail, this.opts, incr.imageMoves).imageMoves
             incr.applied = [...this.pendingOps]
             this.viewCache = { key, doc: incr.doc, overlay: incr.overlay }
             return this.viewCache
@@ -620,10 +617,11 @@ export class OfflineSession {
         return this.buildView().doc
     }
 
-    /** The exact replacement minted for this pending gesture in the current view. */
-    imageMoveTarget(op: ImageMoveOp): ItemRef | undefined {
+    /** A queued move can be replayed with a different replacement ref after a pull. */
+    imageMoveTarget(moveId: string): ItemRef | null | undefined {
+        if (!this.pendingOps.some(op => op.type === 'move-image' && op.moveId === moveId)) return undefined
         const { doc } = this.buildView()
-        if (this.viewIncr?.doc === doc) return this.viewIncr.imageMoves?.get(op)
+        return (this.viewIncr?.doc === doc ? this.viewIncr.imageMoves?.get(moveId)?.target : undefined) ?? null
     }
 
     get currentOverlay(): OverlayDocument {
@@ -861,7 +859,7 @@ export class OfflineSession {
         const ops = [...this.pendingOps]
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
-        const { deltas, complete } = applyOps(doc, overlay, ops, this.opts)
+        const { deltas, complete, imageMoves } = applyOps(doc, overlay, ops, this.opts)
         const blobs = deltas.map(encodeOp)
         if (blobs.length > 0) {
             await this.transport.appendOps!(
@@ -878,7 +876,18 @@ export class OfflineSession {
             if (gen !== this.generation || this.disposed) return
             this.baseDoc = doc
             this.overlay = overlay
-            this.pendingOps = this.pendingOps.slice(ops.length)
+            this.pendingOps = this.pendingOps.slice(ops.length).map(op => {
+                if ((op.type !== 'move-image' && op.type !== 'remove-ink') || !op.afterImageMove) return op
+                const confirmed = imageMoves?.get(op.afterImageMove)
+                if (!confirmed) return op
+                // The predecessor will leave the journal. Persist its exact
+                // accepted ref together with the surviving follow-up.
+                const { afterImageMove: _, ...next } = op
+                const originalImageItem = confirmed.original
+                return next.type === 'move-image'
+                    ? { ...next, originalImageItem, item: confirmed.target }
+                    : { ...next, originalImageItem, items: [confirmed.target] }
+            })
             this.pendingVersion++
             this.overlayVersion++
             committed = true

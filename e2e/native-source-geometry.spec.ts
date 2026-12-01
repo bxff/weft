@@ -100,11 +100,18 @@ for (const scenario of ['cold', 'resized', 'dense reopen'] as const) {
 }
 
 async function openNativeImage(page: Page, {
-  beforeOpen, count = 1, withInk = false, sharedAsset = false,
-}: { beforeOpen?: (asset: string) => Promise<void>; count?: number; withInk?: boolean; sharedAsset?: boolean } = {}) {
+  beforeOpen, count = 1, withInk = false, sharedAsset = false, ownNotebook = false,
+}: { beforeOpen?: (asset: string) => Promise<void>; count?: number; withInk?: boolean; sharedAsset?: boolean; ownNotebook?: boolean } = {}) {
   const { Pen, PenColor, RmDocument, crdtId, lww, uuidToBytesLE } = await import("../packages/rm-format/src/index");
-  const doc = "11111111-1111-4111-a111-111111111111";
-  const sheet = crypto.randomUUID();
+  let doc = "11111111-1111-4111-a111-111111111111";
+  let sheet = crypto.randomUUID();
+  if (ownNotebook) {
+    const seed = await page.request.post('/api/documents/new', { data: { name: 'Synthetic photo receipt', kind: 'notebook' } })
+    expect(seed.ok()).toBe(true)
+    const created = await seed.json()
+    doc = created.id
+    sheet = created.doc.pages[0].id
+  }
   const photos = Array.from({ length: sharedAsset ? 1 : count }, () => crypto.randomUUID());
   const asset = photos[0]!;
   const author = "aaaaaaaa-0000-4000-a000-000000000001";
@@ -128,7 +135,8 @@ async function openNativeImage(page: Page, {
       indices: [0,1,2,2,3,0], filename: null }, { authorUuid: author });
   }
   const token = await deviceToken();
-  await devicePut(token, doc, sheet, rm.serialize());
+  const current = ownNotebook ? (await page.request.get(`/api/documents/${doc}/pages/${sheet}/rm`)).headers()['x-rm-revision'] : undefined
+  await devicePut(token, doc, sheet, rm.serialize(), current);
   const pixels = await readFile('fixtures/test-photo.png');
   for (const uuid of photos) {
     expect((await page.request.put(`/api/documents/${doc}/pages/${sheet}/assets/${uuid}.png`, { data: pixels })).ok()).toBe(true);
@@ -584,3 +592,105 @@ for (const kind of ['group', 'frame'] as const) {
         expect((await drawing()).equals(original)).toBe(true)
     })
 }
+
+
+test.describe('durable photo receipt during native edits', () => {
+    test.use({ serviceWorkers: 'block' })
+
+    for (const action of ['Undo', 'erase'] as const) {
+        test(`chained native moves and ${action} survive an in-flight placement receipt`, async ({ page, context }) => {
+            const { RmDocument, bytesToUuidLE } = await import('../packages/rm-format/src/index')
+            const { doc, sheet, asset } = await openNativeImage(page, { count: 2, sharedAsset: true, ownNotebook: true })
+            const endpoint = `/api/documents/${doc}/pages/${sheet}`
+            const images = () => page.evaluate(() => {
+                const editor = (window as unknown as { __weftEditor?: Editor }).__weftEditor
+                return editor?.getCurrentPageShapes().flatMap(shape => shape.type === 'image'
+                    ? [{ id: shape.id, x: shape.x, uuid: shape.meta.weftNativeImageUuid }] : []).sort((a, b) => a.x - b.x) ?? []
+            })
+            const nativeX = async () => {
+                const bytes = new Uint8Array(await (await page.request.get(endpoint + '/rm')).body())
+                return [...RmDocument.parse(bytes).tree().walk()].flatMap(([, item]) =>
+                    item.kind === 'image' && bytesToUuidLE(item.uuid.value) === asset
+                        ? [item.vertices[0]!] : []).sort((a, b) => a - b)
+            }
+            await expect.poll(async () => (await images()).length).toBe(2)
+            await expect(page.getByTestId('sync-status')).toHaveText('synced')
+            const [left, right] = await images()
+            let committed = false
+            const receipt = Promise.withResolvers<void>()
+            await context.route(`**${endpoint}/snapshot*`, async route => {
+                if (route.request().method() !== 'PUT' || !route.request().headers()['x-weft-publication-id']) return route.continue()
+                const response = await route.fetch()
+                committed = response.ok()
+                await receipt.promise
+                await route.fulfill({ response })
+            })
+            try {
+                const dataTransfer = await page.evaluateHandle(async ({ endpoint, asset }) => {
+                    const image = await fetch(endpoint + '/assets/' + asset + '.png', { headers: { authorization: 'Bearer dev:e2e' } })
+                    const dt = new DataTransfer()
+                    dt.items.add(new File([await image.blob()], 'next.png', { type: 'image/png' }))
+                    return dt
+                }, { endpoint, asset })
+                const bounds = (await page.locator('.tl-canvas').boundingBox())!
+                await page.dispatchEvent('.tl-canvas', 'drop', {
+                    dataTransfer, clientX: bounds.x + bounds.width / 2, clientY: bounds.y + bounds.height / 2,
+                })
+                await expect.poll(() => committed).toBe(true)
+                const offset = 32
+                for (const x of [left!.x + offset, left!.x + 2 * offset]) {
+                    await page.evaluate(async ({ id, x }) => {
+                        const { __weftEditor: editor, __weftController: controller } = window as unknown as {
+                            __weftEditor: Editor; __weftController: { flush(): Promise<void> }
+                        }
+                        editor.markHistoryStoppingPoint('Move existing photo during receipt')
+                        editor.updateShape({ id, type: 'image', x })
+                        editor.store._flushHistory()
+                        await controller.flush()
+                    }, { id: left!.id, x })
+                }
+                expect((await images()).find(image => image.id === left!.id)?.x).toBeCloseTo(left!.x + 2 * offset)
+                if (action === 'erase') {
+                    await page.evaluate(async id => {
+                        const { __weftEditor: editor, __weftController: controller } = window as unknown as {
+                            __weftEditor: Editor; __weftController: { flush(): Promise<void> }
+                        }
+                        editor.deleteShapes([id])
+                        editor.store._flushHistory()
+                        await controller.flush()
+                    }, left!.id)
+                    receipt.resolve()
+                    await expect.poll(async () => (await images()).length).toBe(2)
+                    await expect.poll(async () => (await nativeX()).length).toBe(1)
+                    expect((await nativeX())[0]).toBeCloseTo(right!.x / RM_SCALE)
+                    expect((await images()).find(image => image.id === right!.id)).toEqual(right)
+                    return
+                }
+                receipt.resolve()
+                await expect.poll(async () => (await images()).length).toBe(3)
+                await expect(page.getByTestId('sync-status')).toHaveText('synced')
+                const sameLeft = (await images()).find(image => image.id === left!.id)
+                expect(sameLeft?.uuid).toBe(asset)
+                expect(sameLeft?.x).toBeCloseTo(left!.x + 2 * offset)
+                expect((await images()).find(image => image.id === right!.id)).toEqual(right)
+                await expect.poll(async () => (await nativeX())[0]).toBeCloseTo((left!.x + 2 * offset) / RM_SCALE)
+
+                for (const x of [left!.x + offset, left!.x]) {
+                    await page.evaluate(async () => {
+                        const { __weftEditor: editor, __weftController: controller } = window as unknown as {
+                            __weftEditor: Editor; __weftController: { saveBeforeNavigation(): Promise<void> }
+                        }
+                        editor.undo()
+                        editor.store._flushHistory()
+                        await controller.saveBeforeNavigation()
+                    })
+                    await expect.poll(async () => (await nativeX())[0]).toBeCloseTo(x / RM_SCALE)
+                }
+                expect((await nativeX())[1]).toBeCloseTo(right!.x / RM_SCALE)
+                expect((await images()).length).toBe(3)
+            } finally {
+                receipt.resolve()
+            }
+        })
+    }
+})
