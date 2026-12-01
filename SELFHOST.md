@@ -247,6 +247,10 @@ Use the token from your own setup page. The source installer finds the build
 in `device/target` and does not download a binary. See the
 [tablet installer guide](device/installer/README.md) for setup and safeguards.
 
+Update your relay before installing a tablet daemon that uses conditional image
+uploads. If the relay is older, existing images remain readable and the daemon
+keeps new or changed image files on the tablet until it can upload them safely.
+
 To use the packaged setup command for a Paper Pro, serve a trusted aarch64
 `rmsyncd` binary you built or verified yourself. After the build above, run:
 
