@@ -18,18 +18,20 @@
  */
 
 import {
-    BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, isEndMarker, mergeRootTextInto,
+    BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, isEndMarker, mergeLegacyRootTextInto, mergeRootTextInto,
     rootTextStateKey, rootTextUnresolvedMergeSlots, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
     type SceneImageInfoBlock, type SceneImageItemBlock, type SceneLineItemBlock,
     type SceneTombstoneItemBlock, type TreeNodeBlock, type RootTextMergeLineage,
 } from '@weft/rm-format'
 import {
     applyInkDeltas,
+    InkDeltaApplier,
     idToOpRef,
     deadLineBlockToAddOp,
     lineBlockToAddOp,
     type AddItemOp,
     type Op,
+    type OpRef,
     type TombstoneOp,
 } from './ops'
 
@@ -41,12 +43,26 @@ export function reconstructRm(
     snapshotRm: Uint8Array | null,
     ops: Op[],
     authorUuid: string,
+    checkpointErases?: readonly OpRef[],
 ): Uint8Array {
+    return reconstructInkState(snapshotRm, ops, authorUuid, checkpointErases).rm
+}
+
+/** Fold native ink and return unmatched erases that the native bytes cannot store. */
+export function reconstructInkState(
+    snapshotRm: Uint8Array | null,
+    ops: Op[],
+    authorUuid: string,
+    checkpointErases: readonly OpRef[] = [],
+): { rm: Uint8Array; unmatchedErases: OpRef[] } {
     const doc = snapshotRm ? RmDocument.parse(snapshotRm) : RmDocument.empty(authorUuid)
     const inkOps = ops.filter((o): o is AddItemOp | TombstoneOp => o.op === 'add' || o.op === 'tombstone')
-    if (snapshotRm && inkOps.length === 0) return snapshotRm.slice()
-    applyInkDeltas(doc, inkOps)
-    return doc.serialize()
+    if (snapshotRm && inkOps.length === 0) {
+        return { rm: snapshotRm.slice(), unmatchedErases: [...checkpointErases] }
+    }
+    const applier = new InkDeltaApplier(doc, undefined, checkpointErases)
+    for (const op of inkOps) applier.apply(op)
+    return { rm: doc.serialize(), unmatchedErases: applier.unmatchedErases() }
 }
 
 interface LineState {
@@ -64,6 +80,10 @@ function knownInkKey(id: CrdtId, authors: ReadonlyMap<number, string>): string |
 function isSceneErase(block: RmBlock): block is SceneTombstoneItemBlock {
     // The codec uses the same discriminant for scene text with a wire-type override.
     return block.type === 'sceneTombstoneItem' && block.deletedLength > 0 && !('__wireType' in block)
+}
+
+function isValuelessLineErase(block: RmBlock): block is SceneLineItemBlock {
+    return block.type === 'sceneLineItem' && block.deletedLength > 0 && block.line === null
 }
 
 function sceneTombstones(doc: RmDocument, authors = doc.authorTable()): Map<string, SceneTombstoneItemBlock> {
@@ -89,8 +109,7 @@ function inkErasePlacements(doc: RmDocument, includeSceneErasures = false): Set<
     const authors = doc.authorTable()
     const erased = new Set<string>()
     for (const block of doc.blocks) {
-        if (!(block.type === 'sceneLineItem' && block.deletedLength > 0 && block.line === null)
-            && !(includeSceneErasures && isSceneErase(block))) continue
+        if (!isValuelessLineErase(block) && !(includeSceneErasures && isSceneErase(block))) continue
         const key = inkPlacement(block, authors)
         if (key !== undefined) erased.add(key)
     }
@@ -230,7 +249,7 @@ export function diffToOps(prevRm: Uint8Array | null, nextRm: Uint8Array): DiffRe
     return diffDocuments(prevRm ? RmDocument.parse(prevRm) : null, RmDocument.parse(nextRm))
 }
 
-function diffDocuments(prevDoc: RmDocument | null, nextDoc: RmDocument): DiffResult {
+export function diffDocuments(prevDoc: RmDocument | null, nextDoc: RmDocument): DiffResult {
     const prevErased = prevDoc ? sceneTombstones(prevDoc) : new Map<string, SceneTombstoneItemBlock>()
     const nextErased = sceneTombstones(nextDoc)
     const prev = prevDoc ? lineItems(prevDoc, prevErased) : new Map<string, LineState>()
@@ -385,8 +404,8 @@ export type AbsencePolicy = 'never' | 'vector' | { baseRm: Uint8Array } | { brow
 
 /** Lowercased `${authorUuid}:${clock}` keys of LIVE line items — author
  *  tables may register the same uuid with different casing across files. */
-function liveLineKeys(rm: Uint8Array): Set<string> {
-    const doc = RmDocument.parse(rm)
+function liveLineKeys(rm: Uint8Array | RmDocument): Set<string> {
+    const doc = rm instanceof RmDocument ? rm : RmDocument.parse(rm)
     const authors = doc.authorTable()
     const live = new Set<string>()
     for (const { block, dead } of lineItems(doc).values()) {
@@ -421,6 +440,91 @@ function sameLineExtension(a: Uint8Array, b: Uint8Array): boolean {
     return a.length === b.length && a.every((byte, index) => byte === b[index])
 }
 
+function sameInkLine(base: RmDocument, before: SceneLineItemBlock, branch: RmDocument, after: SceneLineItemBlock): boolean {
+    return lineValue(base, before) === lineValue(branch, after)
+        && sameLineExtension(before.extraData, after.extraData)
+        && sameLineExtension(before.extraValueData, after.extraValueData)
+}
+
+export class InkIdentityConflict extends Error {}
+
+function erasedInkIdentities(doc: RmDocument): Set<string> {
+    const authors = doc.authorTable()
+    const erased = new Set<string>()
+    for (const block of doc.blocks) {
+        if (!isValuelessLineErase(block) && !isSceneErase(block)) continue
+        const key = knownInkKey(block.itemId, authors)
+        if (key !== undefined) erased.add(key)
+    }
+    return erased
+}
+
+function inkLineRefsAreKnown(block: SceneLineItemBlock, authors: ReadonlyMap<number, string>): boolean {
+    const refs = [block.parentId, block.leftId, block.rightId, block.line?.timestamp, block.line?.moveId]
+    return refs.every(ref => !ref || knownInkKey(ref, authors) !== undefined)
+}
+
+/** A valueless erase cannot prove the contents of a live duplicate. Use
+ * the confirmed file to distinguish an old duplicate from unseen ink. */
+export function verifyRetainedInkErase(base: RmDocument, head: RmDocument, branch: RmDocument): void {
+    const erasedAtBase = erasedInkIdentities(base)
+    if (!erasedAtBase.size) return
+    const erasedAtHead = head === base ? erasedAtBase : erasedInkIdentities(head)
+    const erasedOnBranch = erasedInkIdentities(branch)
+    const retained = new Set([...erasedAtBase].filter(key => erasedAtHead.has(key) && erasedOnBranch.has(key)))
+    if (!retained.size) return
+
+    const baseAuthors = base.authorTable()
+    const prior = new Map<string, SceneLineItemBlock[]>()
+    for (const block of base.blocks) {
+        if (!isLiveLine(block)) continue
+        const key = knownInkKey(block.itemId, baseAuthors)
+        if (key === undefined || !retained.has(key) || !inkLineRefsAreKnown(block, baseAuthors)) continue
+        const records = prior.get(key)
+        if (records) records.push(block)
+        else prior.set(key, [block])
+    }
+    const branchAuthors = branch.authorTable()
+    for (const block of branch.blocks) {
+        if (!isLiveLine(block)) continue
+        const key = knownInkKey(block.itemId, branchAuthors)
+        if (key === undefined || !retained.has(key)) continue
+        if (!inkLineRefsAreKnown(block, branchAuthors)
+            || !prior.get(key)?.some(previous => sameInkLine(base, previous, branch, block))) {
+            throw new InkIdentityConflict('A retained stroke erase accompanies unverified live ink')
+        }
+    }
+}
+
+/** An older branch may reuse the ID of a concurrently removed stroke for
+ * fresh ink. Only matching content can be suppressed as carry-through. */
+export function verifyRemovedInkIdentity(base: RmDocument, head: RmDocument, branch: RmDocument): void {
+    const live = liveLineKeys(head)
+    const liveAtBase = liveLineKeys(base)
+    const baseAuthors = base.authorTable()
+    const removed = new Map<string, SceneLineItemBlock[]>()
+    for (const block of base.blocks) {
+        if (!isLiveLine(block)) continue
+        const key = knownInkKey(block.itemId, baseAuthors)
+        if (key === undefined || !liveAtBase.has(key) || live.has(key)) continue
+        const records = removed.get(key)
+        if (records) records.push(block)
+        else removed.set(key, [block])
+    }
+    if (!removed.size) return
+    const branchAuthors = branch.authorTable()
+    // Raw records can include a different stroke followed by a carry-through
+    // block with the same identity. Canonicalizing first would hide that edit.
+    for (const block of branch.blocks) {
+        if (!isLiveLine(block)) continue
+        const key = knownInkKey(block.itemId, branchAuthors)
+        const prior = key === undefined ? undefined : removed.get(key)
+        if (prior?.some(before => !sameInkLine(base, before, branch, block))) {
+            throw new InkIdentityConflict('A removed stroke ID was reused for different ink')
+        }
+    }
+}
+
 /** A tablet may still carry a live stroke it observed before a sibling
  * removed it. Native undo can leave no dead block at the relay's head, so
  * diffing directly against that head would misread the old stroke as new.
@@ -445,9 +549,7 @@ export function preserveSharedInkDeletes(
         if (!previouslyObserved) continue
         // An unknown extension may also carry a real ink edit. Do not
         // silently normalize away bytes this codec cannot compare semantically.
-        if (lineValue(base, previouslyObserved) !== lineValue(device, state.block) ||
-            !sameLineExtension(previouslyObserved.extraData, state.block.extraData) ||
-            !sameLineExtension(previouslyObserved.extraValueData, state.block.extraValueData)) return null
+        if (!sameInkLine(base, previouslyObserved, device, state.block)) return null
         state.block.deletedLength = 1
         state.block.line = null
         state.block.extraValueData = new Uint8Array()
@@ -992,8 +1094,10 @@ export function mergeForSnapshot(
     rootTextUnresolvedMergeSlots(baseDoc, otherDoc)
     const browserBase = typeof absence === 'object' && 'browserBaseRm' in absence ? absence.browserBaseRm : null
     const ancestor = tabletBase ?? browserBase
-    const liveAtBase = ancestor && liveLineKeys(ancestor)
-    if (liveAtBase) {
+    const ancestorDoc = ancestor && RmDocument.parse(ancestor)
+    const liveAtBase = ancestorDoc && liveLineKeys(ancestorDoc)
+    if (ancestorDoc && liveAtBase) {
+        verifyRemovedInkIdentity(ancestorDoc, otherDoc, baseDoc)
         if (tabletBase) keepRestoredInk(baseDoc, otherDoc, liveAtBase)
         keepPhysicalInkRemovals(baseDoc, otherDoc, liveAtBase)
     }
@@ -1043,7 +1147,8 @@ export function mergeForSnapshot(
             }
         }
     }
-    mergeRootTextInto(baseDoc, otherDoc, textLineage)
+    if (textLineage) mergeRootTextInto(baseDoc, otherDoc, textLineage)
+    else mergeLegacyRootTextInto(baseDoc, otherDoc)
     if (tabletBase) {
         const previous = RmDocument.parse(tabletBase)
         keepUnchangedLayerVisibility(baseDoc, otherDoc, previous)
@@ -1062,7 +1167,7 @@ export function mergeForSnapshot(
 /** A replay may only freshen root text clocks. Keep the current projection
  *  if every other block is byte-identical and its author references retain
  *  their meaning. Opaque references require the entire author table to match. */
-function sameNonTextWire(a: RmDocument, b: RmDocument): boolean {
+export function sameNonTextWire(a: RmDocument, b: RmDocument): boolean {
     const nativeBlocks = (doc: RmDocument) => doc.blocks.filter(block => block.type !== 'rootText' && block.type !== 'authorIds')
     const blocks = nativeBlocks(a)
     const peer = nativeBlocks(b)

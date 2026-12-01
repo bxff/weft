@@ -34,6 +34,7 @@ import {
     RectangleToolbarItem,
     RhombusToolbarItem,
     SelectToolbarItem,
+    renderHtmlFromRichText,
     StarToolbarItem,
     TextToolbarItem,
     Tldraw,
@@ -51,9 +52,10 @@ import {
 
 function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
     const win = window as typeof window & {
-        __weftController?: { editRootText(e: object): Promise<void> }
+        __weftController?: StudioController
     }
     const api = win.__weftController
+    if (api && !api.canEditDeviceText) return
     const begin = () => {
         if (selectTool) editor.setCurrentTool('select')
         editor.setEditingShape('shape:device-text' as never)
@@ -104,13 +106,14 @@ const uiOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { StudioController, pdfSourcePageIndex, type PageGeometry, type PageMeta } from './controller'
+import { StudioController, pdfSourcePageIndex, type DeviceTextConflict, type PageGeometry, type PageMeta } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
-import { transport, clientId, authorUuid } from '../transport'
+import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
+import { guardedPageScope } from '../auth'
 import { apiBase } from '../settings'
 import { authHeaders, fetchBlobUrl } from '../authedAsset'
 import { idb } from '../idb'
@@ -814,6 +817,9 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     const [syncOpen, setSyncOpen] = useState(false)
     useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
     const [fatal, setFatal] = useState<string | null>(null)
+    const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
+    const [draftCopied, setDraftCopied] = useState(false)
+    const [draftDownloadFailed, setDraftDownloadFailed] = useState(false)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
     const [meta, setMeta] = useState<PageMeta | null>(null)
@@ -821,17 +827,30 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     // captured here so the session-swap effect can (re)bind to it.
     const [editor, setEditor] = useState<Editor | null>(null)
 
-    const { controller, relay } = useMemo(
+    const { controller, relay, closeScopedTransport } = useMemo(
         () => {
-            const sessionTransport = transport()
+            const guarded = import.meta.env.PUBLIC_GUARDED_SAVES === '1'
+            const scope = guarded ? guardedPageScope() : null
+            const scopedTransport = scope ? guardedPageTransport(scope) : null
+            const sessionTransport = scopedTransport?.transport ?? transport()
             const controller = new StudioController({
                 transport: sessionTransport,
+                ...(guarded ? { guardedScope: scope?.key ?? null } : {}),
+                ...(scopedTransport ? { revokeGuardedTransport: scopedTransport.revoke } : {}),
                 docId,
                 pageId,
                 clientId: clientId(),
                 authorUuid: authorUuid(),
                 fontUrl: '/fonts/ShantellSans.ttf',
                 onPageAvailable: () => setAvailableController(controller),
+                onDeviceTextConflict: (draft) => {
+                    setTextConflict(draft === null ? null : { controller, draft })
+                    setDraftCopied(false)
+                    if (draft !== null) {
+                        announceDockOpen('sync')
+                        setSyncOpen(false)
+                    }
+                },
                 onStatus: (s) => {
                     const detail = (s as { detail?: string }).detail
                     const ops = (s as { ops?: number }).ops ?? 0
@@ -843,18 +862,40 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                               ? 'saving locally…'
                               : s.state === 'pending'
                                 ? 'saving…'
-                                : s.state === 'offline'
-                                  ? 'offline'
-                                  : 'sync problem',
+                                : s.state === 'held'
+                                  ? 'changes held'
+                                  : s.state === 'offline'
+                                    ? 'offline'
+                                    : 'sync problem',
                     )
                 },
             })
-            return { controller, relay: sessionTransport.baseUrl }
+            return {
+                controller, relay: sessionTransport.baseUrl,
+                closeScopedTransport: scopedTransport?.revoke,
+            }
         },
         [docId, pageId],
     )
 
     const pageUnavailable = availableController !== controller
+    const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null
+    async function copyConflictDraft() {
+        if (!conflictDraft || !navigator.clipboard) return
+        try {
+            if (editor && typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+                await navigator.clipboard.write([new ClipboardItem({
+                    'text/html': new Blob([renderHtmlFromRichText(editor, conflictDraft.richText)], { type: 'text/html' }),
+                    'text/plain': new Blob([conflictDraft.text], { type: 'text/plain' }),
+                })])
+            } else {
+                await navigator.clipboard.writeText(conflictDraft.text)
+            }
+            setDraftCopied(true)
+        } catch {
+            // The read-only draft can still be selected and copied manually.
+        }
+    }
 
     // Session lifecycle, re-run whenever the controller changes (i.e. a
     // page/doc switch) against the SAME persistent editor. The previous
@@ -868,13 +909,17 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
         const live = window as unknown as { __weftEditor?: Editor; __weftController?: StudioController }
         live.__weftEditor = editor
         live.__weftController = controller
-        setDeviceTextCommit(editor, (richText) => void controller.commitDeviceText(richText).catch(() => {}))
+        setDeviceTextCommit(editor, {
+            canEdit: () => controller.canEditDeviceText,
+            commit: (richText) => void controller.commitDeviceText(richText).catch(() => {}),
+        })
         // clear the prior page off the shared editor (no old listener records
         // these deletes: the previous controller was disposed in cleanup first).
         // history:'ignore' so the wipe is never undoable.
         const prior = editor.getCurrentPageShapeIds()
         if (prior.size) editor.run(() => editor.deleteShapes([...prior]), { history: 'ignore' })
         setFatal(null)
+        setDraftDownloadFailed(false)
         setSyncDetail({ state: 'connecting', ops: 0, at: Date.now() })
         setGeo(null)
         setMeta(null)
@@ -939,8 +984,9 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 delete live.__weftController
             }
             controller.dispose()
+            closeScopedTransport?.()
         }
-    }, [controller, docId, editor, onController, pageId, relay])
+    }, [closeScopedTransport, controller, docId, editor, onController, pageId, relay])
 
     // Stable main-menu component identity (depends only on controller+pageId),
     // so the geo/meta-driven `components` rebuild below doesn't remount the
@@ -1102,8 +1148,31 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
             {/* the weft dock: every editor overlay control in ONE cluster
                 (desktop bottom-right, phones top-right — see .wf-dock) */}
             <div className="wf-dock" inert={pageUnavailable}>
+            {conflictDraft && (
+                <div data-testid="device-text-conflict" className="wf-panel">
+                    <div role="alert" className="wf-panel-head">Device text changed</div>
+                    <div className="wf-panel-body" style={panelProse}>
+                        <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
+                        {!conflictDraft.saved && <p>This draft isn't saved on this device. Copy it before closing this tab.</p>}
+                        <textarea
+                            aria-label="Your unsaved device text"
+                            readOnly
+                            value={conflictDraft.text}
+                            onFocus={(event) => event.currentTarget.select()}
+                        />
+                        <div>
+                            <button type="button" onClick={() => void copyConflictDraft()}>
+                                {draftCopied ? 'Copied' : 'Copy draft'}
+                            </button>{' '}
+                            <button type="button" onClick={() => void controller.useCurrentDeviceText().catch(() => {})}>
+                                Discard my draft
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
             <LayersPanel controller={controller} />
-            <HistoryPanel docId={docId} pageId={pageId} />
+            <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
             {meta && (
                 <TemplatePanel
                     docId={docId}
@@ -1119,7 +1188,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
             )}
             <button
                 className="wf-dock-item"
-                data-active={syncOpen}
+                data-active={syncOpen || !!conflictDraft}
+                disabled={!!conflictDraft}
                 style={{ cursor: 'pointer' }}
                 onClick={() =>
                     setSyncOpen((v) => {
@@ -1134,15 +1204,17 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                         height: 6,
                         borderRadius: 999,
                         background:
-                            status === 'synced'
+                            conflictDraft
+                                ? 'var(--yellow)'
+                                : status === 'synced'
                                 ? 'var(--blue)'
                                 : status.startsWith('offline')
                                   ? 'var(--gray-5)'
                                   : 'var(--gray-7)',
                     }}
                 />
-                {status === 'synced' && 'Cloud '}
-                <span data-testid="sync-status">{status}</span>
+                {!conflictDraft && status === 'synced' && 'Cloud '}
+                <span data-testid="sync-status">{conflictDraft ? 'text needs review' : status}</span>
             </button>
             {tabletStale !== '' && (
                 <span
@@ -1154,7 +1226,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                     {tabletStale}
                 </span>
             )}
-            {syncOpen && (
+            {syncOpen && !conflictDraft && (
                 <div data-testid="sync-panel" className="wf-panel">
                     <div className="wf-panel-head">sync</div>
                     <div className="wf-panel-body" style={panelProse}>
@@ -1175,6 +1247,14 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                 </button>
                             </>
                         )}
+                        {syncDetail.state === 'text-save-failed' && (
+                            <>
+                                Could not save your device text in this browser. Keep this tab open.{' '}
+                                <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
+                                    Retry local save
+                                </button>
+                            </>
+                        )}
                         {syncDetail.state === 'pending' && (
                             <>
                                 Saving {syncDetail.ops || 'your latest'}{' '}
@@ -1182,23 +1262,45 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                 account…
                             </>
                         )}
+                        {syncDetail.state === 'held' && (
+                            <p>These changes are saved in this browser. The relay cannot confirm them.
+                                Later edits on this page also stay here until the earlier changes are confirmed.</p>
+                        )}
                         {syncDetail.state === 'offline' && (
                             <>
                                 You are offline. {syncDetail.ops > 0
-                                    ? `${syncDetail.ops} ${syncDetail.ops === 1 ? 'change is' : 'changes are'} stored safely in this browser and will upload the moment you are back.`
+                                    ? controller.hasGuardedOutbox
+                                        ? 'Your queued changes are saved in this browser and are waiting for confirmation from the relay.'
+                                        : `${syncDetail.ops} ${syncDetail.ops === 1 ? 'change is' : 'changes are'} stored safely in this browser and will upload the moment you are back.`
                                     : 'Edits keep working and are stored in this browser until you are back.'}
                             </>
                         )}
                         {syncDetail.state !== 'synced' &&
                             syncDetail.state !== 'pending' &&
                             syncDetail.state !== 'offline' &&
+                            syncDetail.state !== 'held' &&
                             syncDetail.state !== 'saving-locally' &&
-                            syncDetail.state !== 'local-save-failed' && (
+                            syncDetail.state !== 'local-save-failed' &&
+                            syncDetail.state !== 'text-save-failed' && (
                                 <>
                                     Syncing hit a problem: {syncDetail.detail ?? 'unknown'}.
-                                    Your edits stay in this browser; nothing is lost.
                                 </>
                             )}
+                        {controller.hasGuardedOutbox && (
+                            <p>
+                                <button type="button" onClick={() => {
+                                    setDraftDownloadFailed(false)
+                                    void controller.exportGuardedOutbox().then(bytes => {
+                                        if (bytes && controller.hasGuardedOutbox) {
+                                            downloadBytes(bytes, `${pageId}-queued-changes.json`, 'application/json')
+                                        } else if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
+                                    }, () => {
+                                        if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
+                                    })
+                                }}>Download queued changes</button>
+                                {draftDownloadFailed && <span role="alert"> The saved changes could not be read.</span>}
+                            </p>
+                        )}
                         {controller.hasUnreadableShapes && (
                             <p>
                                 This version of Weft can’t display some browser shapes.

@@ -360,6 +360,14 @@ to survive provider-level loss):
 Restore = stop container, copy the newest snapshot pair back into /data,
 start. Test it once before launch, not during an incident.
 
+For durable browser image saves, upgrade the relay before the browser. See the
+[rollout and rollback notes](docs/image-publication-rollout.md). The new browser
+saves the original photo and its intended placement locally before sending
+either. To recover interrupted photo uploads, open the browser over HTTPS
+or at localhost. Remote plaintext browser sessions still upload photos
+through the original path. If Weft cannot confirm an image save, check the
+notebook before re-adding it. Do not clear browser site data while an image save is unresolved.
+
 ### Optional tablet recovery checkpoints
 
 Normal tablet sync does not write recovery checkpoints. To capture editable
@@ -376,3 +384,80 @@ Disabling capture, changing the link, or deleting data from the relay does
 not delete local backups. To remove them, stop the daemon and delete the
 recovery directory deliberately; ordinary notebook and sync state are
 separate. Recovery is supplementary, not a replacement for a separate backup.
+
+#### Recover editable shapes on an existing tablet duplicate
+
+Tablet Duplicate creates a separate notebook and does not automatically copy
+its editable Weft state. A folder move retains the original notebook identity
+and its overlay. This process covers whole notebook duplicates.
+
+The `restore-duplicate` command can attach the editable overlay from a selected
+source notebook on this relay to an already synced duplicate. Wait for both
+notebooks to finish syncing and keep the duplicate closed in the browser and
+idle on the tablet until recovery completes. The relay can check only edits
+and assets it has received. Tablet edits that arrive later still use regular
+sync. Both notebooks must have
+1–32 blank-template pages, with an unambiguous byte-for-byte match for every
+page. This command supports up to 16 MiB per notebook and requires complete
+source checkpoints. Pages with images, assets, or existing destination
+browser state already on the relay are outside this command. The preview uses
+the source's current relay checkpoints. Identical native bytes can represent
+several different browser overlays, so confirm these are the source revisions
+you want. To restore the original notebook from saved tablet checkpoints into
+an empty account, use `weft restore-notebook` with the original notebook ID.
+
+Set `WEFT_RESTORE_API_KEY` to an API key for the account containing both
+notebooks. Pass their IDs explicitly and preview which pages and source
+revisions the relay will use.
+
+```sh
+weft restore-duplicate --cloud "$CLOUD" --source "$SOURCE_UUID" --target "$DUPLICATE_UUID" --dry-run
+```
+
+Review the mapping, then repeat the command with `--checkpoint DIGEST` in place
+of `--dry-run`. The relay applies the whole mapping only if it still matches
+that digest. Neither notebook's native bytes are replaced. If the relay
+connection drops during apply, repeat the command with the same digest for
+confirmation.
+
+#### Experimental append from an isolated native page
+
+Staged native publication is disabled by default. Enable it only on an
+isolated test relay with disposable notebooks by setting
+`WEFT_EXPERIMENTAL_NATIVE_BRANCH=1` in the relay process environment and
+restarting it. With Compose, pass the setting in a `cloud.environment`
+deployment override. A disabled relay refuses the upload with HTTP 403
+and `native-branch-disabled`. Ordinary tablet sync is unaffected.
+
+Use `rmsyncd --publish-native-branch capture.json --cloud-config cloud.json`
+to append new strokes from a separately edited copy of one page. Use the
+existing link configuration for the relay account that owns the page. Keep
+the configuration private.
+
+Save the original `.rm` bytes and the `x-rm-revision` returned by the
+relay's authenticated `GET /api/documents/{doc}/pages/{page}/rm` before
+editing the copy. Put the original and edited files alongside the manifest
+in a separate directory outside the live notebook store. Use real copies
+and simple filenames. Each file can be up to 32 MiB. If the live store is
+at a custom location, pass it with `--xochitl-dir` so the command can
+exclude it.
+
+The manifest uses these fields.
+
+| Field | Value |
+| --- | --- |
+| `doc`, `page` | The target notebook and page IDs. |
+| `baseRevision` | The exact revision recorded with the original file. |
+| `head` | The relay's current page revision, read before publication. It must be an `ops:…+…` revision. |
+| `baseFile`, `branchFile` | The two filenames beside the manifest. |
+| `baseSha256`, `branchSha256` | Lowercase SHA-256 digests of the two files. |
+
+Edits to existing strokes, layers, text, or images require a different
+workflow. The relay refuses unsupported captures and new requests based on
+a changed head.
+The command prints the accepted revision and capture digest on success.
+If the reply is lost, retry the original manifest and files with the same
+device link. The relay returns the original acceptance even if newer edits
+have changed the page. To see what is on the page now, read its current
+revision. If the relay refuses the request because the head changed, keep
+both files and inspect the relay page before preparing a new capture.

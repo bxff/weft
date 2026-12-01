@@ -1,5 +1,4 @@
-//! Tablet editor D-Bus compatibility. The selected interface must match the
-//! editor's firmware, including nested types in signal bodies.
+//! Tablet editor D-Bus compatibility, including nested types in signal bodies.
 
 mod current;
 #[cfg(test)]
@@ -7,30 +6,139 @@ mod tests;
 
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io, path::Path};
 use tokio::sync::Mutex;
 use zbus::{connection::Builder, interface};
 
 const SERVICE: &str = "no.remarkable.sync";
 const PATH: &str = "/Synchronizer";
-const CURRENT_FIRMWARE: &str = "20261028104944";
+const STOCK_INTERFACE: &str = "no.remarkable.sync.Synchronizer";
 type ExecuteRequest = (Vec<String>, Vec<String>, Vec<String>, bool);
 type EntryId = (Vec<u8>,);
 type Paths = (Vec<Vec<u8>>,);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Profile {
+pub enum Profile {
     Legacy,
     Current,
 }
 
 impl Profile {
-    fn for_firmware(firmware: &str) -> Self {
-        if firmware == CURRENT_FIRMWARE {
-            Self::Current
-        } else {
-            Self::Legacy
+    /// Match the stock service's advertised contract. Qt's advertised types
+    /// identify the interface family. The implementations below use their
+    /// corresponding wire types, some of which have additional nesting.
+    fn from_stock_interface(stock: &[u8]) -> Option<Self> {
+        const OPEN: &[u8] = b"<interface";
+        const CLOSE: &[u8] = b"</interface>";
+        let mut profile = None;
+        for mut remaining in stock.split(|&byte| byte == 0) {
+            while let Some(start) = remaining
+                .windows(OPEN.len())
+                .position(|bytes| bytes == OPEN)
+            {
+                let interface = &remaining[start..];
+                let Some(close) = interface
+                    .windows(CLOSE.len())
+                    .position(|bytes| bytes == CLOSE)
+                else {
+                    break;
+                };
+                let (element, rest) = interface.split_at(close + CLOSE.len());
+                remaining = &interface[OPEN.len()..];
+                let Ok(xml) = std::str::from_utf8(element) else {
+                    continue;
+                };
+                let Ok(parsed) = roxmltree::Document::parse(xml) else {
+                    continue;
+                };
+                remaining = rest;
+                let node = parsed.root_element();
+                if !node.has_tag_name("interface")
+                    || node.attribute("name") != Some(STOCK_INTERFACE)
+                {
+                    continue;
+                }
+                let detected = Self::from_interface(node)?;
+                if profile.is_some_and(|previous| detected != previous) {
+                    return None;
+                }
+                profile = Some(detected);
+            }
+        }
+        profile
+    }
+
+    fn from_interface(node: roxmltree::Node<'_, '_>) -> Option<Self> {
+        let has = |kind, name, types: &[&str]| member_matches(node, kind, name, types);
+        let compatible_reload = has("signal", "documentFinished", &["(ay)", "a(ay)", "a(ay)"])
+            || has("signal", "documentFinished", &["(ay)", "(aay)", "(aay)"]);
+        if !compatible_reload {
+            return None;
+        }
+        if has("method", "execute", &["(asasasb)"])
+            && has("method", "releaseEntryLock", &["(ay)"])
+            && (has("method", "authTokenChanged", &["(bay(is))"])
+                || has("method", "authTokenChanged", &["(bay((i)s))"]))
+            && has("method", "networkAvailabilityChanged", &["b"])
+            && has("method", "setProtocolFlag", &["u"])
+            && has("method", "setAvailableDiskSpace", &["x"])
+            && has("method", "requestAbortAndCleanup", &[])
+            && has("signal", "syncStatusChanged", &["(i)", "s"])
+            && has("signal", "syncProgressChanged", &["(iidiibi)"])
+            && has("signal", "documentProgress", &["(ay)", "d", "(i)"])
+            && (has("signal", "pathsDeleted", &["a(ay)"])
+                || has("signal", "pathsDeleted", &["(aay)"]))
+            && has("signal", "inactiveEntriesChanged", &["a(ay)"])
+            && has("signal", "entryFailed", &["(ay)"])
+            && has("signal", "updateRequired", &[])
+            && has("signal", "requestTokenRefresh", &[])
+        {
+            return Some(Self::Current);
+        }
+        if has("method", "execute", &["s", "(asasasb)"])
+            && has("method", "releaseEntryLock", &["s"])
+            && has("signal", "isSyncingChanged", &["b"])
+        {
+            return Some(Self::Legacy);
+        }
+        None
+    }
+
+    pub fn detect(stock_path: &Path) -> io::Result<Self> {
+        let stock = fs::read(stock_path).map_err(|error| {
+            io::Error::other(format!("cannot read stock sync service: {error}"))
+        })?;
+        Self::from_stock_interface(&stock)
+            .ok_or_else(|| io::Error::other("unrecognized stock sync D-Bus interface"))
+    }
+
+    pub fn preflight_receipt(self) -> &'static str {
+        match self {
+            Self::Current => "weft-dbus-profile=current",
+            Self::Legacy => "weft-dbus-profile=legacy",
         }
     }
+}
+
+fn member_matches(node: roxmltree::Node<'_, '_>, kind: &str, name: &str, types: &[&str]) -> bool {
+    let mut members = node
+        .children()
+        .filter(|child| child.has_tag_name(kind) && child.attribute("name") == Some(name));
+    let Some(member) = members.next() else {
+        return false;
+    };
+    let direction = if kind == "method" { "in" } else { "out" };
+    members.next().is_none()
+        && member
+            .children()
+            .filter(|arg| arg.has_tag_name("arg"))
+            .map(|arg| {
+                (
+                    arg.attribute("direction").unwrap_or(direction),
+                    arg.attribute("type"),
+                )
+            })
+            .eq(types.iter().map(|signature| (direction, Some(*signature))))
 }
 
 #[derive(Clone)]
@@ -184,8 +292,8 @@ impl Synchronizer {
 }
 
 /// Claim the editor's sync service with the interface for this firmware.
-pub async fn start(firmware: &str) -> zbus::Result<Bus> {
-    let bus = start_on(Builder::system()?, Profile::for_firmware(firmware)).await?;
+pub async fn start(profile: Profile) -> zbus::Result<Bus> {
+    let bus = start_on(Builder::system()?, profile).await?;
     eprintln!("dbus: claimed {SERVICE} with {:?} profile", bus.profile);
     Ok(bus)
 }
@@ -193,8 +301,14 @@ pub async fn start(firmware: &str) -> zbus::Result<Bus> {
 async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
     let builder = builder.name(SERVICE)?;
     if profile == Profile::Current {
-        let conn = builder.serve_at(PATH, current::Synchronizer)?.build().await?;
-        return Ok(Bus { conn: Arc::new(conn), profile });
+        let conn = builder
+            .serve_at(PATH, current::Synchronizer)?
+            .build()
+            .await?;
+        return Ok(Bus {
+            conn: Arc::new(conn),
+            profile,
+        });
     }
 
     let sync = Synchronizer {

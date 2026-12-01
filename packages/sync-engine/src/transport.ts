@@ -3,6 +3,7 @@
  * a relay in hosted mode, or the in-memory fake for tests/demo).
  */
 
+import type { BrowserPublication, BrowserReceipt } from './browser-publication'
 import type { OverlayDocument } from './types'
 
 export interface DocumentInfo {
@@ -32,6 +33,14 @@ export interface DocumentInfo {
         pageWidth: number
         pageHeight: number
     }
+}
+
+export interface ImageSnapshotIdentity {
+    id: string
+    authority: string
+    base: number
+    assetHash: string
+    canSend: (bearer: string | null | undefined) => boolean
 }
 
 export interface PageChangedEvent {
@@ -65,6 +74,16 @@ export interface OpRecord {
     ts: number
 }
 
+/** Authority and optional account scope of the bearer used for a page read. */
+export type ObservePageAuthority = (authority: string | undefined, scope?: string, guardedSave?: boolean) => void
+
+/** An empty, fully checkpoint-stamped range may come from an older photo relay. */
+export type ObserveOperationAuthority = (
+    authority: string | undefined,
+    scope?: string,
+    legacyWithoutAuthority?: boolean,
+) => void
+
 export interface Transport {
     health(): Promise<{ firmware: string; model: string; daemon: string }>
     listDocuments(): Promise<DocumentInfo[]>
@@ -80,6 +99,8 @@ export interface Transport {
     putOverlay(doc: string, page: string, overlay: OverlayDocument): Promise<void>
     /** Upload an image asset into the page's resource dir. */
     putAsset(doc: string, page: string, filename: string, bytes: Uint8Array, canSend?: () => boolean): Promise<void>
+    putPlacementAsset?(doc: string, page: string, filename: string, bytes: Uint8Array,
+        authority: string, sha256: string, canSend: ImageSnapshotIdentity['canSend']): Promise<void>
     readonly pageEventsConnection?: object | undefined
     subscribe(handler: (event: PageEvent) => void, onConnected?: () => void): () => void
 
@@ -93,17 +114,36 @@ export interface Transport {
         ops: Uint8Array[],
         author: string | null,
     ): Promise<{ firstSeq: number; lastSeq: number }>
-    /** Ops for a page with seq strictly greater than `sinceSeq`, in order. */
-    opsSince?(doc: string, page: string, sinceSeq: number, snapshotSeq?: number): Promise<OpRecord[]>
+    /** Ops for a page with seq strictly greater than `sinceSeq`, in order.
+     *  A checkpoint-stamped range with no authority header is distinguishable
+     *  from a set of responses that disagreed on the authority. */
+    opsSince?(
+        doc: string,
+        page: string,
+        sinceSeq: number,
+        snapshotSeq?: number,
+        observeAuthority?: ObserveOperationAuthority,
+        expectedAuthority?: string,
+    ): Promise<OpRecord[]>
     /** Latest whole-page snapshot, or null. `opSeq` is the op-log head folded
      *  into it: reconstruct = these bytes + opsSince(opSeq). `ifSeqGt` makes
      *  the fetch conditional: null when the latest seq is not greater, so
-     *  steady-state pulls skip re-downloading a snapshot already held. */
+     *  steady-state pulls skip re-downloading a snapshot already held.
+     *  observeAuthority receives the generation from this request, including
+     *  when the reply carries no snapshot bytes. */
     getSnapshot?(
         doc: string,
         page: string,
         ifSeqGt?: number,
+        observeAuthority?: ObservePageAuthority,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
+    /** Send a previously staged publication, with no legacy fallback. */
+    readonly usesRelayIncarnation?: boolean
+    publishBrowserSave?(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt>
+    guardedTextAliases?(doc: string, page: string, seq: number, authority: string):
+        Promise<Readonly<Record<string, string>> | undefined>
     /** Store a whole-page snapshot; returns its seq. */
     putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string): Promise<{ seq: number; merged?: boolean }>
+    putImageSnapshot?(doc: string, page: string, bytes: Uint8Array, identity: ImageSnapshotIdentity):
+        Promise<{ seq: number; authority: string }>
 }
