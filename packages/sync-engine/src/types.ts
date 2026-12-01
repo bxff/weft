@@ -114,6 +114,7 @@ export type ShapeEdit = { kind: 'text-truncate-glyphs'; removedGlyphIndices: num
 
 export type EngineError =
     | { _tag: 'DeviceUnreachable'; cause: string }
+    | { _tag: 'GuardedSaveHeld'; cause: string }
     | { _tag: 'StaleRevision'; currentRevision: string }
     | { _tag: 'PageMissing'; doc: string; page: string }
     | { _tag: 'StoreCorrupt'; cause: string }

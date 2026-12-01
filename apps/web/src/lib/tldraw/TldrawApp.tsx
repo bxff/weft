@@ -819,6 +819,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     const [fatal, setFatal] = useState<string | null>(null)
     const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
+    const [draftDownloadFailed, setDraftDownloadFailed] = useState(false)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
     const [meta, setMeta] = useState<PageMeta | null>(null)
@@ -861,9 +862,11 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                               ? 'saving locally…'
                               : s.state === 'pending'
                                 ? 'saving…'
-                                : s.state === 'offline'
-                                  ? 'offline'
-                                  : 'sync problem',
+                                : s.state === 'held'
+                                  ? 'changes held'
+                                  : s.state === 'offline'
+                                    ? 'offline'
+                                    : 'sync problem',
                     )
                 },
             })
@@ -916,6 +919,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
         const prior = editor.getCurrentPageShapeIds()
         if (prior.size) editor.run(() => editor.deleteShapes([...prior]), { history: 'ignore' })
         setFatal(null)
+        setDraftDownloadFailed(false)
         setSyncDetail({ state: 'connecting', ops: 0, at: Date.now() })
         setGeo(null)
         setMeta(null)
@@ -1258,16 +1262,23 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                 account…
                             </>
                         )}
+                        {syncDetail.state === 'held' && (
+                            <p>These changes are saved in this browser. The relay cannot confirm them.
+                                Later edits on this page also stay here until the earlier changes are confirmed.</p>
+                        )}
                         {syncDetail.state === 'offline' && (
                             <>
                                 You are offline. {syncDetail.ops > 0
-                                    ? `${syncDetail.ops} ${syncDetail.ops === 1 ? 'change is' : 'changes are'} stored safely in this browser and will upload the moment you are back.`
+                                    ? controller.hasGuardedOutbox
+                                        ? 'Your queued changes are saved in this browser and are waiting for confirmation from the relay.'
+                                        : `${syncDetail.ops} ${syncDetail.ops === 1 ? 'change is' : 'changes are'} stored safely in this browser and will upload the moment you are back.`
                                     : 'Edits keep working and are stored in this browser until you are back.'}
                             </>
                         )}
                         {syncDetail.state !== 'synced' &&
                             syncDetail.state !== 'pending' &&
                             syncDetail.state !== 'offline' &&
+                            syncDetail.state !== 'held' &&
                             syncDetail.state !== 'saving-locally' &&
                             syncDetail.state !== 'local-save-failed' &&
                             syncDetail.state !== 'text-save-failed' && (
@@ -1276,6 +1287,21 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                     Your edits stay in this browser; nothing is lost.
                                 </>
                             )}
+                        {controller.hasGuardedOutbox && (
+                            <p>
+                                <button type="button" onClick={() => {
+                                    setDraftDownloadFailed(false)
+                                    void controller.exportGuardedOutbox().then(bytes => {
+                                        if (bytes && controller.hasGuardedOutbox) {
+                                            downloadBytes(bytes, `${pageId}-queued-changes.json`, 'application/json')
+                                        } else if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
+                                    }, () => {
+                                        if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
+                                    })
+                                }}>Download queued changes</button>
+                                {draftDownloadFailed && <span role="alert"> The saved changes could not be read.</span>}
+                            </p>
+                        )}
                         {controller.hasUnreadableShapes && (
                             <p>
                                 This version of Weft can’t display some browser shapes.

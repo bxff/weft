@@ -77,6 +77,7 @@ export type SyncStatus =
     | { state: 'synced' }
     | { state: 'pending'; ops: number }
     | { state: 'offline'; ops: number }
+    | { state: 'held'; ops: number }
     | { state: 'error'; detail: string }
 
 export interface OfflineSessionOptions extends ApplyOptions {
@@ -214,7 +215,7 @@ export class OfflineSession {
     }
 
     private heldForRelayAuthority(): EngineFailure {
-        return new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Native edits stay local until their relay authority can be verified' })
+        return new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Native edits stay local until their relay authority can be verified' })
     }
 
     private async load(): Promise<void> {
@@ -549,6 +550,12 @@ export class OfflineSession {
         return this.pendingOps.length
     }
 
+    /** Return only this author's committed outbox. Reading does not retry,
+     * clear or interpret the immutable publication. */
+    async readGuardedOutbox(): Promise<Uint8Array | null> {
+        return this.opts.guardedSaves && !this.disposed ? this.storage.get(this.pendingKey()) : null
+    }
+
     /** Reconcile must not publish the in-memory queue until its local write
      *  commits. A failed write leaves the edits for an explicit save retry or
      *  a later apply, both of which persist the entire queue. */
@@ -866,7 +873,10 @@ export class OfflineSession {
             )
         } catch (e) {
             if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
-            if (e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable') {
+            if (e instanceof EngineFailure && e.error._tag === 'GuardedSaveHeld' && this.pendingOps.length) {
+                this.status({ state: 'held', ops: this.pendingOps.length })
+            } else if (e instanceof EngineFailure &&
+                (e.error._tag === 'DeviceUnreachable' || e.error._tag === 'GuardedSaveHeld')) {
                 this.status({ state: 'offline', ops: this.pendingOps.length })
             } else {
                 this.status({ state: 'error', detail: String(e) })

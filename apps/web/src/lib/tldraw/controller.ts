@@ -750,6 +750,17 @@ export class StudioController {
         return this.session.document.serialize()
     }
 
+    get hasGuardedOutbox(): boolean {
+        return !this.disposed && this.opts.guardedScope != null && this.guardedScopeCurrent() &&
+            !!this.session?.pendingCount
+    }
+
+    async exportGuardedOutbox(): Promise<Uint8Array | null> {
+        if (!this.hasGuardedOutbox) return null
+        const bytes = await this.session.readGuardedOutbox()
+        return this.hasGuardedOutbox ? bytes : null
+    }
+
     private readonly overlayPropsChecks = new Map<TLShape['type'], (props: object) => boolean>()
 
     private canRenderOverlayShape(shape: OverlayShape): boolean {

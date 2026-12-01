@@ -427,7 +427,7 @@ export class HttpTransport implements Transport {
 
     async publishBrowserSave(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt> {
         if (!save.relayEpoch) {
-            throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Saved publication has no relay generation' })
+            throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Saved publication has no relay generation' })
         }
         const isSnapshot = save.kind === 'snapshot'
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/${isSnapshot ? 'snapshot-batch' : 'ops-batch'}`, {
@@ -449,10 +449,20 @@ export class HttpTransport implements Transport {
         const authority = r.headers.get('x-weft-snapshot-authority')
         // A generic failure or unrelated response never proves this draft
         // committed or that its exact bytes may safely be discarded.
-        if (r.status === 409 && receiptId === save.id && authority === save.relayEpoch) {
-            const { reason, currentSeq } = await readReplyObject(r, operation)
-            if (reason === 'snapshot-base' && isSequence(currentSeq, save.baseSeq + 1)) {
-                return { kind: 'stale', currentSeq }
+        if (r.status === 404) {
+            throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay does not confirm guarded saves' })
+        }
+        if (r.status === 409) {
+            const matches = receiptId === save.id && authority === save.relayEpoch
+            const reply = await readReplyObject(r, operation).catch(error => {
+                if (matches) throw error
+                return null
+            })
+            if (reply?.reason === 'save-epoch') {
+                throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay save generation changed' })
+            }
+            if (matches && reply?.reason === 'snapshot-base' && isSequence(reply.currentSeq, save.baseSeq + 1)) {
+                return { kind: 'stale', currentSeq: reply.currentSeq }
             }
         }
         expectOkReply(r, operation)

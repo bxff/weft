@@ -83,9 +83,32 @@ test('a mounted guarded Clerk notebook waits for verified selection and revokes 
     })
     await expect(nativeText).toHaveText('Original owner pending words')
     await expect.poll(() => acceptedId).toBeTruthy()
+    await page.evaluate(() => {
+        const w = window as any
+        const old = w.__weftController
+        const storage = old.session.storage
+        const get = storage.get.bind(storage)
+        w.oldGuardedController = old
+        storage.get = async (key: string) => {
+            const bytes = await get(key)
+            if (key !== old.session.pendingKey()) return bytes
+            storage.get = get
+            await new Promise<void>(resolve => { w.releaseDraftExport = resolve })
+            return bytes
+        }
+        w.draftExport = old.exportGuardedOutbox()
+    })
+    await page.waitForFunction(() => !!(window as any).releaseDraftExport)
     await page.evaluate(owner => (window as any).fixtureOwner(owner), replacement)
     await expect(page.getByRole('button', { name: 'Reload to reopen' })).toBeVisible()
     await expect(nativeText).toBeHidden()
+    const exportsAfterRollover = await page.evaluate(async () => {
+        const w = window as any
+        w.releaseDraftExport()
+        return [await w.draftExport, await w.oldGuardedController.exportGuardedOutbox()]
+    })
+    expect(exportsAfterRollover).toEqual([null, null])
+    await expect(page.getByRole('button', { name: 'Download queued changes' })).toBeHidden()
     await page.waitForFunction(() => !(window as any).oldGuardedTransport.pageEventsConnection)
     // No cross-tab storage event or page navigation was needed to fence the old transport.
     await page.evaluate(owner => (window as any).fixtureOwner(owner), original)
