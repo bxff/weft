@@ -2066,6 +2066,11 @@ export class CloudStore {
       // Without an intervening pruned receipt, absence proves non-acceptance.
       if (floor > base || (current?.seq ?? 0) < base) return { refused: "unknown" };
       if ((current?.seq ?? 0) !== base) return { refused: "uncommitted" };
+      // A first tablet save may have arrived since a snapshot read returned
+      // 204. Its legacy blob has no snapshot sequence until the next read.
+      if (!current && this.latestOpSeq(user, doc, page) === 0 && this.hasLegacyPage(user, doc, page)) {
+        return { refused: "uncommitted" };
+      }
       const rejected = admit();
       if (rejected !== null) return { rejected };
       // This path is for real browser checkpoints, not the legacy opaque PUT.

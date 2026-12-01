@@ -21,12 +21,17 @@ try {
     const consumer = join(scratch, 'consumer')
     mkdirSync(consumer)
     run('npm', [
-        'install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock',
+        'install', '--prefer-offline', '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock',
         join(scratch, archives[0]),
     ], consumer)
     const help = run(join(consumer, 'node_modules/.bin/weft'), ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
-    for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook']) assert.ok(help.includes(subcommand))
+    for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup']) assert.ok(help.includes(subcommand))
+    assert.throws(
+        () => run(join(consumer, 'node_modules/.bin/weft'), ['backup'], consumer),
+        error => error.status === 1 && /^Usage: weft backup --output NEW_FOLDER/m.test(error.stderr),
+        'packed backup should load its implementation and ZIP dependency',
+    )
     const dryRelink = run(join(consumer, 'node_modules/.bin/weft'), [
         'link', '--cloud', 'https://relay.example', '--token', 'test-token', '--dry-run',
     ], consumer)

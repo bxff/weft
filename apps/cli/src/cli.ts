@@ -2,6 +2,7 @@
 /**
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
+ *   weft backup --output NEW_FOLDER | --dry-run
  *   weft setup     --host root@10.11.99.1 [--cloud URL --token chd_...] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
@@ -22,6 +23,55 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const command = process.argv[2]
+// Stock USB backup takes neither a relay nor SSH options.
+const backupUsage = 'weft backup --output NEW_FOLDER | --dry-run'
+if (command === 'backup') {
+    try {
+        const { values } = parseArgs({
+            args: process.argv.slice(3),
+            options: { output: { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+        })
+        if (values.help) {
+            console.log(backupUsage)
+            console.log('  --output NEW_FOLDER  Save native .rmdoc archives and a manifest. A terminal asks before writing.')
+            console.log('  --dry-run            List documents and reported sizes without saving files. Add --output to see available space.')
+            process.exit(0)
+        }
+        const { backupLibrary } = await import('./backup')
+        const result = await backupLibrary({
+            output: values.output,
+            dryRun: values['dry-run'],
+            confirm: process.stdin.isTTY && process.stdout.isTTY ? confirmBackup : undefined,
+        })
+        if (result === 'incomplete') process.exitCode = 1
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : 'USB backup failed')
+        process.exitCode = 1
+    }
+    process.exit()
+}
+async function confirmBackup(): Promise<boolean> {
+    const { createInterface } = await import('node:readline')
+    const prompt = createInterface({ input: process.stdin, output: process.stdout })
+    prompt.on('SIGINT', () => prompt.close())
+    prompt.setPrompt('Back up before enabling Developer Mode? (Recommended) [Y/n] ')
+    try {
+        const lines = prompt[Symbol.asyncIterator]()
+        while (true) {
+            prompt.prompt()
+            const { value, done } = await lines.next()
+            if (done) return false
+            switch (value.trim().toLowerCase()) {
+                case '': case 'y': case 'yes': return true
+                case 'n': case 'no': return false
+                default: console.log('Enter Y or N. Enter alone chooses Yes.')
+            }
+        }
+    } finally {
+        prompt.close()
+    }
+}
+
 const flags = (() => {
     try {
         return parseArgs({
@@ -747,5 +797,6 @@ switch (command) {
         break
     default:
         console.log('usage: weft <setup [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }

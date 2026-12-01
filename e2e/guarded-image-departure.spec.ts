@@ -47,6 +47,35 @@ for (const fault of ['failed write', 'lost reply'] as const) {
                 )
                 .toBe(href)
         }
+        let armed = false
+        let allow = false
+        let confirmed = false
+        let assetURL = ''
+        const requests: { id: string | undefined; bytes: string | undefined }[] = []
+        await page.route('**' + base + '/assets/*', async (route) => {
+            if (!armed || route.request().method() !== 'PUT') return route.continue()
+            const response = await route.fetch()
+            expect(response.ok()).toBe(true)
+            assetURL = route.request().url()
+            await route.fulfill({ response })
+        })
+        await page.route('**' + base + '/snapshot*', async (route) => {
+            if (!armed || route.request().method() !== 'POST' || !route.request().url().endsWith('/snapshot-batch'))
+                return route.continue()
+            requests.push({
+                id: route.request().headers()['x-snapshot-publication-id'],
+                bytes: route.request().postDataBuffer()?.toString('base64'),
+            })
+            if (allow) return route.continue()
+            if (fault === 'lost reply' && requests.length === 1) {
+                const accepted = await route.fetch()
+                expect(accepted.ok()).toBe(true)
+                confirmed = true
+                return route.abort('connectionreset')
+            }
+            confirmed = true
+            return route.fulfill({ status: 503 })
+        })
         await page.goto(origin)
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
         await page.evaluate(async () => {
@@ -65,34 +94,7 @@ for (const fault of ['failed write', 'lost reply'] as const) {
         })
         await expect.poll(() => page.evaluate(() => (window as any).__weftController
             .listLayers().find((layer: any) => layer.active)?.label)).toBe('Drop origin')
-        let allow = false
-        let confirmed = false
-        let assetURL = ''
-        const requests: { id: string | undefined; bytes: string | undefined }[] = []
-        await page.route('**' + base + '/assets/*', async (route) => {
-            if (route.request().method() !== 'PUT') return route.continue()
-            const response = await route.fetch()
-            expect(response.ok()).toBe(true)
-            assetURL = route.request().url()
-            await route.fulfill({ response })
-        })
-        await page.route('**' + base + '/snapshot*', async (route) => {
-            if (route.request().method() !== 'POST' || !route.request().url().endsWith('/snapshot-batch'))
-                return route.continue()
-            requests.push({
-                id: route.request().headers()['x-snapshot-publication-id'],
-                bytes: route.request().postDataBuffer()?.toString('base64'),
-            })
-            if (allow) return route.continue()
-            if (fault === 'lost reply' && requests.length === 1) {
-                const accepted = await route.fetch()
-                expect(accepted.ok()).toBe(true)
-                confirmed = true
-                return route.abort('connectionreset')
-            }
-            confirmed = true
-            return route.fulfill({ status: 503 })
-        })
+        armed = true
         const dt = await page.evaluateHandle(async (src) => {
             const response = await fetch(src)
             if (!response.ok) throw new Error(`Fixture image unavailable (${response.status})`)

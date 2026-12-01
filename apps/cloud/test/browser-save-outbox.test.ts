@@ -217,6 +217,7 @@ function forwardTo(port: number, request: Request, body?: string | ArrayBuffer):
     const url = new URL(request.url)
     const headers = new Headers(request.headers)
     headers.set('accept-encoding', 'identity')
+    headers.set('connection', 'close')
     return fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, {
         method: request.method, headers, ...(body !== undefined && { body }),
     })
@@ -316,7 +317,7 @@ test('a matching stale receipt keeps exact pending bytes until its new head is r
         const body = new Uint8Array(await request.arrayBuffer())
         if (!attempts.length) server.store.putSnapshot(...key, next)
         attempts.push({ id: request.headers.get('x-snapshot-publication-id')!, head: Number(request.headers.get('x-snapshot-base-seq')), body })
-        return fetch(`http://127.0.0.1:${server.port}${url.pathname}`, { method: 'POST', headers: request.headers, body })
+        return forwardTo(server.port, request, body.buffer)
     } })
     const transport = new HttpTransport({ baseUrl: `http://127.0.0.1:${proxy.port}`, getAuthToken: () => `dev:${USER}` })
     transport.subscribe = () => () => {}
