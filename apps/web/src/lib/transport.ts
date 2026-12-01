@@ -212,7 +212,8 @@ export function scopedDocuments(
                 const cachedScope = requestedScope ?? libraryViewScope()
                 if (cachedScope && isCurrent(cachedScope) && !isKnownSignedOut()) {
                     const docs = readCachedDocumentList(cachedScope)
-                    if (docs) return { scope: cachedScope, docs }
+                    // Offline, an empty cache cannot establish whether a tablet has sent its library.
+                    if (docs?.length) return { scope: cachedScope, docs }
                 }
                 throw error
             }

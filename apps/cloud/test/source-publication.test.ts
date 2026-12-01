@@ -46,6 +46,31 @@ const put = (server: CloudServer, doc: string, bytes: Uint8Array) =>
 const get = (server: CloudServer, doc: string, headers = {}) =>
   fetch(file(server, doc), { headers: { ...auth, ...headers } });
 
+test("usage reports only owner sources with a complete backing file", () =>
+  withRelay(async ({ server }) => {
+    const relay = server();
+    const doc = "with-source";
+    expect((await put(relay, doc, old)).status).toBe(200);
+    const ref = relay.store.getFileRef(user, doc)!;
+    const breakdown = async (headers = auth) => {
+      const response = await fetch(`http://localhost:${relay.port}/api/usage/breakdown?include=source-availability`, { headers });
+      expect(response.status).toBe(200);
+      return await response.json() as { docs: { sourceBytes: number }[]; availableSources: string[] };
+    };
+
+    expect((await breakdown()).availableSources).toEqual([doc]);
+    expect((await breakdown({ authorization: "Bearer dev:other-owner" })).availableSources).toEqual([]);
+    writeFileSync(ref.path, old.subarray(0, 5));
+    expect(await breakdown()).toMatchObject({
+      docs: [{ sourceBytes: old.length }],
+      availableSources: [],
+    });
+    rmSync(ref.path);
+    expect((await get(relay, doc)).status).toBe(204);
+    expect((await breakdown()).availableSources).toEqual([]);
+  }),
+);
+
 test.each(["ENOSPC", "EDQUOT", "insert", "evict"] as const)(
   "failed replacement (%s) preserves bytes, ETag, residency and quota across a restart",
   (failure) => withRelay(async ({ server, restart, dir }) => {
