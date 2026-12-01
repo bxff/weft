@@ -5,7 +5,7 @@
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
-    import NotebookExport from '$lib/components/NotebookExport.svelte'
+    import AccountDataControls from '$lib/components/AccountDataControls.svelte'
 
     let selfHost = $state(false)
     let serverUrl = $state('')
@@ -308,7 +308,7 @@
                 <button onclick={() => void signOut().then(refreshUser)} class="wf-link mt-4 cursor-pointer">
                     Sign out →
                 </button>
-                <NotebookExport />
+                <AccountDataControls />
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
                     Sign in and your reMarkable notebooks sync to your account, free, from
