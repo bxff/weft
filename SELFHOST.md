@@ -360,6 +360,14 @@ to survive provider-level loss):
 Restore = stop container, copy the newest snapshot pair back into /data,
 start. Test it once before launch, not during an incident.
 
+For durable browser image saves, upgrade the relay before the browser. See the
+[rollout and rollback notes](docs/image-publication-rollout.md). The new browser
+saves the original photo and its intended placement locally before sending
+either. To recover interrupted photo uploads, open the browser over HTTPS
+or at localhost. Remote plaintext browser sessions still upload photos
+through the original path. If Weft cannot confirm an image save, check the
+notebook before re-adding it. Do not clear browser site data while an image save is unresolved.
+
 ### Optional tablet recovery checkpoints
 
 Normal tablet sync does not write recovery checkpoints. To capture editable
@@ -445,12 +453,14 @@ The manifest uses these fields.
 | `baseSha256`, `branchSha256` | Lowercase SHA-256 digests of the two files. |
 
 Edits to existing strokes, layers, text, or images require a different
-workflow. The relay refuses an unsupported capture and a changed head.
+workflow. The relay refuses unsupported captures and new requests based on
+a changed head.
 The command prints the accepted revision and capture digest on success.
-If the reply is lost or the head changes, keep both files and inspect the
-relay page. Updating the head and retrying an old capture can restore a
-stroke erased after the first attempt. The command leaves the capture
-files and live notebook store intact.
+If the reply is lost, retry the original manifest and files with the same
+device link. The relay returns the original acceptance even if newer edits
+have changed the page. To see what is on the page now, read its current
+revision. If the relay refuses the request because the head changed, keep
+both files and inspect the relay page before preparing a new capture.
 
 ### Explicit GitHub release install
 
