@@ -2,8 +2,8 @@
  *  self-hosted) with a bearer token; the tablet is a sync agent, not an app server. */
 import { HttpTransport, EngineFailure, type DocumentInfo, type Transport } from '@weft/sync-engine'
 import { connection, isSelfHosted, watchRelayChange } from './settings'
-import { getAuthToken } from './auth'
-import { cacheDocumentList, clearCachedDocumentList, libraryCacheScope, readCachedDocumentList } from './library-cache'
+import { getAuthToken, isKnownSignedOut, libraryViewScope } from './auth'
+import { cacheDocumentList, clearCachedDocumentList, readCachedDocumentList } from './library-cache'
 
 let instance: { relay: string; transport: HttpTransport } | null = null
 let relayWatcher: AbortController | null = null
@@ -138,23 +138,32 @@ export async function adoptOrphanAuthor(
 
 interface DocumentListState {
     revision: number
-    pending: Map<string | null, Promise<DocumentInfo[]>>
+    pending: Map<string | null, Promise<ScopedDocuments>>
 }
 
+type ScopedDocuments = { scope: string; docs: DocumentInfo[] }
 const documentLists = new WeakMap<HttpTransport, DocumentListState>()
+
+/** The request no longer belongs to the selected view. Not a relay refusal. */
+export class LibrarySelectionChanged extends Error {}
+
+export async function cachedDocuments(source: Transport = transport(), refresh = false): Promise<DocumentInfo[]> {
+    const { scope, docs } = await scopedDocuments(source, refresh)
+    if (scope !== libraryViewScope()) throw new LibrarySelectionChanged()
+    return docs
+}
 
 /** Share metadata requests across views. A tablet update invalidates an
  * in-flight read before any view or cache can adopt its stale result. */
-export function cachedDocuments(
+export function scopedDocuments(
     source: Transport = transport(),
     refresh = false,
-): Promise<DocumentInfo[]> {
-    const scope = libraryCacheScope()
+): Promise<ScopedDocuments> {
+    const scope = libraryViewScope()
     const selected = instance?.transport
-    const unauthorized = () => new EngineFailure({ _tag: 'Unauthorized' })
-    if (!selected || source !== selected) return Promise.reject(unauthorized())
-    const isCurrent = () =>
-        source === instance?.transport && (scope === null || scope === libraryCacheScope())
+    if (!selected || source !== selected) return Promise.reject(new LibrarySelectionChanged())
+    const isCurrent = (owner: string | null) =>
+        selected === instance?.transport && (owner === null || owner === libraryViewScope())
 
     let state = documentLists.get(selected)
     if (!state) {
@@ -168,29 +177,52 @@ export function cachedDocuments(
     if (existing) return existing
 
     const read = async (list: DocumentListState) => {
-        while (isCurrent()) {
+        while (isCurrent(scope)) {
             const revision = list.revision
+            let requestedScope = scope
             try {
-                const docs = await source.listDocuments()
-                if (!isCurrent()) throw unauthorized()
+                const docs = await selected.listDocuments((token) => {
+                    if (!isCurrent(scope)) throw new LibrarySelectionChanged()
+                    if (!token) {
+                        const confirmed = libraryViewScope()
+                        if (confirmed && !isKnownSignedOut()) {
+                            requestedScope = confirmed
+                            throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Could not refresh the selected account' })
+                        }
+                        return false
+                    }
+                    // Pin the response to the credential actually sent, even
+                    // when the request started before an account was known.
+                    const owner = libraryViewScope(token)
+                    if (!owner || (scope !== null && scope !== owner)) throw new LibrarySelectionChanged()
+                    requestedScope = owner
+                    return true
+                })
+                if (!requestedScope || !isCurrent(requestedScope)) throw new LibrarySelectionChanged()
                 if (revision !== list.revision) continue
-                cacheDocumentList(scope ?? libraryCacheScope(), docs)
-                return docs
+                cacheDocumentList(requestedScope, docs)
+                return { scope: requestedScope, docs }
             } catch (error) {
-                if (!isCurrent()) throw unauthorized()
+                if (!isCurrent(requestedScope)) throw new LibrarySelectionChanged()
+                if (error instanceof LibrarySelectionChanged) throw error
                 if (revision !== list.revision) continue
                 if (error instanceof EngineFailure && error.error._tag === 'Unauthorized') {
-                    clearCachedDocumentList(scope)
+                    clearCachedDocumentList(requestedScope)
                     throw error
                 }
-                const cached = readCachedDocumentList(scope)
-                // A cached empty list cannot tell a first-time user whether
-                // the relay is reachable or the tablet has sent its library.
-                if (cached?.length) return cached
+                // Provider confirmation during a failed cold token refresh is
+                // enough to reopen that cache, but no response was attributed
+                // to this newly known scope and no request was authorized by it.
+                const cachedScope = requestedScope ?? libraryViewScope()
+                if (cachedScope && isCurrent(cachedScope) && !isKnownSignedOut()) {
+                    const docs = readCachedDocumentList(cachedScope)
+                    // Offline, an empty cache cannot establish whether a tablet has sent its library.
+                    if (docs?.length) return { scope: cachedScope, docs }
+                }
                 throw error
             }
         }
-        throw unauthorized()
+        throw new LibrarySelectionChanged()
     }
     const list = state
     const request = read(list).finally(() => list.pending.delete(scope))
