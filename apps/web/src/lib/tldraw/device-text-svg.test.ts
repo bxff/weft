@@ -47,3 +47,18 @@ describe('native imported indentation before editing', () => {
         }
     }
 })
+
+test('mixed-direction list text starts at the text indent, clear of its marker', () => {
+    const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
+    for (const style of [4, 6]) {
+        const doc = RmDocument.empty(authorUuid)
+        createRootText(doc, { width: 936 })
+        insertText(doc, null, 'Left שלום', { authorUuid })
+        setParagraphStyle(doc, crdtId(0, 0), style, { authorUuid })
+        const root = doc.tree().rootText!
+        const [line] = buildSvgLines(paragraphsToRichText(linearizeRootText(root)), root.width)
+        expect(line?.direction).toBe('ltr')
+        expect(line?.textOriginX).toBe(52)
+        expect(line!.startX).toBeLessThan(line!.textOriginX)
+    }
+})

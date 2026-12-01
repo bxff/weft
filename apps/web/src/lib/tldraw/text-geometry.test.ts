@@ -12,7 +12,7 @@ import {
 import { paragraphsToRichText } from './device-text-richtext'
 import { buildSvgLines } from './device-text-svg'
 import { computeAnchorOffsets } from './text-anchor-layout'
-import { INK_PER_PX, layoutText, penPositions, metricsFor, type LayoutParagraph } from './text-metrics'
+import { canvasMeasure, INK_PER_PX, layoutText, penPositions, metricsFor, type LayoutParagraph } from './text-metrics'
 
 const span = (text: string, bold = false, italic = false) => ({
     text,
@@ -340,4 +340,25 @@ test('bundled standard ligatures have one paint origin and retain all source pos
     const splitStyle = { style: 1, spans: [span('f'), span('i', true)] }
     expect(svg([splitStyle], 300)[0]!.runs.map(r => r.text)).toEqual(['f', 'i'])
     expect(penPositions('fi\u0301', m).units).toEqual(['f', 'i\u0301'])
+})
+
+
+test('an emergency wrap can split a ligature and remeasure both lines', () => {
+    const m = metricsFor(1)
+    const sample = para('ffi fi')
+    const width = 8.1 + penPositions('ff', m).end
+    const layout = layoutText([sample], width).paras[0]!
+    expect(layout.lineStarts).toEqual([0, 2, 4])
+    expect(layout.lineWidthsInk).toEqual(['ff', 'i', 'fi'].map(text => penPositions(text, m).end))
+    const lines = svg([sample], width)
+    expect(lines.map(line => line.runs.map(run => run.text.trimEnd()).join(''))).toEqual(['ff', 'i', 'fi'])
+    const fits = svg([para('fi')], 8.1 + penPositions('f', m).end)
+    expect(fits.map(line => line.runs.map(run => run.text).join(''))).toEqual(['f', 'i'])
+})
+
+test('without a canvas the default measurer preserves RTL wrapping and line origins', () => {
+    const paragraphs = [para('שלום '.repeat(20) + 'שלום'), para('Plain')]
+    const expected = layoutText(paragraphs, 100)
+    expect(expected.paras[0]!.lineStarts.length).toBeGreaterThan(1)
+    expect(layoutText(paragraphs, 100, canvasMeasure())).toEqual(expected)
 })

@@ -79,7 +79,7 @@ import {
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { textFromNode, eraseRichTextGlyphs, canonicalRichText } from './richtext-plain'
 import {
-    NATIVE_FONT_PRELOADS,
+    TEXT_FONT_PRELOADS,
     SCRIPT_FONT_PRELOADS,
     canvasMeasure,
     layoutText,
@@ -873,7 +873,7 @@ export class StudioController {
     private async settleDeviceFonts(): Promise<void> {
         if (typeof document === 'undefined' || !document.fonts) return
         // the px size is irrelevant to WHICH face loads; use a nominal one
-        const specs = [...NATIVE_FONT_PRELOADS.map(font => ({ font, text: undefined })), ...SCRIPT_FONT_PRELOADS]
+        const specs = [...TEXT_FONT_PRELOADS.map(font => ({ font, text: undefined })), ...SCRIPT_FONT_PRELOADS]
         if (specs.every(({ font, text }) => document.fonts.check(font, text))) return
         const loaded = await Promise.allSettled(specs.map(({ font, text }) => document.fonts.load(font, text)))
         if (loaded.every((r) => r.status === 'rejected')) return

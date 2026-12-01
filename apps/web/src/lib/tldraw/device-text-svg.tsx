@@ -54,6 +54,7 @@ interface SvgLine {
     endX: number
     emInk: number
     weight: number
+    textOriginX: number
     direction?: 'ltr' | 'rtl'
     family: string
     runs: SvgRun[]
@@ -193,6 +194,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 endX: Math.max(lastGlyphEnd, xStart),
                 emInk: m.emInk,
                 weight: m.css.fontWeight ?? 400,
+                textOriginX: para.direction === 'rtl' ? lastGlyphEnd : xStart,
                 direction: para.direction,
                 family: m.css.fontFamily,
                 runs,
@@ -295,7 +297,7 @@ export function DeviceTextSvgContent({
                     {l.checkbox && <Checkbox x={l.checkbox.x} y={l.y} checked={l.checkbox.checked} />}
                     {l.direction ? (
                         <text
-                            x={l.direction === 'rtl' ? l.endX : l.startX}
+                            x={l.textOriginX}
                             y={l.y}
                             fontFamily={l.family}
                             fontSize={l.emInk}

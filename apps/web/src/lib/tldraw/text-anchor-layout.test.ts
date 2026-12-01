@@ -272,7 +272,8 @@ test('older browsers without Segmenter keep a Unicode paragraph intact', () => {
         Object.defineProperty(Intl, 'Segmenter', { configurable: true, value: undefined })
         expect(layoutText([para('🙂e\u0301🙂')], 10, measure).paras[0]!.lineStarts).toEqual([0])
         expect(layoutText([para('abc')], 10, measure).paras[0]!.lineStarts).toEqual([0, 1, 2])
-        expect(layoutText([para('ffiW')], 10, measure).paras[0]!.lineStarts).toEqual([0, 3])
+        // Printable ASCII has a grapheme boundary between each letter even without Segmenter.
+        expect(layoutText([para('ffiW')], 10, measure).paras[0]!.lineStarts).toEqual([0, 1, 2, 3])
     } finally {
         Object.defineProperty(Intl, 'Segmenter', descriptor)
     }

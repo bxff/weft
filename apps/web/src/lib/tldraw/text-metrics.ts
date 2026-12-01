@@ -5,7 +5,6 @@ import { Rules as LineBreakRules } from '@cto.af/linebreak'
 import type { TextParagraph } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import { OPEN_FONT_ADVANCES, OPEN_FONT_KERNING, OPEN_FONT_LIGATURES, OPEN_SCRIPT_EXTENTS } from './noto-font-advances'
-import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF } from './native-font-profile'
 
 /** body paragraph baseline->baseline step. */
 export const PARA_STRIDE_INK = 69.546875
@@ -22,12 +21,8 @@ export const DEVICE_TEXT_RIGHT_MARGIN_INK = 4
 const IPA_FALLBACK = "'RM Noto IPA'"
 const RTL_FALLBACK = "'RM Noto Sans Arabic', 'RM Noto Sans Hebrew'"
 
-export const BODY_FAMILY = nativeFontProfile
-    ? `'${PROFILE_SANS}', ${IPA_FALLBACK}, 'RM Noto Sans', ${RTL_FALLBACK}, sans-serif`
-    : `${IPA_FALLBACK}, 'RM Noto Sans', ${RTL_FALLBACK}, sans-serif`
-const SERIF_FAMILY = nativeFontProfile
-    ? `'${PROFILE_SERIF}', ${IPA_FALLBACK}, 'RM Noto Serif', ${RTL_FALLBACK}, serif`
-    : `${IPA_FALLBACK}, 'RM Noto Serif', ${RTL_FALLBACK}, serif`
+export const BODY_FAMILY = `${IPA_FALLBACK}, 'RM Noto Sans', ${RTL_FALLBACK}, sans-serif`
+const SERIF_FAMILY = `${IPA_FALLBACK}, 'RM Noto Serif', ${RTL_FALLBACK}, serif`
 export const SCRIPT_FONT_PRELOADS = [
     { font: "16px 'RM Noto IPA'", text: 'ɐ' },
     { font: "700 16px 'RM Noto IPA'", text: 'ɐ' },
@@ -35,14 +30,10 @@ export const SCRIPT_FONT_PRELOADS = [
     { font: "16px 'RM Noto Sans Arabic'", text: 'سلام' },
     { font: "16px 'RM Noto Sans Hebrew'", text: 'שלום' },
 ]
-export const NATIVE_FONT_PRELOADS = nativeFontProfile
-    ? [
-        `10px '${PROFILE_SANS}'`, `500 10px '${PROFILE_SANS}'`,
-        `700 10px '${PROFILE_SANS}'`, `italic 10px '${PROFILE_SANS}'`,
-        `italic 700 10px '${PROFILE_SANS}'`, `16px '${PROFILE_SERIF}'`,
-        `700 16px '${PROFILE_SERIF}'`,
-      ]
-    : ["10px 'RM Noto Sans'", "500 10px 'RM Noto Sans'", "700 10px 'RM Noto Sans'", "16px 'RM Noto Serif'"]
+export const TEXT_FONT_PRELOADS = [
+    "10px 'RM Noto Sans'", "700 10px 'RM Noto Sans'", "italic 10px 'RM Noto Sans'",
+    "16px 'RM Noto Serif'", "700 16px 'RM Noto Serif'",
+]
 
 /** body em 32 ink: the device's Qt pixelSize. */
 export const BODY_EM_INK = 32
@@ -196,22 +187,30 @@ export function metricsFor(style: number, sizeCode?: number, indentLevel?: numbe
 }
 
 type TextDirection = 'ltr' | 'rtl'
-export type MeasureFn = (text: string, font: string, direction?: TextDirection) => number
+export type MeasureFn = {
+    (text: string, font: string, direction?: TextDirection): number
+    supportsShaping?: () => boolean
+}
 
 /** canvas measureText fallback for glyphs outside the device tables. */
 export function canvasMeasure(): MeasureFn {
-    let ctx: CanvasRenderingContext2D | null | undefined
-    return (text, font, direction) => {
-        // Create a canvas only if a glyph was absent from our tables. Tests
-        // and non-browser consumers use the same estimate as no measurer.
-        if (ctx === undefined) {
-            ctx = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d')
+    let context: CanvasRenderingContext2D | null | undefined
+    const getContext = () => {
+        // Create the canvas only when measuring text outside the tables.
+        if (context === undefined) {
+            context = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d')
         }
+        return context
+    }
+    const measure: MeasureFn = (text, font, direction) => {
+        const ctx = getContext()
         if (!ctx) return 0.55 * Number(font.match(/([\d.]+)px/)?.[1] ?? BODY_PX)
         ctx.font = font
         ctx.direction = direction ?? 'ltr'
         return ctx.measureText(text).width
     }
+    measure.supportsShaping = () => getContext() !== null
+    return measure
 }
 
 export const INK_PER_PX = 1 / RM_SCALE
@@ -235,12 +234,7 @@ function spanFontKey(m: StyleMetrics, span?: SpanStyle): string {
 }
 
 function openLigatures(font: string): Record<string, string> | undefined {
-    if (nativeFontProfile) return undefined
     return OPEN_FONT_LIGATURES[font === 'sansMedium' ? 'sansRegular' : font]
-}
-
-const PROFILE_ADVANCE_TABLE: Record<number, string> = {
-    32: 'sans32', 36: 'med36', 46: 'serif46', 64: 'serif64',
 }
 
 // The stock IPA Extensions repertoire uses Noto Sans, with the
@@ -263,24 +257,15 @@ export function glyphAdvanceInk(
 ): number {
     if (isHiddenBreak(ch)) return 0
     const both = span?.bold && span?.italic
-    const italic = span?.italic && !both
     const bold = span?.bold && !both
     if (IPA_SCRIPT_FALLBACK.test(ch)) {
         const known = OPEN_FONT_ADVANCES[bold ? 'sansBold' : 'sansRegular']?.[ch]
         if (known !== undefined) return known * m.emInk
     }
     const font = spanFontKey(m, span)
-    if (nativeFontProfile) {
-        const key = !bold && !italic ? PROFILE_ADVANCE_TABLE[m.emInk]
-            : m.emInk === 32 ? italic ? 'ital32' : 'bold32' : undefined
-        const hinted = key === undefined ? undefined : nativeFontProfile.advances[key]?.[ch]
-        const advance = hinted ?? nativeFontProfile.staticAdvances[font]?.[ch]
-        if (advance !== undefined) return advance * m.emInk
-    } else {
-        const glyph = openLigatures(font)?.[ch] ?? ch
-        const advance = OPEN_FONT_ADVANCES[font]?.[glyph]
-        if (advance !== undefined) return advance * m.emInk
-    }
+    const glyph = openLigatures(font)?.[ch] ?? ch
+    const advance = OPEN_FONT_ADVANCES[font]?.[glyph]
+    if (advance !== undefined) return advance * m.emInk
     if (measure) return measure(ch, canvasFont(m, span)) * INK_PER_PX
     return 0.55 * m.emInk
 }
@@ -296,10 +281,6 @@ function pairKernInk(m: StyleMetrics, span: SpanStyle | undefined, previous: str
     const firstIPA = IPA_SCRIPT_FALLBACK.test(previous)
     const secondIPA = IPA_SCRIPT_FALLBACK.test(next)
     if (firstIPA !== secondIPA) return 0
-    if (nativeFontProfile && !firstIPA) {
-        const pair = nativeFontProfile.kerning[spanFontKey(m, span)]?.[previous + next]
-        return pair ? Math.round(pair * m.emInk * 64 / 1000) / 64 : 0
-    }
     const face = firstIPA
         ? (span?.bold && !span.italic ? 'sansBold' : 'sansRegular')
         : spanFontKey(m, span)
@@ -500,6 +481,14 @@ function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure:
 
 type WrapBreak = { next: number; paintEnd: number; hyphenInk?: number }
 
+interface MeasuredUnit {
+    index: number
+    segment: string
+    span: TextSpan
+    previous?: MeasuredUnit
+    next?: MeasuredUnit
+}
+
 /** Measure the same styled segments the SVG paints, including a discretionary
  * hyphen's advance only when the selected line ends there. */
 function wrapParagraph(
@@ -511,33 +500,73 @@ function wrapParagraph(
     const text = spans.map((s) => s.text).join('')
     const direction = paragraphDirection(text)
     const painted = textPaintSpans(spans)
-    const shapedWidth = measure && direction ? measureShapedText(painted, m, measure, direction) : undefined
+    const shapedWidth = measure && direction && (measure.supportsShaping?.() ?? true)
+        ? measureShapedText(painted, m, measure, direction)
+        : undefined
     const cumulative = new Float64Array(text.length + 1)
     const hyphens = new Map<number, number>()
     const leadingKern = new Float64Array(text.length)
-    const measuredUnits: { index: number; segment: string }[] = []
+    const measuredUnits: MeasuredUnit[] = []
+    const ligatureInteriors = new Map<number, MeasuredUnit>()
     let at = 0
     for (const span of painted) {
-        let previous = ''
+        const ligatures = openLigatures(spanFontKey(m, span))
+        let previous: MeasuredUnit | undefined
         for (const char of fontPaintUnits(span.text, m, span)) {
-            measuredUnits.push({ index: at, segment: char })
+            const unit: MeasuredUnit = { index: at, segment: char, span, previous }
+            measuredUnits.push(unit)
             const next = at + char.length
             if (isHiddenBreak(char)) {
                 if (char === SOFT_HYPHEN) {
-                    hyphens.set(at, glyphAdvanceInk('-', m, span, measure) + pairKernInk(m, span, previous, '-'))
+                    hyphens.set(at, glyphAdvanceInk('-', m, span, measure) +
+                        pairKernInk(m, span, previous?.segment ?? '', '-'))
                 }
                 cumulative[next] = cumulative[at]!
             } else {
-                const kern = pairKernInk(m, span, previous, char)
+                const kern = pairKernInk(m, span, previous?.segment ?? '', char)
                 leadingKern[at] = kern
                 if (!shapedWidth) cumulative[next] = cumulative[at]! + kern + glyphAdvanceInk(char, m, span, measure)
-                previous = char
+                if (ligatures?.[char]) {
+                    for (let position = at + 1; position < next; position++) ligatureInteriors.set(position, unit)
+                }
+                if (previous) previous.next = unit
+                previous = unit
             }
             at = next
         }
     }
-    const width = (start: number, end: number) =>
-        start < end ? shapedWidth?.(start, end) ?? cumulative[end]! - cumulative[start]! - (leadingKern[start] ?? 0) : 0
+    const width = (start: number, end: number): number => {
+        if (start >= end) return 0
+        if (shapedWidth) return shapedWidth(start, end)
+
+        // A forced source break can divide a Latin ligature. Re-shape just
+        // the cut edges, keeping the prefix sums for the rest of the line.
+        const first = ligatureInteriors.get(start)
+        const last = ligatureInteriors.get(end)
+        if (first && first === last) return penPositions(text.slice(start, end), m, first.span, measure).end
+        const from = first ? first.index + first.segment.length : start
+        const to = last?.index ?? end
+        let advance = from < to ? cumulative[to]! - cumulative[from]! - leadingKern[from]! : 0
+        let suffix: string | undefined
+        if (first) {
+            const pen = penPositions(text.slice(start, from), m, first.span, measure)
+            suffix = pen.units.at(-1)
+            advance += pen.end
+            const next = first.next
+            if (next && next.index < to) {
+                if (next.index !== from) advance -= leadingKern[next.index]!
+                advance += pairKernInk(m, first.span, suffix ?? '', next.segment)
+            }
+        }
+        if (last) {
+            const pen = penPositions(text.slice(to, end), m, last.span, measure)
+            const previous = last.previous
+            const left = previous && previous.index >= from ? previous.segment
+                : first && previous === first ? suffix : undefined
+            advance += pen.end + pairKernInk(m, last.span, left ?? '', pen.units[0]!)
+        }
+        return advance
+    }
     const lineStarts = [0]
     const lineWidthsInk: number[] = []
     const lineHyphens: boolean[] = []
@@ -560,7 +589,9 @@ function wrapParagraph(
     let previousUnicodeUnit = false
     const finalHyphen = hyphens.get(text.length - 1)
     const needsUnicodeSegmentation = !/^[ -~]*$/.test(text)
-    const units = needsUnicodeSegmentation && typeof Intl.Segmenter !== 'function' ? wrapUnits(text) : measuredUnits
+    const units = ligatureInteriors.size || (needsUnicodeSegmentation && typeof Intl.Segmenter !== 'function')
+        ? wrapUnits(text)
+        : measuredUnits
     for (const { index, segment } of units) {
         const end = index + segment.length
         if (unicodeBreaks) {
