@@ -3,9 +3,7 @@ import { test, expect } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
 
 useCloudMode()
-// 1600 wide: at 1280 the tldraw toolbar's overflow "More" button lands on
-// top of the weft dock under CI's fallback fonts (wider text metrics) and
-// intercepts the panel-toggle clicks
+// Keep the visual review screenshots on a wide canvas.
 test.use({ viewport: { width: 1600, height: 900 } })
 
 test('tablet-width guides show mid-drag', async ({ page }) => {
