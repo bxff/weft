@@ -702,7 +702,9 @@ button.wf-dock-item:hover {
 }
 .wf-panel {
     position: absolute;
-    right: 0;
+    /* Leave the desktop tldraw style rail (148px + margin) unobstructed,
+       even when selecting a shape makes it as tall as the viewport. */
+    right: 156px;
     bottom: calc(100% + 8px);
     z-index: 250;
     width: min(280px, calc(100vw - 16px));
@@ -748,6 +750,7 @@ button.wf-dock-item:hover {
     .wf-panel {
         bottom: auto;
         top: calc(100% + 8px);
+        right: 0;
         max-height: 55vh;
     }
 }
