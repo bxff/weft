@@ -134,3 +134,55 @@ test('snapshot writes acknowledge only a positive safe sequence and optional mer
         await expect(write()).rejects.toMatchObject(unexpectedStatus)
     })
 })
+
+test('snapshot authority belongs to each response across interleaved page reads', async () => {
+    const oldRequest = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        async fetch(request) {
+            const url = new URL(request.url)
+            if (url.pathname.endsWith('/old/snapshot')) {
+                oldRequest.resolve()
+                await release.promise
+                return new Response(null, { status: 304, headers: { 'x-weft-snapshot-authority': 'old' } })
+            }
+            if (url.pathname.endsWith('/new/snapshot')) {
+                return new Response(null, { status: 204, headers: { 'x-weft-snapshot-authority': 'new' } })
+            }
+            return new Response(null, { status: 404 })
+        },
+    })
+    const client = new HttpTransport({ baseUrl: server.url.origin })
+    const authorities: Array<string | undefined> = []
+    try {
+        const oldPage = client.getSnapshot(doc, 'old', 1, authority => authorities.push(authority))
+        await oldRequest.promise
+        expect(await client.getSnapshot(doc, 'new', undefined, authority => authorities.push(authority))).toBeNull()
+        release.resolve()
+        expect(await oldPage).toBeNull()
+        expect(authorities).toEqual(['new', 'old'])
+    } finally {
+        release.resolve()
+        client.close()
+        server.stop(true)
+    }
+})
+
+test('an operation range crossing relay authorities provides no continuity receipt', async () => {
+    const body = (seq: number) => ({
+        head: 2, snapshotSeq: 1, ops: [{ seq, op: 'AA==', author: null, ts: 1 }],
+    })
+    await withReplies('GET', 'ops', [
+        Response.json(body(1), { headers: { 'x-weft-snapshot-authority': 'old' } }),
+        Response.json(body(2), { headers: { 'x-weft-snapshot-authority': 'new' } }),
+        Response.json(body(2), { headers: { 'x-weft-snapshot-authority': 'new' } }),
+    ], async (client) => {
+        const authorities: Array<string | undefined> = []
+        const observe = (authority: string | undefined) => { authorities.push(authority) }
+        expect((await client.opsSince(doc, page, 0, 1, observe)).map(op => op.seq)).toEqual([1, 2])
+        expect((await client.opsSince(doc, page, 1, 1, observe)).map(op => op.seq)).toEqual([2])
+        expect(authorities).toEqual([undefined, 'new'])
+    })
+})

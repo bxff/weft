@@ -362,6 +362,14 @@ export function libraryViewScope(bearer?: string): string | null {
     return owner ? encodeURIComponent(JSON.stringify([relay, owner])) : null
 }
 
+/** A display label only after the provider and current cache selection agree. */
+export function libraryUserLabel(scope: string | null): string | null {
+    if (!scope || scope !== libraryViewScope()) return null
+    if (!clerkEnabled()) return selfHostJwt() ? 'self-hosted' : devUser() || null
+    const user = activeClerk()?.user
+    return user?.primaryEmailAddress?.emailAddress ?? user?.username ?? user?.id ?? null
+}
+
 function clerkSelectionSubject(selection: string | null): string | null {
     if (!selection) return null
     try {

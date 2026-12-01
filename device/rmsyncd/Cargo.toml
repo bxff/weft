@@ -13,11 +13,13 @@ legacy-relay-updates = []
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 zbus = { version = "4", default-features = false, features = ["tokio"] }
+roxmltree = "0.20"
 axum = "0.8"
 notify = "7"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

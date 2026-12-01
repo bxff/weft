@@ -4,7 +4,7 @@
  */
 
 import { EngineFailure, type OverlayDocument } from './types'
-import type { DocumentInfo, OpRecord, PageEvent, PutResult, Transport } from './transport'
+import type { DocumentInfo, ObservePageAuthority, OpRecord, PageEvent, PutResult, Transport } from './transport'
 
 /** base64 <-> bytes that works in the browser and Bun (ops are small). */
 function bytesToB64(bytes: Uint8Array): string {
@@ -57,6 +57,8 @@ export interface HttpTransportOptions {
     documentListBaseUrl?: string
     /** Bearer token supplier (Clerk JWT) for hosted mode. */
     getAuthToken?: () => Promise<string | null> | string | null
+    /** Local account and relay scope, verified against the bearer being sent. */
+    scopeForBearer?: (bearer: string) => string | null
 }
 
 export type PageAssetChange = { type: 'page.asset.changed'; doc: string; page: string; file: string }
@@ -152,7 +154,13 @@ export class HttpTransport implements Transport {
         ws.onerror = () => ws.close()
     }
 
-    private async fetchOk(path: string, init: RequestInit = {}, baseUrl = this.base, canSend?: () => boolean): Promise<Response> {
+    private async fetchOk(
+        path: string,
+        init: RequestInit = {},
+        baseUrl = this.base,
+        canSend?: (token: string | null | undefined) => boolean,
+        observeScope?: (scope: string | null) => void,
+    ): Promise<Response> {
         const lifetime = this.lifetime.signal
         lifetime.throwIfAborted()
         // One deadline covers credential refresh, the request, and its response body.
@@ -182,7 +190,8 @@ export class HttpTransport implements Transport {
         }
         // The token can win the race just before cancellation.
         if (signal.aborted) throw abortFailure()
-        if (canSend && !canSend()) throw new EngineFailure({ _tag: 'Unauthorized' })
+        if (canSend && !canSend(token)) throw new EngineFailure({ _tag: 'Unauthorized' })
+        observeScope?.(token ? this.opts.scopeForBearer?.(token) ?? null : null)
         if (token) {
             init.headers = { ...(init.headers as Record<string, string>), authorization: `Bearer ${token}` }
         }
@@ -203,8 +212,8 @@ export class HttpTransport implements Transport {
     }
 
     /** Owner-only setup hint; not an upload-completion check. */
-    async tabletSetup(signal: AbortSignal): Promise<{ state: 'not-started' | 'waiting' | 'contacted'; active: boolean } | null> {
-        const r = await this.fetchOk('/api/tablet-setup', { signal, cache: 'no-store' })
+    async tabletSetup(signal: AbortSignal, canSend?: (token: string | null | undefined) => boolean): Promise<{ state: 'not-started' | 'waiting' | 'contacted'; active: boolean } | null> {
+        const r = await this.fetchOk('/api/tablet-setup', { signal, cache: 'no-store' }, this.base, canSend)
         if (r.status === 404 || (r.ok && !r.headers.get('content-type')?.includes('application/json'))) {
             return null // older relays can return a 404 or fall back to their SPA
         }
@@ -216,11 +225,11 @@ export class HttpTransport implements Transport {
         return null
     }
 
-    async listDocuments(): Promise<DocumentInfo[]> {
+    async listDocuments(canSend?: (token: string | null | undefined) => boolean): Promise<DocumentInfo[]> {
         const r = await this.fetchOk('/api/documents', {
             cache: 'no-store',
             ...(this.opts.documentListBaseUrl !== undefined && { credentials: 'omit' }),
-        }, this.opts.documentListBaseUrl)
+        }, this.opts.documentListBaseUrl, canSend)
         if (!r.ok) {
             throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET /api/documents ${r.status}` })
         }
@@ -321,13 +330,25 @@ export class HttpTransport implements Transport {
         return { firstSeq, lastSeq }
     }
 
-    async opsSince(doc: string, page: string, sinceSeq: number, snapshotSeq?: number): Promise<OpRecord[]> {
+    async opsSince(
+        doc: string,
+        page: string,
+        sinceSeq: number,
+        snapshotSeq?: number,
+        observeAuthority?: ObservePageAuthority,
+    ): Promise<OpRecord[]> {
         const records: OpRecord[] = []
         let cursor = sinceSeq
         let head: number | undefined
         let unstamped = false
+        // Each page of the bounded range must come from the same authority.
+        let authority: string | null | undefined
+        let scope: string | null | undefined
         for (;;) {
-            const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`)
+            const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`,
+                {}, this.base, undefined, observeAuthority ? (actual) => {
+                    scope = scope === undefined || scope === actual ? actual : null
+                } : undefined)
             if (r.status === 410) {
                 // The session must re-bootstrap if retention removed an unread slice.
                 const body = (await r.json().catch(() => ({}))) as { floorSeq?: number }
@@ -337,6 +358,10 @@ export class HttpTransport implements Transport {
                 })
             }
             if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET ops ${r.status}` })
+            if (observeAuthority) {
+                const replyAuthority = r.headers.get('x-weft-snapshot-authority') || null
+                authority = authority === undefined || authority === replyAuthority ? replyAuthority : null
+            }
             const body = (await r.json()) as {
                 head?: number
                 snapshotSeq?: number
@@ -351,6 +376,7 @@ export class HttpTransport implements Transport {
             if (body.head !== undefined && (!Number.isSafeInteger(body.head) || body.head < cursor)) {
                 throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Invalid operation head' })
             }
+            if (body.head === undefined) scope = null
             // Bound the read to the first response's head even while peers edit.
             head ??= body.head
             let last = cursor
@@ -378,6 +404,7 @@ export class HttpTransport implements Transport {
                 throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: latest.seq })
             }
         }
+        observeAuthority?.(unstamped ? undefined : authority ?? undefined, unstamped ? undefined : scope ?? undefined)
         return records
     }
 
@@ -385,13 +412,19 @@ export class HttpTransport implements Transport {
         doc: string,
         page: string,
         ifSeqGt?: number,
+        observeAuthority?: ObservePageAuthority,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
+        let scope: string | null = null
         const r = await this.fetchOk(
             `/api/documents/${doc}/pages/${page}/snapshot`,
             ifSeqGt !== undefined
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
+            this.base, undefined, observeAuthority ? (actual) => { scope = actual } : undefined,
         )
+        if (r.ok || r.status === 304) {
+            observeAuthority?.(r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined)
+        }
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET snapshot ${r.status}` })
@@ -411,10 +444,18 @@ export class HttpTransport implements Transport {
         return { seq, opSeq, revert, complete, bytes: new Uint8Array(await r.arrayBuffer()) }
     }
 
-    async putSnapshot(doc: string, page: string, bytes: Uint8Array): Promise<{ seq: number; merged?: boolean }> {
+    async putSnapshot(
+        doc: string,
+        page: string,
+        bytes: Uint8Array,
+        baseRevision?: string,
+    ): Promise<{ seq: number; merged?: boolean }> {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot`, {
             method: 'PUT',
-            headers: { 'content-type': 'application/octet-stream' },
+            headers: {
+                'content-type': 'application/octet-stream',
+                ...(baseRevision ? { 'x-base-revision': baseRevision } : {}),
+            },
             body: bytes as unknown as BodyInit,
         })
         const operation = 'PUT snapshot'
