@@ -334,6 +334,42 @@ function clerkBearerAccount(token: string): string | null {
     return JSON.stringify(['clerk', claims.iss, claims.sub])
 }
 
+/** Identity for the library's local view, not an authorization decision.
+ * An expired bearer alone cannot open a cold library. Once Clerk has confirmed
+ * the same account, its previous issuer selection can identify the cache while
+ * a fresh bearer is still on its way. A supplied bearer must match exactly. */
+export function libraryViewScope(bearer?: string): string | null {
+    const relay = connection().cloudUrl
+    const key = clerkPublishableKey()
+    if (key) {
+        const selection = localStorage.getItem(clerkAccountKey(relay, key))
+        const token = selectedClerkToken()
+        const account = token && validClerkClaims(token.value) ? clerkBearerAccount(token.value) : null
+        const user = activeClerk()?.user?.id
+        const selected = account === selection || (user && user === clerkSelectionSubject(selection))
+            ? selection : null
+        if (!selected || (bearer !== undefined &&
+            (!validClerkClaims(bearer) || clerkBearerAccount(bearer) !== selected))) return null
+        // The old owner-only key did not identify the Clerk tenant. A hosted
+        // upgrade fills the new namespace on the first successful responses,
+        // never imports the old entries. Browser storage isolates app origins.
+        return encodeURIComponent(JSON.stringify([relay, key, selected]))
+    }
+    const token = selfHostJwt()
+    const user = devUser()
+    const owner = token ? 'self-hosted' : user ? `dev:${user}` : null
+    if (bearer !== undefined && bearer !== (token ?? (user ? `dev:${user}` : null))) return null
+    return owner ? encodeURIComponent(JSON.stringify([relay, owner])) : null
+}
+
+/** A display label only after the provider and current cache selection agree. */
+export function libraryUserLabel(scope: string | null): string | null {
+    if (!scope || scope !== libraryViewScope()) return null
+    if (!clerkEnabled()) return selfHostJwt() ? 'self-hosted' : devUser() || null
+    const user = activeClerk()?.user
+    return user?.primaryEmailAddress?.emailAddress ?? user?.username ?? user?.id ?? null
+}
+
 function clerkSelectionSubject(selection: string | null): string | null {
     if (!selection) return null
     try {

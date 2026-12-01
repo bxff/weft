@@ -92,6 +92,35 @@ async function settle(...sessions: OfflineSession[]) {
 }
 
 describe('OfflineSession op-mode', () => {
+    test('a stable local edit persists before an in-flight relay read returns', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        const storage = new MemoryStorage()
+        const reading = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const getSnapshot = daemon.getSnapshot.bind(daemon)
+        daemon.getSnapshot = async (...args) => {
+            reading.resolve()
+            await release.promise
+            return getSnapshot(...args)
+        }
+        const session = await openSession(daemon, storage, 'client-A', AUTHOR_A)
+        try {
+            await reading.promise
+            const edit = shapeOp('shape:local')
+            await session.applyStableLocalBatch((stage) => stage(edit))
+            const queued = await storage.get(`page/${DOC}/${PAGE}/pending/${AUTHOR_A}`)
+            expect(JSON.parse(new TextDecoder().decode(queued!))).toEqual([edit])
+            expect(session.pendingCount).toBe(1)
+            release.resolve()
+            await settle(session)
+            expect(liveLines(session.document)).toBe(1)
+            expect(session.pendingCount).toBe(0)
+        } finally {
+            release.resolve()
+            session.dispose()
+        }
+    })
+
     test('snapshot publication uses the confirmed checkpoint before appending local operations', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         daemon.subscribe = () => () => {}

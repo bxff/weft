@@ -385,8 +385,8 @@ export type AbsencePolicy = 'never' | 'vector' | { baseRm: Uint8Array } | { brow
 
 /** Lowercased `${authorUuid}:${clock}` keys of LIVE line items — author
  *  tables may register the same uuid with different casing across files. */
-function liveLineKeys(rm: Uint8Array): Set<string> {
-    const doc = RmDocument.parse(rm)
+function liveLineKeys(rm: Uint8Array | RmDocument): Set<string> {
+    const doc = rm instanceof RmDocument ? rm : RmDocument.parse(rm)
     const authors = doc.authorTable()
     const live = new Set<string>()
     for (const { block, dead } of lineItems(doc).values()) {
@@ -394,6 +394,101 @@ function liveLineKeys(rm: Uint8Array): Set<string> {
         if (!dead && key !== undefined) live.add(key)
     }
     return live
+}
+
+/** Compare decoded line values with portable author references across files. */
+function lineValue(d: RmDocument, b: SceneLineItemBlock): string {
+    return JSON.stringify({
+        dead: b.deletedLength,
+        parent: idToOpRef(d, b.parentId),
+        left: idToOpRef(d, b.leftId),
+        right: idToOpRef(d, b.rightId),
+        line: b.line
+            ? {
+                  tool: b.line.tool,
+                  color: b.line.color,
+                  thicknessScale: b.line.thicknessScale,
+                  startingLength: b.line.startingLength,
+                  timestamp: idToOpRef(d, b.line.timestamp),
+                  moveId: b.line.moveId ? idToOpRef(d, b.line.moveId) : null,
+                  points: b.line.points,
+              }
+            : null,
+    })
+}
+
+function sameLineExtension(a: Uint8Array, b: Uint8Array): boolean {
+    return a.length === b.length && a.every((byte, index) => byte === b[index])
+}
+
+function sameInkLine(base: RmDocument, before: SceneLineItemBlock, branch: RmDocument, after: SceneLineItemBlock): boolean {
+    return lineValue(base, before) === lineValue(branch, after)
+        && sameLineExtension(before.extraData, after.extraData)
+        && sameLineExtension(before.extraValueData, after.extraValueData)
+}
+
+export class InkIdentityConflict extends Error {}
+
+/** An older branch may reuse the ID of a concurrently removed stroke for
+ * fresh ink. Only matching content can be suppressed as carry-through. */
+export function verifyRemovedInkIdentity(base: RmDocument, head: RmDocument, branch: RmDocument): void {
+    const live = liveLineKeys(head)
+    const liveAtBase = liveLineKeys(base)
+    const baseAuthors = base.authorTable()
+    const removed = new Map<string, SceneLineItemBlock[]>()
+    for (const block of base.blocks) {
+        if (!isLiveLine(block)) continue
+        const key = knownInkKey(block.itemId, baseAuthors)
+        if (key === undefined || !liveAtBase.has(key) || live.has(key)) continue
+        const records = removed.get(key)
+        if (records) records.push(block)
+        else removed.set(key, [block])
+    }
+    if (!removed.size) return
+    const branchAuthors = branch.authorTable()
+    // Raw records can include a different stroke followed by a carry-through
+    // block with the same identity. Canonicalizing first would hide that edit.
+    for (const block of branch.blocks) {
+        if (!isLiveLine(block)) continue
+        const key = knownInkKey(block.itemId, branchAuthors)
+        const prior = key === undefined ? undefined : removed.get(key)
+        if (prior?.some(before => !sameInkLine(base, before, branch, block))) {
+            throw new InkIdentityConflict('A removed stroke ID was reused for different ink')
+        }
+    }
+}
+
+/** A tablet may still carry a live stroke it observed before a sibling
+ * removed it. Native undo can leave no dead block at the relay's head, so
+ * diffing directly against that head would misread the old stroke as new.
+ * Carry the deletion forward as a tombstone, keeping any anchors that point
+ * at it. A stroke not live in the exact base is never changed here.
+ * Return null if a restored/undone allocation reused the ID for a different
+ * stroke: acknowledging it as deleted would overwrite a real local edit. */
+export function preserveSharedInkDeletes(
+    baseRm: Uint8Array, headRm: Uint8Array, deviceRm: Uint8Array,
+): Uint8Array | null {
+    const base = RmDocument.parse(baseRm)
+    const current = liveLineKeys(headRm)
+    const removed = new Map([...lineItems(base)].filter(([key, state]) =>
+        !state.dead && !current.has(key.toLowerCase()),
+    ).map(([key, state]) => [key.toLowerCase(), state.block]))
+    if (!removed.size) return deviceRm
+    const device = RmDocument.parse(deviceRm)
+    let changed = false
+    for (const [key, state] of lineItems(device)) {
+        if (state.dead) continue
+        const previouslyObserved = removed.get(key.toLowerCase())
+        if (!previouslyObserved) continue
+        // An unknown extension may also carry a real ink edit. Do not
+        // silently normalize away bytes this codec cannot compare semantically.
+        if (!sameInkLine(base, previouslyObserved, device, state.block)) return null
+        state.block.deletedLength = 1
+        state.block.line = null
+        state.block.extraValueData = new Uint8Array()
+        changed = true
+    }
+    return changed ? device.serialize() : deviceRm
 }
 
 /**
@@ -448,24 +543,6 @@ export function contentBeyond(pusherRm: Uint8Array, cloudRm: Uint8Array): boolea
 export function deviceLinesReproduced(deviceRm: Uint8Array, reconRm: Uint8Array): boolean {
     const dev = RmDocument.parse(deviceRm)
     const rec = RmDocument.parse(reconRm)
-    const proj = (d: RmDocument, b: SceneLineItemBlock) =>
-        JSON.stringify({
-            dead: b.deletedLength,
-            parent: idToOpRef(d, b.parentId),
-            left: idToOpRef(d, b.leftId),
-            right: idToOpRef(d, b.rightId),
-            line: b.line
-                ? {
-                      tool: b.line.tool,
-                      color: b.line.color,
-                      thicknessScale: b.line.thicknessScale,
-                      startingLength: b.line.startingLength,
-                      timestamp: idToOpRef(d, b.line.timestamp),
-                      moveId: b.line.moveId ? idToOpRef(d, b.line.moveId) : null,
-                      points: b.line.points,
-                  }
-                : null,
-        })
     const keyOf = (d: RmDocument, id: CrdtId) => {
         const r = idToOpRef(d, id)
         return `${r.author ?? 'sys'}:${r.clock}`
@@ -474,12 +551,12 @@ export function deviceLinesReproduced(deviceRm: Uint8Array, reconRm: Uint8Array)
     for (const b of rec.blocks) {
         if (b.type !== 'sceneLineItem') continue
         const blk = b as SceneLineItemBlock
-        got.set(keyOf(rec, blk.itemId), proj(rec, blk))
+        got.set(keyOf(rec, blk.itemId), lineValue(rec, blk))
     }
     for (const b of dev.blocks) {
         if (b.type !== 'sceneLineItem') continue
         const blk = b as SceneLineItemBlock
-        if (got.get(keyOf(dev, blk.itemId)) !== proj(dev, blk)) return false
+        if (got.get(keyOf(dev, blk.itemId)) !== lineValue(dev, blk)) return false
     }
     return true
 }
@@ -946,8 +1023,10 @@ export function mergeForSnapshot(
     rootTextUnresolvedMergeSlots(baseDoc, otherDoc)
     const browserBase = typeof absence === 'object' && 'browserBaseRm' in absence ? absence.browserBaseRm : null
     const ancestor = tabletBase ?? browserBase
-    const liveAtBase = ancestor && liveLineKeys(ancestor)
-    if (liveAtBase) {
+    const ancestorDoc = ancestor && RmDocument.parse(ancestor)
+    const liveAtBase = ancestorDoc && liveLineKeys(ancestorDoc)
+    if (ancestorDoc && liveAtBase) {
+        verifyRemovedInkIdentity(ancestorDoc, otherDoc, baseDoc)
         if (tabletBase) keepRestoredInk(baseDoc, otherDoc, liveAtBase)
         keepPhysicalInkRemovals(baseDoc, otherDoc, liveAtBase)
     }

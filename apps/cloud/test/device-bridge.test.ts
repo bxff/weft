@@ -80,6 +80,47 @@ function tabletDraw(rm: Uint8Array, line: Xy[], author = TABLET_AUTHOR): Uint8Ar
     return doc.serialize()
 }
 
+test.each([
+    ['native', false], ['browser', false], ['native', true], ['browser', true],
+] as const)('a save cannot acknowledge different ink under an undone stroke ID (%s, duplicate=%s)', async (publisher, duplicate) => {
+    const relay = startCloud({ port: 0 })
+    const store = relay.store
+    const token = store.mintDeviceToken(U, 'test tablet')
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const original = tabletDraw(blank, [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+    const changed = tabletDraw(blank, [{ x: 91, y: 10 }, { x: 92, y: 90 }])
+    const line = (bytes: Uint8Array) => RmDocument.parse(bytes).blocks.find(block => block.type === 'sceneLineItem')
+    expect(line(changed)?.itemId).toEqual(line(original)?.itemId)
+    expect(line(changed)?.line?.points[0]?.x).toBe(91)
+    try {
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(original))
+        const base = store.reconstructDevicePage(U, D, P)
+        store.applyDevicePut(U, D, P, blank, base.revision)
+        const afterUndo = store.reconstructDevicePage(U, D, P)
+        const changes = store.changesSince(U, 0)
+        expect(liveLines(afterUndo.bytes)).toBe(0)
+
+        const route = publisher === 'browser' ? 'snapshot' : 'rm'
+        const incoming = RmDocument.parse(changed)
+        if (duplicate) incoming.blocks.push(line(original)!)
+        const outgoing = incoming.serialize()
+        const body = publisher === 'browser' ? encodeSnapshotFixture(outgoing) : outgoing
+        const response = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/${route}`, {
+            method: 'PUT',
+            headers: { 'x-device-token': token, 'x-base-revision': base.revision, connection: 'close' },
+            body: body as unknown as BodyInit,
+        })
+        expect(response.status).toBe(422)
+        expect(await response.json()).toMatchObject(publisher === 'browser'
+            ? { error: 'ambiguous-tablet-ink' }
+            : { reason: 'ambiguous-tablet-ink', currentRevision: afterUndo.revision })
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(afterUndo)
+        expect(store.changesSince(U, 0)).toEqual(changes)
+    } finally {
+        relay.stop()
+    }
+})
+
 test('a page with ops is op-mode; a legacy page is not', () => {
     const s = freshStore()
     expect(s.isOpModePage(U, D, P)).toBe(false)
