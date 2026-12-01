@@ -75,3 +75,15 @@ for (const status of [503, 507]) {
         await expect(page.getByText('Command ready.', { exact: false })).toHaveCount(0)
     })
 }
+
+test('a malformed successful response leaves tablet setup unprepared and can be retried', async ({ page }) => {
+    await page.route('**/api/pair', route => route.fulfill({ json: { token: {} } }), { times: 1 })
+    await page.goto('/install')
+    const generate = page.getByRole('button', { name: 'Generate my token' })
+    await generate.click()
+    await expect(page.getByRole('button', { name: 'Copy' })).toBeDisabled()
+    await expect(page.getByText('Weft did not return a valid tablet token. Try again.')).toBeVisible()
+    await generate.click()
+    await expect(page.getByRole('button', { name: 'Copy' })).toBeEnabled()
+    await expect(page.locator('.installer-cmd')).toContainText(/--token chd_[0-9a-f]{32}\b/)
+})

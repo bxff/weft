@@ -20,7 +20,7 @@ test('a new signed-in hosted account can generate a pairing token after agreeing
         requests++
         await route.fulfill({
             headers: { 'access-control-allow-origin': '*' },
-            json: { token: 'fake-pairing-token' },
+            json: { token: 'chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
         })
     })
     await page.goto('/install')
@@ -53,7 +53,7 @@ test('a new signed-in hosted account can generate a pairing token after agreeing
     await expect(page.getByRole('link', { name: 'Read the Hosted Terms' })).toHaveAttribute('href', '/terms')
     await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
     await generate.click()
-    await expect(page.locator('.installer-cmd')).toContainText('fake-pairing-token')
+    await expect(page.locator('.installer-cmd')).toContainText('chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     expect(requests).toBe(1)
 })
 
@@ -62,12 +62,12 @@ test('self-hosted install pairs without accepting the hosted terms', async ({ pa
     await page.route('**/api/pair', async route => {
         expect(route.request().method()).toBe('POST')
         expect(route.request().postDataJSON()).toEqual({ label: 'tablet' })
-        await route.fulfill({ json: { token: 'fake-self-hosted-token' } })
+        await route.fulfill({ json: { token: 'chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } })
     })
     await page.goto('/install')
     await expect(page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' })).toHaveCount(0)
     await page.getByRole('button', { name: 'Generate my token' }).click()
-    await expect(page.locator('.installer-cmd')).toContainText('fake-self-hosted-token')
+    await expect(page.locator('.installer-cmd')).toContainText('chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
 })
 
 test('a signed-out self-hosted install returns to setup after password login', async ({ page }) => {
