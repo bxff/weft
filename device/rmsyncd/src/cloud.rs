@@ -224,6 +224,10 @@ struct DeferredPage {
     local_sha256: String,
     base_revision: String,
     refusal: PageMergeRefusal,
+    // A retained receipt survives a transient failure, but only the current
+    // attempt may supply fresh proof for a different feed revision.
+    #[serde(skip)]
+    confirmed_this_attempt: bool,
 }
 
 /// True for an op-mode page revision ("ops:N"), false for a blob-mode revision
@@ -622,9 +626,6 @@ async fn push_page(
     page: &str,
 ) -> bool {
     let key = format!("{doc}/{page}");
-    // Each attempt must establish its own outcome. A transient error must not
-    // inherit a prior terminal result. Sweeps still retry deferred local edits.
-    cloud.deferred_pages.remove(&key);
     let Some((bytes, local_rev)) = state.store.read_page(doc, page) else {
         return true; // no file: nothing to sync
     };
@@ -656,6 +657,7 @@ async fn push_page(
             // Keep the old causal base when the server merged peer changes.
             // pull_page adopts the union only after writing it to the tablet.
             if !merged {
+                cloud.deferred_pages.remove(&key);
                 cloud.revisions.insert(key.clone(), ack.revision);
             }
             cloud.pushed.insert(key, local_rev.clone());
@@ -712,6 +714,7 @@ async fn push_page(
                         local_sha256: local_rev,
                         base_revision: base,
                         refusal,
+                        confirmed_this_attempt: true,
                     });
                     return false;
                 }
@@ -1963,7 +1966,9 @@ fn can_defer_page(
 ) -> bool {
     let key = format!("{doc}/{page}");
     let Some(waiting) = cloud.deferred_pages.get(&key) else { return false };
-    !revision.is_some_and(|r| waiting.refusal.revision != r)
+    revision.map_or(waiting.confirmed_this_attempt, |r| {
+        waiting.refusal.revision == r
+    })
         && cloud.revisions.get(&key).map(String::as_str).unwrap_or_default() == waiting.base_revision
         && crate::store::safe_id(doc) && crate::store::safe_id(page)
         && store.read_page(doc, page).is_some_and(|(_, sha)| sha == waiting.local_sha256)
@@ -1991,58 +1996,64 @@ async fn pull_changes(
     let Some(changes) = body.get("changes").and_then(|v| v.as_array()) else {
         return;
     };
-    // Keep the durable cursor before the earliest failed page. Later pages
-    // in this response may still sync, since their acknowledged revisions
-    // let a fetched-again row skip the write on the next tick.
-    let mut failed_pages = std::collections::HashSet::new();
+    // A row only asks us to fetch the current page, not replay that historical
+    // version. Pull once per page with its newest marker in this ordered batch,
+    // but handle that obligation at its first row. A transient error still
+    // stops the cursor before the earliest unresolved change, even when a later
+    // page can sync on this pass.
+    let rows = changes
+        .iter()
+        .map(|change| {
+            let field = |name| change.get(name).and_then(|v| v.as_str()).unwrap_or_default();
+            (
+                change.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+                field("doc"),
+                field("page"),
+                field("revision"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut newest: HashMap<_, _> = rows
+        .iter()
+        .map(|&(_, doc, page, rev)| ((doc, page), rev))
+        .collect();
+    let mut blocked = false;
     let previous_since = cloud.since;
-    let mut passed_deferred = HashSet::new();
-    for change in changes {
-        let seq = change.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-        let doc = change
-            .get("doc")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let page = change
-            .get("page")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let key = format!("{doc}/{page}");
-        if failed_pages.contains(&key) {
-            continue;
-        }
-        let revision = change
-            .get("revision")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if cloud.revisions.get(&key).map(String::as_str) != Some(revision) {
-            let known_refusal = can_defer_page(&state.store, cloud, doc, page, Some(revision));
-            if !known_refusal {
-                cloud.deferred_pages.remove(&key);
-            }
-            if known_refusal || !pull_page(state, client, config, cloud, doc, page).await {
-                // A pull reads the current relay head; its refusal can cover
-                // this older feed row without adopting either revision.
-                if !can_defer_page(&state.store, cloud, doc, page, None) {
-                    eprintln!("cloud: pull of {key} (seq {seq}) failed; leaving cursor to retry");
-                    failed_pages.insert(key);
-                    continue;
+    let mut passed_deferred = false;
+    for (seq, doc, page, _) in rows {
+        if let Some(revision) = newest.remove(&(doc, page)) {
+            let key = format!("{doc}/{page}");
+            if cloud.revisions.get(&key).map(String::as_str) != Some(revision) {
+                let deferred = if can_defer_page(&state.store, cloud, doc, page, Some(revision)) {
+                    true
+                } else {
+                    if let Some(waiting) = cloud.deferred_pages.get_mut(&key) {
+                        waiting.confirmed_this_attempt = false;
+                    }
+                    if pull_page(state, client, config, cloud, doc, page).await {
+                        false
+                    } else if can_defer_page(&state.store, cloud, doc, page, None) {
+                        // A fresh refusal is for the current relay head; it
+                        // covers this older row without acknowledging it.
+                        true
+                    } else {
+                        eprintln!("cloud: pull of {key} (seq {seq}) failed; leaving cursor to retry");
+                        blocked = true;
+                        continue;
+                    }
+                };
+                if !blocked && deferred {
+                    passed_deferred = true;
                 }
-                passed_deferred.insert(key);
-            } else {
-                passed_deferred.remove(&key);
             }
         }
-        if failed_pages.is_empty() {
+        if !blocked {
             cloud.since = cloud.since.max(seq);
         }
     }
-    if !passed_deferred.is_empty() && cloud.since > previous_since
-        && (!passed_deferred.iter().all(|key| cloud.deferred_pages.contains_key(key))
-            || !save(state_path, cloud))
-    {
-        // A later attempt may have invalidated a carried refusal. Do not let
-        // an unverified outcome or a failed journal write outpace the cursor.
+    if passed_deferred && cloud.since > previous_since && !save(state_path, cloud) {
+        // Do not let a failed journal write outpace the evidence that allowed
+        // us to cross a page without adopting its revision.
         cloud.since = previous_since;
     }
 }
@@ -2644,32 +2655,46 @@ mod tests {
         let key = format!("{doc}/{page}");
         let local = b"offline pen edit";
         let stage = Arc::new(AtomicUsize::new(0));
+        let gets = Arc::new(AtomicUsize::new(0));
+        let puts = Arc::new(AtomicUsize::new(0));
         let rows = stage.clone();
         let get_head = stage.clone();
         let put_result = stage.clone();
+        let get_count = gets.clone();
+        let put_count = puts.clone();
         let relay = Router::new()
             .route("/api/changes", get(move || {
                 let s = rows.load(Ordering::Relaxed);
-                async move { axum::Json(serde_json::json!({ "changes": [
-                    { "seq": if s < 4 { 1 } else { 2 }, "doc": doc, "page": page,
-                      "revision": if s < 4 { "ops:2+1" } else { "ops:3+1" } }
-                ] })) }
+                let changes = if s < 4 {
+                    (1..=500).map(|seq| serde_json::json!({
+                        "seq": seq, "doc": doc, "page": page,
+                        "revision": if seq == 500 { "ops:2+1".to_string() } else { format!("ops:1+{seq}") }
+                    })).collect::<Vec<_>>()
+                } else {
+                    vec![serde_json::json!({
+                        "seq": 501, "doc": doc, "page": page, "revision": "ops:3+1"
+                    })]
+                };
+                async move { axum::Json(serde_json::json!({ "changes": changes })) }
             }))
             .route(&format!("/api/documents/{doc}/pages/{page}/rm"),
                 get(move || {
+                    get_count.fetch_add(1, Ordering::Relaxed);
                     let s = get_head.load(Ordering::Relaxed);
                     async move {
-                        if s < 4 {
-                            ([("x-rm-revision", "ops:2+1")], &b"prior relay ink"[..]).into_response()
-                        } else {
-                            ([("x-rm-revision", "ops:3+1")], &local[..]).into_response()
+                        match s {
+                            4 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            5 => ([("x-rm-revision", "ops:3+1")], &b"new relay ink"[..]).into_response(),
+                            6 => ([("x-rm-revision", "ops:3+1")], &local[..]).into_response(),
+                            _ => ([("x-rm-revision", "ops:2+1")], &b"prior relay ink"[..]).into_response(),
                         }
                     }
                 }).put(move || {
+                    put_count.fetch_add(1, Ordering::Relaxed);
                     let s = put_result.load(Ordering::Relaxed);
                     async move {
                         match s {
-                            0 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            0 | 4 | 5 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                             1 => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
                                     "reason": "unresolved-text-author", "currentRevision": "ops:2+1"
@@ -2716,10 +2741,14 @@ mod tests {
         pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
         assert_eq!(cloud.since, 0, "the durable cursor must wait for successful persistence");
         assert!(!state_path.exists());
+        assert_eq!(gets.load(Ordering::Relaxed), 4, "one GET per 500-row attempt");
+        assert_eq!(puts.load(Ordering::Relaxed), 4, "one PUT per 500-row attempt");
         std::fs::remove_dir(obstructed).unwrap();
         pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
+        assert_eq!(gets.load(Ordering::Relaxed), 4, "no GET for a matching receipt");
+        assert_eq!(puts.load(Ordering::Relaxed), 4, "no PUT for a matching receipt");
         let mut saved: CloudState = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        assert_eq!(saved.since, 1);
+        assert_eq!(saved.since, 500);
         assert_eq!(saved.deferred_pages[&key].refusal.revision, "ops:2+1");
         assert_eq!(saved.revisions[&key], "ops:1+1");
         assert!(!saved.pushed.contains_key(&key));
@@ -2728,9 +2757,25 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap(), "changed"
         ).deferred_pages.is_empty());
 
-        stage.store(4, Ordering::Relaxed);
+        for s in 4..=5 {
+            // Restart after crossing the old rows; the new head cannot
+            // borrow the old refusal if either a read or upload times out.
+            stage.store(s, Ordering::Relaxed);
+            pull_changes(&state, &client, &config, &mut saved, &state_path).await;
+            assert_eq!(saved.since, 500, "a new revision still needs a confirmed outcome");
+            assert!(save(&state_path, &saved));
+            saved = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            assert_eq!(saved.deferred_pages[&key].refusal.revision, "ops:2+1");
+            assert_eq!(saved.revisions[&key], "ops:1+1");
+            assert!(!saved.pushed.contains_key(&key));
+            assert_eq!(std::fs::read(state.store.page_path(doc, page)).unwrap(), local);
+        }
+        assert_eq!(gets.load(Ordering::Relaxed), 6);
+        assert_eq!(puts.load(Ordering::Relaxed), 5);
+
+        stage.store(6, Ordering::Relaxed);
         pull_changes(&state, &client, &config, &mut saved, &state_path).await;
-        assert_eq!(saved.since, 2);
+        assert_eq!(saved.since, 501);
         assert_eq!(saved.revisions[&key], "ops:3+1");
         assert!(saved.deferred_pages.is_empty());
         server.abort();
@@ -2759,8 +2804,8 @@ mod tests {
                 get(move || async move {
                     axum::Json(serde_json::json!({ "changes": [
                     { "seq": 1, "doc": doc, "page": first, "revision": "ops:1+1" },
-                    { "seq": 2, "doc": doc, "page": first, "revision": "ops:1+1" },
-                    { "seq": 3, "doc": doc, "page": second, "revision": "ops:2+2" }
+                    { "seq": 2, "doc": doc, "page": second, "revision": "ops:2+2" },
+                    { "seq": 3, "doc": doc, "page": first, "revision": "ops:1+2" }
                 ] }))
                 }),
             )
@@ -2774,7 +2819,7 @@ mod tests {
                         if fail.load(Ordering::Relaxed) {
                             return StatusCode::SERVICE_UNAVAILABLE.into_response();
                         }
-                        ([("x-rm-revision", "ops:1+1")], "first drawing").into_response()
+                        ([("x-rm-revision", "ops:1+2")], "first drawing").into_response()
                     }
                 }),
             )
