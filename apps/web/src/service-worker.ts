@@ -108,8 +108,15 @@ worker.addEventListener('install', (event) => {
 
 worker.addEventListener('activate', (event) => {
     event.waitUntil((async () => {
-        for (const key of await caches.keys()) {
-            if (key.startsWith(cachePrefix) && key !== cacheName) await caches.delete(key)
+        // CacheStorage keys are in creation order. While this worker was
+        // waiting, a still newer worker may have started staging its cache.
+        // Retire predecessors only, never that newer worker's files.
+        const keys = await caches.keys()
+        const current = keys.indexOf(cacheName)
+        if (current !== -1) {
+            for (const key of keys.slice(0, current)) {
+                if (key.startsWith(cachePrefix)) await caches.delete(key)
+            }
         }
         await worker.clients.claim()
     })())

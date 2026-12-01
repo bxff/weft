@@ -169,6 +169,15 @@ test('offline release handoff stages the next editor before retiring the visited
         })
         expect(stagedPaths).toContain(nextEntry)
 
+        // Model the next worker starting its install while this build waits
+        // for its turn. Its newer CacheStorage entry must survive activation.
+        const futureVersion = await oldOffline.evaluate(async () => {
+            const current = (await caches.keys()).find(key => key.endsWith('-next'))!
+            const future = current + '-future'
+            await caches.open(future)
+            return future.split(':').at(-1)!
+        })
+
         // No new-version editor has ever opened. Its first visit is offline,
         // after closing the old tabs and clearing the ordinary HTTP cache.
         await clearHttp(oldOffline)
@@ -180,7 +189,7 @@ test('offline release handoff stages the next editor before retiring the visited
         await fresh.goto(origin + note)
         await expect(status(fresh)).toHaveText('offline')
         await expect.poll(() => shapes(fresh)).toBe(initialShapes)
-        await expect.poll(() => cacheVersions(fresh)).toEqual([nextVersion])
+        await expect.poll(() => cacheVersions(fresh)).toEqual([nextVersion, futureVersion])
         await fresh.close()
     } finally {
         server.closeAllConnections()
