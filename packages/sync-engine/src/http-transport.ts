@@ -474,6 +474,38 @@ export class HttpTransport implements Transport {
 
     readonly usesRelayIncarnation = true
 
+    async guardedTextAliases(doc: string, page: string, seq: number, authority: string):
+        Promise<Readonly<Record<string, string>> | undefined> {
+        const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot?guarded-text-aliases=${seq}`)
+        if (r.headers.get('x-weft-snapshot-authority') !== authority || r.headers.get('x-weft-guarded-save') !== '1') {
+            throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay authority changed while checking native text IDs' })
+        }
+        const operation = 'GET verified native text IDs'
+        expectOkReply(r, operation)
+        const contentType = r.headers.get('content-type')?.split(';')[0]
+        // The previous guarded relay responds to this query with its ordinary
+        // native checkpoint. It has no relocated logical identities.
+        if (contentType === 'application/octet-stream' && r.headers.get('x-snapshot-seq') === String(seq)) {
+            await r.body?.cancel()
+            return
+        }
+        if (contentType !== 'application/json') throw invalidReply(operation)
+        const proof = await readReplyObject(r, operation)
+        if (proof.seq !== seq || !proof.aliases || typeof proof.aliases !== 'object' || Array.isArray(proof.aliases)) {
+            throw invalidReply(operation)
+        }
+        const portable = /^([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})@(\d+)$/
+        for (const [wire, logical] of Object.entries(proof.aliases)) {
+            const encoded = portable.exec(wire)
+            const original = typeof logical === 'string' ? portable.exec(logical) : null
+            if (!encoded || !original || encoded[1] !== original[1] ||
+                !Number.isSafeInteger(Number(encoded[2])) || !Number.isSafeInteger(Number(original[2]))) {
+                throw invalidReply(operation)
+            }
+        }
+        return proof.aliases as Readonly<Record<string, string>>
+    }
+
     async publishBrowserSave(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt> {
         if (!save.relayEpoch) {
             throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Saved publication has no relay generation' })

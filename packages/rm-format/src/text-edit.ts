@@ -6,12 +6,12 @@
  * merges these like any other author's edits.
  */
 
-import { type CrdtId, type LwwValue, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id'
-import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence'
+import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id'
+import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence'
 import type { Text } from './scene-items'
 import { expandItem, paragraphStyleWriteExtra } from './text-doc'
 import type { RmDocument } from './document'
-import { uuidToBytesLE, effectiveRootTextWidth, type RootTextBlock, type TextItem } from './blocks'
+import { BlockType, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks'
 
 const ZERO = crdtId(0, 0)
 const EMPTY = new Uint8Array(0)
@@ -21,12 +21,8 @@ const SYSTEM_UUID = '00000000-0000-0000-0000-000000000000'
  *  EXPANDED to per-char items: run-level integration cannot place an item
  *  whose left id points INSIDE another run (mid-run inserts, the normal
  *  case) — the linearizer expands for the same reason. */
-function reindex(block: RootTextBlock): void {
-    block.text.items = new CrdtSequence<string | number>(
-        block.textItems.flatMap((i) => [
-            ...expandItem(i as CrdtSequenceItem<string | number>),
-        ]),
-    )
+function reindex(block: RootTextBlock, expand = charsIn): void {
+    block.text.items = new CrdtSequence<string | number>(block.textItems.flatMap(expand))
 }
 
 /** Create an empty root text column (device defaults) on a page without
@@ -63,9 +59,7 @@ function expandedIds(block: RootTextBlock): {
     ids: CrdtId[]
     at: Map<string, CrdtSequenceItem<string | number>>
 } {
-    const seq = new CrdtSequence<string | number>(
-        block.textItems.flatMap((i) => [...expandItem(i as CrdtSequenceItem<string | number>)]),
-    )
+    const seq = new CrdtSequence<string | number>(block.textItems.flatMap(charsIn))
     const ids = seq.orderedIds()
     const at = new Map(ids.map((id) => [crdtIdKey(id), seq.getItem(id)!]))
     return { ids, at }
@@ -139,16 +133,22 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     deleteTextFromBlock(block, ids)
 }
 
-function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
+function deleteTextFromBlock(
+    block: RootTextBlock, ids: CrdtId[], canRemoveProtected?: (item: TextItem) => boolean,
+    expand = charsIn,
+): void {
     if (ids.length === 0) return
     const kill = new Set(ids.map(crdtIdKey))
     const out: TextItem[] = []
     for (const item of block.textItems) {
-        const chars = [...expandItem(item as CrdtSequenceItem<string | number>)]
+        const chars = expand(item)
         const touched = chars.some((c) => kill.has(crdtIdKey(c.itemId)))
         if (!touched) {
             out.push(item)
             continue
+        }
+        if (item.valueWire && canRemoveProtected && !canRemoveProtected(item)) {
+            throw new RootTextWireConflict('Merging this deletion would discard native value bytes')
         }
         // split the run into kept / tombstoned segments, preserving ids
         let seg: CrdtSequenceItem<string | number>[] = []
@@ -202,7 +202,7 @@ function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
         flush()
     }
     block.textItems = out
-    reindex(block)
+    reindex(block, expand)
 }
 
 export interface FormatPlan {
@@ -335,6 +335,28 @@ function textRegisterWins(
 
 export class RootTextAuthorConflict extends Error {}
 
+export class RootTextIdentityConflict extends RootTextAuthorConflict {}
+
+export class RootTextWireConflict extends Error {}
+
+/** Relay-only metadata, keyed by UUID (or an unresolved slot) and wire clock.
+ *  It tracks only the IDs or origins that differ from their native projection. */
+interface TextProjection {
+    clock?: number
+    left?: string
+    right?: string
+}
+
+export type RootTextLineage = Readonly<Record<string, TextProjection>>
+
+export interface RootTextMergeLineage {
+    publisher?: RootTextLineage | undefined
+    relay?: RootTextLineage | undefined
+    result?: RootTextLineage | undefined
+    /** The publisher's version, when its wire projection can be verified. */
+    ancestor?: RmDocument
+}
+
 function textAuthorSlots(block: RootTextBlock | null): Set<number> {
     const result = new Set<number>()
     if (!block) return result
@@ -376,9 +398,55 @@ export function rootTextUnresolvedMergeSlots(base: RmDocument, other: RmDocument
  * carry stable ids, so the union is exactly the merged document. `base`
  * keeps its own column position.
  */
-export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
+export function mergeRootTextInto(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage): void {
+    const current = base.rootTextBlock
+    if (!current?.textItems.some(item => item.valueWire) && !other.rootTextBlock?.textItems.some(item => item.valueWire)) {
+        mergeRootText(base, other, lineage)
+        return
+    }
+    // Keep the original document complete if a protected value prevents the
+    // merge after author slots or native origins have already been mapped.
+    const draft = base.forkForInkEdits()
+    if (current) draft.blocks[base.blocks.indexOf(current)] = {
+        ...current, textItems: [...current.textItems],
+        text: { ...current.text, styles: new Map(current.text.styles) },
+    }
+    mergeRootText(draft, other, lineage)
+    for (const [index, block] of draft.blocks.entries()) base.blocks[index] = block
+}
+
+/** Keep the unnegotiated relay on its original native text merge policy. */
+export function mergeLegacyRootTextInto(base: RmDocument, other: RmDocument): void {
+    mergeRootText(base, other, undefined, true)
+}
+
+function verifyOpaqueRootText(base: RmDocument, other: RmDocument): void {
+    const unknown = (doc: RmDocument) => doc.blocks.filter(
+        (block): block is RawBlock => block.type === 'raw' && block.blockType === BlockType.RootText,
+    )
+    const baseRaw = unknown(base)
+    const otherRaw = unknown(other)
+    if (otherRaw.length || (baseRaw.length && other.rootTextBlock)) {
+        if (baseRaw.length !== otherRaw.length || baseRaw.some((block, i) => {
+            const peer = otherRaw[i]!
+            return block.version.current !== peer.version.current || block.version.min !== peer.version.min
+                || block.data.length !== peer.data.length || block.data.some((byte, j) => byte !== peer.data[j])
+        })) throw new RootTextIdentityConflict('Cannot reconcile opaque root text')
+        const authors = base.authorTable()
+        const otherAuthors = other.authorTable()
+        if (authors.size !== otherAuthors.size || [...authors].some(([slot, uuid]) => otherAuthors.get(slot) !== uuid)) {
+            throw new RootTextIdentityConflict('Cannot match the author references in opaque root text')
+        }
+    }
+}
+
+function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage, legacy = false): void {
+    if (!legacy) verifyOpaqueRootText(base, other)
     const ob = other.rootTextBlock
-    if (!ob) return
+    if (!ob) {
+        if (lineage) lineage.result = lineage.publisher
+        return
+    }
     // AUTHOR REMAP (E2): item ids are (authorIndex, clock) with FILE-LOCAL
     // indices. Copying another file's items verbatim hands xochitl ids whose
     // author index means a different (or no) author here — the device then
@@ -387,6 +455,7 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
     const bb = base.rootTextBlock
     const currentWidth = bb?.widthData?.register
     const otherAuthors = other.authorTable()
+    const baseAuthors = base.authorTable()
     const existingAuthors = new Map([...base.authorTable()].filter(([slot]) => slot !== 0)
         .reverse().map(([slot, uuid]) => [uuid.toLowerCase(), slot]))
     const indexMap = new Map<number, number>()
@@ -470,7 +539,9 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
                 },
             } : {}),
         } as RootTextBlock)
-        reindex(base.rootTextBlock!)
+        reindex(base.rootTextBlock!, legacy ? legacyTextCharacters : charsIn)
+        if (!legacy) mergeExistingTextAnchors(base, other, remap, reserved)
+        if (lineage) lineage.result = lineage.relay
         return
     }
 
@@ -488,89 +559,501 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
         }
     }
 
-    // RUN-PRESERVING union (device-verified requirement): xochitl integrates
-    // run items with refs into other runs' implicit ids, but a fully
-    // per-char item soup makes every character a competing sibling and the
-    // device dumps late inserts at the END. So: keep base's runs untouched,
-    // append `other`'s runs whose chars base has never seen, split down to
-    // chars only for partially-known runs, and route deletions through
-    // deleteText (which splits runs the same way the device does).
-    const baseState = new Map<string, boolean>() // char id -> deleted?
-    for (const item of bb.textItems) {
-        for (const c of expandItem(item as CrdtSequenceItem<string | number>)) {
-            baseState.set(crdtIdKey(c.itemId), (c.deletedLength ?? 0) > 0)
-        }
-    }
-    // RE-CLOCK (device-verified): xochitl integrates an item at its refs
-    // only when its clock dominates the file's global max — concurrent
-    // forks mint overlapping clocks, and the loser's text lands appended at
-    // the END of the page. New items whose clock is not past the merged
-    // max are re-minted at fresh clocks; every intra-batch reference and
-    // style key follows through clockMap. Content-dedup keeps a
-    // republished identical edit from duplicating despite fresh ids.
-    let clockMax = base.maxClock()
-    const clockMap = new Map<string, CrdtId>()
-    const followClock = (id: CrdtId): CrdtId => clockMap.get(crdtIdKey(id)) ?? id
-    const existingShape = new Set(
-        bb.textItems.map(
-            (i) =>
-                `${i.itemId.part1}|${crdtIdKey(i.leftId)}|${crdtIdKey(i.rightId)}|${i.deletedLength}|${JSON.stringify(i.value ?? null)}`,
-        ),
-    )
-    const toDelete: CrdtId[] = []
-    for (const rawItem of ob.textItems) {
-        let item = remapItem(rawItem)
-        item = { ...item, leftId: followClock(item.leftId), rightId: followClock(item.rightId) }
-        const chars = [...expandItem(item as CrdtSequenceItem<string | number>)]
-        const unseen = chars.filter((c) => !baseState.has(crdtIdKey(c.itemId)))
-        if (unseen.length === chars.length) {
-            const shape = `${item.itemId.part1}|${crdtIdKey(item.leftId)}|${crdtIdKey(item.rightId)}|${item.deletedLength}|${JSON.stringify(item.value ?? null)}`
-            if (existingShape.has(shape)) continue // republished identical edit
-            const span =
-                item.deletedLength > 0
-                    ? item.deletedLength
-                    : typeof item.value === 'string'
-                      ? Math.max(1, [...item.value].length)
-                      : 1
-            if (item.itemId.part2 <= clockMax) {
-                const fresh = crdtId(item.itemId.part1, clockMax + 1)
-                for (let j = 0; j < span; j++) {
-                    clockMap.set(
-                        crdtIdKey(crdtId(item.itemId.part1, item.itemId.part2 + j)),
-                        crdtId(fresh.part1, fresh.part2 + j),
-                    )
-                }
-                item = { ...item, itemId: fresh }
-            }
-            clockMax = Math.max(clockMax, item.itemId.part2 + span - 1)
-            bb.textItems.push(item)
-            existingShape.add(shape)
-            continue
-        }
-        for (const c of chars) {
-            const key = crdtIdKey(c.itemId)
-            const known = baseState.get(key)
-            if (known === undefined) {
-                bb.textItems.push(c as TextItem) // rare: partially-known run
-            } else if ((c.deletedLength ?? 0) > 0 && known === false) {
-                toDelete.push(c.itemId) // deleted wins, via run-splitting
-            }
-        }
-    }
-    if (toDelete.length > 0) {
-        reindex(bb)
-        deleteTextFromBlock(bb, toDelete)
-    }
+    // The native editor integrates runs with references into implicit
+    // character IDs. Keep contiguous spans and use the native split
+    // convention for partially shared runs and deletions.
+    const follow = legacy
+        ? mergeLegacyTextRuns(base, bb, ob, remapItem, remap)
+        : mergeTextRuns(base, bb, ob, baseAuthors, otherAuthors, remap, other.maxClock(), lineage)
+    if (!legacy) mergeExistingTextAnchors(base, other, follow, reserved)
     const mergedAuthors = base.authorTable()
     for (const [rawKey, style] of ob.text.styles) {
         const [kp1, kp2] = rawKey.split(':').map(Number)
-        const key = crdtIdKey(followClock(remap(crdtId(kp1!, kp2!))))
+        const key = crdtIdKey(follow(crdtId(kp1!, kp2!)))
         const current = bb.text.styles.get(key)
         if (!current || textRegisterWins(style.timestamp, current.timestamp, otherAuthors, mergedAuthors)) {
             bb.text.styles.set(key, { ...style, timestamp: remap(style.timestamp) })
         }
     }
-    reindex(bb)
+    reindex(bb, legacy ? legacyTextCharacters : charsIn)
+}
+
+function legacyTextCharacters(item: TextItem): TextCharacter[] {
+    return [...expandItem(item as TextCharacter)]
+}
+
+/** The original relay run union, retaining its wire ordering and retry behavior. */
+function mergeLegacyTextRuns(
+    base: RmDocument, destination: RootTextBlock, source: RootTextBlock,
+    remapItem: (item: TextItem) => TextItem, remap: (id: CrdtId) => CrdtId,
+): (id: CrdtId) => CrdtId {
+    const baseState = new Map<string, boolean>()
+    for (const item of destination.textItems) {
+        for (const char of legacyTextCharacters(item)) {
+            baseState.set(crdtIdKey(char.itemId), char.deletedLength > 0)
+        }
+    }
+    let clockMax = base.maxClock()
+    const clockMap = new Map<string, CrdtId>()
+    const followClock = (id: CrdtId) => clockMap.get(crdtIdKey(id)) ?? id
+    const shapeOf = (item: TextItem) =>
+        `${item.itemId.part1}|${crdtIdKey(item.leftId)}|${crdtIdKey(item.rightId)}|${item.deletedLength}|${JSON.stringify(item.value ?? null)}`
+    const existingShapes = new Set(destination.textItems.map(shapeOf))
+    const toDelete: CrdtId[] = []
+    for (const rawItem of source.textItems) {
+        let item = remapItem(rawItem)
+        item = { ...item, leftId: followClock(item.leftId), rightId: followClock(item.rightId) }
+        const chars = legacyTextCharacters(item)
+        if (chars.every(char => !baseState.has(crdtIdKey(char.itemId)))) {
+            const shape = shapeOf(item)
+            if (existingShapes.has(shape)) continue
+            const span = item.deletedLength > 0 ? item.deletedLength
+                : typeof item.value === 'string' ? Math.max(1, [...item.value].length) : 1
+            if (item.itemId.part2 <= clockMax) {
+                const fresh = crdtId(item.itemId.part1, clockMax + 1)
+                for (let j = 0; j < span; j++) {
+                    clockMap.set(crdtIdKey(crdtId(item.itemId.part1, item.itemId.part2 + j)), crdtId(fresh.part1, fresh.part2 + j))
+                }
+                item = { ...item, itemId: fresh }
+            }
+            clockMax = Math.max(clockMax, item.itemId.part2 + span - 1)
+            destination.textItems.push(item)
+            existingShapes.add(shape)
+            continue
+        }
+        for (const char of chars) {
+            const known = baseState.get(crdtIdKey(char.itemId))
+            if (known === undefined) destination.textItems.push(char as TextItem)
+            else if (char.deletedLength > 0 && !known) toDelete.push(char.itemId)
+        }
+    }
+    if (toDelete.length) {
+        reindex(destination, legacyTextCharacters)
+        deleteTextFromBlock(destination, toDelete, undefined, legacyTextCharacters)
+    }
+    return id => followClock(remap(id))
+}
+
+/** Existing scene groups can update their attachment in either replica.
+ *  Resolve the anchor through the text projection before copying its LWW
+ *  record. Scene topology is handled separately by the scene merge. */
+function mergeExistingTextAnchors(
+    base: RmDocument,
+    other: RmDocument,
+    followText: (id: CrdtId) => CrdtId,
+    reserved: ReadonlySet<number>,
+): void {
+    const sourceAuthors = other.authorTable()
+    const peers = new Map(other.blocks.flatMap(block =>
+        block.type === 'treeNode' && block.anchorId ? [[textWireKey(block.nodeId, sourceAuthors), block] as const] : [],
+    ))
+    if (!peers.size) return
+    const ownAuthors = base.authorTable()
+    const register = <T>(
+        current: LwwValue<T> | null,
+        candidate: LwwValue<T> | null,
+        project: (value: T) => T,
+        equal: (a: T, b: T) => boolean,
+    ): LwwValue<T> | null => {
+        if (!candidate || (current && !textRegisterWins(candidate.timestamp, current.timestamp, sourceAuthors, ownAuthors))) {
+            return current
+        }
+        const value = project(candidate.value)
+        const stamp = candidate.timestamp
+        if (current && textWireKey(stamp, sourceAuthors) === textWireKey(current.timestamp, ownAuthors)) {
+            if (!equal(value, current.value)) {
+                throw new RootTextIdentityConflict('Two text anchors use the same register stamp for different attachments')
+            }
+            return current
+        }
+        if (stamp.part1 === 0) return { ...candidate, value }
+        const uuid = sourceAuthors.get(stamp.part1)
+        if (!uuid) throw new RootTextAuthorConflict('An incoming text anchor refers to an unresolved author')
+        try {
+            const slot = base.resolveAuthor(uuid, reserved)
+            return { ...candidate, timestamp: crdtId(slot, stamp.part2), value }
+        } catch {
+            throw new RootTextAuthorConflict('The page author table is full when merging a text anchor')
+        }
+    }
+    for (const [index, block] of base.blocks.entries()) {
+        if (block.type !== 'treeNode') continue
+        const peer = peers.get(textWireKey(block.nodeId, ownAuthors))
+        if (!peer) continue
+        const copy = (value: number) => value
+        base.blocks[index] = {
+            ...block,
+            anchorId: register(block.anchorId, peer.anchorId, followText, crdtIdEquals),
+            anchorType: register(block.anchorType, peer.anchorType, copy, Object.is),
+            anchorThreshold: register(block.anchorThreshold, peer.anchorThreshold, copy, Object.is),
+            anchorOriginX: register(block.anchorOriginX, peer.anchorOriginX, copy, Object.is),
+        }
+    }
+}
+
+type TextCharacter = CrdtSequenceItem<string | number>
+
+function textActor(id: CrdtId, authors: ReadonlyMap<number, string>): string {
+    if (id.part1 === 0) return SYSTEM_UUID
+    return authors.get(id.part1)?.toLowerCase() ?? `slot-${id.part1}`
+}
+
+function textWireKey(id: CrdtId, authors: ReadonlyMap<number, string>): string {
+    return `${textActor(id, authors)}:${id.part2}`
+}
+
+function textIdentity(id: CrdtId, authors: ReadonlyMap<number, string>, lineage?: RootTextLineage): string {
+    const clock = lineage?.[textWireKey(id, authors)]?.clock ?? id.part2
+    return `${textActor(id, authors)}:${clock}`
+}
+
+/** Compare a projection by the identities, origins and registers a later
+ *  edit will see. Native author slots and replacement clocks are incidental. */
+export function rootTextStateKey(doc: RmDocument, lineage?: RootTextLineage): string {
+    const block = doc.rootTextBlock
+    if (!block) return ''
+    const authors = doc.authorTable()
+    const identify = (id: CrdtId) => textIdentity(id, authors, lineage)
+    const sequence = new CrdtSequence(block.textItems.flatMap(charsIn))
+    const origins = new Map(sequence.allItems().map(c => [identify(c.itemId), {
+        left: lineage?.[textWireKey(c.itemId, authors)]?.left ?? identify(c.leftId),
+        right: lineage?.[textWireKey(c.itemId, authors)]?.right ?? identify(c.rightId),
+    }]))
+    const items = sequence.orderedIds().map(id => {
+        const key = identify(id)
+        const c = sequence.getItem(id)!
+        const { left, right } = origins.get(key)!
+        // A native run split can drop a redundant consecutive right edge.
+        const [actor, clock] = key.split(':')
+        const next = `${actor}:${Number(clock) + 1}`
+        const redundantRight = origins.get(next)?.left === key && (right === next || right === identify(ZERO))
+        return [key, left, redundantRight ? next : right, c.deletedLength, c.value]
+    })
+    const styles = [...block.text.styles].map(([key, style]) => {
+        const [slot, clock] = key.split(':').map(Number)
+        return [identify(crdtId(slot!, clock!)), textWireKey(style.timestamp, authors), style.value, style.extra]
+    }).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+    const register = block.widthData?.register
+    const width = register && { ...register, timestamp: textWireKey(register.timestamp, authors) }
+    const emptyItems = block.textItems.filter(emptyTextItem).map(item => [
+        textWireKey(item.itemId, authors), identify(item.leftId), identify(item.rightId), item.value,
+    ])
+    const protectedValues = block.textItems.flatMap(item =>
+        item.valueWire ? [[identify(item.itemId), item.valueWire.bytes]] : [],
+    ).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+    return JSON.stringify([
+        textWireKey(block.blockId, authors), block.version, block.extraData, items, styles, emptyItems, protectedValues,
+        block.text.posX, block.text.posY, block.text.width,
+        block.widthData?.legacy, block.widthData?.extraData, width,
+        doc.anchoredGroups().map(group => identify(group.anchorId)),
+    ])
+}
+
+function charsIn(item: TextItem): TextCharacter[] {
+    return item.deletedLength === 0 && item.value === null ? [] : [...expandItem(item as TextCharacter)]
+}
+
+function sameWireText(
+    base: RootTextBlock, other: RootTextBlock, baseAuthors: ReadonlyMap<number, string>, otherAuthors: ReadonlyMap<number, string>,
+): boolean {
+    const sameId = (a: CrdtId, b: CrdtId) => textWireKey(a, baseAuthors) === textWireKey(b, otherAuthors)
+    return base.textItems.length === other.textItems.length && base.textItems.every((item, i) => {
+        const peer = other.textItems[i]!
+        return item.value === peer.value && item.deletedLength === peer.deletedLength && sameId(item.itemId, peer.itemId)
+            && sameId(item.leftId, peer.leftId) && sameId(item.rightId, peer.rightId) && sameValueWire(item, peer)
+    })
+}
+
+function sameValueWire(a: TextItem | undefined, b: TextItem): boolean {
+    const left = a?.valueWire?.bytes
+    const right = b.valueWire?.bytes
+    if (!left || !right) return left === right
+    return left.length === right.length && left.every((byte, i) => byte === right[i])
+}
+
+function emptyTextItem(item: TextItem): boolean {
+    return item.deletedLength === 0 && (item.value === null || item.value === '')
+}
+
+function mergeTextRuns(
+    doc: RmDocument,
+    base: RootTextBlock,
+    incoming: RootTextBlock,
+    baseAuthors: ReadonlyMap<number, string>,
+    incomingAuthors: ReadonlyMap<number, string>,
+    remap: (id: CrdtId) => CrdtId,
+    incomingClock: number,
+    lineage?: RootTextMergeLineage,
+): (id: CrdtId) => CrdtId {
+    const sameText = sameWireText(base, incoming, baseAuthors, incomingAuthors)
+    if (sameText && (!lineage?.ancestor || lineage.publisher === lineage.relay)) {
+        if (lineage) lineage.result = lineage.relay
+        return remap
+    }
+    const inertBase = new Map(base.textItems.filter(emptyTextItem).map(item => [textWireKey(item.itemId, baseAuthors), item]))
+    for (const item of incoming.textItems.filter(emptyTextItem)) {
+        const peer = inertBase.get(textWireKey(item.itemId, incomingAuthors))
+        if (!peer || peer.value !== item.value || !sameValueWire(peer, item)
+            || textWireKey(peer.leftId, baseAuthors) !== textWireKey(item.leftId, incomingAuthors)
+            || textWireKey(peer.rightId, baseAuthors) !== textWireKey(item.rightId, incomingAuthors)) {
+            throw new RootTextIdentityConflict('Cannot merge an unrecognized empty root text item')
+        }
+    }
+    const baseCharacters = base.textItems.flatMap(charsIn)
+    const incomingCharacters = incoming.textItems.flatMap(charsIn)
+    const publisher = lineage?.publisher
+    if (!lineage?.ancestor && lineage?.relay
+        && baseCharacters.some(c => lineage.relay?.[textWireKey(c.itemId, baseAuthors)])) {
+        throw new RootTextIdentityConflict('The publisher revision is needed to identify previously relocated text')
+    }
+    const baseIdentity = (id: CrdtId) => textIdentity(id, baseAuthors, publisher)
+    const incomingIdentity = (id: CrdtId) => textIdentity(id, incomingAuthors, lineage?.relay)
+    const origins = (c: TextCharacter, authors: ReadonlyMap<number, string>, projection?: RootTextLineage) => {
+        const saved = projection?.[textWireKey(c.itemId, authors)]
+        return {
+            left: saved?.left ?? textIdentity(c.leftId, authors, projection),
+            right: saved?.right ?? textIdentity(c.rightId, authors, projection),
+        }
+    }
+    const logical = new Map<string, TextCharacter>()
+    const identities = new Map<string, string>()
+    const logicalOrigins = new Map<string, { left: string; right: string }>()
+    const incomingByIdentity = new Map(incomingCharacters.map(c => [incomingIdentity(c.itemId), c]))
+    const end = textIdentity(ZERO, baseAuthors)
+    const openSplit = (key: string, left: string, right: string, nextLeft: (id: string) => string | undefined) => {
+        const [actor, clock] = key.split(':')
+        return left === end && right === `${actor}:${Number(clock) + 1}` && nextLeft(right) === key
+    }
+    const toDelete: CrdtId[] = []
+    for (const c of baseCharacters) {
+        const key = baseIdentity(c.itemId)
+        logical.set(key, c)
+        identities.set(crdtIdKey(c.itemId), key)
+        logicalOrigins.set(key, origins(c, baseAuthors, publisher))
+    }
+
+    // Older checkpoints did not record relocated IDs. An explicit deletion of
+    // a character present in the claimed ancestor must still resolve in the
+    // relay projection. Keep both snapshots recoverable if the identity was lost.
+    const ancestorDoc = lineage?.ancestor
+    const ancestor = new Map<string, TextCharacter>()
+    const ancestorRuns = new Map<string, TextItem>()
+    if (ancestorDoc?.rootTextBlock) {
+        const authors = ancestorDoc.authorTable()
+        for (const item of ancestorDoc.rootTextBlock.textItems) {
+            if (item.valueWire) ancestorRuns.set(textIdentity(item.itemId, authors, publisher), item)
+        }
+        for (const c of ancestorDoc.rootTextBlock.textItems.flatMap(charsIn)) {
+            ancestor.set(textIdentity(c.itemId, authors, publisher), c)
+        }
+        const relay = new Set(incomingCharacters.map(c => incomingIdentity(c.itemId)))
+        if (baseCharacters.some(c => c.deletedLength > 0 && ancestor.has(baseIdentity(c.itemId))
+            && !relay.has(baseIdentity(c.itemId)))) {
+            throw new RootTextIdentityConflict('A root text deletion refers to an identity missing from the checkpoint')
+        }
+    }
+
+    const destination = new Map<string, CrdtId>()
+    const additions: { chars: TextCharacter[]; first: CrdtId; item: TextItem }[] = []
+    const baseClock = doc.maxClock()
+    let clockMax = Math.max(baseClock, incomingClock)
+    const sourceRuns = [...incoming.textItems].sort((a, b) => a.itemId.part2 - b.itemId.part2)
+    const originalRuns = new Map(base.textItems.map(item => [baseIdentity(item.itemId), item]))
+    for (const item of sourceRuns) {
+        const chars = charsIn(item)
+        if (item.valueWire && chars.length) {
+            const shared = chars.filter(c => logical.has(incomingIdentity(c.itemId))).length
+            const key = incomingIdentity(item.itemId)
+            if (shared && (shared !== chars.length || !sameValueWire(originalRuns.get(key), item))) {
+                // A deliberately deleted character may already have split this
+                // value on the publisher. Its verified ancestor must contain the
+                // same wire body before the relay accepts that loss of bytes.
+                const explicitDelete = shared === chars.length && sameValueWire(ancestorRuns.get(key), item)
+                    && chars.some(c => (logical.get(incomingIdentity(c.itemId))?.deletedLength ?? 0) > 0)
+                if (!explicitDelete) throw new RootTextWireConflict('Merging this text would discard native value bytes')
+            }
+        }
+        for (let at = 0; at < chars.length;) {
+            const c = chars[at]!
+            const key = incomingIdentity(c.itemId)
+            const known = logical.get(key)
+            if (known) {
+                const original = ancestor.get(key)
+                if (c.deletedLength === 0 && known.deletedLength === 0) {
+                    const a = logicalOrigins.get(key)!
+                    const b = origins(c, incomingAuthors, lineage?.relay)
+                    const sameRight = a.right === b.right
+                        || openSplit(key, a.right, b.right, id => logicalOrigins.get(id)?.left)
+                        || openSplit(key, b.right, a.right, id => {
+                            const next = incomingByIdentity.get(id)
+                            return next && origins(next, incomingAuthors, lineage?.relay).left
+                        })
+                    if (c.value !== known.value || (!original && (a.left !== b.left || !sameRight))) {
+                        throw new RootTextIdentityConflict('Two root text edits use the same author and clock for different characters')
+                    }
+                }
+                if ((ancestorDoc || lineage?.relay) && (c.deletedLength > 0) !== (known.deletedLength > 0)) {
+                    const live = c.deletedLength === 0 ? c : known
+                    if (!original || original.deletedLength > 0 || original.value !== live.value) {
+                        throw new RootTextIdentityConflict('A root text tombstone cannot be matched to its original character')
+                    }
+                }
+                destination.set(crdtIdKey(c.itemId), known.itemId)
+                if (c.deletedLength > 0 && known.deletedLength === 0) toDelete.push(known.itemId)
+                at++
+                continue
+            }
+            const start = at++
+            while (at < chars.length && !logical.has(incomingIdentity(chars[at]!.itemId))) at++
+            const run = chars.slice(start, at)
+            // Reuse a native span only when its clock is new to this file
+            // and remains newer than its *projected* left origin. A source
+            // origin may just have been moved above this span. Allocate in
+            // source-clock order so the parent's projection is known here.
+            const mapped = remap(c.itemId)
+            const leftClock = destination.get(crdtIdKey(c.leftId))?.part2 ?? c.leftId.part2
+            const fresh = mapped.part2 > baseClock && mapped.part2 > leftClock
+                ? mapped : crdtId(mapped.part1, clockMax + 1)
+            if (fresh.part2 + run.length > RESERVED_CLOCK_FLOOR) {
+                throw new RootTextIdentityConflict('No usable root text clocks remain')
+            }
+            clockMax = Math.max(clockMax, fresh.part2 + run.length - 1)
+            for (let i = 0; i < run.length; i++) {
+                const raw = run[i]!
+                const id = crdtId(fresh.part1, fresh.part2 + i)
+                const identity = incomingIdentity(raw.itemId)
+                destination.set(crdtIdKey(raw.itemId), id)
+                identities.set(crdtIdKey(id), identity)
+                logical.set(identity, { ...raw, itemId: id })
+                logicalOrigins.set(identity, origins(raw, incomingAuthors, lineage?.relay))
+            }
+            additions.push({ chars: run, first: fresh, item })
+        }
+    }
+    const follow = (id: CrdtId): CrdtId => {
+        const known = destination.get(crdtIdKey(id))
+        if (known) return known
+        const candidate = remap(id)
+        const occupied = identities.get(crdtIdKey(candidate))
+        if (occupied && occupied !== incomingIdentity(id)) {
+            throw new RootTextIdentityConflict('A root text origin or paragraph style refers to an ambiguous character')
+        }
+        return candidate
+    }
+    for (const { chars, first, item } of additions) {
+        const last = chars[chars.length - 1]!
+        base.textItems.push({
+            ...item,
+            itemId: first,
+            leftId: follow(chars[0]!.leftId),
+            rightId: crdtIdEquals(last.rightId, item.rightId) ? follow(item.rightId) : ZERO,
+            deletedLength: item.deletedLength > 0 ? chars.length : 0,
+            value: item.deletedLength > 0 ? null : typeof item.value === 'string'
+                ? chars.map(c => c.value).join('') : item.value,
+        })
+    }
+
+    const authors = doc.authorTable()
+    const currentIdentity = (id: CrdtId) => identities.get(crdtIdKey(id)) ?? textIdentity(id, authors)
+    const merged = base.textItems.flatMap(charsIn)
+    if (additions.length > 0) {
+        const logicalGraph = merged.map(c => {
+            const original = logicalOrigins.get(currentIdentity(c.itemId))!
+            return {
+                ...c,
+                leftId: logical.get(original.left)?.itemId ?? ZERO,
+                rightId: logical.get(original.right)?.itemId ?? ZERO,
+            }
+        })
+        const precedes = (a: CrdtId, b: CrdtId) => {
+            const left = textActor(a, authors)
+            const right = textActor(b, authors)
+            return left !== right ? left < right
+                : Number(currentIdentity(a).split(':')[1]) < Number(currentIdentity(b).split(':')[1])
+        }
+        const order = toposortItems(logicalGraph, precedes)
+        const nativeOrder = toposortItems(merged)
+        const alreadyProjected = [publisher, lineage?.relay].some(current =>
+            current && Object.values(current).some(entry => entry.left !== undefined || entry.right !== undefined),
+        )
+        if (alreadyProjected || order.some((id, i) => !crdtIdEquals(id, nativeOrder[i]!))) {
+            const rank = new Map(order.map((id, i) => [crdtIdKey(id), i]))
+            for (const c of logicalGraph) {
+                const left = rank.get(crdtIdKey(c.leftId))
+                const right = rank.get(crdtIdKey(c.rightId))
+                const self = rank.get(crdtIdKey(c.itemId))!
+                if ((left !== undefined && left >= self) || (right !== undefined && right <= self)) {
+                    throw new RootTextIdentityConflict('Cannot preserve the logical root text ordering constraints')
+                }
+            }
+            projectTextOrder(base, order)
+        }
+    }
+    if (toDelete.length) {
+        deleteTextFromBlock(base, toDelete, item => sameValueWire(ancestorRuns.get(currentIdentity(item.itemId)), item))
+    }
+    if (lineage) {
+        const result: Record<string, TextProjection> = {}
+        for (const c of base.textItems.flatMap(charsIn)) {
+            const identity = currentIdentity(c.itemId)
+            const clock = Number(identity.split(':')[1])
+            const original = logicalOrigins.get(identity)!
+            const saved: TextProjection = {}
+            if (clock !== c.itemId.part2) saved.clock = clock
+            if (original.left !== currentIdentity(c.leftId)) saved.left = original.left
+            if (original.right !== currentIdentity(c.rightId)) saved.right = original.right
+            if (Object.keys(saved).length) result[textWireKey(c.itemId, authors)] = saved
+        }
+        lineage.result = Object.keys(result).length ? result : undefined
+    }
+    return follow
+}
+
+/** Express stable sibling order as native origins, leaving spans intact
+ *  wherever their characters remain contiguous. */
+function projectTextOrder(block: RootTextBlock, order: CrdtId[]): void {
+    const rank = new Map(order.map((id, i) => [crdtIdKey(id), i]))
+    const at = (id: CrdtId) => rank.get(crdtIdKey(id))
+    const starts = new Map<number, { item: TextItem; last: CrdtId; end: number }>()
+    block.textItems = block.textItems.flatMap(item => {
+        const chars = charsIn(item)
+        if (chars.length === 0) return [item]
+        const right = at(item.rightId)
+        if (right !== undefined && right <= at(chars[chars.length - 1]!.itemId)!) {
+            throw new RootTextIdentityConflict('Cannot preserve the native root text ordering constraints')
+        }
+        const runs: TextItem[] = []
+        for (let lo = 0; lo < chars.length;) {
+            const start = at(chars[lo]!.itemId)!
+            let hi = lo + 1
+            while (hi < chars.length && at(chars[hi]!.itemId) === start + hi - lo) hi++
+            const first = chars[lo]!
+            if (item.valueWire && hi - lo !== chars.length) {
+                throw new RootTextWireConflict('Reordering this text would split native value bytes')
+            }
+            const segment = {
+                ...item,
+                itemId: first.itemId,
+                leftId: first.leftId,
+                rightId: hi === chars.length ? item.rightId : ZERO,
+                deletedLength: item.deletedLength > 0 ? hi - lo : 0,
+                value: typeof item.value === 'string' ? chars.slice(lo, hi).map(c => c.value).join('') : item.value,
+            }
+            runs.push(segment)
+            starts.set(start, { item: segment, last: chars[hi - 1]!.itemId, end: start + hi - lo })
+            lo = hi
+        }
+        return runs
+    })
+    for (const left of starts.values()) {
+        const right = starts.get(left.end)?.item
+        if (!right || crdtIdEquals(right.leftId, left.last) || crdtIdEquals(left.item.rightId, right.itemId)) continue
+        // A native insert refers back to an already allocated clock. When a
+        // newer run must precede an older run, use its right origin so the
+        // older run never acquires an impossible left clock.
+        if (right.itemId.part2 > left.last.part2) right.leftId = left.last
+        else left.item.rightId = right.itemId
+    }
 }
 
 /** A minimal, multi-region text diff for turning an old string into a new one
