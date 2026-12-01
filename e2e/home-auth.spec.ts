@@ -19,6 +19,8 @@ for (const signedIn of [false, true]) {
         }, signedIn)
         await page.goto('/')
         await expect(page.getByRole('link', { name: 'Read the docs' })).toBeVisible()
+        const demo = page.getByRole('link', { name: 'Demo →', exact: true })
+        await expect(demo).toBeVisible()
         await expect(page.getByRole('link', { name: 'Open notes', exact: true })).toHaveCount(0)
         await expect(page.getByRole('link', { name: 'Open your notes', exact: true })).toHaveCount(0)
         await expect(page.getByRole('button', { name: 'Sign in or sign up' })).toHaveCount(0)
@@ -44,6 +46,7 @@ for (const signedIn of [false, true]) {
             }
             await expect.poll(() => directSignIns).toEqual([[page.url(), page.url()], [page.url(), page.url()]])
         }
+        await expect(demo).toBeVisible()
     })
 }
 

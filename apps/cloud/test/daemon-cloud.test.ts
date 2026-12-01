@@ -535,7 +535,7 @@ itDaemon('an already paired sibling cannot erase an offline-unseen page by editi
     }
 }, 40_000)
 
-itDaemon('a second tablet save reaches the first tablet through the change feed', async () => {
+itDaemon('a tablet-token save reaches the local daemon through the change feed', async () => {
     const before = await until(async () => {
         const response = await cloudPage()
         return response.ok ? response : null
@@ -563,3 +563,105 @@ itDaemon('a second tablet save reaches the first tablet through the change feed'
     12_000)
     expect(delivered).toBe(true)
 }, 20_000)
+
+itDaemon('an independently paired daemon preserves the full notebook and edits a non-first page offline', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-replica-'))
+    const replicaAuth = { authorization: 'Bearer dev:replica-test' }
+    const second = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa' // intentionally sorts before PAGE
+    const ids = [PAGE, second]
+    const secondPage = `${cloudUrl}/api/documents/${DOC}/pages/${second}/rm`
+    const initial = pageWith([[20, 300, 50, 380]])
+    const later = pageWith([[20, 300, 50, 380], [50, 380, 90, 400]])
+    const remoteDocs = (headers: Record<string, string> = replicaAuth) => fetch(`${cloudUrl}/api/documents`, { headers })
+        .then((r) => r.json() as Promise<{ documents: Array<{
+            id: string
+            create?: boolean
+            pages: Array<{ id: string; template?: string; nativeIndex?: string }>
+        }> }>)
+    const device = async (name: string) => {
+        const pair = await fetch(`${cloudUrl}/api/pair`, { method: 'POST', headers: replicaAuth, body: '{}' })
+        expect(pair.ok).toBe(true)
+        const { token } = (await pair.json()) as { token: string }
+        const home = join(root, name)
+        const dir = join(home, 'xochitl')
+        const contentPath = join(dir, `${DOC}.content`)
+        const templates = join(home, 'templates')
+        const config = join(home, 'cloud.json')
+        mkdirSync(join(dir, DOC), { recursive: true })
+        mkdirSync(templates)
+        writeFileSync(config, JSON.stringify({ url: cloudUrl, token }))
+        let child: Subprocess | undefined
+        return {
+            dir, contentPath,
+            pagePath: (id: string) => join(dir, DOC, `${id}.rm`),
+            headers: { 'x-device-token': token },
+            start() {
+                child = spawn([DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', dir,
+                    '--templates-dir', templates, '--cloud-config', config],
+                { env: { ...process.env, CLOUD_PULL_SECS: '1' }, stdout: 'ignore', stderr: 'ignore' })
+            },
+            async stop() {
+                if (!child) return
+                child.kill()
+                await child.exited
+                child = undefined
+            },
+        }
+    }
+    const a = await device('source')
+    const b = await device('sibling')
+    const onDisk = (path: string, bytes: Uint8Array) =>
+        existsSync(path) && bytesEqual(readFileSync(path), bytes)
+    try {
+        writeFileSync(join(a.dir, `${DOC}.metadata`), JSON.stringify({
+            visibleName: 'Ordered notebook', parent: '', type: 'DocumentType', lastModified: '1750000000000',
+        }))
+        writeFileSync(a.contentPath, JSON.stringify({
+            fileType: 'notebook',
+            formatVersion: 2,
+            pageCount: 2,
+            cPages: { pages: [
+                { id: PAGE, idx: { timestamp: '1:2', value: 'bb' } },
+                { id: second, idx: { timestamp: '1:2', value: 'bc' }, template: { value: 'P Grid large' } },
+            ] },
+        }))
+        writeFileSync(a.pagePath(PAGE), pageWith([[-100, 50, -25, 50]]))
+        writeFileSync(a.pagePath(second), initial)
+        a.start()
+        await until(async () => {
+            const page = await fetch(secondPage, { headers: replicaAuth })
+            return page.ok && (await remoteDocs()).documents[0]?.pages.length === 2 ? true : null
+        })
+        await a.stop()
+
+        b.start()
+        // Wait for B to report its own inventory. Merely fetching A's record
+        // doesn't exercise the LWW path that used to overwrite A's catalogue.
+        await until(async () => {
+            const [doc] = (await remoteDocs(b.headers)).documents
+            return doc && !doc.create && onDisk(b.pagePath(second), initial) ? true : null
+        })
+        const native = JSON.parse(readFileSync(b.contentPath, 'utf8'))
+        expect(native.pageCount).toBe(2)
+        expect(native.cPages.pages.map((p: { id: string }) => p.id)).toEqual(ids)
+        expect(native.cPages.pages.map((p: { idx: { value: string } }) => p.idx.value)).toEqual(['bb', 'bc'])
+        expect(native.cPages.pages[1].template.value).toBe('P Grid large')
+        expect((await remoteDocs()).documents[0].pages.map(p => p.id)).toEqual(ids)
+
+        await b.stop()
+        writeFileSync(b.pagePath(second), later)
+        b.start()
+        await until(async () => {
+            const page = await fetch(secondPage, { headers: replicaAuth })
+            return page.ok && bytesEqual(new Uint8Array(await page.arrayBuffer()), later) ? true : null
+        })
+        expect((await remoteDocs()).documents[0].pages.map(p => p.id)).toEqual(ids)
+        a.start()
+        await until(async () => onDisk(a.pagePath(second), later) ? true : null)
+        expect((await remoteDocs()).documents[0].pages.map(p => p.id)).toEqual(ids)
+    } finally {
+        await a.stop()
+        await b.stop()
+        rmSync(root, { force: true, recursive: true })
+    }
+}, 40_000)

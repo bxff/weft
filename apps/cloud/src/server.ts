@@ -18,7 +18,7 @@ import {
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { encodeSnapshot } from "@weft/sync-engine";
+import { SnapshotImageConflict, encodeSnapshot } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
@@ -2335,6 +2335,9 @@ export function startCloud(
       if (err instanceof RootTextAuthorConflict) {
         // A legacy tablet treats 409 as permission to fetch a different page.
         return json({ error: "unresolved-text-author" }, 422);
+      }
+      if (err instanceof SnapshotImageConflict) {
+        return json({ error: "unresolved-image-merge" }, 422);
       }
       if (err instanceof Error && "code" in err &&
           (err.code === "ENOSPC" || err.code === "EDQUOT" || err.code === "SQLITE_FULL")) {

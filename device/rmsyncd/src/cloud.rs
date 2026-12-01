@@ -2258,18 +2258,20 @@ async fn pull_documents(
             // doc "type" is the daemon's own kind field (serde-renamed): the web
             // create endpoint sets it to "folder" or "notebook".
             let kind = d.get("type").and_then(|v| v.as_str()).unwrap_or("notebook");
-            let created = if kind == "folder" {
-                state.store.create_folder(id, name, parent)
-            } else {
-                let page = d
-                    .pointer("/pages/0/id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let tpl = d
-                    .pointer("/pages/0/template")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                !page.is_empty() && state.store.create_notebook(id, name, parent, page, tpl)
+            let created = match kind {
+                "folder" => state.store.create_folder(id, name, parent),
+                "notebook" => {
+                    // Decode as one catalogue; never make a partial list by
+                    // dropping invalid entries or selecting only the first.
+                    match d.get("pages").cloned().and_then(|pages| {
+                        serde_json::from_value::<Vec<crate::store::PageEntry>>(pages).ok()
+                    }) {
+                        Some(pages) => state.store.create_notebook(id, name, parent, lm, &pages),
+                        None => false,
+                    }
+                }
+                // A source-less PDF/EPUB shell is not a usable document.
+                _ => false,
             };
             if created {
                 eprintln!("cloud: created {kind} {id} ({name})");
@@ -2822,9 +2824,8 @@ mod tests {
             model: String::new(),
             templates_dir: disk.path().to_path_buf(),
         };
-        assert!(state
-            .store
-            .create_notebook(STAMP_DOC, "Recovery", "", STAMP_PAGE, ""));
+        let page = serde_json::from_value(serde_json::json!({"id": STAMP_PAGE})).unwrap();
+        assert!(state.store.create_notebook(STAMP_DOC, "Recovery", "", 1234, &[page]));
         state
             .store
             .write_page(STAMP_DOC, STAMP_PAGE, "", native)

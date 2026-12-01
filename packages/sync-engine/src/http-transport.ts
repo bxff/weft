@@ -19,6 +19,37 @@ function b64ToBytes(b64: string): Uint8Array {
     return out
 }
 
+function expectOkReply(response: Response, operation: string): void {
+    if (response.status !== 200) {
+        throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `${operation} ${response.status}` })
+    }
+}
+
+function invalidReply(operation: string): EngineFailure {
+    return new EngineFailure({ _tag: 'StoreCorrupt', cause: `${operation} returned an invalid response` })
+}
+
+async function readReplyObject(response: Response, operation: string): Promise<Record<string, unknown>> {
+    let body: unknown
+    try {
+        body = await response.json()
+    } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error
+        throw invalidReply(operation)
+    }
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) throw invalidReply(operation)
+    return body as Record<string, unknown>
+}
+
+function isRevision(value: unknown): value is string {
+    // Revisions are opaque tokens that can be sent back in x-base-revision.
+    return typeof value === 'string' && value.length > 0 && !/[^!-~]/.test(value)
+}
+
+function isSequence(value: unknown, minimum: number): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum
+}
+
 export interface HttpTransportOptions {
     /** e.g. "http://10.11.99.1:9000" — defaults to same-origin. */
     baseUrl?: string
@@ -186,7 +217,9 @@ export class HttpTransport implements Transport {
     async getPage(doc: string, page: string) {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/rm`)
         if (r.status === 404) return null
-        const revision = r.headers.get('x-rm-revision') ?? ''
+        expectOkReply(r, 'GET page')
+        const revision = r.headers.get('x-rm-revision')
+        if (!isRevision(revision)) throw invalidReply('GET page')
         const bytes = new Uint8Array(await r.arrayBuffer())
         return { bytes, revision }
     }
@@ -208,13 +241,17 @@ export class HttpTransport implements Transport {
             body: bytes as unknown as BodyInit,
         })
         if (r.status === 409) {
-            const body = (await r.json()) as { currentRevision: string }
-            throw new EngineFailure({ _tag: 'StaleRevision', currentRevision: body.currentRevision })
+            const operation = 'PUT page conflict'
+            const { currentRevision } = await readReplyObject(r, operation)
+            if (currentRevision !== '' && !isRevision(currentRevision)) throw invalidReply(operation)
+            throw new EngineFailure({ _tag: 'StaleRevision', currentRevision })
         }
-        if (!r.ok) {
-            throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT ${r.status}` })
-        }
-        return (await r.json()) as PutResult
+        const operation = 'PUT page'
+        expectOkReply(r, operation)
+        const body = await readReplyObject(r, operation)
+        const { revision, merged } = body
+        if (!isRevision(revision) || (merged !== undefined && typeof merged !== 'boolean')) throw invalidReply(operation)
+        return { ...body, revision }
     }
 
     async getOverlay(doc: string, page: string): Promise<OverlayDocument> {
@@ -259,8 +296,15 @@ export class HttpTransport implements Transport {
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ ops: ops.map(bytesToB64), author }),
         })
-        if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `POST ops ${r.status}` })
-        return (await r.json()) as { firstSeq: number; lastSeq: number }
+        const operation = 'POST ops'
+        expectOkReply(r, operation)
+        const { firstSeq, lastSeq } = await readReplyObject(r, operation)
+        const minimum = ops.length === 0 ? 0 : 1
+        // Each non-empty append writes a contiguous batch in one transaction.
+        // An empty append reports the page's current head in both fields.
+        if (!isSequence(firstSeq, minimum) || !isSequence(lastSeq, minimum) ||
+            lastSeq - firstSeq !== Math.max(0, ops.length - 1)) throw invalidReply(operation)
+        return { firstSeq, lastSeq }
     }
 
     async opsSince(doc: string, page: string, sinceSeq: number, snapshotSeq?: number): Promise<OpRecord[]> {
@@ -359,8 +403,11 @@ export class HttpTransport implements Transport {
             headers: { 'content-type': 'application/octet-stream' },
             body: bytes as unknown as BodyInit,
         })
-        if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT snapshot ${r.status}` })
-        return (await r.json()) as { seq: number; merged?: boolean }
+        const operation = 'PUT snapshot'
+        expectOkReply(r, operation)
+        const { seq, merged } = await readReplyObject(r, operation)
+        if (!isSequence(seq, 1) || (merged !== undefined && typeof merged !== 'boolean')) throw invalidReply(operation)
+        return merged === undefined ? { seq } : { seq, merged }
     }
 
     subscribe(handler: (event: PageEvent) => void, onConnected?: () => void): () => void {
