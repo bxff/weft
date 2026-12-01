@@ -70,6 +70,6 @@
 
     <label class="my-3 flex items-start gap-2 text-[14px]">
         <input type="checkbox" bind:checked={acknowledged} class="mt-1 accent-[var(--blue)]" />
-        <span>{makeBackup ? 'I’ve checked that I can restore my backup.' : 'I have a backup I can restore, or my tablet is empty.'}</span>
+        <span>{makeBackup ? 'I’ve reviewed the backup coverage and protected the files I need.' : 'I have a backup I can restore, or my tablet is empty.'}</span>
     </label>
 </section>
