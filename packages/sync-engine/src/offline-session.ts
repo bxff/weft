@@ -153,6 +153,10 @@ export class OfflineSession {
      *  snapshot.seq means re-bootstrap: covers compaction and ops with no
      *  replayable delta (image/layer), whose state lives only in the snapshot. */
     private lastSnapshotSeq = 0
+    // Carry unmatched erases only within one live checkpoint and connection.
+    private recentInkErases = new Set<string>()
+    private recentInkConnection: object | undefined
+    private recentInkAuthority: string | undefined
     private observedSnapshotSeq: number | undefined
     private bootstrapped = false
     private inflight: Promise<void> | null = null
@@ -1088,6 +1092,7 @@ export class OfflineSession {
                 baseRevision,
             )
             if (!merged && gen === this.generation && !this.disposed) {
+                if (seq > this.lastSnapshotSeq) this.recentInkErases.clear()
                 this.lastSnapshotSeq = Math.max(this.lastSnapshotSeq, seq)
                 await this.persist(gen) // record the published seq durably
             }
@@ -1124,16 +1129,22 @@ export class OfflineSession {
     ): Promise<boolean> {
         const active = () => gen === this.generation && !this.disposed
         const connection = this.transport.pageEventsConnection
+        let snapshotAuthority: string | undefined
+        let tailAuthority: string | undefined
         let observed: string | null | undefined
         const expectedAuthority = receiptFold?.authority
-        const observe = this.tracksRelayAuthority || expectedAuthority !== undefined ? (authority: string | null, guardedSave: boolean) => {
-            if (!guardedSave) authority = null
+        const trackGuardedAuthority = this.tracksRelayAuthority || expectedAuthority !== undefined
+        const observeSnapshot = (stamp: string | undefined, guardedSave?: boolean) => {
+            snapshotAuthority = stamp
+            if (!trackGuardedAuthority) return
+            const authority = guardedSave ? stamp ?? null : null
             if ((expectedAuthority !== undefined && authority !== expectedAuthority) ||
                 (observed !== undefined && observed !== authority)) throw this.heldForRelayAuthority()
             observed = authority
-        } : undefined
+        }
+        const observeTail = (stamp: string | undefined) => { tailAuthority = stamp }
         let sinceSnapshot = this.bootstrapped && !receiptFold?.requireSnapshot ? this.lastSnapshotSeq : undefined
-        const readSnapshot = (since?: number) => this.transport.getSnapshot!(this.docId, this.pageId, since, observe)
+        const readSnapshot = (since?: number) => this.transport.getSnapshot!(this.docId, this.pageId, since, observeSnapshot)
         let snap = await readSnapshot(sinceSnapshot)
         if (!active()) return false
         const verifyAuthority = () => {
@@ -1162,15 +1173,16 @@ export class OfflineSession {
         try {
             records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId,
                 snap?.opSeq ?? (reset ? 0 : this.opCursor), snap?.seq ?? (reset ? 0 : this.lastSnapshotSeq),
-                receiptFold?.authority)
+                observeTail, expectedAuthority ?? observed ?? undefined)
         } catch (e) {
             if (!active()) return false
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
+            snapshotAuthority = tailAuthority = undefined
             snap = await readSnapshot()
             if (!active()) return false
             records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0,
-                receiptFold?.authority)
+                observeTail, expectedAuthority ?? observed ?? undefined)
         }
         while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
@@ -1186,6 +1198,8 @@ export class OfflineSession {
         // authoritative state exists. A failed fold leaves the outbox visible.
         const guardedView = !!(this.opts.guardedSaves || receiptFold)
         const canonicalGuarded = guardedView && (reset || !!snap || records.length > 0 || this.parkedRepairs.size > 0)
+        const liveConnection = connection === this.transport.pageEventsConnection ? connection : undefined
+        const inkAuthority = snapshotAuthority === tailAuthority ? snapshotAuthority : undefined
         const prior = canonicalGuarded ? {
             baseDoc: this.baseDoc,
             overlay: this.overlay,
@@ -1193,6 +1207,9 @@ export class OfflineSession {
             lastSnapshotSeq: this.lastSnapshotSeq,
             overlayVersion: this.overlayVersion,
             authority: this.checkpointRelayAuthority,
+            recentInkErases: this.recentInkErases,
+            recentInkConnection: this.recentInkConnection,
+            recentInkAuthority: this.recentInkAuthority,
         } : null
         const notifications: Array<() => void> = []
         const notify = (fn: () => void) => {
@@ -1208,6 +1225,11 @@ export class OfflineSession {
         const repairs: Array<Extract<ViewPatch, { type: 'shape-edited' }>> = []
         if (prior) this.overlay = structuredClone(prior.overlay)
         try {
+            if (reset || snap || liveConnection !== this.recentInkConnection || inkAuthority !== this.recentInkAuthority) {
+                this.recentInkErases = new Set()
+            }
+            this.recentInkConnection = liveConnection
+            this.recentInkAuthority = inkAuthority
             // Follow one canonical guarded projection. Queued upsert objects
             // can be mutated by native move audit; replaying their mirror move
             // after a post-audit upsert would translate the same shape twice.
@@ -1224,7 +1246,7 @@ export class OfflineSession {
                 this.opCursor = this.lastSnapshotSeq = 0
                 this.overlayVersion++
             }
-            if (observe) this.checkpointRelayAuthority = observed ?? null
+            if (trackGuardedAuthority) this.checkpointRelayAuthority = observed ?? null
             if (snap && replacement && replacementDoc) {
                 const { rm, overlay } = replacement
                 this.baseDoc = replacementDoc
@@ -1243,7 +1265,8 @@ export class OfflineSession {
                 batch.some(op => op.op === 'add' || op.op === 'tombstone')
                 ? snapshotKnownState(this.baseDoc) : null
             if (records.length) {
-                this.applyOpBatch(batch, collectReplacement, notifyPatch, notifyBatch)
+                this.applyOpBatch(batch, liveConnection !== undefined && inkAuthority !== undefined,
+                    collectReplacement, notifyPatch, notifyBatch)
                 this.opCursor = records[records.length - 1]!.seq
             }
             const replayedInk = snapshotBase && snapshotBase !== this.baseDoc
@@ -1270,6 +1293,9 @@ export class OfflineSession {
                 this.lastSnapshotSeq = prior.lastSnapshotSeq
                 this.overlayVersion = prior.overlayVersion
                 this.checkpointRelayAuthority = prior.authority
+                this.recentInkErases = prior.recentInkErases
+                this.recentInkConnection = prior.recentInkConnection
+                this.recentInkAuthority = prior.recentInkAuthority
             }
             throw error
         }
@@ -1324,6 +1350,7 @@ export class OfflineSession {
      *  to an older edit. */
     private applyOpBatch(
         batch: Op[],
+        carryErases: boolean,
         capture?: (patch: ViewPatch) => void,
         notifyPatch = this.opts.onPatch,
         notifyBatch = this.opts.onPatchBatch,
@@ -1347,7 +1374,9 @@ export class OfflineSession {
         )
         if (inkOps.length > 0) {
             const remote = this.baseDoc.forkForInkEdits()
-            applyInkDeltas(remote, inkOps)
+            const erases = carryErases ? new Set(this.recentInkErases) : undefined
+            applyInkDeltas(remote, inkOps, erases)
+            if (erases) this.recentInkErases = erases
             if (capture) {
                 // Checkpoint replacement audits only after the native and
                 // overlay sides of the tail are both present.

@@ -1981,7 +1981,7 @@ export function startCloud(
           // silently diverge. 410 tells it to re-bootstrap from the latest
           // snapshot instead. Keep-all pages have floor 0 and never hit this.
           const range = store.readOpPage(user, doc, page, since);
-          const headers = guardedSaves ? { "x-weft-snapshot-authority": snapshotAuthority } : {};
+          const headers = { "x-weft-snapshot-authority": snapshotAuthority };
           if (range.truncated) {
             return json(
               {

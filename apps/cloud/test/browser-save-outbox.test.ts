@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
-import { linearizeRootText, RmDocument } from '@weft/rm-format'
-import { encodeOp, encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession, type LocalOp } from '@weft/sync-engine'
+import { crdtId, linearizeRootText, Pen, PenColor, RmDocument } from '@weft/rm-format'
+import { diffToOps, encodeOp, encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession, type LocalOp } from '@weft/sync-engine'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { startCloud } from '../src/server'
 
@@ -229,6 +229,65 @@ function storedPublication(storage: MemoryStorage) {
     return storage.get(`page/${DOC}/${PAGE}/pending/${AUTHOR}`).then(bytes => bytes &&
         JSON.parse(new TextDecoder().decode(bytes)).publication)
 }
+
+test('an ordinary guarded pull cannot mix a snapshot and tail from different relays', async () => {
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const first = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: crypto.randomUUID() })
+    const replacement = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: crypto.randomUUID() })
+    const key = [USER, DOC, PAGE] as const
+    const blank = RmDocument.empty(AUTHOR).serialize()
+    const snapshot = encodeSnapshot(blank, { shapes: [] })
+    const drawing = RmDocument.parse(blank)
+    drawing.appendLine({
+        kind: 'line', color: PenColor.BLACK, tool: Pen.BALLPOINT_1, thicknessScale: 1,
+        startingLength: 0, timestamp: crdtId(0, 0), moveId: null,
+        points: [{ x: 47, y: 12, width: 8, speed: 0, direction: 0, pressure: 127 }],
+    }, { authorUuid: PEER })
+    const operations = diffToOps(blank, drawing.serialize()).ops.map(encodeOp)
+    const connect = (port: number) => new HttpTransport({
+        baseUrl: `http://127.0.0.1:${port}`, getAuthToken: () => `dev:${USER}`,
+    })
+    const transport = connect(first.port)
+    const other = connect(replacement.port)
+    transport.subscribe = () => () => {}
+    const readOwnTail = transport.opsSince.bind(transport)
+    const storage = new MemoryStorage()
+    let session: OfflineSession | undefined
+    try {
+        expect(first.store.putSnapshot(...key, snapshot)).toBe(replacement.store.putSnapshot(...key, snapshot))
+        expect(operations).toHaveLength(1)
+        replacement.store.appendOps(...key, operations, PEER)
+        const status: string[] = []
+        session = await OfflineSession.open(storage, transport, DOC, PAGE, {
+            ...saveOptions, onStatus: next => status.push(next.state),
+        })
+        await session.reconcile()
+        const checkpoint = () => storage.getPair(`page/${DOC}/${PAGE}/base`, `page/${DOC}/${PAGE}/state`)
+        const before = await checkpoint()
+        // The snapshot sequence is identical, but the operations come from
+        // a different relay process than the one that served the checkpoint.
+        transport.opsSince = other.opsSince.bind(other)
+        await session.reconcile()
+        expect(session.document.blocks.some(block => block.type === 'sceneLineItem')).toBe(false)
+        expect(await checkpoint()).toEqual(before)
+        expect(status.at(-1)).toBe('offline')
+
+        transport.opsSince = readOwnTail
+        first.store.appendOps(...key, operations, PEER)
+        await session.reconcile()
+        expect(session.document.blocks.some(block => block.type === 'sceneLineItem')).toBe(true)
+        expect(status.at(-1)).toBe('synced')
+    } finally {
+        await session?.dispose()
+        transport.close()
+        other.close()
+        first.stop()
+        replacement.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
 
 test('a matching guarded op receipt must acknowledge the whole immutable operation batch', async () => {
     process.env.CLOUD_DEV_USER = '1'

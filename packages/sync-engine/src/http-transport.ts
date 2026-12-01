@@ -323,16 +323,22 @@ export class HttpTransport implements Transport {
         return { firstSeq, lastSeq }
     }
 
-    async opsSince(doc: string, page: string, sinceSeq: number, snapshotSeq?: number, authority?: string): Promise<OpRecord[]> {
+    async opsSince(
+        doc: string,
+        page: string,
+        sinceSeq: number,
+        snapshotSeq?: number,
+        observeAuthority?: (authority: string | undefined) => void,
+        expectedAuthority?: string,
+    ): Promise<OpRecord[]> {
         const records: OpRecord[] = []
         let cursor = sinceSeq
         let head: number | undefined
         let unstamped = false
+        let authority: string | null | undefined
         for (;;) {
             const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`)
-            if (authority !== undefined && r.headers.get('x-weft-snapshot-authority') !== authority) {
-                throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Relay authority changed while reading operations' })
-            }
+            const replyAuthority = r.headers.get('x-weft-snapshot-authority') || null
             if (r.status === 410) {
                 // The session must re-bootstrap if retention removed an unread slice.
                 const body = (await r.json().catch(() => ({}))) as { floorSeq?: number }
@@ -342,12 +348,16 @@ export class HttpTransport implements Transport {
                 })
             }
             if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET ops ${r.status}` })
+            if (expectedAuthority !== undefined && replyAuthority !== expectedAuthority) {
+                throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Relay authority changed while reading operations' })
+            }
+            if (observeAuthority) authority = authority === undefined || authority === replyAuthority ? replyAuthority : null
             const body = (await r.json()) as {
                 head?: number
                 snapshotSeq?: number
                 ops: { seq: number; op: string; author: string | null; ts: number }[]
             }
-            if (authority !== undefined && (body.snapshotSeq === undefined || body.head === undefined)) {
+            if (expectedAuthority !== undefined && (body.snapshotSeq === undefined || body.head === undefined)) {
                 throw invalidReply('GET ops for receipt')
             }
             if (body.snapshotSeq === undefined) unstamped = true
@@ -386,6 +396,7 @@ export class HttpTransport implements Transport {
                 throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: latest.seq })
             }
         }
+        observeAuthority?.(unstamped ? undefined : authority ?? undefined)
         return records
     }
 
@@ -393,7 +404,7 @@ export class HttpTransport implements Transport {
         doc: string,
         page: string,
         ifSeqGt?: number,
-        onAuthority?: (authority: string | null, guardedSave: boolean) => void,
+        observeAuthority?: (authority: string | undefined, guardedSave?: boolean) => void,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
         const r = await this.fetchOk(
             `/api/documents/${doc}/pages/${page}/snapshot`,
@@ -401,8 +412,8 @@ export class HttpTransport implements Transport {
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
         )
-        if (r.ok || r.status === 304) onAuthority?.(
-            r.headers.get('x-weft-snapshot-authority'), r.headers.get('x-weft-guarded-save') === '1',
+        if (r.ok || r.status === 304) observeAuthority?.(
+            r.headers.get('x-weft-snapshot-authority') || undefined, r.headers.get('x-weft-guarded-save') === '1',
         )
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
