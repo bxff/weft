@@ -14,6 +14,16 @@ const publication = (method: string, url: string, snapshot: string) =>
     (method === 'PUT' && url.endsWith(snapshot)) ||
     (method === 'POST' && url.endsWith(snapshot + '-batch'))
 
+async function stampPreviousOperationTail(page: Page, api: string, authority: string, previous: () => boolean) {
+    await page.route(url => url.pathname === `${api}/ops`, async route => {
+        if (!previous() || route.request().method() !== 'GET') return route.continue()
+        const response = await route.fetch()
+        await route.fulfill({ response, headers: {
+            ...response.headers(), 'x-weft-snapshot-authority': authority,
+        } })
+    })
+}
+
 async function navigate(page: Page, href: string) {
     await page.evaluate(href => {
         const anchor = document.createElement('a')
@@ -96,6 +106,7 @@ test('a changed relay generation rejects the same saved native text request', as
     const before = await readRm()
     const previousEpoch = crypto.randomUUID()
     let previousRelay = true
+    await stampPreviousOperationTail(page, api, previousEpoch, () => previousRelay)
     await page.route(`**${api}/snapshot`, async route => {
         if (!previousRelay) return route.continue()
         const response = await route.fetch()
@@ -171,6 +182,7 @@ test('unstaged native text is not reauthored against a different relay incarnati
     const before = await readRm()
     const previousAuthority = crypto.randomUUID()
     let oldProcess = true, blockPull = false, heldPull = false, writes = 0
+    await stampPreviousOperationTail(page, api, previousAuthority, () => oldProcess)
     let release!: () => void
     const hold = new Promise<void>(resolve => { release = resolve })
     await page.route(`**${api}/snapshot`, async route => {
