@@ -29,6 +29,24 @@
     }
     let cloud = $state(false)
     let userLabel = $state<string | null>(null)
+    let setupFlow = $state(page.url.searchParams.get('setup') === '1')
+    const setupMessages = {
+        checking: ['Checking your tablet…', 'Checking whether a tablet has reached Weft.'],
+        'not-started': ['Set up your tablet to sync', 'Connect your reMarkable to this account to see its notebooks here.'],
+        waiting: ['Waiting for your tablet', 'A setup command exists for this account. Run it if you haven’t yet, then keep your tablet awake and on Wi-Fi.'],
+        active: ['A tablet reached Weft', 'No notebooks have appeared yet. The first upload can take a while. If your tablet has notebooks, check which are included in sync.'],
+        contacted: ['Waiting for a tablet check-in', 'A tablet has connected to this account before. If you expect notebooks here, wake it and check its Wi-Fi and sync settings.'],
+        unavailable: ['No notebooks in Weft yet', 'We couldn’t check tablet status. If you just set it up, leave it awake and on Wi-Fi and check again.'],
+    } as const
+    let setupState = $state<keyof typeof setupMessages>('checking')
+    let checkAgain = () => {}
+
+    function finishSetupView() {
+        setupFlow = false
+        const url = new URL(page.url)
+        url.searchParams.delete('setup')
+        replaceState(url, {})
+    }
 
     async function loadDocuments(source = transport(), refresh = false, signal?: AbortSignal) {
         try {
@@ -65,7 +83,26 @@
         }
         window.addEventListener('storage', checkAccount, { signal: relayWatcher.signal })
         const source = transport()
-        const initialRead = loadDocuments(source, false, relayWatcher.signal)
+        const signal = relayWatcher.signal
+        let checkingSetup = false
+        let olderRelay = false
+        const refreshLibrary = async (refresh = false) => {
+            await loadDocuments(source, refresh, signal)
+            if (signal.aborted || error || docs.length || checkingSetup || olderRelay) return
+            checkingSetup = true
+            try {
+                const status = await source.tabletSetup(signal)
+                if (signal.aborted) return
+                olderRelay = status === null
+                setupState = status ? (status.active ? 'active' : status.state) : 'unavailable'
+            } catch {
+                if (!signal.aborted) setupState = 'unavailable'
+            } finally {
+                checkingSetup = false
+            }
+        }
+        checkAgain = () => void refreshLibrary(true)
+        const initialRead = refreshLibrary()
         let stopAccountWatch: void | (() => void)
         void ensureClerk().then((clerk) => {
             if (relayWatcher.signal.aborted) return
@@ -83,7 +120,7 @@
         }
         // Paint the selected account's last successful list while refreshing.
         const cached = readCachedDocumentList()
-        if (cached) {
+        if (cached?.length) {
             docs = cached
             loaded = true
         }
@@ -97,10 +134,25 @@
             // New content may include thumbnails that previously 404'd.
             clearAssetMisses()
             thumbnailRefresh++
-            void loadDocuments(source, false, relayWatcher.signal)
+            void refreshLibrary()
         })
+        // The doc-list socket is the normal update path. During guided setup,
+        // also check briefly in the foreground if that connection is blocked.
+        const deadline = Date.now() + 120_000
+        const setupTimer = setupFlow ? window.setInterval(() => {
+            if (!setupFlow || docs.length || unauthorized || Date.now() >= deadline) {
+                window.clearInterval(setupTimer)
+            } else if (!document.hidden) {
+                void refreshLibrary()
+            }
+        }, 10_000) : undefined
+        window.addEventListener('online', () => void refreshLibrary(), { signal })
+        document.addEventListener('visibilitychange', () => {
+            if (setupFlow && !docs.length && !document.hidden) void refreshLibrary()
+        }, { signal })
         return () => {
             relayWatcher.abort()
+            window.clearInterval(setupTimer)
             stopAccountWatch?.()
             unsubscribe()
         }
@@ -459,7 +511,7 @@
 
     <main class="mx-auto max-w-[1280px] px-4 pb-20">
         {#if !loaded}
-            <p class="py-24 text-center text-gray-7">Loading…</p>
+            <p class="py-24 text-center text-gray-7">Loading your library…</p>
         {:else if unauthorized && cloud}
             <div class="mx-auto mt-24 max-w-sm border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
                 <p class="text-gray-7">Signed out</p>
@@ -469,20 +521,32 @@
         {:else if error && docs.length === 0}
             <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
                 <p class="text-gray-7">Couldn’t load your notebooks.</p>
-                <button onclick={() => void loadDocuments(transport(), true)} class="wf-link mt-5 inline-block cursor-pointer">Retry</button>
+                <button onclick={() => checkAgain()} class="wf-link mt-5 inline-block cursor-pointer">Retry</button>
             </div>
         {:else if cloud && docs.length === 0}
-            <!-- A successful empty list is the setup state. -->
             <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
-                <p class="text-gray-7">No notebooks yet</p>
-                <h2 class="mt-3 text-2xl font-bold" style="color: var(--gray-f)">Set up your tablet to sync</h2>
-                <p class="mt-3 text-sm leading-relaxed" style="color: var(--gray-7)">
-                    You're signed in. Pair your reMarkable once and its notebooks
-                    sync to your account here automatically.
-                </p>
-                <a href="/install" class="wf-link mt-5 inline-block">Set up your tablet &rarr;</a>
+                <div role="status">
+                    <h2 class="text-2xl font-bold" style="color: var(--gray-f)">{setupMessages[setupState][0]}</h2>
+                    <p class="mt-3 text-sm leading-relaxed text-gray-7">{setupMessages[setupState][1]}</p>
+                </div>
+                {#if setupState !== 'checking'}
+                    <div class="mt-5 flex flex-wrap items-center justify-center gap-4">
+                        {#if setupState === 'active' || setupState === 'contacted'}
+                            <a href="/settings" class="wf-link">Sync settings</a>
+                        {:else}
+                            <a href="/install" class="wf-link">Setup instructions &rarr;</a>
+                        {/if}
+                        <button onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
+                    </div>
+                {/if}
             </div>
         {:else}
+            {#if setupFlow}
+                <div class="flex flex-wrap items-baseline justify-between gap-2 pt-4 text-sm text-gray-7">
+                    <p>Notebook names can appear before their pages and files finish uploading.</p>
+                    <button onclick={finishSetupView} class="wf-link cursor-pointer">Dismiss</button>
+                </div>
+            {/if}
             <!-- title row -->
             <div class="flex items-baseline justify-between border-b py-8" style="border-color: var(--gray-2)">
                 <div class="flex items-baseline gap-4">

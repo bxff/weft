@@ -3545,6 +3545,14 @@ export class CloudStore {
     return !!this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? LIMIT 1").get(userId);
   }
 
+  /** Setup visibility without reading any device credentials. */
+  tabletSetupState(userId: string): "not-started" | "waiting" | "contacted" {
+    const row = this.db.query<{ count: number; usedAt: number | null }, [string]>(
+      "SELECT COUNT(*) AS count, MAX(last_used_at) AS usedAt FROM device_tokens WHERE user_id=?",
+    ).get(userId)!;
+    return row.count === 0 ? "not-started" : row.usedAt === null ? "waiting" : "contacted";
+  }
+
   requiresSharedTabletMerge(user: string, doc: string, page: string): boolean {
     return !!this.db.query(`SELECT 1 FROM page_floors WHERE user_id=? AND doc=? AND page=?
       AND shared_tablet_merge=1`).get(user, doc, page);
