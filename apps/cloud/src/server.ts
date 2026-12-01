@@ -20,12 +20,12 @@ import {
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { SnapshotImageConflict, encodeSnapshot } from "@weft/sync-engine";
+import { encodeSnapshot, SceneEraseAuthorConflict, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
-import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
+import { RmDocument, RootTextAuthorConflict, RootTextWireConflict } from "@weft/rm-format";
 import { createReadStream, openSync, readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { createBrotliCompress, createGzip, constants as zlib } from "node:zlib";
@@ -1936,7 +1936,9 @@ export function startCloud(
           // merge-published: concurrent tablet edits (text/anchors) that this
           // client has not seen union in instead of being clobbered
           const { seq, merged } = store.publishPage(user, doc, page, () => {
-            const result = store.putSnapshotMerged(user, doc, page, body.bytes);
+            const result = store.putSnapshotMerged(
+              user, doc, page, body.bytes, req.headers.get("x-base-revision") ?? "",
+            );
             store.recordOpChange(user, doc, page, "web");
             return result;
           });
@@ -1948,9 +1950,8 @@ export function startCloud(
             origin: "client",
             originClientId: req.headers.get("x-client-id"),
           });
-          // merged: the stored snapshot is a SUPERSET of what this client
-          // sent (concurrent tablet content union-merged in) — the client
-          // must pull it back or its replica misses that content.
+          // When the relay kept a concurrent edit, the publisher must adopt
+          // the result even if that edit removed ink from its snapshot.
           return json({ seq, merged });
         }
         if (req.method === "GET" && !guarded) {
@@ -2355,12 +2356,18 @@ export function startCloud(
         console.error("weft-cloud: checkpoint unavailable", err.cause);
         return json({ error: "required checkpoint is unavailable; try again after it is restored" }, 503);
       }
+      if (err instanceof RootTextWireConflict) {
+        return json({ error: "unsupported-native-text-value" }, 422);
+      }
       if (err instanceof RootTextAuthorConflict) {
         // A legacy tablet treats 409 as permission to fetch a different page.
         return json({ error: "unresolved-text-author" }, 422);
       }
       if (err instanceof SnapshotImageConflict) {
         return json({ error: "unresolved-image-merge" }, 422);
+      }
+      if (err instanceof SceneEraseAuthorConflict) {
+        return json({ error: "unresolved-scene-erase-author" }, 422);
       }
       if (err instanceof Error && "code" in err &&
           (err.code === "ENOSPC" || err.code === "EDQUOT" || err.code === "SQLITE_FULL")) {

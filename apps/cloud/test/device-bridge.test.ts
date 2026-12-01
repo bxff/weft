@@ -12,7 +12,7 @@ import { startCloud } from '../src/server'
 import { CloudStore, OPS_PAGE_LIMIT, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
 import { BlockType, RmDocument, Pen, PenColor, TaggedBlockReader, TaggedBlockWriter, crdtId, createRootText, insertText, linearizeRootText, writeBlocks } from '@weft/rm-format'
 import { polylineToPoints, type Xy } from '@weft/rm-ink/pure'
-import { applyOps, decodeSnapshot, encodeOp, encodeSnapshot, type Op, type OverlayDocument } from '@weft/sync-engine'
+import { applyOps, decodeSnapshot, encodeOp, encodeSnapshot, HttpTransport, SceneEraseAuthorConflict, type Op, type OverlayDocument } from '@weft/sync-engine'
 
 /** Frame a raw .rm as an op-mode snapshot container (rm + empty overlay). */
 function encodeSnapshotFixture(rm: Uint8Array): Uint8Array {
@@ -1107,6 +1107,296 @@ function tabletUndoFirstStroke(rm: Uint8Array): Uint8Array {
     return doc.serialize()
 }
 
+function liveLineStarts(rm: Uint8Array): number[] {
+    return RmDocument.parse(rm).blocks.flatMap(block =>
+        block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line
+            ? [block.line.points[0]!.x]
+            : [],
+    ).sort((a, b) => a - b)
+}
+
+test('stale browser snapshots cannot restore duplicate wire copies of undone ink', () => {
+    const s = freshStore()
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const drawn = RmDocument.parse(tabletDraw(blank, [{ x: 10, y: 10 }, { x: 12, y: 90 }]))
+    const repeated = drawn.blocks.find(block => block.type === 'sceneLineItem')!
+    drawn.blocks.push(structuredClone(repeated))
+    s.putSnapshot(U, D, P, encodeSnapshotFixture(drawn.serialize()))
+    const base = s.reconstructDevicePage(U, D, P)
+    expect(liveLineStarts(base.bytes)).toEqual([10, 10])
+    s.applyDevicePut(U, D, P, blank, base.revision)
+    expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([])
+    const stale = tabletDraw(base.bytes, [{ x: 30, y: 10 }, { x: 32, y: 90 }], WEB_AUTHOR)
+    expect(s.putSnapshotMerged(U, D, P, encodeSnapshotFixture(stale), base.revision).merged).toBe(true)
+    expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([30])
+})
+
+test.each(['unchanged', 'new ink', 'new text'])('stale tablet save respects web revert (%s)', edit => {
+    const s = freshStore()
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const blankSeq = s.putSnapshot(U, D, P, encodeSnapshotFixture(blank))
+    const initial = s.reconstructDevicePage(U, D, P)
+    const drawn = tabletDraw(initial.bytes, [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+    s.applyDevicePut(U, D, P, drawn, initial.revision)
+    const oldBase = s.reconstructDevicePage(U, D, P)
+    expect(liveLineStarts(oldBase.bytes)).toEqual([10])
+    expect(s.revertToSnapshot(U, D, P, blankSeq)).not.toBeNull()
+    expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([])
+
+    let stale = oldBase.bytes
+    if (edit === 'new ink') stale = tabletDraw(stale, [{ x: 30, y: 10 }, { x: 32, y: 90 }])
+    if (edit === 'new text') {
+        const doc = RmDocument.parse(stale)
+        createRootText(doc)
+        insertText(doc, null, 'new text', { authorUuid: TABLET_AUTHOR })
+        stale = doc.serialize()
+    }
+    expect(s.applyDevicePut(U, D, P, stale, oldBase.revision)).toMatchObject({
+        changed: edit !== 'unchanged', merged: true,
+    })
+    const merged = s.reconstructDevicePage(U, D, P)
+    const expected = edit === 'new ink' ? [30] : []
+    expect(liveLineStarts(merged.bytes)).toEqual(expected)
+    if (edit === 'new text') expect(pageText(merged.bytes)).toBe('new text')
+
+    const redo = RmDocument.parse(merged.bytes)
+    const removed = RmDocument.parse(oldBase.bytes).blocks.find(block => block.type === 'sceneLineItem')!
+    redo.blocks.push(removed)
+    s.applyDevicePut(U, D, P, redo.serialize(), merged.revision)
+    expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([10, ...expected])
+})
+
+test.each([
+    'tablet', 'browser', 'sparse browser', 'legacy sparse browser', 'current sparse browser',
+    'previously erased sparse browser', 'restore then tablet text',
+])('explicit native scene erasure survives %s', publisher => {
+    const s = freshStore()
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const drawn = tabletDraw(blank, [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+    const drawnSeq = s.putSnapshot(U, D, P, encodeSnapshotFixture(drawn))
+    const base = s.reconstructDevicePage(U, D, P)
+    const erased = RmDocument.parse(base.bytes)
+    const line = erased.blocks.find(block => block.type === 'sceneLineItem')!
+    const { type: _type, line: _value, ...state } = line
+    erased.blocks[erased.blocks.indexOf(line)] = { ...state, type: 'sceneTombstoneItem', deletedLength: 1 }
+    const wire = erased.serialize()
+    expect(s.applyDevicePut(U, D, P, wire, base.revision)).toMatchObject({ changed: true, merged: false })
+    const confirmed = s.reconstructDevicePage(U, D, P)
+    expect(confirmed.bytes).toEqual(wire)
+    expect(RmDocument.parse(confirmed.bytes).blocks.some(block => block.type === 'sceneTombstoneItem')).toBe(true)
+
+    if (publisher === 'restore then tablet text') {
+        expect(s.revertToSnapshot(U, D, P, drawnSeq)).not.toBeNull()
+        createRootText(erased)
+        insertText(erased, null, 'new text', { authorUuid: TABLET_AUTHOR })
+        expect(s.applyDevicePut(U, D, P, erased.serialize(), confirmed.revision)).toMatchObject({
+            merged: true, changed: true,
+        })
+        const mixed = s.reconstructDevicePage(U, D, P)
+        expect(liveLineStarts(mixed.bytes)).toEqual([10])
+        expect(pageText(mixed.bytes)).toBe('new text')
+        return
+    }
+
+    const sparseBrowser = publisher.endsWith('sparse browser')
+    if (publisher === 'browser') {
+        expect(s.putSnapshotMerged(U, D, P, encodeSnapshotFixture(drawn), base.revision).merged).toBe(true)
+    } else if (sparseBrowser) {
+        // The destination's file-local author slot 1 belongs to the web
+        // author. A carried erase must still identify the tablet author.
+        const sparse = RmDocument.parse(tabletDraw(
+            RmDocument.empty(WEB_AUTHOR).serialize(), [{ x: 30, y: 10 }, { x: 32, y: 90 }], WEB_AUTHOR,
+        ))
+        createRootText(sparse)
+        insertText(sparse, null, 'browser text', { authorUuid: WEB_AUTHOR })
+        if (publisher === 'previously erased sparse browser') {
+            const filler = encodeOp({ op: 'delete-object', id: 'shape:unused', version: { ts: 1, actor: 'web' } })
+            s.appendOps(U, D, P, [filler], 'web')
+            expect(s.reconstructDevicePage(U, D, P).revision).not.toBe(confirmed.revision)
+        }
+        const marker = publisher === 'legacy sparse browser' ? undefined
+            : publisher === 'sparse browser' ? base.revision : confirmed.revision
+        expect(s.putSnapshotMerged(U, D, P, encodeSnapshotFixture(sparse.serialize()), marker).merged).toBe(true)
+    }
+    const after = s.reconstructDevicePage(U, D, P)
+    const attempted = RmDocument.parse(after.bytes)
+    // Replacing an explicit erase with an old live block must not revive it.
+    const marker = attempted.blocks.find(block => block.type === 'sceneTombstoneItem')!
+    expect(marker.itemId.part2).toBe(line.itemId.part2)
+    expect(attempted.authorTable().get(marker.itemId.part1)).toBe(TABLET_AUTHOR)
+    attempted.blocks[attempted.blocks.indexOf(marker)] = { ...line, itemId: marker.itemId }
+    expect(s.applyDevicePut(U, D, P, attempted.serialize(), after.revision).merged).toBe(true)
+    const final = s.reconstructDevicePage(U, D, P).bytes
+    expect(liveLineStarts(final)).toEqual(sparseBrowser ? [30] : [])
+    const decoded = RmDocument.parse(final)
+    const authored = decoded.blocks.filter(block => (
+        block.type === 'sceneTombstoneItem' || block.type === 'sceneLineItem'
+    ) && block.itemId.part2 === marker.itemId.part2
+        && decoded.authorTable().get(block.itemId.part1) === TABLET_AUTHOR)
+    expect(authored.map(block => block.type)).toEqual(['sceneTombstoneItem'])
+    if (sparseBrowser) expect(pageText(final)).toBe('browser text')
+})
+
+test.each(['leftId', 'itemId'])('a scene erase with an unresolved %s prevents replacing the checkpoint', field => {
+    const s = freshStore()
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const drawn = tabletDraw(blank, [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+    s.putSnapshot(U, D, P, encodeSnapshotFixture(drawn))
+    const base = s.reconstructDevicePage(U, D, P)
+    const erased = RmDocument.parse(drawn)
+    const line = erased.blocks.find(block => block.type === 'sceneLineItem')!
+    const { type: _type, line: _value, ...state } = line
+    erased.blocks[erased.blocks.indexOf(line)] = {
+        ...state, type: 'sceneTombstoneItem', deletedLength: 1, [field]: crdtId(250, 14),
+    }
+    s.applyDevicePut(U, D, P, erased.serialize(), base.revision)
+    const checkpoint = s.reconstructDevicePage(U, D, P)
+
+    expect(() => s.putSnapshotMerged(U, D, P, encodeSnapshotFixture(blank))).toThrow(SceneEraseAuthorConflict)
+    expect(s.reconstructDevicePage(U, D, P)).toEqual(checkpoint)
+})
+
+test('a native retry cannot append a live copy beside a recorded erase after browser ink', () => {
+    const s = freshStore()
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const drawn = tabletDraw(blank, [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+    s.putPage(U, D, P, '', drawn, 'rmsyncd')
+    expect(s.seedSnapshotFromBlob(U, D, P)).toBe(true)
+    const base = s.reconstructDevicePage(U, D, P)
+    const web = tabletDraw(base.bytes, [{ x: 30, y: 10 }, { x: 32, y: 90 }], WEB_AUTHOR)
+    s.putSnapshotMerged(U, D, P, encodeSnapshotFixture(web), base.revision)
+
+    const erased = RmDocument.parse(base.bytes)
+    const line = erased.blocks.find(block => block.type === 'sceneLineItem')!
+    const { type: _type, line: _value, ...state } = line
+    erased.blocks[erased.blocks.indexOf(line)] = { ...state, type: 'sceneTombstoneItem', deletedLength: 1 }
+    expect(s.applyDevicePut(U, D, P, erased.serialize(), base.revision).merged).toBe(true)
+
+    const head = s.reconstructDevicePage(U, D, P)
+    const attempted = RmDocument.parse(head.bytes)
+    const sameStroke = (block: (typeof attempted.blocks)[number]) => block.type === 'sceneLineItem'
+        && block.itemId.part1 === line.itemId.part1 && block.itemId.part2 === line.itemId.part2
+    expect(attempted.blocks.find(sameStroke)).toMatchObject({ deletedLength: 1, line: null })
+    attempted.blocks.push(line)
+    expect(s.applyDevicePut(U, D, P, attempted.serialize(), head.revision)).toMatchObject({
+        changed: false, merged: true, revision: head.revision,
+    })
+    const final = s.reconstructDevicePage(U, D, P)
+    expect(liveLineStarts(final.bytes)).toEqual([30])
+    expect(RmDocument.parse(final.bytes).blocks.filter(sameStroke)).toHaveLength(1)
+    expect(final).toEqual(head)
+})
+
+test.each(['native first', 'browser first', 'undo only'])('snapshot sync preserves tablet undo (%s)', async order => {
+    process.env.CLOUD_DEV_USER = '1'
+    const relay = startCloud({ port: 0 })
+    const client = new HttpTransport({ baseUrl: `http://localhost:${relay.port}`, getAuthToken: () => `dev:${U}` })
+    try {
+        const drawn = tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+        relay.store.putPage(U, D, P, '', drawn, 'rmsyncd')
+        expect(relay.store.seedSnapshotFromBlob(U, D, P)).toBe(true)
+        const initial = relay.store.reconstructDevicePage(U, D, P)
+        const web = order === 'undo only' ? initial.bytes : tabletDraw(
+            initial.bytes, [{ x: 30, y: 10 }, { x: 32, y: 90 }], WEB_AUTHOR,
+        )
+        const undo = () => client.putPage(D, P, initial.revision, tabletUndoFirstStroke(initial.bytes), 'rmsyncd')
+        const publish = () => client.putSnapshot(D, P, encodeSnapshotFixture(web), initial.revision)
+
+        if (order === 'browser first') {
+            expect((await publish()).merged).toBe(false)
+            await undo()
+        } else {
+            await undo()
+            expect((await publish()).merged).toBe(true)
+        }
+        const current = await client.getPage(D, P)
+        const expected = order === 'undo only' ? [] : [30]
+        expect(liveLineStarts(current!.bytes)).toEqual(expected)
+
+        // Repeating the stale browser publication must stay converged.
+        expect((await publish()).merged).toBe(true)
+        const converged = (await client.getPage(D, P))!
+        expect(liveLineStarts(converged.bytes)).toEqual(expected)
+        const redo = RmDocument.parse(converged.bytes)
+        const original = RmDocument.parse(initial.bytes).blocks.find(block => block.type === 'sceneLineItem')!
+        // A native redo can reuse the removed item's exact ID at the new base.
+        expect(redo.blocks.filter(block => block.type === 'sceneLineItem')).toHaveLength(expected.length)
+        redo.blocks.push(original)
+        await client.putPage(D, P, converged.revision, redo.serialize(), 'rmsyncd')
+        expect(liveLineStarts((await client.getPage(D, P))!.bytes)).toEqual([10, ...expected])
+    } finally {
+        client.close()
+        relay.stop()
+    }
+})
+
+test('browser absence still keeps ink from the confirmed base and current relay', () => {
+    const s = freshStore()
+    const drawn = tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+    s.putPage(U, D, P, '', drawn, 'rmsyncd')
+    expect(s.seedSnapshotFromBlob(U, D, P)).toBe(true)
+    const base = s.reconstructDevicePage(U, D, P)
+    const native = tabletDraw(base.bytes, [{ x: 30, y: 10 }, { x: 32, y: 90 }])
+    s.applyDevicePut(U, D, P, native, base.revision)
+    const sparse = tabletDraw(tabletUndoFirstStroke(base.bytes), [{ x: 50, y: 10 }, { x: 52, y: 90 }], WEB_AUTHOR)
+    const result = s.putSnapshotMerged(U, D, P, encodeSnapshotFixture(sparse), base.revision)
+    expect(result.merged).toBe(true)
+    expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([10, 30, 50])
+})
+
+test('a concurrent physical undo leaves explicit native erasure in the checkpoint', () => {
+    const s = freshStore()
+    const drawn = tabletDraw(
+        tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), [{ x: 10, y: 10 }, { x: 12, y: 90 }]),
+        [{ x: 20, y: 10 }, { x: 22, y: 90 }],
+    )
+    s.putPage(U, D, P, '', drawn, 'rmsyncd')
+    expect(s.seedSnapshotFromBlob(U, D, P)).toBe(true)
+    const base = s.reconstructDevicePage(U, D, P)
+    const local = RmDocument.parse(tabletUndoFirstStroke(base.bytes))
+    const erased = local.blocks.find(block => block.type === 'sceneLineItem')!
+    expect(local.tombstone(erased.itemId)).toBe(true)
+    const web = tabletDraw(base.bytes, [{ x: 30, y: 10 }, { x: 32, y: 90 }], WEB_AUTHOR)
+    s.putSnapshotMerged(U, D, P, encodeSnapshotFixture(web), base.revision)
+    expect(s.applyDevicePut(U, D, P, local.serialize(), base.revision).merged).toBe(true)
+
+    const merged = s.reconstructDevicePage(U, D, P)
+    expect(liveLineStarts(merged.bytes)).toEqual([30])
+    const dead = RmDocument.parse(merged.bytes).blocks
+        .filter(block => block.type === 'sceneLineItem' && block.deletedLength > 0)
+        .map(block => block.itemId)
+    expect(dead).toEqual([erased.itemId])
+})
+
+test.each(['absent', 'malformed', 'future', 'foreign checkpoint', 'pruned'])(
+    '%s browser base retains legacy snapshot union', marker => {
+        const s = freshStore()
+        const drawn = tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+        s.putPage(U, D, P, '', drawn, 'rmsyncd')
+        expect(s.seedSnapshotFromBlob(U, D, P)).toBe(true)
+        const base = s.reconstructDevicePage(U, D, P)
+        s.applyDevicePut(U, D, P, tabletUndoFirstStroke(base.bytes), base.revision)
+        expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([])
+        const foreign = s.putSnapshot(U, D, 'other-page', encodeSnapshotFixture(drawn))
+        if (marker === 'pruned') {
+            const filler = encodeOp({ op: 'delete-object', id: 'shape:unused', version: { ts: 1, actor: 'web' } })
+            s.appendOps(U, D, P, [filler], 'web')
+            expect(s.compact(U, D, P, { keepAll: false, keepRecentOps: 0 }).opsTruncated).toBeGreaterThan(0)
+        }
+        const supplied = {
+            absent: undefined,
+            malformed: 'ops:oops',
+            future: base.revision.replace(/^ops:\d+/, 'ops:9007199254740991'),
+            'foreign checkpoint': `ops:0+${foreign}`,
+            pruned: base.revision,
+        }[marker]
+        const snapshot = encodeSnapshotFixture(base.bytes)
+        if (supplied === undefined) s.putSnapshotMerged(U, D, P, snapshot)
+        else s.putSnapshotMerged(U, D, P, snapshot, supplied)
+        expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([10])
+    },
+)
+
 test('native and overlay replay reach operations beyond the poll limit when compaction fails', () => {
     const store = freshStore()
     const doc = RmDocument.empty(WEB_AUTHOR)
@@ -1458,6 +1748,38 @@ test.each(['browser', 'tablet'] as const)('an ambiguous %s text author cannot re
         expect(store.getSnapshotBytes(U, D, P, seq)).toEqual(prior)
         expect(store.reconstructDevicePage(U, D, P)).toEqual(head)
         expect(store.changesSince(U, 0)).toEqual(changes)
+    } finally {
+        relay.stop()
+    }
+})
+
+test('a conflicting native text value leaves the relay page available for older tablets', async () => {
+    const relay = startCloud({ port: 0 })
+    const store = relay.store
+    const accepted = RmDocument.empty(TABLET_AUTHOR)
+    createRootText(accepted)
+    insertText(accepted, null, 'A', { authorUuid: TABLET_AUTHOR })
+    const incoming = RmDocument.parse(accepted.serialize())
+    const value = new TaggedBlockWriter()
+    value.data.writeVaruint(5)
+    value.data.writeBool(true)
+    value.data.writeBytes(new TextEncoder().encode('Alpha'))
+    value.writeInt(3, 7)
+    Object.assign(accepted.rootTextBlock!.textItems[0]!, {
+        value: 'Alpha', valueWire: { decoded: 'Alpha', bytes: value.getBytes() },
+    })
+    store.putSnapshot(U, D, P, encodeSnapshotFixture(accepted.serialize()))
+    const head = store.reconstructDevicePage(U, D, P)
+    const token = store.mintDeviceToken(U, 'test tablet')
+    try {
+        const reply = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/rm`, {
+            method: 'PUT',
+            headers: { 'x-device-token': token, 'x-base-revision': 'ops:0' },
+            body: incoming.serialize() as unknown as BodyInit,
+        })
+        expect(reply.status).toBe(422)
+        expect(await reply.json()).toEqual({ error: 'unsupported-native-text-value' })
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(head)
     } finally {
         relay.stop()
     }

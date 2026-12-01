@@ -20,7 +20,8 @@
 import {
     BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, isEndMarker, mergeRootTextInto,
     rootTextUnresolvedMergeSlots, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
-    type SceneImageInfoBlock, type SceneImageItemBlock, type SceneLineItemBlock, type TreeNodeBlock,
+    type SceneImageInfoBlock, type SceneImageItemBlock, type SceneLineItemBlock,
+    type SceneTombstoneItemBlock, type TreeNodeBlock,
 } from '@weft/rm-format'
 import {
     applyInkDeltas,
@@ -53,17 +54,64 @@ interface LineState {
     dead: boolean
 }
 
+function knownInkKey(id: CrdtId, authors: ReadonlyMap<number, string>): string | undefined {
+    if (id.part1 === 0) return `sys:${id.part2}`
+    const author = authors.get(id.part1)?.toLowerCase()
+    return author === undefined ? undefined : `${author}:${id.part2}`
+}
+
+/** A native erase may be stored as a scene tombstone instead of a dead line. */
+function isSceneErase(block: RmBlock): block is SceneTombstoneItemBlock {
+    // The codec uses the same discriminant for scene text with a wire-type override.
+    return block.type === 'sceneTombstoneItem' && block.deletedLength > 0 && !('__wireType' in block)
+}
+
+function sceneTombstones(doc: RmDocument, authors = doc.authorTable()): Map<string, SceneTombstoneItemBlock> {
+    const result = new Map<string, SceneTombstoneItemBlock>()
+    for (const block of doc.blocks) {
+        if (!isSceneErase(block)) continue
+        const key = knownInkKey(block.itemId, authors)
+        if (key !== undefined) result.set(key, block)
+    }
+    return result
+}
+
+function inkPlacement(
+    block: SceneLineItemBlock | SceneTombstoneItemBlock,
+    authors: ReadonlyMap<number, string>,
+): string | undefined {
+    const item = knownInkKey(block.itemId, authors)
+    const parent = knownInkKey(block.parentId, authors)
+    return item === undefined || parent === undefined ? undefined : `${parent}/${item}`
+}
+
+function inkErasePlacements(doc: RmDocument, includeSceneErasures = false): Set<string> {
+    const authors = doc.authorTable()
+    const erased = new Set<string>()
+    for (const block of doc.blocks) {
+        if (!(block.type === 'sceneLineItem' && block.deletedLength > 0 && block.line === null)
+            && !(includeSceneErasures && isSceneErase(block))) continue
+        const key = inkPlacement(block, authors)
+        if (key !== undefined) erased.add(key)
+    }
+    return erased
+}
+
+function isLiveLine(block: RmBlock): block is SceneLineItemBlock {
+    return block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line !== null
+}
+
 /** Index a doc's scene LINE items by portable id key. */
-function lineItems(doc: RmDocument): Map<string, LineState> {
+function lineItems(doc: RmDocument, erased = sceneTombstones(doc)): Map<string, LineState> {
+    const authors = doc.authorTable()
     const out = new Map<string, LineState>()
-    for (const b of doc.blocks) {
-        if (b.type !== 'sceneLineItem') continue
-        const block = b as SceneLineItemBlock
-        const ref = idToOpRef(doc, block.itemId)
-        out.set(`${ref.author ?? 'sys'}:${ref.clock}`, {
-            block,
-            dead: block.deletedLength > 0,
-        })
+    for (const block of doc.blocks) {
+        if (block.type !== 'sceneLineItem') continue
+        const ref = idToOpRef(doc, block.itemId, authors)
+        const key = `${ref.author ?? 'sys'}:${ref.clock}`
+        const known = knownInkKey(block.itemId, authors)
+        const dead = block.deletedLength > 0 || (known !== undefined && erased.has(known))
+        if (dead || !out.get(key)?.dead) out.set(key, { block, dead })
     }
     return out
 }
@@ -183,10 +231,13 @@ export function diffToOps(prevRm: Uint8Array | null, nextRm: Uint8Array): DiffRe
 }
 
 function diffDocuments(prevDoc: RmDocument | null, nextDoc: RmDocument): DiffResult {
-    const prev = prevDoc ? lineItems(prevDoc) : new Map<string, LineState>()
-    const next = lineItems(nextDoc)
+    const prevErased = prevDoc ? sceneTombstones(prevDoc) : new Map<string, SceneTombstoneItemBlock>()
+    const nextErased = sceneTombstones(nextDoc)
+    const prev = prevDoc ? lineItems(prevDoc, prevErased) : new Map<string, LineState>()
+    const next = lineItems(nextDoc, nextErased)
     const ops: Op[] = []
     for (const [key, state] of next) {
+        if (prevErased.has(key)) continue
         const before = prev.get(key)
         if (!before) {
             // brand-new item. If it arrived already-dead (drawn+erased between
@@ -211,11 +262,18 @@ function diffDocuments(prevDoc: RmDocument | null, nextDoc: RmDocument): DiffRes
             ops.push({ op: 'tombstone', id: idToOpRef(nextDoc, state.block.itemId) })
         }
     }
+    for (const [key, block] of nextErased) {
+        if (!next.has(key) && prev.has(key) && !prev.get(key)!.dead) {
+            ops.push({ op: 'tombstone', id: idToOpRef(nextDoc, block.itemId) })
+        }
+    }
     // Anything the LINE diff can't represent must flag incompleteness so
     // the caller snapshots instead of dropping it: new glyph/image items,
     // AND any change to the root text / scene-tree structure / anchors.
     const prevUnsupported = prevDoc ? unsupportedKeys(prevDoc) : new Set<string>()
-    let complete = true
+    // Ink ops can erase a known line. Preserve a new standalone erase block
+    // in a checkpoint when the previous state had no such line or marker.
+    let complete = [...nextErased.keys()].every(key => prev.has(key) || prevErased.has(key))
     for (const key of unsupportedKeys(nextDoc)) {
         if (!prevUnsupported.has(key)) {
             complete = false
@@ -264,13 +322,14 @@ export function deviceRemovedTombstones(
     const cloudDoc = RmDocument.parse(cloudRm)
     const deviceDoc = RmDocument.parse(deviceRm)
     const cloud = lineItems(cloudDoc)
-    const device = lineItems(deviceDoc)
+    const erased = sceneTombstones(deviceDoc)
+    const device = lineItems(deviceDoc, erased)
     if (causalBaseRm) {
         // keys lowercased throughout this branch: base, cloud and device files
         // may register the same author uuid with different casing in their
         // author tables, and a case mismatch here would fabricate a tombstone
         const liveAtBase = liveLineKeys(causalBaseRm)
-        const onDevice = new Set([...device.keys()].map((k) => k.toLowerCase()))
+        const onDevice = new Set([...device.keys(), ...sceneTombstones(deviceDoc).keys()])
         const out: TombstoneOp[] = []
         for (const [key, state] of cloud) {
             if (state.dead || !state.block.line || onDevice.has(key.toLowerCase())) continue
@@ -283,7 +342,7 @@ export function deviceRemovedTombstones(
     const seen = deviceSeenClocks(deviceDoc)
     const out: TombstoneOp[] = []
     for (const [key, state] of cloud) {
-        if (state.dead || !state.block.line || device.has(key)) continue
+        if (state.dead || !state.block.line || device.has(key) || erased.has(key)) continue
         const ref = idToOpRef(cloudDoc, state.block.itemId)
         const a = ref.author?.toLowerCase()
         if (!a) continue
@@ -319,17 +378,22 @@ function deviceSeenClocks(deviceDoc: RmDocument): Map<string, number> {
  *  - 'vector': legacy per-author max-clock heuristic (fallback when the base
  *    cannot be rebuilt); can falsely treat out-of-clock-order arrivals as
  *    deletions.
+ *  - {browserBaseRm}: browser omissions still mean "never seen", but the relay
+ *    can tell which ink it removed since the browser's confirmed checkpoint.
  */
-export type AbsencePolicy = 'never' | 'vector' | { baseRm: Uint8Array }
+export type AbsencePolicy = 'never' | 'vector' | { baseRm: Uint8Array } | { browserBaseRm: Uint8Array }
 
 /** Lowercased `${authorUuid}:${clock}` keys of LIVE line items — author
  *  tables may register the same uuid with different casing across files. */
 function liveLineKeys(rm: Uint8Array): Set<string> {
-    return new Set(
-        [...lineItems(RmDocument.parse(rm))]
-            .filter(([, s]) => !s.dead)
-            .map(([k]) => k.toLowerCase()),
-    )
+    const doc = RmDocument.parse(rm)
+    const authors = doc.authorTable()
+    const live = new Set<string>()
+    for (const { block, dead } of lineItems(doc).values()) {
+        const key = knownInkKey(block.itemId, authors)
+        if (!dead && key !== undefined) live.add(key)
+    }
+    return live
 }
 
 /** Compare decoded line values with portable author references across files. */
@@ -409,13 +473,28 @@ export function contentBeyond(pusherRm: Uint8Array, cloudRm: Uint8Array): boolea
     const back = diffDocuments(pusherDoc, cloudDoc)
     if (back.ops.length > 0 || !back.complete) return true
     const pusher = lineItems(pusherDoc)
-    const pusherDead = new Set(
-        [...pusher].filter(([, s]) => s.dead).map(([k]) => k.toLowerCase()),
-    )
+    const pusherDead = new Set([...sceneTombstones(pusherDoc).keys(), ...[...pusher]
+        .filter(([, state]) => state.dead).map(([key]) => key)])
     for (const [key, s] of lineItems(cloudDoc)) {
         if (!s.dead && s.block.line && pusherDead.has(key.toLowerCase())) return true
     }
-    return false
+    // Canonical line state hides a stale live copy carried beside its erase.
+    // A publisher needs the corrected snapshot when that raw copy is removed.
+    const erased = inkErasePlacements(cloudDoc, true)
+    if (!erased.size) return false
+    const cloudAuthors = cloudDoc.authorTable()
+    for (const block of cloudDoc.blocks) {
+        if (isLiveLine(block)) {
+            const key = inkPlacement(block, cloudAuthors)
+            if (key !== undefined) erased.delete(key)
+        }
+    }
+    const pusherAuthors = pusherDoc.authorTable()
+    return pusherDoc.blocks.some(block => {
+        if (!isLiveLine(block)) return false
+        const key = inkPlacement(block, pusherAuthors)
+        return key !== undefined && erased.has(key)
+    })
 }
 
 /**
@@ -448,19 +527,22 @@ export function deviceLinesReproduced(deviceRm: Uint8Array, reconRm: Uint8Array)
 }
 
 /**
- * Gate the EXPLICIT tombstones a device diff produced by the causal base: a
- * dead item in the device file whose id was already dead (or absent) at the
- * device's base is OLD NEWS it merely carried through — not a new deletion.
- * Emitting it anyway would re-kill an item a later event (a web restore)
- * resurrected. Items live at the base were observed-live and killed on the
- * device: those deletions are real and pass through. No base: pass all
- * (legacy behavior).
+ * Keep only ink mutations since the tablet's confirmed base. An apparent
+ * add for ink already live at the base carries a stroke the relay removed.
+ * A lone tombstone already dead at the base must not undo a later restore.
+ * Without a verified base the original operations pass through.
  */
-export function gateTombstonesByBase(ops: Op[], causalBaseRm: Uint8Array | null): Op[] {
-    if (!causalBaseRm) return ops
+export function gateTabletInkByBase(
+    ops: Op[],
+    causalBaseRm: Uint8Array | null,
+): { ops: Op[]; rejectedAdd: boolean } {
+    if (!causalBaseRm) return { ops, rejectedAdd: false }
     const liveAtBase = liveLineKeys(causalBaseRm)
     const keyOf = (id: { author?: string | null; clock: number }) =>
         `${id.author?.toLowerCase() ?? 'sys'}:${id.clock}`
+    // An op with no author can also come from an unresolved author slot.
+    // Do not use that fallback ID to prove that an addition is an old stroke.
+    const carriedAdd = (id: AddItemOp['id']) => id.author !== null && liveAtBase.has(keyOf(id))
     // A brand-new-dead PAIR (add+tombstone, id unknown at base) passes
     // through whole: it is a new deletion of new content, and no web restore
     // can reference an id the cloud never saw. Dropping the pair as
@@ -473,10 +555,20 @@ export function gateTombstonesByBase(ops: Op[], causalBaseRm: Uint8Array | null)
     for (const o of ops) {
         if (o.op === 'add') paired.add(keyOf(o.id))
     }
-    return ops.filter((o) => {
-        if (o.op === 'tombstone') return liveAtBase.has(keyOf(o.id)) || paired.has(keyOf(o.id))
+    let rejectedAdd = false
+    const accepted = ops.filter((o) => {
+        if (o.op === 'add') {
+            if (!carriedAdd(o.id)) return true
+            rejectedAdd = true
+            return false
+        }
+        if (o.op === 'tombstone') {
+            const key = keyOf(o.id)
+            return paired.has(key) ? !carriedAdd(o.id) : liveAtBase.has(key)
+        }
         return true
     })
+    return { ops: accepted, rejectedAdd }
 }
 
 /** The native author number is only meaningful in its own file. */
@@ -887,12 +979,22 @@ export function mergeForSnapshot(
     if (!otherRm || (baseRm.length === otherRm.length && baseRm.every((byte, i) => byte === otherRm[i]))) return baseRm
     const baseDoc = RmDocument.parse(baseRm)
     const otherDoc = RmDocument.parse(otherRm)
-    const originalAuthors = typeof absence === 'object' && absence.baseRm !== otherRm &&
+    const tabletBase = typeof absence === 'object' && 'baseRm' in absence ? absence.baseRm : null
+    const originalAuthors = tabletBase && tabletBase !== otherRm &&
         otherDoc.blocks.some((block) => block.type === 'sceneImageItem' && block.image && !block.deletedLength)
         ? baseDoc.authorTable()
         : undefined
     const replayedLines = originalAuthors ? new Set<string>() : undefined
     rootTextUnresolvedMergeSlots(baseDoc, otherDoc)
+    const browserBase = typeof absence === 'object' && 'browserBaseRm' in absence ? absence.browserBaseRm : null
+    const ancestor = tabletBase ?? browserBase
+    const liveAtBase = ancestor && liveLineKeys(ancestor)
+    if (liveAtBase) {
+        if (tabletBase) keepRestoredInk(baseDoc, otherDoc, liveAtBase)
+        keepPhysicalInkRemovals(baseDoc, otherDoc, liveAtBase)
+    }
+    mergeSceneErasures(baseDoc, otherDoc)
+    removeDuplicateLiveInk(baseDoc, otherDoc)
     const { ops } = diffDocuments(baseDoc, otherDoc)
     if (ops.length > 0) {
         // The union re-adds strokes `otherRm` has that `baseRm` lacks, to protect
@@ -900,14 +1002,12 @@ export function mergeForSnapshot(
         // a stroke the publisher AUTHORED and then DELETED (xochitl's undo
         // removes the block outright) is also absent — re-adding it resurrects
         // a phantom. The AbsencePolicy decides.
-        const liveAtBase =
-            typeof absence === 'object' ? liveLineKeys(absence.baseRm) : null
         const seen = absence === 'vector' ? deviceSeenClocks(baseDoc) : null
         const inkOps = ops
             .filter((o): o is AddItemOp | TombstoneOp => o.op === 'add' || o.op === 'tombstone')
             .filter((o) => {
                 if (o.op === 'tombstone') return true // deletions always apply
-                if (absence === 'never') return true // absence = unseen: re-add
+                if (absence === 'never' || browserBase) return true
                 const a = o.id.author?.toLowerCase()
                 if (!a) return true // system author: keep
                 if (liveAtBase) return !liveAtBase.has(`${a}:${o.id.clock}`)
@@ -940,14 +1040,133 @@ export function mergeForSnapshot(
         }
     }
     mergeRootTextInto(baseDoc, otherDoc)
-    if (typeof absence === 'object') {
-        const ancestor = RmDocument.parse(absence.baseRm)
-        keepUnchangedLayerVisibility(baseDoc, otherDoc, ancestor)
+    if (tabletBase) {
+        const previous = RmDocument.parse(tabletBase)
+        keepUnchangedLayerVisibility(baseDoc, otherDoc, previous)
         if (originalAuthors && replayedLines) {
-            keepConcurrentImageAdditions(baseDoc, otherDoc, ancestor, originalAuthors, replayedLines)
+            keepConcurrentImageAdditions(baseDoc, otherDoc, previous, originalAuthors, replayedLines)
         }
     }
     return baseDoc.serialize()
+}
+
+/** A native undo removes the block entirely. Carry that physical removal
+ * forward so a subsequent native redo can restore the same item ID. */
+function keepPhysicalInkRemovals(publisher: RmDocument, relay: RmDocument, liveAtBase: ReadonlySet<string>): void {
+    const erased = sceneTombstones(relay)
+    const retained = new Set([...lineItems(relay, erased).keys(), ...erased.keys()])
+    const publisherAuthors = publisher.authorTable()
+    const removed = new Set<string>()
+    for (const { block, dead } of lineItems(publisher).values()) {
+        const key = knownInkKey(block.itemId, publisherAuthors)
+        if (!dead && key !== undefined && liveAtBase.has(key) && !retained.has(key)) removed.add(key)
+    }
+    removeLineBlocks(publisher, removed)
+}
+
+/** A tablet can carry an old erasure while writing another part of the page.
+ * Keep a concurrent restore when the tablet had already seen the item dead. */
+function keepRestoredInk(publisher: RmDocument, relay: RmDocument, liveAtBase: ReadonlySet<string>): void {
+    const erased = sceneTombstones(publisher)
+    const lines = lineItems(publisher, erased)
+    const authors = relay.authorTable()
+    const restored = new Set<string>()
+    for (const { block, dead } of lineItems(relay).values()) {
+        if (dead) continue
+        const key = knownInkKey(block.itemId, authors)
+        if (key !== undefined && !liveAtBase.has(key) && (erased.has(key) || lines.get(key)?.dead)) {
+            restored.add(key)
+        }
+    }
+    removeLineBlocks(publisher, restored, true)
+}
+
+export class SceneEraseAuthorConflict extends Error {}
+
+/** Preserve explicit native scene erases across snapshot merges. An omitted
+ * marker is not a restore, and its deleted ID cannot carry a live line too. */
+function mergeSceneErasures(publisher: RmDocument, relay: RmDocument): void {
+    const existing = sceneTombstones(publisher)
+    const authors = relay.authorTable()
+    const incoming = sceneTombstones(relay, authors)
+    if (relay.blocks.some(block => isSceneErase(block) && knownInkKey(block.itemId, authors) === undefined)) {
+        throw new SceneEraseAuthorConflict('Scene erase has an unknown item author')
+    }
+    if (!existing.size && !incoming.size) return
+    const localAuthors = publisher.authorTable()
+    const mapped = new Map<number, number>()
+    let reserved: Set<number> | undefined
+    const remap = (id: CrdtId) => {
+        if (id.part1 === 0) return id
+        let slot = mapped.get(id.part1)
+        if (slot === undefined) {
+            const uuid = authors.get(id.part1)
+            if (!uuid) throw new SceneEraseAuthorConflict('Scene erase references an unknown author')
+            try {
+                slot = publisher.resolveAuthor(uuid, reserved ??= reservedAuthorSlots(publisher, localAuthors))
+            } catch (cause) {
+                throw new SceneEraseAuthorConflict('Scene erase could not register its author', { cause })
+            }
+            mapped.set(id.part1, slot)
+        }
+        return crdtId(slot, id.part2)
+    }
+    for (const [key, block] of incoming) {
+        if (existing.has(key)) continue
+        if ((block.extraData.length || block.extraValueData.length)
+            && [...authors].some(([slot, uuid]) => localAuthors.get(slot)?.toLowerCase() !== uuid.toLowerCase())) {
+            throw new SceneEraseAuthorConflict('Cannot remap opaque scene erase data')
+        }
+        const erase = {
+            ...block, itemId: remap(block.itemId), parentId: remap(block.parentId),
+            leftId: remap(block.leftId), rightId: remap(block.rightId),
+        }
+        publisher.blocks.push(erase)
+        existing.set(key, erase)
+    }
+    removeLineBlocks(publisher, new Set(existing.keys()))
+}
+
+/** A valueless line in both replicas is durable erase evidence. Remove any
+ * appended live copy in that same placement, leaving physical undo absent. */
+function removeDuplicateLiveInk(publisher: RmDocument, relay: RmDocument): void {
+    const relayErases = inkErasePlacements(relay)
+    if (!relayErases.size) return
+    const duplicated = inkErasePlacements(publisher)
+    const authors = publisher.authorTable()
+    removeSelectedBlocks(publisher, block => {
+        if (!isLiveLine(block)) return false
+        const key = inkPlacement(block, authors)
+        return key !== undefined && relayErases.has(key) && duplicated.has(key)
+    })
+}
+
+/** Keep physical undo in a checkpoint after the op log recorded it as a
+ * tombstone. Other tombstones, including actual eraser strokes, stay intact. */
+export function removeInferredUndoTombstones(rm: Uint8Array, removals: readonly TombstoneOp[]): Uint8Array {
+    const inferred = new Set(removals.map(({ id }) => `${id.author?.toLowerCase() ?? 'sys'}:${id.clock}`))
+    const doc = RmDocument.parse(rm)
+    return removeLineBlocks(doc, inferred) ? doc.serialize() : rm
+}
+
+function removeLineBlocks(doc: RmDocument, remove: ReadonlySet<string>, includeErasures = false): boolean {
+    if (!remove.size) return false
+    const authors = doc.authorTable()
+    return removeSelectedBlocks(doc, block => {
+        if (block.type !== 'sceneLineItem' && !(includeErasures && isSceneErase(block))) return false
+        const key = knownInkKey(block.itemId, authors)
+        return key !== undefined && remove.has(key)
+    })
+}
+
+function removeSelectedBlocks(doc: RmDocument, remove: (block: RmBlock) => boolean): boolean {
+    let write = 0
+    for (const block of doc.blocks) {
+        if (!remove(block)) doc.blocks[write++] = block
+    }
+    if (write === doc.blocks.length) return false
+    doc.blocks.length = write
+    return true
 }
 
 /**
