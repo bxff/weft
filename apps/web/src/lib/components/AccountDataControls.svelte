@@ -1,7 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
     import { connection, watchRelayChange } from '$lib/settings'
-    import { guardedPageScope, hostedAccountRequest } from '$lib/auth'
+    import { guardedBearer, guardedPageScope, hostedAccountRequest } from '$lib/auth'
 
     let enabled = $state(false)
     let busy = $state(false)
@@ -27,17 +27,18 @@
         const owner = confirmationOwner
         const current = () => canDelete && guardedPageScope()?.key === owner
         try {
-            const auth = await hostedAccountRequest()
-            if (!auth || !current()) {
+            const scope = guardedPageScope()
+            const token = scope?.key === owner && scope.clerkAccount ? await guardedBearer(scope) : null
+            if (!scope || !token || !current()) {
                 deletionMessage = 'The account or server changed. Reopen the confirmation to try again.'
                 return
             }
-            const response = await fetch(auth.relay + '/api/account', {
-                method: 'DELETE',
-                headers: { authorization: 'Bearer ' + auth.token, 'content-type': 'application/json' },
+            const response = await fetch(scope.relay + '/api/account', {
+                method: 'DELETE', redirect: 'error',
+                headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
                 body: JSON.stringify({ confirm: phrase }),
             })
-            if (!auth.stillCurrent() || !current()) return
+            if (!current()) return
             if (response.status === 202) deletionMessage = 'Deletion is in progress. You can close this page.'
             else if (response.status === 204) deletionMessage = 'Your hosted account has been deleted.'
             else if (response.status === 403) deletionMessage = 'Sign out and sign in again before confirming deletion.'
