@@ -391,10 +391,10 @@ or at localhost. Remote plaintext browser sessions still upload photos
 through the original path. If Weft cannot confirm an image save, check the
 notebook before re-adding it. Do not clear browser site data while an image save is unresolved.
 
-Older browsers and tablets can still create or replace images saved through the
-legacy upload route. Once the relay accepts a guarded browser placement or
-conditional tablet upload for a filename, an updated tablet daemon is required
-to replace it. Older clients can still retry identical bytes.
+Older browsers and tablets can still create images, retry identical bytes and
+replace images first saved through the legacy route after this upgrade.
+Replacing an earlier stored image, a guarded browser placement or a conditional
+tablet upload requires an updated tablet daemon with the matching predecessor.
 
 ### Optional tablet recovery checkpoints
 

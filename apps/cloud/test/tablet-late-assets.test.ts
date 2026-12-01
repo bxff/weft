@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
+import { Database } from 'bun:sqlite'
 import { RmDocument, crdtId, lww, uuidToBytesLE } from '@weft/rm-format'
 import { startCloud } from '../src/server'
 
@@ -254,8 +255,8 @@ test('legacy uploads replace legacy images until a modern writer claims the file
     const cloud = startCloud({ port: 0, db: ':memory:' })
     const named = `http://127.0.0.1:${cloud.port}/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
     const account = 'legacy-tablet-assets'
-    const legacy = { 'x-device-token': cloud.store.mintDeviceToken(account, 'previous tablet') }
-    const modern = { 'x-device-token': cloud.store.mintDeviceToken(account, 'current tablet') }
+    const legacy = { 'x-device-token': cloud.store.mintDeviceToken(account, 'previous tablet'), connection: 'close' }
+    const modern = { 'x-device-token': cloud.store.mintDeviceToken(account, 'current tablet'), connection: 'close' }
     const put = (body: string) => fetch(named, { method: 'PUT', headers: legacy, body })
     try {
         const created = await put('first image')
@@ -288,5 +289,45 @@ test('legacy uploads replace legacy images until a modern writer claims the file
         expect(await (await fetch(named, { headers: modern })).text()).toBe('next image')
     } finally {
         cloud.stop()
+    }
+})
+
+test('upgrading an older relay preserves an existing image even without the write marker', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-asset-migration-'))
+    const db = join(root, 'relay.db')
+    const asset = `/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
+    const origin = () => `http://127.0.0.1:${relay.port}${asset}`
+    const request = (path: string, headers: Record<string, string>, body: string) =>
+        fetch(origin() + path, { method: 'PUT', headers: { ...headers, connection: 'close' }, body })
+    let relay = startCloud({ port: 0, db })
+    try {
+        const token = relay.store.mintDeviceToken('asset-migration', 'tablet')
+        const headers = { 'x-device-token': token }
+        const created = await request('/replace', { ...headers, 'if-none-match': '*' }, 'previously guarded')
+        const etag = created.headers.get('etag')!
+        expect(created.status).toBe(200)
+        await created.text()
+        relay.stop()
+
+        const previousSchema = new Database(db)
+        previousSchema.run('ALTER TABLE assets DROP COLUMN guarded_write')
+        previousSchema.close()
+        relay = startCloud({ port: 0, db })
+
+        const refused = await request('', headers, 'stale legacy bytes')
+        expect(refused.status).toBe(409)
+        await refused.text()
+        expect(await (await fetch(origin(), { headers })).text()).toBe('previously guarded')
+
+        const identical = await request('', headers, 'previously guarded')
+        expect(identical.status).toBe(200)
+        await identical.text()
+        const replacement = await request('/replace', { ...headers, 'if-match': etag }, 'updated safely')
+        expect(replacement.status).toBe(200)
+        await replacement.text()
+        expect(await (await fetch(origin(), { headers })).text()).toBe('updated safely')
+    } finally {
+        relay.stop()
+        rmSync(root, { force: true, recursive: true })
     }
 })

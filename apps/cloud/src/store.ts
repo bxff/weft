@@ -374,7 +374,7 @@ export class CloudStore {
             CREATE TABLE IF NOT EXISTS assets (
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
                 file TEXT NOT NULL, bytes BLOB NOT NULL, etag TEXT,
-                guarded_write INTEGER NOT NULL DEFAULT 0,
+                guarded_write INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (user_id, doc, page, file)
             );
             CREATE TABLE IF NOT EXISTS recovery_epochs (
@@ -622,7 +622,9 @@ export class CloudStore {
       this.db.run("ALTER TABLE assets ADD COLUMN etag TEXT");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('assets') WHERE name='guarded_write'").get()) {
-      this.db.run("ALTER TABLE assets ADD COLUMN guarded_write INTEGER NOT NULL DEFAULT 0");
+      // The old table did not record which route supplied a file. Preserve
+      // existing bytes unless a writer can prove the exact predecessor.
+      this.db.run("ALTER TABLE assets ADD COLUMN guarded_write INTEGER NOT NULL DEFAULT 1");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='sha256'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN sha256 TEXT");
