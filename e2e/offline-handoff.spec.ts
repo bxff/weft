@@ -12,6 +12,7 @@ const manifestUrl = '/_app/offline-notebook.json'
 const environment = '/_app/env.js'
 const worker = '/service-worker.js'
 const shell = '/app/shell/shell.html'
+const cleanShell = '/app/shell/shell'
 const note = `/app/${DOC}/${SHEET}`
 
 /** Two real browser asset generations from the production build. Reversioning
@@ -71,7 +72,11 @@ test('offline release handoff stages the next editor before retiring the visited
                 }
                 return respond('application/json', JSON.stringify({ version, assets, stableHashes }))
             }
-            if (path === note || path === shell) {
+            if (path === shell) {
+                response.writeHead(308, { Location: cleanShell })
+                return response.end()
+            }
+            if (path === note || path === cleanShell) {
                 return respond('text/html', builtShell.replaceAll(oldEntry, deployedEntry))
             }
             if (path === nextEntry || path === laterEntry) {
