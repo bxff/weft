@@ -61,3 +61,35 @@ test('a cached source underlay remains offline-readable only in its original acc
     await select(first)
     await expect(image).toHaveAttribute('src', original!)
 })
+
+test('an open tablet-only PDF renders its returned source on the same page', async ({ page, request, baseURL }) => {
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const user = 'pdf-reopen'
+    const headers = { authorization: 'Bearer dev:' + user }
+    const file = `/api/documents/${doc}/file`
+    const path = `/app/${doc}/${sheet}`
+    const catalog = await request.put('/api/documents', {
+        headers,
+        data: { documents: [{ id: doc, name: 'Tablet-only PDF', type: 'pdf',
+            parent: '', pages: [{ id: sheet, fileIndex: 0 }], lastModified: 1 }] },
+    })
+    expect(catalog.ok()).toBe(true)
+    await page.addInitScript(({ relay, user }) => {
+        localStorage.setItem('weft-server-url', relay)
+        localStorage.setItem('weft-clerk-pk', '')
+        localStorage.setItem('weft-dev-user', user)
+    }, { relay: baseURL!, user })
+    await page.goto(path)
+    await expect(page.getByRole('application', { name: 'tldraw' })).toBeVisible({ timeout: 30_000 })
+    const banner = page.getByTestId('cold-source-banner')
+    await expect(banner).toBeVisible()
+    const image = page.locator('img[src^="data:image/jpeg"]')
+    await expect(image).toHaveCount(0)
+    const uploaded = await request.put(file, {
+        headers: { ...headers, 'content-type': 'application/pdf' }, data: onePagePdf(),
+    })
+    expect(uploaded.ok()).toBe(true)
+    await expect(image).toHaveCount(1, { timeout: 18_000 })
+    await expect(banner).toHaveCount(0)
+    await expect(page).toHaveURL(new URL(path, baseURL!).href)
+})
