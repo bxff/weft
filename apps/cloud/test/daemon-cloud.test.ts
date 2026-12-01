@@ -936,7 +936,7 @@ itDaemon('tablet Duplicate preserves native bytes and recovers only the explicit
 
 itDaemon('an isolated native capture appends ink using the real one-shot daemon command', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-staged-capture-'))
-    const relay = startCloud({ port: 0, db: join(root, 'relay.db') })
+    const relay = startCloud({ experimentalNativeBranch: true, port: 0, db: join(root, 'relay.db') })
     const live = join(root, 'xochitl')
     const capture = join(root, 'capture')
     const user = 'staged-capture-test'
