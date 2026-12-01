@@ -118,6 +118,17 @@ test('settings: retry restores sync controls after the relay comes back', async 
     await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
 })
 
+test('settings: a missing exclusions list must be retried', async ({ page }) => {
+    await enterCloudMode(page, USER)
+    await page.route(relay.origin + '/api/sync-exclusions', route => route.fulfill({ json: { info: [] } }), { times: 1 })
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByRole('alert')).toBeVisible()
+    await expect(storage.getByRole('checkbox')).toHaveCount(0)
+    await storage.getByRole('button', { name: 'Retry' }).click()
+    await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
+})
+
 test('settings: unreachable sync reports do not block sync controls', async ({ page }) => {
     await enterCloudMode(page, USER)
     await page.route(relay.origin + '/api/telemetry/failures', route => route.abort())
@@ -202,10 +213,11 @@ test('settings: show actual PDF and EPUB availability separately from exclusion'
 test('settings: a failed sync toggle stays unchanged and can be retried', async ({ page }) => {
     await enterCloudMode(page, USER)
     const url = relay.origin + '/api/sync-exclusions'
-    let failure: 'server' | 'network' | null = 'server'
+    let failure: 'server' | 'network' | 'receipt' | null = 'server'
     await page.route(url, route => {
         if (route.request().method() !== 'PUT' || !failure) return route.continue()
         if (failure === 'network') return route.abort()
+        if (failure === 'receipt') return route.fulfill({ json: { ok: false } })
         return route.fulfill({ status: 500 })
     })
     await page.goto('/settings')
@@ -217,7 +229,7 @@ test('settings: a failed sync toggle stays unchanged and can be retried', async 
     }
     await expect(checkbox).toBeChecked()
 
-    for (const error of ['server', 'network'] as const) {
+    for (const error of ['server', 'network', 'receipt'] as const) {
         failure = error
         await checkbox.press('Space')
         await expect(storage.getByRole('alert')).toHaveText('Could not confirm the sync change. Try again.')

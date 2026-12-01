@@ -190,7 +190,8 @@
                 body: JSON.stringify({ docs: [...next] }),
                 signal: AbortSignal.any([context.controller.signal, AbortSignal.timeout(15_000)]),
             })
-            if (!r.ok) throw new Error('Save failed')
+            const receipt = r.ok ? (await r.json()) as { ok?: unknown } | null : null
+            if (receipt?.ok !== true) throw new Error('Save failed')
             if (syncContextCurrent(context)) excluded = next
         } catch {
             if (syncContextCurrent(context)) exclusionSaveFailed = true
@@ -267,6 +268,9 @@
                 type: d.type ?? 'notebook',
                 parent: d.parent ?? '',
             }))
+            if (!Array.isArray(exclusions.docs) || exclusions.docs.some(id => typeof id !== 'string')) {
+                throw new Error('Invalid sync exclusion list')
+            }
             const nextExcluded = new Set(exclusions.docs)
             allDocs = [...documents, ...remembered]
             excluded = nextExcluded
