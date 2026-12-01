@@ -28,6 +28,7 @@ import { basename, dirname, join, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
 import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
+import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import {
   reconstructRm,
   contentBeyond,
@@ -35,8 +36,12 @@ import {
   rekeyCloneCollisions,
   diffToOps,
   preserveSharedInkDeletes,
-  gateTombstonesByBase,
+  verifyRemovedInkIdentity,
+  InkIdentityConflict,
+  gateTabletInkByBase,
+  SceneEraseAuthorConflict,
   deviceRemovedTombstones,
+  removeInferredUndoTombstones,
   mergeForSnapshot,
   mergeOverlayDocuments,
   decodeSnapshot,
@@ -136,6 +141,14 @@ export class CheckpointUnavailableError extends Error {
     super("required checkpoint is unavailable", { cause });
   }
 }
+
+export class NativeBranchConflict extends Error {
+  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch") {
+    super(reason);
+  }
+}
+
+type NativeBranchProof = { head: string; baseSha256: string };
 
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
@@ -1384,6 +1397,75 @@ export class CloudStore {
     return reconstructRm(snapRm, ops, DEVICE_BRIDGE_AUTHOR);
   }
 
+  /** A reconstructable state isn't always a state ever published for this page. */
+  private hasPublishedNativeBase(user: string, doc: string, page: string, marker: string): boolean {
+    if (/^[0-9a-f]{64}$/.test(marker)) {
+      return this.getPage(user, doc, page)?.revision === marker;
+    }
+    const snapshot = /^ops:(\d+)\+(\d+)$/.exec(marker);
+    if (!snapshot) return false;
+    const opHead = Number(snapshot[1]);
+    const snapSeq = Number(snapshot[2]);
+    if (!Number.isSafeInteger(opHead) || !Number.isSafeInteger(snapSeq) || opHead + snapSeq <= 0) {
+      return false;
+    }
+    return this.db.query(
+      "SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=? AND op_seq=?",
+    ).get(user, doc, page, snapSeq, opHead) !== null
+      || this.db.query(
+        "SELECT 1 FROM changes WHERE user_id=? AND doc=? AND page=? AND revision=? LIMIT 1",
+      ).get(user, doc, page, marker) !== null;
+  }
+
+  applyNativeBranch(
+    user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
+    originClient: string, proof: NativeBranchProof, checkStorage: (before: number, after: number) => void,
+  ): { revision: string; changed: boolean; merged: boolean } {
+    return this.publishPage(user, doc, page, () => {
+      if (!this.isOpModePage(user, doc, page)) {
+        throw new NativeBranchConflict("native-base-unproven");
+      }
+      const current = this.reconstructDevicePage(user, doc, page);
+      if (proof.head !== current.revision) {
+        throw new NativeBranchConflict("native-head-changed");
+      }
+      const base = baseRevision === current.revision ? current.bytes
+        : this.hasPublishedNativeBase(user, doc, page, baseRevision)
+          ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
+      if (!base || sha256hex(base) !== proof.baseSha256) {
+        throw new NativeBranchConflict("native-base-unproven");
+      }
+      const head = RmDocument.parse(current.bytes);
+      // Appending ops reserializes the current checkpoint as well as the capture.
+      if (Buffer.compare(head.serialize(), current.bytes) !== 0) {
+        throw new NativeBranchConflict("unsupported-native-branch");
+      }
+      const staged = stagedInkAdditions(base, bytes, head);
+      if (!staged) {
+        throw new NativeBranchConflict("unsupported-native-branch");
+      }
+      const { operations, newInk } = staged;
+      if (operations.length) {
+        const usage = this.usageBytes(user, "created");
+        const stagedCount = this.stagedPageFiles!.length;
+        this.appendOps(user, doc, page, operations.map(encodeOp), DEVICE_BRIDGE_AUTHOR);
+        if (!preservesStagedInk(head, this.reconstructDevicePage(user, doc, page).bytes, operations, newInk)) {
+          throw new NativeBranchConflict("unsupported-native-branch");
+        }
+        if (this.stagedPageFiles!.length > stagedCount) {
+          this.pruneSupersededSnapshots(user, doc, page);
+        }
+        checkStorage(usage, this.usageBytes(user, "created"));
+        this.recordOpChange(user, doc, page, originClient);
+      }
+      return {
+        revision: this.deviceRevision(user, doc, page),
+        changed: operations.length > 0,
+        merged: Buffer.compare(current.bytes, base) !== 0,
+      };
+    });
+  }
+
   /**
    * Apply the daemon's PUT /rm (xochitl's merged file) to an op-mode page:
    * diff it against the reconstructed current state and append the deltas it
@@ -1469,6 +1551,14 @@ export class CloudStore {
       : baseRevision ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
     if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
+    if (causalBase && !currentNativeBase) {
+      try {
+        verifyRemovedInkIdentity(RmDocument.parse(causalBase), RmDocument.parse(prev), RmDocument.parse(bytes));
+      } catch (error) {
+        if (error instanceof InkIdentityConflict) throw new SharedTabletInkConflict();
+        throw error;
+      }
+    }
     const reconciled = requireExactBase && causalBase && !currentNativeBase
       ? preserveSharedInkDeletes(causalBase, prev, bytes) : bytes;
     if (!reconciled) throw new SharedTabletInkConflict();
@@ -1487,12 +1577,10 @@ export class CloudStore {
         `weft-cloud: re-keyed ${rekey.rekeyed} clone-colliding item(s) on ${doc}/${page}`,
       );
     }
-    // Explicit tombstones in the device file (eraser deletions keep the
-    // block with deletedLength>0) are gated by the causal base: one the
-    // device merely carried through from its own pull must not re-kill an
-    // item a later web restore resurrected.
+    // Carry-through ink from an older native base cannot undo a later
+    // removal or restoration.
     const { ops: rawOps, complete } = diffToOps(prev, bytes);
-    const ops = gateTombstonesByBase(rawOps, causalBase);
+    const { ops, rejectedAdd } = gateTabletInkByBase(rawOps, causalBase);
     // diffToOps can't represent a device UNDO (xochitl removes the block
     // outright, not as a tombstone), so a stroke deleted on the tablet lived
     // on in the cloud forever and the two NEVER converged (weft-cal23 ghost
@@ -1560,8 +1648,12 @@ export class CloudStore {
       // matches the relay and the snapshot merge leaves its meaning intact.
       after = currentNativeBase && Buffer.compare(RmDocument.parse(bytes).serialize(), merged) === 0
         ? bytes : merged;
+    } else if (removals.length > 0) {
+      // The log carries inferred undo for readers. Preserve its physical
+      // deletion in the checkpoint so the tablet can redo the same ID.
+      after = removeInferredUndoTombstones(replay, removals);
     }
-    const checkpointChanged = !faithful && Buffer.compare(replay, after) !== 0;
+    const checkpointChanged = after !== replay && Buffer.compare(replay, after) !== 0;
     if (checkpointChanged) {
       const head = this.latestOpSeq(user, doc, page);
       // Fold the current overlay through the same head pinned by the snapshot.
@@ -1589,7 +1681,7 @@ export class CloudStore {
     return {
       revision: this.deviceRevision(user, doc, page),
       changed,
-      merged: repairedStaleInk || rekey.rekeyed > 0 || contentBeyond(bytes, after),
+      merged: repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after),
     };
   }
 
@@ -1666,6 +1758,7 @@ export class CloudStore {
     doc: string,
     page: string,
     container: Uint8Array,
+    baseRevision = "",
   ): { seq: number; merged: boolean } {
     const hasBase =
       this.latestSnapshotRow(user, doc, page) !== null ||
@@ -1677,11 +1770,14 @@ export class CloudStore {
     try {
       // Validate the committed storage basis before attempting the optional
       // format merge: an opaque incoming container must not hide storage loss.
-      const prev = this.reconstructDevicePage(user, doc, page).bytes;
+      const { bytes: prev, revision } = this.reconstructDevicePage(user, doc, page);
       const snap = decodeSnapshot(container);
-      // web publishers keep explicit tombstones for every deletion, so an
-      // absent item can only mean "never seen" — always re-add ("never").
-      const mergedRm = mergeForSnapshot(snap.rm, prev, "never");
+      // A legacy publisher may omit the base. Without proof, use the
+      // original union behavior and rely on explicit tombstones.
+      const base = baseRevision.startsWith("ops:") && baseRevision !== revision
+        ? this.reconstructAtMarker(user, doc, page, baseRevision)
+        : null;
+      const mergedRm = mergeForSnapshot(snap.rm, prev, base ? { browserBaseRm: base } : "never");
       // The OVERLAY needs the same protection as the ink above. Taking the
       // publisher's overlay VERBATIM let a client that published a stale/empty
       // overlay (a transient document-replaced, an open before objects loaded)
@@ -1698,19 +1794,13 @@ export class CloudStore {
         snap.overlay,
       );
       bytes = encodeSnapshot(mergedRm, mergedOverlay);
-      // `merged`: did `prev` contribute content the publisher's bytes LACK
-      // (a concurrent tablet edit folded in)? The publisher must then pull
-      // this snapshot back or its replica silently misses the tablet edit —
-      // it recorded its own seq precisely so it never re-bootstraps from its
-      // own snapshots (the web mirror of the weft-cal15 class). Diffed
-      // SEMANTICALLY against the merge OUTPUT (which contains the incoming
-      // content by construction), so a publisher that was fully caught up
-      // reads merged=false and never churns.
-      // The merge already validated these bytes. Identical drawings cannot
-      // add visible content, so avoid decoding them again to prove that.
-      merged = Buffer.compare(snap.rm, mergedRm) !== 0 && contentBeyond(snap.rm, mergedRm);
+      // A publisher that got merged=false skips its own checkpoint on pull.
+      // Include physical removals as well as edits the relay added.
+      merged = Buffer.compare(snap.rm, mergedRm) !== 0
+        && (contentBeyond(snap.rm, mergedRm) || (base !== null && contentBeyond(mergedRm, snap.rm)));
     } catch (error) {
-      if (error instanceof RootTextAuthorConflict || error instanceof CheckpointUnavailableError) throw error;
+      if (error instanceof RootTextAuthorConflict || error instanceof SceneEraseAuthorConflict || error instanceof InkIdentityConflict
+          || error instanceof CheckpointUnavailableError) throw error;
       // the snapshot channel is contractually OPAQUE: anything we cannot
       // parse (tests, future formats) stores verbatim, exactly as before —
       // the merge is best-effort protection for real .rm containers

@@ -424,6 +424,15 @@ systemctl restart weft.service
 sleep 3
 systemctl is-active --quiet weft.service
 wget -q -O- http://127.0.0.1:9000/api/health
+# A loopback health response alone does not identify the editor's sync service.
+for attempt in 1 2 3 4 5; do
+    if ${ownsSyncName('weft')} 2>/dev/null; then break; fi
+    if [ "$attempt" = 5 ]; then
+        echo 'Weft did not claim the sync bus name. Check the weft.service journal.' >&2
+        exit 1
+    fi
+    sleep 1
+done
 xochitl_attempted=1
 systemctl restart xochitl
 `
