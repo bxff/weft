@@ -134,6 +134,12 @@ test('offline release handoff stages the next editor before retiring the visited
             return (await (await caches.open(name!)).keys()).length
         })).toBeGreaterThan(25)
         expect(await cacheVersions(page)).toEqual([manifest.version])
+        const partialVersion = await page.evaluate(async environment => {
+            const [current] = await caches.keys()
+            const abandoned = current! + '-aborted'
+            await (await caches.open(abandoned)).put(environment, new Response('incomplete'))
+            return abandoned.split(':').at(-1)!
+        }, environment)
 
         next = true
         await update(page)
@@ -142,7 +148,7 @@ test('offline release handoff stages the next editor before retiring the visited
             const registration = await navigator.serviceWorker.getRegistration()
             return !registration?.installing && !registration?.waiting
         })).toBe(true)
-        expect(await cacheVersions(page)).toEqual([manifest.version])
+        expect(await cacheVersions(page)).toEqual([manifest.version, partialVersion])
 
         // The still-active first worker must serve current online environment,
         // but keep the old environment paired with its cached offline HTML.
@@ -170,7 +176,7 @@ test('offline release handoff stages the next editor before retiring the visited
         await expect.poll(() => oldOffline.evaluate(async () =>
             (await navigator.serviceWorker.getRegistration())?.waiting?.state,
         )).toBe('installed')
-        expect(await cacheVersions(oldOffline)).toEqual([manifest.version, nextVersion])
+        expect(await cacheVersions(oldOffline)).toEqual([manifest.version, partialVersion, nextVersion])
         const stagedPaths = await oldOffline.evaluate(async () => {
             const name = (await caches.keys()).find(key => key.endsWith('-next'))!
             const cache = await caches.open(name)
