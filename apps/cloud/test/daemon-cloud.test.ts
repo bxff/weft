@@ -12,10 +12,11 @@
  * same push path deterministically.
  */
 
-import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
 import { startCloud, type CloudServer } from '../src/server'
 import { RmDocument, Pen, PenColor, crdtId } from '@weft/rm-format'
@@ -934,13 +935,29 @@ itDaemon('tablet Duplicate preserves native bytes and recovers only the explicit
     }
 }, 30_000)
 
-itDaemon('an isolated native capture appends ink using the real one-shot daemon command', async () => {
+itDaemon('the real staged native command recovers a lost receipt after restart and Undo', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-staged-capture-'))
-    const relay = startCloud({ experimentalNativeBranch: true, port: 0, db: join(root, 'relay.db') })
+    const db = join(root, 'relay.db')
+    let relay = startCloud({ experimentalNativeBranch: true, port: 0, db })
+    let originalReceipt: unknown
+    const proxy = Bun.serve({
+        port: 0, hostname: '127.0.0.1',
+        async fetch(request) {
+            const response = await fetch(`http://127.0.0.1:${relay.port}` + new URL(request.url).pathname, {
+                method: request.method, headers: request.headers, body: request.body,
+            })
+            if (!originalReceipt && request.url.endsWith('/native-branch') && response.ok) {
+                originalReceipt = await response.json()
+                return new Response(null, { status: 502 })
+            }
+            return response
+        },
+    })
     const live = join(root, 'xochitl')
     const capture = join(root, 'capture')
     const user = 'staged-capture-test'
-    const origin = `http://127.0.0.1:${relay.port}`
+    const origin = proxy.url.origin
+    const pageUrl = `${origin}/api/documents/${DOC}/pages/${PAGE}`
     const token = relay.store.mintDeviceToken(user, 'synthetic tablet')
     const hash = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
     const config = join(root, 'cloud.json')
@@ -988,22 +1005,120 @@ itDaemon('an isolated native capture appends ink using the real one-shot daemon 
         expect(relay.store.deviceRevision(user, DOC, PAGE)).toBe(head)
 
         writeFileSync(join(capture, 'branch.rm'), branch)
-        const accepted = await run()
-        expect(accepted.exit).toBe(0)
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('502') })
         const merged = relay.store.reconstructDevicePage(user, DOC, PAGE)
-        expect(JSON.parse(accepted.out)).toEqual({
+        expect(originalReceipt).toEqual({
             revision: merged.revision, merged: true, branchSha256: hash(branch),
         })
         const parsed = RmDocument.parse(merged.bytes)
         expect(parsed.layers().map(layer => layer.label)).toContain('Keep this relay layer')
         expect(parsed.blocks.filter(block => block.type === 'sceneLineItem' && block.deletedLength === 0)).toHaveLength(2)
-        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('412') })
-        expect(relay.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(merged)
+        // Reconstruct the exact pre-append shape from the editor for the
+        // physical Undo, then restart the relay on the same durable store.
+        const undo = await fetch(pageUrl + '/rm', {
+            method: 'PUT', headers: { 'x-device-token': token, 'x-base-revision': merged.revision },
+            body: Buffer.from(current.serialize()),
+        })
+        expect(undo.status, await undo.clone().text()).toBe(200)
+        relay.store.clearPageHistory(user, DOC, PAGE)
+        expect(relay.store.getSnapshotBytes(user, DOC, PAGE, Number(baseRevision.split('+')[1]))).toBeNull()
+        const undone = relay.store.reconstructDevicePage(user, DOC, PAGE)
+        expect(RmDocument.parse(undone.bytes).blocks.filter(block =>
+            block.type === 'sceneLineItem' && block.deletedLength === 0)).toHaveLength(1)
+        const changes = relay.store.changesSince(user, 0)
+        const usage = relay.store.usageBytes(user, 'created')
+        relay.stop()
+        relay = startCloud({ experimentalNativeBranch: true, port: 0, db })
+
+        const submit = (headers: Record<string, string>, bytes = branch) => fetch(pageUrl + '/native-branch', {
+            method: 'PUT', body: Buffer.from(bytes), headers: {
+                'x-device-token': token, 'x-base-revision': baseRevision,
+                'x-weft-native-base-sha256': hash(base), 'if-match': `"${head}"`, ...headers,
+            },
+        })
+        const sibling = relay.store.mintDeviceToken(user, 'synthetic sibling')
+        expect((await submit({ 'x-device-token': sibling })).status).toBe(412)
+        expect((await submit({ 'x-weft-native-base-sha256': hash(branch) })).status).toBe(412)
+        expect((await submit({ 'x-base-revision': head })).status).toBe(412)
+        expect((await submit({ 'if-match': `"${baseRevision}"` })).status).toBe(412)
+        expect((await submit({}, base)).status).toBe(412)
+
+        const inspection = new Database(db, { readonly: true })
+        try {
+            const snapshot = inspection.query<{ path: string }, [string, string, string]>(
+                'SELECT path FROM page_snapshots WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 1',
+            ).get(user, DOC, PAGE)!
+            const file = join(db + '-files', 'snapshots', basename(snapshot.path))
+            const checkpoint = readFileSync(file)
+            const corrupted = Buffer.from(checkpoint)
+            corrupted[corrupted.length - 1] ^= 1
+            const receipts = () => inspection.query('SELECT * FROM page_native_branch_receipts').all()
+            const stored = receipts()
+            expect(stored).toHaveLength(1)
+            for (const damage of [null, corrupted]) {
+                try {
+                    if (damage) writeFileSync(file, damage)
+                    else rmSync(file)
+                    const refused = await submit({})
+                    expect(refused.status).toBe(503)
+                    expect(await refused.json()).toEqual({
+                        error: 'required checkpoint is unavailable; try again after it is restored',
+                    })
+                    expect(receipts()).toEqual(stored)
+                } finally {
+                    writeFileSync(file, checkpoint)
+                }
+            }
+        } finally { inspection.close() }
+
+        const retry = await run()
+        expect(retry.exit, retry.err).toBe(0)
+        expect(JSON.parse(retry.out)).toEqual(originalReceipt)
+        expect(relay.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(undone)
+        expect(relay.store.changesSince(user, 0)).toEqual(changes)
+        expect(relay.store.usageBytes(user, 'created')).toBe(usage)
+
+        relay.store.setSyncExclusions(user, [DOC])
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('403') })
+        relay.store.setSyncExclusions(user, [])
+        const originalLink = relay.store.listDeviceTokens(user).find(link => link.token === token)!
+        const arrived = Promise.withResolvers<void>()
+        const authenticate = relay.store.userForDeviceToken.bind(relay.store)
+        const observed = spyOn(relay.store, 'userForDeviceToken').mockImplementation(credential => {
+            const owner = authenticate(credential)
+            if (credential === token && owner === user) arrived.resolve()
+            return owner
+        })
+        let stream!: ReadableStreamDefaultController<Uint8Array>
+        const abort = new AbortController()
+        const request = fetch(`http://127.0.0.1:${relay.port}/api/documents/${DOC}/pages/${PAGE}/native-branch`, {
+            method: 'PUT', signal: abort.signal,
+            body: new ReadableStream<Uint8Array>({ start(controller) { stream = controller } }),
+            headers: {
+                'x-device-token': token, 'x-base-revision': baseRevision,
+                'x-weft-native-base-sha256': hash(base), 'if-match': `"${head}"`,
+            },
+        })
+        try {
+            stream.enqueue(branch.subarray(0, 1))
+            await Promise.race([arrived.promise, request.then(() => { throw new Error('Request finished before the body') })])
+            expect(relay.store.revokeDeviceToken(user, originalLink.id)).toBe(token)
+            stream.enqueue(branch.subarray(1))
+            stream.close()
+            expect((await request).status).toBe(401)
+        } finally {
+            abort.abort()
+            await request.catch(() => {})
+            observed.mockRestore()
+        }
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('401') })
+        expect(relay.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(undone)
         expect(bytesEqual(readFileSync(liveFile), base)).toBe(true)
         expect(bytesEqual(readFileSync(join(capture, 'base.rm')), base)).toBe(true)
         expect(bytesEqual(readFileSync(join(capture, 'branch.rm')), branch)).toBe(true)
         expect(readFileSync(manifest, 'utf8')).toBe(data)
     } finally {
+        proxy.stop(true)
         relay.stop()
         rmSync(root, { force: true, recursive: true })
     }

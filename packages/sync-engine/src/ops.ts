@@ -35,6 +35,14 @@ export interface OpRef {
     clock: number
 }
 
+/** A persisted unmatched erase needs a portable, explicit author identity. */
+export function isExplicitInkRef(ref: unknown): ref is { author: string; clock: number } {
+    if (!ref || typeof ref !== 'object') return false
+    const { author, clock } = ref as Partial<OpRef>
+    return typeof author === 'string' && typeof clock === 'number' &&
+        isRetainedInkEraseKey(`${author.toLowerCase()}:${clock}`)
+}
+
 export const OP_END: OpRef = { author: null, clock: 0 }
 
 export interface LinePayload {
@@ -256,6 +264,16 @@ function findItem(doc: RmDocument, id: CrdtId): { itemId: CrdtId } | undefined {
     ) as { itemId: CrdtId } | undefined
 }
 
+export const MAX_RECENT_INK_ERASES = 1024
+const INK_AUTHOR_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+
+export function isRetainedInkEraseKey(value: unknown): value is string {
+    if (typeof value !== 'string') return false
+    const [uuid, clock, extra] = value.split(':')
+    return uuid !== undefined && INK_AUTHOR_UUID.test(uuid) && clock !== undefined &&
+        /^(0|[1-9][0-9]*)$/.test(clock) && Number.isSafeInteger(Number(clock)) && extra === undefined
+}
+
 /**
  * Applies ink deltas (line add / tombstone) into a doc with full any-order
  * convergence. Holding per-doc state handles the one case a stateless apply
@@ -278,15 +296,32 @@ function findItem(doc: RmDocument, id: CrdtId): { itemId: CrdtId } | undefined {
  * silently drop it.
  */
 export class InkDeltaApplier {
-    private pendingTombstones = new Set<string>()
+    private pendingTombstones = new Map<string, OpRef>()
+    private readonly verifiedCheckpointKeys?: ReadonlySet<string>
 
-    constructor(private readonly doc: RmDocument, private readonly recentErases?: Set<string>) {}
+    constructor(
+        private readonly doc: RmDocument,
+        private readonly recentErases?: Set<string>,
+        checkpointErases: readonly OpRef[] = [],
+    ) {
+        for (const ref of checkpointErases) {
+            if (isExplicitInkRef(ref)) this.pendingTombstones.set(this.explicitKey(ref), ref)
+        }
+        if (this.pendingTombstones.size) this.verifiedCheckpointKeys = new Set(this.pendingTombstones.keys())
+    }
+
+    private explicitKey(ref: { author: string; clock: number }): string {
+        return `${ref.author.toLowerCase()}:${ref.clock}`
+    }
+
+    private pendingKey(ref: OpRef, id: CrdtId): string {
+        return isExplicitInkRef(ref) ? this.explicitKey(ref) : crdtIdKey(id)
+    }
 
     private retainedKey(ref: OpRef): string | undefined {
         // An unresolved .rm author can be exposed as a system reference.
         // Only keep an explicit UUID with a unique mapping in this page.
-        if (!this.recentErases || typeof ref.author !== 'string' || !Number.isSafeInteger(ref.clock) || ref.clock < 0 ||
-            !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref.author)) return
+        if (!isExplicitInkRef(ref)) return
         const uuid = ref.author.toLowerCase()
         let matched = false
         for (const current of this.doc.authorTable().values()) {
@@ -294,19 +329,29 @@ export class InkDeltaApplier {
             if (matched) return
             matched = true
         }
-        return `${uuid}:${ref.clock}`
+        return this.explicitKey(ref)
+    }
+
+    unmatchedErases(): OpRef[] {
+        return [...this.pendingTombstones]
+            .filter(([key, ref]) => this.verifiedCheckpointKeys?.has(key) || this.retainedKey(ref) !== undefined)
+            .map(([, ref]) => ref)
     }
 
     apply(op: AddItemOp | TombstoneOp): void {
         if (op.op === 'tombstone') {
             const id = opRefToId(this.doc, op.id)
-            if (this.doc.tombstone(id)) return
-            this.pendingTombstones.add(crdtIdKey(id))
-            const key = this.retainedKey(op.id)
-            if (key && this.recentErases && !findItem(this.doc, id)) {
+            const pendingKey = this.pendingKey(op.id, id)
+            if (this.doc.tombstone(id) || findItem(this.doc, id)) {
+                this.pendingTombstones.delete(pendingKey)
+                return
+            }
+            this.pendingTombstones.set(pendingKey, op.id)
+            const key = this.recentErases && this.retainedKey(op.id)
+            if (key && this.recentErases) {
                 this.recentErases.delete(key)
                 this.recentErases.add(key)
-                if (this.recentErases.size > 1024) {
+                if (this.recentErases.size > MAX_RECENT_INK_ERASES) {
                     const oldest = this.recentErases.values().next().value
                     if (oldest !== undefined) this.recentErases.delete(oldest)
                 }
@@ -320,7 +365,7 @@ export class InkDeltaApplier {
         }
         const key = this.recentErases?.size ? this.retainedKey(op.id) : undefined
         const earlierErase = key ? this.recentErases?.delete(key) : false
-        const tombstoned = this.pendingTombstones.delete(crdtIdKey(itemId)) || earlierErase
+        const tombstoned = this.pendingTombstones.delete(this.pendingKey(op.id, itemId)) || earlierErase
         const block: SceneLineItemBlock = {
             type: 'sceneLineItem',
             version: { min: 0, current: 2 },

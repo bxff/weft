@@ -112,7 +112,8 @@ import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
-import { transport, clientId, authorUuid } from '../transport'
+import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
+import { guardedPageScope } from '../auth'
 import { apiBase } from '../settings'
 import { authHeaders, fetchBlobUrl } from '../authedAsset'
 import { idb } from '../idb'
@@ -818,6 +819,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     const [fatal, setFatal] = useState<string | null>(null)
     const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
+    const [draftDownloadFailed, setDraftDownloadFailed] = useState(false)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
     const [meta, setMeta] = useState<PageMeta | null>(null)
@@ -825,11 +827,16 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     // captured here so the session-swap effect can (re)bind to it.
     const [editor, setEditor] = useState<Editor | null>(null)
 
-    const { controller, relay } = useMemo(
+    const { controller, relay, closeScopedTransport } = useMemo(
         () => {
-            const sessionTransport = transport()
+            const guarded = import.meta.env.PUBLIC_GUARDED_SAVES === '1'
+            const scope = guarded ? guardedPageScope() : null
+            const scopedTransport = scope ? guardedPageTransport(scope) : null
+            const sessionTransport = scopedTransport?.transport ?? transport()
             const controller = new StudioController({
                 transport: sessionTransport,
+                ...(guarded ? { guardedScope: scope?.key ?? null } : {}),
+                ...(scopedTransport ? { revokeGuardedTransport: scopedTransport.revoke } : {}),
                 docId,
                 pageId,
                 clientId: clientId(),
@@ -855,13 +862,18 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                               ? 'saving locally…'
                               : s.state === 'pending'
                                 ? 'saving…'
-                                : s.state === 'offline'
-                                  ? 'offline'
-                                  : 'sync problem',
+                                : s.state === 'held'
+                                  ? 'changes held'
+                                  : s.state === 'offline'
+                                    ? 'offline'
+                                    : 'sync problem',
                     )
                 },
             })
-            return { controller, relay: sessionTransport.baseUrl }
+            return {
+                controller, relay: sessionTransport.baseUrl,
+                closeScopedTransport: scopedTransport?.revoke,
+            }
         },
         [docId, pageId],
     )
@@ -907,6 +919,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
         const prior = editor.getCurrentPageShapeIds()
         if (prior.size) editor.run(() => editor.deleteShapes([...prior]), { history: 'ignore' })
         setFatal(null)
+        setDraftDownloadFailed(false)
         setSyncDetail({ state: 'connecting', ops: 0, at: Date.now() })
         setGeo(null)
         setMeta(null)
@@ -971,8 +984,9 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 delete live.__weftController
             }
             controller.dispose()
+            closeScopedTransport?.()
         }
-    }, [controller, docId, editor, onController, pageId, relay])
+    }, [closeScopedTransport, controller, docId, editor, onController, pageId, relay])
 
     // Stable main-menu component identity (depends only on controller+pageId),
     // so the geo/meta-driven `components` rebuild below doesn't remount the
@@ -1248,24 +1262,45 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                 account…
                             </>
                         )}
+                        {syncDetail.state === 'held' && (
+                            <p>These changes are saved in this browser. The relay cannot confirm them.
+                                Later edits on this page also stay here until the earlier changes are confirmed.</p>
+                        )}
                         {syncDetail.state === 'offline' && (
                             <>
                                 You are offline. {syncDetail.ops > 0
-                                    ? `${syncDetail.ops} ${syncDetail.ops === 1 ? 'change is' : 'changes are'} stored safely in this browser and will upload the moment you are back.`
+                                    ? controller.hasGuardedOutbox
+                                        ? 'Your queued changes are saved in this browser and are waiting for confirmation from the relay.'
+                                        : `${syncDetail.ops} ${syncDetail.ops === 1 ? 'change is' : 'changes are'} stored safely in this browser and will upload the moment you are back.`
                                     : 'Edits keep working and are stored in this browser until you are back.'}
                             </>
                         )}
                         {syncDetail.state !== 'synced' &&
                             syncDetail.state !== 'pending' &&
                             syncDetail.state !== 'offline' &&
+                            syncDetail.state !== 'held' &&
                             syncDetail.state !== 'saving-locally' &&
                             syncDetail.state !== 'local-save-failed' &&
                             syncDetail.state !== 'text-save-failed' && (
                                 <>
                                     Syncing hit a problem: {syncDetail.detail ?? 'unknown'}.
-                                    Your edits stay in this browser; nothing is lost.
                                 </>
                             )}
+                        {controller.hasGuardedOutbox && (
+                            <p>
+                                <button type="button" onClick={() => {
+                                    setDraftDownloadFailed(false)
+                                    void controller.exportGuardedOutbox().then(bytes => {
+                                        if (bytes && controller.hasGuardedOutbox) {
+                                            downloadBytes(bytes, `${pageId}-queued-changes.json`, 'application/json')
+                                        } else if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
+                                    }, () => {
+                                        if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
+                                    })
+                                }}>Download queued changes</button>
+                                {draftDownloadFailed && <span role="alert"> The saved changes could not be read.</span>}
+                            </p>
+                        )}
                         {controller.hasUnreadableShapes && (
                             <p>
                                 This version of Weft can’t display some browser shapes.
