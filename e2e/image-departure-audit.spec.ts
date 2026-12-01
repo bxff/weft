@@ -64,6 +64,11 @@ for(const depart of ['stay','depart','failed']) test('native image '+depart,asyn
    // The photo and its target are already durable; leaving need not wait for the upload.
    await expect(page).toHaveURL(new RegExp(to+'$'))
    await expect.poll(() => original.evaluate((c:any)=>c.disposed)).toBe(true)
+   await page.waitForFunction(target => {
+    const controller = (window as any).__weftController
+    return controller?.session && `/app/${controller.opts.docId}/${controller.opts.pageId}` === target
+   }, to)
+   await expect(page.getByTestId('sync-status')).toHaveText('synced')
    await expect(page.locator('.tl-image')).toHaveCount(0)
   }
  } finally { release() }
