@@ -59,7 +59,7 @@ test('self-hosted install pairs without accepting the hosted terms', async ({ pa
 
 test('a signed-out self-hosted install returns to setup after password login', async ({ page }) => {
     const password = 'setup-test-password'
-    const relay = await startTestRelay({ env: { WEFT_PASSWORD: password, CLOUD_DEV_USER: '' } })
+    const relay = await startTestRelay({ WEFT_PASSWORD: password, CLOUD_DEV_USER: '' })
     try {
         await page.addInitScript((origin) => {
             localStorage.setItem('weft-clerk-pk', '')

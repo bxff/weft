@@ -1,7 +1,7 @@
 import type { LocalOp } from './apply-ops'
-import type { SnapshotIdentity } from './transport'
+import type { ImageSnapshotIdentity } from './transport'
 
-export type ImagePublication = Omit<SnapshotIdentity, 'canSend'> & { bytes: Uint8Array; intent?: ImageIntent }
+export type ImagePublication = Omit<ImageSnapshotIdentity, 'canSend'> & { bytes: Uint8Array; intent?: ImageIntent }
 
 export class ImagePublicationRefused extends Error {
     constructor(readonly reason: 'authority' | 'asset' | 'uncommitted' | 'admission' | 'unknown') {
@@ -26,7 +26,7 @@ export function decodeImagePublication(record: Uint8Array): ImagePublication {
     const size = new DataView(record.buffer, record.byteOffset, record.byteLength).getUint32(1)
     if (size > 2048 || size + 5 >= record.length) throw new Error('Invalid saved image publication')
     const meta = JSON.parse(new TextDecoder().decode(record.subarray(5, 5 + size)))
-    if (!/^[a-f0-9-]{36}$/.test(meta.id) || !/^[a-f0-9-]{36}$/.test(meta.authority) ||
+    if (!/^[a-f0-9-]{36}$/.test(meta.id) || !isImagePublicationAuthority(meta.authority) ||
         !Number.isSafeInteger(meta.base) || meta.base < 0 || !/^[a-f0-9]{64}$/.test(meta.assetHash)) throw new Error('Invalid saved image publication')
     const intent = meta.intent ? validateIntent(meta.intent) : undefined
     if (intent && (intent.assetUuid !== meta.id || intent.placementAuthority !== meta.authority ||
@@ -35,7 +35,15 @@ export function decodeImagePublication(record: Uint8Array): ImagePublication {
         ...(intent ? { intent } : {}), bytes: record.subarray(5 + size) }
 }
 
-export type ImageIntent = Extract<LocalOp, { type: 'insert-image' }>
+export type ImageIntent = Extract<LocalOp, { type: 'insert-image' }> & {
+    /** Relay authority observed when this image placement was staged. */
+    placementAuthority: string
+    placementAssetHash: string
+}
+
+export function isImagePublicationAuthority(value: unknown): value is string {
+    return typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value)
+}
 
 export function encodeImageIntent(image: ImageIntent): Uint8Array {
     const bytes = new TextEncoder().encode(JSON.stringify(image))
@@ -50,7 +58,7 @@ export function decodeImageIntent(record: Uint8Array): ImageIntent {
 
 function validateIntent(data: any): ImageIntent {
     if (data?.type !== 'insert-image' || !/^[a-f0-9-]{36}$/.test(data.assetUuid) ||
-        (data.placementAuthority !== '' && !/^[a-f0-9-]{36}$/.test(data.placementAuthority)) || !/^[a-f0-9]{64}$/.test(data.placementAssetHash) || !Array.isArray(data.vertices) ||
+        (data.placementAuthority !== '' && !isImagePublicationAuthority(data.placementAuthority)) || !/^[a-f0-9]{64}$/.test(data.placementAssetHash) || !Array.isArray(data.vertices) ||
         data.vertices.length !== 16 || !data.vertices.every(Number.isFinite) ||
         ![`${data.assetUuid}.png`, `${data.assetUuid}.jpg`].includes(data.filename)) {
         throw new Error('Invalid saved image placement')

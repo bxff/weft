@@ -17,6 +17,15 @@ for(const depart of ['stay','depart','failed']) test('native image '+depart,asyn
  })).ok()).toBe(true)
  const base='/api/documents/'+doc+'/pages/'+sheet
  const from=base.replace('/api/documents','/app').replace('/pages','')
+ const expectEmptyDestination = async () => {
+  await expect(page).toHaveURL(new RegExp(to+'$'))
+  await page.waitForFunction(target => {
+   const controller = (window as any).__weftController
+   return controller?.session && `/app/${controller.opts.docId}/${controller.opts.pageId}` === target
+  }, to)
+  await expect(page.getByTestId('sync-status')).toHaveText('synced')
+  await expect(page.locator('.tl-image')).toHaveCount(0)
+ }
  let commit!: (value:{status:number,url:string})=>void
  const uploaded=new Promise<{status:number,url:string}>(r=>commit=r)
  let release!:()=>void
@@ -62,14 +71,8 @@ for(const depart of ['stay','depart','failed']) test('native image '+depart,asyn
   if(depart!=='stay'){
    await page.evaluate(h=>{ const a=document.createElement('a'); a.href=h; document.body.appendChild(a); a.click() },to)
    // The photo and its target are already durable; leaving need not wait for the upload.
-   await expect(page).toHaveURL(new RegExp(to+'$'))
+   await expectEmptyDestination()
    await expect.poll(() => original.evaluate((c:any)=>c.disposed)).toBe(true)
-   await page.waitForFunction(target => {
-    const controller = (window as any).__weftController
-    return controller?.session && `/app/${controller.opts.docId}/${controller.opts.pageId}` === target
-   }, to)
-   await expect(page.getByTestId('sync-status')).toHaveText('synced')
-   await expect(page.locator('.tl-image')).toHaveCount(0)
   }
  } finally { release() }
  if(depart!=='stay') await page.goto(from)

@@ -20,7 +20,6 @@ import {
     type CrdtId,
     type Point,
     type Line,
-    type SceneImageItemBlock,
     type SceneLineItemBlock,
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
@@ -74,7 +73,7 @@ export type LocalOp =
           shapeId: string
           version: OpVersion
       }
-    | { type: 'remove-ink'; items: ItemRef[]; afterImageMove?: string; originalImageItem?: ItemRef }
+    | { type: 'remove-ink'; items: ItemRef[] }
     | {
           /** Native move: offset original samples for a translation, or use
            * baked points for a general transform. Both use native page units. */
@@ -90,9 +89,6 @@ export type LocalOp =
           type: 'insert-image'
           /** Canonical uuid string naming the asset. */
           assetUuid: string
-          /** Relay authority observed when the browser started this placement. */
-          placementAuthority?: string
-          placementAssetHash?: string
           /** e.g. `${assetUuid}.png` — must exist in the page asset dir. */
           filename: string
           /** 4 corners x (x, y, u, v), ink units. */
@@ -106,12 +102,6 @@ export type LocalOp =
            *  same; in-place value mutation of a CRDT item is not). */
           type: 'move-image'
           item: ItemRef
-          /** Local journal identity, stable when the replacement CRDT ref changes during replay. */
-          moveId?: string
-          /** Use the precise result of this earlier pending move as the source. */
-          afterImageMove?: string
-          /** Exact original item, for a reload whose local checkpoint predates the acknowledged move. */
-          originalImageItem?: ItemRef
           /** 4 corners x (x, y, u, v), ink units. */
           vertices: number[]
       }
@@ -153,15 +143,10 @@ export interface ApplyOptions {
  * convergence rather than trusting the op log alone. This keeps the op log free
  * of un-replayable entries (no partial image move = no orphaned tombstone).
  */
-interface ImageMoveResult {
-    target: ItemRef
-    original: ItemRef
-}
-
 export interface ApplyResult {
     deltas: Op[]
     complete: boolean
-    imageMoves?: Map<string, ImageMoveResult>
+    imageMoves?: Map<ImageMoveOp, ItemRef>
 }
 
 export function applyOps(
@@ -169,7 +154,6 @@ export function applyOps(
     overlay: OverlayDocument,
     ops: LocalOp[],
     opts: ApplyOptions,
-    imageMoves?: Map<string, ImageMoveResult>,
 ): ApplyResult {
     if (ops.length > 1) {
         const existing = new Set(overlay.shapes.map((shape) => shape.shapeId))
@@ -181,10 +165,10 @@ export function applyOps(
         const parent = freshShapes ? doc.defaultLayerId() : null
         if (parent) {
             return doc.withLineAppender(opts.authorUuid, (_append, appendBatch) =>
-                applyLocalOps(doc, overlay, ops, opts, imageMoves, (lines) => appendBatch(lines, parent)))
+                applyLocalOps(doc, overlay, ops, opts, (lines) => appendBatch(lines, parent)))
         }
     }
-    return applyLocalOps(doc, overlay, ops, opts, imageMoves)
+    return applyLocalOps(doc, overlay, ops, opts)
 }
 
 function applyLocalOps(
@@ -192,10 +176,10 @@ function applyLocalOps(
     overlay: OverlayDocument,
     ops: LocalOp[],
     opts: ApplyOptions,
-    imageMoves?: Map<string, ImageMoveResult>,
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
     const deltas: Op[] = []
+    let imageMoves: Map<ImageMoveOp, ItemRef> | undefined
     const upsert = (shape: OverlayShape, existing: OverlayShape | undefined) => {
         if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
         else overlay.shapes.push(shape)
@@ -512,23 +496,22 @@ function applyLocalOps(
             }
             case 'move-image': {
                 complete = false // tombstone+re-add of an image: not op-replayable yet
-                const predecessor = op.afterImageMove ? imageMoves?.get(op.afterImageMove) : undefined
-                if (op.afterImageMove && !predecessor) break
-                const block = resolveImagePlacement(doc, predecessor?.target ?? op.item, op.originalImageItem)
-                if (!block?.image) break
+                const resolver = new RefResolver(doc)
+                const authorUuid = op.item.authorUuid.toLowerCase()
+                const matches = doc.blocks.filter(block =>
+                    'itemId' in block && block.itemId?.part2 === op.item.clock &&
+                    resolver.toRef(block.itemId)?.authorUuid === authorUuid,
+                )
+                const [block] = matches
+                if (matches.length !== 1 || block?.type !== 'sceneImageItem' || block.deletedLength || !block.image) break
                 const image = block.image
                 doc.tombstone(block.itemId)
                 const moved = doc.appendImage(
                     { ...image, vertices: [...op.vertices] },
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
-                if (op.moveId) {
-                    imageMoves ??= new Map()
-                    imageMoves.set(op.moveId, {
-                        target: { authorUuid: opts.authorUuid, clock: moved.itemId.part2 },
-                        original: predecessor?.original ?? op.originalImageItem ?? op.item,
-                    })
-                }
+                imageMoves ??= new Map()
+                imageMoves.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
                 break
             }
             case 'edit-root-text': {
@@ -575,15 +558,6 @@ function applyLocalOps(
                 break
             }
             case 'remove-ink': {
-                if (op.afterImageMove || op.originalImageItem) {
-                    const target = op.afterImageMove ? imageMoves?.get(op.afterImageMove)?.target : op.items[0]
-                    const block = target && resolveImagePlacement(doc, target, op.originalImageItem)
-                    if (block) {
-                        doc.tombstone(block.itemId)
-                        deltas.push({ op: 'tombstone', id: idToOpRef(doc, block.itemId) })
-                    }
-                    break
-                }
                 const resolver = new RefResolver(doc)
                 for (const ref of op.items) {
                     const id = resolver.toId(ref)
@@ -644,21 +618,6 @@ function applyLocalOps(
         }
     }
     return { deltas, complete, ...(imageMoves && { imageMoves }) }
-}
-
-function resolveImagePlacement(doc: RmDocument, target: ItemRef, original?: ItemRef): SceneImageItemBlock | undefined {
-    const resolver = new RefResolver(doc)
-    const matching = (ref: ItemRef) => {
-        const author = ref.authorUuid.toLowerCase()
-        return doc.blocks.filter(block => 'itemId' in block && block.itemId?.part2 === ref.clock &&
-            resolver.toRef(block.itemId)?.authorUuid === author)
-    }
-    const current = matching(target)
-    // A reloaded cache may be older than the journal. An existing target
-    // tombstone or alias must still be respected.
-    const matches = current.length === 0 && original ? matching(original) : current
-    const [block] = matches
-    if (matches.length === 1 && block?.type === 'sceneImageItem' && !block.deletedLength && block.image) return block
 }
 
 export function hashStrokes(strokes: InkStroke[]): string {

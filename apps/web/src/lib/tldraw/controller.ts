@@ -6,7 +6,7 @@
 
 import { getAuthToken, hostedAccountRequest, libraryViewScope } from '../auth'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
-import { apiBase, connection } from '../settings'
+import { apiBase, connection, isManagedHosted } from '../settings'
 import {
     AssetRecordType,
     createShapeId,
@@ -94,7 +94,7 @@ import {
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { parse as parseFont, type Font } from 'opentype.js'
 import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, uuidv4 } from '../transport'
-import { fetchDataUrl } from '../authedAsset'
+import { fetchDataUrl, seedAssetBytes } from '../authedAsset'
 import { getPointsFromDrawSegments } from 'tldraw'
 import { decodeRmPointData } from '@weft/rm-ink'
 import { idb as storage } from '../idb'
@@ -212,6 +212,11 @@ export class StudioController {
     private imageRelay = ''
     private imageOwnerBinding?: Promise<void>
 
+    get interruptedImageRecovery(): 'enabled' | 'secure-connection-required' | 'disabled' {
+        if (isManagedHosted() && import.meta.env.PUBLIC_HOSTED_IMAGE_RECOVERY !== '1') return 'disabled'
+        return globalThis.crypto?.subtle && globalThis.navigator?.locks ? 'enabled' : 'secure-connection-required'
+    }
+
     private currentImageScope(): string | null {
         return !this.disposed && isCurrentTransport(this.opts.transport) && this.imageOwner === libraryCacheScope()
             ? this.imageOwner : null
@@ -315,7 +320,6 @@ export class StudioController {
     private browserOrderTies = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
     private browserOrderNeedsRefresh = false
     private pendingImageMoves = new Set<TLShapeId>()
-    private readonly stagedImageMoves = new Map<string, { moveId: string; key: string; vertices: number[] }>()
     private pendingDeletes = new Map<string, OpVersion>()
     private pendingShapeVersions = new Map<string, { stamp: OpVersion; revision?: string }>()
     private issuedShapeVersions = new Map<string, number>()
@@ -510,14 +514,16 @@ export class StudioController {
                 authorUuid: author,
                 // history timeline label; CRDT identity stays authorUuid
                 historyAuthor: 'web',
-                imagePublicationScope: () => this.currentImageScope(),
-                onHeldImages: (jobs, legacy) => {
-                    if (this.disposed) return
-                    const current = this.imageOwner === null || this.currentImageScope() !== null
-                    this.heldImageState = current ? { jobs, legacy } : { jobs: [], legacy: false }
-                    const state = this.heldImageState
-                    for (const listener of this.heldImageListeners) listener(state.jobs, state.legacy)
-                },
+                ...(this.interruptedImageRecovery === 'enabled' && {
+                    imagePublicationScope: () => this.currentImageScope(),
+                    onHeldImages: (jobs: HeldImage[], legacy: boolean) => {
+                        if (this.disposed) return
+                        const current = this.imageOwner === null || this.currentImageScope() !== null
+                        this.heldImageState = current ? { jobs, legacy } : { jobs: [], legacy: false }
+                        const state = this.heldImageState
+                        for (const listener of this.heldImageListeners) listener(state.jobs, state.legacy)
+                    },
+                }),
                 cachePrimary: primaryAtOpen,
                 adoptOrphanAuthor,
                 onPatch: (patch) => this.onPatches([patch]),
@@ -1041,7 +1047,6 @@ export class StudioController {
      *  creates new/changed shapes; at first open the editor is empty so this is
      *  a full create. */
     private reconcileToSessionState(): void {
-        this.refreshStagedImageBindings()
         const overlay = this.session.currentOverlay
         const unreadable = new Set(overlay.shapes.filter(s => !this.canRenderOverlayShape(s)).map(s => s.shapeId))
         const wantOverlay = new Set(overlay.shapes.filter(s => !unreadable.has(s.shapeId)).map(s => s.shapeId))
@@ -1957,9 +1962,7 @@ export class StudioController {
                 const [key] = entry
                 this.dropInkBinding(key)
                 const [authorUuid, clock] = splitKey(key)
-                const afterImageMove = this.pendingImagePredecessor(shapeId)
-                ops.push({ type: 'remove-ink', items: [{ authorUuid, clock }], ...(afterImageMove && { afterImageMove }) })
-                this.stagedImageMoves.delete(shapeId)
+                ops.push({ type: 'remove-ink', items: [{ authorUuid, clock }] })
             }
         }
         this.pendingDeletes.clear()
@@ -2638,10 +2641,8 @@ export class StudioController {
     }
 
     /**
-     * Dropped/pasted PNG/JPEG files become EMBEDDED images (E26): bytes go
-     * to the page's asset dir on the daemon, placement into the .rm. This
-     * replaces tldraw's default file handling for image files.
-     * The placement and original are staged together before an upload.
+     * Stage a dropped or pasted PNG/JPEG and its intended native placement
+     * together when the browser supports restart recovery.
      */
     private registerImageDrop(): void {
         type FilesContent = {
@@ -2664,8 +2665,9 @@ export class StudioController {
             const insert = async () => {
                 if (this.imageOwner === null) await this.bindImageOwner()
                 const scope = this.currentImageScope()
+                const ownerIsCurrent = () => !!scope && scope === this.currentImageScope()
                 const checkTarget = () => {
-                    if (!scope || scope !== this.currentImageScope()) throw new Error('The notebook account changed')
+                    if (!ownerIsCurrent()) throw new Error('The notebook account changed')
                     const layers = this.listLayers()
                     if (target ? !layers.some((layer) => layer.key === target.key) : layers.length !== 0) {
                         throw new Error('The original layer is no longer available')
@@ -2677,15 +2679,17 @@ export class StudioController {
                 const filename = `${assetUuid}.${ext}`
                 let width: number
                 let height: number
-                let placementAssetHash: string
+                let placementAssetHash: string | undefined
                 let bytes: Uint8Array
                 try {
                     if (this.imageOwner === null) throw new Error('Connect to verify the notebook account before saving a photo')
                     checkTarget()
                     const buffer = await file.arrayBuffer()
                     bytes = new Uint8Array(buffer)
-                    placementAssetHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buffer)),
-                        n => n.toString(16).padStart(2, '0')).join('')
+                    if (this.interruptedImageRecovery === 'enabled') {
+                        placementAssetHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buffer)),
+                            n => n.toString(16).padStart(2, '0')).join('')
+                    }
                     const bitmap = await createImageBitmap(file)
                     ;({ width, height } = bitmap)
                     bitmap.close()
@@ -2704,18 +2708,34 @@ export class StudioController {
                 const h = height * scale
                 const x0 = x / RM_SCALE - w / 2
                 const y0 = Math.max(0, y / RM_SCALE - h / 2)
+                const placement: Extract<LocalOp, { type: 'insert-image' }> = {
+                    type: 'insert-image',
+                    assetUuid,
+                    filename,
+                    ...(target ? { layer: target.ref } : {}),
+                    vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
+                }
                 try {
-                    await this.session.stageImagePlacement({
-                        type: 'insert-image',
-                        assetUuid,
-                        placementAuthority,
-                        placementAssetHash,
-                        filename,
-                        ...(target ? { layer: target.ref } : {}),
-                        vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
-                    }, bytes)
+                    if (placementAssetHash) {
+                        await this.session.stageImagePlacement({ ...placement, placementAuthority, placementAssetHash }, bytes)
+                    } else {
+                        // Keep the existing upload until the browser and relay can recover it.
+                        await this.opts.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
+                        await seedAssetBytes(
+                            `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`,
+                            bytes,
+                            scope,
+                        )
+                        checkTarget()
+                        await this.applyLocal([placement], () => {
+                            this.remote(() => this.renderInkItems(this.ownedItemKeys()))
+                        })
+                    }
                 } catch (error) {
-                    if (!this.disposed) this.opts.onStatus?.({ state: 'error', detail: String(error) })
+                    if (!this.disposed) this.opts.onStatus?.({
+                        state: 'error',
+                        detail: placementAssetHash ? String(error) : `Image was not inserted: ${String(error)}. Paste or drop it again to retry.`,
+                    })
                     throw error
                 }
             }
@@ -2753,63 +2773,31 @@ export class StudioController {
             [0, 1],
         ]
         const vertices = corners.flatMap((c, i) => [c.x, c.y, uv[i]![0]!, uv[i]![1]!])
-        const afterImageMove = this.pendingImagePredecessor(shapeId)
-        return {
-            type: 'move-image', moveId: uuidv4(), item: { authorUuid, clock }, vertices,
-            ...(afterImageMove && { afterImageMove }),
-        }
-    }
-
-    private pendingImagePredecessor(shapeId: string): string | undefined {
-        const pending = this.stagedImageMoves.get(shapeId)
-        if (pending && this.session.imageMoveTarget(pending.moveId) !== undefined) return pending.moveId
+        return { type: 'move-image', item: { authorUuid, clock }, vertices }
     }
 
     /** Keep the editor shape (and its Undo history) bound to the exact
-     * replacement, including when a pulled checkpoint changes its CRDT ref. */
+     * replacement minted for its move. One asset may have many placements. */
     private rebindMovedImages(moves: ReadonlyMap<string, ImageMoveOp>): void {
+        let needsRefresh = false
         for (const [shapeId, op] of moves) {
-            const key = this.stagedImageMoves.get(shapeId)?.key ?? itemRefKey(op.item)
-            if (op.moveId) this.stagedImageMoves.set(shapeId, { moveId: op.moveId, key, vertices: op.vertices })
-        }
-        if (this.refreshStagedImageBindings()) this.reconcileToSessionState()
-    }
-
-    private refreshStagedImageBindings(): boolean {
-        const remaps: { shapeId: TLShapeId; newKey: string; offset?: AnchorOffset; vertices: number[] }[] = []
-        const discarded: TLShapeId[] = []
-        for (const [id, staged] of this.stagedImageMoves) {
-            const shapeId = this.inkShapes.get(staged.key)
-            const target = this.session.imageMoveTarget(staged.moveId)
-            if (shapeId !== id || target === undefined) {
-                this.stagedImageMoves.delete(id)
+            const oldKey = itemRefKey(op.item)
+            const replacement = this.session.imageMoveTarget(op)
+            const newKey = replacement && itemRefKey(replacement)
+            const boundShape = this.inkShapes.get(oldKey)
+            if (!newKey || boundShape !== shapeId || this.inkShapes.has(newKey)) {
+                needsRefresh = true
                 continue
             }
-            const newKey = target && itemRefKey(target)
-            if (newKey === staged.key) continue
-            const offset = this.inkShapeOff.get(staged.key)
-            this.dropInkBinding(staged.key)
-            if (newKey) {
-                remaps.push({ shapeId, newKey, ...(offset && { offset }), vertices: staged.vertices })
-                staged.key = newKey
-            } else {
-                discarded.push(shapeId)
-                this.stagedImageMoves.delete(id)
-            }
+            const off = this.inkShapeOff.get(oldKey)
+            this.dropInkBinding(oldKey)
+            this.inkShapes.set(newKey, boundShape)
+            this.inkImageQuads.set(newKey, op.vertices)
+            if (off) this.inkShapeOff.set(newKey, off)
         }
-        // Release all old keys before installing any of the replacements.
-        for (const { shapeId, newKey, offset, vertices } of remaps) {
-            if (this.inkShapes.has(newKey)) {
-                discarded.push(shapeId)
-                this.stagedImageMoves.delete(shapeId)
-                continue
-            }
-            this.inkShapes.set(newKey, shapeId)
-            this.inkImageQuads.set(newKey, vertices)
-            if (offset) this.inkShapeOff.set(newKey, offset)
-        }
-        if (discarded.length) this.remote(() => this.hideUnreadableShapes(discarded))
-        return discarded.length > 0
+        // If the source disappeared, render the current document without
+        // borrowing a shape ID from some other placement of the same photo.
+        if (needsRefresh) this.reconcileToSessionState()
     }
 
     /** Bake user move/resize/rotate of tablet ink into the doc: one

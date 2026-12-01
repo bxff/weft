@@ -25,6 +25,7 @@
     let controller: StudioController | null = null
     let held = $state<HeldImage[]>([])
     let legacyHeld = $state(false)
+    let imageRecoveryNeedsSecureConnection = $state(false)
     let imageNotice = $state('')
     let imageAction = $state(false)
     let unwatchImages: (() => void) | undefined
@@ -54,6 +55,7 @@
         controller = next
         held = []
         legacyHeld = false
+        imageRecoveryNeedsSecureConnection = next?.interruptedImageRecovery === 'secure-connection-required'
         imageNotice = ''
         unwatchImages = next?.watchHeldImages((jobs, legacy) => { held = jobs; legacyHeld = legacy })
         // React can swap the persistent editor after SvelteKit has committed.
@@ -194,7 +196,11 @@
 
 <div bind:this={container} class="fixed inset-0"></div>
 
-{#if held.length || legacyHeld}
+{#if imageRecoveryNeedsSecureConnection}
+    <p class="fixed bottom-3 left-3 z-[500] max-w-72 border bg-white px-3 py-2 text-xs text-black" data-testid="image-connection-help">
+        To recover interrupted photo uploads, open Weft over HTTPS or at localhost.
+    </p>
+{:else if held.length || legacyHeld}
     <details class="fixed bottom-3 left-3 z-[500] max-w-72 border bg-white px-3 py-2 text-xs text-black" data-testid="held-images">
         <summary>{held.length ? `${held.length} image ${held.length === 1 ? 'save needs' : 'saves need'} attention` : 'Older image draft needs attention'}</summary>
         {#if legacyHeld}<p class="my-2">An older draft is still on this browser, but its account cannot be verified. It was not sent again.</p>{/if}
