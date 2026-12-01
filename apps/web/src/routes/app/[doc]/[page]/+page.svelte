@@ -127,6 +127,8 @@
     )
 </script>
 
+<div aria-hidden="true" class="wf-editor-surface pointer-events-none fixed inset-0"></div>
+
 <!-- top-center: tldraw owns top-left (toolbar) and top-right (style panel) -->
 <div
     inert={scopeChanged || guardedReloadRequired || (guarded && !guardedOwner)}
