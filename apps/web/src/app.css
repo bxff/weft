@@ -596,6 +596,22 @@
     display: none !important;
 }
 
+/* Keep the editor route and its opening states on the same light surface. */
+.wf-editor-surface {
+    background: hsl(210, 20%, 98%);
+}
+
+.wf-editor-opening {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    display: grid;
+    place-items: center;
+    margin: 0;
+    color: #475569;
+    font-size: 14px;
+}
+
 /* ===== tldraw chrome -> weft dark (#60) ==================================
    The app ships dark but the editor rendered stock-light tldraw. We do NOT
    flip tldraw's colorScheme to dark: shape colors are theme-remapped there
