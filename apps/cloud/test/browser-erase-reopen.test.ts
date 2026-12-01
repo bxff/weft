@@ -44,10 +44,10 @@ function proxyRelay(backend: () => string, rewrite?: (path: string, reply: Respo
     })
 }
 
-function fixture() {
+function fixture(guardedSaves = false) {
     const previousDevAuth = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
-    const relay = startCloud({ port: 0 })
+    const relay = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: guardedSaves ? crypto.randomUUID() : '' })
     const address = `http://127.0.0.1:${relay.port}`
     const storage = new MemoryStorage()
     const ink = fixtureInk()
@@ -79,7 +79,7 @@ function fixture() {
         Object.defineProperty(client, 'pageEventsConnection', { value: socket ? {} : undefined })
         session = await OfflineSession.open(storage, client, DOC, PAGE, {
             authorUuid: WEB_AUTHOR, clientId: 'test-editor', retryIntervalMs: 100_000,
-            eraseEvidenceScope: () => owner, onPatch() {},
+            guardedSaves, eraseEvidenceScope: () => owner, onPatch() {},
             ...(imageRecovery ? { imagePublicationScope: () => owner } : {}),
         })
         await session.reconcile()
@@ -118,8 +118,12 @@ function fixture() {
     return { relay, address, storage, ink, scope, open, append, rememberErase, stop }
 }
 
-test.each(['pending add', 'empty first read', 'photo recovery newly enabled'])('reopening before the socket retains the accepted erase (%s)', async timing => {
-    const f = fixture()
+test.each([
+    ['pending add', false], ['empty first read', false],
+    ['pending add', true], ['empty first read', true],
+    ['photo recovery newly enabled', false], ['photo recovery newly enabled', true],
+] as const)('reopening before the socket retains the accepted erase (%s, guarded=%s)', async (timing, guarded) => {
+    const f = fixture(guarded)
     try {
         await f.rememberErase()
         const beforeAdd = timing === 'pending add' ? undefined : await f.open({ imageRecovery: timing === 'photo recovery newly enabled' })
