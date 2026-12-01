@@ -43,22 +43,55 @@ fn restore_stock_for_old_unit() {
     }) {
         return;
     }
-    let systemctl = |args: &[&str]| {
+    restore_stock_and_stop_weft(|args| {
         std::process::Command::new("/usr/bin/systemctl")
             .args(args)
             .status()
-    };
-    if systemctl(&["is-active", "--quiet", "rm-sync.service"]).is_ok_and(|status| status.success())
-    {
-        return;
+            .is_ok_and(|status| status.success())
+    });
+}
+
+fn restore_stock_and_stop_weft(mut systemctl: impl FnMut(&[&str]) -> bool) {
+    if !systemctl(&["is-active", "--quiet", "rm-sync.service"]) {
+        for args in [
+            &["unmask", "rm-sync.service"][..],
+            &["unmask", "--runtime", "rm-sync.service"],
+            &["start", "--no-block", "rm-sync.service"],
+        ] {
+            if !systemctl(args) {
+                eprintln!("dbus: stock service recovery failed at {}", args.join(" "));
+            }
+        }
     }
-    for args in [
-        &["unmask", "rm-sync.service"][..],
-        &["unmask", "--runtime", "rm-sync.service"],
-        &["start", "--no-block", "rm-sync.service"],
-    ] {
-        if !systemctl(args).is_ok_and(|status| status.success()) {
-            eprintln!("dbus: stock service recovery failed at {}", args.join(" "));
+    // Queue this last. systemd can terminate this process as soon as it accepts
+    // the stop. An explicit stop also suppresses the old unit's Restart=always.
+    if !systemctl(&["stop", "--no-block", "weft.service"]) {
+        eprintln!("dbus: could not stop the incompatible Weft service");
+    }
+}
+
+#[cfg(test)]
+mod incompatible_unit_tests {
+    use super::restore_stock_and_stop_weft;
+
+    #[test]
+    fn fallback_leaves_stock_running_and_stops_the_old_restart_loop() {
+        for stock_active in [true, false] {
+            let mut calls = Vec::new();
+            restore_stock_and_stop_weft(|args| {
+                calls.push(args.join(" "));
+                args[0] != "is-active" || stock_active
+            });
+            let mut expected = vec!["is-active --quiet rm-sync.service"];
+            if !stock_active {
+                expected.extend([
+                    "unmask rm-sync.service",
+                    "unmask --runtime rm-sync.service",
+                    "start --no-block rm-sync.service",
+                ]);
+            }
+            expected.push("stop --no-block weft.service");
+            assert_eq!(calls, expected);
         }
     }
 }
