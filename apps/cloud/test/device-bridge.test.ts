@@ -192,8 +192,50 @@ test('full round-trip converges a second web peer (store level)', () => {
     expect(liveLines(peerRm)).toBe(2)
 })
 
-test('a separately staged ink branch merges from its pinned base, never the live head', async () => {
+test('staged native publication is disabled by default while ordinary tablet sync still works', async () => {
     const relay = startCloud({ port: 0 })
+    const store = relay.store
+    try {
+        const empty = RmDocument.empty(TABLET_AUTHOR).serialize()
+        const original = tabletDraw(empty, [{ x: 10, y: 10 }, { x: 20, y: 20 }])
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(original))
+        const before = store.reconstructDevicePage(U, D, P)
+        const changes = store.changesSince(U, 0)
+        const branch = tabletDraw(before.bytes, [{ x: 30, y: 30 }, { x: 40, y: 40 }])
+        const pageUrl = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}`
+        const device = { 'x-device-token': store.mintDeviceToken(U, 'test tablet'), 'x-base-revision': before.revision }
+        expect(store.tabletSetupState(U)).toBe('waiting')
+        const disabled = await fetch(pageUrl + '/native-branch', {
+            method: 'PUT',
+            headers: {
+                ...device,
+                'if-match': `"${before.revision}"`,
+                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(before.bytes).digest('hex'),
+            },
+            body: branch as unknown as BodyInit,
+        })
+        expect(disabled.status).toBe(403)
+        expect(await disabled.json()).toEqual({ error: 'native-branch-disabled' })
+        expect(store.tabletSetupState(U)).toBe('waiting')
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(before)
+        expect(store.changesSince(U, 0)).toEqual(changes)
+
+        const synced = await fetch(pageUrl + '/rm', {
+            method: 'PUT', headers: device, body: branch as unknown as BodyInit,
+        })
+        expect(synced.status).toBe(200)
+        const after = store.reconstructDevicePage(U, D, P)
+        expect(await synced.json()).toEqual({ revision: after.revision, merged: false })
+        expect(liveLines(after.bytes)).toBe(2)
+        expect(store.changesSince(U, 0)).toHaveLength(changes.length + 1)
+        expect(store.tabletSetupState(U)).toBe('contacted')
+    } finally {
+        relay.stop()
+    }
+})
+
+test('a separately staged ink branch merges from its pinned base, never the live head', async () => {
+    const relay = startCloud({ experimentalNativeBranch: true, port: 0 })
     const store = relay.store
     const token = store.mintDeviceToken(U, 'test tablet')
     const url = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`
@@ -275,7 +317,7 @@ test('a separately staged ink branch merges from its pinned base, never the live
 })
 
 test('staged ink cannot reuse an item ID deleted from the relay head', async () => {
-    const relay = startCloud({ port: 0, db: ':memory:' })
+    const relay = startCloud({ experimentalNativeBranch: true, port: 0, db: ':memory:' })
     const store = relay.store
     try {
         const empty = RmDocument.empty(TABLET_AUTHOR).serialize()
@@ -312,7 +354,7 @@ test('staged ink cannot reuse an item ID deleted from the relay head', async () 
 })
 
 test('a staged native ink append preserves an untouched text value', async () => {
-    const relay = startCloud({ port: 0, db: ':memory:' })
+    const relay = startCloud({ experimentalNativeBranch: true, port: 0, db: ':memory:' })
     try {
         const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
         const doc = RmDocument.parse(tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), draw(10)))
@@ -2108,7 +2150,7 @@ test('tablet PUT retains its own visibility register when both writers reach the
 })
 
 test('a staged native ink append refuses a page whose untouched wire bytes cannot round trip', async () => {
-    const relay = startCloud({ port: 0 })
+    const relay = startCloud({ experimentalNativeBranch: true, port: 0 })
     try {
         const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
         const doc = RmDocument.parse(tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), draw(10)))
