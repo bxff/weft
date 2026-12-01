@@ -1490,7 +1490,9 @@ export class OfflineSession {
             snapshotAuthority = stamp
             snapshotScope = scope
             if (!trackGuardedAuthority) return
-            const authority = guardedSave ? stamp ?? null : null
+            // Paused relays can confirm a previously accepted receipt. The
+            // receipt's authority still has to match the snapshot and tail.
+            const authority = guardedSave || expectedAuthority !== undefined ? stamp ?? null : null
             if ((expectedAuthority !== undefined && authority !== expectedAuthority) ||
                 (observed !== undefined && observed !== authority)) throw this.heldForRelayAuthority()
             observed = authority

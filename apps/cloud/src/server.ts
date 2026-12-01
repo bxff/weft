@@ -366,6 +366,7 @@ export function startCloud(
     });
 
   const refusedAuthority = () => json({ error: "relay save generation changed", reason: "save-epoch" }, 409);
+  const guardedSaveUnavailable = () => json({ error: "guarded saves unavailable" }, 404);
   const isAuthority = (id: string | null): id is string => !!id && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
   const CORS = {
@@ -1949,7 +1950,6 @@ export function startCloud(
           const id = req.headers.get("x-op-batch-id");
           const guarded = endpoint === "ops-batch";
           const authority = guarded ? req.headers.get("x-weft-save-epoch") : null;
-          if (guarded && !guardedSaves) return json({ error: "guarded saves unavailable" }, 404);
           if (guarded && !isAuthority(authority)) return refusedAuthority();
           if (guarded && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id ?? "")) {
             return json({ error: "invalid op batch ID" }, 400);
@@ -2025,7 +2025,8 @@ export function startCloud(
                 // Roll back a lazy base seed if its append fails the quota check.
                 if (outcome instanceof Response) throw outcome;
                 return outcome;
-              }, validBase ? baseSeq : undefined, authority === snapshotAuthority);
+              }, validBase ? baseSeq : undefined, guardedSaves && authority === snapshotAuthority);
+              if (!guardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
               if (result.kind === "wrong-epoch") return refusedAuthority();
               if (result.kind === "stale") return json({
                 error: "snapshot base advanced", reason: "snapshot-base", currentSeq: result.currentSeq,
@@ -2130,10 +2131,8 @@ export function startCloud(
           const publicationId = req.headers.get("x-snapshot-publication-id");
           const base = req.headers.get("x-snapshot-base-seq");
           let publication: SnapshotPublication | null = null;
-          // Older relays reject POST without writing, rather than silently
-          // accepting a guarded request as an ordinary snapshot replacement.
+          // A pause blocks new admission but leaves exact receipts readable.
           if (req.method === "POST") {
-            if (!guardedSaves) return json({ error: "guarded saves unavailable" }, 404);
             const authority = req.headers.get("x-weft-save-epoch");
             if (!isAuthority(authority)) return refusedAuthority();
             const baseSeq = Number(base);
@@ -2146,7 +2145,8 @@ export function startCloud(
             ) {
               return json({ error: "invalid snapshot publication headers" }, 400);
             }
-            publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq, mayPublish: authority === snapshotAuthority };
+            publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq,
+              mayPublish: guardedSaves && authority === snapshotAuthority };
           }
           if (isBatch && req.headers.get("content-type") !== SNAPSHOT_BATCH_CONTENT_TYPE) {
             return json({ error: "unsupported snapshot batch format" }, 415);
@@ -2176,6 +2176,7 @@ export function startCloud(
             "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
           } : {};
           if (result instanceof Response) return result;
+          if (publication && !guardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
