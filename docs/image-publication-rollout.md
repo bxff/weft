@@ -6,9 +6,10 @@ using the original asset and snapshot routes.
 For hosted Weft, merging the relay changes does not roll out the VPS. Keep the
 browser PR in draft until the relay is upgraded manually and checked. Use a
 disposable notebook on the intended relay and verify that its authenticated
-snapshot GET includes `x-weft-snapshot-authority`. In the same environment, use
-a preview of the browser changes to drop a photo, then reopen the page and
-check that the photo renders. Do not release the new browser before both
+snapshot and operation-log GET responses carry the same
+`x-weft-snapshot-authority` value. In the same environment, use a preview of the
+browser changes to drop a photo, then reopen the page and check that the photo
+renders. Do not release the new browser before both
 checks pass.
 
 A new browser does not fall back to the old write routes. If the relay is

@@ -120,6 +120,11 @@ export class OfflineSession {
      *  snapshot.seq means re-bootstrap: covers compaction and ops with no
      *  replayable delta (image/layer), whose state lives only in the snapshot. */
     private lastSnapshotSeq = 0
+    // A tombstone whose add has not arrived is absent from the native bytes.
+    // Keep recent evidence between pulls from one live checkpoint and connection.
+    private recentInkErases = new Set<string>()
+    private recentInkConnection: object | undefined
+    private recentInkAuthority: string | undefined
     private observedSnapshotSeq: number | undefined
     private bootstrapped = false
     private inflight: Promise<void> | null = null
@@ -964,6 +969,7 @@ export class OfflineSession {
                 baseRevision,
             )
             if (!merged && gen === this.generation && !this.disposed) {
+                if (seq > this.lastSnapshotSeq) this.recentInkErases.clear()
                 this.lastSnapshotSeq = Math.max(this.lastSnapshotSeq, seq)
                 await this.persist(gen) // record the published seq durably
             }
@@ -975,8 +981,11 @@ export class OfflineSession {
         const active = () => gen === this.generation && !this.disposed
         const connection = this.transport.pageEventsConnection
         const sinceSnapshot = this.bootstrapped && !force ? this.lastSnapshotSeq : undefined
-        const rememberAuthority = (value: string | null) => { if (active()) this.snapshotAuthority = value }
-        let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot, rememberAuthority)
+        let snapshotAuthority: string | undefined
+        let tailAuthority: string | undefined
+        const observeSnapshot = (authority: string | undefined) => { snapshotAuthority = authority }
+        const observeTail = (authority: string | undefined) => { tailAuthority = authority }
+        let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot, observeSnapshot)
         if (!active()) return false
         if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot) snap = null
         // A live socket covers edits accepted after this checkpoint was read.
@@ -985,19 +994,32 @@ export class OfflineSession {
             this.pendingOps.length === 0
         let records: OpRecord[]
         try {
-            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId,
-                snap?.opSeq ?? (force ? 0 : this.opCursor), snap?.seq ?? (force ? 0 : this.lastSnapshotSeq))
+            records = skipTail ? [] : await this.transport.opsSince!(
+                this.docId, this.pageId, snap?.opSeq ?? (force ? 0 : this.opCursor),
+                snap?.seq ?? (force ? 0 : this.lastSnapshotSeq), observeTail,
+            )
         } catch (e) {
             if (!active()) return false
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
-            snap = await this.transport.getSnapshot!(this.docId, this.pageId, undefined, rememberAuthority)
+            snapshotAuthority = tailAuthority = undefined
+            snap = await this.transport.getSnapshot!(this.docId, this.pageId, undefined, observeSnapshot)
             if (!active()) return false
-            records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0)
+            records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0, observeTail)
         }
         while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
 
+        const liveConnection = connection === this.transport.pageEventsConnection ? connection : undefined
+        const authority = snapshotAuthority === tailAuthority ? snapshotAuthority : undefined
+        // A frozen photo packet must be based on one relay generation. A
+        // complete checkpoint can stand alone when the ordinary pull skips its tail.
+        this.snapshotAuthority = (skipTail ? snapshotAuthority : authority) ?? null
+        if (liveConnection !== this.recentInkConnection || authority !== this.recentInkAuthority) {
+            this.recentInkErases.clear()
+        }
+        this.recentInkConnection = liveConnection
+        this.recentInkAuthority = authority
         const batch = records.map((r) => decodeOp(r.op))
         // A replacement paints the final checkpoint and tail together. Keep
         // follow-up repairs separate, after the source shapes are installed.
@@ -1012,6 +1034,7 @@ export class OfflineSession {
         if (snap) {
             const { rm, overlay } = decodeSnapshot(snap.bytes)
             this.baseDoc = RmDocument.parse(rm)
+            this.recentInkErases.clear()
             nativeBytes = rm
             // The explicit revert can rewind versions. Ordinary checkpoints merge
             // with the existing overlay to retain already-known newer records.
@@ -1031,7 +1054,7 @@ export class OfflineSession {
         const priorInk = snap && !publishReplacement && batch.some(op => op.op === 'add' || op.op === 'tombstone')
             ? snapshotKnownState(this.baseDoc) : null
         if (records.length) {
-            this.applyOpBatch(batch, collectReplacement)
+            this.applyOpBatch(batch, liveConnection !== undefined && authority !== undefined, collectReplacement)
             this.opCursor = records[records.length - 1]!.seq
         }
         if (snap || this.lastSnapshotSeq === 0) this.observedSnapshotSeq = this.lastSnapshotSeq
@@ -1069,7 +1092,7 @@ export class OfflineSession {
      *  actually changed the live overlay — a STALE op (lower version) or our own
      *  echo (equal version) is dropped, so the view never churns or "flips back"
      *  to an older edit. */
-    private applyOpBatch(batch: Op[], capture?: (patch: ViewPatch) => void): void {
+    private applyOpBatch(batch: Op[], carryErases: boolean, capture?: (patch: ViewPatch) => void): void {
         const patches: ViewPatch[] = []
         const publish = () => {
             if (patches.length) this.opts.onPatchBatch?.(patches.splice(0))
@@ -1089,7 +1112,9 @@ export class OfflineSession {
         )
         if (inkOps.length > 0) {
             const remote = this.baseDoc.forkForInkEdits()
-            applyInkDeltas(remote, inkOps)
+            const erases = carryErases ? new Set(this.recentInkErases) : undefined
+            applyInkDeltas(remote, inkOps, erases)
+            if (erases) this.recentInkErases = erases
             if (capture) {
                 // Checkpoint replacement audits only after the native and
                 // overlay sides of the tail are both present.
