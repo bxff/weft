@@ -71,28 +71,36 @@ export function encodeStyleExtra(props: { size?: number; indent?: number }): Uin
 }
 
 /** Browser style writes control size. Keep all other native property bytes
- * in their original order, including an opaque suffix we cannot interpret. */
+ * in their original order, including an opaque suffix we cannot interpret.
+ * Omit indent to keep it, pass null to unset it, or set an explicit depth. */
 export function paragraphStyleWriteExtra(
     previous: Uint8Array | undefined,
     changes: Uint8Array | undefined,
+    indent?: number | null,
 ): Uint8Array | undefined {
     if (changes?.length && (changes.length !== 7 || changes[0] !== 0x21 || changes[1] !== 2 || changes[2] !== 0x34)) {
         return changes // explicit full style record
     }
-    if (!previous?.length) return changes
+    const newIndent = indent == null ? undefined : encodeStyleExtra({ indent })
+    previous ??= new Uint8Array()
     const out: number[] = []
     let offset = 0
     let hasSize = false
+    let hasIndent = false
     while (offset + 7 <= previous.length && previous[offset] === 0x21 && previous[offset + 2] === 0x34) {
         if (previous[offset + 1] === 2) {
             if (!hasSize && changes) out.push(...changes)
             hasSize = true
+        } else if (previous[offset + 1] === 3 && indent !== undefined) {
+            if (!hasIndent && newIndent) out.push(...newIndent)
+            hasIndent = true
         } else {
             out.push(...previous.subarray(offset, offset + 7))
         }
         offset += 7
     }
     if (!hasSize && changes) out.push(...changes)
+    if (!hasIndent && newIndent) out.push(...newIndent)
     out.push(...previous.subarray(offset))
     return out.length ? Uint8Array.from(out) : undefined
 }

@@ -105,6 +105,7 @@ export interface UpsertObjectOp {
     objType: string
     props: unknown
     transform: { x: number; y: number; rotation: number }
+    coordinateSpace?: 'page'
     /** Omitted by legacy writers. An explicit 1 restores full opacity. */
     opacity?: number
     opacityVersion?: OpVersion
@@ -465,6 +466,7 @@ export function mergeOverlayOp(overlay: OverlayDocument, op: UpsertObjectOp | De
             x: op.transform.x,
             y: op.transform.y,
             rotation: op.transform.rotation,
+            ...(op.coordinateSpace === 'page' && { coordinateSpace: op.coordinateSpace }),
             ...(opacity !== undefined && { opacity, ...(op.opacityVersion && { opacityVersion: op.opacityVersion }) }),
             rendered: op.rendered,
             renderRevision: op.renderRevision ?? '',

@@ -642,14 +642,16 @@
 
 /* ===== weft editor dock (#60 redesign) ====================================
    ONE cluster for all weft chrome in the editor: layers / template / history
-   toggles + the sync pill, identical styling, desktop bottom-right (tldraw
-   keeps its style panel top-right and toolbar bottom-center), phones
-   top-right (tldraw's mobile toolbar owns the bottom). Panels open from the
-   dock with a fixed header and their own scroll area. */
+   toggles + the sync pill. Desktop: above the centered toolbar, not beside
+   it, since status text and font metrics can make the two controls overlap.
+   Phones: top-right, wrapping when the full dock doesn't fit on one line. */
 .wf-dock {
+    --wf-toolbar-height: 48px;
     position: fixed;
     right: 12px;
-    bottom: 12px;
+    /* tldraw's horizontal toolbar has 8px of bottom padding. Leave an
+       additional 8px between its upper edge and the dock. */
+    bottom: calc(var(--wf-toolbar-height) + 16px + env(safe-area-inset-bottom, 0px));
     display: flex;
     align-items: center;
     gap: 6px;
@@ -699,11 +701,13 @@ button.wf-dock-item:hover {
     border-color: var(--gray-5);
 }
 .wf-panel {
-    position: fixed;
-    right: 12px;
-    bottom: 48px;
+    position: absolute;
+    /* Leave the desktop tldraw style rail (148px + margin) unobstructed,
+       even when selecting a shape makes it as tall as the viewport. */
+    right: 156px;
+    bottom: calc(100% + 8px);
     z-index: 250;
-    width: 280px;
+    width: min(280px, calc(100vw - 16px));
     max-height: 50vh;
     display: flex;
     flex-direction: column;
@@ -728,16 +732,25 @@ button.wf-dock-item:hover {
     overflow-y: auto;
     padding: 6px;
 }
+@media (max-width: 840px) {
+    .wf-dock {
+        /* tldraw adds a second quick-actions row at its 840px breakpoint. */
+        --wf-toolbar-height: 96px;
+    }
+}
 @media (max-width: 640px) {
     .wf-dock {
         bottom: auto;
         top: 76px;
         right: 8px;
+        max-width: calc(100% - 16px);
+        flex-wrap: wrap;
+        justify-content: flex-end;
     }
     .wf-panel {
         bottom: auto;
-        top: 104px;
-        right: 8px;
+        top: calc(100% + 8px);
+        right: 0;
         max-height: 55vh;
     }
 }

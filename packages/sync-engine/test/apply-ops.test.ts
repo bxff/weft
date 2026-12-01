@@ -76,3 +76,49 @@ test('edit-root-text: delete tombstones through the run-splitting path', () => {
             .join(''),
     ).toBe('ABDE')
 })
+
+test('editing native list depth preserves unknown style properties', () => {
+    const doc = RmDocument.empty(AUTHOR)
+    const overlay: OverlayDocument = { shapes: [] }
+    const unknown = [0x21, 99, 0x34, 42, 0, 0, 0]
+    const indent = [0x21, 3, 0x34, 2, 0, 0, 0]
+    applyOps(doc, overlay, [{
+        type: 'edit-root-text',
+        create: {},
+        inserts: [{ afterKey: null, text: 'Bullet' }],
+        styles: [['0:0', 1, [...indent, ...unknown]]],
+    }], { authorUuid: AUTHOR })
+    expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBe(2)
+
+    applyOps(doc, overlay, [{
+        type: 'edit-root-text',
+        styles: [['0:0', 1, undefined, 3]],
+    }], { authorUuid: AUTHOR })
+    expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBe(3)
+    expect(doc.rootTextBlock?.text.styles.get('0:0')?.extra)
+        .toEqual(Uint8Array.from([0x21, 3, 0x34, 3, 0, 0, 0, ...unknown]))
+
+    applyOps(doc, overlay, [{
+        type: 'edit-root-text',
+        styles: [['0:0', 1, undefined, null]],
+    }], { authorUuid: AUTHOR })
+    expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBeUndefined()
+    expect(doc.rootTextBlock?.text.styles.get('0:0')?.extra).toEqual(Uint8Array.from(unknown))
+})
+
+test.each([false, true])('replay a saved legacy style operation with clearIndent=%s', clearIndent => {
+    const doc = RmDocument.empty(AUTHOR)
+    const overlay: OverlayDocument = { shapes: [] }
+    applyOps(doc, overlay, [{
+        type: 'edit-root-text',
+        create: {},
+        inserts: [{ afterKey: null, text: 'Imported list' }],
+        styles: [['0:0', 1, [0x21, 3, 0x34, 2, 0, 0, 0]]],
+    }], { authorUuid: AUTHOR })
+    expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBe(2)
+    const replay = JSON.parse(JSON.stringify([{
+        type: 'edit-root-text', styles: [['0:0', 1, undefined, clearIndent]],
+    }]))
+    applyOps(doc, overlay, replay, { authorUuid: AUTHOR })
+    expect(_linearize(doc.tree().rootText!)[0]?.indentLevel).toBe(clearIndent ? undefined : 2)
+})

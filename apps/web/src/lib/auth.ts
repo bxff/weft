@@ -297,6 +297,21 @@ export async function getAuthToken(): Promise<string | null> {
     return user ? `dev:${user}` : null
 }
 
+/** Pin a sensitive operation to the currently selected account and relay,
+ * even if an async token request races a tab/account change. The relay still
+ * verifies the signed identity, issuer and authorized origin. */
+export async function hostedAccountRequest() {
+    const relay = connection().cloudUrl
+    const key = clerkPublishableKey()
+    const owner = localPreferenceOwner()
+    if (!key || !owner?.startsWith('clerk:')) return null
+    const stillCurrent = () => connection().cloudUrl === relay &&
+        clerkPublishableKey() === key && localPreferenceOwner() === owner
+    const token = await getAuthToken()
+    if (!token || !stillCurrent() || tokenClaims(token)?.sub !== owner.slice(6)) return null
+    return { relay, token, stillCurrent }
+}
+
 /** Scope local preferences without refreshing credentials or storing them. */
 export function localPreferenceOwner(): string | null {
     if (clerkEnabled()) {
@@ -317,6 +332,42 @@ function clerkBearerAccount(token: string): string | null {
     const claims = tokenClaims(token)
     if (typeof claims?.sub !== 'string' || !claims.sub || typeof claims.iss !== 'string' || !claims.iss) return null
     return JSON.stringify(['clerk', claims.iss, claims.sub])
+}
+
+/** Identity for the library's local view, not an authorization decision.
+ * An expired bearer alone cannot open a cold library. Once Clerk has confirmed
+ * the same account, its previous issuer selection can identify the cache while
+ * a fresh bearer is still on its way. A supplied bearer must match exactly. */
+export function libraryViewScope(bearer?: string): string | null {
+    const relay = connection().cloudUrl
+    const key = clerkPublishableKey()
+    if (key) {
+        const selection = localStorage.getItem(clerkAccountKey(relay, key))
+        const token = selectedClerkToken()
+        const account = token && validClerkClaims(token.value) ? clerkBearerAccount(token.value) : null
+        const user = activeClerk()?.user?.id
+        const selected = account === selection || (user && user === clerkSelectionSubject(selection))
+            ? selection : null
+        if (!selected || (bearer !== undefined &&
+            (!validClerkClaims(bearer) || clerkBearerAccount(bearer) !== selected))) return null
+        // The old owner-only key did not identify the Clerk tenant. A hosted
+        // upgrade fills the new namespace on the first successful responses,
+        // never imports the old entries. Browser storage isolates app origins.
+        return encodeURIComponent(JSON.stringify([relay, key, selected]))
+    }
+    const token = selfHostJwt()
+    const user = devUser()
+    const owner = token ? 'self-hosted' : user ? `dev:${user}` : null
+    if (bearer !== undefined && bearer !== (token ?? (user ? `dev:${user}` : null))) return null
+    return owner ? encodeURIComponent(JSON.stringify([relay, owner])) : null
+}
+
+/** A display label only after the provider and current cache selection agree. */
+export function libraryUserLabel(scope: string | null): string | null {
+    if (!scope || scope !== libraryViewScope()) return null
+    if (!clerkEnabled()) return selfHostJwt() ? 'self-hosted' : devUser() || null
+    const user = activeClerk()?.user
+    return user?.primaryEmailAddress?.emailAddress ?? user?.username ?? user?.id ?? null
 }
 
 function clerkSelectionSubject(selection: string | null): string | null {

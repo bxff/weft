@@ -10,6 +10,8 @@ import type { CloudStore } from './store'
 
 export interface AuthContext {
     userId: string
+    clerkIssuer?: string
+    clerkAuthorizedParty?: string
     // 'ticket' = browser WS authed by a single-use /api/ws-ticket nonce (resolved
     // in server.ts), keeping the session JWT out of the WS URL.
     via: 'clerk' | 'device' | 'dev' | 'apikey' | 'selfhost' | 'ticket'
@@ -80,7 +82,9 @@ export function jwtSigningSecret(store: CloudStore): string {
     return process.env.WEFT_JWT_SECRET || store.getOrCreateJwtSecret()
 }
 
-export async function authenticate(req: Request, store: CloudStore): Promise<AuthContext | null> {
+export async function authenticate(
+    req: Request, store: CloudStore, testClerkJwtKey?: string,
+): Promise<AuthContext | null> {
     const deviceToken = req.headers.get('x-device-token')
     if (deviceToken) {
         const userId = store.userForDeviceToken(deviceToken)
@@ -125,8 +129,14 @@ export async function authenticate(req: Request, store: CloudStore): Promise<Aut
     const secretKey = process.env.CLERK_SECRET_KEY
     if (!secretKey) return null
     try {
-        const payload = await verifyToken(token, { secretKey })
-        return payload.sub ? { userId: payload.sub, via: 'clerk' } : null
+        const payload = await verifyToken(token, { secretKey, jwtKey: testClerkJwtKey })
+        if (!payload.sub) return null
+        return {
+            userId: payload.sub,
+            via: 'clerk',
+            ...(typeof payload.iss === 'string' && { clerkIssuer: payload.iss }),
+            ...(typeof payload.azp === 'string' && { clerkAuthorizedParty: payload.azp }),
+        }
     } catch {
         return null
     }
