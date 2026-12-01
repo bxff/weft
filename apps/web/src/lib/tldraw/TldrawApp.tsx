@@ -1158,7 +1158,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 </div>
             )}
             <LayersPanel controller={controller} />
-            <HistoryPanel docId={docId} pageId={pageId} />
+            <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
             {meta && (
                 <TemplatePanel
                     docId={docId}
