@@ -1775,3 +1775,38 @@ test('tablet PUT retains its own visibility register when both writers reach the
         relay.stop()
     }
 })
+
+test('a staged native ink append refuses a page whose untouched wire bytes cannot round trip', async () => {
+    const relay = startCloud({ port: 0 })
+    try {
+        const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
+        const doc = RmDocument.parse(tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), draw(10)))
+        createRootText(doc)
+        const text = 'opaque staged test text'
+        insertText(doc, null, text, { authorUuid: TABLET_AUTHOR })
+        const seed = Buffer.from(doc.serialize())
+        const offset = seed.indexOf(text)
+        expect(offset).toBeGreaterThan(0)
+        seed[offset] = 0xff
+        relay.store.putSnapshot(U, D, P, encodeSnapshotFixture(seed))
+        const before = relay.store.reconstructDevicePage(U, D, P)
+        const changes = relay.store.changesSince(U, 0)
+        const token = relay.store.mintDeviceToken(U, 'synthetic tablet')
+        const response = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`, {
+            method: 'PUT',
+            headers: {
+                'x-device-token': token,
+                'x-base-revision': before.revision,
+                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(before.bytes).digest('hex'),
+                'if-match': `"${before.revision}"`,
+            },
+            body: Buffer.from(tabletDraw(before.bytes, draw(30))),
+        })
+        expect(response.status).toBe(422)
+        expect(await response.json()).toEqual({ error: 'unsupported-native-branch' })
+        expect(relay.store.reconstructDevicePage(U, D, P)).toEqual(before)
+        expect(relay.store.changesSince(U, 0)).toEqual(changes)
+    } finally {
+        relay.stop()
+    }
+})

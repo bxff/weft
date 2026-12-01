@@ -1432,6 +1432,10 @@ export class CloudStore {
         throw new NativeBranchConflict("native-base-unproven");
       }
       const head = RmDocument.parse(current.bytes);
+      // Appending ops reserializes the current checkpoint as well as the capture.
+      if (Buffer.compare(head.serialize(), current.bytes) !== 0) {
+        throw new NativeBranchConflict("unsupported-native-branch");
+      }
       const staged = stagedInkAdditions(base, bytes, head);
       if (!staged) {
         throw new NativeBranchConflict("unsupported-native-branch");

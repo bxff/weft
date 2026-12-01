@@ -37,6 +37,9 @@ export function stagedInkAdditions(
     const original = RmDocument.parse(base);
     const incoming = RmDocument.parse(branch);
     if ([original, incoming].some(doc => doc.blocks.some(block => block.type === "raw"))) return null;
+    // A lossy read can make two different native values appear identical.
+    if (Buffer.compare(original.serialize(), base) !== 0 ||
+        Buffer.compare(incoming.serialize(), branch) !== 0) return null;
     const authors = incoming.authorTable();
     const originalAuthors = original.authorTable();
     for (const [slot, author] of originalAuthors) {
