@@ -491,6 +491,31 @@ have changed the page. To see what is on the page now, read its current
 revision. If the relay refuses the request because the head changed, keep
 both files and inspect the relay page before preparing a new capture.
 
+For a destination-bound capture, start with the authenticated `GET
+/api/documents/{doc}/pages/{page}/native-branch-v2` using the paired device
+credential. Save the returned base bytes with the `x-rm-revision` and
+`x-weft-snapshot-authority` from that same response. Read the publication
+head from the same route and verify its authority still matches the base.
+Wrap the capture fields from the table above in this manifest:
+
+```json
+{
+  "version": 2,
+  "destination": {
+    "url": "https://relay.example.org",
+    "deviceSha256": "SHA-256 of the exact link token, without a newline",
+    "authority": "x-weft-snapshot-authority recorded with the base"
+  },
+  "capture": { "doc": "…", "page": "…", "head": "…", "baseRevision": "…", "baseFile": "…", "branchFile": "…", "baseSha256": "…", "branchSha256": "…" }
+}
+```
+
+Use the same `rmsyncd` command and a relay that supports the v2 route. A changed
+link, unsupported route, or changed relay authority holds the capture. After a
+restart, the exact original request can recover a retained acceptance. If the
+relay has no matching acceptance, keep both files for review. The unversioned
+manifest remains available for the original manual workflow.
+
 ### Explicit GitHub release install
 
 Once a stable tablet release is published, opt in from a computer with a

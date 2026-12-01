@@ -216,6 +216,13 @@ test('staged native publication is disabled by default while ordinary tablet syn
         })
         expect(disabled.status).toBe(403)
         expect(await disabled.json()).toEqual({ error: 'native-branch-disabled' })
+        for (const response of [
+            await fetch(pageUrl + '/native-branch-v2', { headers: device }),
+            await fetch(pageUrl + '/native-branch-v2', { method: 'PUT', headers: device, body: Buffer.from(branch) }),
+        ]) {
+            expect(response.status).toBe(403)
+            expect(await response.json()).toEqual({ error: 'native-branch-disabled' })
+        }
         expect(store.tabletSetupState(U)).toBe('waiting')
         expect(store.reconstructDevicePage(U, D, P)).toEqual(before)
         expect(store.changesSince(U, 0)).toEqual(changes)
