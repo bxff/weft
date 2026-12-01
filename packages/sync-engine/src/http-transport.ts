@@ -203,6 +203,20 @@ export class HttpTransport implements Transport {
         return (await r.json()) as { firmware: string; model: string; daemon: string }
     }
 
+    /** Owner-only setup hint; not an upload-completion check. */
+    async tabletSetup(signal: AbortSignal): Promise<{ state: 'not-started' | 'waiting' | 'contacted'; active: boolean } | null> {
+        const r = await this.fetchOk('/api/tablet-setup', { signal, cache: 'no-store' })
+        if (r.status === 404 || (r.ok && !r.headers.get('content-type')?.includes('application/json'))) {
+            return null // older relays can return a 404 or fall back to their SPA
+        }
+        if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET /api/tablet-setup ${r.status}` })
+        const result = (await r.json()) as { state?: unknown; active?: unknown } | null
+        if (result && (result.state === 'not-started' || result.state === 'waiting' || result.state === 'contacted')) {
+            return { state: result.state, active: result.active === true }
+        }
+        return null
+    }
+
     async listDocuments(): Promise<DocumentInfo[]> {
         const r = await this.fetchOk('/api/documents', {
             cache: 'no-store',

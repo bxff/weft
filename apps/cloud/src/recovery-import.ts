@@ -30,6 +30,20 @@ const hash = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes)
 
 function reject(message: string): never { throw new Error(message); }
 
+export function parseDuplicateRecovery(value: unknown) {
+  const input = record(value);
+  if (!input || typeof input.source !== "string" || !uuidPattern.test(input.source) ||
+      typeof input.target !== "string" || !uuidPattern.test(input.target) ||
+      input.source === input.target ||
+      (input.checkpoint !== undefined &&
+        (typeof input.checkpoint !== "string" || !shaPattern.test(input.checkpoint)))) {
+    return reject("expected different source and duplicate notebook UUIDs and an optional checkpoint digest");
+  }
+  return { source: input.source, target: input.target, checkpoint: input.checkpoint };
+}
+
+export type DuplicateRecovery = ReturnType<typeof parseDuplicateRecovery>;
+
 function readCanonicalBase64(value: unknown, digest?: unknown): Uint8Array {
   if (typeof value !== "string" || !value.length || value.length % 4 !== 0) {
     return reject("expected canonical base64 bytes");
