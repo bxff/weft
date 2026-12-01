@@ -679,6 +679,7 @@ async function restoreDuplicate(): Promise<void> {
         console.log('The relay confirmed editable overlay recovery for the duplicate.')
         return
     }
+    console.log('Confirm you want these current source revisions. Matching tablet bytes do not identify the overlay at the time of duplication.')
     for (const page of preview.pages) {
         console.log(`${page.sourcePage} (${page.sourceRevision}) → ${page.targetPage}`)
     }

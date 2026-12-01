@@ -2,7 +2,7 @@ import { expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RmDocument } from '@weft/rm-format'
+import { RmDocument, crdtId, lww, uuidToBytesLE } from '@weft/rm-format'
 import { decodeSnapshot, encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
 import { requestDuplicateRecovery } from '../../cli/src/recovery'
 import { startCloud } from '../src/server'
@@ -161,6 +161,53 @@ test('refuses a duplicate whose browser session has seeded a checkpoint', async 
         expect(store.seedSnapshotFromBlob(user, target, targetPages[1])).toBe(true)
         expect((await post()).status).toBe(409)
         expect(store.isOpModePage(user, target, targetPages[0])).toBe(false)
+    } finally {
+        cloud.stop()
+    }
+})
+
+test('a pending native edit and its late image upload can sync after overlay recovery', async () => {
+    const cloud = startCloud({ port: 0 })
+    try {
+        const { options, post, preview, store } = seed(cloud)
+        const page = targetPages[0]
+        const base = store.getPage(user, target, page)!
+        const document = RmDocument.parse(base.bytes)
+        const asset = '30000000-0000-4000-8000-000000000002'
+        const filename = asset + '.png'
+        document.blocks.push({
+            type: 'sceneImageInfo', extraData: new Uint8Array(), version: { min: 1, current: 1 },
+            images: [{ uuid: asset, filename: lww(crdtId(1, 11), filename),
+                flags: lww(crdtId(1, 12), new Uint8Array([17, 0])) }],
+        })
+        document.appendImage({
+            kind: 'image', uuid: lww(crdtId(1, 12), uuidToBytesLE(asset)), timestamp: crdtId(0, 0),
+            vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
+        }, { authorUuid: sourcePages[0] })
+        const edit = document.serialize()
+        const device = { 'x-device-token': store.mintDeviceToken(user, 'synthetic tablet') }
+        const url = options.cloud + '/api/documents/' + target + '/pages/' + page
+        const { checkpoint } = await preview()
+        expect((await post({ checkpoint })).status).toBe(201)
+
+        // The tablet edited from its pre-recovery native base and sends the
+        // page and asset separately. Neither request replays the recovery.
+        const saved = await fetch(url + '/rm', {
+            method: 'PUT', headers: { ...device, 'x-base-revision': base.revision }, body: Buffer.from(edit),
+        })
+        expect(saved.status).toBe(200)
+        const recovery = () => fetch(url + '/rm', { headers: { ...device, 'x-weft-recovery': '1' } })
+        expect(await (await recovery()).json()).toMatchObject({
+            overlay: overlay(10), missingAssets: [filename],
+        })
+        const assetBytes = 'synthetic late image bytes'
+        expect((await fetch(url + '/assets/' + filename, { method: 'PUT', headers: device, body: assetBytes })).status).toBe(200)
+        expect(await (await recovery()).json()).toMatchObject({
+            overlay: overlay(10), missingAssets: [],
+            assets: [{ name: filename, sha256: new Bun.CryptoHasher('sha256').update(assetBytes).digest('hex') }],
+        })
+        expect(await (await fetch(url + '/assets/' + filename, { headers: device })).text()).toBe(assetBytes)
+        expect(Buffer.compare((await (await fetch(url + '/rm', { headers: device })).bytes()), edit)).toBe(0)
     } finally {
         cloud.stop()
     }
