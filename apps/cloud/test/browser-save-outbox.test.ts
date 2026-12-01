@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { linearizeRootText, RmDocument } from '@weft/rm-format'
-import { encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession } from '@weft/sync-engine'
+import { encodeOp, encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession, type LocalOp } from '@weft/sync-engine'
+import { polylineToPoints } from '@weft/rm-ink/pure'
 import { startCloud } from '../src/server'
 
 const DOC = 'save-doc'
@@ -133,5 +134,298 @@ test('a confirmed stale receipt only rebuilds a save after pulling the new head'
     } finally {
         await session.disposeAndDrainLocalWrites()
         server.stop()
+    }
+})
+
+test.each(['rejection', 'malformed receipt', 'unrelated receipt', 'mismatched receipt ID'] as const)(
+    'the actual snapshot HTTP boundary preserves an unconfirmed draft across reopen (%s)', async (fault) => {
+        process.env.CLOUD_DEV_USER = '1'
+        const server = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: '01234567-89ab-4cde-8f01-234567890abc' })
+        const key = [USER, DOC, PAGE] as const
+        const initial = server.store.putSnapshot(...key, encodeSnapshot(RmDocument.empty(AUTHOR).serialize(), { shapes: [] }))
+        const requests: { id: string | null; bytes: Uint8Array }[] = []
+        let inject = true
+        const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+            const url = new URL(request.url)
+            if (url.pathname === '/ws') return new Response(null, { status: 404 })
+            const publish = request.method === 'POST' && url.pathname.endsWith('/snapshot-batch')
+            const bytes = request.body ? new Uint8Array(await request.arrayBuffer()) : undefined
+            if (publish && bytes) requests.push({ id: request.headers.get('x-snapshot-publication-id'), bytes })
+            if (publish && inject && fault === 'rejection') {
+                return Response.json({ error: 'injected storage rejection' }, { status: 507 })
+            }
+            if (publish && inject && fault === 'unrelated receipt') {
+                return Response.json({ seq: initial, merged: false })
+            }
+            const headers = new Headers(request.headers)
+            headers.set('accept-encoding', 'identity')
+            const result = await fetch(`http://127.0.0.1:${server.port}${url.pathname}${url.search}`, {
+                method: request.method, headers, ...(bytes && { body: bytes }),
+            })
+            if (publish && inject && fault === 'malformed receipt') {
+                expect(result.status).toBe(200)
+                return Response.json({ seq: 'invalid', merged: false }, { headers: result.headers })
+            }
+            if (publish && inject && fault === 'mismatched receipt ID') {
+                expect(result.status).toBe(200)
+                const wrongHeaders = new Headers(result.headers)
+                wrongHeaders.set('x-snapshot-publication-id', crypto.randomUUID())
+                return new Response(result.body, { headers: wrongHeaders })
+            }
+            return result
+        } })
+        const transport = new HttpTransport({ baseUrl: `http://127.0.0.1:${proxy.port}`, getAuthToken: () => `dev:${USER}` })
+        transport.subscribe = () => () => {}
+        const options = { authorUuid: AUTHOR, clientId: AUTHOR, guardedSaves: true, onPatch() {}, retryIntervalMs: 100_000 }
+        const storage = new MemoryStorage()
+        let writer: OfflineSession | undefined
+        let peer: OfflineSession | undefined
+        try {
+            writer = await OfflineSession.open(storage, transport, DOC, PAGE, options)
+            await writer.reconcile()
+            await writer.apply([{ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text }] }])
+            await writer.reconcile()
+            expect(writer.pendingCount).toBe(1)
+            const beforeResume = server.store.latestSnapshotSeq(...key)
+            const alreadyCommitted = fault === 'malformed receipt' || fault === 'mismatched receipt ID'
+            expect(beforeResume > initial).toBe(alreadyCommitted)
+            await writer.disposeAndDrainLocalWrites()
+
+            inject = false
+            writer = await OfflineSession.open(storage, transport, DOC, PAGE, options)
+            await writer.reconcile()
+            expect(writer.pendingCount).toBe(0)
+            expect(requests.length).toBeGreaterThan(1)
+            expect(requests[0]?.id).toBeTruthy()
+            for (const attempt of requests) expect(attempt).toEqual(requests[0]!)
+            const final = server.store.latestSnapshotSeq(...key)
+            expect(final).toBe(alreadyCommitted ? beforeResume : initial + 1)
+            peer = await OfflineSession.open(new MemoryStorage(), transport, DOC, PAGE, { ...options, authorUuid: PEER })
+            await peer.reconcile()
+            expect(visible(peer)).toBe(text)
+        } finally {
+            await writer?.disposeAndDrainLocalWrites()
+            await peer?.disposeAndDrainLocalWrites()
+            transport.close()
+            proxy.stop(true)
+            server.stop()
+        }
+    },
+)
+
+function forwardTo(port: number, request: Request, body?: string | ArrayBuffer): Promise<Response> {
+    const url = new URL(request.url)
+    const headers = new Headers(request.headers)
+    headers.set('accept-encoding', 'identity')
+    return fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, {
+        method: request.method, headers, ...(body !== undefined && { body }),
+    })
+}
+
+const saveOptions = { authorUuid: AUTHOR, clientId: AUTHOR, guardedSaves: true, onPatch() {}, retryIntervalMs: 100_000 }
+
+function storedPublication(storage: MemoryStorage) {
+    return storage.get(`page/${DOC}/${PAGE}/pending/${AUTHOR}`).then(bytes => bytes &&
+        JSON.parse(new TextDecoder().decode(bytes)).publication)
+}
+
+test('a matching guarded op receipt must acknowledge the whole immutable operation batch', async () => {
+    process.env.CLOUD_DEV_USER = '1'
+    const epoch = '01234567-89ab-4cde-8f01-234567890abc'
+    const server = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: epoch })
+    const key = [USER, DOC, PAGE] as const
+    server.store.putSnapshot(...key, encodeSnapshot(RmDocument.empty(AUTHOR).serialize(), { shapes: [] }))
+    server.store.appendOps(...key, [encodeOp({ op: 'delete-object', id: 'prior', version: { ts: 1, actor: 'peer' } })], 'prior')
+    let inject = true
+    const attempts: { id: string; body: string }[] = []
+    const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+        const path = new URL(request.url).pathname
+        if (path === '/ws') return new Response(null, { status: 404 })
+        if (!path.endsWith('/ops-batch')) return forwardTo(server.port, request)
+        const id = request.headers.get('x-op-batch-id')!
+        const body = await request.text()
+        attempts.push({ id, body })
+        if (inject) return Response.json({ firstSeq: 1, lastSeq: 1 }, { headers: { 'x-op-batch-id': id, 'x-weft-snapshot-authority': epoch } })
+        return forwardTo(server.port, request, body)
+    } })
+    const transport = new HttpTransport({ baseUrl: `http://127.0.0.1:${proxy.port}`, getAuthToken: () => `dev:${USER}` })
+    transport.subscribe = () => () => {}
+    const storage = new MemoryStorage()
+    let writer: OfflineSession | undefined
+    try {
+        writer = await OfflineSession.open(storage, transport, DOC, PAGE, saveOptions)
+        await writer.reconcile()
+        const strokes: LocalOp[] = [10, 80].map(x => ({
+            type: 'upsert-shape', shape: {
+                shapeId: `shape:ink-${x}`, kind: 'draw-native', props: {}, x: 0, y: 0, rotation: 0,
+                version: { ts: 1, actor: AUTHOR }, renderRevision: `ink-${x}`,
+            },
+            parts: [{ partKey: 'stroke', strokes: [{ color: 'black', points: polylineToPoints([{ x, y: 0 }, { x: x + 8, y: 5 }], { width: 10 }) }] }],
+        }))
+        await writer.apply(strokes)
+        await writer.reconcile()
+        expect(JSON.parse(attempts[0]!.body).batch.ops).toHaveLength(4)
+        expect(writer.pendingCount).toBe(2)
+        expect((await storedPublication(storage))?.id).toBe(attempts[0]!.id)
+        await writer.disposeAndDrainLocalWrites()
+        expect(server.store.latestOpSeq(...key)).toBe(1)
+
+        inject = false
+        writer = await OfflineSession.open(storage, transport, DOC, PAGE, saveOptions)
+        await writer.reconcile()
+        expect(writer.pendingCount).toBe(0)
+        expect(attempts.length).toBeGreaterThan(1)
+        expect(attempts.every(attempt => attempt.id === attempts[0]!.id && attempt.body === attempts[0]!.body)).toBe(true)
+        expect(server.store.opsSince(...key, 0)).toHaveLength(5)
+        const accepted = RmDocument.parse(server.store.reconstructDevicePage(...key).bytes)
+        expect([...accepted.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(2)
+    } finally {
+        await writer?.disposeAndDrainLocalWrites()
+        transport.close()
+        proxy.stop(true)
+        server.stop()
+    }
+})
+
+test('a matching stale receipt keeps exact pending bytes until its new head is readable in the same authority', async () => {
+    process.env.CLOUD_DEV_USER = '1'
+    const epoch = '01234567-89ab-4cde-8f01-234567890abc'
+    const server = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: epoch })
+    const rear = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: epoch })
+    const restored = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: crypto.randomUUID() })
+    const key = [USER, DOC, PAGE] as const
+    const blank = RmDocument.empty(AUTHOR)
+    for (const relay of [server, rear, restored]) relay.store.putSnapshot(...key, encodeSnapshot(blank.serialize(), { shapes: [] }))
+    const peer = RmDocument.parse(blank.serialize())
+    peer.createLayer('Concurrent layer', { authorUuid: PEER })
+    const next = encodeSnapshot(peer.serialize(), { shapes: [] })
+    restored.store.putSnapshot(...key, next)
+    const attempts: { id: string; head: number; body: Uint8Array }[] = []
+    let readPort = rear.port
+    let tailPort: number | undefined
+    let unstampedTail = false
+    const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+        const url = new URL(request.url)
+        if (url.pathname === '/ws') return new Response(null, { status: 404 })
+        if (url.pathname.endsWith('/ops')) {
+            return unstampedTail
+                ? Response.json({ ops: [] }, { headers: { 'x-weft-snapshot-authority': epoch } })
+                : forwardTo(tailPort ?? readPort, request)
+        }
+        if (!url.pathname.endsWith('/snapshot-batch')) return forwardTo(readPort, request)
+        const body = new Uint8Array(await request.arrayBuffer())
+        if (!attempts.length) server.store.putSnapshot(...key, next)
+        attempts.push({ id: request.headers.get('x-snapshot-publication-id')!, head: Number(request.headers.get('x-snapshot-base-seq')), body })
+        return fetch(`http://127.0.0.1:${server.port}${url.pathname}`, { method: 'POST', headers: request.headers, body })
+    } })
+    const transport = new HttpTransport({ baseUrl: `http://127.0.0.1:${proxy.port}`, getAuthToken: () => `dev:${USER}` })
+    transport.subscribe = () => () => {}
+    const storage = new MemoryStorage()
+    let writer: OfflineSession | undefined
+    try {
+        writer = await OfflineSession.open(storage, transport, DOC, PAGE, saveOptions)
+        await writer.reconcile()
+        await writer.apply([{ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text }] }])
+        await writer.reconcile()
+        expect(writer.pendingCount).toBe(1)
+        const original = await storedPublication(storage)
+        expect(original?.id).toBe(attempts[0]!.id)
+        expect(original?.baseSeq).toBe(1)
+        await writer.disposeAndDrainLocalWrites()
+
+        writer = await OfflineSession.open(storage, transport, DOC, PAGE, saveOptions)
+        await writer.reconcile()
+        expect(await storedPublication(storage)).toEqual(original)
+        readPort = restored.port
+        await writer.reconcile()
+        expect(await storedPublication(storage)).toEqual(original)
+
+        readPort = server.port
+        tailPort = restored.port
+        await writer.reconcile()
+        expect(await storedPublication(storage)).toEqual(original)
+        tailPort = undefined
+        unstampedTail = true
+        await writer.reconcile()
+        expect(await storedPublication(storage)).toEqual(original)
+        expect(attempts.length).toBeGreaterThan(1)
+        for (const attempt of attempts) expect(attempt).toEqual(attempts[0]!)
+
+        unstampedTail = false
+        for (let i = 0; i < 3; i++) await writer.reconcile()
+        expect(writer.pendingCount).toBe(0)
+        expect(attempts.at(-1)?.head).toBe(2)
+        expect(attempts.at(-1)?.id).not.toBe(original?.id)
+        expect(visible(writer)).toBe(text)
+        expect(writer.document.layers().some(layer => layer.label === 'Concurrent layer')).toBe(true)
+    } finally {
+        await writer?.disposeAndDrainLocalWrites()
+        transport.close()
+        proxy.stop(true)
+        server.stop()
+        rear.stop()
+        restored.stop()
+    }
+})
+
+test('a valid receipt cannot retire the draft against a different relay authority with the same snapshot sequence', async () => {
+    process.env.CLOUD_DEV_USER = '1'
+    const first = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: crypto.randomUUID() })
+    const replacement = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: crypto.randomUUID() })
+    const key = [USER, DOC, PAGE] as const
+    const blank = RmDocument.empty(AUTHOR)
+    for (const relay of [first, replacement]) relay.store.putSnapshot(...key, encodeSnapshot(blank.serialize(), { shapes: [] }))
+    const peer = RmDocument.parse(blank.serialize())
+    peer.createLayer('Only on replacement relay', { authorUuid: PEER })
+    replacement.store.putSnapshot(...key, encodeSnapshot(peer.serialize(), { shapes: [] }))
+    let port = first.port
+    let switched = false
+    const attempts: string[] = []
+    const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+        const path = new URL(request.url).pathname
+        if (path === '/ws') return new Response(null, { status: 404 })
+        if (!path.endsWith('/snapshot-batch')) return forwardTo(port, request)
+        attempts.push(request.headers.get('x-snapshot-publication-id')!)
+        const result = await forwardTo(port, request, await request.arrayBuffer())
+        if (!switched && result.ok) {
+            switched = true
+            port = replacement.port
+        }
+        return result
+    } })
+    const transport = new HttpTransport({ baseUrl: `http://127.0.0.1:${proxy.port}`, getAuthToken: () => `dev:${USER}` })
+    transport.subscribe = () => () => {}
+    const storage = new MemoryStorage()
+    let writer: OfflineSession | undefined
+    try {
+        writer = await OfflineSession.open(storage, transport, DOC, PAGE, saveOptions)
+        await writer.reconcile()
+        await writer.apply([{ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text }] }])
+        await writer.reconcile()
+        expect(switched).toBe(true)
+        const acceptedSeq = first.store.latestSnapshotSeq(...key)
+        expect(replacement.store.latestSnapshotSeq(...key)).toBe(acceptedSeq)
+        expect(RmDocument.parse(replacement.store.reconstructDevicePage(...key).bytes).tree().rootText).toBeNull()
+        expect(writer.pendingCount).toBe(1)
+        expect(visible(writer)).toBe(text)
+        const original = await storedPublication(storage)
+        expect(original?.id).toBe(attempts[0])
+        await writer.disposeAndDrainLocalWrites()
+
+        writer = await OfflineSession.open(storage, transport, DOC, PAGE, saveOptions)
+        await writer.reconcile()
+        expect(await storedPublication(storage)).toEqual(original)
+        port = first.port
+        await writer.reconcile()
+        expect(writer.pendingCount).toBe(0)
+        expect(visible(writer)).toBe(text)
+        expect(first.store.latestSnapshotSeq(...key)).toBe(acceptedSeq)
+        expect(attempts.every(id => id === original?.id)).toBe(true)
+    } finally {
+        await writer?.disposeAndDrainLocalWrites()
+        transport.close()
+        proxy.stop(true)
+        first.stop()
+        replacement.stop()
     }
 })

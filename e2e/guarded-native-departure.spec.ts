@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page, type Route } from '@playwright/test'
 import { createRootText, linearizeRootText, RmDocument, rootTextCharPositions, type CrdtId } from '../packages/rm-format/src'
 import { decodeSnapshot, decodeSnapshotBatch, encodeSnapshot } from '../packages/sync-engine/src/snapshot'
 import { useCloudMode } from './cloud-mode'
@@ -212,21 +212,25 @@ for (const fault of ['failed write', 'persisted write with lost reply', 'persist
         const nextAuthority = crypto.randomUUID()
         const requests: Array<{ id: string | undefined, bytes: string | undefined }> = []
         let injected = false
+        // Emulate the restarted relay's authority for the exact receipt and
+        // both reads. The file-backed relay test also restarts the database.
+        const restartedReply = async (route: Route) => {
+            const response = await route.fetch()
+            return route.fulfill({ response, headers: {
+                ...response.headers(), 'x-weft-snapshot-authority': nextAuthority,
+            } })
+        }
+        await page.route(`**/api/documents/${doc}/pages/${sheet}/ops*`, route =>
+            restarted && route.request().method() === 'GET' ? restartedReply(route) : route.continue())
         await page.route(`**${snapshot}*`, async route => {
             if (!publication(route.request().method(), route.request().url(), snapshot)) {
-                if (!restarted || route.request().method() !== 'GET') return route.continue()
-                const response = await route.fetch()
-                // The file-backed relay test separately proves that an exact
-                // older receipt is read-only across a real process restart.
-                return route.fulfill({ response, headers: {
-                    ...response.headers(), 'x-weft-snapshot-authority': nextAuthority,
-                } })
+                return restarted && route.request().method() === 'GET' ? restartedReply(route) : route.continue()
             }
             requests.push({
                 id: route.request().headers()['x-snapshot-publication-id'],
                 bytes: route.request().postDataBuffer()?.toString('base64'),
             })
-            if (!hold) return route.continue()
+            if (!hold) return restarted ? restartedReply(route) : route.continue()
             if (fault !== 'failed write' && requests.length === 1) {
                 const accepted = await route.fetch()
                 expect(accepted.ok()).toBe(true)

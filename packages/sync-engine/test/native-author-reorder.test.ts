@@ -67,7 +67,7 @@ class GuardedDaemon extends FakeDaemon {
         if (previous) return previous
         await this.beforeSave?.()
         const head = await this.getSnapshot(doc, page)
-        if (head?.seq !== req.baseSeq) return { kind: 'stale' }
+        if (head?.seq !== req.baseSeq) return { kind: 'stale', currentSeq: head?.seq ?? 0 }
         const receipt = req.kind === 'snapshot'
             ? { kind: 'snapshot' as const, ...await this.putSnapshot(doc, page, decodeSnapshotBatch(decodePublicationBytes(req.payload)).snapshot) }
             : await this.acceptOps(doc, page, req.payload)

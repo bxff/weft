@@ -6,6 +6,8 @@
 import { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
+import { opStorageColumn, opUsageSize, packOp, readStoredOp, storedOpSelect, type OpStorageColumn, type StoredOp } from "./op-storage";
+import { ensureUsageTriggers } from "./usage-triggers";
 import { guardDeletionLedgerStartup } from "./offline-restore-ledger";
 import { drainAccountPurge, initAccountPurge, isAccountFenced, stageAccountPurge, withAccountBlobWrite } from "./account-purge";
 import {
@@ -209,6 +211,7 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
 
 export class CloudStore {
   private db: Database;
+  private readonly opColumn: OpStorageColumn;
   private stagedPageFiles: string[] | null = null;
   private retiredPageFiles: string[] | null = null;
   /** Directory for large blobs (document source files) kept off the DB. */
@@ -216,6 +219,7 @@ export class CloudStore {
   constructor(path = ":memory:", { readOnly = false } = {}) {
     if (readOnly && path === ":memory:") throw new Error("Export snapshot requires a file-backed database");
     this.db = new Database(path, readOnly ? { readonly: true } : undefined);
+    this.opColumn = opStorageColumn(this.db);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
     // keeps the DB small and lets reads stream (HTTP Range) instead of buffering.
     // A :memory: DB (tests) gets a throwaway temp dir.
@@ -532,26 +536,9 @@ export class CloudStore {
             )`,
     );
     for (const [t, col, cls] of USAGE_TABLES) {
-      const ins = storageBytes(col, "NEW.");
-      const del = storageBytes(col, "OLD.");
-      this.db.run(
-        `CREATE TRIGGER IF NOT EXISTS ${t}_usage_ai AFTER INSERT ON ${t} BEGIN
-                    INSERT INTO user_usage(user_id, class, bytes) VALUES (NEW.user_id, '${cls}', ${ins})
-                    ON CONFLICT(user_id, class) DO UPDATE SET bytes = bytes + ${ins};
-                END`,
-      );
-      this.db.run(
-        `CREATE TRIGGER IF NOT EXISTS ${t}_usage_ad AFTER DELETE ON ${t} BEGIN
-                    UPDATE user_usage SET bytes = max(0, bytes - (${del})) WHERE user_id = OLD.user_id AND class = '${cls}';
-                END`,
-      );
-      // ON CONFLICT DO UPDATE (e.g. putPage) fires an UPDATE, so adjust by the
-      // net delta. (INSERT OR REPLACE fires AD+AI and never reaches this.)
-      this.db.run(
-        `CREATE TRIGGER IF NOT EXISTS ${t}_usage_au AFTER UPDATE ON ${t} BEGIN
-                    UPDATE user_usage SET bytes = max(0, bytes - (${del}) + (${ins})) WHERE user_id = NEW.user_id AND class = '${cls}';
-                END`,
-      );
+      const ins = t === "page_ops" ? opUsageSize(this.opColumn, "NEW.") : storageBytes(col, "NEW.");
+      const del = t === "page_ops" ? opUsageSize(this.opColumn, "OLD.") : storageBytes(col, "OLD.");
+      ensureUsageTriggers(this.db, t, cls, del, ins);
     }
     this.recomputeUsage();
   }
@@ -562,7 +549,7 @@ export class CloudStore {
     this.db.transaction(() => {
       this.db.run("DELETE FROM user_usage");
       for (const [t, col, cls] of USAGE_TABLES) {
-        const size = storageBytes(col);
+        const size = t === "page_ops" ? opUsageSize(this.opColumn) : storageBytes(col);
         this.db.run(
           `INSERT INTO user_usage(user_id, class, bytes)
              SELECT user_id, '${cls}', COALESCE(SUM(${size}), 0) FROM ${t} GROUP BY user_id
@@ -631,7 +618,7 @@ export class CloudStore {
             UNION ALL
             SELECT doc, 'files', COALESCE(SUM(size),0) FROM files WHERE user_id=? GROUP BY doc
             UNION ALL
-            SELECT doc, 'ops', COALESCE(SUM(LENGTH(op)),0) FROM page_ops WHERE user_id=? GROUP BY doc
+            SELECT doc, 'ops', COALESCE(SUM(${opUsageSize(this.opColumn)}),0) FROM page_ops WHERE user_id=? GROUP BY doc
             UNION ALL
             SELECT doc, 'snaps', COALESCE(SUM(size),0) FROM page_snapshots WHERE user_id=? GROUP BY doc
          )
@@ -1070,7 +1057,7 @@ export class CloudStore {
     storageCheck: (stage: "before" | "after") => void,
   ): "created" | "replay" | "not-empty" | "unverified" {
     const { notebook, pages } = data;
-    const restore = () => this.publishPage(user, notebook.id, pages[0]!.id, () => {
+    return this.publishPage(user, notebook.id, pages[0]!.id, () => {
       const receipt = this.db.query<{ digest: string }, [string]>(
         "SELECT digest FROM recovery_imports WHERE user_id=?",
       ).get(user);
@@ -1111,11 +1098,8 @@ export class CloudStore {
         this.recordOpChange(user, notebook.id, page.id, "recovery");
       }
       storageCheck("after");
-      for (const path of this.stagedPageFiles!) this.syncPath(path);
-      this.syncSnapshotDirectories();
       return "created";
     });
-    return withFullDurability(this.db, restore);
   }
 
   /** Snapshot filenames and both relay-created directories must survive
@@ -1157,9 +1141,15 @@ export class CloudStore {
     }
   }
 
-  /** Run a synchronous page write under SQLite's write lock. New snapshot
-   * files are removed on rollback, and old files are pruned only after commit. */
+  /** Use a durable commit for acknowledged page writes: synchronize new checkpoint
+   * files before the outer durable SQLite commit. Unlink old files only
+   * after a durable transaction has removed their rows. */
   publishPage<T>(user: string, doc: string, page: string, write: () => T): T {
+    if (this.stagedPageFiles) return this.publishPageTransaction(user, doc, page, write);
+    return withFullDurability(this.db, () => this.publishPageTransaction(user, doc, page, write), "at-least-FULL");
+  }
+
+  private publishPageTransaction<T>(user: string, doc: string, page: string, write: () => T): T {
     const outer = this.stagedPageFiles;
     const files = outer ?? [];
     const outerRetired = this.retiredPageFiles;
@@ -1170,7 +1160,14 @@ export class CloudStore {
     this.retiredPageFiles = retired;
     let result: T;
     try {
-      result = this.db.transaction(write).immediate();
+      result = this.db.transaction(() => {
+        const value = write();
+        if (!outer && files.length) {
+          for (const path of files) this.syncPath(path);
+          this.syncSnapshotDirectories();
+        }
+        return value;
+      }).immediate();
     } catch (error) {
       for (const path of files.splice(start)) this.removeSnapshotFile(path);
       retired.splice(retiredStart);
@@ -1773,7 +1770,7 @@ export class CloudStore {
     id: string, base: number, assetHash: string, liveAuthority: boolean, admit: () => T | null,
   ): { seq: number; merged: boolean; duplicate: boolean } | { rejected: T } | { refused: "uncommitted" | "unknown" | "asset" | "authority" } {
     const digest = sha256hex(container);
-    return withFullDurability(this.db, () => this.publishPage(user, doc, page, () => {
+    return this.publishPage(user, doc, page, () => {
       if (!this.canPlaceBrowserImage(user, doc, page)) return { refused: "unknown" };
       const receipt = this.db.query<{ seq: number; publication: string }, [string, string, string, string]>(`
         SELECT seq, publication FROM page_snapshots
@@ -1806,15 +1803,9 @@ export class CloudStore {
       if (!asset || sha256hex(asset) !== assetHash) return { refused: "asset" };
       const result = this.putSnapshotMerged(user, doc, page, container);
       this.recordOpChange(user, doc, page, "web");
-      const saved = this.latestSnapshotRow(user, doc, page);
-      if (saved?.seq !== result.seq) throw new Error("Prepared checkpoint is not the current head");
-      const path = this.existingSnapshotPath(saved.path);
-      if (!path) throw new Error("Prepared checkpoint file is missing");
-      this.syncPath(path);
-      this.syncSnapshotDirectories();
       this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged, assetHash]), result.seq]);
       return { ...result, duplicate: false };
-    }));
+    });
   }
 
   /**
@@ -1844,6 +1835,9 @@ export class CloudStore {
     if (this.latestOpSeq(user, doc, page) > 0) return false; // op content stands
     const blob = this.getPage(user, doc, page);
     if (!blob) return false; // nothing to migrate (fresh/op-born page)
+    if (!this.stagedPageFiles) {
+      return this.publishPage(user, doc, page, () => this.seedSnapshotFromBlob(user, doc, page));
+    }
     this.seedBase(user, doc, page, blob.bytes);
     return true;
   }
@@ -2720,15 +2714,18 @@ export class CloudStore {
       return { firstSeq: last, lastSeq: last };
     }
     const ts = Date.now();
-    const insert = this.db.query(
-      "INSERT INTO page_ops (user_id, doc, page, op, author, ts) VALUES (?, ?, ?, ?, ?, ?)",
-    );
+    const packed = this.opColumn === "stored_op";
+    const insert = this.db.query(packed
+      ? "INSERT INTO page_ops (user_id, doc, page, stored_op, op_raw_len, author, ts) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      : "INSERT INTO page_ops (user_id, doc, page, op, author, ts) VALUES (?, ?, ?, ?, ?, ?)");
+
     let firstSeq = 0;
     let lastSeq = 0;
     this.db.transaction(() => {
-      for (const op of ops) {
-        const seq = insert.run(user, doc, page, op, author, ts)
-          .lastInsertRowid as number;
+      for (const bytes of ops) {
+        const stored = packed ? packOp(this.opColumn, bytes) : null;
+        const seq = (stored ? insert.run(user, doc, page, stored.op, stored.rawLength, author, ts)
+          : insert.run(user, doc, page, bytes, author, ts)).lastInsertRowid as number;
         if (firstSeq === 0) firstSeq = seq;
         lastSeq = seq;
       }
@@ -2755,16 +2752,16 @@ export class CloudStore {
   ): { seq: number; op: Uint8Array; author: string | null; ts: number }[] {
     const rows = this.db
       .query<
-        { seq: number; op: Uint8Array; author: string | null; ts: number },
+        StoredOp & { seq: number; author: string | null; ts: number },
         [string, string, string, number]
       >(
-        `SELECT seq, op, author, ts FROM page_ops
+        `SELECT seq, ${storedOpSelect(this.opColumn)}, author, ts FROM page_ops
                  WHERE user_id=? AND doc=? AND page=? AND seq>? ORDER BY seq ASC LIMIT ${OPS_PAGE_LIMIT}`,
       )
       .all(user, doc, page, sinceSeq);
     return rows.map((r) => ({
       seq: r.seq,
-      op: new Uint8Array(r.op),
+      op: readStoredOp(r),
       author: r.author,
       ts: r.ts,
     }));
@@ -2832,6 +2829,9 @@ export class CloudStore {
     revert = false,
     atSeq?: number,
   ): number {
+    if (!this.stagedPageFiles) {
+      return this.publishPage(user, doc, page, () => this.putSnapshot(user, doc, page, bytes, revert, atSeq));
+    }
     // pin the op-log head this snapshot folds in: reconstruct replays only
     // ops with seq > op_seq. Captured BEFORE the INSERT so a concurrent
     // appendOps can't be double-counted (worse case it replays once, which
@@ -2857,9 +2857,7 @@ export class CloudStore {
       );
     }
     const opSeq = atSeq ?? currentHead;
-    const seq = this.insertSnapshotRow(user, doc, page, bytes, opSeq, revert);
-    if (!this.stagedPageFiles) this.pruneSupersededSnapshots(user, doc, page);
-    return seq;
+    return this.insertSnapshotRow(user, doc, page, bytes, opSeq, revert);
   }
 
   private pruneSupersededSnapshots(user: string, doc: string, page: string): void {
@@ -3187,12 +3185,12 @@ export class CloudStore {
     target: number,
   ): Op[] {
     return this.db
-      .query<{ op: Uint8Array }, [string, string, string, number, number]>(
-        `SELECT op FROM page_ops
+      .query<StoredOp, [string, string, string, number, number]>(
+        `SELECT ${storedOpSelect(this.opColumn)} FROM page_ops
                  WHERE user_id=? AND doc=? AND page=? AND seq>? AND seq<=? ORDER BY seq ASC`,
       )
       .all(user, doc, page, after, target)
-      .map((r) => decodeOp(new Uint8Array(r.op)));
+      .map((r) => decodeOp(readStoredOp(r)));
   }
 
   /**
@@ -3441,6 +3439,9 @@ export class CloudStore {
     page: string,
     opts: { keepAll?: boolean; keepRecentOps?: number } = {},
   ): { snapshotSeq: number | null; head: number; opsTruncated: number } {
+    if (!this.stagedPageFiles) {
+      return this.publishPage(user, doc, page, () => this.compact(user, doc, page, opts));
+    }
     const head = this.latestOpSeq(user, doc, page);
     if (head === 0) {
       // no ops to fold — nothing to compact.

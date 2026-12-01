@@ -181,6 +181,7 @@ test('op batch receipts expire only when the entire page stream is removed', asy
             const last = first === 'page_ops' ? 'page_snapshots' : 'page_ops'
             inspect.run(`DELETE FROM ${last} WHERE user_id=? AND doc=? AND page=?`, KEY)
             expect(receipts()).toEqual([])
+            expect(cloud.store.usageBytes(USER, 'created')).toBe(0)
         }
     } finally {
         inspect.close()

@@ -896,8 +896,32 @@ export class OfflineSession {
             // replacement can reorder authors; do not write to a wrong anchor.
             throw new Error('Cannot yet rebase pending native text anchors safely')
         }
-        if (receipt.kind !== 'stale') {
+        if (receipt.kind === 'stale') {
+            // A conflicting reply cannot establish a new basis on its own.
+            // Keep the exact old request until its successor is readable
+            // with a complete tail from the authority that saw the request.
             await this.pullOps(gen, true, {
+                requireSnapshot: true,
+                ...(publication.relayEpoch !== undefined && { authority: publication.relayEpoch }),
+                verify: (seq, cursor, observed) => {
+                    const sameCheckpointAuthority = publication.relayEpoch === undefined ||
+                        this.checkpointRelayAuthority === observed
+                    if (!Number.isSafeInteger(receipt.currentSeq) || receipt.currentSeq <= publication.baseSeq ||
+                        seq < receipt.currentSeq || (sameCheckpointAuthority &&
+                            (seq < this.lastSnapshotSeq || cursor < this.opCursor))) {
+                        throw new Error('Relay replacement checkpoint is not yet readable')
+                    }
+                },
+            }, false)
+        } else {
+            if (publication.relayEpoch !== undefined && receipt.authority === undefined) {
+                throw this.heldForRelayAuthority()
+            }
+            await this.pullOps(gen, true, {
+                // An exact receipt may survive a relay restart. Scope the
+                // read to the authority that returned it, so an unrelated
+                // replacement cannot satisfy the same numeric cursor.
+                ...(receipt.authority !== undefined && { authority: receipt.authority }),
                 verify: (seq, cursor) => {
                     const present = receipt.kind === 'ops' ? cursor >= receipt.lastSeq : seq >= receipt.seq
                     if (!present) throw new Error('Relay save is not yet readable')
@@ -915,17 +939,15 @@ export class OfflineSession {
             const rest = receipt.kind === 'stale' ? this.pendingOps : this.pendingOps.slice(publication.count)
                 .map(op => publication.textRefs ? acceptedTextEdit(op, publication.textRefs) : op)
             const queue = rest.length ? encodePending(rest, undefined, this.pendingRelayAuthority) : null
-            if (receipt.kind === 'stale') {
-                if (queue) await this.storage.set(this.pendingKey(), queue)
-            } else {
-                if (!await this.commitGuardedCheckpoint(this.checkpointEntries(), active, {
-                    key: this.pendingKey(), bytes: queue,
-                })) return
-                this.checkpointDirty = false
-                if (publication.textRefs) {
-                    for (const [id, edit] of this.capturedRootText) {
-                        this.capturedRootText.set(id, acceptedTextEdit(edit, publication.textRefs) as RootTextEdit)
-                    }
+            // Persist the proven replacement basis and retire the request in
+            // the same transaction, including when the request was rejected.
+            if (!await this.commitGuardedCheckpoint(this.checkpointEntries(), active, {
+                key: this.pendingKey(), bytes: queue,
+            })) return
+            this.checkpointDirty = false
+            if (receipt.kind !== 'stale' && publication.textRefs) {
+                for (const [id, edit] of this.capturedRootText) {
+                    this.capturedRootText.set(id, acceptedTextEdit(edit, publication.textRefs) as RootTextEdit)
                 }
             }
             this.pendingOps = rest
@@ -1017,20 +1039,24 @@ export class OfflineSession {
         gen: number,
         forceTail = false,
         receiptFold?: {
-            verify: (snapshotSeq: number, cursor: number) => void
-            complete: () => void
+            requireSnapshot?: true
+            authority?: string
+            verify: (snapshotSeq: number, cursor: number, authority: string | null | undefined) => void
+            complete?: () => void
         },
         persistCheckpoint = true,
     ): Promise<boolean> {
         const active = () => gen === this.generation && !this.disposed
         const connection = this.transport.pageEventsConnection
         let observed: string | null | undefined
-        const observe = this.tracksRelayAuthority ? (authority: string | null, guardedSave: boolean) => {
+        const expectedAuthority = receiptFold?.authority
+        const observe = this.tracksRelayAuthority || expectedAuthority !== undefined ? (authority: string | null, guardedSave: boolean) => {
             if (!guardedSave) authority = null
-            if (observed !== undefined && observed !== authority) throw this.heldForRelayAuthority()
+            if ((expectedAuthority !== undefined && authority !== expectedAuthority) ||
+                (observed !== undefined && observed !== authority)) throw this.heldForRelayAuthority()
             observed = authority
         } : undefined
-        let sinceSnapshot = this.bootstrapped ? this.lastSnapshotSeq : undefined
+        let sinceSnapshot = this.bootstrapped && !receiptFold?.requireSnapshot ? this.lastSnapshotSeq : undefined
         const readSnapshot = (since?: number) => this.transport.getSnapshot!(this.docId, this.pageId, since, observe)
         let snap = await readSnapshot(sinceSnapshot)
         if (!active()) return false
@@ -1059,14 +1085,16 @@ export class OfflineSession {
         let records: OpRecord[]
         try {
             records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId,
-                snap?.opSeq ?? (reset ? 0 : this.opCursor), snap?.seq ?? (reset ? 0 : this.lastSnapshotSeq))
+                snap?.opSeq ?? (reset ? 0 : this.opCursor), snap?.seq ?? (reset ? 0 : this.lastSnapshotSeq),
+                receiptFold?.authority)
         } catch (e) {
             if (!active()) return false
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
             snap = await readSnapshot()
             if (!active()) return false
-            records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0)
+            records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0,
+                receiptFold?.authority)
         }
         if (!active()) return false
         verifyAuthority()
@@ -1074,8 +1102,8 @@ export class OfflineSession {
         const batch = records.map((r) => decodeOp(r.op))
         const replacement = snap ? decodeSnapshot(snap.bytes) : null
         const replacementDoc = replacement ? RmDocument.parse(replacement.rm) : null
-        receiptFold?.verify(snap?.seq ?? (reset ? 0 : this.lastSnapshotSeq),
-            records.at(-1)?.seq ?? snap?.opSeq ?? (reset ? 0 : this.opCursor))
+        receiptFold?.verify(snap?.seq ?? (reset || receiptFold.requireSnapshot ? 0 : this.lastSnapshotSeq),
+            records.at(-1)?.seq ?? snap?.opSeq ?? (reset ? 0 : this.opCursor), observed)
         // A receipt proves remote durability, not successful local folding.
         // Defer observers and keep a rollback copy until the complete
         // authoritative state exists. A failed fold leaves the outbox visible.
@@ -1168,7 +1196,7 @@ export class OfflineSession {
             }
             throw error
         }
-        receiptFold?.complete()
+        receiptFold?.complete?.()
         let repaintNeeded = false
         const observeConfirmed = (callback: () => void) => {
             try {

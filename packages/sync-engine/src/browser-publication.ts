@@ -14,9 +14,9 @@ export interface BrowserPublication {
 }
 
 export type BrowserReceipt =
-    | { kind: 'stale' }
-    | { kind: 'ops'; lastSeq: number }
-    | { kind: 'snapshot'; seq: number }
+    | { kind: 'stale'; currentSeq: number }
+    | { kind: 'ops'; lastSeq: number; authority?: string }
+    | { kind: 'snapshot'; seq: number; authority?: string }
 
 export function encodePublicationBytes(bytes: Uint8Array): string {
     const parts: string[] = []

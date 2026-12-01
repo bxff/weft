@@ -95,7 +95,7 @@ export interface Transport {
         author: string | null,
     ): Promise<{ firstSeq: number; lastSeq: number }>
     /** Ops for a page with seq strictly greater than `sinceSeq`, in order. */
-    opsSince?(doc: string, page: string, sinceSeq: number, snapshotSeq?: number): Promise<OpRecord[]>
+    opsSince?(doc: string, page: string, sinceSeq: number, snapshotSeq?: number, authority?: string): Promise<OpRecord[]>
     /** Latest whole-page snapshot, or null. `opSeq` is the op-log head folded
      *  into it: reconstruct = these bytes + opsSince(opSeq). `ifSeqGt` makes
      *  the fetch conditional: null when the latest seq is not greater, so

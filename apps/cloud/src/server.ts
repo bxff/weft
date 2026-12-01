@@ -21,7 +21,7 @@ import {
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { decodeSnapshotBatch, encodeSnapshot, SNAPSHOT_BATCH_CONTENT_TYPE } from "@weft/sync-engine";
+import { decodeSnapshotBatch, encodeSnapshot, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
@@ -365,7 +365,7 @@ export function startCloud(
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-publication-status, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-publication-status, x-op-batch-id, x-snapshot-publication-id, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -1883,6 +1883,7 @@ export function startCloud(
             return range;
           };
           let range;
+          const receiptHeaders = guarded ? { "x-op-batch-id": id!, "x-weft-snapshot-authority": snapshotAuthority } : {};
           if (guarded) {
             try {
               const result = store.publishOpsOnce(user, doc, page, `${authority}:${id!.toLowerCase()}`, body.bytes, () => {
@@ -1894,9 +1895,9 @@ export function startCloud(
               if (result.kind === "wrong-epoch") return refusedAuthority();
               if (result.kind === "stale") return json({
                 error: "snapshot base advanced", reason: "snapshot-base", currentSeq: result.currentSeq,
-              }, 409);
+              }, 409, receiptHeaders);
               if (result.kind === "reused") return json({ error: "op batch ID already used", reason: "batch-id-reused" }, 409);
-              if (result.duplicate) return json(result.range);
+              if (result.duplicate) return json(result.range, 200, receiptHeaders);
               range = result.range;
             } catch (error) {
               if (error instanceof Response) return error;
@@ -1913,7 +1914,7 @@ export function startCloud(
             page,
             lastSeq: range.lastSeq,
           });
-          return json(range);
+          return json(range, 200, receiptHeaders);
         }
         if (endpoint === "ops" && req.method === "GET") {
           store.seedSnapshotFromBlob(user, doc, page);
@@ -1924,6 +1925,7 @@ export function startCloud(
           // silently diverge. 410 tells it to re-bootstrap from the latest
           // snapshot instead. Keep-all pages have floor 0 and never hit this.
           const range = store.readOpPage(user, doc, page, since);
+          const headers = guardedSaves ? { "x-weft-snapshot-authority": snapshotAuthority } : {};
           if (range.truncated) {
             return json(
               {
@@ -1932,6 +1934,7 @@ export function startCloud(
                 floorSeq: range.floor,
               },
               410,
+              headers,
             );
           }
           return json({
@@ -1944,7 +1947,7 @@ export function startCloud(
             head: range.head,
             snapshotSeq: range.snapshotSeq,
             floor: range.floor,
-          });
+          }, 200, headers);
         }
       }
 
@@ -2032,6 +2035,9 @@ export function startCloud(
             user, doc, page, body.bytes, publication,
             () => storageGuard(user, body.bytes.length + (publication ? saveReceiptBytes(user, doc, page) : 0), doc), batch,
           );
+          const receiptHeaders = publication ? {
+            "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
+          } : {};
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
@@ -2040,7 +2046,7 @@ export function startCloud(
           if (result.kind === "stale") {
             return json({
               error: "snapshot base advanced", reason: "snapshot-base", currentSeq: result.currentSeq,
-            }, 409);
+            }, 409, receiptHeaders);
           }
           const { seq, merged, duplicate } = result;
           if (!duplicate) emit(user, {
@@ -2054,7 +2060,7 @@ export function startCloud(
           // merged: the stored snapshot is a SUPERSET of what this client
           // sent (concurrent tablet content union-merged in) — the client
           // must pull it back or its replica misses that content.
-          return json({ seq, merged });
+          return json({ seq, merged }, 200, receiptHeaders);
         }
         if (!isBatch && req.method === "GET") {
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
@@ -2445,6 +2451,9 @@ export function startCloud(
       if (err instanceof RootTextAuthorConflict) {
         // A legacy tablet treats 409 as permission to fetch a different page.
         return json({ error: "unresolved-text-author" }, 422);
+      }
+      if (err instanceof SnapshotImageConflict) {
+        return json({ error: "unresolved-image-merge" }, 422);
       }
       if (err instanceof Error && "code" in err &&
           (err.code === "ENOSPC" || err.code === "EDQUOT" || err.code === "SQLITE_FULL")) {

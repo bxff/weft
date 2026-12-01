@@ -309,6 +309,44 @@ test.each(cases)('%s rolls back its entire publication on a delivery failure', a
     }
 })
 
+
+test('ordinary op-only acknowledgements use a durable SQLite transaction without checkpoint I/O', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-operation-durability-'))
+    const dbPath = join(dir, 'relay.sqlite')
+    const priorEnv = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const server = startCloud({ port: 0, db: dbPath })
+    const { store } = server
+    const internals = store as unknown as { db: Database, syncPath(path: string): void }
+    const observer = new Database(dbPath, { readonly: true })
+    try {
+        const record = store.recordOpChange.bind(store)
+        const recorded = spyOn(store, 'recordOpChange').mockImplementation((...args) => {
+            expect(internals.db.inTransaction).toBe(true)
+            expect(internals.db.query('PRAGMA synchronous').values()).toEqual([[2]])
+            expect(observer.query('SELECT seq FROM page_ops').all()).toEqual([])
+            record(...args)
+        })
+        const blobSync = spyOn(internals, 'syncPath')
+        const result = await fetch(`http://localhost:${server.port}/api/documents/${DOC}/pages/${PAGE}/ops`, {
+            method: 'POST', headers: { authorization: `Bearer ${TOKEN}` },
+            body: JSON.stringify({ ops: [Buffer.from(operation).toString('base64')] }),
+        })
+        expect(result.status).toBe(200)
+        expect(recorded).toHaveBeenCalledTimes(1)
+        expect(blobSync).not.toHaveBeenCalled()
+        expect(observer.query('SELECT seq FROM page_ops').all()).toEqual([{ seq: 1 }])
+        expect(internals.db.query('PRAGMA synchronous').values()).toEqual([[1]])
+    } finally {
+        observer.close()
+        server.stop()
+        internals.db.close()
+        if (priorEnv === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = priorEnv
+        rmSync(dir, { force: true, recursive: true })
+    }
+})
+
 test.each(['ABORT', 'ROLLBACK'] as const)('automatic checkpoint failure with SQLite %s respects the transaction boundary', async (action) => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-publication-'))
     const dbPath = join(dir, 'relay.sqlite')
@@ -575,9 +613,11 @@ test('a restarted relay confirms a lost native-text reply but a same-sequence ar
 
         relay.stop()
         relay = startCloud({ port: 0, db })
-        expect(await authority()).not.toBe(epoch)
+        const restartedAuthority = await authority()
+        expect(restartedAuthority).not.toBe(epoch)
         const exact = await send()
         expect(exact.status).toBe(200)
+        expect(exact.headers.get('x-weft-snapshot-authority')).toBe(restartedAuthority)
         expect(await exact.json()).toEqual(receipt)
         expect((await send(crypto.randomUUID())).status).toBe(409)
         expect((await send(id, 'dev:unrelated')).status).toBe(409)
