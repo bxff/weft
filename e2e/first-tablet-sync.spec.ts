@@ -12,7 +12,7 @@ test('install, tablet contact, empty list, and arriving notebook are distinct', 
     // This browser cannot subscribe to updates. The guided view still recovers.
     await page.routeWebSocket('**/ws?*', (ws) => ws.close())
     await page.goto('/install')
-    await expect(page.getByText('6. Check your first sync.')).toBeVisible()
+    await expect(page.getByText('Check your first sync.', { exact: false })).toBeVisible()
     const pairing = page.waitForResponse((r) => r.url().endsWith('/api/pair'))
     await page.getByRole('button', { name: 'Generate my token' }).click()
     const { token } = await (await pairing).json()

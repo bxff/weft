@@ -187,6 +187,30 @@ describe('commutativity + idempotence', () => {
         expect(liveKeys(doc)).toEqual([]) // only a1 was added, and it's dead
     })
 
+    test('carried erases exclude system and ambiguous UUID references', () => {
+        const doc = RmDocument.empty(A)
+        const authors = doc.blocks.find(block => block.type === 'authorIds')!
+        authors.authors.set(2, A.toUpperCase())
+        const erases = new Set<string>()
+        const system: TombstoneOp = { op: 'tombstone', id: { author: null, clock: 900 } }
+        applyInkDeltas(doc, [tomb, system], erases)
+        expect(erases.size).toBe(0)
+        applyInkDeltas(doc, [a1, { ...b1, id: system.id }], erases)
+        expect(liveKeys(doc).sort()).toEqual([`${A}:10`, 'sys:900'].sort())
+    })
+
+    test('keeps only the latest 1024 unmaterialized erases for subsequent batches', () => {
+        const doc = RmDocument.empty(A)
+        const erases = new Set<string>()
+        const ops = Array.from({ length: 1025 }, (_, index): TombstoneOp => ({
+            op: 'tombstone', id: { author: A, clock: index + 100 },
+        }))
+        applyInkDeltas(doc, ops, erases)
+        expect(erases.size).toBe(1024)
+        expect(erases.has(`${A}:100`)).toBe(false)
+        expect(erases.has(`${A}:1124`)).toBe(true)
+    })
+
     test('applying an empty delta list is a no-op', () => {
         const doc = RmDocument.parse(base.serialize())
         const before = crdtState(doc)

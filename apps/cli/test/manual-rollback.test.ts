@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -106,6 +106,15 @@ case "$1 $2" in
     *) exit 1 ;;
 esac
 `)
+        mock('dbus-send', `
+printf 'probe\\n' >> "$TABLET/dbus.log"
+case "$FAILURE" in
+    wrong-owner) echo '  uint32 222'; exit 0 ;;
+    auto-missing-owner) exit 1 ;;
+    delayed-owner) [ "$(cat "$TABLET/dbus.log")" != probe ] || exit 1 ;;
+esac
+echo '  uint32 111'
+`)
         mock('weft-test-profile', `
 test "$1" = --check-dbus-profile || exit 2
 printf "%s\\n" "$*" >> "$TABLET/probe.log"
@@ -142,6 +151,7 @@ esac
         mock('systemctl', `
 printf '%s\\n' "$*" >> "$TABLET/systemctl.log"
 case "$*" in
+    "show --property=MainPID --value weft.service") echo 111 ;;
     "is-enabled rm-sync.service"|"is-enabled rm-sync")
         if [ -f "$TABLET/stock-mask" ]; then echo masked; exit 1; fi
         if [ -f "$TABLET/stock-mask-runtime" ]; then echo masked-runtime; exit 1; fi
@@ -199,7 +209,7 @@ esac
             env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: failure === 'auto-vs-release' ? packedCli : cli },
         })
         const calls = existsSync(path('systemctl.log')) ? readFileSync(path('systemctl.log'), 'utf8') : ''
-        if (failure === 'success' || failure === 'auto-success' || failure === 'release' || failure === 'release-same' || failure.includes('-vs-') || staleActivation) {
+        if (failure === 'success' || failure === 'auto-success' || failure === 'delayed-owner' || failure === 'release' || failure === 'release-same' || failure.includes('-vs-') || staleActivation) {
             expect(run.exitCode, run.stderr.toString()).toBe(0)
             expect(existsSync(path('stock-mask'))).toBe(true)
             expect(existsSync(path('stock-active'))).toBe(false)
@@ -270,6 +280,11 @@ esac
             expect(readFileSync(path('contender.log'), 'utf8')).toContain('Could not lock setup activation')
             const staged = readFileSync(path('scp.log'), 'utf8').trim().split('\n')
             expect(new Set(staged).size).toBe(2)
+        }
+        if (failure === 'delayed-owner') expect(readFileSync(path('dbus.log'), 'utf8')).toBe('probe\nprobe\n')
+        if (failure === 'wrong-owner' || failure === 'auto-missing-owner') {
+            expect(run.stderr.toString()).toContain('Weft did not claim the sync bus name')
+            expect(readFileSync(path('dbus.log'), 'utf8')).toBe('probe\n'.repeat(5))
         }
     } finally {
         rmSync(dir, { recursive: true, force: true })

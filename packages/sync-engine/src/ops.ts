@@ -280,12 +280,37 @@ function findItem(doc: RmDocument, id: CrdtId): { itemId: CrdtId } | undefined {
 export class InkDeltaApplier {
     private pendingTombstones = new Set<string>()
 
-    constructor(private readonly doc: RmDocument) {}
+    constructor(private readonly doc: RmDocument, private readonly recentErases?: Set<string>) {}
+
+    private retainedKey(ref: OpRef): string | undefined {
+        // An unresolved .rm author can be exposed as a system reference.
+        // Only keep an explicit UUID with a unique mapping in this page.
+        if (!this.recentErases || typeof ref.author !== 'string' || !Number.isSafeInteger(ref.clock) || ref.clock < 0 ||
+            !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref.author)) return
+        const uuid = ref.author.toLowerCase()
+        let matched = false
+        for (const current of this.doc.authorTable().values()) {
+            if (current.toLowerCase() !== uuid) continue
+            if (matched) return
+            matched = true
+        }
+        return `${uuid}:${ref.clock}`
+    }
 
     apply(op: AddItemOp | TombstoneOp): void {
         if (op.op === 'tombstone') {
             const id = opRefToId(this.doc, op.id)
-            if (!this.doc.tombstone(id)) this.pendingTombstones.add(crdtIdKey(id))
+            if (this.doc.tombstone(id)) return
+            this.pendingTombstones.add(crdtIdKey(id))
+            const key = this.retainedKey(op.id)
+            if (key && this.recentErases && !findItem(this.doc, id)) {
+                this.recentErases.delete(key)
+                this.recentErases.add(key)
+                if (this.recentErases.size > 1024) {
+                    const oldest = this.recentErases.values().next().value
+                    if (oldest !== undefined) this.recentErases.delete(oldest)
+                }
+            }
             return
         }
         const itemId = opRefToId(this.doc, op.id)
@@ -293,7 +318,9 @@ export class InkDeltaApplier {
         if (op.payload.kind !== 'line') {
             throw new Error(`InkDeltaApplier: ${op.payload.kind} addItem not yet supported`)
         }
-        const tombstoned = this.pendingTombstones.delete(crdtIdKey(itemId))
+        const key = this.recentErases?.size ? this.retainedKey(op.id) : undefined
+        const earlierErase = key ? this.recentErases?.delete(key) : false
+        const tombstoned = this.pendingTombstones.delete(crdtIdKey(itemId)) || earlierErase
         const block: SceneLineItemBlock = {
             type: 'sceneLineItem',
             version: { min: 0, current: 2 },
@@ -323,8 +350,10 @@ export class InkDeltaApplier {
 }
 
 /** Apply a batch of ink deltas to `doc` in any order, converging. */
-export function applyInkDeltas(doc: RmDocument, ops: (AddItemOp | TombstoneOp)[]): void {
-    const applier = new InkDeltaApplier(doc)
+export function applyInkDeltas(
+    doc: RmDocument, ops: (AddItemOp | TombstoneOp)[], recentErases?: Set<string>,
+): void {
+    const applier = new InkDeltaApplier(doc, recentErases)
     for (const op of ops) applier.apply(op)
 }
 
