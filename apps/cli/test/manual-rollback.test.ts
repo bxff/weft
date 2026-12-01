@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -52,6 +52,15 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl',
         mock('sleep', 'exit 0')
         mock('mount', 'printf "%s\\n" "$*" >> "$TABLET/mount.log"')
         mock('wget', 'case "$FAILURE" in *health) exit 1 ;; *) exit 0 ;; esac')
+        mock('dbus-send', `
+printf 'probe\\n' >> "$TABLET/dbus.log"
+case "$FAILURE" in
+    wrong-owner) echo '  uint32 222'; exit 0 ;;
+    auto-missing-owner) exit 1 ;;
+    delayed-owner) [ "$(cat "$TABLET/dbus.log")" != probe ] || exit 1 ;;
+esac
+echo '  uint32 111'
+`)
         mock('scp', `
 for arg do target=$arg; done
 target=$(printf '%s' "$target" | cut -d: -f2-)
@@ -82,6 +91,7 @@ esac
         mock('systemctl', `
 printf '%s\\n' "$*" >> "$TABLET/systemctl.log"
 case "$*" in
+    "show --property=MainPID --value weft.service") echo 111 ;;
     "is-enabled rm-sync.service"|"is-enabled rm-sync")
         if [ -f "$TABLET/stock-mask" ]; then echo masked; exit 1; fi
         if [ -f "$TABLET/stock-mask-runtime" ]; then echo masked-runtime; exit 1; fi
@@ -124,7 +134,7 @@ esac
             env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '' },
         })
         const calls = existsSync(path('systemctl.log')) ? readFileSync(path('systemctl.log'), 'utf8') : ''
-        if (failure === 'success' || failure === 'auto-success' || staleActivation) {
+        if (failure === 'success' || failure === 'auto-success' || failure === 'delayed-owner' || staleActivation) {
             expect(run.exitCode, run.stderr.toString()).toBe(0)
             expect(existsSync(path('stock-mask'))).toBe(true)
             expect(existsSync(path('stock-active'))).toBe(false)
@@ -176,6 +186,11 @@ esac
         if (failure === 'auto-config-stage' || fallbackBusy || flockBusy) expect(calls).toBe('')
         if (fallbackBusy) expect(run.stderr.toString()).toContain('restart the tablet if setup was interrupted')
         if (flockBusy) expect(run.stderr.toString()).toContain('another setup may be in progress')
+        if (failure === 'delayed-owner') expect(readFileSync(path('dbus.log'), 'utf8')).toBe('probe\nprobe\n')
+        if (failure === 'wrong-owner' || failure === 'auto-missing-owner') {
+            expect(run.stderr.toString()).toContain('Weft did not claim the sync bus name')
+            expect(readFileSync(path('dbus.log'), 'utf8')).toBe('probe\n'.repeat(5))
+        }
     } finally {
         rmSync(dir, { recursive: true, force: true })
     }
