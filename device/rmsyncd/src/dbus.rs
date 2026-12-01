@@ -1,11 +1,49 @@
-//! D-Bus interface for the tablet synchronization service
-//! 3.26+ on Paper Pro. Wire signatures are exact: Qt silently drops mismatched
-//! signals.
+//! Tablet editor D-Bus compatibility. The selected interface must match the
+//! editor's firmware, including nested types in signal bodies.
+
+mod current;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use zbus::{connection::Builder, interface};
+
+const SERVICE: &str = "no.remarkable.sync";
+const PATH: &str = "/Synchronizer";
+const CURRENT_FIRMWARE: &str = "20261028104944";
+type ExecuteRequest = (Vec<String>, Vec<String>, Vec<String>, bool);
+type EntryId = (Vec<u8>,);
+type Paths = (Vec<Vec<u8>>,);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    Legacy,
+    Current,
+}
+
+impl Profile {
+    fn for_firmware(firmware: &str) -> Self {
+        if firmware == CURRENT_FIRMWARE {
+            Self::Current
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Bus {
+    conn: Arc<zbus::Connection>,
+    profile: Profile,
+}
+
+impl Bus {
+    pub fn connection(&self) -> &zbus::Connection {
+        &self.conn
+    }
+}
 
 pub struct Synchronizer {
     conn: Option<Arc<zbus::Connection>>,
@@ -46,7 +84,7 @@ impl Synchronizer {
 
     /// Called by xochitl when it wants a sync pass.
     #[zbus(name = "execute")]
-    fn execute(&mut self, base_path: &str, _request: (Vec<String>, Vec<String>, Vec<String>, bool)) {
+    fn execute(&mut self, base_path: &str, _request: ExecuteRequest) {
         eprintln!("dbus <- execute({base_path})");
         if let Some(conn) = &self.conn {
             let conn = conn.clone();
@@ -121,13 +159,13 @@ impl Synchronizer {
     #[zbus(signal, name = "documentFinished")]
     async fn document_finished(
         ctxt: &zbus::SignalContext<'_>,
-        id: (Vec<u8>,),
-        paths: (Vec<Vec<u8>>,),
-        deleted_paths: (Vec<Vec<u8>>,),
+        id: EntryId,
+        paths: Paths,
+        deleted_paths: Paths,
     ) -> zbus::Result<()>;
 
     #[zbus(signal, name = "pathsDeleted")]
-    async fn paths_deleted(ctxt: &zbus::SignalContext<'_>, paths: (Vec<Vec<u8>>,)) -> zbus::Result<()>;
+    async fn paths_deleted(ctxt: &zbus::SignalContext<'_>, paths: Paths) -> zbus::Result<()>;
 
     #[zbus(signal, name = "syncProgressChanged")]
     async fn sync_progress_changed(
@@ -145,40 +183,50 @@ impl Synchronizer {
     ) -> zbus::Result<()>;
 }
 
-/// Claim `no.remarkable.sync` and serve the interface. Returns the connection
-/// for use by the HTTP server's reload trigger.
-pub async fn start() -> zbus::Result<Arc<zbus::Connection>> {
+/// Claim the editor's sync service with the interface for this firmware.
+pub async fn start(firmware: &str) -> zbus::Result<Bus> {
+    let bus = start_on(Builder::system()?, Profile::for_firmware(firmware)).await?;
+    eprintln!("dbus: claimed {SERVICE} with {:?} profile", bus.profile);
+    Ok(bus)
+}
+
+async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
+    let builder = builder.name(SERVICE)?;
+    if profile == Profile::Current {
+        let conn = builder.serve_at(PATH, current::Synchronizer)?.build().await?;
+        return Ok(Bus { conn: Arc::new(conn), profile });
+    }
+
     let sync = Synchronizer {
         conn: None,
         pending_doc_id: Arc::new(Mutex::new(None)),
         pending_paths: Arc::new(Mutex::new(vec![])),
     };
-    let conn = Builder::system()?
-        .name("no.remarkable.sync")?
-        .serve_at("/Synchronizer", sync)?
-        .build()
-        .await?;
+    let conn = builder.serve_at(PATH, sync)?.build().await?;
     let conn = Arc::new(conn);
     {
         let iface = conn
             .object_server()
-            .interface::<_, Synchronizer>("/Synchronizer")
+            .interface::<_, Synchronizer>(PATH)
             .await?;
         iface.get_mut().await.conn = Some(conn.clone());
     }
-    eprintln!("dbus: claimed no.remarkable.sync");
-    Ok(conn)
+    Ok(Bus { conn, profile })
 }
 
 /// Trigger a document reload (called by the cloud loop after it writes
 /// pulled pages / metadata so an open doc repaints).
-pub async fn trigger_reload(conn: &zbus::Connection, doc_id: &str, changed_paths: &[String]) {
-    if let Err(e) = emit_full_sync_sequence(conn, doc_id, changed_paths).await {
+pub async fn trigger_reload(bus: &Bus, doc_id: &str, changed_paths: &[String]) {
+    let result = match bus.profile {
+        Profile::Legacy => emit_full_sync_sequence(bus.connection(), doc_id, changed_paths).await,
+        Profile::Current => current::emit_reload(bus.connection(), doc_id, changed_paths).await,
+    };
+    if let Err(e) = result {
         eprintln!("dbus x reload emit error: {e}");
     }
 }
 
-/// The exact signal choreography of the real rm-sync.
+/// Reload sequence used by older editor versions.
 async fn emit_full_sync_sequence(
     conn: &zbus::Connection,
     doc_id: &str,
@@ -186,7 +234,7 @@ async fn emit_full_sync_sequence(
 ) -> zbus::Result<()> {
     let iface = conn
         .object_server()
-        .interface::<_, Synchronizer>("/Synchronizer")
+        .interface::<_, Synchronizer>(PATH)
         .await?;
     let ctxt = iface.signal_context();
 
@@ -226,7 +274,7 @@ async fn emit_full_sync_sequence(
 async fn emit_empty_sync(conn: &zbus::Connection) -> zbus::Result<()> {
     let iface = conn
         .object_server()
-        .interface::<_, Synchronizer>("/Synchronizer")
+        .interface::<_, Synchronizer>(PATH)
         .await?;
     let ctxt = iface.signal_context();
     let empty: (Vec<Vec<u8>>,) = (vec![],);
