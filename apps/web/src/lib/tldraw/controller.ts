@@ -5,6 +5,8 @@
  */
 
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
+import { getAuthToken, libraryViewScope } from '../auth'
+import { connection } from '../settings'
 import {
     AssetRecordType,
     createShapeId,
@@ -415,7 +417,8 @@ export class StudioController {
         ])
         if (this.disposed) return
         const primaryAtOpen = cachePrimary || this.pageLockRelease !== null
-        this.deviceTextScope = libraryCacheScope()
+        const openedRelay = connection().cloudUrl
+        this.deviceTextScope = libraryViewScope()
         this.sessionOpening = OfflineSession.open(
             storage,
             this.opts.transport,
@@ -448,7 +451,18 @@ export class StudioController {
         // A closing controller already waits for this session and drains it.
         if (this.disposed) return
         if (!primaryAtOpen && this.pageLockRelease) void this.session.promoteToCachePrimary()
-        await this.restoreDeviceTextConflict()
+        if (this.deviceTextScope) {
+            await this.restoreDeviceTextConflict()
+        } else {
+            // The editor may have opened from a local cache while Clerk was
+            // still initializing. Pin the first confirmed owner before reading
+            // any conflict that belongs to that account.
+            void getAuthToken().then(bearer => {
+                if (!bearer || this.disposed || connection().cloudUrl !== openedRelay) return
+                this.deviceTextScope = libraryViewScope(bearer)
+                if (this.deviceTextScope) return this.restoreDeviceTextConflict()
+            }).catch(() => {})
+        }
         if (this.disposed) return
         this.registerImageDrop()
         this.renderInitial()
@@ -2128,8 +2142,12 @@ export class StudioController {
         return !this.deviceTextDraft && !this.deviceTextWork && !this.deviceTextConflict
     }
 
+    private ownsDeviceTextConflicts(): boolean {
+        return this.deviceTextScope !== null && this.deviceTextScope === libraryViewScope()
+    }
+
     private deviceTextConflictPrefix(): string | null {
-        if (!this.deviceTextScope || this.deviceTextScope !== libraryCacheScope()) return null
+        if (!this.deviceTextScope) return null
         const page = [this.opts.docId, this.opts.pageId].map(encodeURIComponent).join('/')
         return `device-text-draft/${this.deviceTextScope}/${page}/`
     }
@@ -2142,13 +2160,13 @@ export class StudioController {
     private async restoreDeviceTextConflict(replacing: StudioController['deviceTextConflict'] = null): Promise<void> {
         const prefix = this.deviceTextConflictPrefix()
         try {
-            for (const key of prefix ? await storage.keys(prefix) : []) {
+            for (const key of prefix && this.ownsDeviceTextConflicts() ? await storage.keys(prefix) : []) {
                 const bytes = await storage.get(key)
                 if (!bytes) continue
                 try {
                     const richText = JSON.parse(new TextDecoder().decode(bytes)) as TLRichText
                     const text = richTextToLines(richText).map((line) => line.text).join('\n')
-                    if (this.disposed || this.deviceTextConflictPrefix() !== prefix || this.deviceTextConflict !== replacing) return
+                    if (this.disposed || !this.ownsDeviceTextConflicts() || this.deviceTextConflict !== replacing) return
                     this.setDeviceTextConflict({ text, richText, key, saved: true })
                     return
                 } catch {
@@ -2158,7 +2176,9 @@ export class StudioController {
         } catch {
             // An unavailable cache is not a valid draft to display.
         }
-        if (replacing && this.deviceTextConflict === replacing) this.setDeviceTextConflict(null)
+        if (replacing && this.deviceTextConflict === replacing && (!prefix || this.ownsDeviceTextConflicts())) {
+            this.setDeviceTextConflict(null)
+        }
     }
 
     private async preserveDeviceTextConflict(richText: TLRichText, text: string): Promise<void> {
@@ -2173,7 +2193,11 @@ export class StudioController {
                 // Do not promise survival when the browser rejected the draft write.
             }
         }
-        this.setDeviceTextConflict({ text, richText, key, saved: key !== null })
+        // A completed write still belongs to the original owner even if
+        // the account changed while IndexedDB was committing it.
+        if (!this.disposed && (!prefix || this.ownsDeviceTextConflicts())) {
+            this.setDeviceTextConflict({ text, richText, key, saved: key !== null })
+        }
     }
 
     async useCurrentDeviceText(): Promise<void> {
@@ -2181,7 +2205,7 @@ export class StudioController {
         if (!conflict) return
         if (conflict.key) {
             const prefix = this.deviceTextConflictPrefix()
-            if (!prefix || !conflict.key.startsWith(prefix)) return
+            if (!prefix || !this.ownsDeviceTextConflicts() || !conflict.key.startsWith(prefix)) return
             await storage.delete(conflict.key)
         }
         if (this.disposed || this.deviceTextConflict !== conflict) return
