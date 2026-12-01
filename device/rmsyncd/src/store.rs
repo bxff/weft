@@ -3,9 +3,9 @@
 //! Page content is opaque bytes; a revision is sha256(bytes), the same hash
 //! xochitl stores in .tree, so revision identity == Merkle identity.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +23,7 @@ pub struct Store {
     tree_lock: Arc<Mutex<()>>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct PageEntry {
     pub id: String,
     #[serde(rename = "lastModified", skip_serializing_if = "Option::is_none")]
@@ -34,6 +34,10 @@ pub struct PageEntry {
     /// For pdf/epub docs: index into the underlying file's pages.
     #[serde(rename = "fileIndex", skip_serializing_if = "Option::is_none")]
     pub file_index: Option<u64>,
+    /// Native cPages position key, forwarded so replicas do not need to
+    /// generate indices for notebooks created by a modern tablet.
+    #[serde(rename = "nativeIndex", skip_serializing_if = "Option::is_none")]
+    pub native_index: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -353,38 +357,80 @@ impl Store {
         atomic_write(&dir.join(file), bytes)
     }
 
-    /// Materialize a new empty notebook: write `<doc>.metadata` + `<doc>.content`
-    /// so xochitl lists and opens it. First page's `.rm` bytes arrive via the
-    /// normal page pull. Idempotent: returns false if `<doc>.metadata` already
-    /// exists. Only ever writes new files under `doc`, never the shared `.tree`.
+    /// Materialize a complete notebook catalogue before making it visible.
+    /// The .rm bytes arrive via the ordinary page pull. Never overwrite an
+    /// existing notebook or publish only the valid prefix of a corrupt list.
     pub fn create_notebook(
         &self,
         doc: &str,
         name: &str,
         parent: &str,
-        page: &str,
-        template: &str,
+        last_modified: u64,
+        pages: &[PageEntry],
     ) -> bool {
-        if !safe_id(doc) || !safe_id(page) {
+        if !safe_id(doc) || pages.is_empty() {
             return false;
         }
         let meta_path = self.xochitl_dir.join(format!("{doc}.metadata"));
         if meta_path.exists() {
-            return false; // already materialized
+            return false;
         }
+        let mut seen = HashSet::new();
+        if pages
+            .iter()
+            .any(|page| !safe_id(&page.id) || !seen.insert(&page.id))
+        {
+            return false;
+        }
+
+        let positions: Option<Vec<_>> = pages
+            .iter()
+            .map(|page| {
+                page.native_index.as_deref().filter(|key| {
+                    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+            })
+            .collect();
+        let positions = positions.filter(|keys| keys.windows(2).all(|pair| pair[0] < pair[1]));
+        if positions.is_none() && pages.len() > 25 * 26 {
+            // Old relay catalogues carry page order but no native positions.
+            // Only use the known two-letter key range ba–zz. Do not invent a
+            // native encoding or silently drop the remaining pages.
+            return false;
+        }
+        let entries: Vec<_> = pages
+            .iter()
+            .enumerate()
+            .map(|(i, page)| {
+                let position = match &positions {
+                    Some(keys) => keys[i].to_owned(),
+                    None => String::from_utf8(vec![b'b' + (i / 26) as u8, b'a' + (i % 26) as u8])
+                        .expect("lowercase ASCII position key"),
+                };
+                let template = page
+                    .template
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Blank");
+                serde_json::json!({
+                    "id": page.id,
+                    "idx": { "timestamp": "1:2", "value": position },
+                    "template": { "timestamp": "1:1", "value": template },
+                })
+            })
+            .collect();
+        let first = &pages[0].id;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
             .to_string();
-        let tpl = if template.is_empty() { "Blank" } else { template };
-
-        // Exact field set of a real on-device notebook: xochitl won't list a doc
-        // whose .metadata carries pending-sync flags (deleted/synced/modified/
-        // metadatamodified/version) or is missing new/source.
+        // Pairing another device does not edit the notebook. Keep the relay
+        // revision instead of making a newly materialized catalogue win LWW
+        // simply because this tablet fetched it later.
         let metadata = serde_json::json!({
             "createdTime": now,
-            "lastModified": now,
+            "lastModified": last_modified.to_string(),
             "lastOpened": now,
             "lastOpenedPage": 0,
             "new": false,
@@ -398,7 +444,7 @@ impl Store {
             "fileType": "notebook",
             "formatVersion": 2,
             "coverPageNumber": 0,
-            "pageCount": 1,
+            "pageCount": pages.len(),
             "orientation": "portrait",
             "textAlignment": "justify",
             "textScale": 1,
@@ -408,32 +454,23 @@ impl Store {
             "tags": [],
             "extraMetadata": {},
             "cPages": {
-                "lastOpened": { "timestamp": "1:1", "value": page },
+                "lastOpened": { "timestamp": "1:1", "value": first },
                 "original": { "timestamp": "0:0", "value": -1 },
-                "pages": [
-                    {
-                        "id": page,
-                        "idx": { "timestamp": "1:2", "value": "ba" },
-                        "template": { "timestamp": "1:1", "value": tpl }
-                    }
-                ],
-                "uuids": [ { "first": page, "second": 1 } ]
+                "pages": entries,
+                "uuids": [ { "first": first, "second": 1 } ]
             }
         });
 
-        let Ok(meta_json) = serde_json::to_string(&metadata) else {
+        if std::fs::create_dir_all(self.xochitl_dir.join(doc)).is_err() {
             return false;
-        };
-        // .metadata written LAST: xochitl keys off it, so it never sees a doc
-        // whose .content isn't ready.
-        let _ = std::fs::create_dir_all(self.xochitl_dir.join(doc));
-        if let Ok(content_json) = serde_json::to_string(&content) {
-            let _ = atomic_write(
-                &self.xochitl_dir.join(format!("{doc}.content")),
-                content_json.as_bytes(),
-            );
         }
-        atomic_write(&meta_path, meta_json.as_bytes()).is_ok()
+        let content_path = self.xochitl_dir.join(format!("{doc}.content"));
+        // A failed .content write must not expose an empty local catalogue
+        // that a subsequent inventory push could publish as authoritative.
+        if atomic_write(&content_path, content.to_string().as_bytes()).is_err() {
+            return false;
+        }
+        atomic_write(&meta_path, metadata.to_string().as_bytes()).is_ok()
     }
 
     /// Materialize a new folder: a `CollectionType` `.metadata`, no `.content`,
@@ -897,6 +934,7 @@ impl Store {
 
 fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<PageEntry> {
     let mut pages = Vec::new();
+    let is_notebook = content.get("fileType").and_then(|v| v.as_str()) == Some("notebook");
     // Format v2: cPages.pages = [{id, template: {value}, redir: {value}, deleted?}]
     if let Some(arr) = content
         .pointer("/cPages/pages")
@@ -913,12 +951,18 @@ fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<Page
                     .filter(|t| !t.is_empty() && *t != "Blank")
                     .map(String::from);
                 let file_index = p.pointer("/redir/value").and_then(|v| v.as_u64());
+                let native_index = if is_notebook {
+                    p.pointer("/idx/value").and_then(|v| v.as_str()).map(String::from)
+                } else {
+                    None
+                };
                 pages.push(PageEntry {
                     id: id.to_string(),
                     last_modified: modified_since_epoch(&dir.join(doc_id).join(format!("{id}.rm")))
                         .map(|d| d.as_secs()),
                     template,
                     file_index,
+                    native_index,
                 });
             }
         }
@@ -934,6 +978,7 @@ fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<Page
                         .map(|d| d.as_secs()),
                     template: None,
                     file_index: Some(i as u64),
+                    native_index: None,
                 });
             }
         }
@@ -1507,12 +1552,22 @@ mod template_tests {
         assert_eq!(content["cPages"]["pages"][0]["template"]["value"], "P Lines small");
     }
 
+    fn replica_page(id: &str, template: &str) -> PageEntry {
+        PageEntry {
+            id: id.into(),
+            last_modified: None,
+            template: Some(template.into()),
+            file_index: None,
+            native_index: None,
+        }
+    }
+
     #[test]
     fn create_notebook_round_trips_through_list_documents() {
         let (_dir, s) = empty_store();
-        assert!(s.create_notebook(DOC, "My Notes", "", PAGE, "Blank"));
+        assert!(s.create_notebook(DOC, "My Notes", "", 1234, &[replica_page(PAGE, "Blank")]));
         // idempotent: a second create is a no-op (doc already exists)
-        assert!(!s.create_notebook(DOC, "My Notes", "", PAGE, "Blank"));
+        assert!(!s.create_notebook(DOC, "My Notes", "", 1234, &[replica_page(PAGE, "Blank")]));
         let docs = s.list_documents();
         let d = docs.iter().find(|d| d.id == DOC).expect("notebook listed");
         assert_eq!(d.name, "My Notes");
@@ -1527,9 +1582,32 @@ mod template_tests {
     }
 
     #[test]
+    fn notebook_catalogue_is_not_published_until_the_complete_content_is_written() {
+        let (dir, s) = empty_store();
+        let pages = [replica_page(PAGE, "Blank"), replica_page("second", "P Grid large")];
+        let duplicate = [pages[0].clone(), pages[0].clone()];
+        assert!(!s.create_notebook(DOC, "Notebook", "", 42, &duplicate));
+        let obstructed = dir.path().join("xochitl").join(format!(".weft-tmp-{DOC}.content"));
+        std::fs::create_dir(&obstructed).unwrap();
+        assert!(!s.create_notebook(DOC, "Notebook", "", 42, &pages));
+        assert!(s.list_documents().is_empty());
+        std::fs::remove_dir(obstructed).unwrap();
+
+        assert!(s.create_notebook(DOC, "Notebook", "", 42, &pages));
+        let content = read_json(&dir, &format!("{DOC}.content"));
+        assert_eq!(content["pageCount"], 2);
+        assert_eq!(content["cPages"]["pages"][0]["idx"]["value"], "ba");
+        assert_eq!(content["cPages"]["pages"][1]["idx"]["value"], "bb");
+        let doc = s.list_documents().pop().unwrap();
+        assert_eq!(doc.last_modified, Some(42));
+        assert_eq!(doc.pages[0].id, PAGE);
+        assert_eq!(doc.pages[1].id, "second");
+    }
+
+    #[test]
     fn create_notebook_with_template_surfaces_it() {
         let (_dir, s) = empty_store();
-        assert!(s.create_notebook(DOC, "Grid", "folder1", PAGE, "P Grid large"));
+        assert!(s.create_notebook(DOC, "Grid", "folder1", 1234, &[replica_page(PAGE, "P Grid large")]));
         let docs = s.list_documents();
         let d = docs.iter().find(|d| d.id == DOC).unwrap();
         assert_eq!(d.parent, "folder1");
@@ -1565,7 +1643,13 @@ mod template_tests {
             assert!(meta.get(junk).is_none(), "folder .metadata must NOT carry {junk}");
         }
         let page = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
-        assert!(s.create_notebook("22222222-2222-4222-a222-222222222222", "N", "", page, "Blank"));
+        assert!(s.create_notebook(
+            "22222222-2222-4222-a222-222222222222",
+            "N",
+            "",
+            1234,
+            &[replica_page(page, "Blank")],
+        ));
         let nm: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.path().join("xochitl").join("22222222-2222-4222-a222-222222222222.metadata")).unwrap(),
         )
@@ -1581,11 +1665,11 @@ mod template_tests {
     #[test]
     fn create_refuses_unsafe_ids_and_never_clobbers() {
         let (_dir, s) = empty_store();
-        assert!(!s.create_notebook("../evil", "x", "", PAGE, "Blank"));
+        assert!(!s.create_notebook("../evil", "x", "", 1234, &[replica_page(PAGE, "Blank")]));
         assert!(!s.create_folder("a/b", "x", ""));
         // an existing doc is never overwritten by create_*
         assert!(s.create_folder(DOC, "First", ""));
-        assert!(!s.create_notebook(DOC, "Second", "", PAGE, "Blank"));
+        assert!(!s.create_notebook(DOC, "Second", "", 1234, &[replica_page(PAGE, "Blank")]));
         let docs = s.list_documents();
         assert_eq!(docs.iter().find(|d| d.id == DOC).unwrap().name, "First");
     }
