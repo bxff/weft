@@ -201,7 +201,9 @@ jobs:
           prior=$(jq -er --arg name "$PREVIEW_PROJECT" --arg origin "$origin" --arg branch "$PREVIEW_BRANCH" '
             select(.success == true) | .result |
             select(.name == $name and .subdomain == $origin and .production_branch == $branch and
-                   ((.domains // []) | all(. == $origin))) | .canonical_deployment.url' <<<"$project")
+                   .source == null and ((.domains // []) | all(. == $origin))) |
+              .canonical_deployment.url' <<<"$project") ||
+            { echo "Expected the dedicated Direct Upload preview project."; exit 1; }
           alias_regex="^https://[a-f0-9]{8}\\.${PREVIEW_PROJECT}\\.pages\\.dev/?$"
           [[ "$prior" =~ $alias_regex ]] || { echo "Provision a protected preview canary first."; exit 1; }
           check_access() {
