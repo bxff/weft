@@ -3,9 +3,7 @@ import { test, expect } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
 
 useCloudMode()
-// 1600 wide: at 1280 the tldraw toolbar's overflow "More" button lands on
-// top of the weft dock under CI's fallback fonts (wider text metrics) and
-// intercepts the panel-toggle clicks
+// Keep the visual review screenshots on a wide canvas.
 test.use({ viewport: { width: 1600, height: 900 } })
 
 test('tablet-width guides show mid-drag', async ({ page }) => {
@@ -79,8 +77,9 @@ test('panel consistency screenshots (visual review)', async ({ page }) => {
     await page.getByTestId('history-toggle').click()
     await page.waitForTimeout(600)
     await page.screenshot({ path: 'e2e/artifacts/panel-history.png' })
+    await expect(page.getByRole('button', { name: 'Cloud synced', exact: true })).toBeVisible()
     await page.getByTestId('sync-status').click()
-    await page.waitForTimeout(300)
+    await expect(page.getByTestId('sync-panel')).toContainText('does not confirm which edits are saved on a tablet')
     await page.screenshot({ path: 'e2e/artifacts/panel-sync.png' })
     await page.getByTestId('template-toggle').click()
     await page.waitForTimeout(600)

@@ -66,6 +66,10 @@ jobs:
       - run: bun test apps/cloud/test/daemon-cloud.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
+      - name: Verify shared ink with two offline tablet daemons
+        run: bun test apps/cloud/test/tablet-shared-ink.test.ts
+        env:
+          WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
 
   e2e:
     # Playwright 1.60 provides a Chromium build for Ubuntu 24.04.
