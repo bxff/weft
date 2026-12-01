@@ -13,7 +13,7 @@ import type { ViewPatch } from '../src/types'
 import type { Transport } from '../src/transport'
 import { applyOps, type LocalOp } from '../src/apply-ops'
 import { applyInkDeltas, encodeOp, idToOpRef, lineBlockToAddOp, OP_END, type AddItemOp } from '../src/ops'
-import { encodeSnapshot } from '../src/snapshot'
+import { decodeSnapshot, encodeSnapshot } from '../src/snapshot'
 import { RmDocument } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 
@@ -94,6 +94,53 @@ async function settle(...sessions: OfflineSession[]) {
 }
 
 describe('OfflineSession op-mode', () => {
+    test('a snapshot-only save keeps its pending prefix if queue retirement fails', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const put = spyOn(daemon, 'putSnapshot')
+        const append = spyOn(daemon, 'appendOps')
+        const pendingKey = `page/${DOC}/${PAGE}/pending/${AUTHOR_A}`
+        const storage = new MemoryStorage()
+        const remove = storage.delete.bind(storage)
+        let failRetirement = true
+        storage.delete = async (key, ...others) => {
+            if (key === pendingKey && failRetirement) throw new Error('Local queue retirement failed')
+            return remove(key, ...others)
+        }
+        const fault = Promise.withResolvers<void>()
+        const session = await OfflineSession.open(storage, daemon, DOC, PAGE, {
+            clientId: 'client-A', authorUuid: AUTHOR_A, retryIntervalMs: 100_000, onPatch() {},
+            onStatus: status => {
+                if (status.state === 'error' && status.detail.includes('Local queue retirement failed')) fault.resolve()
+            },
+        })
+        const edits: LocalOp[] = [
+            { type: 'create-layer', label: 'Durable layer' },
+            { type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'Durable text' }] },
+        ]
+        try {
+            await settle(session)
+            await session.apply(edits)
+            await fault.promise
+            expect(put).not.toHaveBeenCalled()
+            expect(append).not.toHaveBeenCalled()
+            expect(session.pendingCount).toBe(edits.length)
+            const pending = await storage.get(pendingKey)
+            expect(pending && JSON.parse(new TextDecoder().decode(pending))).toEqual(edits)
+
+            failRetirement = false
+            await settle(session)
+            expect(put).toHaveBeenCalledTimes(1)
+            expect(append).not.toHaveBeenCalled()
+            expect(session.pendingCount).toBe(0)
+            expect(await storage.get(pendingKey)).toBeNull()
+            const published = await daemon.getSnapshot(DOC, PAGE)
+            const doc = RmDocument.parse(decodeSnapshot(published!.bytes).rm)
+            expect(doc.layers().filter(layer => layer.label === 'Durable layer')).toHaveLength(1)
+            expect(doc.rootTextBlock?.textItems.filter(item => item.value === 'Durable text')).toHaveLength(1)
+        } finally { session.dispose() }
+    })
+
     test('enabling image recovery adds no relay pull after ordinary ink when no photo is queued', async () => {
         const daemon = Object.assign(FakeDaemon.withBlankPage(DOC, PAGE), {
             putImageSnapshot: async () => { throw new Error('Unexpected image upload') },

@@ -27,6 +27,7 @@ import {
 } from "./auth";
 import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
+import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
@@ -224,6 +225,7 @@ export function startCloud(
     port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
     /** Constructor-only public key for a signed synthetic Clerk session. */
     testClerkJwtKey?: string;
+    testBillingProvider?: BillingProvider;
     experimentalNativeBranch?: boolean;
   } = {},
 ): CloudServer {
@@ -245,6 +247,8 @@ export function startCloud(
   const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
   const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
     !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
+  const billingPreview = createBillingPreview(process.env, opts.testBillingProvider);
+  const billingHeaders = { "cache-control": "private, no-store" };
   const activeExports = new Set<string>();
   // One outstanding ticket per account, consumed before its browser download.
   // Standard browser downloads cannot attach an Authorization header.
@@ -784,6 +788,12 @@ export function startCloud(
         return serveStatic(staticDir, path, req);
       }
 
+      const billingStatus = path === "/api/account/billing/status";
+      const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
+      if (billingPath && (!billingPreview || req.headers.get("origin") !== billingPreview.origin)) {
+        return json({ error: "not found" }, 404, billingHeaders);
+      }
+
       if ((path === "/api/account/export" || path === "/api/account/export/download") &&
           (!accountExport || req.headers.get("origin") !== accountOrigin)) {
         return json({ error: "not found" }, 404, exportHeaders);
@@ -869,6 +879,21 @@ export function startCloud(
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (billingPath && billingPreview) {
+        if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== billingPreview.origin ||
+            auth.clerkIssuer !== billingPreview.issuer) return json({ error: "not found" }, 404, billingHeaders);
+        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+        try {
+          const state = billingStatus
+            ? await billingPreview.status(user)
+            : await billingPreview.cancelAtPeriodEnd(user, () => !req.signal.aborted && !store.isAccountFenced(user));
+          if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+          return json(state, state.plan === "unknown" ? 503 : 200, billingHeaders);
+        } catch {
+          return json({ plan: "unknown", checkout: false }, 503, billingHeaders);
+        }
+      }
 
       if (path === "/api/account/export" && req.method === "POST") {
         if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== accountOrigin ||
@@ -1208,7 +1233,7 @@ export function startCloud(
       }
 
       if (path === "/api/recovery/duplicate" && req.method === "POST") {
-        if (auth.via !== "apikey") return json({ error: "Duplicate recovery requires an account API key" }, 403);
+        if (auth.via === "device" || auth.via === "ticket") return json({ error: "Duplicate recovery requires an account credential" }, 403);
         const body = await readJson(req, 1024);
         if ("error" in body) return body.error;
         let data: ReturnType<typeof parseDuplicateRecovery>;
@@ -1638,7 +1663,7 @@ export function startCloud(
           string,
           string,
         ];
-        return json({ files: store.listAssets(user, doc, page) });
+        return json(store.assetCatalogue(user, doc, page));
       }
 
       // New browsers never upload to the legacy writable route. An old
@@ -1669,6 +1694,32 @@ export function startCloud(
           emit(user, { type: "page.asset.changed", doc, page, file });
         }
         return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+      }
+
+      const conditionalAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)\/replace$/.exec(path);
+      if (conditionalAsset && req.method === "PUT") {
+        const { doc, page } = pageParams(conditionalAsset);
+        const file = conditionalAsset[3]!;
+        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+          return json({ error: "bad asset filename" }, 400);
+        }
+        if (auth.via !== "device") return json({ error: "Device session required" }, 403);
+        const ifMatch = req.headers.get("if-match");
+        const ifNoneMatch = req.headers.get("if-none-match");
+        const predecessor = ifMatch === null ? undefined : /^"([a-f0-9]{64})"$/.exec(ifMatch)?.[1];
+        if (!(predecessor && ifNoneMatch === null) && !(ifMatch === null && ifNoneMatch === "*")) {
+          return json({ error: "invalid asset predecessor condition" }, 400);
+        }
+        const denied = excludedUpload(user, doc);
+        if (denied) return denied;
+        const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
+        if ("error" in body) return body.error;
+        const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, predecessor ?? null,
+          growth => storageGuard(user, growth, doc));
+        if (saved.kind === "blocked") return saved.response;
+        if (saved.kind === "stale") return json({ error: "asset predecessor changed", reason: "asset-predecessor" }, 412);
+        if (saved.changed) emit(user, { type: "page.asset.changed", doc, page, file });
+        return json({ ok: true }, 200, { etag: quoteEtag(saved.digest) });
       }
 
       const assetMatch =
@@ -2426,19 +2477,24 @@ export function startCloud(
           if (req.method === "PUT") {
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
-            let proof: { head: string; baseSha256: string } | undefined;
+            const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
+            let proof: { head: string; baseSha256: string; deviceDigest: string } | undefined;
             if (uploadBranch) {
-              if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
+              if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
               const head = /^"(ops:\d+\+\d+)"$/.exec(req.headers.get("if-match") ?? "")?.[1];
               const baseSha256 = req.headers.get("x-weft-native-base-sha256") ?? "";
               if (!head || !/^[0-9a-f]{64}$/.test(baseSha256) ||
                   !/^(ops:\d+\+\d+|[0-9a-f]{64})$/.test(base)) {
                 return json({ error: "Invalid native branch proof" }, 400);
               }
-              proof = { head, baseSha256 };
+              proof = { head, baseSha256, deviceDigest: new Bun.CryptoHasher("sha256").update(branchToken).digest("hex") };
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
+            // A staged upload can spend time reading its body after authentication.
+            if (branchToken && store.userForDeviceToken(branchToken) !== user) {
+              return json({ error: "unauthorized" }, 401);
+            }
             const sharedTablet = auth.via === "device" &&
               (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
             // First upload (nothing to merge) is still a blob. The first
@@ -2447,7 +2503,7 @@ export function startCloud(
             // they were.
             if (store.isOpModePage(user, doc, page) ||
                 (sharedTablet && store.hasLegacyPage(user, doc, page))) {
-              const guard = uploadGuard(user, doc);
+              const guard = proof ? excludedUpload(user, doc) : uploadGuard(user, doc);
               if (guard) return guard;
               const limit = quotaFor(user, "created");
               let result;
@@ -2458,7 +2514,10 @@ export function startCloud(
                   }
                 };
                 result = proof
-                  ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, checkStorage)
+                  ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, () => {
+                      const capacity = atCapacity(user);
+                      if (capacity) throw capacity;
+                    }, checkStorage)
                   : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
@@ -2497,9 +2556,8 @@ export function startCloud(
               // merged: the stored state holds content the tablet's bytes
               // lack (server-side union of concurrent web edits) — the
               // daemon pulls right back so the tablet converges now.
-              if (uploadBranch) {
-                const branchSha256 = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
-                return json({ revision: result.revision, merged: result.merged, branchSha256 });
+              if ("branchSha256" in result) {
+                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256 });
               }
               return json({ revision: result.revision, merged: result.merged });
             }

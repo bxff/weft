@@ -161,7 +161,7 @@ export class NativeBranchConflict extends Error {
   }
 }
 
-type NativeBranchProof = { head: string; baseSha256: string };
+type NativeBranchProof = { head: string; baseSha256: string; deviceDigest: string };
 
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
@@ -236,6 +236,7 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["page_snapshots", "size", "created"],
   ["page_op_batch_receipts", null, "created"],
   ["page_snapshot_receipts", null, "created"],
+  ["page_native_branch_receipts", null, "created"],
 ];
 
 function snapshotUsageSize(prefix = ""): string {
@@ -517,6 +518,30 @@ export class CloudStore {
                 SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
             ) BEGIN
                 DELETE FROM page_op_batch_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            CREATE TABLE IF NOT EXISTS page_native_branch_receipts (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
+                capture_id TEXT NOT NULL, request_hash TEXT NOT NULL,
+                op_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, merged INTEGER NOT NULL,
+                PRIMARY KEY (user_id, doc, page, capture_id)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS page_native_branch_receipts_after_ops_delete
+            AFTER DELETE ON page_ops WHEN NOT EXISTS (
+                SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) AND NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_native_branch_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            CREATE TRIGGER IF NOT EXISTS page_native_branch_receipts_after_snapshot_delete
+            AFTER DELETE ON page_snapshots WHEN NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) AND NOT EXISTS (
+                SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_native_branch_receipts
                 WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
             END;
             -- Truncation floor: the highest op seq retention deleted for a page
@@ -1264,7 +1289,7 @@ export class CloudStore {
       id: string; type: string; deleted?: boolean; parent?: string; lastModified?: number;
       pages?: { id: string; template?: string; deleted?: boolean }[];
     };
-    const conflict = (error: string) => ({ error });
+    const conflict = (error: string, targetUnavailable?: true) => ({ error, targetUnavailable });
     const plan = () => {
       const receipt = this.db.query<{ source_doc: string; digest: string }, [string, string]>(
         "SELECT source_doc, digest FROM duplicate_recoveries WHERE user_id=? AND doc=?",
@@ -1272,7 +1297,7 @@ export class CloudStore {
       if (receipt) {
         return receipt.source_doc === source && receipt.digest === checkpoint
           ? { status: "applied" as const, pages: [] }
-          : conflict("This duplicate already has a recovery receipt");
+          : conflict("This duplicate already has a recovery receipt", true);
       }
       const { documents } = JSON.parse(this.getDocuments(user)) as { documents: Notebook[] };
       const sourceBook = documents.find(d => d.id === source);
@@ -1299,12 +1324,12 @@ export class CloudStore {
         const current = this.getPage(user, target, id);
         if (!current || this.isOpModePage(user, target, id) || this.getOverlay(user, target, id) !== null ||
             this.listAssets(user, target, id).length) {
-          return conflict("Duplicate pages must be synced as untouched native pages with no assets");
+          return conflict("Duplicate pages must be synced as untouched native pages with no assets", true);
         }
         bytes += current.bytes.byteLength;
-        if (bytes > maxBytes) return conflict("Duplicate recovery is limited to 16 MiB of native pages");
+        if (bytes > maxBytes) return conflict("Duplicate recovery is limited to 16 MiB of native pages", true);
         if (sha256hex(current.bytes) !== current.revision || byNative.has(current.revision)) {
-          return conflict("Duplicate pages cannot be matched uniquely by their native bytes");
+          return conflict("Duplicate pages cannot be matched uniquely by their native bytes", true);
         }
         const seq = this.db.query<{ seq: number | null }, [string, string, string]>(
           "SELECT MAX(seq) AS seq FROM changes WHERE user_id=? AND doc=? AND page=?",
@@ -1645,16 +1670,33 @@ export class CloudStore {
 
   applyNativeBranch(
     user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
-    originClient: string, proof: NativeBranchProof, checkStorage: (before: number, after: number) => void,
-  ): { revision: string; changed: boolean; merged: boolean } {
-    return this.publishPage(user, doc, page, () => {
+    originClient: string, proof: NativeBranchProof,
+    checkAdmission: () => void, checkStorage: (before: number, after: number) => void,
+  ): { revision: string; changed: boolean; merged: boolean; branchSha256: string } {
+    const branchSha256 = sha256hex(bytes);
+    const captureId = sha256hex(Buffer.from(JSON.stringify([
+      proof.deviceDigest, baseRevision, proof.baseSha256, proof.head, branchSha256,
+    ])));
+    return this.publishGuardedPage(user, doc, page, () => {
       if (!this.isOpModePage(user, doc, page)) {
         throw new NativeBranchConflict("native-base-unproven");
       }
       const current = this.reconstructDevicePage(user, doc, page);
+      const prior = this.db.query<
+        { op_seq: number; snapshot_seq: number; merged: number }, [string, string, string, string, string]
+      >(`SELECT op_seq, snapshot_seq, merged FROM page_native_branch_receipts
+          WHERE user_id=? AND doc=? AND page=? AND capture_id=? AND request_hash=?`)
+        .get(user, doc, page, captureId, branchSha256);
+      if (prior) {
+        return {
+          kind: "accepted", revision: opMarker(prior.op_seq, prior.snapshot_seq),
+          changed: false, merged: prior.merged === 1, branchSha256,
+        };
+      }
       if (proof.head !== current.revision) {
         throw new NativeBranchConflict("native-head-changed");
       }
+      checkAdmission();
       const base = baseRevision === current.revision ? current.bytes
         : this.hasPublishedNativeBase(user, doc, page, baseRevision)
           ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
@@ -1671,8 +1713,8 @@ export class CloudStore {
         throw new NativeBranchConflict("unsupported-native-branch");
       }
       const { operations, newInk } = staged;
+      const usage = this.usageBytes(user, "created");
       if (operations.length) {
-        const usage = this.usageBytes(user, "created");
         const stagedCount = this.stagedPageFiles!.length;
         this.appendOps(user, doc, page, operations.map(encodeOp), DEVICE_BRIDGE_AUTHOR);
         if (!preservesStagedInk(head, this.reconstructDevicePage(user, doc, page).bytes, operations, newInk)) {
@@ -1681,13 +1723,20 @@ export class CloudStore {
         if (this.stagedPageFiles!.length > stagedCount) {
           this.pruneSupersededSnapshots(user, doc, page);
         }
-        checkStorage(usage, this.usageBytes(user, "created"));
         this.recordOpChange(user, doc, page, originClient);
       }
+      const opSeq = this.latestOpSeq(user, doc, page);
+      const snapshotSeq = this.latestSnapshotSeq(user, doc, page);
+      const merged = Buffer.compare(current.bytes, base) !== 0;
+      this.db.run(`
+        INSERT INTO page_native_branch_receipts
+         (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `, [user, doc, page, captureId, branchSha256, opSeq, snapshotSeq, merged ? 1 : 0]);
+      checkStorage(usage, this.usageBytes(user, "created"));
       return {
-        revision: this.deviceRevision(user, doc, page),
-        changed: operations.length > 0,
-        merged: Buffer.compare(current.bytes, base) !== 0,
+        kind: "accepted", revision: opMarker(opSeq, snapshotSeq),
+        changed: operations.length > 0, merged, branchSha256,
       };
     });
   }
@@ -2316,6 +2365,29 @@ export class CloudStore {
     );
   }
 
+  /** Device writes must prove the predecessor (or prove the filename is new). */
+  putAssetConditionally<T>(
+    user: string, doc: string, page: string, file: string, bytes: Uint8Array,
+    expected: string | null, admit: (growth: number) => T | null,
+  ): { kind: "accepted"; changed: boolean; digest: string } | { kind: "stale" } | { kind: "blocked"; response: T } {
+    const digest = sha256hex(bytes);
+    const write = this.db.transaction(() => {
+      const existing = this.getAsset(user, doc, page, file);
+      const current = existing ? sha256hex(existing) : null;
+      // A lost acknowledgment can retry the same bytes without spending quota.
+      if (current === digest) return { kind: "accepted", changed: false, digest } as const;
+      if (current !== expected) return { kind: "stale" } as const;
+      const response = admit(Math.max(0, bytes.length - (existing?.length ?? 0)));
+      if (response !== null) return { kind: "blocked", response } as const;
+      this.db.run(
+        "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)",
+        [user, doc, page, file, bytes, digest],
+      );
+      return { kind: "accepted", changed: true, digest } as const;
+    });
+    return withFullDurability(this.db, () => write.immediate(), "at-least-FULL");
+  }
+
   /** Existing rows may lack a hash after upgrade. Their marker changes on
    * the first subsequent PUT, and remains stable until the bytes are replaced. */
   private recoveryAssetMarker(
@@ -2465,6 +2537,16 @@ export class CloudStore {
       )
       .all(user, doc, page)
       .map((r) => r.file);
+  }
+
+  assetCatalogue(user: string, doc: string, page: string) {
+    const rows = this.db.query<{ file: string; etag: string | null }, [string, string, string]>(
+      "SELECT file, etag FROM assets WHERE user_id=? AND doc=? AND page=? ORDER BY file",
+    ).all(user, doc, page);
+    return {
+      files: rows.map(({ file }) => file),
+      digests: Object.fromEntries(rows.flatMap(({ file, etag }) => etag ? [[file, etag]] : [])),
+    };
   }
 
   getAsset(
