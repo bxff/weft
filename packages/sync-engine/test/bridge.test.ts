@@ -9,7 +9,7 @@ import { describe, expect, test } from 'bun:test'
 import { RmDocument, Pen, PenColor, type CrdtId } from '@weft/rm-format'
 import { polylineToPoints, type Xy } from '@weft/rm-ink/pure'
 import { applyOps } from '../src/apply-ops'
-import { reconstructRm, diffToOps, mergeForSnapshot, deviceRemovedTombstones, gateTombstonesByBase, rekeyCloneCollisions } from '../src/bridge'
+import { SnapshotImageConflict, reconstructRm, diffToOps, mergeForSnapshot, deviceRemovedTombstones, gateTombstonesByBase, rekeyCloneCollisions } from '../src/bridge'
 import { idToOpRef, type Op, applyInkDeltas, type AddItemOp, type TombstoneOp } from '../src/ops'
 import type { OverlayDocument } from '../src/types'
 
@@ -664,4 +664,52 @@ test('device erase of a GLYPH/IMAGE item flags incomplete (snapshot fallback)', 
     }
     mb.image!.vertices = mb.image!.vertices.map((v, i) => (i % 4 < 2 ? v + 50 : v))
     expect(diffToOps(before, moved.serialize()).complete).toBe(false)
+})
+
+const IMAGE_ASSET = 'bbbbbbbb-0000-4000-8000-000000000001'
+
+function placeImage(doc: RmDocument, filename: string, authorUuid: string) {
+    applyOps(doc, { shapes: [] }, [{
+        type: 'insert-image', assetUuid: IMAGE_ASSET, filename,
+        vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+    }], { authorUuid })
+}
+
+test('image snapshot merge refuses a conflicting registry or placement for the same asset ID', () => {
+    const base = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const browser = RmDocument.parse(base)
+    placeImage(browser, 'browser.png', WEB_AUTHOR)
+    const native = RmDocument.parse(base)
+    placeImage(native, 'tablet.png', TABLET_AUTHOR)
+    expect(() => mergeForSnapshot(native.serialize(), browser.serialize(), { baseRm: base }))
+        .toThrow(SnapshotImageConflict)
+})
+
+test('an overlapping portable stroke ID does not certify an image origin', () => {
+    const base = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const browser = RmDocument.parse(base)
+    const tablet = RmDocument.parse(base)
+    captureStroke(browser, { shapes: [] }, 'shape:browser', [{ x: 20, y: 10 }, { x: 40, y: 10 }])
+    captureStroke(tablet, { shapes: [] }, 'shape:tablet', [{ x: 100, y: 20 }, { x: 90, y: 60 }])
+    const source = browser.blocks.find((block) => block.type === 'sceneLineItem')!
+    const incoming = tablet.blocks.find((block) => block.type === 'sceneLineItem')!
+    expect(idToOpRef(browser, source.itemId)).toEqual(idToOpRef(tablet, incoming.itemId))
+    placeImage(browser, 'browser.png', WEB_AUTHOR)
+    expect(() => mergeForSnapshot(tablet.serialize(), browser.serialize(), { baseRm: base }))
+        .toThrow(SnapshotImageConflict)
+})
+
+test('a native image deletion is not reintroduced from the shared ancestor', () => {
+    const base = RmDocument.empty(TABLET_AUTHOR)
+    placeImage(base, 'ancestor.png', WEB_AUTHOR)
+    const former = base.serialize()
+    const native = RmDocument.parse(former)
+    const placement = native.blocks.find((block) => block.type === 'sceneImageItem')!
+    native.tombstone(placement.itemId)
+    const cloud = tabletDraw(former, [{ x: 1, y: 1 }, { x: 8, y: 9 }])
+    const merged = RmDocument.parse(mergeForSnapshot(native.serialize(), cloud, { baseRm: former }))
+    expect([...merged.tree().walk()].map(([, item]) => item.kind)).not.toContain('image')
+    const kept = merged.blocks.find((block) => block.type === 'sceneImageItem')
+    expect(kept).toMatchObject({ image: null, deletedLength: 1 })
+    expect(liveLines(merged.serialize())).toBe(1)
 })

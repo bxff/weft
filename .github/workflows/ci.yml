@@ -63,7 +63,11 @@ jobs:
         working-directory: device
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
-      - run: bun test apps/cloud/test/daemon-cloud.test.ts
+      - run: bun test apps/cloud/test/daemon-cloud.test.ts apps/cloud/test/tablet-late-assets.test.ts
+        env:
+          WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
+      - name: Verify shared ink with two offline tablet daemons
+        run: bun test apps/cloud/test/tablet-shared-ink.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
 
@@ -75,6 +79,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0 # pinned predecessor for the self-host upgrade smoke
       # the e2e webServer (scripts/e2e-serve.ts) seeds the store through the
       # REAL rmsyncd, so this job builds the daemon too (cache shared with
       # the daemon job)
@@ -89,7 +94,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.22.3"
-      - run: node --test scripts/pages-smoke.test.mjs
+      - run: node --test scripts/pages-smoke.test.mjs scripts/selfhost-update-channel.test.mjs scripts/selfhost-upgrade.test.mjs
       - run: bun install --frozen-lockfile
       - run: node node_modules/@playwright/test/cli.js install --with-deps chromium
       - run: bun run build
@@ -101,6 +106,8 @@ jobs:
           PUBLIC_TLDRAW_LICENSE_KEY: ""
       - name: Smoke test password-based self-hosting without Weft’s hosted servers
         run: bash scripts/test-selfhost.sh
+      - name: Upgrade a running self-host install with pending browser edits
+        run: bash scripts/test-selfhost-upgrade.sh
       - run: node node_modules/@playwright/test/cli.js test
       # Both filename variants have lost their page context in CI. Retain the
       # failing synthetic fixture's full trace without rerunning its Undo.
