@@ -596,6 +596,38 @@
     display: none !important;
 }
 
+/* Keep the editor route and its opening states on the same light surface. */
+.wf-editor-surface {
+    background: hsl(210, 20%, 98%);
+}
+
+.wf-editor-paper,
+.wf-editor-opening::before {
+    background: white;
+    border: 1.5px solid #c9c9c9;
+    border-radius: 2px;
+    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.07);
+}
+
+.wf-editor-opening {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding-top: 16px;
+    overflow: hidden;
+    pointer-events: none;
+}
+
+.wf-editor-opening::before {
+    content: '';
+    /* Approximate the default centered notebook at its initial zoom. */
+    width: 850px;
+    flex-shrink: 0;
+    aspect-ratio: 3 / 4;
+}
+
 /* ===== tldraw chrome -> weft dark (#60) ==================================
    The app ships dark but the editor rendered stock-light tldraw. We do NOT
    flip tldraw's colorScheme to dark: shape colors are theme-remapped there
