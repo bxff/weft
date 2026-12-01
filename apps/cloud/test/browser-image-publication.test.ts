@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RmDocument } from '@weft/rm-format'
 import { applyOps, encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
-import type { Database } from 'bun:sqlite'
+import { Database } from 'bun:sqlite'
 import { startCloud, type CloudServer } from '../src/server'
 import { SNAPSHOT_KEEP } from '../src/store'
 
@@ -187,6 +187,7 @@ test.each(['snapshot parent', 'blob-directory parent'] as const)(
         const raw = (relay: CloudServer) => relay.store as unknown as { db: Database, syncPath(path: string): void }
         process.env.CLOUD_DEV_USER = '1'
         let relay = startCloud({ port: 0, db })
+        const observer = new Database(db, { readonly: true })
         const restart = () => { relay.stop(); raw(relay).db.close(); relay = startCloud({ port: 0, db }) }
         const call = (path: string, init?: RequestInit) => fetch(`http://localhost:${relay.port}${path}`, init)
         const head = () => call(path, { headers })
@@ -195,7 +196,7 @@ test.each(['snapshot parent', 'blob-directory parent'] as const)(
             ...headers, 'x-weft-snapshot-authority': epoch, 'x-weft-publication-id': id,
             'x-weft-publication-base': '0', 'x-weft-publication-asset-sha256': sha256,
         } })
-        const receipts = () => raw(relay).db.query('SELECT seq FROM page_snapshots WHERE publication IS NOT NULL').all()
+        const receipts = () => observer.query('SELECT seq FROM page_snapshots WHERE publication IS NOT NULL').all()
         try {
             relay.store.putDocuments(user, JSON.stringify({ documents: [
                 { id: doc, name: 'Photo', type: 'notebook', parent: '', pages: [{ id: page }, { id: legacy }] },
@@ -222,11 +223,17 @@ test.each(['snapshot parent', 'blob-directory parent'] as const)(
             expect(receipts()).toEqual([])
             expect((await head()).status).toBe(204)
 
-            // The ordinary legacy snapshot path does not use the new barrier.
-            expect((await call(`/api/documents/${doc}/pages/${legacy}/snapshot`, {
+            // Ordinary snapshots use the same barrier without creating a receipt.
+            const legacyPath = `/api/documents/${doc}/pages/${legacy}/snapshot`
+            const putLegacy = () => call(legacyPath, {
                 method: 'PUT', headers, body: encodeSnapshot(RmDocument.empty(authorUuid).serialize(), overlay),
-            })).status).toBe(200)
+            })
+            expect((await putLegacy()).status).toBe(500)
+            expect((await call(legacyPath, { headers })).status).toBe(204)
+            expect(readdirSync(snapshots)).toEqual([])
+            expect(relay.store.changesSince(user, 0)).toEqual([])
             expect(receipts()).toEqual([])
+            expect(raw(relay).db.query('PRAGMA synchronous').values()).toEqual([[1]])
 
             restart()
             const booted = await head()
@@ -239,12 +246,17 @@ test.each(['snapshot parent', 'blob-directory parent'] as const)(
             const accepted = await put(authority(booted))
             expect(accepted.status).toBe(200)
             const receipt = await accepted.json()
+            const legacyAccepted = await putLegacy()
+            expect(legacyAccepted.status).toBe(200)
+            const { seq: legacySeq } = await legacyAccepted.json()
             restart()
+            expect((await call(legacyPath, { headers })).headers.get('x-snapshot-seq')).toBe(String(legacySeq))
             expect(receipts()).toEqual([{ seq: receipt.seq }])
             const retried = await put(authority(booted))
             expect(retried.status).toBe(200)
             expect(await retried.json()).toMatchObject({ seq: receipt.seq, merged: receipt.merged })
         } finally {
+            observer.close()
             relay.stop()
             raw(relay).db.close()
             if (old === undefined) delete process.env.CLOUD_DEV_USER
