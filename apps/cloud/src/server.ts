@@ -1681,19 +1681,12 @@ export function startCloud(
         if (!store.canPlaceBrowserImage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
         const digest = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
         if (digest !== req.headers.get("x-weft-publication-asset-sha256")) return json({ error: "Image bytes do not match" }, 409);
-        // Only the exact same asset may retry under a placement name. Check
-        // before admission: a retry cannot consume a second copy of quota.
-        const existing = store.getAsset(user, doc, page, file);
-        if (existing) {
-          const prior = new Bun.CryptoHasher("sha256").update(existing).digest("hex");
-          if (prior !== digest) return json({ error: "Image bytes do not match existing placement" }, 409);
-        } else {
-          const guard = storageGuard(user, body.bytes.length, doc);
-          if (guard) return guard;
-          store.putAsset(user, doc, page, file, body.bytes);
-          emit(user, { type: "page.asset.changed", doc, page, file });
-        }
-        return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+        const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, null,
+          growth => storageGuard(user, growth, doc));
+        if (saved.kind === "blocked") return saved.response;
+        if (saved.kind === "stale") return json({ error: "Image bytes do not match existing placement" }, 409);
+        if (saved.changed) emit(user, { type: "page.asset.changed", doc, page, file });
+        return json({ ok: true }, 200, { etag: quoteEtag(saved.digest) });
       }
 
       const conditionalAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)\/replace$/.exec(path);
@@ -1737,9 +1730,8 @@ export function startCloud(
           if ("error" in body) return body.error;
           const excluded = excludedUpload(user, doc);
           if (excluded) return excluded;
-          // Older tablets and browsers can publish fresh names or retry the
-          // same bytes. Only the conditional route can replace existing bytes.
-          const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, null,
+          // Legacy writers can replace their assets until a guarded writer claims the name.
+          const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, undefined,
             growth => storageGuard(user, growth, doc));
           if (saved.kind === "blocked") return saved.response;
           if (saved.kind === "stale") return json({ error: "asset already exists", reason: "asset-exists" }, 409);
