@@ -270,6 +270,12 @@ describe('inline format codes (bold/italic)', () => {
         expect(rootTextCharPositions(text).find(c => crdtIdKey(c.id) === crdtIdKey(id(7)))).toMatchObject({
             paragraphIndex: 1, offset: 1,
         })
+        const unchangedMarks = spansOf(back).flatMap(paragraph =>
+            paragraph.flatMap(span => [...span.text].map(() => ({ bold: span.bold, italic: span.italic }))),
+        )
+        expect(planFormatEdits(back.tree().rootText!, unchangedMarks)).toEqual({ deleteIds: [], inserts: [] })
+        const editorMarks = unchangedMarks.map(mark => ({ bold: mark.bold && !mark.italic, italic: mark.italic }))
+        expect(planFormatEdits(back.tree().rootText!, editorMarks)).toEqual({ deleteIds: [], inserts: [] })
     })
 
     test('length mismatch returns null (text diff not settled)', () => {
@@ -404,4 +410,155 @@ test('browser paragraph size changes preserve native indent and opaque propertie
     expect(roundtrip(changed).rootTextBlock!.text.styles.get(key)?.extra).toEqual(
         Uint8Array.of(...indent, ...nativeProperty, ...opaqueTail),
     )
+})
+
+test('new text items reserve the whole native UTF-16 clock range', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const first = insertText(doc, null, 'A😀𠀀', { authorUuid: WEB })
+    const before = roundtrip(doc)
+    const originalIds = rootTextCharPositions(before.tree().rootText!).map(p => p.id)
+
+    // A new item directly before this run needs a clock above every unit
+    // the tablet sees, including the surrogate tails that Weft skips.
+    const next = insertText(before, null, 'Caption\n', { authorUuid: WEB })
+    const restored = roundtrip(before)
+    expect(next.part2).toBe(first.part2 + 'A😀𠀀'.length)
+    expect(textOf(restored)).toBe('Caption\nA😀𠀀')
+    expect(rootTextCharPositions(restored.tree().rootText!).slice(-3).map(p => p.id)).toEqual(originalIds)
+})
+
+test('reclocked peer text also reserves the native UTF-16 tail', () => {
+    const base = RmDocument.empty(TABLET)
+    createRootText(base)
+    const seed = insertText(base, null, 'seed', { authorUuid: TABLET })
+    const peer = roundtrip(base)
+    insertText(base, null, 'Tablet edit', { authorUuid: TABLET })
+
+    const astral = insertText(peer, seed, '😀', { authorUuid: WEB })
+    insertText(peer, astral, 'X', { authorUuid: WEB })
+    mergeRootTextInto(base, roundtrip(peer))
+    const restored = roundtrip(base)
+    const items = restored.rootTextBlock!.textItems
+    const run = items.find(i => i.value === '😀')!
+    const following = items.find(i => i.value === 'X')!
+    expect(following.itemId.part2).toBeGreaterThanOrEqual(run.itemId.part2 + '😀'.length)
+    expect(following.leftId).toEqual(crdtId(run.itemId.part1, run.itemId.part2 + 1))
+    expect(textOf(restored)).toContain('😀X')
+})
+
+test('writes native left and right origins around complete Unicode scalars', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const first = insertText(doc, null, 'A😀Z𠀀Q', { authorUuid: WEB })
+    const id = (offset: number) => crdtId(first.part1, first.part2 + offset)
+    const reopened = roundtrip(doc)
+    const chars = rootTextCharPositions(reopened.tree().rootText!)
+    expect(chars.map(c => c.id)).toEqual([id(0), id(1), id(3), id(4), id(6)])
+    expect(chars.map(c => c.surrogateTail)).toEqual([undefined, id(2), undefined, id(5), undefined])
+    insertText(reopened, chars[1]!.id, 'MID', { authorUuid: WEB })
+    insertText(reopened, chars[2]!.id, 'AFTER', { authorUuid: WEB })
+    const saved = roundtrip(reopened)
+    expect(textOf(saved)).toBe('A😀MIDZAFTER𠀀Q')
+    const items = saved.rootTextBlock!.textItems
+    expect(items.find(item => item.value === 'MID')).toMatchObject({ leftId: id(2), rightId: id(3) })
+    expect(items.find(item => item.value === 'AFTER')).toMatchObject({ leftId: id(3), rightId: id(4) })
+})
+
+test('deleting an astral scalar retains both native IDs and surviving paragraph styles', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const first = insertText(doc, null, 'A😀Z\nTitle', { authorUuid: WEB })
+    const id = (offset: number) => crdtId(first.part1, first.part2 + offset)
+    const newline = rootTextCharPositions(doc.tree().rootText!).find(c => c.offset === -1)!
+    expect(newline.id).toEqual(id(4))
+    setParagraphStyle(doc, newline.id, ParagraphStyle.HEADING, { authorUuid: WEB })
+    deleteText(doc, [id(1)])
+    const saved = roundtrip(doc)
+    expect(textOf(saved)).toBe('AZ\nTitle')
+    expect(saved.rootTextBlock!.textItems.find(item => item.deletedLength > 0)).toMatchObject({
+        itemId: id(1), deletedLength: 2,
+    })
+    expect(rootTextCharPositions(saved.tree().rootText!).filter(c => c.deleted).map(c => c.id)).toEqual([id(1), id(2)])
+    expect(linearizeRootText(saved.tree().rootText!).map(p => p.style)).toEqual([1, ParagraphStyle.HEADING])
+})
+
+test('merging a peer astral tombstone keeps the surviving native character IDs', () => {
+    const base = RmDocument.empty(TABLET)
+    createRootText(base)
+    const first = insertText(base, null, 'A😀ZQ', { authorUuid: TABLET })
+    const id = (offset: number) => crdtId(first.part1, first.part2 + offset)
+    const peer = roundtrip(base)
+    deleteText(peer, [id(1)])
+    insertText(base, id(3), 'X', { authorUuid: WEB })
+    mergeRootTextInto(base, roundtrip(peer))
+    const saved = roundtrip(base)
+    expect(textOf(saved)).toBe('AZXQ')
+    const positions = rootTextCharPositions(saved.tree().rootText!)
+    expect(positions.filter(p => p.deleted).map(p => p.id)).toEqual([id(1), id(2)])
+    expect(positions.filter(p => !p.deleted).at(-1)!.id).toEqual(id(4))
+    expect(saved.rootTextBlock!.textItems.filter(item => item.deletedLength).map(item => item.deletedLength)).toEqual([2])
+})
+
+test('reclocking an old compact run converts opens and following edits to native clocks', () => {
+    const base = RmDocument.empty(TABLET)
+    createRootText(base)
+    const seed = insertText(base, null, 'seed', { authorUuid: TABLET })
+    const peer = roundtrip(base)
+    const start = insertText(peer, seed, 'A😀Z', { authorUuid: WEB })
+    const positions = rootTextCharPositions(peer.tree().rootText!)
+    const z = positions.find(p => p.id.part1 === start.part1 && p.id.part2 === start.part2 + 3)!
+    const trailing = insertText(peer, z.id, 'X', { authorUuid: WEB })
+    const legacy = peer.rootTextBlock!.textItems.find(item => item.itemId === trailing)!
+    legacy.itemId = crdtId(start.part1, start.part2 + 3)
+    legacy.leftId = crdtId(start.part1, start.part2 + 2)
+    insertText(base, null, 'Tablet edit', { authorUuid: TABLET })
+    const restoredPeer = roundtrip(peer)
+    mergeRootTextInto(base, restoredPeer)
+    const saved = roundtrip(base)
+    const run = saved.rootTextBlock!.textItems.find(item => item.value === 'A😀Z')!
+    const x = saved.rootTextBlock!.textItems.find(item => item.value === 'X')!
+    expect(x.leftId).toEqual(crdtId(run.itemId.part1, run.itemId.part2 + 3))
+    expect(textOf(saved)).toBe('Tablet editsA😀ZXeed')
+    mergeRootTextInto(saved, restoredPeer)
+    expect(textOf(roundtrip(saved))).toBe('Tablet editsA😀ZXeed')
+})
+
+test('the trailing Unicode ID can be used directly to insert after or delete its scalar', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const start = insertText(doc, null, 'A😀Z', { authorUuid: WEB })
+    const tail = crdtId(start.part1, start.part2 + 2)
+    const next = insertText(doc, tail, 'X', { authorUuid: WEB })
+    expect(doc.rootTextBlock!.textItems.find(item => item.itemId === next)!.leftId).toEqual(tail)
+    expect(textOf(roundtrip(doc))).toBe('A😀XZ')
+    deleteText(doc, [tail])
+    expect(textOf(roundtrip(doc))).toBe('AXZ')
+})
+
+test('forward references across native authors survive reclocking and repeated merge', () => {
+    const writer = '10000000-0000-4000-a000-000000000002'
+    const base = RmDocument.empty(TABLET)
+    createRootText(base)
+    const seed = insertText(base, null, 'seed', { authorUuid: TABLET })
+    const peer = roundtrip(base)
+    const run = insertText(peer, seed, 'A😀B', { authorUuid: WEB })
+    const inserted = insertText(peer, crdtId(run.part1, run.part2 + 1), 'X', { authorUuid: writer })
+    const items = peer.rootTextBlock!.textItems
+    const insertion = items.splice(items.findIndex(item => item.itemId === inserted), 1)[0]!
+    items.splice(1, 0, insertion)
+    const native = roundtrip(peer)
+    expect(textOf(native)).toBe('sA😀XBeed')
+    insertText(base, null, 'Tablet edit', { authorUuid: TABLET })
+    mergeRootTextInto(base, native)
+    const saved = roundtrip(base)
+    const merged = saved.rootTextBlock!.textItems
+    const reminted = merged.find(item => item.value === 'A😀B')!.itemId
+    expect(merged.find(item => item.value === 'X')).toMatchObject({
+        leftId: crdtId(reminted.part1, reminted.part2 + 2),
+        rightId: crdtId(reminted.part1, reminted.part2 + 3),
+    })
+    expect(textOf(saved)).toBe('Tablet editsA😀XBeed')
+    mergeRootTextInto(saved, native)
+    expect(textOf(roundtrip(saved))).toBe('Tablet editsA😀XBeed')
 })

@@ -16,6 +16,9 @@ export interface TextSpan {
     text: string
     bold: boolean
     italic: boolean
+    /** Stock suppresses the paint of some overlapping marks but keeps them on disk. */
+    hideBold?: true
+    hideItalic?: true
 }
 
 export interface TextParagraph {
@@ -105,8 +108,17 @@ export function paragraphStyleWriteExtra(
     return out.length ? Uint8Array.from(out) : undefined
 }
 
+/** Stock allocates one clock per UTF-16 code unit in a live string.
+ * Weft can still read older compact character IDs without minting a new ID
+ * inside the interval that the stock viewer reserves. */
+export function textItemClockSpan(item: { value: string | number | null; deletedLength: number }): number {
+    if (item.deletedLength > 0) return item.deletedLength
+    return typeof item.value === 'string' ? Math.max(1, item.value.length) : 1
+}
+
 export function* expandItem(
     item: CrdtSequenceItem<string | number>,
+    compact = false,
 ): Generator<CrdtSequenceItem<string | number>> {
     if (item.deletedLength > 0) {
         // deleted run: per-char tombstones keep the implicit ids alive for
@@ -126,30 +138,138 @@ export function* expandItem(
         yield item
         return
     }
-    const chars = [...item.value]
-    if (chars.length === 0) return
     let leftId = item.leftId
     let id = item.itemId
+    const chars = [...item.value]
     for (let k = 0; k < chars.length; k++) {
-        const last = k === chars.length - 1
-        const rightId = last ? item.rightId : crdtId(id.part1, id.part2 + 1)
-        yield { itemId: id, leftId, rightId, deletedLength: 0, value: chars[k]! }
-        leftId = id
-        id = rightId
+        const value = chars[k]!
+        const span = compact ? 1 : value.length
+        const next = crdtId(id.part1, id.part2 + span)
+        const rightId = k === chars.length - 1 ? item.rightId : next
+        yield { itemId: id, leftId, rightId, deletedLength: 0, value }
+        leftId = span === 1 ? id : crdtId(id.part1, next.part2 - 1)
+        id = next
     }
 }
 
-export function linearizeRootText(text: Text): TextParagraph[] {
-    const expanded = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
+type RawTextItem = CrdtSequenceItem<string | number | null>
+
+/** Identifies old compact runs when their on-disk IDs cannot be UTF-16:
+ * another item starts in the expanded interval, or a right edge points at
+ * the second half of a scalar. Preserve those runs' existing IDs. */
+export function compactTextRuns(items: readonly RawTextItem[]): Set<RawTextItem> {
+    const compact = new Set<RawTextItem>()
+    if (!items.some(item => typeof item.value === 'string' && /[\u{10000}-\u{10ffff}]/u.test(item.value))) {
+        return compact
+    }
+    const sorted = [...items].sort((a, b) =>
+        a.itemId.part1 - b.itemId.part1 || a.itemId.part2 - b.itemId.part2,
     )
+    const rightEdges = new Set(items.map(item => crdtIdKey(item.rightId)))
+    for (const [i, item] of sorted.entries()) {
+        const { value, itemId } = item
+        if (typeof value !== 'string' || item.deletedLength > 0) continue
+        const next = sorted[i + 1]?.itemId
+        let clock = itemId.part2
+        for (const scalar of value) {
+            if (scalar.length === 2 &&
+                (rightEdges.has(crdtIdKey(crdtId(itemId.part1, clock + 1))) ||
+                 (next?.part1 === itemId.part1 && next.part2 < itemId.part2 + value.length))) {
+                compact.add(item)
+                break
+            }
+            clock += scalar.length
+        }
+    }
+    return compact
+}
+
+/** Build a scalar-based view of the wire sequence. The anchored stroke and
+ * wire splice can address the trailing UTF-16 unit of a scalar, but the
+ * editor's sequence and cursor use its leading unit. */
+export function expandRootTextItems(items: readonly RawTextItem[]): {
+    sequence: CrdtSequence<string | number>
+    tails: Map<string, CrdtId>
+    leads: Map<string, CrdtId>
+} {
+    const compact = compactTextRuns(items)
+    const expanded: CrdtSequenceItem<string | number>[] = []
+    const tails = new Map<string, CrdtId>()
+    const leadingIds = new Map<string, CrdtId>()
+    for (const item of items) {
+        const legacy = compact.has(item)
+        for (const char of expandItem(item as CrdtSequenceItem<string | number>, legacy)) {
+            expanded.push(char)
+            if (!legacy && char.deletedLength === 0 && typeof char.value === 'string' && char.value.length === 2) {
+                const tail = crdtId(char.itemId.part1, char.itemId.part2 + 1)
+                tails.set(crdtIdKey(char.itemId), tail)
+                leadingIds.set(crdtIdKey(tail), char.itemId)
+            }
+        }
+    }
+    const leading = (id: CrdtId) => leadingIds.get(crdtIdKey(id)) ?? id
+    const sequence = new CrdtSequence(tails.size ? expanded.map(char => ({
+        ...char, leftId: leading(char.leftId), rightId: leading(char.rightId),
+    })) : expanded)
+    return { sequence, tails, leads: leadingIds }
+}
+
+type FormatRange = { start: number; end: number }
+
+/** Compare the order of the actual format items. Ranges with identical
+ * visible text can be nested in either order or crossed on the wire. */
+function hiddenFormatStarts(expanded: CrdtSequence<string | number>, ids: readonly CrdtId[]): Set<number> {
+    const bold: FormatRange[] = []
+    const italic: FormatRange[] = []
+    let openBold: number | undefined
+    let openItalic: number | undefined
+    ids.forEach((id, index) => {
+        const item = expanded.getItem(id)!
+        if (item.deletedLength > 0) return
+        if (item.value === 1) openBold ??= index
+        if (item.value === 3) openItalic ??= index
+        if (item.value === 2 && openBold !== undefined) {
+            bold.push({ start: openBold, end: index })
+            openBold = undefined
+        }
+        if (item.value === 4 && openItalic !== undefined) {
+            italic.push({ start: openItalic, end: index })
+            openItalic = undefined
+        }
+    })
+    if (openBold !== undefined) bold.push({ start: openBold, end: ids.length })
+    if (openItalic !== undefined) italic.push({ start: openItalic, end: ids.length })
+
+    const hidden = new Set<number>()
+    let b = 0
+    let i = 0
+    while (b < bold.length && i < italic.length) {
+        const boldRange = bold[b]!
+        const italicRange = italic[i]!
+        if (boldRange.start < italicRange.end && italicRange.start < boldRange.end) {
+            const boldInside = italicRange.start < boldRange.start && boldRange.end < italicRange.end
+            const italicInside = boldRange.start < italicRange.start && italicRange.end < boldRange.end
+            if (!boldInside) hidden.add(boldRange.start)
+            if (!italicInside) hidden.add(italicRange.start)
+        }
+        if (boldRange.end <= italicRange.end) b++
+        if (italicRange.end <= boldRange.end) i++
+    }
+    return hidden
+}
+
+export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }): TextParagraph[] {
+    const { sequence: expanded } = expandRootTextItems(text.items.allItems())
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
 
     const styleEntryOf = (id: CrdtId) => text.styles.get(crdtIdKey(id))
 
+    const hidden = options?.stockPaint ? hiddenFormatStarts(expanded, ids) : undefined
     let bold = false
     let italic = false
+    let hideBold: true | undefined
+    let hideItalic: true | undefined
     const paragraphs: TextParagraph[] = []
     let i = 0
     for (;;) {
@@ -171,19 +291,33 @@ export function linearizeRootText(text: Text): TextParagraph[] {
             }
             const v = item.value
             if (typeof v === 'number') {
-                if (v === 1) bold = true
-                else if (v === 2) bold = false
-                else if (v === 3) italic = true
-                else if (v === 4) italic = false
+                if (v === 1 && !bold) {
+                    bold = true
+                    hideBold = hidden?.has(i) || undefined
+                } else if (v === 2) {
+                    bold = false
+                    hideBold = undefined
+                } else if (v === 3 && !italic) {
+                    italic = true
+                    hideItalic = hidden?.has(i) || undefined
+                } else if (v === 4) {
+                    italic = false
+                    hideItalic = undefined
+                }
                 i++
                 continue
             }
             if (v === '\n') break // next paragraph's anchor
             const last = spans[spans.length - 1]
-            if (last && last.bold === bold && last.italic === italic) {
+            if (last && last.bold === bold && last.italic === italic &&
+                last.hideBold === hideBold && last.hideItalic === hideItalic) {
                 last.text += v
             } else {
-                spans.push({ text: v, bold, italic })
+                spans.push({
+                    text: v, bold, italic,
+                    ...(hideBold ? { hideBold } : {}),
+                    ...(hideItalic ? { hideItalic } : {}),
+                })
             }
             i++
         }
@@ -213,15 +347,15 @@ export interface CharPosition {
     id: CrdtId
     paragraphIndex: number
     offset: number
+    /** Second UTF-16 unit of a native astral scalar. */
+    surrogateTail?: CrdtId
     /** tombstone: the id survives for ordering (and anchoring!) but renders
      *  nothing; offset is the position it would occupy. */
     deleted?: boolean
 }
 
 export function rootTextCharPositions(text: Text): CharPosition[] {
-    const expanded = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
-    )
+    const { sequence: expanded, tails } = expandRootTextItems(text.items.allItems())
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
     const out: CharPosition[] = []
@@ -249,7 +383,9 @@ export function rootTextCharPositions(text: Text): CharPosition[] {
                 continue
             }
             if (v === '\n') break
-            out.push({ id: ids[i]!, paragraphIndex, offset })
+            const id = ids[i]!
+            const tail = tails.size ? tails.get(crdtIdKey(id)) : undefined
+            out.push({ id, paragraphIndex, offset, ...(tail ? { surrogateTail: tail } : {}) })
             offset += v.length
             i++
         }

@@ -44,7 +44,7 @@ const DeviceStyleAttr = Extension.create({
                         renderHTML: (attrs: Record<string, unknown>) =>
                             attrs.deviceStyle == null
                                 ? {}
-                                : { 'data-device-style': String(attrs.deviceStyle) },
+                                : { 'data-device-style': String(attrs.deviceStyle), dir: 'auto' },
                     },
                 },
             },

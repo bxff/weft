@@ -80,6 +80,7 @@ import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-p
 import { textFromNode, eraseRichTextGlyphs, canonicalRichText } from './richtext-plain'
 import {
     NATIVE_FONT_PRELOADS,
+    SCRIPT_FONT_PRELOADS,
     canvasMeasure,
     layoutText,
     metricsFor,
@@ -780,7 +781,7 @@ export class StudioController {
                 const text = this.session.document.tree().rootText
                 let bottom = -Infinity
                 if (text) {
-                    const paragraphs = linearizeRootText(text)
+                    const paragraphs = linearizeRootText(text, { stockPaint: true })
                     const layout = layoutText(paragraphs, text.width, canvasMeasure())
                     bottom = text.posY + layout.bottomInk
                 }
@@ -872,9 +873,9 @@ export class StudioController {
     private async settleDeviceFonts(): Promise<void> {
         if (typeof document === 'undefined' || !document.fonts) return
         // the px size is irrelevant to WHICH face loads; use a nominal one
-        const specs = NATIVE_FONT_PRELOADS
-        if (specs.every((s) => document.fonts.check(s))) return // already correct
-        const loaded = await Promise.allSettled(specs.map((s) => document.fonts.load(s)))
+        const specs = [...NATIVE_FONT_PRELOADS.map(font => ({ font, text: undefined })), ...SCRIPT_FONT_PRELOADS]
+        if (specs.every(({ font, text }) => document.fonts.check(font, text))) return
+        const loaded = await Promise.allSettled(specs.map(({ font, text }) => document.fonts.load(font, text)))
         if (loaded.every((r) => r.status === 'rejected')) return
         // A missing optional face must not suppress reflow for the ones that did load.
         if (this.disposed || !this.session) return
@@ -2041,7 +2042,7 @@ export class StudioController {
             if (existing) this.remote(() => this.editor.deleteShapes([id]))
             return
         }
-        const paragraphs = linearizeRootText(text)
+        const paragraphs = linearizeRootText(text, { stockPaint: true })
         const richText = paragraphsToRichText(paragraphs)
         const measure = canvasMeasure()
         const layout = layoutText(paragraphs, text.width, measure)
@@ -2055,21 +2056,19 @@ export class StudioController {
             para.lineStarts.forEach((start, li) => {
                 const end =
                     li + 1 < para.lineStarts.length ? para.lineStarts[li + 1]! : full.length
-                const lineText = full.slice(start, end).trimEnd()
-                if (!lineText) return
+                const lineText = full.slice(start, end).replace(/[\u00ad\u200b]/g, '').trimEnd()
+                if (!lineText && !para.lineHyphens[li]) return
                 // plain paragraphs render inset by the device text pad
                 const markerX = m.checkbox?.xInk ?? m.marker?.xInk
-                const leftInk =
-                    markerX !== undefined
-                        ? Math.min(markerX, m.indentInk)
-                        : m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
-                const textStartInk = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
+                const textStartInk = para.lineLeftInk[li]!
+                const leftInk = markerX === undefined ? textStartInk : Math.min(markerX, textStartInk)
                 const wInk = textStartInk - leftInk + para.lineWidthsInk[li]!
+                const box = para.lineBoxes[li]!
                 lines.push({
                     x: Math.round(leftInk * RM_SCALE * 100) / 100,
-                    y: Math.round((para.topInk + li * para.lineStrideInk) * RM_SCALE * 100) / 100,
+                    y: Math.round(box.top * RM_SCALE * 100) / 100,
                     w: Math.round(wInk * RM_SCALE * 100) / 100,
-                    h: Math.round(para.lineStrideInk * RM_SCALE * 100) / 100,
+                    h: Math.round((box.bottom - box.top) * RM_SCALE * 100) / 100,
                 })
             })
         })

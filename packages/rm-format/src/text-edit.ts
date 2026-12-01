@@ -9,7 +9,7 @@
 import { type CrdtId, type LwwValue, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id'
 import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence'
 import type { Text } from './scene-items'
-import { expandItem, paragraphStyleWriteExtra } from './text-doc'
+import { compactTextRuns, expandItem, expandRootTextItems, paragraphStyleWriteExtra, textItemClockSpan } from './text-doc'
 import type { RmDocument } from './document'
 import { uuidToBytesLE, effectiveRootTextWidth, type RootTextBlock, type TextItem } from './blocks'
 
@@ -17,15 +17,10 @@ const ZERO = crdtId(0, 0)
 const EMPTY = new Uint8Array(0)
 const SYSTEM_UUID = '00000000-0000-0000-0000-000000000000'
 
-/** Rebuild the parsed-view sequence from the raw items after a mutation.
- *  EXPANDED to per-char items: run-level integration cannot place an item
- *  whose left id points INSIDE another run (mid-run inserts, the normal
- *  case) — the linearizer expands for the same reason. */
+/** Keep the parsed-view runs intact so all readers see the same wire IDs. */
 function reindex(block: RootTextBlock): void {
-    block.text.items = new CrdtSequence<string | number>(
-        block.textItems.flatMap((i) => [
-            ...expandItem(i as CrdtSequenceItem<string | number>),
-        ]),
+    block.text.items = new CrdtSequence(
+        block.textItems.map(item => ({ ...item, value: item.value ?? '' })),
     )
 }
 
@@ -56,19 +51,6 @@ export function createRootText(
         textItems: [],
     } as unknown as RootTextBlock
     doc.blocks.push(block)
-}
-
-/** Expanded (per-char) ids in document order, tombstones included. */
-function expandedIds(block: RootTextBlock): {
-    ids: CrdtId[]
-    at: Map<string, CrdtSequenceItem<string | number>>
-} {
-    const seq = new CrdtSequence<string | number>(
-        block.textItems.flatMap((i) => [...expandItem(i as CrdtSequenceItem<string | number>)]),
-    )
-    const ids = seq.orderedIds()
-    const at = new Map(ids.map((id) => [crdtIdKey(id), seq.getItem(id)!]))
-    return { ids, at }
 }
 
 /**
@@ -114,11 +96,13 @@ function insertTextItem(
     const itemId = crdtId(author, doc.maxClock(author) + 1)
     let leftId = ZERO
     let rightId = ZERO
-    const { ids } = expandedIds(block)
+    const { sequence, tails, leads } = expandRootTextItems(block.textItems)
+    const ids = sequence.orderedIds()
     if (afterId) {
-        const i = ids.findIndex((id) => crdtIdEquals(id, afterId))
+        const leading = leads.get(crdtIdKey(afterId)) ?? afterId
+        const i = ids.findIndex((id) => crdtIdEquals(id, leading))
         if (i < 0) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
-        leftId = ids[i]!
+        leftId = tails.get(crdtIdKey(ids[i]!)) ?? ids[i]!
         rightId = i + 1 < ids.length ? ids[i + 1]! : ZERO
     } else {
         rightId = ids[0] ?? ZERO
@@ -143,9 +127,15 @@ function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
     if (ids.length === 0) return
     const kill = new Set(ids.map(crdtIdKey))
     const out: TextItem[] = []
+    const compact = compactTextRuns(block.textItems)
     for (const item of block.textItems) {
-        const chars = [...expandItem(item as CrdtSequenceItem<string | number>)]
-        const touched = chars.some((c) => kill.has(crdtIdKey(c.itemId)))
+        const legacy = compact.has(item)
+        const chars = [...expandItem(item as CrdtSequenceItem<string | number>, legacy)]
+        const shouldDelete = (char: CrdtSequenceItem<string | number>) =>
+            kill.has(crdtIdKey(char.itemId)) ||
+            (!legacy && typeof char.value === 'string' && char.value.length === 2 &&
+                kill.has(crdtIdKey(crdtId(char.itemId.part1, char.itemId.part2 + 1))))
+        const touched = chars.some(shouldDelete)
         if (!touched) {
             out.push(item)
             continue
@@ -168,7 +158,9 @@ function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
                 // Explicitly chained rights corrupt the device's splice when
                 // it later re-splits one of the pieces.
                 rightId: crdtIdEquals(last.rightId, item.rightId) ? item.rightId : ZERO,
-                deletedLength: nowDeleted ? seg.length : 0,
+                deletedLength: nowDeleted
+                    ? seg.reduce((n, c) => n + (legacy ? 1 : textItemClockSpan(c)), 0)
+                    : 0,
                 // xochitl writes NO value subblock for tombstones (null) —
                 // an empty-string value is a different wire shape the device
                 // mishandles when it later re-splits the run
@@ -177,7 +169,7 @@ function deleteTextFromBlock(block: RootTextBlock, ids: CrdtId[]): void {
             seg = []
         }
         for (const c of chars) {
-            const del = kill.has(crdtIdKey(c.itemId)) || (c.deletedLength ?? 0) > 0
+            const del = shouldDelete(c) || c.deletedLength > 0
             if (typeof c.value === 'number') {
                 // format codes are single items; emit them verbatim so a
                 // kept text segment never swallows a bold/italic toggle
@@ -228,20 +220,20 @@ export function planFormatEdits(
     text: Text,
     target: { bold: boolean; italic: boolean }[],
 ): FormatPlan | null {
-    // xochitl cannot render overlapping bold+italic: a nested or crossing
-    // region silently drops the bold (no combo code; 5/6 are ignored).
-    // Sanitize to match the device's own conflict resolution: italic wins.
-    target = target.map((t) => (t.bold && t.italic ? { bold: false, italic: true } : t))
-    const seq = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
-    )
+    // Keep imported mark order if the raw marks agree, or if the editor is
+    // returning its exclusive-mark projection of a pre-existing overlap.
+    // Newly requested overlaps still use the writer's italic default.
+    const canonicalTarget = target.map(t => t.bold && t.italic ? { bold: false, italic: true } : t)
+    const { sequence: seq } = expandRootTextItems(text.items.allItems())
     const ordered = seq.orderedIds()
 
     // pass 1: does the current code stream already produce `target`?
     let bold = false
     let italic = false
     let k = 0
-    let mismatch = false
+    let rawMismatch = false
+    let projectedMismatch = false
+    let canonicalMismatch = false
     const liveCodes: CrdtId[] = []
     for (const id of ordered) {
         const item = seq.getItem(id)!
@@ -258,11 +250,14 @@ export function planFormatEdits(
         if (v === '\n') continue
         const want = target[k]
         if (!want) return null // more live chars than target
-        if (bold !== want.bold || italic !== want.italic) mismatch = true
+        if (bold !== want.bold || italic !== want.italic) rawMismatch = true
+        if ((bold && !italic) !== want.bold || italic !== want.italic) projectedMismatch = true
+        const canonical = canonicalTarget[k]!
+        if (bold !== canonical.bold || italic !== canonical.italic) canonicalMismatch = true
         k++
     }
     if (k !== target.length) return null
-    if (!mismatch) return { deleteIds: [], inserts: [] }
+    if (!rawMismatch || !projectedMismatch || !canonicalMismatch) return { deleteIds: [], inserts: [] }
 
     // pass 2: fresh minimal toggles (all existing codes get tombstoned, so
     // they are neither state nor anchors here)
@@ -280,7 +275,7 @@ export function planFormatEdits(
             prevId = id
             continue
         }
-        const want = target[k++]!
+        const want = canonicalTarget[k++]!
         const codes: number[] = []
         if (want.bold !== b) {
             codes.push(want.bold ? 1 : 2)
@@ -367,6 +362,44 @@ export function rootTextUnresolvedMergeSlots(base: RmDocument, other: RmDocument
         throw new RootTextAuthorConflict('Root text refers to an unresolved author in a different author table')
     }
     return new Set([...baseSlots, ...otherSlots])
+}
+
+/** Order a peer's runs by origin dependencies before assigning new
+ * clocks. Serialized item order can group authors rather than origins. */
+function runsWithOriginsFirst(items: readonly TextItem[], compact: ReadonlySet<TextItem>): TextItem[] {
+    const owner = new Map<string, TextItem>()
+    for (const item of items) {
+        const span = compact.has(item) && typeof item.value === 'string'
+            ? [...item.value].length : textItemClockSpan(item)
+        for (let offset = 0; offset < span; offset++) {
+            const id = crdtId(item.itemId.part1, item.itemId.part2 + offset)
+            owner.set(crdtIdKey(id), item)
+        }
+    }
+
+    const visited = new Set<TextItem>()
+    const ordered: TextItem[] = []
+    const stack: { item: TextItem; originsVisited: boolean }[] = []
+    for (const start of items) {
+        stack.push({ item: start, originsVisited: false })
+        while (stack.length) {
+            const { item, originsVisited } = stack.pop()!
+            if (originsVisited) {
+                ordered.push(item)
+                continue
+            }
+            if (visited.has(item)) continue
+            visited.add(item)
+            stack.push({ item, originsVisited: true })
+            for (const origin of [item.rightId, item.leftId]) {
+                const dependency = owner.get(crdtIdKey(origin))
+                if (dependency && !visited.has(dependency)) {
+                    stack.push({ item: dependency, originsVisited: false })
+                }
+            }
+        }
+    }
+    return ordered
 }
 
 /**
@@ -495,10 +528,17 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
     // append `other`'s runs whose chars base has never seen, split down to
     // chars only for partially-known runs, and route deletions through
     // deleteText (which splits runs the same way the device does).
-    const baseState = new Map<string, boolean>() // char id -> deleted?
+    const baseState = new Map<string, { id: CrdtId; deleted: boolean }>()
+    const baseCompact = compactTextRuns(bb.textItems)
+    const otherCompact = compactTextRuns(ob.textItems)
     for (const item of bb.textItems) {
-        for (const c of expandItem(item as CrdtSequenceItem<string | number>)) {
-            baseState.set(crdtIdKey(c.itemId), (c.deletedLength ?? 0) > 0)
+        const compact = baseCompact.has(item)
+        for (const c of expandItem(item as CrdtSequenceItem<string | number>, compact)) {
+            const state = { id: c.itemId, deleted: c.deletedLength > 0 }
+            const span = compact ? 1 : textItemClockSpan(c)
+            for (let offset = 0; offset < span; offset++) {
+                baseState.set(crdtIdKey(crdtId(c.itemId.part1, c.itemId.part2 + offset)), state)
+            }
         }
     }
     // RE-CLOCK (device-verified): xochitl integrates an item at its refs
@@ -510,41 +550,63 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
     // republished identical edit from duplicating despite fresh ids.
     let clockMax = base.maxClock()
     const clockMap = new Map<string, CrdtId>()
+    const leftClockMap = new Map<string, CrdtId>()
     const followClock = (id: CrdtId): CrdtId => clockMap.get(crdtIdKey(id)) ?? id
-    const existingShape = new Set(
-        bb.textItems.map(
-            (i) =>
-                `${i.itemId.part1}|${crdtIdKey(i.leftId)}|${crdtIdKey(i.rightId)}|${i.deletedLength}|${JSON.stringify(i.value ?? null)}`,
-        ),
-    )
-    const toDelete: CrdtId[] = []
-    for (const rawItem of ob.textItems) {
-        let item = remapItem(rawItem)
-        item = { ...item, leftId: followClock(item.leftId), rightId: followClock(item.rightId) }
-        const chars = [...expandItem(item as CrdtSequenceItem<string | number>)]
+    type Origins = Pick<TextItem, 'leftId' | 'rightId'>
+    const followOrigins = (origins: Origins): Origins => ({
+        leftId: leftClockMap.get(crdtIdKey(origins.leftId)) ?? followClock(origins.leftId),
+        rightId: followClock(origins.rightId),
+    })
+    const shapeOf = (item: TextItem): string =>
+        `${item.itemId.part1}|${crdtIdKey(item.leftId)}|${crdtIdKey(item.rightId)}|${item.deletedLength}|${JSON.stringify(item.value ?? null)}`
+    const existingShapes = new Map(bb.textItems.map(item => [shapeOf(item), item]))
+    const mapClocks = (
+        chars: CrdtSequenceItem<string | number>[],
+        fresh: CrdtId,
+        compactSource: boolean,
+        compactTarget: boolean,
+    ) => {
+        let clock = fresh.part2
+        for (const char of chars) {
+            const span = textItemClockSpan(char)
+            const lead = crdtId(fresh.part1, clock)
+            clock += compactTarget ? 1 : span
+            const key = crdtIdKey(char.itemId)
+            clockMap.set(key, lead)
+            if (span === 2) {
+                const tail = crdtId(fresh.part1, clock - 1)
+                if (compactSource) leftClockMap.set(key, tail)
+                else clockMap.set(crdtIdKey(crdtId(char.itemId.part1, char.itemId.part2 + 1)), tail)
+            }
+        }
+    }
+    const toDelete = new Map<string, CrdtId>()
+    const staged: { item: TextItem; origins: Origins }[] = []
+    for (const rawItem of runsWithOriginsFirst(ob.textItems, otherCompact)) {
+        const original = remapItem(rawItem)
+        let item = { ...original, ...followOrigins(original) }
+        const legacy = otherCompact.has(rawItem)
+        const chars = [...expandItem(item as CrdtSequenceItem<string | number>, legacy)]
         const unseen = chars.filter((c) => !baseState.has(crdtIdKey(c.itemId)))
         if (unseen.length === chars.length) {
-            const shape = `${item.itemId.part1}|${crdtIdKey(item.leftId)}|${crdtIdKey(item.rightId)}|${item.deletedLength}|${JSON.stringify(item.value ?? null)}`
-            if (existingShape.has(shape)) continue // republished identical edit
-            const span =
-                item.deletedLength > 0
-                    ? item.deletedLength
-                    : typeof item.value === 'string'
-                      ? Math.max(1, [...item.value].length)
-                      : 1
-            if (item.itemId.part2 <= clockMax) {
-                const fresh = crdtId(item.itemId.part1, clockMax + 1)
-                for (let j = 0; j < span; j++) {
-                    clockMap.set(
-                        crdtIdKey(crdtId(item.itemId.part1, item.itemId.part2 + j)),
-                        crdtId(fresh.part1, fresh.part2 + j),
-                    )
-                }
+            const shape = shapeOf(item)
+            const existing = existingShapes.get(shape)
+            if (existing) {
+                // Descendant edits still refer to the source clocks even
+                // when the same run has already been published.
+                mapClocks(chars, existing.itemId, legacy, baseCompact.has(existing))
+                continue
+            }
+            const span = textItemClockSpan(item)
+            if (legacy || item.itemId.part2 <= clockMax) {
+                const fresh = crdtId(item.itemId.part1, Math.max(item.itemId.part2, clockMax + 1))
+                mapClocks(chars, fresh, legacy, false)
                 item = { ...item, itemId: fresh }
             }
             clockMax = Math.max(clockMax, item.itemId.part2 + span - 1)
             bb.textItems.push(item)
-            existingShape.add(shape)
+            staged.push({ item, origins: original })
+            existingShapes.set(shape, item)
             continue
         }
         for (const c of chars) {
@@ -552,14 +614,19 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument): void {
             const known = baseState.get(key)
             if (known === undefined) {
                 bb.textItems.push(c as TextItem) // rare: partially-known run
-            } else if ((c.deletedLength ?? 0) > 0 && known === false) {
-                toDelete.push(c.itemId) // deleted wins, via run-splitting
+            } else if (c.deletedLength > 0 && !known.deleted) {
+                // Both units of a native astral tombstone delete the same
+                // visible scalar. Keep that single edit through run splitting.
+                toDelete.set(crdtIdKey(known.id), known.id)
             }
         }
     }
-    if (toDelete.length > 0) {
+    // Two sibling runs can name one another as origins. Resolve the new
+    // copies again once every destination clock is assigned.
+    for (const { item, origins } of staged) Object.assign(item, followOrigins(origins))
+    if (toDelete.size > 0) {
         reindex(bb)
-        deleteTextFromBlock(bb, toDelete)
+        deleteTextFromBlock(bb, [...toDelete.values()])
     }
     const mergedAuthors = base.authorTable()
     for (const [rawKey, style] of ob.text.styles) {

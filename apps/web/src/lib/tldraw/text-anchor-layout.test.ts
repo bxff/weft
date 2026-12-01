@@ -40,7 +40,7 @@ test('empty paragraphs stack one PARA_STRIDE each', () => {
         936,
         measure,
     )
-    expect(paras[9]!.topInk).toBeCloseTo(9 * PARA_STRIDE_INK, 3)
+    expect(paras[9]!.lineBoxes[0]!.top).toBeCloseTo(9 * PARA_STRIDE_INK, 3)
     expect(lastLineTopInk).toBeCloseTo(19 * PARA_STRIDE_INK, 3)
 })
 
@@ -48,28 +48,28 @@ test('wrapped lines stride 45.546875; the paragraph break costs 69.546875', () =
     const { paras } = layoutText([para('word '.repeat(30).trim()), para('x')], 936, measure)
     const lines = paras[0]!.lineStarts.length
     expect(lines).toBeGreaterThan(1)
-    expect(paras[0]!.lineStrideInk).toBe(45.546875)
+    expect(paras[0]!.lineBoxes[0]!.bottom).toBe(45.546875)
     // next paragraph starts one PARA_STRIDE below the previous LAST line top
-    expect(paras[1]!.topInk).toBeCloseTo((lines - 1) * 45.546875 + PARA_STRIDE_INK, 3)
+    expect(paras[1]!.lineBoxes[0]!.top).toBeCloseTo((lines - 1) * 45.546875 + PARA_STRIDE_INK, 3)
 })
 
 test('headings stride 76 with the PDF-exact 32->64 step above', () => {
     const { paras } = layoutText([para('body'), para('heading text', 2)], 936, measure)
-    expect(paras[1]!.lineStrideInk).toBe(76)
+    expect(paras[1]!.lineBoxes[0]!.bottom - paras[1]!.lineBoxes[0]!.top).toBe(76)
     // heading first baseline = body baseline 33.59375 + step(32->64)
     // 163.15625; line-box top = baseline - 63.203125
-    expect(paras[1]!.topInk).toBeCloseTo(33.59375 + 163.15625 - 63.203125, 3)
+    expect(paras[1]!.lineBoxes[0]!.top).toBeCloseTo(33.59375 + 163.15625 - 63.203125, 3)
 })
 
 test('a char offset resolves to its wrapped line top', () => {
     const { paras } = layoutText([para('aaaa bbbb cccc dddd')], 160, measure)
     const l = paras[0]!
     expect(l.lineStarts.length).toBeGreaterThanOrEqual(2)
-    expect(lineTopOf(paras, 0, 0, -1)).toBeCloseTo(l.topInk, 3)
+    expect(lineTopOf(paras, 0, 0, -1)).toBeCloseTo(l.lineBoxes[0]!.top, 3)
     const secondLineChar = l.lineStarts[1]!
-    expect(lineTopOf(paras, 0, secondLineChar, -1)).toBeCloseTo(l.topInk + 45.546875, 3)
+    expect(lineTopOf(paras, 0, secondLineChar, -1)).toBeCloseTo(l.lineBoxes[0]!.top + 45.546875, 3)
     // the '\n' opening the paragraph resolves to the paragraph top
-    expect(lineTopOf(paras, 0, -1, -1)).toBeCloseTo(l.topInk, 3)
+    expect(lineTopOf(paras, 0, -1, -1)).toBeCloseTo(l.lineBoxes[0]!.top, 3)
     // unknown paragraph falls back
     expect(lineTopOf(paras, 5, 0, 1234)).toBe(1234)
 })
@@ -78,7 +78,7 @@ test('first paragraph line box sits at the column top for every size', () => {
     // no margin above the first paragraph, whatever its size
     for (const style of [1, 2]) {
         const { paras } = layoutText([para('first para', style)], 936, measure)
-        expect(paras[0]!.topInk).toBe(0)
+        expect(paras[0]!.lineBoxes[0]!.top).toBe(0)
     }
 })
 
@@ -272,6 +272,7 @@ test('older browsers without Segmenter keep a Unicode paragraph intact', () => {
         Object.defineProperty(Intl, 'Segmenter', { configurable: true, value: undefined })
         expect(layoutText([para('🙂e\u0301🙂')], 10, measure).paras[0]!.lineStarts).toEqual([0])
         expect(layoutText([para('abc')], 10, measure).paras[0]!.lineStarts).toEqual([0, 1, 2])
+        expect(layoutText([para('ffiW')], 10, measure).paras[0]!.lineStarts).toEqual([0, 3])
     } finally {
         Object.defineProperty(Intl, 'Segmenter', descriptor)
     }
@@ -334,13 +335,13 @@ test('a native anchor after a shaped emoji follows the wrapped baseline and the 
     const width = 8.1 + penPositions(text.slice(0, -1), m).end
     const doc = RmDocument.empty(author)
     createRootText(doc, { width })
-    insertText(doc, null, text, { authorUuid: author })
+    const first = insertText(doc, null, text, { authorUuid: author })
     const group = doc.blocks.find((b) => b.type === 'treeNode' && b.nodeId.part2 === 11)
     if (group?.type !== 'treeNode') throw new Error('missing layer')
     const target = rootTextCharPositions(doc.tree().rootText!).at(-1)!
     expect(target.offset).toBe(text.length - 1)
     const stamp = crdtId(1, 1000)
-    group.anchorId = lww(stamp, target.id)
+    group.anchorId = lww(stamp, crdtId(first.part1, first.part2 + target.offset))
     group.anchorType = lww(stamp, 2)
     group.anchorThreshold = lww(stamp, 0)
     group.anchorOriginX = lww(stamp, -464)
@@ -350,4 +351,50 @@ test('a native anchor after a shaped emoji follows the wrapped baseline and the 
     const bounds = svgContentBounds(lines)!
     expect(bounds.x1).toBeCloseTo(lines[0]!.startX + penPositions('A👩‍💻', m).end, 8)
     expect(bounds.y1).toBe(lines[1]!.bottom)
+})
+
+test('a native UTF-16 anchor within an astral cluster uses that cluster baseline', () => {
+    const author = 'aaaa0000-0000-4000-a000-000000000001'
+    const text = 'A👩‍💻B'
+    const width = 8.1 + penPositions(text.slice(0, -1), metricsFor(1)).end
+    const doc = RmDocument.empty(author)
+    createRootText(doc, { width })
+    const first = insertText(doc, null, text, { authorUuid: author })
+    const group = doc.blocks.find((b) => b.type === 'treeNode' && b.nodeId.part2 === 11)
+    if (group?.type !== 'treeNode') throw new Error('missing layer')
+    const stamp = crdtId(first.part1, 900)
+    // A tablet clock can address either surrogate unit of the same scalar.
+    group.anchorType = lww(stamp, 2)
+    group.anchorOriginX = lww(stamp, -464)
+    group.anchorThreshold = lww(stamp, 0)
+    for (const nativeOffset of [4, 5]) {
+        group.anchorId = lww(stamp, crdtId(first.part1, first.part2 + nativeOffset))
+        const restored = RmDocument.parse(doc.serialize())
+        expect(computeAnchorOffsets(restored).get('0:11')?.dy).toBe(234 + 33.59375)
+    }
+})
+
+test('a colliding compact run keeps its explicit character anchor', () => {
+    const author = 'aaaa0000-0000-4000-a000-000000000001'
+    const width = 8.1 + penPositions('A😀', metricsFor(1)).end
+    const doc = RmDocument.empty(author)
+    createRootText(doc, { width })
+    const first = insertText(doc, null, 'A😀', { authorUuid: author })
+    const last = crdtId(first.part1, first.part2 + 1)
+    const next = insertText(doc, last, 'B', { authorUuid: author })
+    const legacyClock = crdtId(first.part1, first.part2 + 2)
+    const compactItem = doc.rootTextBlock!.textItems.find(item => item.itemId === next)!
+    compactItem.itemId = legacyClock
+    compactItem.leftId = last
+    const group = doc.blocks.find((b) => b.type === 'treeNode' && b.nodeId.part2 === 11)
+    if (group?.type !== 'treeNode') throw new Error('missing layer')
+    const stamp = crdtId(first.part1, 900)
+    group.anchorId = lww(stamp, legacyClock)
+    group.anchorType = lww(stamp, 2)
+    group.anchorOriginX = lww(stamp, -464)
+    group.anchorThreshold = lww(stamp, 0)
+    const lines = buildSvgLines(paragraphsToRichText([para('A😀B')]), width)
+    expect(lines.length).toBe(2)
+    expect(computeAnchorOffsets(RmDocument.parse(doc.serialize())).get('0:11')?.dy)
+        .toBeCloseTo(234 + lines[1]!.y, 5)
 })

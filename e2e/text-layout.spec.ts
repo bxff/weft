@@ -570,3 +570,268 @@ test('native emoji compounds have one SVG position and preserve the following te
         expect(position.boundsWidth).toBeGreaterThan(0)
     }
 })
+
+test('emoji wrapping preserves native stroke and anchor data across typing and reload', async ({ page, request }) => {
+    const { deleteText, insertText, linearizeRootText, RmDocument, rootTextCharPositions } =
+        await import('../packages/rm-format/src/index')
+    const { RM_SCALE } = await import('../packages/rm-ink/src/pen')
+    const emoji = '👍🏽'
+    const inserted = '👩‍💻'
+    const firstEmojiTailLength = 2
+    const prefix = 'R4 A '
+    const source = prefix + emoji.repeat(8) + ' B'
+    const { first } = await anchoredReflowPushes()
+    const fixture = RmDocument.parse(first as never)
+    const root = fixture.rootTextBlock!.text
+    deleteText(fixture, rootTextCharPositions(root).map(({ id }) => id))
+    root.width = 245
+    insertText(fixture, null, source, { authorUuid: DEVICE_AUTHOR })
+    const byOffset = (at: number) => rootTextCharPositions(root)
+        .find(({ offset, deleted }) => offset === at && !deleted)!
+    const boundary = prefix.length + emoji.length
+    const left = byOffset(boundary - firstEmojiTailLength).surrogateTail!
+    const right = byOffset(boundary).id
+    const target = byOffset(prefix.length + 3 * emoji.length)
+    const group = fixture.blocks.find(block => block.type === 'treeNode' && block.anchorId)
+    if (group?.type !== 'treeNode' || !group.anchorId) throw new Error('missing native anchor')
+    group.anchorId.value = target.id
+
+    // Fix only the fallback advance so this regression exercises wrapping
+    // and editing identically on platforms with different system emoji.
+    await page.addInitScript(({ emoji, inserted, width }) => {
+        const measureText = CanvasRenderingContext2D.prototype.measureText
+        CanvasRenderingContext2D.prototype.measureText = function (text) {
+            const metrics = measureText.call(this, text)
+            if ((text === emoji || text === inserted) && this.font.includes('RM Noto Sans')) {
+                Object.defineProperty(metrics, 'width', { value: width })
+            }
+            return metrics
+        }
+    }, { emoji, inserted, width: 34 * RM_SCALE })
+
+    const id = crypto.randomUUID()
+    const endpoint = '/api/documents/' + DOC + '/pages/' + id + '/rm'
+    expect((await request.put(endpoint, { data: Buffer.from(fixture.serialize()) })).ok()).toBe(true)
+    await page.goto('/app/' + DOC + '/' + id)
+    const status = page.getByTestId('sync-status')
+    const column = page.locator('.tl-shape[data-shape-type="device-text"]')
+    const lines = () => column.locator('g[text-rendering="geometricPrecision"] > g')
+        .allTextContents().then(values => values.map(value => value.trimEnd()))
+    const inkY = () => page.evaluate(() =>
+        (window as unknown as { __weftEditor: Editor }).__weftEditor
+            .getCurrentPageShapes().find(shape => shape.type === 'draw')!.y)
+    const raw = async () => RmDocument.parse(await (await request.get(endpoint)).body())
+    const points = (doc: InstanceType<typeof RmDocument>) => doc.blocks.flatMap(block =>
+        block.type === 'sceneLineItem' && block.line && !block.deletedLength ? [block.line.points] : [])
+
+    await expect.poll(lines).toEqual([prefix + emoji.repeat(4), emoji.repeat(4) + ' B'])
+    await expect(status).toHaveText('synced')
+    const before = await raw()
+    const beforeY = await inkY()
+    const expectedY = (Math.min(...points(before)[0]!.map(point => point.y)) + root.posY + 33.59375) * RM_SCALE
+    expect(beforeY).toBeCloseTo(expectedY, 2)
+
+    await page.evaluate(() => {
+        (window as unknown as { __weftEditor: Editor }).__weftEditor
+            .setEditingShape('shape:device-text' as TLShapeId)
+    })
+    const editable = column.locator('.ProseMirror p')
+    await expect(editable).toHaveText(source)
+    await editable.evaluate((paragraph, offset) => {
+        document.getSelection()!.collapse(paragraph.firstChild!, offset)
+    }, boundary)
+    await page.keyboard.insertText(inserted)
+    await page.keyboard.press('Escape')
+
+    await expect.poll(lines).toEqual([prefix + emoji + inserted + emoji.repeat(2), emoji.repeat(5) + ' B'])
+    await expect(status).toHaveText('synced')
+    const afterY = await inkY()
+    const after = await raw()
+    expect(linearizeRootText(after.tree().rootText!).map(p => p.spans.map(s => s.text).join(''))).toEqual([
+        prefix + emoji + inserted + emoji.repeat(7) + ' B',
+    ])
+    expect(after.rootTextBlock!.textItems.find(item => item.value === inserted)).toMatchObject({
+        leftId: left,
+        rightId: right,
+    })
+    expect(points(after)).toEqual(points(before))
+    expect(after.anchoredGroups()).toEqual(before.anchoredGroups())
+
+    await page.reload()
+    await expect.poll(lines).toEqual([prefix + emoji + inserted + emoji.repeat(2), emoji.repeat(5) + ' B'])
+    await expect.poll(inkY).toBeCloseTo(afterY, 2)
+})
+
+test('discretionary wraps preserve hidden text, native ink, and the stock anchors across edits', async ({ page, request }) => {
+    const { deleteText, insertText, linearizeRootText, RmDocument, rootTextCharPositions } =
+        await import('../packages/rm-format/src/index')
+    const source = 'aaaaaa\u00adbbbbbb\u200bcccccc'
+    const { first } = await anchoredReflowPushes()
+    const fixture = RmDocument.parse(first as never)
+    const root = fixture.rootTextBlock!.text
+    deleteText(fixture, rootTextCharPositions(root).map(({ id }) => id))
+    root.width = 175
+    insertText(fixture, null, source, { authorUuid: DEVICE_AUTHOR })
+    const target = rootTextCharPositions(root).find(p => !p.deleted && p.offset === source.indexOf('b'))!
+    const group = fixture.blocks.find(block => block.type === 'treeNode' && block.anchorId)
+    if (group?.type !== 'treeNode' || !group.anchorId) throw new Error('missing native anchor')
+    group.anchorId.value = target.id
+
+    const id = crypto.randomUUID()
+    const endpoint = '/api/documents/' + DOC + '/pages/' + id + '/rm'
+    expect((await request.put(endpoint, { data: Buffer.from(fixture.serialize()) })).ok()).toBe(true)
+    await page.goto('/app/' + DOC + '/' + id)
+    const status = page.getByTestId('sync-status')
+    const column = page.locator('.tl-shape[data-shape-type="device-text"]')
+    const lines = () => column.locator('g[text-rendering="geometricPrecision"] > g').allTextContents()
+    const inkY = () => page.evaluate(() =>
+        (window as unknown as { __weftEditor: Editor }).__weftEditor
+            .getCurrentPageShapes().find(shape => shape.type === 'draw')!.y)
+    const raw = async () => RmDocument.parse(await (await request.get(endpoint)).body())
+    const ink = (doc: InstanceType<typeof RmDocument>) =>
+        doc.blocks.flatMap(block => block.type === 'sceneLineItem' && block.line && !block.deletedLength
+            ? [block.line.points] : [])
+
+    await expect.poll(lines).toEqual(['aaaaaa-', 'bbbbbb', 'cccccc'])
+    await expect(status).toHaveText('synced')
+    const before = await raw()
+    const originalInkY = await inkY()
+
+    await page.evaluate(() => {
+        (window as unknown as { __weftEditor: Editor }).__weftEditor
+            .setEditingShape('shape:device-text' as TLShapeId)
+    })
+    const editable = column.locator('.ProseMirror p')
+    await expect(editable).toHaveText(source)
+    await editable.evaluate(p => {
+        document.getSelection()!.collapse(p.firstChild!, p.firstChild!.textContent!.length)
+    })
+    await page.keyboard.insertText('X')
+    await page.keyboard.press('Escape')
+    await expect.poll(lines).toEqual(['aaaaaa-', 'bbbbbb', 'ccccccX'])
+    await expect(status).toHaveText('synced')
+    const after = await raw()
+    expect(linearizeRootText(after.tree().rootText!)[0]!.spans.map(span => span.text).join('')).toBe(source + 'X')
+    expect(after.anchoredGroups()).toEqual(before.anchoredGroups())
+    expect(ink(after)).toEqual(ink(before))
+    await expect.poll(inkY).toBeCloseTo(originalInkY, 4)
+    await page.reload()
+    await expect.poll(lines).toEqual(['aaaaaa-', 'bbbbbb', 'ccccccX'])
+    await expect.poll(inkY).toBeCloseTo(originalInkY, 4)
+})
+
+test.describe('RTL text editing', () => {
+    test.use({ serviceWorkers: 'block' })
+
+    test('native RTL stays right-aligned through editing and reload', async ({ page, request }) => {
+        const { deleteText, insertText, linearizeRootText, RmDocument, rootTextCharPositions } =
+            await import('../packages/rm-format/src/index')
+        const source = 'שלום שלום'
+        const { first } = await anchoredReflowPushes()
+        const fixture = RmDocument.parse(first as never)
+        const root = fixture.rootTextBlock!.text
+        deleteText(fixture, rootTextCharPositions(root).map(({ id }) => id))
+        root.width = 100
+        insertText(fixture, null, source, { authorUuid: DEVICE_AUTHOR })
+        const anchor = fixture.blocks.find(block => block.type === 'treeNode' && block.anchorId)
+        if (anchor?.type !== 'treeNode' || !anchor.anchorId) throw new Error('missing native anchor')
+        anchor.anchorId.value = rootTextCharPositions(root).find(p => !p.deleted)!.id
+
+        const id = crypto.randomUUID()
+        const path = '/api/documents/' + DOC + '/pages/' + id + '/rm'
+        expect((await request.put(path, { data: Buffer.from(fixture.serialize()) })).ok()).toBe(true)
+        await page.goto('/app/' + DOC + '/' + id)
+        const status = page.getByTestId('sync-status')
+        const column = page.locator('.tl-shape[data-shape-type="device-text"]')
+        const rows = () => column.locator('g[text-rendering="geometricPrecision"] > g > text')
+            .evaluateAll(nodes => nodes.map(node => [node.textContent, node.getAttribute('direction'), Number(node.getAttribute('x'))]))
+        const expected = [['שלום', 'rtl', 96], ['שלום', 'rtl', 96]]
+        await expect.poll(rows).toEqual(expected)
+        await expect(status).toHaveText('synced')
+        const inkY = () => page.evaluate(() => (window as unknown as { __weftEditor: Editor }).__weftEditor
+            .getCurrentPageShapes().find(shape => shape.type === 'draw')!.y)
+        const beforeY = await inkY()
+        const before = RmDocument.parse(await (await request.get(path)).body())
+
+        await page.evaluate(() => {
+            (window as unknown as { __weftEditor: Editor }).__weftEditor
+                .setEditingShape('shape:device-text' as TLShapeId)
+        })
+        const p = column.locator('.ProseMirror p')
+        await expect(p).toHaveCSS('direction', 'rtl')
+        await p.evaluate(p => document.getSelection()!.collapse(p.firstChild!, p.firstChild!.textContent!.length))
+        await page.keyboard.insertText(' עולם')
+        await page.keyboard.press('Escape')
+
+        const withEdit = [...expected, ['עולם', 'rtl', 96]]
+        await expect.poll(rows).toEqual(withEdit)
+        await expect(status).toHaveText('synced')
+        const savedBytes = await (await request.get(path)).body()
+        const saved = RmDocument.parse(savedBytes)
+        expect(linearizeRootText(saved.tree().rootText!)[0]!.spans.map(s => s.text).join('')).toBe(source + ' עולם')
+        expect(saved.anchoredGroups()).toEqual(before.anchoredGroups())
+        await expect.poll(inkY).toBeCloseTo(beforeY, 4)
+        await page.reload()
+        await expect.poll(rows).toEqual(withEdit)
+        await expect.poll(inkY).toBeCloseTo(beforeY, 4)
+    })
+})
+
+test.describe('fallback line geometry', () => {
+    test.use({ serviceWorkers: 'block' })
+
+    test('a fallback glyph moves later ink by the same line-box delta through reload', async ({ page, request }) => {
+        const { deleteText, insertText, linearizeRootText, RmDocument, rootTextCharPositions } =
+            await import('../packages/rm-format/src/index')
+        const { RM_SCALE } = await import('../packages/rm-ink/src/pen')
+        const source = 'aaaQ bbbQ cccQ'
+        const { first } = await anchoredReflowPushes()
+        const fixture = RmDocument.parse(first as never)
+        const root = fixture.rootTextBlock!.text
+        deleteText(fixture, rootTextCharPositions(root).map(p => p.id))
+        root.width = 130
+        insertText(fixture, null, source, { authorUuid: DEVICE_AUTHOR })
+        const target = rootTextCharPositions(root).find(p => !p.deleted && p.offset === source.indexOf('c'))!
+        const group = fixture.blocks.find(block => block.type === 'treeNode' && block.anchorId)
+        if (group?.type !== 'treeNode' || !group.anchorId) throw new Error('missing native anchor')
+        group.anchorId.value = target.id
+
+        const id = crypto.randomUUID()
+        const path = '/api/documents/' + DOC + '/pages/' + id + '/rm'
+        expect((await request.put(path, { data: Buffer.from(fixture.serialize()) })).ok()).toBe(true)
+        await page.goto('/app/' + DOC + '/' + id)
+        const column = page.locator('.tl-shape[data-shape-type="device-text"]')
+        const rows = () => column.locator('g[text-rendering="geometricPrecision"] > g')
+            .allTextContents().then(lines => lines.map(line => line.trimEnd()))
+        const inkY = () => page.evaluate(() =>
+            (window as unknown as { __weftEditor: Editor }).__weftEditor
+                .getCurrentPageShapes().find(shape => shape.type === 'draw')!.y)
+        await expect.poll(rows).toEqual(['aaaQ', 'bbbQ', 'cccQ'])
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        const beforeY = await inkY()
+        const before = RmDocument.parse(await (await request.get(path)).body())
+
+        await page.evaluate(() => {
+            (window as unknown as { __weftEditor: Editor }).__weftEditor
+                .setEditingShape('shape:device-text' as TLShapeId)
+        })
+        const edit = column.locator('.ProseMirror p')
+        await expect(edit).toHaveText(source)
+        await edit.evaluate((p, start) => document.getSelection()!
+            .setBaseAndExtent(p.firstChild!, start, p.firstChild!, start + 1), source.indexOf('b'))
+        await page.keyboard.insertText('ب')
+        await page.keyboard.press('Escape')
+
+        const expected = ['aaaQ', 'بbbQ', 'cccQ']
+        await expect.poll(rows).toEqual(expected)
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        const savedBytes = await (await request.get(path)).body()
+        const saved = RmDocument.parse(savedBytes)
+        expect(linearizeRootText(saved.tree().rootText!)[0]!.spans.map(s => s.text).join('')).toBe(expected.join(' '))
+        expect(saved.anchoredGroups()).toEqual(before.anchoredGroups())
+        await expect.poll(inkY).toBeCloseTo(beforeY + 30 * RM_SCALE, 4)
+        await page.reload()
+        await expect.poll(rows).toEqual(expected)
+        await expect.poll(inkY).toBeCloseTo(beforeY + 30 * RM_SCALE, 4)
+    })
+})

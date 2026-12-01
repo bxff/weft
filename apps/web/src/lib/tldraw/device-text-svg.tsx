@@ -25,10 +25,9 @@ export function svgContentBounds(
 import type { TLRichText } from 'tldraw'
 import {
     canvasMeasure,
-    DEVICE_TEXT_LEFT_MARGIN_INK,
     MARKER_BASELINE_DROP_INK,
     MARKER_RIGHT_GAP_INK,
-    graphemePaintSpans,
+    textPaintSpans,
     layoutText,
     type LayoutParagraph,
     metricsFor,
@@ -55,12 +54,14 @@ interface SvgLine {
     endX: number
     emInk: number
     weight: number
+    direction?: 'ltr' | 'rtl'
     family: string
     runs: SvgRun[]
     /** strike line from x0 to x1 at the device offset, if checked. */
     strike?: { x0: number; x1: number }
     /** text marker (bullets, numbers) at its device position. */
     marker?: { text: string; x: number }
+    markerBaseline?: number
     /** vector checkbox at its device position. */
     checkbox?: { x: number; checked: boolean }
 }
@@ -132,14 +133,17 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
         if (!para) return
         const { style, sizeCode, indentLevel, spans } = paragraphs[i]!
         const m = metricsFor(style, sizeCode, indentLevel)
-        const xStart = m.indentInk > 0 ? m.indentInk : DEVICE_TEXT_LEFT_MARGIN_INK
         const full = line.text
         const marker = markerText(style, counters, m.marker?.glyph)
-        const paintSpans = graphemePaintSpans(spans)
+        const paintSpans = textPaintSpans(spans)
         para.lineStarts.forEach((start, li) => {
-            const end =
-                li + 1 < para.lineStarts.length ? para.lineStarts[li + 1]! : full.length
-            const y = para.firstBaselineInk + li * para.lineStrideInk
+            const rawEnd = para.lineStarts[li + 1] ?? full.length
+            const end = para.direction && !para.lineHyphens[li]
+                ? start + full.slice(start, rawEnd).replace(/ +$/, '').length
+                : rawEnd
+            const xStart = para.lineLeftInk[li]!
+            const box = para.lineBoxes[li]!
+            const y = box.baseline
             // slice segments to this wrapped line, laying pens continuously
             const runs: SvgRun[] = []
             let pen = xStart
@@ -151,8 +155,14 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 const a = Math.max(start, s0)
                 const b = Math.min(end, s1)
                 if (b <= a) continue
-                const text = seg.text.slice(a - s0, b - s0)
+                const source = seg.text.slice(a - s0, b - s0)
+                const text = para.lineHyphens[li] && b === end ? source.slice(0, -1) + '-' : source
                 const span = { bold: seg.bold, italic: seg.italic }
+                if (para.direction) {
+                    const shaped = text.replace(/[\u00ad\u200b]/g, '')
+                    if (shaped) runs.push({ ...span, text: shaped, xs: [] })
+                    continue
+                }
                 const pp = penPositions(text, m, span, measure)
                 let plain: SvgRun | undefined
                 pp.units.forEach((unit, j) => {
@@ -177,18 +187,22 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
             const lastGlyphEnd = xStart + para.lineWidthsInk[li]!
             const sl: SvgLine = {
                 y,
-                top: y - para.baselineOffsetInk,
-                bottom: y - para.baselineOffsetInk + para.lineStrideInk,
-                startX: m.checkbox?.xInk ?? m.marker?.xInk ?? xStart,
+                top: box.top,
+                bottom: box.bottom,
+                startX: Math.min(xStart, m.checkbox?.xInk ?? m.marker?.xInk ?? xStart),
                 endX: Math.max(lastGlyphEnd, xStart),
                 emInk: m.emInk,
                 weight: m.css.fontWeight ?? 400,
+                direction: para.direction,
                 family: m.css.fontFamily,
                 runs,
             }
             if (li === 0) {
                 if (m.checkbox) sl.checkbox = { x: m.checkbox.xInk, checked: m.checkbox.checked }
                 else if (marker && m.marker) {
+                    // The marker stays on the primary font's baseline even
+                    // when a taller fallback raises the text on this line.
+                    sl.markerBaseline = box.top + m.baselineInk
                     if (style !== 10 && style !== 11) {
                         // bullets/indent markers are start-anchored
                         sl.marker = { text: marker, x: m.marker.xInk }
@@ -270,7 +284,7 @@ export function DeviceTextSvgContent({
                     {l.marker && (
                         <text
                             x={l.marker.x}
-                            y={l.y + MARKER_BASELINE_DROP_INK}
+                            y={(l.markerBaseline ?? l.y) + MARKER_BASELINE_DROP_INK}
                             fontSize={l.emInk}
                             fontFamily={l.family}
                             fill={INK_COLOR}
@@ -279,7 +293,25 @@ export function DeviceTextSvgContent({
                         </text>
                     )}
                     {l.checkbox && <Checkbox x={l.checkbox.x} y={l.y} checked={l.checkbox.checked} />}
-                    {l.runs.map((r, j) =>
+                    {l.direction ? (
+                        <text
+                            x={l.direction === 'rtl' ? l.endX : l.startX}
+                            y={l.y}
+                            fontFamily={l.family}
+                            fontSize={l.emInk}
+                            fontWeight={l.weight}
+                            direction={l.direction}
+                            textAnchor="start"
+                            fill={INK_COLOR}
+                            xmlSpace="preserve"
+                            style={{ whiteSpace: 'pre' }}
+                        >
+                            {l.runs.map((r, j) => (
+                                <tspan key={j} fontWeight={r.bold && !r.italic ? 700 : undefined}
+                                    fontStyle={r.italic && !r.bold ? 'italic' : undefined}>{r.text}</tspan>
+                            ))}
+                        </text>
+                    ) : l.runs.map((r, j) =>
                         r.text ? (
                             <text
                                 key={j}

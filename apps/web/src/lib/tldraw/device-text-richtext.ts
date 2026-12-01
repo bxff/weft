@@ -23,11 +23,11 @@
  * don't change the paragraph's kind.
  */
 
-import type { TextParagraph } from '@weft/rm-format'
+import type { TextParagraph, TextSpan } from '@weft/rm-format'
 import { encodeStyleExtra } from '@weft/rm-format'
 import type { TLRichText } from 'tldraw'
 
-type Mark = { type: string }
+type Mark = { type: string; attrs?: { hiddenInStock?: true } }
 type TextNode = { type: 'text'; text: string; marks?: Mark[] }
 type Node = {
     type: string
@@ -123,8 +123,8 @@ function spanNodes(p: TextParagraph): TextNode[] {
     for (const s of p.spans) {
         if (!s.text) continue
         const marks: Mark[] = []
-        if (s.bold) marks.push({ type: 'bold' })
-        if (s.italic) marks.push({ type: 'italic' })
+        if (s.bold) marks.push({ type: 'bold', ...(s.hideBold ? { attrs: { hiddenInStock: true } } : {}) })
+        if (s.italic) marks.push({ type: 'italic', ...(s.hideItalic ? { attrs: { hiddenInStock: true } } : {}) })
         out.push({ type: 'text', text: s.text, ...(marks.length ? { marks } : {}) })
     }
     return out
@@ -196,11 +196,7 @@ export function paragraphsToRichText(paragraphs: TextParagraph[]): TLRichText {
     return { type: 'doc', content } as unknown as TLRichText
 }
 
-export interface RichSegment {
-    text: string
-    bold: boolean
-    italic: boolean
-}
+export type RichSegment = TextSpan
 
 export interface RichLine {
     text: string
@@ -219,11 +215,20 @@ function segmentsOf(node: Node): RichSegment[] {
     const walk = (n: Node | TextNode) => {
         if (n.type === 'text') {
             const t = n as TextNode
-            const bold = !!t.marks?.some((m) => m.type === 'bold')
-            const italic = !!t.marks?.some((m) => m.type === 'italic')
+            const boldMark = t.marks?.find(mark => mark.type === 'bold')
+            const italicMark = t.marks?.find(mark => mark.type === 'italic')
+            const bold = Boolean(boldMark)
+            const italic = Boolean(italicMark)
+            const hideBold = boldMark?.attrs?.hiddenInStock
+            const hideItalic = italicMark?.attrs?.hiddenInStock
             const last = out[out.length - 1]
-            if (last && last.bold === bold && last.italic === italic) last.text += t.text
-            else out.push({ text: t.text, bold, italic })
+            if (last && last.bold === bold && last.italic === italic &&
+                last.hideBold === hideBold && last.hideItalic === hideItalic) last.text += t.text
+            else out.push({
+                text: t.text, bold, italic,
+                ...(hideBold ? { hideBold } : {}),
+                ...(hideItalic ? { hideItalic } : {}),
+            })
             return
         }
         for (const c of (n as Node).content ?? []) walk(c)
