@@ -933,3 +933,78 @@ itDaemon('tablet Duplicate preserves native bytes and recovers only the explicit
         rmSync(root, { recursive: true, force: true })
     }
 }, 30_000)
+
+itDaemon('an isolated native capture appends ink using the real one-shot daemon command', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-staged-capture-'))
+    const relay = startCloud({ port: 0, db: join(root, 'relay.db') })
+    const live = join(root, 'xochitl')
+    const capture = join(root, 'capture')
+    const user = 'staged-capture-test'
+    const origin = `http://127.0.0.1:${relay.port}`
+    const token = relay.store.mintDeviceToken(user, 'synthetic tablet')
+    const hash = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const config = join(root, 'cloud.json')
+    const manifest = join(capture, 'capture.json')
+    const liveFile = join(live, 'untouched.rm')
+    const base = pageWith([[0, 0, 40, 60]])
+    const branch = pageWith([[0, 0, 40, 60], [100, 120, 140, 160]])
+    const args = ['--cloud-config', config, '--xochitl-dir', live]
+    const run = async (path = manifest) => {
+        const child = spawn([DAEMON, '--publish-native-branch', path, ...args], {
+            env: { PATH: process.env.PATH, HOME: process.env.HOME },
+            stdout: 'pipe', stderr: 'pipe',
+        })
+        const [exit, out, err] = await Promise.all([
+            child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        ])
+        return { exit, out, err }
+    }
+    try {
+        mkdirSync(live)
+        mkdirSync(capture)
+        writeFileSync(config, JSON.stringify({ url: origin, token }))
+        writeFileSync(liveFile, base)
+        writeFileSync(join(capture, 'base.rm'), base)
+        writeFileSync(join(capture, 'branch.rm'), branch)
+        relay.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(base, { shapes: [] }))
+        const baseRevision = relay.store.deviceRevision(user, DOC, PAGE)
+        const current = RmDocument.parse(base)
+        current.createLayer('Keep this relay layer', { authorUuid: 'ab250001-0000-4000-a000-000000000001' })
+        relay.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(current.serialize(), { shapes: [] }))
+        const head = relay.store.deviceRevision(user, DOC, PAGE)
+        const data = JSON.stringify({
+            doc: DOC, page: PAGE, head, baseRevision,
+            baseFile: 'base.rm', branchFile: 'branch.rm',
+            baseSha256: hash(base), branchSha256: hash(branch),
+        })
+        writeFileSync(manifest, data)
+        const wrongLocation = join(live, 'capture.json')
+        writeFileSync(wrongLocation, data)
+        expect(await run(wrongLocation)).toMatchObject({
+            exit: 1, err: expect.stringContaining('outside the live notebook store'),
+        })
+        writeFileSync(join(capture, 'branch.rm'), base)
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('staged file digest changed') })
+        expect(relay.store.deviceRevision(user, DOC, PAGE)).toBe(head)
+
+        writeFileSync(join(capture, 'branch.rm'), branch)
+        const accepted = await run()
+        expect(accepted.exit).toBe(0)
+        const merged = relay.store.reconstructDevicePage(user, DOC, PAGE)
+        expect(JSON.parse(accepted.out)).toEqual({
+            revision: merged.revision, merged: true, branchSha256: hash(branch),
+        })
+        const parsed = RmDocument.parse(merged.bytes)
+        expect(parsed.layers().map(layer => layer.label)).toContain('Keep this relay layer')
+        expect(parsed.blocks.filter(block => block.type === 'sceneLineItem' && block.deletedLength === 0)).toHaveLength(2)
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('412') })
+        expect(relay.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(merged)
+        expect(bytesEqual(readFileSync(liveFile), base)).toBe(true)
+        expect(bytesEqual(readFileSync(join(capture, 'base.rm')), base)).toBe(true)
+        expect(bytesEqual(readFileSync(join(capture, 'branch.rm')), branch)).toBe(true)
+        expect(readFileSync(manifest, 'utf8')).toBe(data)
+    } finally {
+        relay.stop()
+        rmSync(root, { force: true, recursive: true })
+    }
+})
