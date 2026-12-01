@@ -106,14 +106,13 @@ const uiOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { StudioController, pdfSourcePageIndex, type DeviceTextConflict, type PageGeometry, type PageMeta } from './controller'
+import { StudioController, pdfSourcePageIndex, type DeviceTextConflict, type NotebookReplica, type PageGeometry, type PageMeta } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
 import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
-import { guardedPageScope } from '../auth'
 import { apiBase } from '../settings'
 import { authHeaders, fetchBlobUrl } from '../authedAsset'
 import { idb } from '../idb'
@@ -783,10 +782,11 @@ function btn(bg: string, color: string, border: string): React.CSSProperties {
 export interface TldrawAppProps {
     docId: string
     pageId: string
+    replica?: NotebookReplica
     onController?: (controller: StudioController | null) => void
 }
 
-export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -851,14 +851,14 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
 
     const { controller, relay, closeScopedTransport } = useMemo(
         () => {
-            const guarded = import.meta.env.PUBLIC_GUARDED_SAVES === '1'
-            const scope = guarded ? guardedPageScope() : null
-            const scopedTransport = scope ? guardedPageTransport(scope) : null
+            const scopedTransport = replica ? guardedPageTransport(replica.account, replica.signal) : null
             const sessionTransport = scopedTransport?.transport ?? transport()
             const controller = new StudioController({
                 transport: sessionTransport,
-                ...(guarded ? { guardedScope: scope?.key ?? null } : {}),
-                ...(scopedTransport ? { revokeGuardedTransport: scopedTransport.revoke } : {}),
+                ...(replica && scopedTransport ? { replica: {
+                    ...replica,
+                    revoke: scopedTransport.revoke,
+                } } : {}),
                 docId,
                 pageId,
                 clientId: clientId(),
@@ -897,7 +897,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 closeScopedTransport: scopedTransport?.revoke,
             }
         },
-        [docId, pageId],
+        [docId, pageId, replica],
     )
 
     const pageUnavailable = availableController !== controller
@@ -963,8 +963,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
         let stopWorkerRegistration: (() => void) | undefined
         void controller
             .start(editor)
-            .then(() => {
-                if (cancelled) return
+            .then((started) => {
+                if (!started || cancelled || replica?.signal.aborted) return
                 const g = controller.getPageGeometry()
                 setGeo(g)
                 setMeta(controller.pageMeta)
@@ -991,7 +991,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 stopWorkerRegistration = registerNotebookWorker()
             })
             .catch((e: unknown) => {
-                if (cancelled) return
+                if (cancelled || replica?.signal.aborted) return
                 console.error('weft: session failed', e)
                 setFatal(String(e))
             })
@@ -1008,7 +1008,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
             controller.dispose()
             closeScopedTransport?.()
         }
-    }, [closeScopedTransport, controller, docId, editor, onController, pageId, relay])
+    }, [closeScopedTransport, controller, docId, editor, onController, pageId, relay, replica])
 
     // Stable main-menu component identity (depends only on controller+pageId),
     // so the geo/meta-driven `components` rebuild below doesn't remount the
