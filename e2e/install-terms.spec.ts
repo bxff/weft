@@ -25,23 +25,22 @@ test('a new signed-in hosted account can generate a pairing token after agreeing
     })
     await page.goto('/install')
     await expect(page.getByText("Only use the tablet's Wi-Fi IP if SSH over Wi-Fi is already enabled")).toBeVisible()
+    const backup = page.getByRole('region', { name: '2. Back up your notebooks over USB.' })
+    await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
+    const resetPath = page.getByText('Settings › General › Paper Tablet › Software › Advanced')
+    await expect(resetPath).toHaveCount(0)
     const generate = page.getByRole('button', { name: 'Generate my token' })
     await expect(generate).toBeDisabled()
-    expect(await generate.evaluate((button) => {
-        const warning = Array.from(document.querySelectorAll('span'))
-            .find((span) => span.textContent === 'This factory-resets the device.')
-        const instructions = warning?.parentElement?.textContent ?? ''
-        const stop = instructions.indexOf("Don't turn it on until your setup command is ready and you've verified a backup.")
-        const path = instructions.indexOf('Settings › General › Paper Tablet › Software › Advanced')
-        return !!warning && !!(button.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING) &&
-            stop >= 0 && path > stop
+    expect(await generate.evaluate(button => {
+        const backupHeading = document.getElementById('backup-heading')
+        return !!backupHeading && !!(button.compareDocumentPosition(backupHeading) & Node.DOCUMENT_POSITION_FOLLOWING)
     })).toBe(true)
-    await expect(page.getByText("Don't turn it on until your setup command is ready and you've verified a backup.", { exact: false })).toBeVisible()
     expect(requests).toBe(0)
     await expect(page.getByRole('link', { name: 'Read the Hosted Terms' })).toHaveAttribute('href', '/terms')
     await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
     await generate.click()
     await expect(page.locator('.installer-cmd')).toContainText('chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    await expect(resetPath).toHaveCount(0)
     expect(requests).toBe(1)
 })
 

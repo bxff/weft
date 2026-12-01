@@ -253,7 +253,8 @@
 
         <p class="my-4">
             <span style="color: var(--gray-f)">6. Run the installer.</span>
-            After restoring and checking your documents, connect the tablet by USB and run the command in your terminal.
+            After a Paper Pro reset, restore your backup and check that your notebooks open.
+            Connect the tablet by USB and run the command in your terminal.
             You'll be asked for the tablet's SSH password. Keep the command private: it contains
             the tablet's sync credential.
         </p>
