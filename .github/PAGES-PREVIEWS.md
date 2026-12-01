@@ -6,9 +6,9 @@ nothing. The maintainer-only workflow uses one fixed slot at
 
 ## Before enabling the slot
 
-1. Use a separate Cloudflare account and a `weft-review` Pages project on the
-   `review` production branch. Publish a harmless canary first. Protect the
-   bare `weft-review.pages.dev` hostname and all deployment aliases with
+1. Use a separate Cloudflare account and a Direct Upload `weft-review` Pages
+   project on the `review` production branch. Publish a harmless canary first.
+   Protect the bare `weft-review.pages.dev` hostname and all deployment aliases with
    Cloudflare Access. Do not attach a custom domain directly to Pages.
 2. Protect `preview.weft.page` with the same Access team. Route `/api/*` and
    `/ws` to a disposable same-origin relay using password sign-in and no Clerk.
