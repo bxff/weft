@@ -11,6 +11,7 @@ bun run test    # workspace, web, relay, and installer tests
 ```
 
 See [self-hosting](./SELFHOST.md) for the relay, web app, and tablet setup.
+Before enabling Developer Mode on a Paper Pro, [back up your notebooks over USB](./apps/cli/BACKUP.md).
 
 Weft source is under the [MIT License](./LICENSE). The tldraw SDK uses its
 [own license](https://tldraw.dev/community/license); a public web deployment

@@ -2,6 +2,7 @@
     import { onMount } from 'svelte'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import TabletBackup from '$lib/components/TabletBackup.svelte'
     import { connection } from '$lib/settings'
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import { authHeaders } from '$lib/authedAsset'
@@ -10,6 +11,7 @@
     // and connects the tablet to the account (no separate pair step).
     let host = $state('10.11.99.1')
     let copied = $state(false)
+    let backupConfirmed = $state(false)
     // Setup parameters (map 1:1 to weft CLI flags).
     let autoUpdate = $state(true) //   --no-auto-reinstall when off: boot-guard self-heal after OTA
     // --store-timeout -> XOCHITL_STORE_TIMEOUT (xochitl.service drop-in): how
@@ -181,38 +183,32 @@
             {#if mintError}<p role="alert" class="my-2 text-[13px]" style="color: var(--red)">{mintError}</p>{/if}
         {:else}
             <p class="my-2 text-[12px]" style="color: var(--gray-6)">
-                Command ready. Back up your notebooks before enabling developer mode on Paper Pro.
+                Command ready. Back up your notebooks before enabling Developer Mode on Paper Pro.
             </p>
         {/if}
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">2. Back up and enable developer mode on Paper Pro.</span>
-            The Paper Pro gates SSH behind developer mode.
-            <span style="color: var(--red)">This factory-resets the device.</span>
-            Don't turn it on until your setup command is ready and you've verified a backup.
-            Open your important notebooks in the reMarkable desktop or mobile app and check
-            that your latest changes are there. If anything is missing,
-            <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files" class="wf-link" target="_blank" rel="noreferrer">export it</a>
-            and open the copy on another device before resetting. PDF, PNG, and SVG exports preserve
-            how pages look, not the original editable notebook. If you need to keep editing it,
-            don't reset until you've verified an editable copy elsewhere.
-            <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription" class="wf-link" target="_blank" rel="noreferrer">Without Connect</a>,
-            notebooks that haven't been opened and synced within 50 days may only be on the tablet.
-            Once you're ready, open
-            <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
-            on the tablet and turn on developer mode.
-            <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
-        </p>
+        <TabletBackup bind:acknowledged={backupConfirmed} />
+
+        {#if token && backupConfirmed}
+            <p class="my-4">
+                <span style="color: var(--gray-f)">3. Enable Developer Mode on Paper Pro.</span>
+                Open <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
+                and turn on Developer Mode. <span style="color: var(--red)">This factory-resets the device.</span>
+                <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
+            </p>
+        {:else if backupConfirmed}
+            <p class="my-4">Generate the setup command above to see the Developer Mode steps.</p>
+        {/if}
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">3. Get the SSH password.</span>
+            <span style="color: var(--gray-f)">4. Get the SSH password.</span>
             On Paper Pro, once developer mode is on, open
             <span style="color: var(--gray-b)">Settings › General › Help › About › Copyrights and Licenses</span>
             and find the SSH username and password under “General Information.”
         </p>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">4. Connect it to this computer.</span>
+            <span style="color: var(--gray-f)">5. Connect it to this computer.</span>
             Start with USB (<code class="wf-icode">10.11.99.1</code>). Only use the tablet's
             Wi-Fi IP if SSH over Wi-Fi is already enabled. It is off by default on Paper Pro.
         </p>
@@ -256,8 +252,9 @@
         </div>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">5. Run the installer.</span>
-            After backing up and connecting your tablet by USB, run the command in your terminal.
+            <span style="color: var(--gray-f)">6. Run the installer.</span>
+            After a Paper Pro reset, restore your backup and check that your notebooks open.
+            Connect the tablet by USB and run the command in your terminal.
             You'll be asked for the tablet's SSH password. Keep the command private: it contains
             the tablet's sync credential.
         </p>
@@ -271,7 +268,7 @@
         </div>
 
         <p class="my-4">
-            <span style="color: var(--gray-f)">6. Check your first sync.</span>
+            <span style="color: var(--gray-f)">7. Check your first sync.</span>
             When the installer finishes, keep the tablet awake and connected to Wi-Fi.
             <a href="/library?setup=1" class="wf-link">Check your library</a> for notebooks.
             Names can appear before their pages and files finish uploading.
