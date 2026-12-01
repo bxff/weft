@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RmDocument } from '@weft/rm-format'
+import { Pen, PenColor, RmDocument, crdtId } from '@weft/rm-format'
 import { applyOps, encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
 import { Database } from 'bun:sqlite'
 import { startCloud, type CloudServer } from '../src/server'
@@ -265,3 +265,68 @@ test.each(['snapshot parent', 'blob-directory parent'] as const)(
         }
     },
 )
+
+
+test('an exact image receipt refuses an empty base after the first tablet save', async () => {
+    const old = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const cloud = startCloud({ port: 0 })
+    const user = 'late-first-tablet-image'
+    const auth = { authorization: `Bearer dev:${user}` }
+    const doc = crypto.randomUUID(), page = crypto.randomUUID()
+    const api = `http://127.0.0.1:${cloud.port}/api/documents/${doc}/pages/${page}`
+    const authorUuid = crypto.randomUUID()
+    try {
+        cloud.store.putDocuments(user, JSON.stringify({
+            documents: [{ id: doc, name: 'Notebook', type: 'notebook', parent: '', pages: [{ id: page }] }],
+        }))
+        const empty = await fetch(api + '/snapshot', { headers: auth })
+        expect(empty.status).toBe(204)
+        const native = RmDocument.empty(authorUuid)
+        native.appendLine({
+            kind: 'line', tool: Pen.BALLPOINT_2, color: PenColor.BLACK, moveId: null,
+            startingLength: 0, thicknessScale: 1, timestamp: crdtId(0, 0),
+            points: [1, 2].map(x => ({ x, y: x, width: 1, speed: 0, direction: 0, pressure: 255 })),
+        }, { authorUuid })
+        const tabletBytes = native.serialize()
+        const token = cloud.store.mintDeviceToken(user, 'tablet')
+        expect((await fetch(api + '/rm', {
+            method: 'PUT', headers: { 'x-device-token': token }, body: tabletBytes as unknown as BodyInit,
+        })).ok).toBe(true)
+        const imageId = crypto.randomUUID()
+        const filename = imageId + '.png'
+        const pixels = new Uint8Array([1, 2, 3])
+        cloud.store.putAsset(user, doc, page, filename, pixels)
+        const assetHash = new Bun.CryptoHasher('sha256').update(pixels).digest('hex')
+        const packet = (base: RmDocument) => {
+            applyOps(base, { shapes: [] }, [{
+                type: 'insert-image', assetUuid: imageId, filename,
+                vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+            }], { authorUuid })
+            return encodeSnapshot(base.serialize(), { shapes: [] })
+        }
+        const send = (seq: string, body: Uint8Array) => fetch(api + '/snapshot-once', {
+            method: 'PUT', headers: { ...auth,
+                'x-weft-snapshot-authority': empty.headers.get('x-weft-snapshot-authority')!,
+                'x-weft-publication-id': imageId, 'x-weft-publication-base': seq,
+                'x-weft-publication-asset-sha256': assetHash,
+            }, body: body as unknown as BodyInit,
+        })
+        const stale = await send('0', packet(RmDocument.empty(authorUuid)))
+        expect(stale.status).toBe(409)
+        expect(await stale.json()).toMatchObject({ code: 'uncommitted' })
+        expect(cloud.store.latestSnapshot(user, doc, page)).toBeNull()
+        const preserved = await fetch(api + '/rm', { headers: auth })
+        expect(new Uint8Array(await preserved.arrayBuffer())).toEqual(tabletBytes)
+        const refresh = await fetch(api + '/snapshot', { headers: auth })
+        expect(refresh.status).toBe(200)
+        expect((await send(refresh.headers.get('x-snapshot-seq')!, packet(native))).status).toBe(200)
+        const items = [...RmDocument.parse(cloud.store.reconstructDevicePage(user, doc, page).bytes).tree().walk()]
+        const visible = items.flatMap(([, item]) => item.kind === 'image' || item.kind === 'line' ? [item.kind] : [])
+        expect(visible.sort()).toEqual(['image', 'line'])
+    } finally {
+        cloud.stop()
+        if (old === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = old
+    }
+})
