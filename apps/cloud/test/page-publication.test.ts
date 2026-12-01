@@ -449,7 +449,9 @@ test.each(['ABORT', 'ROLLBACK'] as const)('a refused history clear (%s) preserve
         expect(store.getSnapshotBytes(...page, seq)).toBeNull()
         const cleared = store.deviceRevision(...page)
         const kept = readdirSync(path + '-files/snapshots').sort()
-        expect(store.clearPageHistory(...page)).toEqual({ opsDeleted: 0, snapshotsDeleted: 0, floor: 2 })
+        expect(store.clearPageHistory(...page)).toEqual({
+            opsDeleted: 0, snapshotsDeleted: 0, floor: 2, olderCheckpointsRetained: true,
+        })
         expect(store.deviceRevision(...page)).toBe(cleared)
         expect(readdirSync(path + '-files/snapshots').sort()).toEqual(kept)
     } finally {

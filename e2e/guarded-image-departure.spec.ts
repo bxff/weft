@@ -53,9 +53,18 @@ for (const fault of ['failed write', 'lost reply'] as const) {
             const c = (window as any).__weftController
             await c.createLayer('Drop origin')
             await c.createLayer('Other layer')
-            c.setActiveLayer(c.listLayers().find((l: any) => l.label === 'Drop origin').ref)
         })
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        // Select the confirmed layer. Its optimistic ID can change while a
+        // layer save is still folding the relay checkpoint.
+        await page.evaluate(() => {
+            const c = (window as any).__weftController
+            const target = c.listLayers().find((layer: any) => layer.label === 'Drop origin')
+            if (!target) throw new Error('The confirmed drop layer is unavailable')
+            c.setActiveLayer(target.ref)
+        })
+        await expect.poll(() => page.evaluate(() => (window as any).__weftController
+            .listLayers().find((layer: any) => layer.active)?.label)).toBe('Drop origin')
         let allow = false
         let confirmed = false
         let assetURL = ''
@@ -85,13 +94,19 @@ for (const fault of ['failed write', 'lost reply'] as const) {
             return route.fulfill({ status: 503 })
         })
         const dt = await page.evaluateHandle(async (src) => {
-            const b = await (await fetch(src)).blob()
+            const response = await fetch(src)
+            if (!response.ok) throw new Error(`Fixture image unavailable (${response.status})`)
+            const b = await response.blob()
             const dt = new DataTransfer()
             dt.items.add(new File([b], 'drop.png', { type: 'image/png' }))
             return dt
         }, source)
         await page.dispatchEvent('.tl-canvas', 'drop', { dataTransfer: dt })
-        await expect.poll(() => confirmed).toBe(true)
+        await expect.poll(async () => ({
+            intercepted: confirmed,
+            assetUploaded: !!assetURL,
+            sync: await page.getByTestId('sync-status').textContent(),
+        })).toMatchObject({ intercepted: true, assetUploaded: true })
         expect((await page.request.get(assetURL)).status()).toBe(200)
         // An uploaded asset is not a placement. Check what the actual relay has
         // before revisiting the source, while successful replies are still blocked.

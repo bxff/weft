@@ -6,6 +6,7 @@
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
  *   weft restore-notebook --cloud URL --notebook UUID --recovery-dir DIR --native-dir DIR
+ *   weft restore-duplicate --cloud URL --source UUID --target UUID (--dry-run | --checkpoint SHA256)
  *   weft link      --cloud URL --token chd_... [--host root@10.11.99.1]
  *
  * Everything installs into /home/root/weft (survives firmware updates);
@@ -31,6 +32,9 @@ const flags = (() => {
                 cloud: { type: 'string' },
                 token: { type: 'string' },
                 notebook: { type: 'string' },
+                source: { type: 'string' },
+                target: { type: 'string' },
+                checkpoint: { type: 'string' },
                 'recovery-dir': { type: 'string' },
                 'native-dir': { type: 'string' },
                 'store-timeout': { type: 'string' },
@@ -490,11 +494,22 @@ async function setup(): Promise<void> {
           })()
     console.log(
         CLOUD
-            ? `\nDone. Your tablet now mirrors to ${CLOUD}. Open your notes on the web app you paired from.`
+            ? `\nWeft installed and started. The tablet will try to sync to ${CLOUD}.\nKeep it awake and connected to Wi-Fi, and open Library in the web app to check.\nNotebook names can appear before their pages and files finish uploading.`
             : keptUrl
-              ? `\nDone. Redeployed and kept your existing settings (still syncing to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
+              ? `\nDone. Redeployed and kept your existing settings (configured to sync to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
               : `\nDone, but no cloud is configured yet: the tablet won't sync anywhere.\nRun 'weft setup --cloud <url> --token <chd_...>' (or use the web setup page).`,
     )
+}
+
+/** A bus name can be owned by either implementation during handover. */
+function ownsSyncName(unit: 'weft' | 'rm-sync'): string {
+    return `(
+        pid=$(systemctl show --property=MainPID --value ${unit}.service) || exit 1
+        case "$pid" in ''|0|*[!0-9]*) exit 1 ;; esac
+        reply=$(dbus-send --system --print-reply --reply-timeout=1000 --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:no.remarkable.sync) || exit 1
+        owner=$(printf '%s\\n' "$reply" | sed -n 's/^[[:space:]]*uint32[[:space:]][[:space:]]*\\([0-9][0-9]*\\)[[:space:]]*$/\\1/p')
+        [ "$pid" = "$owner" ]
+    )`
 }
 
 function doctor(): void {
@@ -503,7 +518,7 @@ function doctor(): void {
         ['ssh reachable', 'echo ok'],
         ['daemon running', 'pidof rmsyncd'],
         ['daemon healthy', 'wget -q -O- http://127.0.0.1:9000/api/health'],
-        ['owns sync bus name', "dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:no.remarkable.sync | grep -q ':' && echo yes"],
+        ['weft owns sync bus name', ownsSyncName('weft')],
         ['xochitl active', 'systemctl is-active xochitl'],
         ['stock rm-sync masked', 'systemctl is-enabled rm-sync 2>&1 | grep -q masked && echo masked || systemctl is-enabled rm-sync'],
         ['store timeout drop-in', 'grep -q XOCHITL_STORE_TIMEOUT /usr/lib/systemd/system/xochitl.service.d/weft.conf && echo present'],
@@ -528,15 +543,21 @@ function uninstall(): void {
         'restore stock sync',
         ssh(
             [
+                'set -e',
                 'systemctl disable weft.service 2>/dev/null || true',
                 'systemctl stop weft.service 2>/dev/null || true',
                 'mount -o remount,rw / 2>/dev/null || true',
                 'rm -f /usr/lib/systemd/system/weft.service /etc/systemd/system/weft.service',
                 'rm -f /usr/lib/systemd/system/multi-user.target.wants/weft.service /etc/systemd/system/multi-user.target.wants/weft.service',
                 'rm -f /usr/lib/systemd/system/xochitl.service.d/weft.conf /etc/systemd/system/xochitl.service.d/weft.conf',
-                'systemctl unmask rm-sync 2>/dev/null || true',
+                'systemctl unmask rm-sync.service',
                 'systemctl daemon-reload',
-                'systemctl start rm-sync 2>/dev/null || true',
+                'systemctl start rm-sync.service',
+                `for delay in 1 2 3 4 5; do
+                    if ${ownsSyncName('rm-sync')}; then break; fi
+                    if [ "$delay" = 5 ]; then echo 'Stock sync did not claim its bus name. Check rm-sync.service, then retry uninstall.' >&2; exit 1; fi
+                    sleep 1
+                done`,
                 'systemctl restart xochitl',
             ].join('; '),
         ),
@@ -661,6 +682,27 @@ async function restoreNotebook(): Promise<void> {
     console.log(`Restored ${restore.pages.length} page(s) to the new relay. The tablet is unchanged.`)
 }
 
+async function restoreDuplicate(): Promise<void> {
+    if (!flags.source || !flags.target || !CLOUD || Boolean(DRY) === Boolean(flags.checkpoint)) {
+        throw Error('Usage: weft restore-duplicate --cloud URL --source UUID --target UUID (--dry-run | --checkpoint SHA256)')
+    }
+    const key = process.env.WEFT_RESTORE_API_KEY
+    if (!key) throw Error('Set WEFT_RESTORE_API_KEY to an API key for the relay account with both notebooks')
+    const { requestDuplicateRecovery } = await import('./recovery')
+    const preview = await requestDuplicateRecovery({
+        cloud: CLOUD, apiKey: key, source: flags.source, target: flags.target, checkpoint: flags.checkpoint,
+    })
+    if (!preview) {
+        console.log('The relay confirmed editable overlay recovery for the duplicate.')
+        return
+    }
+    console.log('Confirm you want these current source revisions. Matching tablet bytes do not identify the overlay at the time of duplication.')
+    for (const page of preview.pages) {
+        console.log(`${page.sourcePage} (${page.sourceRevision}) → ${page.targetPage}`)
+    }
+    console.log(`Checkpoint ${preview.checkpoint}. To apply, replace --dry-run with --checkpoint followed by this digest.`)
+}
+
 switch (command) {
     case 'setup':
         try { await setup() }
@@ -680,7 +722,11 @@ switch (command) {
         try { await restoreNotebook() }
         catch (e) { console.error(e instanceof Error ? e.message : 'Restore failed'); process.exitCode = 1 }
         break
+    case 'restore-duplicate':
+        try { await restoreDuplicate() }
+        catch (e) { console.error(e instanceof Error ? e.message : 'Duplicate recovery failed'); process.exitCode = 1 }
+        break
     default:
-        console.log('usage: weft <setup [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('usage: weft <setup [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }

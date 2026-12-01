@@ -34,6 +34,7 @@ import {
     RectangleToolbarItem,
     RhombusToolbarItem,
     SelectToolbarItem,
+    renderHtmlFromRichText,
     StarToolbarItem,
     TextToolbarItem,
     Tldraw,
@@ -51,9 +52,10 @@ import {
 
 function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
     const win = window as typeof window & {
-        __weftController?: { editRootText(e: object): Promise<void> }
+        __weftController?: StudioController
     }
     const api = win.__weftController
+    if (api && !api.canEditDeviceText) return
     const begin = () => {
         if (selectTool) editor.setCurrentTool('select')
         editor.setEditingShape('shape:device-text' as never)
@@ -104,7 +106,7 @@ const uiOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { StudioController, type PageGeometry, type PageMeta } from './controller'
+import { StudioController, pdfSourcePageIndex, type DeviceTextConflict, type PageGeometry, type PageMeta } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
@@ -306,6 +308,7 @@ function PageChrome({
     docId: string
     onPdfSize?: (w: number, h: number) => void
 }) {
+    const pdfIndex = pdfSourcePageIndex(meta)
     const [pdfImage, setPdfImage] = useState<string | null>(null)
     const [templateSrc, setTemplateSrc] = useState<string | null>(null)
     // source PDF is tablet-only (not on the cloud): show a banner instead of a
@@ -388,7 +391,7 @@ function PageChrome({
         // pagination) and /file serves it with PDF preference. An epub that
         // was never opened has no conversion yet -> pdf.js throws -> no
         // underlay until the device generates it.
-        if ((meta.docType !== 'pdf' && meta.docType !== 'epub') || meta.fileIndex === null) return
+        if (pdfIndex === null) return
         let cancelled = false
         setPdfImage(null)
         setSourceCold(false)
@@ -422,7 +425,7 @@ function PageChrome({
                 // (the "second time is still slow" report). IndexedDB holds them
                 // all, so a revisit is an instant cache read.
                 const rev = source.etag || 'norev'
-                const stalePrefix = `pdfimg4/${scope}/${docId}/${meta.fileIndex}/`
+                const stalePrefix = `pdfimg4/${scope}/${docId}/${pdfIndex}/`
                 const cacheKey = `${stalePrefix}${rev}`
                 const cached = scope ? await idb.get(cacheKey) : null
                 if (!active()) return
@@ -458,11 +461,11 @@ function PageChrome({
                 let page
                 const proxy = getCachedPdf(docKey, openDoc)
                 try {
-                    page = await proxy.then((d) => d.getPage(meta.fileIndex! + 1))
+                    page = await proxy.then((d) => d.getPage(pdfIndex + 1))
                 } catch {
                     evictCachedPdfIf(docKey, proxy)
                     page = await getCachedPdf(docKey, openDoc).then((d) =>
-                        d.getPage(meta.fileIndex! + 1),
+                        d.getPage(pdfIndex + 1),
                     )
                 }
                 if (!active()) return
@@ -501,7 +504,7 @@ function PageChrome({
         return () => {
             cancelled = true
         }
-    }, [meta.docType, meta.fileIndex, docId])
+    }, [meta.docType, pdfIndex, docId])
 
     return (
         <>
@@ -763,10 +766,8 @@ export interface TldrawAppProps {
 
 export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
-    // The tablet's SYNC-LOOP heartbeat, not its WebSocket: 'synced' means the
-    // cloud has your edits; this chip says whether the tablet is consuming
-    // them (owner incident: 53 min of a reassuring pill while the device
-    // synced nothing). null heartbeat = unknown (fresh server), not offline.
+    // This heartbeat reports tablet contact, not per-page delivery.
+    // A null heartbeat means unknown, not disconnected.
     const [tabletStale, setTabletStale] = useState<'' | 'tablet offline' | 'a tablet offline'>('')
     useEffect(() => {
         let dead = false
@@ -816,6 +817,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     const [syncOpen, setSyncOpen] = useState(false)
     useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
     const [fatal, setFatal] = useState<string | null>(null)
+    const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
+    const [draftCopied, setDraftCopied] = useState(false)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
     const [meta, setMeta] = useState<PageMeta | null>(null)
@@ -839,6 +842,14 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 authorUuid: authorUuid(),
                 fontUrl: '/fonts/ShantellSans.ttf',
                 onPageAvailable: () => setAvailableController(controller),
+                onDeviceTextConflict: (draft) => {
+                    setTextConflict(draft === null ? null : { controller, draft })
+                    setDraftCopied(false)
+                    if (draft !== null) {
+                        announceDockOpen('sync')
+                        setSyncOpen(false)
+                    }
+                },
                 onStatus: (s) => {
                     const detail = (s as { detail?: string }).detail
                     const ops = (s as { ops?: number }).ops ?? 0
@@ -865,6 +876,23 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     )
 
     const pageUnavailable = availableController !== controller
+    const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null
+    async function copyConflictDraft() {
+        if (!conflictDraft || !navigator.clipboard) return
+        try {
+            if (editor && typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+                await navigator.clipboard.write([new ClipboardItem({
+                    'text/html': new Blob([renderHtmlFromRichText(editor, conflictDraft.richText)], { type: 'text/html' }),
+                    'text/plain': new Blob([conflictDraft.text], { type: 'text/plain' }),
+                })])
+            } else {
+                await navigator.clipboard.writeText(conflictDraft.text)
+            }
+            setDraftCopied(true)
+        } catch {
+            // The read-only draft can still be selected and copied manually.
+        }
+    }
 
     // Session lifecycle, re-run whenever the controller changes (i.e. a
     // page/doc switch) against the SAME persistent editor. The previous
@@ -878,11 +906,10 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
         const live = window as unknown as { __weftEditor?: Editor; __weftController?: StudioController }
         live.__weftEditor = editor
         live.__weftController = controller
-        setDeviceTextCommit(
-            editor,
-            (richText) => void controller.commitDeviceText(richText).catch(() => {}),
-            () => controller.canStartDeviceTextEdit(),
-        )
+        setDeviceTextCommit(editor, {
+            canEdit: () => controller.canEditDeviceText,
+            commit: (richText) => void controller.commitDeviceText(richText).catch(() => {}),
+        })
         // clear the prior page off the shared editor (no old listener records
         // these deletes: the previous controller was disposed in cleanup first).
         // history:'ignore' so the wipe is never undoable.
@@ -1117,8 +1144,31 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
             {/* the weft dock: every editor overlay control in ONE cluster
                 (desktop bottom-right, phones top-right — see .wf-dock) */}
             <div className="wf-dock" inert={pageUnavailable}>
+            {conflictDraft && (
+                <div data-testid="device-text-conflict" className="wf-panel">
+                    <div role="alert" className="wf-panel-head">Device text changed</div>
+                    <div className="wf-panel-body" style={panelProse}>
+                        <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
+                        {!conflictDraft.saved && <p>This draft isn't saved on this device. Copy it before closing this tab.</p>}
+                        <textarea
+                            aria-label="Your unsaved device text"
+                            readOnly
+                            value={conflictDraft.text}
+                            onFocus={(event) => event.currentTarget.select()}
+                        />
+                        <div>
+                            <button type="button" onClick={() => void copyConflictDraft()}>
+                                {draftCopied ? 'Copied' : 'Copy draft'}
+                            </button>{' '}
+                            <button type="button" onClick={() => void controller.useCurrentDeviceText().catch(() => {})}>
+                                Discard my draft
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
             <LayersPanel controller={controller} />
-            <HistoryPanel docId={docId} pageId={pageId} />
+            <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
             {meta && (
                 <TemplatePanel
                     docId={docId}
@@ -1133,9 +1183,9 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 />
             )}
             <button
-                data-testid="sync-status"
                 className="wf-dock-item"
-                data-active={syncOpen}
+                data-active={syncOpen || !!conflictDraft}
+                disabled={!!conflictDraft}
                 style={{ cursor: 'pointer' }}
                 onClick={() =>
                     setSyncOpen((v) => {
@@ -1150,34 +1200,36 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                         height: 6,
                         borderRadius: 999,
                         background:
-                            status === 'synced'
+                            conflictDraft
+                                ? 'var(--yellow)'
+                                : status === 'synced'
                                 ? 'var(--blue)'
                                 : status.startsWith('offline')
                                   ? 'var(--gray-5)'
                                   : 'var(--gray-7)',
                     }}
                 />
-                {status}
+                {!conflictDraft && status === 'synced' && 'Cloud '}
+                <span data-testid="sync-status">{conflictDraft ? 'text needs review' : status}</span>
             </button>
             {tabletStale !== '' && (
                 <span
                     data-testid="tablet-status"
                     className="wf-dock-item"
-                    title="A tablet's sync loop has not checked in for over a minute. 'synced' means your edits are safe in the cloud; they reach the tablet when it reconnects."
+                    title="A tablet has not checked in for over a minute. Cloud sync does not confirm what is saved on a tablet."
                     style={{ color: 'var(--yellow)', cursor: 'default' }}
                 >
                     {tabletStale}
                 </span>
             )}
-            {syncOpen && (
+            {syncOpen && !conflictDraft && (
                 <div data-testid="sync-panel" className="wf-panel">
                     <div className="wf-panel-head">sync</div>
                     <div className="wf-panel-body" style={panelProse}>
                         {syncDetail.state === 'synced' && (
                             <>
-                                Every change on this page is saved to your account. Your
-                                tablet picks it up the next time it syncs (within seconds
-                                while it is awake).
+                                This browser has no edits waiting to upload. This does
+                                not confirm which edits are saved on a tablet.
                             </>
                         )}
                         {syncDetail.state === 'saving-locally' && (
@@ -1186,6 +1238,14 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                         {syncDetail.state === 'local-save-failed' && (
                             <>
                                 Could not save this stroke in this browser. Keep this tab open.{' '}
+                                <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
+                                    Retry local save
+                                </button>
+                            </>
+                        )}
+                        {syncDetail.state === 'text-save-failed' && (
+                            <>
+                                Could not save your device text in this browser. Keep this tab open.{' '}
                                 <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
                                     Retry local save
                                 </button>
@@ -1209,7 +1269,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                             syncDetail.state !== 'pending' &&
                             syncDetail.state !== 'offline' &&
                             syncDetail.state !== 'saving-locally' &&
-                            syncDetail.state !== 'local-save-failed' && (
+                            syncDetail.state !== 'local-save-failed' &&
+                            syncDetail.state !== 'text-save-failed' && (
                                 <>
                                     Syncing hit a problem: {syncDetail.detail ?? 'unknown'}.
                                     Your edits stay in this browser; nothing is lost.

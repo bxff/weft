@@ -101,6 +101,16 @@ export class MemoryStorage implements KeyValueStorage {
 
 const DB_NAME = 'weft'
 const STORE = 'pages'
+const LARGE_BACKING_BYTES = 64 * 1024 * 1024
+
+function storageValue(bytes: Uint8Array): Uint8Array {
+    // IndexedDB clones the entire backing buffer of a view. The native
+    // serializer can leave a large unused tail after growing its buffer.
+    if (bytes.buffer.byteLength >= LARGE_BACKING_BYTES && bytes.byteLength < bytes.buffer.byteLength) {
+        return new Uint8Array(bytes)
+    }
+    return bytes
+}
 
 export class IdbStorage implements KeyValueStorage {
     private db: Promise<IDBDatabase>
@@ -124,7 +134,7 @@ export class IdbStorage implements KeyValueStorage {
             transaction.onabort = () => reject(transaction.error ?? new DOMException('Storage transaction aborted', 'AbortError'))
             let readResult: () => T
             const abortWith = (error: unknown) => {
-                reject(error)
+                reject(transaction.error ?? error)
                 try { transaction.abort() } catch { /* already inactive */ }
             }
             try {
@@ -154,7 +164,7 @@ export class IdbStorage implements KeyValueStorage {
         return this.readBytes(v)
     }
     async set(key: string, value: Uint8Array): Promise<void> {
-        await this.tx('readwrite', (s) => s.put(value, key))
+        await this.tx('readwrite', (s) => s.put(storageValue(value), key))
     }
     getPair(first: string, second: string): Promise<StoragePair> {
         return this.transaction('readonly', (store) => {
@@ -166,8 +176,8 @@ export class IdbStorage implements KeyValueStorage {
     async setPair(first: StorageEntry, second: StorageEntry, mayWrite?: () => boolean): Promise<void> {
         await this.transaction('readwrite', (store) => {
             if (!mayWrite || mayWrite()) {
-                store.put(first[1], first[0])
-                store.put(second[1], second[0])
+                store.put(storageValue(first[1]), first[0])
+                store.put(storageValue(second[1]), second[0])
             }
             return () => {}
         })
@@ -188,9 +198,9 @@ export class IdbStorage implements KeyValueStorage {
                         result = 'conflict'
                         return
                     }
-                    for (const [key, value] of checkpoint) store.put(value, key)
+                    for (const [key, value] of checkpoint) store.put(storageValue(value), key)
                     if (queue) {
-                        if (queue.bytes) store.put(queue.bytes, queue.key)
+                        if (queue.bytes) store.put(storageValue(queue.bytes), queue.key)
                         else store.delete(queue.key)
                     }
                     result = 'committed'
@@ -225,7 +235,7 @@ export class IdbStorage implements KeyValueStorage {
     }
     async setAndDelete(key: string, value: Uint8Array, deleteKey: string): Promise<void> {
         await this.tx('readwrite', (store) => {
-            store.put(value, key)
+            store.put(storageValue(value), key)
             return store.delete(deleteKey)
         })
     }
