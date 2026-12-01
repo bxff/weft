@@ -1,7 +1,8 @@
 import { test, expect } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
 import { RmDocument } from '../packages/rm-format/src'
-useCloudMode()
+// Exercise general native image receipts in the shipping hosted photo mode.
+useCloudMode({ managedHosted: true })
 test.skip(process.env.PUBLIC_GUARDED_SAVES !== '1', 'Requires the guarded build')
 const doc = '11111111-1111-4111-a111-111111111111'
 const other = '/app/22222222-2222-4222-a222-222222222222/bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'

@@ -1284,7 +1284,6 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                             syncDetail.state !== 'text-save-failed' && (
                                 <>
                                     Syncing hit a problem: {syncDetail.detail ?? 'unknown'}.
-                                    Your edits stay in this browser; nothing is lost.
                                 </>
                             )}
                         {controller.hasGuardedOutbox && (

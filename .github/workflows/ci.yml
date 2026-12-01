@@ -155,6 +155,8 @@ jobs:
           PUBLIC_DOCS_URL: ""
           PUBLIC_TLDRAW_LICENSE_KEY: ""
           PUBLIC_GUARDED_SAVES: "1"
+          PUBLIC_WEFT_PAGES_ORIGIN: "http://localhost:9100"
+          PUBLIC_HOSTED_IMAGE_RECOVERY: "0"
       - name: Exercise guarded browser saves
         id: guarded-e2e
         if: ${{ !cancelled() && steps.guarded-build.outcome == 'success' }}
@@ -164,7 +166,7 @@ jobs:
         run: |
           export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/guarded-e2e.json"
           node node_modules/@playwright/test/cli.js test \
-            --grep 'guarded-[^.]+\.spec\.ts|guarded erase parks' \
+            --grep 'guarded-[^.]+\.spec\.ts|guarded erase parks|guarded general save fences photo' \
             --workers=1 --reporter=line,json --output="$RUNNER_TEMP/guarded-test-results"
           node --input-type=commonjs - "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'JS'
           const { stats } = require(process.argv[2])
@@ -184,3 +186,32 @@ jobs:
             ${{ runner.temp }}/guarded-e2e.json
           if-no-files-found: ignore
           retention-days: 2
+
+      # These two cases use the same current relay and a simulated managed
+      # frontend on another origin. Production flags are independent.
+      - name: Verify managed photo rollout defaults
+        if: ${{ !cancelled() && (steps.default-e2e.outcome == 'success' || steps.default-e2e.outcome == 'failure') }}
+        env:
+          PUBLIC_CLOUD_URL: http://127.0.0.1:17603
+          PUBLIC_WEFT_PAGES_ORIGIN: http://127.0.0.1:17600
+          PUBLIC_CLERK_PUBLISHABLE_KEY: ""
+          PUBLIC_DOCS_URL: ""
+          PUBLIC_TLDRAW_LICENSE_KEY: ""
+          PUBLIC_GUARDED_SAVES: "0"
+        run: |
+          export WEFT_HOSTED_IMAGE_BUILDS="$(mktemp -d "$RUNNER_TEMP/weft-hosted-photo.XXXXXX")"
+          PUBLIC_HOSTED_IMAGE_RECOVERY=0 bun run --cwd apps/web build
+          cp -R apps/web/build "$WEFT_HOSTED_IMAGE_BUILDS/default"
+          PUBLIC_HOSTED_IMAGE_RECOVERY=1 bun run --cwd apps/web build
+          cp -R apps/web/build "$WEFT_HOSTED_IMAGE_BUILDS/enabled"
+          export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/managed-photo-e2e.json"
+          node node_modules/@playwright/test/cli.js test e2e/image-publication-recovery.spec.ts \
+            --grep 'configured upload path: (default|enabled)$' \
+            --workers=1 --reporter=line,json --output="$RUNNER_TEMP/managed-photo-test-results"
+          node --input-type=commonjs - "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'JS'
+          const { stats } = require(process.argv[2])
+          if (stats.expected !== 2 || stats.skipped || stats.unexpected || stats.flaky) {
+            console.error('Both current managed photo modes must pass without skips:', stats)
+            process.exit(1)
+          }
+          JS

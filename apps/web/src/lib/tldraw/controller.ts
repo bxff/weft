@@ -4,9 +4,9 @@
  * editor. Programmatic editor writes go through mergeRemoteChanges (see remote).
  */
 
+import { getAuthToken, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope } from '../auth'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
-import { getAuthToken, guardedPageScope, libraryViewScope, watchGuardedPageScope } from '../auth'
-import { connection } from '../settings'
+import { apiBase, connection, isManagedHosted } from '../settings'
 import {
     AssetRecordType,
     createShapeId,
@@ -33,7 +33,9 @@ import {
     itemRefKey,
     layerIdToRef,
     shapeOpacity,
+    type DocumentInfo,
     type LayerRef,
+    type HeldImage,
     type SyncStatus,
     type LocalOp,
     type OpVersion,
@@ -92,7 +94,7 @@ import {
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { parse as parseFont, type Font } from 'opentype.js'
-import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, uuidv4 } from '../transport'
+import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, uuidv4 } from '../transport'
 import { fetchDataUrl, seedAssetBytes } from '../authedAsset'
 import { getPointsFromDrawSegments } from 'tldraw'
 import { decodeRmPointData } from '@weft/rm-ink'
@@ -210,6 +212,87 @@ const PUBLICATION_COALESCE_MS = 180
 const closingReplicas = new Map<string, Promise<void>>()
 
 export class StudioController {
+    private heldImageState: { jobs: HeldImage[]; legacy: boolean } = { jobs: [], legacy: false }
+    private heldImageListeners = new Set<(jobs: HeldImage[], legacy: boolean) => void>()
+    private imageOwner: string | null = null
+    private imageRelay = ''
+    private imageOwnerBinding?: Promise<void>
+
+    get interruptedImageRecovery(): 'enabled' | 'secure-connection-required' | 'disabled' {
+        if (isManagedHosted() && import.meta.env.PUBLIC_HOSTED_IMAGE_RECOVERY !== '1') return 'disabled'
+        return globalThis.crypto?.subtle && globalThis.navigator?.locks ? 'enabled' : 'secure-connection-required'
+    }
+
+    private imageTransportCurrent(): boolean {
+        return !this.disposed && this.imageRelay === apiBase() &&
+            (this.opts.guardedScope === undefined ? isCurrentTransport(this.opts.transport) : this.guardedScopeCurrent())
+    }
+
+    private currentImageScope(): string | null {
+        return this.imageTransportCurrent() && this.imageOwner === libraryCacheScope()
+            ? this.imageOwner : null
+    }
+
+    private canReadImagePage(documents: DocumentInfo[]): boolean {
+        return documents.some(doc => doc.id === this.opts.docId && doc.parent !== 'trash' &&
+            doc.pages?.some(page => page.id === this.opts.pageId))
+    }
+
+    private async bindImageOwner(): Promise<void> {
+        const scope = libraryCacheScope()
+        const active = () => this.imageTransportCurrent()
+        if (!scope || this.imageOwner !== null || !active()) return
+        this.imageOwnerBinding ??= (async () => {
+            // A cold Clerk session can finish loading after the offline editor
+            // opens. Use its exact bearer to verify ownership before pinning it.
+            const account = await hostedAccountRequest()
+            if (!account || !active() || !account.stillCurrent() || scope !== libraryCacheScope()) return
+            const response = await fetch(`${account.relay}/api/documents`, {
+                cache: 'no-store',
+                headers: { authorization: `Bearer ${account.token}` },
+                signal: AbortSignal.any([this.replicaUse.signal, AbortSignal.timeout(20_000)]),
+            })
+            if (!response.ok) return
+            const { documents } = await response.json() as { documents: DocumentInfo[] }
+            if (!active() || this.imageOwner !== null || !account.stillCurrent() ||
+                scope !== libraryCacheScope() || (this.photoOwner !== null && this.photoOwner !== scope) ||
+                !this.canReadImagePage(documents)) return
+            this.imageOwner = this.photoOwner = scope
+            void this.session?.reconcile()
+        })().catch(() => {}).finally(() => { this.imageOwnerBinding = undefined })
+        await this.imageOwnerBinding
+    }
+
+    watchHeldImages(fn: (jobs: HeldImage[], legacy: boolean) => void): () => void {
+        this.heldImageListeners.add(fn)
+        fn(this.heldImageState.jobs, this.heldImageState.legacy)
+        return () => { this.heldImageListeners.delete(fn) }
+    }
+
+    private async verifyHeldImageAccess(): Promise<() => boolean> {
+        const current = () => this.currentImageScope() !== null
+        if (!current()) throw new Error('Connect with the original account and relay.')
+        // Never use the offline/cached manifest to authorize download or discard.
+        const docs = await this.opts.transport.listDocuments()
+        if (!current() || !this.canReadImagePage(docs)) throw new Error('The relay could not verify access to this page.')
+        return current
+    }
+
+    async downloadHeldImage(id: string) {
+        const current = await this.verifyHeldImageAccess()
+        const { photo, name, sha256 } = await this.session.heldImageOriginal(id)
+        if (!crypto.subtle) throw new Error('A secure browser connection is needed to verify this download.')
+        const bytes = Uint8Array.from(photo)
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+            n => n.toString(16).padStart(2, '0')).join('')
+        if (!current() || sha256 !== digest) throw new Error('The original photo bytes could not be verified.')
+        return { name, blob: new Blob([bytes], { type: name.endsWith('.png') ? 'image/png' : 'image/jpeg' }) }
+    }
+
+    async discardHeldImage(id: string) {
+        const current = await this.verifyHeldImageAccess()
+        if (current()) await this.session.removeHeldImage(id)
+    }
     private session!: OfflineSession
     private sessionOpening?: Promise<OfflineSession>
     private replicaMarkedInUse = false
@@ -385,7 +468,8 @@ export class StudioController {
             `weft:open start@ ${(navAt !== undefined ? t0 - navAt : t0).toFixed(0)}ms after nav`,
         )
         this.editor = editor
-        this.photoOwner = libraryCacheScope()
+        this.imageRelay = apiBase()
+        this.imageOwner = this.photoOwner = libraryCacheScope()
         const scope = this.opts.guardedScope
         if (scope === null) throw new Error('Sign in to open a guarded notebook')
         const pageStorage = scope === undefined ? storage : guardedReplicaStorage(scope)
@@ -411,6 +495,7 @@ export class StudioController {
             void cachedDocuments(this.opts.transport).then((docs) => {
                 if (this.disposed || !this.guardedScopeCurrent()) return
                 this.adoptDocs(docs)
+                if (this.imageOwner === null) void this.bindImageOwner()
                 if (this.session) this.onMetaChanged?.()
                 lap('doclist (background)')
             }).catch(() => {})
@@ -468,6 +553,17 @@ export class StudioController {
                 historyAuthor: 'web',
                 guardedSaves: scope !== undefined,
                 ...(scope !== undefined && { canApplyGuardedRepair: (shape: OverlayShape) => this.canApplyGuardedRepair(shape) }),
+                ...(this.interruptedImageRecovery === 'enabled' && {
+                    imageStorage: storage,
+                    imagePublicationScope: () => this.currentImageScope(),
+                    onHeldImages: (jobs: HeldImage[], legacy: boolean) => {
+                        if (this.disposed) return
+                        const current = this.imageOwner === null || this.currentImageScope() !== null
+                        this.heldImageState = current ? { jobs, legacy } : { jobs: [], legacy: false }
+                        const state = this.heldImageState
+                        for (const listener of this.heldImageListeners) listener(state.jobs, state.legacy)
+                    },
+                }),
                 cachePrimary: primaryAtOpen,
                 adoptOrphanAuthor,
                 eraseEvidenceScope: () => {
@@ -2788,11 +2884,8 @@ export class StudioController {
     }
 
     /**
-     * Dropped/pasted PNG/JPEG files become EMBEDDED images (E26): bytes go
-     * to the page's asset dir on the daemon, placement into the .rm. This
-     * replaces tldraw's default file handling for image files.
-     * Limitation: requires the daemon to be reachable (asset bytes are not
-     * queued offline yet); the op itself is offline-safe.
+     * Stage a dropped or pasted PNG/JPEG and its intended native placement
+     * together when the browser supports restart recovery.
      */
     private registerImageDrop(): void {
         type FilesContent = {
@@ -2812,36 +2905,37 @@ export class StudioController {
             const center = content.point ?? this.editor.getViewportPageBounds().center
             const { x, y } = center
             const target = this.listLayers().find((layer) => layer.active)
-            const scope = libraryCacheScope()
-            const ownerIsCurrent = () =>
-                !this.disposed && scope !== null && scope === libraryCacheScope() &&
-                (this.photoOwner === null || this.photoOwner === scope)
-            const checkTarget = () => {
-                if (!ownerIsCurrent()) throw new Error('The notebook account changed')
-                const layers = this.listLayers()
-                if (target ? !layers.some((layer) => layer.key === target.key) : layers.length !== 0) {
-                    throw new Error('The original layer is no longer available')
-                }
-            }
             const insert = async () => {
+                if (this.imageOwner === null) await this.bindImageOwner()
+                const scope = this.currentImageScope()
+                const ownerIsCurrent = () => !!scope && scope === this.currentImageScope()
+                const checkTarget = () => {
+                    if (!ownerIsCurrent()) throw new Error('The notebook account changed')
+                    const layers = this.listLayers()
+                    if (target ? !layers.some((layer) => layer.key === target.key) : layers.length !== 0) {
+                        throw new Error('The original layer is no longer available')
+                    }
+                }
+                const placementAuthority = this.session.imagePlacementAuthority ?? ''
                 const ext = file.type === 'image/jpeg' ? 'jpg' : 'png'
                 const assetUuid = uuidv4()
                 const filename = `${assetUuid}.${ext}`
                 let width: number
                 let height: number
+                let placementAssetHash: string | undefined
+                let bytes: Uint8Array
                 try {
+                    if (this.imageOwner === null) throw new Error('Connect to verify the notebook account before saving a photo')
                     checkTarget()
-                    const bytes = new Uint8Array(await file.arrayBuffer())
+                    const buffer = await file.arrayBuffer()
+                    bytes = new Uint8Array(buffer)
+                    if (this.interruptedImageRecovery === 'enabled') {
+                        placementAssetHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buffer)),
+                            n => n.toString(16).padStart(2, '0')).join('')
+                    }
                     const bitmap = await createImageBitmap(file)
                     ;({ width, height } = bitmap)
                     bitmap.close()
-                    checkTarget()
-                    await this.opts.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
-                    await seedAssetBytes(
-                        `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`,
-                        bytes,
-                        scope,
-                    )
                     checkTarget()
                 } catch (error) {
                     if (!this.disposed) this.opts.onStatus?.({
@@ -2857,15 +2951,36 @@ export class StudioController {
                 const h = height * scale
                 const x0 = x / RM_SCALE - w / 2
                 const y0 = Math.max(0, y / RM_SCALE - h / 2)
-                await this.applyLocal([{
+                const placement: Extract<LocalOp, { type: 'insert-image' }> = {
                     type: 'insert-image',
                     assetUuid,
                     filename,
                     ...(target ? { layer: target.ref } : {}),
                     vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
-                }], () => {
-                    this.remote(() => this.renderInkItems(this.ownedItemKeys()))
-                })
+                }
+                try {
+                    if (placementAssetHash) {
+                        await this.session.stageImagePlacement({ ...placement, placementAuthority, placementAssetHash }, bytes)
+                    } else {
+                        // Keep the existing upload until the browser and relay can recover it.
+                        await this.opts.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
+                        await seedAssetBytes(
+                            `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`,
+                            bytes,
+                            scope,
+                        )
+                        checkTarget()
+                        await this.applyLocal([placement], () => {
+                            this.remote(() => this.renderInkItems(this.ownedItemKeys()))
+                        })
+                    }
+                } catch (error) {
+                    if (!this.disposed) this.opts.onStatus?.({
+                        state: 'error',
+                        detail: placementAssetHash ? String(error) : `Image was not inserted: ${String(error)}. Paste or drop it again to retry.`,
+                    })
+                    throw error
+                }
             }
             // Departure must see the command before its first asynchronous
             // stage. The canvas handler has no caller to surface rejections.

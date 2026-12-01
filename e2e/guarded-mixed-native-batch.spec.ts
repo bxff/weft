@@ -4,7 +4,8 @@ import { decodeOp } from '../packages/sync-engine/src/ops'
 import { decodeSnapshot, decodeSnapshotBatch } from '../packages/sync-engine/src/snapshot'
 import { E2E_USER, useCloudMode } from './cloud-mode'
 
-useCloudMode()
+// Keep the general pen+photo receipt path under the hosted photo default.
+useCloudMode({ managedHosted: true })
 test.skip(process.env.PUBLIC_GUARDED_SAVES !== '1', 'Requires the guarded build')
 const auth = { authorization: 'Bearer dev:' + E2E_USER }
 const doc = '11111111-1111-4111-a111-111111111111'

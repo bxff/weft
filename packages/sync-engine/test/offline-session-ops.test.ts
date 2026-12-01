@@ -94,6 +94,36 @@ async function settle(...sessions: OfflineSession[]) {
 }
 
 describe('OfflineSession op-mode', () => {
+    test('enabling image recovery adds no relay pull after ordinary ink when no photo is queued', async () => {
+        const daemon = Object.assign(FakeDaemon.withBlankPage(DOC, PAGE), {
+            putImageSnapshot: async () => { throw new Error('Unexpected image upload') },
+        })
+        daemon.subscribe = () => () => {}
+        const snapshots = spyOn(daemon, 'getSnapshot')
+        let onSynced: (() => void) | undefined
+        const session = await OfflineSession.open(new MemoryStorage(), daemon, DOC, PAGE, {
+            clientId: 'client-A',
+            authorUuid: AUTHOR_A,
+            imagePublicationScope: () => 'account/relay',
+            retryIntervalMs: 100_000,
+            onPatch: () => {},
+            onStatus: (status) => { if (status.state === 'synced') onSynced?.() },
+        })
+        try {
+            await settle(session)
+            const before = snapshots.mock.calls.length
+            const flushed = Promise.withResolvers<void>()
+            onSynced = flushed.resolve
+            await session.applyStableLocalBatch(stage => stage(shapeOp('shape:local')))
+            await flushed.promise
+            await Bun.sleep(0)
+            expect(snapshots.mock.calls.length - before).toBe(1)
+            expect(liveLines(session.document)).toBe(1)
+        } finally {
+            session.dispose()
+        }
+    })
+
     test('remembers an unseen erase across pulls and accepts actual same-ID ink from a new checkpoint', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         daemon.subscribe = () => () => {}

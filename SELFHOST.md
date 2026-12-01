@@ -360,6 +360,14 @@ to survive provider-level loss):
 Restore = stop container, copy the newest snapshot pair back into /data,
 start. Test it once before launch, not during an incident.
 
+For durable browser image saves, upgrade the relay before the browser. See the
+[rollout and rollback notes](docs/image-publication-rollout.md). The new browser
+saves the original photo and its intended placement locally before sending
+either. To recover interrupted photo uploads, open the browser over HTTPS
+or at localhost. Remote plaintext browser sessions still upload photos
+through the original path. If Weft cannot confirm an image save, check the
+notebook before re-adding it. Do not clear browser site data while an image save is unresolved.
+
 ### Optional tablet recovery checkpoints
 
 Normal tablet sync does not write recovery checkpoints. To capture editable

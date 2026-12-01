@@ -35,6 +35,14 @@ export interface DocumentInfo {
     }
 }
 
+export interface ImageSnapshotIdentity {
+    id: string
+    authority: string
+    base: number
+    assetHash: string
+    canSend: () => boolean
+}
+
 export interface PageChangedEvent {
     type: 'page.changed'
     doc: string
@@ -69,6 +77,13 @@ export interface OpRecord {
 /** Authority and optional account scope of the bearer used for a page read. */
 export type ObservePageAuthority = (authority: string | undefined, scope?: string, guardedSave?: boolean) => void
 
+/** An empty, fully checkpoint-stamped range may come from an older photo relay. */
+export type ObserveOperationAuthority = (
+    authority: string | undefined,
+    scope?: string,
+    legacyWithoutAuthority?: boolean,
+) => void
+
 export interface Transport {
     health(): Promise<{ firmware: string; model: string; daemon: string }>
     listDocuments(): Promise<DocumentInfo[]>
@@ -84,6 +99,8 @@ export interface Transport {
     putOverlay(doc: string, page: string, overlay: OverlayDocument): Promise<void>
     /** Upload an image asset into the page's resource dir. */
     putAsset(doc: string, page: string, filename: string, bytes: Uint8Array, canSend?: () => boolean): Promise<void>
+    putPlacementAsset?(doc: string, page: string, filename: string, bytes: Uint8Array,
+        authority: string, sha256: string, canSend: () => boolean): Promise<void>
     readonly pageEventsConnection?: object | undefined
     subscribe(handler: (event: PageEvent) => void, onConnected?: () => void): () => void
 
@@ -97,13 +114,15 @@ export interface Transport {
         ops: Uint8Array[],
         author: string | null,
     ): Promise<{ firstSeq: number; lastSeq: number }>
-    /** Ops for a page with seq strictly greater than `sinceSeq`, in order. */
+    /** Ops for a page with seq strictly greater than `sinceSeq`, in order.
+     *  A checkpoint-stamped range with no authority header is distinguishable
+     *  from a set of responses that disagreed on the authority. */
     opsSince?(
         doc: string,
         page: string,
         sinceSeq: number,
         snapshotSeq?: number,
-        observeAuthority?: ObservePageAuthority,
+        observeAuthority?: ObserveOperationAuthority,
         expectedAuthority?: string,
     ): Promise<OpRecord[]>
     /** Latest whole-page snapshot, or null. `opSeq` is the op-log head folded
@@ -123,4 +142,6 @@ export interface Transport {
     publishBrowserSave?(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt>
     /** Store a whole-page snapshot; returns its seq. */
     putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string): Promise<{ seq: number; merged?: boolean }>
+    putImageSnapshot?(doc: string, page: string, bytes: Uint8Array, identity: ImageSnapshotIdentity):
+        Promise<{ seq: number; authority: string }>
 }

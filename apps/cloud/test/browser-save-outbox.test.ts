@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { crdtId, linearizeRootText, Pen, PenColor, RmDocument } from '@weft/rm-format'
-import { diffToOps, encodeOp, encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession, type LocalOp } from '@weft/sync-engine'
+import { diffToOps, encodeOp, encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession, type ImageIntent, type LocalOp, type StorageEntry } from '@weft/sync-engine'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { startCloud } from '../src/server'
 
@@ -15,6 +15,131 @@ function visible(session: OfflineSession) {
     const root = session.document.tree().rootText
     return root ? linearizeRootText(root).flatMap(paragraph => paragraph.spans.map(span => span.text)).join('') : ''
 }
+
+test.each(['lost general receipt', 'general edit staged while a photo upload was waiting'] as const)(
+    'general and photo publications retain independent receipts (%s)', async fault => {
+        const oldDevAuth = process.env.CLOUD_DEV_USER
+        process.env.CLOUD_DEV_USER = '1'
+        const epoch = '01234567-89ab-4cde-8f01-234567890abc'
+        const relay = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: epoch })
+        const baseUrl = `http://127.0.0.1:${relay.port}`
+        const transport = new HttpTransport({ baseUrl, getAuthToken: () => `dev:${USER}` })
+        transport.subscribe = () => () => {}
+        const generalDb = new MemoryStorage()
+        class PhotoDisk extends MemoryStorage {
+            setStrict(key: string, bytes: Uint8Array) { return this.set(key, bytes) }
+            setPairStrict(first: StorageEntry, second: StorageEntry) { return this.setPair(first, second) }
+        }
+        const photos = new PhotoDisk()
+        const photo = new Uint8Array([1, 2, 3, 4])
+        const assetUuid = crypto.randomUUID()
+        const intent: ImageIntent = {
+            type: 'insert-image', assetUuid, filename: `${assetUuid}.png`,
+            placementAuthority: epoch,
+            placementAssetHash: new Bun.CryptoHasher('sha256').update(photo).digest('hex'),
+            vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+        }
+        const options = {
+            authorUuid: AUTHOR, clientId: AUTHOR, guardedSaves: true,
+            imageStorage: photos, imagePublicationScope: () => 'verified-image-account-and-origin',
+            onPatch() {}, retryIntervalMs: 100_000,
+        }
+        const pendingPath = `page/${DOC}/${PAGE}/pending/`
+        const requests: { kind: 'general' | 'asset' | 'photo'; id?: string; bytes?: string }[] = []
+        const publishGeneral = transport.publishBrowserSave.bind(transport)
+        const putAsset = transport.putPlacementAsset.bind(transport)
+        const publishPhoto = transport.putImageSnapshot.bind(transport)
+        const assetEntered = Promise.withResolvers<void>()
+        const releaseAsset = Promise.withResolvers<void>()
+        let lostGeneral = fault === 'lost general receipt'
+        let pauseAsset = fault !== 'lost general receipt'
+        let losePhoto = true
+        transport.publishBrowserSave = async (...args) => {
+            const receipt = await publishGeneral(...args)
+            requests.push({ kind: 'general', id: args[2].id, bytes: args[2].payload })
+            if (lostGeneral) throw new Error('General receipt was lost after acceptance')
+            return receipt
+        }
+        transport.putPlacementAsset = async (...args) => {
+            if (pauseAsset) {
+                pauseAsset = false
+                assetEntered.resolve()
+                await releaseAsset.promise
+            }
+            await putAsset(...args)
+            requests.push({ kind: 'asset' })
+        }
+        transport.putImageSnapshot = async (...args) => {
+            expect(await generalDb.keys(pendingPath)).toEqual([])
+            const receipt = await publishPhoto(...args)
+            requests.push({ kind: 'photo', id: args[3].id, bytes: Buffer.from(args[2]).toString('base64') })
+            if (losePhoto) {
+                losePhoto = false
+                throw new Error('Photo receipt was lost after acceptance')
+            }
+            return receipt
+        }
+        let editor: OfflineSession | undefined
+        try {
+            const token = relay.store.mintDeviceToken(USER, 'loopback tablet')
+            const catalogue = await fetch(`${baseUrl}/api/documents`, {
+                method: 'PUT',
+                headers: { connection: 'close', 'x-device-token': token, 'content-type': 'application/json' },
+                body: JSON.stringify({ documents: [{ id: DOC, name: 'Overlap test', parent: '', type: 'notebook', pages: [{ id: PAGE }] }] }),
+            })
+            expect(catalogue.status).toBe(200)
+            await catalogue.json()
+            relay.store.putSnapshot(USER, DOC, PAGE, encodeSnapshot(RmDocument.empty(AUTHOR).serialize(), { shapes: [] }))
+            editor = await OfflineSession.open(generalDb, transport, DOC, PAGE, options)
+            await editor.reconcile()
+            expect(editor.imagePlacementAuthority).toBe(epoch)
+            const stageText = () => editor!.apply([{ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text }] }])
+            if (lostGeneral) {
+                await stageText()
+                await editor.stageImagePlacement(intent, photo)
+                await editor.reconcile()
+                expect(requests.length).toBeGreaterThan(0)
+                expect(requests.every(request => request.kind === 'general')).toBeTrue()
+                expect(await generalDb.keys(pendingPath)).toHaveLength(1)
+                expect(await generalDb.keys('image-publication-v1/')).toEqual([])
+                expect(await photos.keys('image-publication-v1/')).toHaveLength(1)
+                await editor.disposeAndDrainLocalWrites()
+                lostGeneral = false
+                editor = await OfflineSession.open(generalDb, transport, DOC, PAGE, options)
+            } else {
+                await editor.stageImagePlacement(intent, photo)
+                await assetEntered.promise
+                await stageText()
+                releaseAsset.resolve()
+            }
+            for (let i = 0; i < 5; i++) await editor.reconcile()
+            const general = requests.filter(request => request.kind === 'general')
+            const placements = requests.filter(request => request.kind === 'photo')
+            if (fault === 'lost general receipt') expect(general.length).toBeGreaterThanOrEqual(2)
+            else expect(general).toHaveLength(1)
+            expect(general.every(request => request.id === general[0]!.id && request.bytes === general[0]!.bytes)).toBeTrue()
+            expect(requests.map(request => request.kind)).toEqual([...general.map(() => 'general'), 'asset', 'photo', 'photo'])
+            expect(placements[0]?.id).toBe(assetUuid)
+            expect(placements[0]?.id).not.toBe(general[0]?.id)
+            expect(placements[0]?.bytes).toBe(placements[1]?.bytes)
+            expect(await photos.keys('image-publication-v1/')).toEqual([])
+            expect(await photos.keys('image-photo-v1/')).toEqual([])
+            expect(await generalDb.keys(pendingPath)).toEqual([])
+            expect(editor.pendingCount).toBe(0)
+            expect(visible(editor)).toBe(text)
+            const native = RmDocument.parse(relay.store.reconstructDevicePage(USER, DOC, PAGE).bytes)
+            expect(native.blocks.filter(block => block.type === 'sceneImageItem' && !block.deletedLength)).toHaveLength(1)
+            expect(linearizeRootText(native.tree().rootText!).flatMap(paragraph => paragraph.spans.map(span => span.text)).join('')).toBe(text)
+        } finally {
+            releaseAsset.resolve()
+            await editor?.disposeAndDrainLocalWrites()
+            transport.close()
+            relay.stop()
+            if (oldDevAuth === undefined) delete process.env.CLOUD_DEV_USER
+            else process.env.CLOUD_DEV_USER = oldDevAuth
+        }
+    },
+)
 
 test.each(['reject', 'accepted-response-lost', 'local-commit-rejected', 'accepted-op-response-lost'] as const)(
     'guarded save retries the same publication through a reopened author (%s)', async (failure) => {

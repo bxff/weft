@@ -13,6 +13,15 @@ const THUMB = `/api/documents/${DOC}/pages/${PAGE}/thumbnail`
 const PROVIDER = 'pk_test_fixture'
 const PAINT_TIMEOUT = 6_000
 
+function observeCoverRevalidation(context: BrowserContext, origin: string) {
+    let count = 0
+    context.on('response', response => {
+        if (response.url() === origin + THUMB && response.status() === 304 &&
+            response.request().headers()['if-none-match']) count++
+    })
+    return () => count
+}
+
 /** Serve the real built SPA and real relay; only issuing the fake provider's
  * browser auth state and signing keys is synthetic. */
 async function relay(mode: 'clerk' | 'password') {
@@ -91,7 +100,7 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
     let holdDocumentsFor: 'alpha' | 'beta' | undefined
     let network = true
     let tokenMode: 'valid' | 'missing' | 'error' = 'valid'
-    let cover304 = 0
+    const cover304 = observeCoverRevalidation(context, fixture.origin)
     let heldProvider = 0
     let heldDocuments = 0
     const sdk = clerkChunk()
@@ -144,11 +153,6 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
             await documentsGate
         }
         if (url.pathname.startsWith('/api/') && !network) return route.abort('connectionfailed')
-        if (url.pathname === THUMB && route.request().headers()['if-none-match']) {
-            const response = await route.fetch()
-            if (response.status() === 304) cover304++
-            return route.fulfill({ response })
-        }
         return route.continue()
     })
     return {
@@ -161,7 +165,7 @@ async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType
             documentsGate = docs
             holdDocumentsFor = owner
         },
-        counts: () => ({ cover304, heldProvider, heldDocuments }),
+        counts: () => ({ cover304: cover304(), heldProvider, heldDocuments }),
     }
 }
 
@@ -479,7 +483,7 @@ test('password self-host reload keeps its warm cover without waiting for the rel
     const docsGate = Promise.withResolvers<void>()
     let hold = false
     let heldDocuments = 0
-    let cover304 = 0
+    const cover304 = observeCoverRevalidation(context, fixture.origin)
     try {
         const login = await fetch(fixture.origin + '/api/login', {
             method: 'POST', headers: { 'content-type': 'application/json' },
@@ -491,11 +495,6 @@ test('password self-host reload keeps its warm cover without waiting for the rel
             const url = new URL(route.request().url())
             if (url.origin !== fixture.origin) return route.abort()
             if (url.pathname === '/api/documents' && hold) { heldDocuments++; await docsGate.promise }
-            if (url.pathname === THUMB && route.request().headers()['if-none-match']) {
-                const response = await route.fetch()
-                if (response.status() === 304) cover304++
-                return route.fulfill({ response })
-            }
             return route.continue()
         })
         const cover = page.getByRole('link', { name: /Notebook self/ }).locator('img')
@@ -507,13 +506,13 @@ test('password self-host reload keeps its warm cover without waiting for the rel
         }, { sessionKey, token })
         await page.goto(fixture.origin + '/library')
         await expect(cover).toBeVisible()
-        const before = cover304
+        const before = cover304()
         hold = true
         await page.reload({ waitUntil: 'domcontentloaded' })
         await expect.poll(() => heldDocuments).toBeGreaterThan(0)
         await expect(cover).toBeVisible()
         await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible()
-        await expect.poll(() => cover304).toBeGreaterThan(before)
+        await expect.poll(cover304).toBeGreaterThan(before)
 
         docsGate.resolve()
         rekeyed = await relay('password')
