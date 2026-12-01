@@ -700,6 +700,164 @@ impl PageUploadAck {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeBranchManifest {
+    doc: String,
+    page: String,
+    head: String,
+    base_revision: String,
+    base_sha256: String,
+    branch_sha256: String,
+    base_file: PathBuf,
+    branch_file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeBranchAck {
+    #[serde(flatten)]
+    page: PageUploadAck,
+    branch_sha256: String,
+}
+
+/// Publish a sealed pair of .rm files from a separate native view. The caller
+/// owns the capture and keeps it on disk through an ambiguous or stale send.
+/// This command does not open the live library or claim any D-Bus names.
+pub async fn publish_native_branch(
+    manifest_path: &std::path::Path,
+    config_path: &PathBuf,
+    native_root: &std::path::Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Path};
+
+    let parent = manifest_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent)?;
+    if [
+        native_root,
+        Path::new("/home/root/.local/share/remarkable/xochitl"),
+    ]
+    .iter()
+    .any(|root| {
+        parent.starts_with(root)
+            || std::fs::canonicalize(root).is_ok_and(|root| parent.starts_with(root))
+    }) {
+        return Err("stage the native branch outside the live notebook store".into());
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&parent)?;
+    let read_staged = |name: &Path, max_bytes: u64| -> std::io::Result<Vec<u8>> {
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid staged file");
+        let mut components = name.components();
+        let Some(Component::Normal(name)) = components.next() else {
+            return Err(invalid());
+        };
+        if components.next().is_some() {
+            return Err(invalid());
+        }
+        let name = CString::new(name.as_bytes())?;
+        // Anchor the read to the already opened directory and reject symlinks.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // openat returned a new file descriptor owned by this call.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let info = file.metadata()?;
+        if !info.is_file() || info.nlink() != 1 || info.len() > max_bytes {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    };
+    let manifest_name = manifest_path
+        .file_name()
+        .ok_or("invalid manifest filename")?;
+    let manifest: NativeBranchManifest =
+        serde_json::from_slice(&read_staged(Path::new(manifest_name), 8 * 1024)?)?;
+    let config = load_config(config_path).ok_or("invalid relay configuration")?;
+    let path_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    if !path_id(&manifest.doc) || !path_id(&manifest.page) {
+        return Err("invalid document or page ID".into());
+    }
+    if manifest.base_file == manifest.branch_file {
+        return Err("stage the base and incoming revision in separate files".into());
+    }
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let base = read_staged(&manifest.base_file, MAX_BYTES)?;
+    let branch = read_staged(&manifest.branch_file, MAX_BYTES)?;
+    if crate::store::sha256_hex(&base) != manifest.base_sha256
+        || crate::store::sha256_hex(&branch) != manifest.branch_sha256
+    {
+        return Err("staged file digest changed".into());
+    }
+    let url = format!(
+        "{}/api/documents/{}/pages/{}/native-branch",
+        config.url.trim_end_matches('/'),
+        manifest.doc,
+        manifest.page
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = send_paced(
+        client
+            .put(url)
+            .header("x-device-token", config.token)
+            .header("x-base-revision", manifest.base_revision)
+            .header("x-weft-native-base-sha256", manifest.base_sha256)
+            .header("if-match", format!("\"{}\"", manifest.head))
+            .header("x-client-id", CLIENT_ID)
+            .body(branch),
+    )
+    .await?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("HTTP {}", response.status()).into());
+    }
+    let ack: NativeBranchAck = bounded_json(response, 4096)
+        .await
+        .ok_or("invalid publication acknowledgment")?;
+    if ack.branch_sha256 != manifest.branch_sha256
+        || !ack.page.revision.starts_with("ops:")
+        || !ack.page.is_valid_for(&manifest.branch_sha256)
+    {
+        return Err("invalid publication acknowledgment".into());
+    }
+    Ok(serde_json::json!({
+        "revision": ack.page.revision,
+        "merged": ack.page.merged,
+        "branchSha256": ack.branch_sha256,
+    }))
+}
+
 /// Returns true when the page is fully IN SYNC ON DISK after this call —
 /// not merely "the PUT landed". A merged push whose pull-back failed used to
 /// report success through the pushed-hash proxy, advancing the change-feed
@@ -1731,13 +1889,10 @@ fn has_unpushed_local(local_rev: &str, last_pushed: Option<&str>) -> bool {
     !local_rev.is_empty() && last_pushed != Some(local_rev)
 }
 
-/// Pull one page from the cloud onto the tablet. Returns `true` if the change
-/// was durably applied OR intentionally skipped (already have the revision, or
-/// a concurrent local edit is newer) — i.e. the caller may safely advance its
-/// `since` cursor past it. Returns `false` on a transient failure (network,
-/// non-200, body read, or local write IO error): the caller must NOT advance
-/// the cursor, so the change is re-fetched next tick instead of being silently
-/// lost (#73 — web->tablet data loss).
+/// Pull one page from the cloud onto the tablet. Returns `true` if the
+/// revision is applied or already acknowledged. Returns `false` if it
+/// still needs reconciliation, including when a local edit interrupts the
+/// write. The caller must keep the change pending in that case.
 async fn pull_page(
     state: &AppState,
     client: &reqwest::Client,
@@ -2045,7 +2200,7 @@ async fn pull_page_inner(
                 "cloud: {doc}/{page} changed locally mid-pull (on-disk {}); will resync",
                 &current[..current.len().min(12)]
             );
-            return true;
+            return false;
         }
         Err(WriteError::Io(e)) => {
             eprintln!("cloud: local write of {doc}/{page} failed: {e}");
@@ -2993,6 +3148,155 @@ mod tests {
         assert_eq!(cloud.since, 3);
         assert_eq!(first_requests.load(Ordering::Relaxed), 2);
         assert_eq!(second_requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_pull_keeps_feed_cursor_until_the_merged_page_is_on_disk() {
+        stale_pull_retries(false).await;
+    }
+
+    #[tokio::test]
+    async fn stale_pull_keeps_sweep_validator_until_the_merged_page_is_on_disk() {
+        stale_pull_retries(true).await;
+    }
+
+    async fn stale_pull_retries(sweep: bool) {
+        use axum::{
+            body::Bytes,
+            extract::Query,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        const BASE: &[u8] = b"original drawing";
+        const LOCAL: &[u8] = b"original drawing and tablet stroke";
+        const REMOTE: &[u8] = b"original drawing and browser stroke";
+        const MERGED: &[u8] = b"original drawing and tablet stroke and browser stroke";
+        const OLD_REV: &str = "ops:1+1";
+        const REMOTE_REV: &str = "ops:2+1";
+        const MERGED_REV: &str = "ops:3+1";
+        const OLD_ETAG: &str = "\"previous-inventory\"";
+        const ETAG: &str = "\"drawing-inventory\"";
+
+        let (_dir, store) = stamped_store();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let page_path = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir_all(page_path.parent().unwrap()).unwrap();
+        std::fs::write(&page_path, BASE).unwrap();
+        let inventory = serde_json::json!({ "pages": { (key.clone()): REMOTE_REV } });
+        let local_write_pending = Arc::new(AtomicBool::new(true));
+        let merged = Arc::new(AtomicBool::new(false));
+        let merged_on_get = merged.clone();
+        let merged_on_put = merged.clone();
+        let relay = Router::new()
+            .route(
+                "/api/changes",
+                get(|Query(query): Query<HashMap<String, u64>>| async move {
+                    let changes = if query["since"] == 0 {
+                        vec![serde_json::json!({
+                            "seq": 1, "doc": STAMP_DOC, "page": STAMP_PAGE, "revision": REMOTE_REV,
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    Json(serde_json::json!({ "changes": changes }))
+                }),
+            )
+            .route(
+                "/api/revisions",
+                get(move |headers: HeaderMap| {
+                    let inventory = inventory.clone();
+                    async move {
+                        if headers.get("if-none-match").is_some_and(|tag| tag == ETAG) {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        ([("etag", ETAG)], Json(inventory)).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/documents/{doc}/pages/{page}/rm",
+                get(move || {
+                    // The pull reads and hashes the page before requesting it.
+                    // Flush a local stroke before releasing the relay response.
+                    if local_write_pending.swap(false, Ordering::SeqCst) {
+                        std::fs::write(&page_path, LOCAL).unwrap();
+                    }
+                    let (revision, bytes) = if merged_on_get.load(Ordering::SeqCst) {
+                        (MERGED_REV, MERGED)
+                    } else {
+                        (REMOTE_REV, REMOTE)
+                    };
+                    async move { ([("x-rm-revision", revision)], bytes) }
+                })
+                .put(move |headers: HeaderMap, body: Bytes| {
+                    assert_eq!(headers["x-base-revision"], OLD_REV);
+                    assert_eq!(body.as_ref(), LOCAL);
+                    merged_on_put.store(true, Ordering::SeqCst);
+                    async {
+                        Json(serde_json::json!({ "revision": MERGED_REV, "merged": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: String::new(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let docs = store.list_documents();
+        assert_eq!(docs[0].pages[0].id, STAMP_PAGE);
+        let state_path = store.xochitl_dir.join("cloud-state.json");
+        let state = AppState {
+            templates_dir: store.xochitl_dir.clone(),
+            store,
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+        };
+        let client = reqwest::Client::new();
+        let mut cloud = CloudState::default();
+        let mut etag = sweep.then(|| OLD_ETAG.to_owned());
+        let original_hash = crate::store::sha256_hex(BASE);
+        cloud.revisions.insert(key.clone(), OLD_REV.into());
+        cloud.pushed.insert(key.clone(), original_hash.clone());
+
+        for expected_bytes in [LOCAL, MERGED] {
+            if sweep {
+                reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
+            } else {
+                pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
+                assert!(save(&state_path, &cloud));
+                cloud = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            }
+            let (bytes, hash) = state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap();
+            assert_eq!(bytes, expected_bytes);
+            if expected_bytes == LOCAL {
+                assert_eq!(cloud.revisions[&key], OLD_REV);
+                assert_eq!(cloud.pushed[&key], original_hash);
+                assert_eq!(cloud.since, 0, "feed must keep the unwritten revision pending");
+                assert_eq!(
+                    etag.as_deref(),
+                    sweep.then_some(OLD_ETAG),
+                    "sweep must keep the unwritten revision pending"
+                );
+                assert!(!merged.load(Ordering::SeqCst));
+            } else {
+                assert_eq!(cloud.revisions[&key], MERGED_REV);
+                assert_eq!(cloud.pushed[&key], hash);
+                assert_eq!(cloud.since, u64::from(!sweep));
+                assert_eq!(etag.as_deref(), sweep.then_some(ETAG));
+                assert!(merged.load(Ordering::SeqCst));
+            }
+        }
         server.abort();
     }
 

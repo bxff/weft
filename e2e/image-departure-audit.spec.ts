@@ -3,11 +3,21 @@ import { useCloudMode } from './cloud-mode'
 import { RmDocument } from '../packages/rm-format/src/index'
 useCloudMode()
 const doc='11111111-1111-4111-a111-111111111111'
-const to='/app/22222222-2222-4222-a222-222222222222/bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
 const url='/api/documents/88888888-8888-4888-a888-888888888888/pages/99999999-9999-4999-a999-999999999999/assets/ab1e0001-0000-4000-a000-0000000000ab.png'
 for(const depart of ['stay','depart','failed']) test('native image '+depart,async({page})=>{
  const base='/api/documents/'+doc+'/pages/'+crypto.randomUUID()
  const from=base.replace('/api/documents','/app').replace('/pages','')
+ // Other specs add images to the shared seeded notebook. Use an untouched destination page.
+ const to=`/app/22222222-2222-4222-a222-222222222222/${crypto.randomUUID()}`
+ const expectEmptyDestination = async () => {
+  await expect(page).toHaveURL(new RegExp(to+'$'))
+  await page.waitForFunction(target => {
+   const controller = (window as any).__weftController
+   return controller?.session && `/app/${controller.opts.docId}/${controller.opts.pageId}` === target
+  }, to)
+  await expect(page.getByTestId('sync-status')).toHaveText('synced')
+  await expect(page.locator('.tl-image')).toHaveCount(0)
+ }
  let commit!: (value:{status:number,url:string})=>void
  const uploaded=new Promise<{status:number,url:string}>(r=>commit=r)
  let release!:()=>void
@@ -63,13 +73,11 @@ for(const depart of ['stay','depart','failed']) test('native image '+depart,asyn
   await expect(page.locator('.tl-image')).toHaveCount(0)
   // This rejected upload is not a permanently pending edit.
   await page.evaluate(h=>{ const a=document.createElement('a'); a.href=h; document.body.appendChild(a); a.click() },to)
-  await expect(page).toHaveURL(new RegExp(to+'$'))
-  await expect(page.locator('.tl-image')).toHaveCount(0)
+  await expectEmptyDestination()
   return
  }
  if(depart==='depart') {
-  await expect(page).toHaveURL(new RegExp(to+'$'))
-  await expect(page.locator('.tl-image')).toHaveCount(0)
+  await expectEmptyDestination()
   await page.goto(from)
  }
  await expect(page.getByTestId('sync-status')).toHaveText('synced')
