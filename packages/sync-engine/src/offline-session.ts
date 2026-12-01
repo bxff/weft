@@ -851,6 +851,11 @@ export class OfflineSession {
         return this.pendingOps.length + this.imageIntents.size + Number(!!this.imagePublication)
     }
 
+    /** Incarnation of the checkpoint currently supplying this editor view. */
+    get relayViewAuthority(): string | null {
+        return this.tracksRelayAuthority ? this.checkpointRelayAuthority : this.snapshotAuthority
+    }
+
     get imagePlacementAuthority(): string | null {
         const prefix = this.imagePrefix()
         return prefix && this.cachedImageAuthority?.scope === prefix ? this.cachedImageAuthority.authority : null

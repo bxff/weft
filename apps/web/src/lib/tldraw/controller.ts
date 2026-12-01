@@ -96,6 +96,7 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
+import { LabelDrafts, type LabelDraftState } from './label-drafts'
 import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } from './projection-fonts'
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, uuidv4 } from '../transport'
@@ -159,6 +160,7 @@ export interface ControllerOptions {
     clientId: string
     authorUuid: string
     fontUrl?: string
+    onLabelDrafts?: (state: LabelDraftState) => void
     onStatus?: (status: SyncStatus |
         { state: 'saving-locally'; ops: number } |
         { state: 'local-save-failed' | 'text-save-failed'; detail: string }) => void
@@ -318,6 +320,8 @@ export class StudioController {
     private completedDrawUnsub: (() => void) | undefined
     private drawStagePending = false
     private drawSaveFailed = false
+    private readonly loadingProjectionFonts = new Set<ProjectionFontKey>()
+    private labelDrafts?: LabelDrafts
     private lastSessionStatus: SyncStatus = { state: 'synced' }
     private debounce: ReturnType<typeof setTimeout> | null = null
     /** Font-not-ready flush retry (see flush). Cancelled on dispose so it
@@ -548,6 +552,21 @@ export class StudioController {
         if (this.disposed) return
         const primaryAtOpen = cachePrimary || this.pageLockRelease !== null
         const openedRelay = connection().cloudUrl
+        const labelOwner = guardedPageScope()?.key
+        if (labelOwner && (scope === undefined || scope === labelOwner)) {
+            let activeOwner = true
+            watchGuardedPageScope(() => {
+                if (guardedPageScope()?.key !== labelOwner) {
+                    activeOwner = false
+                    this.opts.onLabelDrafts?.('none')
+                }
+            }, this.replicaUse.signal)
+            this.labelDrafts = new LabelDrafts(guardedReplicaStorage(labelOwner),
+                `page/${this.opts.docId}/${this.opts.pageId}/label-drafts/`, uuidv4(),
+                () => activeOwner && !this.disposed && guardedPageScope()?.key === labelOwner && this.guardedScopeCurrent(),
+                state => this.opts.onLabelDrafts?.(state))
+            void this.labelDrafts.open().catch(() => { if (this.labelDrafts?.isCurrent()) this.opts.onLabelDrafts?.('failed') })
+        }
         this.deviceTextScope = libraryViewScope()
         this.sessionOpening = OfflineSession.open(
             pageStorage,
@@ -864,6 +883,20 @@ export class StudioController {
     exportRmBytes(): Uint8Array | null {
         if (!this.session) return null
         return this.session.document.serialize()
+    }
+
+    get canDownloadLabelDrafts(): boolean {
+        return this.labelDrafts?.isCurrent() === true
+    }
+
+    async exportLabelDrafts(): Promise<Uint8Array | null> {
+        return await this.labelDrafts?.download() ?? null
+    }
+
+    private labelBaseline(id: string): string {
+        const overlay = this.session.currentOverlay
+        const shape = overlay.shapes.find(record => record.shapeId === id)
+        return JSON.stringify([this.session.relayViewAuthority, shape?.version, shape?.renderRevision, shape?.state, overlay.tombstones?.[id]])
     }
 
     get hasGuardedOutbox(): boolean {
@@ -1842,6 +1875,9 @@ export class StudioController {
         }
         this.pendingShapeIds.add(record.id)
         this.pendingShapeVersions.set(record.id, this.captureShapeEdit(record.id))
+        if (this.labelDrafts && (!this.projectionReady(record) || this.labelDrafts.active(record.id))) {
+            this.labelDrafts.capture(record, this.labelBaseline(record.id))
+        }
     }
 
     private schedule(): void {
@@ -2008,12 +2044,19 @@ export class StudioController {
         if (this.disposed) return
         const missingFonts = this.missingProjectionFonts()
         if (missingFonts.size) {
-            await Promise.all([...missingFonts].map((key) => this.ensureFont(key)))
-            if (this.disposed) return
+            for (const key of missingFonts) {
+                if (this.loadingProjectionFonts.has(key)) continue
+                this.loadingProjectionFonts.add(key)
+                void this.ensureFont(key).then(font => {
+                    this.loadingProjectionFonts.delete(key)
+                    if (font && !this.disposed) this.schedule()
+                })
+            }
         }
         const ops: LocalOp[] = []
 
         for (const [shapeId, version] of this.pendingDeletes) {
+            this.labelDrafts?.confirmed(shapeId, this.labelDrafts.active(shapeId))
             this.deferredOpacityRepaints.delete(shapeId)
             this.pendingShapeIds.delete(shapeId)
             this.deferredTextProjection.delete(shapeId)
@@ -2075,6 +2118,7 @@ export class StudioController {
             ? new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape])) : undefined
         let retries = 0
         const projected: string[] = []
+        const readyDrafts: { id: string; op: LocalOp; draft: NonNullable<ReturnType<LabelDrafts['active']>> }[] = []
         for (const shapeId of this.projectionOrder(batch)) {
             const shape = this.editor.getShape(shapeId as TLShapeId)
             this.deferredTextProjection.delete(shapeId)
@@ -2097,10 +2141,13 @@ export class StudioController {
                 }
                 continue
             }
+            const draft = this.labelDrafts?.active(shapeId)
+            if (draft && (!this.labelDrafts?.isCurrent() || draft.shape !== shape || this.labelBaseline(shapeId) !== draft.baseline)) continue
             const op = this.projectionReady(shape)
                 ? this.projectShape(shape, orderVersion, opacityWrite, editVersion)
                 : RETRY_TEXT_PROJECTION
             if (op === RETRY_TEXT_PROJECTION) {
+                if (this.labelDrafts) this.labelDrafts.capture(shape, this.labelBaseline(shapeId))
                 this.deferredTextProjection.add(shapeId)
                 this.pendingShapeIds.add(shapeId)
                 this.pendingShapeVersions.set(shapeId, captured)
@@ -2108,7 +2155,8 @@ export class StudioController {
                 retries++
                 continue
             }
-            if (op) {
+            if (op && draft) readyDrafts.push({ id: shapeId, op, draft })
+            else if (op) {
                 ops.push(op)
                 projected.push(shapeId)
             }
@@ -2149,6 +2197,28 @@ export class StudioController {
                 }
                 if (inkTransformKeys.length > 0) this.rebindTransformedInk(inkTransformKeys)
             }, undefined, stageDraw ? PUBLICATION_COALESCE_MS : 0)
+        }
+        // A held label cannot prevent other shapes from being durably enqueued.
+        // Recheck inside the engine's serialized write, after any competing pull.
+        for (const { id, op, draft } of readyDrafts) {
+            if (op.type !== 'upsert-shape') continue
+            const stale = new Error('Label draft changed before enqueue')
+            try {
+                await this.session.apply([op], () => {
+                    if (!this.labelDrafts?.isCurrent() || this.labelDrafts.active(id) !== draft ||
+                        this.editor.getShape(id as TLShapeId) !== draft.shape || this.labelBaseline(id) !== draft.baseline) throw stale
+                })
+            } catch (error) {
+                if (error !== stale && !this.disposed) this.opts.onStatus?.({ state: 'error', detail: String(error) })
+                continue
+            }
+            if (this.disposed) break
+            const winner = this.session.currentOverlay.shapes.find(shape => shape.shapeId === id)
+            if (winner?.version.ts === op.shape.version.ts && winner.version.actor === op.shape.version.actor &&
+                winner.renderRevision === op.shape.renderRevision) {
+                this.labelDrafts?.confirmed(id, draft)
+                this.projectedShapeIds.add(id)
+            }
         }
         if (!this.disposed && this.deferredOpacityRepaints.size) this.applyDeferredOpacity(batch)
         if (!this.disposed && this.pendingAnchorReflow) {
