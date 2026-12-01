@@ -13,13 +13,15 @@
  */
 
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
 import { startCloud, type CloudServer } from '../src/server'
 import { RmDocument, Pen, PenColor, crdtId } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
+import { encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
+import { prepareNotebookRestore } from '../../cli/src/recovery'
 
 const ROOT = join(import.meta.dir, '../../..')
 // WEFT_RMSYNCD overrides for CI (the daemon job builds + points here); a
@@ -454,3 +456,98 @@ itDaemon('a second tablet save reaches the first tablet through the change feed'
     12_000)
     expect(delivered).toBe(true)
 }, 20_000)
+
+itDaemon('tablet recovery follows a folder move but never a different notebook ID', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-recovery-identity-'))
+    const nativeDirectory = join(root, 'xochitl')
+    const config = join(root, 'cloud.json')
+    const original = '95100000-0000-4000-a000-000000000001'
+    const duplicate = '95100000-0000-4000-a000-000000000002'
+    const folder = '95100000-0000-4000-a000-000000000003'
+    const page = '95100000-0000-4000-a000-000000000004'
+    const copiedPage = '95100000-0000-4000-a000-000000000005'
+    const native = pageWith([[-100, 100, 100, 500]])
+    const user = 'recovery-identity'
+    const overlay: OverlayDocument = { shapes: [{
+        shapeId: 'shape:editable', kind: 'geo', x: 10, y: 20, rotation: 0,
+        props: { geo: 'rectangle' }, rendered: [], renderRevision: '', state: 'live',
+        version: { actor: 'f73f497f-0000-4000-a000-000000000000', ts: 1 },
+    }] }
+    const relay = startCloud({ port: 0, db: join(root, 'relay.db') })
+    const origin = `http://localhost:${relay.port}`
+    const token = relay.store.mintDeviceToken(user, 'synthetic tablet')
+    const link = new Bun.CryptoHasher('sha256').update(`${origin}|${token}`).digest('hex')
+    const recoveryDirectory = join(root, 'recovery-v1', link)
+    const options = { nativeDirectory, recoveryDirectory }
+    const manifest = (id: string, pageId: string) => join(recoveryDirectory, id, pageId, 'checkpoint.json')
+    const writeMetadata = (id: string, name: string, parent: string, type = 'DocumentType') =>
+        writeFileSync(join(nativeDirectory, id + '.metadata'), JSON.stringify({
+            type, visibleName: name, parent, lastModified: String(Date.now()),
+        }))
+    const writeNotebook = (id: string, name: string, pageId: string) => {
+        mkdirSync(join(nativeDirectory, id), { recursive: true })
+        writeFileSync(join(nativeDirectory, id, pageId + '.rm'), native)
+        writeFileSync(join(nativeDirectory, id + '.content'), JSON.stringify({
+            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: pageId }] },
+        }))
+        writeMetadata(id, name, '')
+    }
+    const start = () => spawn([
+        DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', nativeDirectory,
+        '--templates-dir', join(root, 'templates'), '--cloud-config', config,
+    ], {
+        env: { ...process.env, WEFT_TABLET_RECOVERY: '1', CLOUD_PULL_SECS: '2' },
+        stderr: 'ignore', stdout: 'ignore',
+    })
+    let child: Subprocess | undefined
+    try {
+        mkdirSync(join(root, 'templates'))
+        writeFileSync(config, JSON.stringify({ url: origin, token }))
+        writeNotebook(original, 'Recovery source', page)
+        relay.store.putSnapshot(user, original, page, encodeSnapshot(native, overlay))
+
+        child = start()
+        await until(async () => existsSync(manifest(original, page)) || null)
+        await until(async () => {
+            if (!existsSync(join(root, 'cloud-state.json'))) return null
+            const state = JSON.parse(readFileSync(join(root, 'cloud-state.json'), 'utf8'))
+            return state.revisions?.[`${original}/${page}`] ? true : null
+        })
+        child.kill()
+        await child.exited
+        child = undefined
+        const before = prepareNotebookRestore({ ...options, notebookId: original })
+        expect(before.pages[0]?.overlay).toEqual(overlay)
+        const originalManifest = readFileSync(manifest(original, page))
+
+        // Move changes folder metadata, not document/page identity. Model
+        // native Duplicate with fresh notebook/page IDs but identical bytes.
+        writeMetadata(folder, 'Target folder', '', 'CollectionType')
+        writeMetadata(original, 'Recovery source', folder)
+        writeNotebook(duplicate, 'Recovery source copy', copiedPage)
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(before)
+        expect(() => prepareNotebookRestore({ ...options, notebookId: duplicate })).toThrow()
+
+        child = start()
+        await until(async () => existsSync(manifest(duplicate, copiedPage)) || null)
+        const { documents } = JSON.parse(relay.store.getDocuments(user))
+        expect(documents).toHaveLength(3) // original, native copy, destination folder
+        expect(documents.filter((d: { id: string }) => d.id === original || d.id === duplicate))
+            .toEqual(expect.arrayContaining([
+                expect.objectContaining({ id: original, parent: folder, pages: [expect.objectContaining({ id: page })] }),
+                expect.objectContaining({ id: duplicate, parent: '', pages: [expect.objectContaining({ id: copiedPage })] }),
+            ]))
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(before)
+        expect(readFileSync(manifest(original, page))).toEqual(originalManifest)
+        const copy = prepareNotebookRestore({ ...options, notebookId: duplicate })
+        expect(copy.pages[0]?.nativeBase64).toBe(before.pages[0]?.nativeBase64)
+        expect(copy.pages[0]?.overlay).toMatchObject({ shapes: [] })
+    } finally {
+        if (child) {
+            child.kill()
+            await child.exited
+        }
+        relay.stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 30_000)

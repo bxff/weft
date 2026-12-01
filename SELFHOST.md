@@ -325,3 +325,14 @@ Disabling capture, changing the link, or deleting data from the relay does
 not delete local backups. To remove them, stop the daemon and delete the
 recovery directory deliberately; ordinary notebook and sync state are
 separate. Recovery is supplementary, not a replacement for a separate backup.
+
+Moving a notebook to another folder on the tablet keeps its notebook ID and
+the recovery copy stays attached to it. The tablet's **Duplicate** command
+creates a new notebook and copies only native content, not the editable Weft
+overlay or its recovery checkpoint. Edits already saved as tablet ink remain
+ink in the copy, not editable browser shapes. Weft does not attach another
+notebook's overlay based on a matching title or identical strokes.
+
+To recover the original notebook's editable state into an empty relay
+account, keep the original notebook and its recovery files and use
+`weft restore-notebook` with the original notebook ID.
