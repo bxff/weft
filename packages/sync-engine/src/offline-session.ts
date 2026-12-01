@@ -1107,9 +1107,10 @@ export class OfflineSession {
         }
         const first = !this.bootstrapped
         const sameImageScope = !!imageScope && this.imagePrefix() === imageScope
-        // Earlier exact-photo relays stamped the checkpoint but did not
-        // return its authority on the numeric operation range yet.
-        const imageAuthority = skipTail || observed.legacyTail ? observed.snapshot : authority
+        // An unstamped legacy tail can use the checkpoint's authority only
+        // when it contributed no operations to the photo's source state.
+        const checkpointAlone = skipTail || (observed.legacyTail && records.length === 0)
+        const imageAuthority = checkpointAlone ? observed.snapshot : authority
         this.snapshotAuthority = sameImageScope && isImagePublicationAuthority(imageAuthority) ? imageAuthority : null
         const authorityChanged = sameImageScope
             ? this.snapshotAuthority !== cachedAuthority ||

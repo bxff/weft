@@ -134,7 +134,45 @@ for (const fault of ['malformed', 'mixed'] as const) {
     })
 }
 
-test('an exact-photo relay without operation authority headers still places photos', async ({ context, page }) => {
+test('an unstamped nonempty operation tail cannot enter a photo publication', async ({ context, page }) => {
+    const server = await startTestRelay({}, { staticDir: 'apps/web/build' })
+    try {
+        const n = await notebook(context, server.origin)
+        const original = await context.request.get(`${n.api}/rm`, { headers: auth })
+        expect(original.ok()).toBe(true)
+        const other = RmDocument.parse(new Uint8Array(await original.body()))
+        const author = crypto.randomUUID()
+        const line = other.appendLine({
+            kind: 'line', tool: Pen.BALLPOINT_2, color: PenColor.BLACK, thicknessScale: 2, startingLength: 0,
+            timestamp: crdtId(0, 0), moveId: null,
+            points: [100, 200].map(x => ({ x, y: 120, width: 30, speed: 0, direction: 0, pressure: 128 })),
+        }, { authorUuid: author })
+        const op = Buffer.from(encodeOp(lineBlockToAddOp(other, line))).toString('base64')
+        let delivered = 0
+        await page.route(url => url.pathname === new URL(`${n.api}/ops`).pathname, async route => {
+            if (route.request().method() !== 'GET') return route.continue()
+            const since = Number(new URL(route.request().url()).searchParams.get('since'))
+            const response = await route.fetch()
+            const { snapshotSeq } = await response.json()
+            delivered++
+            // A different relay can have the same numeric snapshot sequence.
+            await route.fulfill({ json: { snapshotSeq, head: 1, ops: since === 0 ? [{ seq: 1, op, author, ts: 1 }] : [] } })
+        })
+        const writes: string[] = []
+        page.on('request', req => {
+            if (req.url().startsWith(n.api) && req.method() === 'PUT') writes.push(req.url())
+        })
+        await ready(page, n.here)
+        await drop(page)
+        await page.getByTestId('held-images').locator('summary').click()
+        await expect(page.getByTestId('held-image')).toContainText('Not placed')
+        expect(delivered).toBeGreaterThan(0)
+        expect(writes).toEqual([])
+        expect(await n.read()).toEqual({ images: 0, lines: 0 })
+    } finally { await server.stopAndWait() }
+})
+
+test('an exact-photo relay without operation authority headers still places photos when its tail is empty', async ({ context, page }) => {
     const sourceRoot = process.env.WEFT_IMAGE_RELAY_BEFORE_TAIL_AUTHORITY
     test.skip(!sourceRoot, 'Use a built relay checkout that has photo receipts and predates operation authority headers')
     const server = await startTestRelay({}, { sourceRoot: sourceRoot!, staticDir: resolve('apps/web/build') })
@@ -144,6 +182,7 @@ test('an exact-photo relay without operation authority headers still places phot
         const tail = await context.request.get(`${n.api}/ops?since=0`, { headers: auth })
         expect(snapshot.headers()['x-weft-snapshot-authority']).toBeTruthy()
         expect(tail.headers()['x-weft-snapshot-authority']).toBeUndefined()
+        expect((await tail.json()).ops).toEqual([])
         await ready(page, n.here)
         await drop(page)
         await expect.poll(n.read).toEqual({ images: 1, lines: 0 })

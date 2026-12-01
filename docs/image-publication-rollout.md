@@ -5,13 +5,15 @@ using the original asset and snapshot routes.
 
 Managed Weft keeps the original upload path until the relay has been
 upgraded. After the upgrade, check that the relay accepts cross-origin
-requests with the image publication headers and exposes the authority
-header on snapshot and operation reads. With a frontend preview built with `PUBLIC_HOSTED_IMAGE_RECOVERY=1`,
-drop a photo in a disposable notebook and check that it renders after
-reopening. Then set `PUBLIC_HOSTED_IMAGE_RECOVERY` to `1` in the Pages
+requests with the image publication headers and exposes matching authority
+headers on snapshot and operation reads. With a frontend preview built with
+`PUBLIC_HOSTED_IMAGE_RECOVERY=1`, drop a photo in a disposable notebook and
+check that it renders after reopening. Then set `PUBLIC_HOSTED_IMAGE_RECOVERY` to `1` in the Pages
 production environment and deploy the frontend. An unset value keeps the
 original hosted upload path. Same-origin installations and self-hosted relay
 overrides enable recovery by default when the browser supports it.
+Earlier photo-capable relays can still place the photo if the checkpoint is
+authoritative and its unstamped operation tail is empty.
 
 With recovery enabled, the browser does not fall back to the old write routes. If the relay is
 rolled back, a new drop remains on the original browser and is shown as not
