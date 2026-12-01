@@ -221,7 +221,7 @@ enum PageMergeRefusalReason {
     AmbiguousTabletInk,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct PageMergeRefusal {
     #[serde(rename = "currentRevision")]
     revision: String,
@@ -623,12 +623,14 @@ async fn send_paced(req: reqwest::RequestBuilder) -> Result<reqwest::Response, r
 #[derive(Debug)]
 enum UploadError {
     Rejected { status: u16, sources_quota: bool },
+    PageMergeRefused(Option<PageMergeRefusal>),
     Unreachable(reqwest::Error),
 }
 impl std::fmt::Display for UploadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rejected { status, .. } => write!(f, "HTTP {status}"),
+            Self::PageMergeRefused(_) => write!(f, "HTTP 422"),
             Self::Unreachable(error) => write!(f, "{error}"),
         }
     }
@@ -642,6 +644,9 @@ async fn send_upload(
 ) -> Result<reqwest::Response, UploadError> {
     match send_paced(req).await {
         Ok(r) if r.status().is_success() => Ok(r),
+        Ok(r) if r.status().as_u16() == 422 => {
+            Err(UploadError::PageMergeRefused(bounded_json(r, 4096).await))
+        }
         Ok(r) => {
             let status = r.status().as_u16();
             // The relay distinguishes an admission/capacity 503 from a
@@ -794,8 +799,8 @@ async fn push_page(
             )
             .await
         }
-        Ok(r) if r.status().as_u16() == 422 => {
-            if let Some(refusal) = bounded_json::<PageMergeRefusal>(r, 4096).await {
+        Err(UploadError::PageMergeRefused(refusal)) => {
+            if let Some(refusal) = refusal {
                 if recovery::is_digest(&refusal.revision) || valid_ops_revision(&refusal.revision) {
                     eprintln!("cloud: push {doc}/{page} refused ({:?}); keeping the local edit pending", refusal.reason);
                     cloud.deferred_pages.insert(key, DeferredPage {
