@@ -217,11 +217,14 @@ test("the offline observer compares Free expiry with cap pressure and a tablet-o
           }
         }
         const guard = archive.query("UPDATE assets SET guarded_write=? WHERE user_id=? AND doc=? AND page=? AND file=?");
-        guard.run(1, ...ids, attachment);
+        const { guarded_write: original } = archive.query<{ guarded_write: number }, string[]>(
+          "SELECT guarded_write FROM assets WHERE user_id=? AND doc=? AND page=? AND file=?",
+        ).get(...ids, attachment)!;
+        guard.run(original ? 0 : 1, ...ids, attachment);
         const assetGuardDrift = await runRetentionShadow(db, { ...projected, now: at51 });
         expect(assetGuardDrift.docs.find(row => row.doc === pdf.id)?.revision).toBe(evidence[1]!.tablet.revision);
         expect(assetGuardDrift.window.candidates).toEqual([notebook.id]);
-        guard.run(0, ...ids, attachment);
+        guard.run(original, ...ids, attachment);
       } finally { currentDb.close(); }
       const current = JSON.parse(cloud.store.getDocuments(USER));
       const renamed = structuredClone(current);
