@@ -664,7 +664,11 @@ export class OfflineSession {
     private async pullOps(gen: number): Promise<boolean> {
         const active = () => gen === this.generation && !this.disposed
         const connection = this.transport.pageEventsConnection
-        const sinceSnapshot = this.bootstrapped ? this.lastSnapshotSeq : undefined
+        // An unmerged PUT receipt names a checkpoint but doesn't prove which
+        // wire IDs the relay stored. Read it before attaching that causal
+        // base to another publish. A byte-identical echo needs no repaint.
+        const needsVerification = this.lastSnapshotSeq > 0 && this.observedSnapshotSeq !== this.lastSnapshotSeq
+        const sinceSnapshot = this.bootstrapped ? this.lastSnapshotSeq - Number(needsVerification) : undefined
         let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot)
         if (!active()) return false
         if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot) snap = null
@@ -686,31 +690,43 @@ export class OfflineSession {
         if (!active()) return false
 
         const batch = records.map((r) => decodeOp(r.op))
+        const snapshot = snap ? decodeSnapshot(snap.bytes) : null
+        // Reverts can rewind versions. Ordinary checkpoints retain newer
+        // overlay records already observed locally.
+        const nextOverlay = snapshot && (snap?.revert ? snapshot.overlay : mergeOverlayDocuments(this.overlay, snapshot.overlay))
+        let replace = Boolean(snap)
+        if (snap && snapshot && needsVerification && snap.seq === this.lastSnapshotSeq && !snap.revert) {
+            const local = this.baseDoc.serialize()
+            if (snapshot.rm.length === local.length && snapshot.rm.every((byte, i) => byte === local[i])
+                && JSON.stringify(nextOverlay?.shapes) === JSON.stringify(this.overlay.shapes)
+                && JSON.stringify(nextOverlay?.tombstones ?? {}) === JSON.stringify(this.overlay.tombstones ?? {})) {
+                replace = false
+            }
+        }
         // A replacement paints the final checkpoint and tail together. Keep
         // follow-up repairs separate, after the source shapes are installed.
-        const publishReplacement = snap ? this.opts.onPatchBatch : undefined
+        const publishReplacement = replace ? this.opts.onPatchBatch : undefined
         const repairs: ViewPatch[] = []
-        const collectReplacement = snap ? (patch: ViewPatch) => {
+        const collectReplacement = replace ? (patch: ViewPatch) => {
             if (patch.type === 'shape-edited') repairs.push(patch)
             else if (!publishReplacement) this.opts.onPatch(patch)
         } : undefined
-        const previous = snap && !snap.revert && this.bootstrapped ? this.baseDoc : null
+        const previous = replace && !snap!.revert && this.bootstrapped ? this.baseDoc : null
         let nativeBytes: Uint8Array | undefined
-        if (snap) {
-            const { rm, overlay } = decodeSnapshot(snap.bytes)
-            this.baseDoc = RmDocument.parse(rm)
-            nativeBytes = rm
-            // The explicit revert can rewind versions. Ordinary checkpoints merge
-            // with the existing overlay to retain already-known newer records.
-            this.overlay = snap.revert ? overlay : mergeOverlayDocuments(this.overlay, overlay)
+        if (snap && snapshot && nextOverlay) {
+            if (replace) {
+                this.baseDoc = RmDocument.parse(snapshot.rm)
+                nativeBytes = snapshot.rm
+                this.overlay = nextOverlay
+                this.overlayVersion++
+            }
             this.opCursor = snap.opSeq
             this.lastSnapshotSeq = snap.seq
-            this.overlayVersion++
         }
-        const snapshotBase = snap ? this.baseDoc : null
+        const snapshotBase = replace ? this.baseDoc : null
         // A single-patch subscriber also observes the individual changes since
         // this checkpoint. Compare ink after the tail has established ownership.
-        const priorInk = snap && !publishReplacement && batch.some(op => op.op === 'add' || op.op === 'tombstone')
+        const priorInk = replace && !publishReplacement && batch.some(op => op.op === 'add' || op.op === 'tombstone')
             ? snapshotKnownState(this.baseDoc) : null
         if (records.length) {
             this.applyOpBatch(batch, collectReplacement)
@@ -718,7 +734,7 @@ export class OfflineSession {
         }
         if (snap || this.lastSnapshotSeq === 0) this.observedSnapshotSeq = this.lastSnapshotSeq
         const replayedInk = snapshotBase && snapshotBase !== this.baseDoc
-        const repaired = snap ? this.runAudit(collectReplacement, {
+        const repaired = replace ? this.runAudit(collectReplacement, {
             previous: replayedInk ? snapshotBase : previous,
             beforeSnapshot: replayedInk ? previous : null,
         }) : false
@@ -727,7 +743,7 @@ export class OfflineSession {
             if (diff.foreignAdds.length) this.opts.onPatch({ type: 'ink-added', items: diff.foreignAdds })
             if (diff.foreignDeletes.length) this.opts.onPatch({ type: 'ink-removed', items: diff.foreignDeletes })
         }
-        if (snap) {
+        if (replace) {
             const patch = { type: 'document-replaced' } as const
             if (publishReplacement) publishReplacement([patch])
             else this.opts.onPatch(patch)

@@ -19,9 +19,9 @@
 
 import {
     BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, isEndMarker, mergeRootTextInto,
-    rootTextUnresolvedMergeSlots, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
+    rootTextStateKey, rootTextUnresolvedMergeSlots, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
     type SceneImageInfoBlock, type SceneImageItemBlock, type SceneLineItemBlock,
-    type SceneTombstoneItemBlock, type TreeNodeBlock,
+    type SceneTombstoneItemBlock, type TreeNodeBlock, type RootTextMergeLineage,
 } from '@weft/rm-format'
 import {
     applyInkDeltas,
@@ -975,8 +975,12 @@ export function mergeForSnapshot(
     baseRm: Uint8Array,
     otherRm: Uint8Array | null,
     absence: AbsencePolicy = 'vector',
+    textLineage?: RootTextMergeLineage,
 ): Uint8Array {
-    if (!otherRm || (baseRm.length === otherRm.length && baseRm.every((byte, i) => byte === otherRm[i]))) return baseRm
+    if (!otherRm || (baseRm.length === otherRm.length && baseRm.every((byte, i) => byte === otherRm[i]))) {
+        if (textLineage) textLineage.result = textLineage.relay ?? textLineage.publisher
+        return baseRm
+    }
     const baseDoc = RmDocument.parse(baseRm)
     const otherDoc = RmDocument.parse(otherRm)
     const tabletBase = typeof absence === 'object' && 'baseRm' in absence ? absence.baseRm : null
@@ -1039,7 +1043,7 @@ export function mergeForSnapshot(
             }
         }
     }
-    mergeRootTextInto(baseDoc, otherDoc)
+    mergeRootTextInto(baseDoc, otherDoc, textLineage)
     if (tabletBase) {
         const previous = RmDocument.parse(tabletBase)
         keepUnchangedLayerVisibility(baseDoc, otherDoc, previous)
@@ -1047,7 +1051,38 @@ export function mergeForSnapshot(
             keepConcurrentImageAdditions(baseDoc, otherDoc, previous, originalAuthors, replayedLines)
         }
     }
+    if (textLineage?.relay && sameNonTextWire(baseDoc, otherDoc)
+        && rootTextStateKey(baseDoc, textLineage.result) === rootTextStateKey(otherDoc, textLineage.relay)) {
+        textLineage.result = textLineage.relay
+        return otherRm
+    }
     return baseDoc.serialize()
+}
+
+/** A replay may only freshen root text clocks. Keep the current projection
+ *  if every other block is byte-identical and its author references retain
+ *  their meaning. Opaque references require the entire author table to match. */
+function sameNonTextWire(a: RmDocument, b: RmDocument): boolean {
+    const nativeBlocks = (doc: RmDocument) => doc.blocks.filter(block => block.type !== 'rootText' && block.type !== 'authorIds')
+    const blocks = nativeBlocks(a)
+    const peer = nativeBlocks(b)
+    if (!sameBytes(writeBlocks(blocks), writeBlocks(peer))) return false
+    const authorMetadata = (doc: RmDocument) => doc.blocks.flatMap(block =>
+        block.type === 'authorIds' ? [{ ...block, authors: new Map<number, string>() }] : [],
+    )
+    if (!sameBytes(writeBlocks(authorMetadata(a)), writeBlocks(authorMetadata(b)))) return false
+    const aAuthors = a.authorTable()
+    const bAuthors = b.authorTable()
+    const sameAuthor = (index: number) => index === 0 || aAuthors.get(index)?.toLowerCase() === bAuthors.get(index)?.toLowerCase()
+    if (aAuthors.size === bAuthors.size && [...aAuthors.keys()].every(sameAuthor)) return true
+    const known = (value: unknown): boolean => {
+        if (value instanceof Uint8Array) return value.length === 0
+        if (value instanceof Map) return [...value.values()].every(known)
+        if (value === null || typeof value !== 'object') return true
+        if ('part1' in value && typeof value.part1 === 'number' && 'part2' in value) return sameAuthor(value.part1)
+        return Object.values(value).every(known)
+    }
+    return blocks.every(block => block.type !== 'raw' && known(block))
 }
 
 /** A native undo removes the block entirely. Carry that physical removal

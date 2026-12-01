@@ -100,9 +100,13 @@ export {
     planFormatEdits,
     mergeRootTextInto,
     RootTextAuthorConflict,
+    RootTextIdentityConflict,
     rootTextUnresolvedMergeSlots,
+    rootTextStateKey,
     diffCodePoints,
     type FormatPlan,
     type CodePointDiff,
+    type RootTextLineage,
+    type RootTextMergeLineage,
 } from './text-edit'
 export { RootTextWireConflict } from './blocks'

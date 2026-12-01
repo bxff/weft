@@ -25,7 +25,7 @@ import { accountExportHasMissingImages, streamNotebookExport } from "./account-e
 import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
-import { RmDocument, RootTextAuthorConflict, RootTextWireConflict } from "@weft/rm-format";
+import { RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict } from "@weft/rm-format";
 import { createReadStream, openSync, readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { createBrotliCompress, createGzip, constants as zlib } from "node:zlib";
@@ -2358,6 +2358,9 @@ export function startCloud(
       }
       if (err instanceof RootTextWireConflict) {
         return json({ error: "unsupported-native-text-value" }, 422);
+      }
+      if (err instanceof RootTextIdentityConflict) {
+        return json({ error: "unresolved-text-identity" }, 422);
       }
       if (err instanceof RootTextAuthorConflict) {
         // A legacy tablet treats 409 as permission to fetch a different page.

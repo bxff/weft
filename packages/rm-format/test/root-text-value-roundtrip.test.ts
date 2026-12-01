@@ -88,3 +88,36 @@ test('keeps a disjoint native text value when the merge copies it whole', () => 
     expect(roundtrip.rootTextBlock!.textItems.find(item => item.value === 'Alpha')?.valueWire?.bytes)
         .toEqual(incoming.rootTextBlock!.textItems[0]!.valueWire!.bytes)
 })
+
+test('concurrent runs outside a protected value merge without altering its wire bytes', () => {
+    const bytes = nativeText('Alpha', { extension: 2 })
+    const browser = RmDocument.parse(bytes)
+    const peer = RmDocument.parse(bytes)
+    const end = crdtId(ITEM.part1, ITEM.part2 + 4)
+    insertText(browser, end, '[WEB]', { authorUuid: '11111111-0000-4000-a000-000000000001' })
+    insertText(peer, end, '[PEER]', { authorUuid: '22222222-0000-4000-a000-000000000001' })
+    mergeRootTextInto(browser, peer)
+    const merged = RmDocument.parse(browser.serialize())
+    expect(visibleText(merged)).toBe('Alpha[WEB][PEER]')
+    expect(merged.rootTextBlock!.textItems[0]!.valueWire?.bytes)
+        .toEqual(RmDocument.parse(bytes).rootTextBlock!.textItems[0]!.valueWire?.bytes)
+})
+
+test('a native value that would be split by concurrent projection remains intact', () => {
+    const bytes = nativeText('Alpha', { extension: 2 })
+    const browser = RmDocument.parse(bytes)
+    const peer = RmDocument.parse(bytes)
+    insertText(browser, ITEM, '[WEB]', { authorUuid: '11111111-0000-4000-a000-000000000001' })
+    insertText(peer, ITEM, '[PEER]', { authorUuid: '22222222-0000-4000-a000-000000000001' })
+    const before = browser.serialize()
+    expect(() => mergeRootTextInto(browser, peer)).toThrow(RootTextWireConflict)
+    expect(browser.serialize()).toEqual(before)
+})
+
+test('the same logical text cannot replace different native value bytes', () => {
+    const bytes = nativeText('Alpha', { extension: 2 })
+    const preserved = RmDocument.parse(bytes)
+    const different = RmDocument.parse(nativeText('Alpha', { extension: 3 }))
+    expect(() => mergeRootTextInto(preserved, different)).toThrow(RootTextWireConflict)
+    expect(preserved.serialize()).toEqual(bytes)
+})
