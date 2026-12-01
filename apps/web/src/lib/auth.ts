@@ -346,7 +346,8 @@ export function libraryViewScope(bearer?: string): string | null {
         const token = selectedClerkToken()
         const account = token && validClerkClaims(token.value) ? clerkBearerAccount(token.value) : null
         const user = activeClerk()?.user?.id
-        const selected = account ?? (user && user === clerkSelectionSubject(selection) ? selection : null)
+        const selected = account === selection || (user && user === clerkSelectionSubject(selection))
+            ? selection : null
         if (!selected || (bearer !== undefined &&
             (!validClerkClaims(bearer) || clerkBearerAccount(bearer) !== selected))) return null
         // The old owner-only key did not identify the Clerk tenant. A hosted
