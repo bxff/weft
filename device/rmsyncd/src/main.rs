@@ -13,7 +13,7 @@ mod update;
 mod watch;
 
 use futures_util::TryStreamExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
 
 fn arg(name: &str) -> Option<String> {
@@ -27,6 +27,42 @@ fn flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }
 
+/// Older installed service units may still lack the boot condition.
+fn restore_stock_for_old_unit() {
+    if std::env::var_os("INVOCATION_ID").is_none()
+        || !std::env::current_exe().is_ok_and(|path| path == Path::new("/home/root/weft/rmsyncd"))
+    {
+        return;
+    }
+    let own_pid = std::process::id().to_string();
+    let owner = std::process::Command::new("/usr/bin/systemctl")
+        .args(["show", "--property=MainPID", "--value", "weft.service"])
+        .output();
+    if !owner.is_ok_and(|result| {
+        result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == own_pid
+    }) {
+        return;
+    }
+    let systemctl = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/systemctl")
+            .args(args)
+            .status()
+    };
+    if systemctl(&["is-active", "--quiet", "rm-sync.service"]).is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    for args in [
+        &["unmask", "rm-sync.service"][..],
+        &["unmask", "--runtime", "rm-sync.service"],
+        &["start", "--no-block", "rm-sync.service"],
+    ] {
+        if !systemctl(args).is_ok_and(|status| status.success()) {
+            eprintln!("dbus: stock service recovery failed at {}", args.join(" "));
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // A panicked tokio task must never leave a half-alive daemon (e.g. WS
@@ -38,11 +74,25 @@ async fn main() {
         eprintln!("rmsyncd: panic in a task; exiting for systemd relaunch");
         std::process::exit(101);
     }));
-    let xochitl_dir = PathBuf::from(arg("--xochitl-dir").unwrap_or_else(|| {
-        "/home/root/.local/share/remarkable/xochitl".to_string()
-    }));
+    let xochitl_dir = PathBuf::from(
+        arg("--xochitl-dir")
+            .unwrap_or_else(|| "/home/root/.local/share/remarkable/xochitl".to_string()),
+    );
     let port: u16 = arg("--port").and_then(|p| p.parse().ok()).unwrap_or(9000);
     let no_dbus = flag("--no-dbus");
+
+    let stock_override = arg("--stock-sync-binary");
+    let stock_path = Path::new(stock_override.as_deref().unwrap_or("/usr/bin/rm-sync"));
+    if flag("--check-dbus-profile") {
+        match dbus::Profile::detect(stock_path) {
+            Ok(profile) => println!("{}", profile.preflight_receipt()),
+            Err(error) => {
+                eprintln!("FIRMWARE MISMATCH: {error}");
+                std::process::exit(78);
+            }
+        }
+        return;
+    }
 
     let firmware = std::fs::read_to_string("/etc/version")
         .unwrap_or_default()
@@ -56,7 +106,17 @@ async fn main() {
     let dbus = if no_dbus {
         None
     } else {
-        match dbus::start(&firmware).await {
+        let profile = match dbus::Profile::detect(stock_path) {
+            Ok(profile) => profile,
+            Err(error) => {
+                eprintln!("FIRMWARE MISMATCH: {error}");
+                if stock_override.is_none() {
+                    restore_stock_for_old_unit();
+                }
+                std::process::exit(78);
+            }
+        };
+        match dbus::start(profile).await {
             Ok(conn) => Some(conn),
             Err(error) => {
                 eprintln!("rmsyncd: cannot claim the editor D-Bus service: {error}");
@@ -72,7 +132,9 @@ async fn main() {
                 match messages.try_next().await {
                     Ok(Some(_)) => continue,
                     Ok(None) => eprintln!("dbus: connection closed; exiting for systemd relaunch"),
-                    Err(error) => eprintln!("dbus: connection lost ({error}); exiting for systemd relaunch"),
+                    Err(error) => {
+                        eprintln!("dbus: connection lost ({error}); exiting for systemd relaunch")
+                    }
                 }
                 std::process::exit(1);
             }
@@ -140,7 +202,9 @@ async fn main() {
                 eprintln!("rmsyncd: health server exited ({e}); sync continues");
             }
         }
-        Err(e) => eprintln!("rmsyncd: health bind {addr} failed ({e}); doctor probe off, sync continues"),
+        Err(e) => {
+            eprintln!("rmsyncd: health bind {addr} failed ({e}); doctor probe off, sync continues")
+        }
     }
     // Park so the process (and its background sync/watch tasks) stays alive if
     // the health server never bound or later exited.

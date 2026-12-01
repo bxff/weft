@@ -184,21 +184,40 @@ const AUTO_REINSTALL = !flags['no-auto-reinstall']
 const CLOUD = flags.cloud?.replace(/\/+$/, '')
 const TOKEN = flags.token
 
-// Check the running firmware's stock binary; the preserved copy may predate an OTA.
-const firmwareSignature = `SIG=$(strings /usr/bin/rm-sync 2>/dev/null | grep -A3 'signal name="documentFinished"' | grep -o 'type="[^"]*"' | tr '\\n' ' ')
-EXPECTED='type="(ay)" type="a(ay)" type="a(ay)" '`
-const firmwareMismatch = '[ -n "$SIG" ] && [ "$SIG" != "$EXPECTED" ]'
-const firmwarePreflight = `${firmwareSignature}
-if ${firmwareMismatch}; then
-  echo "FIRMWARE MISMATCH: documentFinished signature changed: $SIG" >&2
-  exit 1
-fi`
+// An older daemon ignores the check flag and would start its normal service.
+// Verify the staged binary implements the check before asking it to run.
+const firmwarePreflight = (binary: string): string => `check_sync_profile() {
+    if ! LC_ALL=C grep -qF -- '--check-dbus-profile' ${binary}; then
+        echo 'FIRMWARE MISMATCH: this Weft daemon lacks the D-Bus profile check' >&2
+        return 1
+    fi
+    profile=$(${binary} --check-dbus-profile) || return 1
+    case "$profile" in
+        weft-dbus-profile=current|weft-dbus-profile=legacy) ;;
+        *) echo 'FIRMWARE MISMATCH: no supported D-Bus profile reported' >&2; return 1 ;;
+    esac
+}`
 
-/** Boot guard (ExecStartPre): re-creates what a firmware update wipes and
- *  restores stock sync if the firmware looks incompatible. */
+/** Validate compatibility at every boot. With auto-reinstall, also restore
+ *  Weft's service configuration after a firmware update. */
 const bootGuard = (storeTimeout: number): string => `#!/bin/sh
 set -e
 log() { echo "weft-guard: $1"; }
+${firmwarePreflight(`${INSTALL_DIR}/rmsyncd`)}
+
+if [ "${'$'}{1:-}" != --repair ]; then
+  if ! result=$(check_sync_profile 2>&1); then
+    log "$result"
+    log "refusing to take over sync; restoring stock"
+    systemctl unmask rm-sync.service || true
+    systemctl unmask --runtime rm-sync.service || true
+    systemctl start --no-block rm-sync.service || true
+    printf '%s\\n' "$result" > ${INSTALL_DIR}/firmware-mismatch
+    exit 1
+  fi
+  rm -f ${INSTALL_DIR}/firmware-mismatch
+  exit 0
+fi
 
 mount -o remount,rw / 2>/dev/null || true
 
@@ -207,17 +226,6 @@ if [ ! -f /usr/bin/rm-sync.original ] && [ -f /usr/bin/rm-sync ]; then
   cp /usr/bin/rm-sync /usr/bin/rm-sync.original
   log "preserved rm-sync.original"
 fi
-
-# firmware compat check: refuse takeover if the D-Bus signature changed
-${firmwareSignature}
-if ${firmwareMismatch}; then
-  log "FIRMWARE MISMATCH: documentFinished signature changed: $SIG"
-  log "refusing to take over sync; restoring stock"
-  systemctl unmask rm-sync 2>/dev/null || true
-  echo "$SIG" > ${INSTALL_DIR}/firmware-mismatch
-  exit 1
-fi
-rm -f ${INSTALL_DIR}/firmware-mismatch
 
 # store-timeout drop-in lives in /usr/lib (persistent), not /etc (tmpfs)
 mkdir -p /usr/lib/systemd/system/xochitl.service.d
@@ -253,8 +261,10 @@ After=dbus.service home.mount
 
 [Service]
 Type=simple
-${autoReinstall ? `ExecStartPre=${INSTALL_DIR}/boot-guard.sh\n` : ''}ExecStart=${INSTALL_DIR}/rmsyncd --cloud-config ${INSTALL_DIR}/cloud.json${autoReinstall ? ' --ota-survival' : ''}
+ExecCondition=${INSTALL_DIR}/boot-guard.sh
+${autoReinstall ? `ExecStartPre=${INSTALL_DIR}/boot-guard.sh --repair\n` : ''}ExecStart=${INSTALL_DIR}/rmsyncd --cloud-config ${INSTALL_DIR}/cloud.json${autoReinstall ? ' --ota-survival' : ''}
 Restart=always
+RestartPreventExitStatus=78
 RestartSec=3
 
 [Install]
@@ -279,6 +289,9 @@ unlock_setup() {
     if [ -n "$boot_lock" ]; then rmdir "$boot_lock" || :; fi
 }
 trap unlock_setup 0
+chmod +x ${stageDir}/rmsyncd.new
+${firmwarePreflight(`${stageDir}/rmsyncd.new`)}
+check_sync_profile
 stock_mask=$(systemctl is-enabled rm-sync.service 2>/dev/null) || :
 stock_active=$(systemctl is-active rm-sync.service 2>/dev/null) || :
 weft_active=$(systemctl is-active weft.service 2>/dev/null) || :
@@ -301,9 +314,9 @@ esac
 
 mount -o remount,rw / 2>/dev/null || true
 backup=$(mktemp -d "${INSTALL_DIR}/setup-rollback.XXXXXX")
-paths="${INSTALL_DIR}/rmsyncd${autoReinstall ? `
+paths="${INSTALL_DIR}/rmsyncd
 ${INSTALL_DIR}/boot-guard.sh
-${INSTALL_DIR}/firmware-mismatch
+${INSTALL_DIR}/firmware-mismatch${autoReinstall ? `
 ${INSTALL_DIR}/install-service.sh
 /usr/bin/rm-sync.original` : ''}${configured ? `
 ${INSTALL_DIR}/cloud.json` : ''}
@@ -380,10 +393,10 @@ files_changed=1
 rm -f ${INSTALL_DIR}/rmsyncd
 mv ${stageDir}/rmsyncd.new ${INSTALL_DIR}/rmsyncd
 chmod +x ${INSTALL_DIR}/rmsyncd
-${autoReinstall ? `rm -f ${INSTALL_DIR}/boot-guard.sh
+rm -f ${INSTALL_DIR}/boot-guard.sh
 mv ${stageDir}/boot-guard.sh.new ${INSTALL_DIR}/boot-guard.sh
 chmod +x ${INSTALL_DIR}/boot-guard.sh
-` : ''}${configured ? `rm -f ${INSTALL_DIR}/cloud.json
+${configured ? `rm -f ${INSTALL_DIR}/cloud.json
 mv ${stageDir}/cloud.json.new ${INSTALL_DIR}/cloud.json
 ` : ''}mkdir -p /usr/lib/systemd/system/multi-user.target.wants /usr/lib/systemd/system/xochitl.service.d
 rm -f /usr/lib/systemd/system/weft.service /usr/lib/systemd/system/xochitl.service.d/weft.conf
@@ -427,11 +440,11 @@ async function setup(): Promise<void> {
     // which build to install, and an unsupported device must be a clean no —
     // the boot guard would otherwise run (it's a shell script) and mask the
     // official sync around a binary that can't even exec.
-    const probe = ssh('uname -m && cat /etc/version')
+    const probe = ssh('uname -m')
     step('reachable', probe)
-    const isArm32 = /\barmv7/.test(probe.out)
-    if (!DRY && !probe.out.includes('aarch64') && !isArm32) {
-        const arch = probe.out.trim().split('\n')[0] ?? 'unknown'
+    const arch = probe.out.trim().split('\n')[0] || 'unknown'
+    const isArm32 = arch.startsWith('armv7')
+    if (!DRY && arch !== 'aarch64' && !isArm32) {
         console.error(
             `\nThis tablet reports "${arch}". weft supports the reMarkable Paper Pro (aarch64)\n` +
                 `and, experimentally, reMarkable 1/2 (armv7). Nothing was installed or changed.`,
@@ -448,7 +461,6 @@ async function setup(): Promise<void> {
         )
         process.exit(1)
     }
-    step('check firmware compatibility', ssh(firmwarePreflight))
     const daemonBin = DRY ? DAEMON_BIN : await daemonBinary(isArm32 ? 'armv7' : 'aarch64')
     const stageDir = `${INSTALL_DIR}/setup-stage-${crypto.randomUUID()}`
     try {
@@ -458,11 +470,9 @@ async function setup(): Promise<void> {
             `  config: store-timeout=${STORE_TIMEOUT}ms, auto-reinstall=${AUTO_REINSTALL ? 'on' : 'off'}, ` +
                 `cloud=${CLOUD ? CLOUD : 'unchanged (keeping existing config if present)'}`,
         )
-        if (AUTO_REINSTALL) {
-            setupStep('stage boot guard', run(
-                [...sshBase(), `umask 077; cat > ${stageDir}/boot-guard.sh.new`], bootGuard(STORE_TIMEOUT),
-            ))
-        }
+        setupStep('stage boot guard', run(
+            [...sshBase(), `umask 077; cat > ${stageDir}/boot-guard.sh.new`], bootGuard(STORE_TIMEOUT),
+        ))
         if (CLOUD && TOKEN) {
             setupStep('stage cloud config', run(
                 [...sshBase(), `umask 077; cat > ${stageDir}/cloud.json.new`], JSON.stringify({ url: CLOUD, token: TOKEN }),
