@@ -5,7 +5,8 @@ import { expect, test } from '@playwright/test'
 test('Pages-style clean URLs still let the offline worker install', async ({ page, request }) => {
     const shell = '/app/shell/shell.html'
     const cleanShell = '/app/shell/shell'
-    const paths = ['/service-worker.js', '/_app/env.js', shell]
+    const manifest = '/_app/offline-notebook.json'
+    const paths = ['/service-worker.js', '/_app/env.js', shell, manifest]
     const assets = new Map(await Promise.all(paths.map(async (path) => {
         const response = await request.get(path)
         expect(response.ok()).toBe(true)
@@ -32,6 +33,7 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
         await page.waitForFunction(() => !!navigator.serviceWorker.controller, undefined, { timeout: 5_000 })
         expect(requests).toContain(shell)
         expect(requests).toContain(cleanShell)
+        expect(requests).toContain(manifest)
         expect(await page.evaluate(async (path) => {
             const response = await caches.match(path)
             return response ? { redirected: response.redirected, type: response.headers.get('content-type') } : null

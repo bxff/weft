@@ -497,13 +497,24 @@ async function setup(): Promise<void> {
     )
 }
 
+/** A bus name can be owned by either implementation during handover. */
+function ownsSyncName(unit: 'weft' | 'rm-sync'): string {
+    return `(
+        pid=$(systemctl show --property=MainPID --value ${unit}.service) || exit 1
+        case "$pid" in ''|0|*[!0-9]*) exit 1 ;; esac
+        reply=$(dbus-send --system --print-reply --reply-timeout=1000 --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:no.remarkable.sync) || exit 1
+        owner=$(printf '%s\\n' "$reply" | sed -n 's/^[[:space:]]*uint32[[:space:]][[:space:]]*\\([0-9][0-9]*\\)[[:space:]]*$/\\1/p')
+        [ "$pid" = "$owner" ]
+    )`
+}
+
 function doctor(): void {
     console.log(`Doctor for ${HOST}\n`)
     const checks: [string, string][] = [
         ['ssh reachable', 'echo ok'],
         ['daemon running', 'pidof rmsyncd'],
         ['daemon healthy', 'wget -q -O- http://127.0.0.1:9000/api/health'],
-        ['owns sync bus name', "dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:no.remarkable.sync | grep -q ':' && echo yes"],
+        ['weft owns sync bus name', ownsSyncName('weft')],
         ['xochitl active', 'systemctl is-active xochitl'],
         ['stock rm-sync masked', 'systemctl is-enabled rm-sync 2>&1 | grep -q masked && echo masked || systemctl is-enabled rm-sync'],
         ['store timeout drop-in', 'grep -q XOCHITL_STORE_TIMEOUT /usr/lib/systemd/system/xochitl.service.d/weft.conf && echo present'],
@@ -528,15 +539,21 @@ function uninstall(): void {
         'restore stock sync',
         ssh(
             [
+                'set -e',
                 'systemctl disable weft.service 2>/dev/null || true',
                 'systemctl stop weft.service 2>/dev/null || true',
                 'mount -o remount,rw / 2>/dev/null || true',
                 'rm -f /usr/lib/systemd/system/weft.service /etc/systemd/system/weft.service',
                 'rm -f /usr/lib/systemd/system/multi-user.target.wants/weft.service /etc/systemd/system/multi-user.target.wants/weft.service',
                 'rm -f /usr/lib/systemd/system/xochitl.service.d/weft.conf /etc/systemd/system/xochitl.service.d/weft.conf',
-                'systemctl unmask rm-sync 2>/dev/null || true',
+                'systemctl unmask rm-sync.service',
                 'systemctl daemon-reload',
-                'systemctl start rm-sync 2>/dev/null || true',
+                'systemctl start rm-sync.service',
+                `for delay in 1 2 3 4 5; do
+                    if ${ownsSyncName('rm-sync')}; then break; fi
+                    if [ "$delay" = 5 ]; then echo 'Stock sync did not claim its bus name. Check rm-sync.service, then retry uninstall.' >&2; exit 1; fi
+                    sleep 1
+                done`,
                 'systemctl restart xochitl',
             ].join('; '),
         ),

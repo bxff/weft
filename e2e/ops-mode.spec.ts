@@ -9,7 +9,7 @@
  * page's log and sharing one would cross streams between tests.
  */
 
-import { test, expect, type Page, type BrowserContext } from "@playwright/test";
+import { test, expect, type Page, type BrowserContext, type Locator } from "@playwright/test";
 import { useCloudMode, CLOUD_ORIGIN, E2E_USER } from "./cloud-mode";
 import {
   deviceToken,
@@ -36,6 +36,19 @@ async function waitForSynced(page: Page): Promise<void> {
   await expect(page.getByTestId("sync-status")).toHaveText("synced", {
     timeout: 30_000,
   });
+}
+
+async function clickAfterSelectionChange(button: Locator, change: "account" | "relay") {
+  // A selection changed inside this document does not fire its own storage
+  // event; the panel must check separately before sending a mutation.
+  await button.evaluate((element, target) => {
+    const key = target === "account" ? "weft-dev-user" : "weft-server-url";
+    const old = localStorage.getItem(key)!;
+    const next = target === "account" ? "second-history-account" : location.origin + "/another-relay";
+    localStorage.setItem(key, next);
+    element.click();
+    localStorage.setItem(key, old);
+  }, change);
 }
 
 async function opsCount(page: Page, pageId: string): Promise<number> {
@@ -490,6 +503,14 @@ test("HISTORY UI: timeline lists edits; panel restore reverts and un-reverts", a
   await expect
     .poll(async () => page.locator(".tl-shape").count(), { timeout: 30_000 })
     .toBe(shapesTwo);
+  const historyPanel = page.getByTestId("history-panel");
+  const clear = historyPanel.getByTestId("history-clear");
+  await clear.click();
+  await expect(clear).toHaveText("remove older history? this cannot be undone");
+  await clear.click();
+  await expect(historyPanel.getByRole("status")).toHaveText(
+    "Older history was removed. Older checkpoints were kept for sync.",
+  );
 });
 
 test("HISTORY UI: CHECKPOINT rows are restorable (migrated page = checkpoints-only timeline)", async ({
@@ -617,7 +638,44 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   const rowCount = await page.getByTestId("history-row").count();
   expect(await restoreButtons.count()).toBe(rowCount - 1);
 
-  // restore the oldest push (last row): back to one stroke's shapes
+  const historyPanel = page.getByTestId("history-panel");
+  const clear = historyPanel.getByTestId("history-clear");
+  await clear.click();
+  await clear.click();
+  const result = historyPanel.getByRole("status");
+  await expect(result).toHaveText(
+    "No history was removed. Older checkpoints were kept for sync.",
+  );
+  await expect(restoreButtons).toHaveCount(rowCount - 1);
+
+  // An older relay doesn't know about retained checkpoints, but its counts
+  // still let the browser report that this action did not remove any history.
+  await page.route("**/clear-history", async (route) => {
+    const response = await route.fetch();
+    const { opsDeleted, snapshotsDeleted, floor } = await response.json();
+    await route.fulfill({ response, json: { opsDeleted, snapshotsDeleted, floor } });
+  });
+  await clear.click();
+  await clear.click();
+  await expect(result).toHaveText("No history was removed.");
+  await expect(restoreButtons).toHaveCount(rowCount - 1);
+
+  // An older restore handle belongs to the account which loaded the timeline.
+  let reverts = 0;
+  const revertPath = `**/pages/${TABLET_PAGE}/revert`;
+  await page.route(revertPath, route => {
+    reverts++;
+    return route.abort();
+  });
+  await clickAfterSelectionChange(restoreButtons.last(), "account");
+  await expect(historyPanel).toContainText("The account or relay changed. Reopen history before trying again.");
+  await expect(historyPanel.getByTestId("history-row")).toHaveCount(0);
+  expect(reverts).toBe(0);
+  await page.unroute(revertPath);
+  await page.getByTestId("history-toggle").click();
+  await page.getByTestId("history-toggle").click();
+
+  // A fresh timeline can still restore the oldest push (one stroke).
   await restoreButtons.last().click();
   await expect
     .poll(async () => page.locator(".tl-shape").count(), { timeout: 30_000 })
@@ -627,6 +685,42 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   });
   await ctx.close();
 });
+
+for (const change of ["account", "relay"] as const) {
+  test(`HISTORY UI: clearing requires a new confirmation when the ${change} changes`, async ({ page }) => {
+    const sheet = crypto.randomUUID();
+    await devicePut(await deviceToken(), NOTEBOOK, sheet, await inkRm(1));
+    await page.goto(`/app/${NOTEBOOK}/${sheet}`);
+    await waitForSynced(page);
+
+    const panel = page.getByTestId("history-panel");
+    await page.getByTestId("history-toggle").click();
+    const button = panel.getByTestId("history-clear");
+    await button.click();
+    await expect(button).toHaveText("remove older history? this cannot be undone");
+
+    let clearPosts = 0;
+    await page.route("**/clear-history", route => {
+      clearPosts++;
+      return route.abort();
+    });
+
+    await clickAfterSelectionChange(button, change);
+    await expect(panel).toContainText("The account or relay changed. Reopen history before trying again.");
+    await expect(panel.getByTestId("history-row")).toHaveCount(0);
+    expect(clearPosts).toBe(0);
+
+    // Reselecting the original connection does not turn the failed click
+    // into permission to clear. Reopen and give a fresh two-click confirmation.
+    await page.unroute("**/clear-history");
+    await page.getByTestId("history-toggle").click();
+    await page.getByTestId("history-toggle").click();
+    await button.click();
+    await expect(button).toHaveText("remove older history? this cannot be undone");
+    await button.click();
+    await expect(panel.getByRole("status")).toHaveText("No history was removed.");
+  });
+}
 
 test("DEVICE TEXT: native shape editing creates and edits the text column", async ({
   page,
