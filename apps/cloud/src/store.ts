@@ -1732,9 +1732,21 @@ export class CloudStore {
     return { seq: this.putSnapshot(user, doc, page, bytes), merged };
   }
 
+  putSnapshotOnce<T>(user: string, doc: string, page: string, container: Uint8Array,
+    id: string, base: number, assetHash: string, liveAuthority: boolean, admit: (size: number) => T | null,
+  ) {
+    return this.publishOnce(user, doc, page, container, id, base, { assetHash }, liveAuthority, admit);
+  }
+
+  putRootTextOnce<T>(user: string, doc: string, page: string, container: Uint8Array,
+    id: string, base: number, opBase: number, liveAuthority: boolean, admit: (size: number) => T | null,
+  ) {
+    return this.publishOnce(user, doc, page, container, id, base, { opBase }, liveAuthority, admit);
+  }
+
   /** Receipt lifetime is bounded by normal checkpoint retention. If a receipt
    * disappears the expected predecessor no longer matches, so never reapply. */
-  putSnapshotOnce<T>(user: string, doc: string, page: string, container: Uint8Array,
+  private publishOnce<T>(user: string, doc: string, page: string, container: Uint8Array,
     id: string, base: number, scope: { assetHash: string } | { opBase: number },
     liveAuthority: boolean, admit: (size: number) => T | null,
   ): { seq: number; merged: boolean; duplicate: boolean } | { rejected: T } | { refused: "uncommitted" | "unknown" | "asset" | "authority" | "text" } {

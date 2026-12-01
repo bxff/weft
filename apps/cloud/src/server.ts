@@ -1977,10 +1977,11 @@ export function startCloud(
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
           if (guarded) {
-            const scope = textPublication ? { opBase } : { assetHash: assetHash! };
-            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, scope,
-              expectedAuthority === snapshotAuthority,
-              (size) => storageGuard(user, size));
+            const liveAuthority = expectedAuthority === snapshotAuthority;
+            const admit = (size: number) => storageGuard(user, size);
+            const saved = textPublication
+              ? store.putRootTextOnce(user, doc, page, body.bytes, publication!, base, opBase, liveAuthority, admit)
+              : store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!, liveAuthority, admit);
             if ("rejected" in saved) {
               // This gate is only reachable after exact receipt lookup and
               // the same-authority, unpruned predecessor checks.
