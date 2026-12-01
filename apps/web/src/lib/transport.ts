@@ -18,6 +18,7 @@ export function transport(): HttpTransport {
             baseUrl: relay,
             documentListBaseUrl: !isSelfHosted() && window.location.origin === import.meta.env.PUBLIC_WEFT_PAGES_ORIGIN
                 ? window.location.origin : undefined,
+            scopeForBearer: libraryViewScope,
             getAuthToken: async () => {
                 if (connection().cloudUrl !== relay) throw new EngineFailure({ _tag: 'Unauthorized' })
                 const token = await getAuthToken()
