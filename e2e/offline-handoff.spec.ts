@@ -125,10 +125,10 @@ test('offline release handoff stages the next editor before retiring the visited
         next = true
         await update(page)
         await expect.poll(() => requestedNextEntry).toBe(1)
-        await page.waitForFunction(async () => {
+        await expect.poll(() => page.evaluate(async () => {
             const registration = await navigator.serviceWorker.getRegistration()
             return !registration?.installing && !registration?.waiting
-        })
+        })).toBe(true)
         expect(await cacheVersions(page)).toEqual([manifest.version])
 
         // The still-active first worker must serve current online environment,
@@ -152,7 +152,9 @@ test('offline release handoff stages the next editor before retiring the visited
         rejectEntry = false
         await context.setOffline(false)
         await update(oldOffline)
-        await oldOffline.waitForFunction(async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state === 'installed')
+        await expect.poll(() => oldOffline.evaluate(async () =>
+            (await navigator.serviceWorker.getRegistration())?.waiting?.state,
+        )).toBe('installed')
         expect(await cacheVersions(oldOffline)).toEqual([manifest.version, nextVersion])
         const stagedPaths = await oldOffline.evaluate(async () => {
             const name = (await caches.keys()).find(key => key.endsWith('-next'))!
