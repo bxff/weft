@@ -219,7 +219,8 @@ worker.addEventListener('fetch', (event) => {
         event.respondWith((async () => {
             try {
                 const response = await fetch(request)
-                if (response.status !== 404) return response
+                // A relay or proxy may still answer during a release outage.
+                if (response.status !== 404 && response.status < 500) return response
                 return (await cached(shell)) ?? response
             } catch {
                 return (await cached(shell)) ?? Response.error()

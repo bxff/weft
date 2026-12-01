@@ -38,6 +38,8 @@ test('offline release handoff stages the next editor before retiring the visited
     let requestedNextEntry = 0
     let rejectedRollbackEnvironment = 0
     let serving = true
+    let rejectNavigation = false
+    let rejectedNavigations = 0
     const server = createServer(async (request, response) => {
         // Chromium's page network emulation need not block a worker's
         // own network client. Cut the fixture's wire as well.
@@ -75,6 +77,11 @@ test('offline release handoff stages the next editor before retiring the visited
             if (path === shell) {
                 response.writeHead(308, { Location: cleanShell })
                 return response.end()
+            }
+            if (path === note && rejectNavigation) {
+                rejectedNavigations++
+                response.statusCode = 503
+                return response.end('deployment in progress')
             }
             if (path === note || path === cleanShell) {
                 return respond('text/html', builtShell.replaceAll(oldEntry, deployedEntry))
@@ -138,11 +145,19 @@ test('offline release handoff stages the next editor before retiring the visited
         await controller(page)
         await expect.poll(() => shapes(page)).toBeGreaterThan(0)
         const initialShapes = await shapes(page)
+
         await expect.poll(() => page.evaluate(async () => {
             const [name] = await caches.keys()
             return (await (await caches.open(name!)).keys()).length
         })).toBeGreaterThan(25)
         expect(await cacheVersions(page)).toEqual([manifest.version])
+        rejectNavigation = true
+        await page.reload()
+        expect(rejectedNavigations).toBeGreaterThan(0)
+        await expect(status(page)).toHaveText('synced')
+        await expect.poll(() => shapes(page)).toBe(initialShapes)
+        rejectNavigation = false
+
         const partialVersion = await page.evaluate(async environment => {
             const [current] = await caches.keys()
             const abandoned = current! + '-aborted'
