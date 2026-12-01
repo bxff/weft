@@ -291,7 +291,7 @@ test('the first upgraded Clerk load does not read a legacy cache without tenant 
         const mock = await clerkFixture(context, fixture)
         mock.setGates(undefined, docsGate.promise)
         await page.goto(fixture.origin + '/api/health')
-        await page.evaluate(({ relay, value, issuer, provider, doc, sheet }) => {
+        await page.evaluate(async ({ relay, value, issuer, provider, doc, sheet, thumbnail }) => {
             localStorage.setItem(`weft-clerk-active/${encodeURIComponent(relay)}/${encodeURIComponent(provider)}`,
                 JSON.stringify(['clerk', issuer, 'alpha']))
             sessionStorage.setItem('weft-clerk-token', JSON.stringify({ value, publishableKey: provider, relay }))
@@ -299,12 +299,30 @@ test('the first upgraded Clerk load does not read a legacy cache without tenant 
             localStorage.setItem('weft-docs-cache/' + oldScope, JSON.stringify([
                 { id: doc, name: 'Unattributed legacy title', parent: '', type: 'notebook', pages: [{ id: sheet }] },
             ]))
-        }, { relay: fixture.origin, value: fixture.alpha, issuer: fixture.issuer, provider: PROVIDER, doc: DOC, sheet: PAGE })
+            await new Promise<void>((resolve, reject) => {
+                const request = indexedDB.open('weft', 1)
+                request.onupgradeneeded = () => { request.result.createObjectStore('pages') }
+                request.onerror = () => reject(request.error)
+                request.onsuccess = () => {
+                    const db = request.result
+                    const tx = db.transaction('pages', 'readwrite')
+                    const state = tx.objectStore('pages')
+                    state.put(new Uint8Array([1]), `thumb/${oldScope}/${thumbnail}`)
+                    state.put(new TextEncoder().encode('{"etag":"old-unattributed-cover"}'),
+                        `thumbmeta/${oldScope}/${thumbnail}`)
+                    tx.onabort = () => { db.close(); reject(tx.error) }
+                    tx.oncomplete = () => { db.close(); resolve() }
+                }
+            })
+        }, { relay: fixture.origin, value: fixture.alpha, issuer: fixture.issuer, provider: PROVIDER,
+            doc: DOC, sheet: PAGE, thumbnail: THUMB })
         await page.goto(fixture.origin + '/library')
         await expect.poll(() => mock.counts().heldDocuments).toBeGreaterThan(0)
         await expect(page.getByText('Unattributed legacy title')).toHaveCount(0)
         await expect(page.getByText('Loading notebooks…')).toBeVisible()
+        const cover = page.waitForRequest(r => r.url().endsWith(THUMB))
         docsGate.resolve()
+        expect((await cover).headers()['if-none-match']).toBeUndefined()
         await expect(page.getByRole('link', { name: /Notebook alpha/ }).locator('img')).toBeVisible()
     } finally {
         docsGate.resolve()
@@ -334,7 +352,10 @@ test('an old in-flight first library request cannot clear or seed the next accou
         const beta = page.getByRole('link', { name: /Notebook beta/ })
         await expect(beta).toBeVisible()
         oldRequest.resolve()
-        expect((await oldCompleted).ok()).toBe(true)
+        const oldResponse = await oldCompleted
+        expect(oldResponse.ok()).toBe(true)
+        await oldResponse.finished()
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
         await expect(beta).toBeVisible()
         await expect(page.getByText('beta@example.invalid', { exact: true })).toBeVisible()
         await expect(page.getByRole('link', { name: /Notebook alpha/ })).toHaveCount(0)
@@ -404,6 +425,9 @@ test('password self-host reload keeps its warm cover without waiting for the rel
         await page.reload()
         await refusal
         await expect(page.getByText('Sign in to see your notebooks')).toBeVisible()
+        await expect(page.getByRole('button', { name: /Go to sign in/ })).toBeVisible()
+        await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0)
+        await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'unrelated' })))
         await expect(page.getByRole('button', { name: /Go to sign in/ })).toBeVisible()
         await expect(cover).toHaveCount(0)
         expect(await page.evaluate(() => Object.keys(localStorage).some(k => k.startsWith('weft-docs-cache/')))).toBe(false)
