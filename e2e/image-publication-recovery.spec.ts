@@ -2,7 +2,7 @@ import { cp, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test'
-import { Pen, PenColor, RmDocument, crdtId } from '../packages/rm-format/src'
+import { Pen, PenColor, RmDocument, crdtId, linearizeRootText } from '../packages/rm-format/src'
 import { encodeOp, lineBlockToAddOp, type Op } from '../packages/sync-engine/src/ops'
 import { inkRm } from './device-blob'
 import { startTestRelay } from './test-relay'
@@ -63,6 +63,53 @@ const ready = async (page: Page, url: string) => {
     await page.goto(url)
     await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 15_000 })
 }
+
+test('a guarded general save fences photo publication on the same page', async ({ context, page }) => {
+    test.skip(process.env.PUBLIC_GUARDED_SAVES !== '1', 'Requires the guarded build')
+    const server = await startTestRelay({ WEFT_ENABLE_GUARDED_SAVES: '1' }, { staticDir: 'apps/web/build' })
+    try {
+        const n = await notebook(context, server.origin)
+        let allowGeneral = false
+        const groups: Array<{ kind: 'general' | 'photo'; id: string | undefined }> = []
+        const requests: string[] = []
+        await page.route(`${n.api}/snapshot-batch`, async route => {
+            const id = route.request().headers()['x-snapshot-publication-id']
+            groups.push({ kind: 'general', id })
+            if (!allowGeneral) return route.fulfill({ status: 503 })
+            return route.continue()
+        })
+        page.on('request', request => {
+            if (!request.url().startsWith(n.api)) return
+            if (request.method() === 'PUT') requests.push(request.url())
+            if (request.url().endsWith('/snapshot-once')) {
+                groups.push({ kind: 'photo', id: request.headers()['x-weft-publication-id'] })
+            }
+        })
+        await ready(page, n.here)
+        const line = 'General draft before photo'
+        await page.evaluate(async text => {
+            const c = (window as any).__weftController
+            await c.editRootText({ create: {}, inserts: [{ afterKey: null, text }] })
+        }, line)
+        await expect.poll(() => groups.length).toBeGreaterThan(0)
+        await drop(page)
+        await expect.poll(() => page.evaluate(() => (window as any).__weftController.session.pendingCount)).toBe(2)
+        expect(requests).toEqual([])
+        expect(await n.read()).toEqual({ images: 0, lines: 0 })
+        allowGeneral = true
+        await expect.poll(n.read).toEqual({ images: 1, lines: 0 })
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        expect(groups.at(0)?.id).toBeTruthy()
+        expect(groups.at(-1)?.kind).toBe('photo')
+        for (const request of groups.slice(0, -1)) expect(request).toEqual(groups[0])
+        expect(groups.at(-1)?.id).toBeTruthy()
+        expect(groups.at(-1)?.id).not.toBe(groups[0]?.id)
+        const written = await context.request.get(`${n.api}/rm`, { headers: auth })
+        const native = RmDocument.parse(new Uint8Array(await written.body()))
+        const root = native.tree().rootText
+        expect(root && linearizeRootText(root).flatMap(p => p.spans.map(s => s.text)).join('')).toBe(line)
+    } finally { await server.stopAndWait() }
+})
 
 test('a live browser keeps a delayed stroke erased and a subsequent photo still syncs', async ({ context, page }) => {
     const server = await startTestRelay({}, { staticDir: 'apps/web/build' })

@@ -3,6 +3,8 @@
  * Reconnecting WebSocket with backoff; typed EngineFailure errors.
  */
 
+import { decodePublicationBytes, type BrowserPublication, type BrowserReceipt } from './browser-publication'
+import { SNAPSHOT_BATCH_CONTENT_TYPE } from './snapshot'
 import { EngineFailure, type OverlayDocument } from './types'
 import { ImagePublicationRefused, isImagePublicationAuthority } from './image-publication'
 import type { DocumentInfo, ObserveOperationAuthority, ObservePageAuthority, OpRecord, PageEvent, PutResult, ImageSnapshotIdentity, Transport } from './transport'
@@ -350,21 +352,22 @@ export class HttpTransport implements Transport {
         sinceSeq: number,
         snapshotSeq?: number,
         observeAuthority?: ObserveOperationAuthority,
+        expectedAuthority?: string,
     ): Promise<OpRecord[]> {
         const records: OpRecord[] = []
         let cursor = sinceSeq
         let head: number | undefined
         let unstamped = false
-        // Each page of the bounded range must come from the same authority.
         let authority: string | null | undefined
         let sawAuthority = false
         let completeHead = true
         let scope: string | null | undefined
         for (;;) {
-            const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`,
-                {}, this.base, undefined, observeAuthority ? (actual) => {
+            const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`, {}, this.base, undefined,
+                observeAuthority ? (actual) => {
                     scope = scope === undefined || scope === actual ? actual : null
                 } : undefined)
+            const replyAuthority = r.headers.get('x-weft-snapshot-authority') || null
             if (r.status === 410) {
                 // The session must re-bootstrap if retention removed an unread slice.
                 const body = (await r.json().catch(() => ({}))) as { floorSeq?: number }
@@ -374,15 +377,18 @@ export class HttpTransport implements Transport {
                 })
             }
             if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET ops ${r.status}` })
-            if (observeAuthority) {
-                const replyAuthority = r.headers.get('x-weft-snapshot-authority')
-                sawAuthority ||= replyAuthority !== null
-                authority = authority === undefined || authority === replyAuthority ? replyAuthority : null
+            if (expectedAuthority !== undefined && replyAuthority !== expectedAuthority) {
+                throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Relay authority changed while reading operations' })
             }
+            sawAuthority ||= replyAuthority !== null
+            if (observeAuthority) authority = authority === undefined || authority === replyAuthority ? replyAuthority : null
             const body = (await r.json()) as {
                 head?: number
                 snapshotSeq?: number
                 ops: { seq: number; op: string; author: string | null; ts: number }[]
+            }
+            if (expectedAuthority !== undefined && (body.snapshotSeq === undefined || body.head === undefined)) {
+                throw invalidReply('GET ops for receipt')
             }
             if (body.snapshotSeq === undefined) unstamped = true
             else if (!Number.isSafeInteger(body.snapshotSeq) || body.snapshotSeq < 0) {
@@ -443,9 +449,10 @@ export class HttpTransport implements Transport {
                 : {},
             this.base, undefined, observeAuthority ? (actual) => { scope = actual } : undefined,
         )
-        if (r.ok || r.status === 304) {
-            observeAuthority?.(r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined)
-        }
+        if (r.ok || r.status === 304) observeAuthority?.(
+            r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined,
+            r.headers.get('x-weft-guarded-save') === '1',
+        )
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET snapshot ${r.status}` })
@@ -463,6 +470,72 @@ export class HttpTransport implements Transport {
         const opSeq = cursor('x-snapshot-op-seq', 0)
         const revert = r.headers.get('x-snapshot-revert') === '1'
         return { seq, opSeq, revert, complete, bytes: new Uint8Array(await r.arrayBuffer()) }
+    }
+
+    readonly usesRelayIncarnation = true
+
+    async publishBrowserSave(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt> {
+        if (!save.relayEpoch) {
+            throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Saved publication has no relay generation' })
+        }
+        const isSnapshot = save.kind === 'snapshot'
+        const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/${isSnapshot ? 'snapshot-batch' : 'ops-batch'}`, {
+            method: 'POST',
+            headers: isSnapshot ? {
+                'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
+                'x-snapshot-publication-id': save.id,
+                'x-weft-save-epoch': save.relayEpoch,
+                'x-snapshot-base-seq': String(save.baseSeq),
+            } : {
+                'content-type': 'application/json',
+                'x-op-batch-id': save.id,
+                'x-weft-save-epoch': save.relayEpoch,
+            },
+            body: isSnapshot ? decodePublicationBytes(save.payload) as BodyInit : save.payload,
+        })
+        const operation = isSnapshot ? 'POST snapshot batch' : 'POST op batch'
+        const receiptId = r.headers.get(isSnapshot ? 'x-snapshot-publication-id' : 'x-op-batch-id')
+        const authority = r.headers.get('x-weft-snapshot-authority')
+        // A generic failure or unrelated response never proves this draft
+        // committed or that its exact bytes may safely be discarded.
+        if (r.status === 404) {
+            throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay does not confirm guarded saves' })
+        }
+        if (r.status === 409) {
+            const matches = receiptId === save.id && authority === save.relayEpoch
+            const reply = await readReplyObject(r, operation).catch(error => {
+                if (matches) throw error
+                return null
+            })
+            if (reply?.reason === 'save-epoch') {
+                throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay save generation changed' })
+            }
+            if (matches && reply?.reason === 'snapshot-base' && isSequence(reply.currentSeq, save.baseSeq + 1)) {
+                return { kind: 'stale', currentSeq: reply.currentSeq }
+            }
+        }
+        expectOkReply(r, operation)
+        if (receiptId !== save.id || !authority || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(authority)) {
+            throw invalidReply(operation)
+        }
+        const receipt = await readReplyObject(r, operation)
+        if (isSnapshot) {
+            const { seq, merged } = receipt
+            if (!isSequence(seq, save.baseSeq + 1) || typeof merged !== 'boolean') throw invalidReply(operation)
+            return { kind: 'snapshot', seq, authority }
+        }
+        const { firstSeq, lastSeq } = receipt
+        // The local action count may differ from the encoded op count. Only
+        // the immutable wire batch can tell us what the receipt must cover.
+        let ops: unknown
+        try {
+            ops = (JSON.parse(save.payload) as { batch?: { ops?: unknown } } | null)?.batch?.ops
+        } catch {
+            throw invalidReply(operation)
+        }
+        if (!Array.isArray(ops) || !ops.length || !isSequence(firstSeq, 1) || !isSequence(lastSeq, 1) ||
+            lastSeq - firstSeq !== ops.length - 1) throw invalidReply(operation)
+        return { kind: 'ops', lastSeq, authority }
     }
 
     async putSnapshot(

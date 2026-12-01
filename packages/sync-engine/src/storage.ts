@@ -4,7 +4,26 @@
  */
 
 export type StorageEntry = readonly [key: string, value: Uint8Array]
-type StoragePair = [Uint8Array | null, Uint8Array | null]
+export type StoragePair = readonly [Uint8Array | null, Uint8Array | null]
+
+type SaveCommit = {
+    expected: StoragePair
+    checkpoint: readonly [StorageEntry, StorageEntry]
+    queue?: { key: string; bytes: Uint8Array | null }
+    mayWrite: () => boolean
+}
+type SaveResult = 'committed' | 'conflict' | 'inactive'
+
+export function sameBytes(a: Uint8Array | null, b: Uint8Array | null): boolean {
+    return a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]))
+}
+
+function validateSave({ checkpoint, queue }: SaveCommit): void {
+    const keys = [...checkpoint.map(([key]) => key), ...(queue ? [queue.key] : [])]
+    if (checkpoint.length !== 2 || !keys.every(Boolean) || new Set(keys).size !== keys.length) {
+        throw new Error('Invalid atomic save checkpoint')
+    }
+}
 
 export interface KeyValueStorage {
     get(key: string): Promise<Uint8Array | null>
@@ -13,9 +32,13 @@ export interface KeyValueStorage {
     getPair(first: string, second: string): Promise<StoragePair>
     /** Check ownership when starting the atomic write, after any storage wait. */
     setPair(first: StorageEntry, second: StorageEntry, mayWrite?: () => boolean): Promise<void>
+    /** Atomically retire a confirmed request and save its authoritative checkpoint. */
+    commitSave?(commit: SaveCommit): Promise<SaveResult>
     setStrict?(key: string, value: Uint8Array): Promise<void>
     setPairStrict?(first: StorageEntry, second: StorageEntry): Promise<void>
     delete(key: string, ...others: string[]): Promise<void>
+    /** Delete a cache pair only after inspecting it and its pending keys atomically. */
+    discardReplica?(pagePrefix: string, mayDiscard: (pair: StoragePair) => boolean): Promise<boolean>
     keys(prefix: string): Promise<string[]>
     /** Commit both changes together. Required for orphan queue adoption. */
     setAndDelete?(key: string, value: Uint8Array, deleteKey: string): Promise<void>
@@ -40,6 +63,30 @@ export class MemoryStorage implements KeyValueStorage {
         const secondValue = second[1].slice()
         this.map.set(first[0], firstValue)
         this.map.set(second[0], secondValue)
+    }
+    async commitSave(commit: SaveCommit): Promise<SaveResult> {
+        validateSave(commit)
+        const { checkpoint, expected, queue, mayWrite } = commit
+        if (!mayWrite()) return 'inactive'
+        if (!checkpoint.every(([key], i) => sameBytes(this.map.get(key) ?? null, expected[i]!))) {
+            return 'conflict'
+        }
+        const copies = checkpoint.map(([key, value]) => [key, value.slice()] as const)
+        const next = queue?.bytes?.slice()
+        for (const [key, bytes] of copies) this.map.set(key, bytes)
+        if (queue) {
+            if (next) this.map.set(queue.key, next)
+            else this.map.delete(queue.key)
+        }
+        return 'committed'
+    }
+    async discardReplica(pagePrefix: string, mayDiscard: (pair: StoragePair) => boolean): Promise<boolean> {
+        const base = pagePrefix + 'base', state = pagePrefix + 'state'
+        if ([...this.map.keys()].some(key => key.startsWith(pagePrefix + 'pending/'))) return false
+        if (!mayDiscard([this.map.get(base)?.slice() ?? null, this.map.get(state)?.slice() ?? null])) return false
+        this.map.delete(base)
+        this.map.delete(state)
+        return true
     }
     async delete(key: string, ...others: string[]): Promise<void> {
         this.map.delete(key)
@@ -70,9 +117,9 @@ function storageValue(bytes: Uint8Array): Uint8Array {
 export class IdbStorage implements KeyValueStorage {
     private db: Promise<IDBDatabase>
 
-    constructor() {
+    constructor(databaseName = DB_NAME) {
         this.db = new Promise((resolve, reject) => {
-            const req = indexedDB.open(DB_NAME, 1)
+            const req = indexedDB.open(databaseName, 1)
             req.onupgradeneeded = () => req.result.createObjectStore(STORE)
             req.onsuccess = () => resolve(req.result)
             req.onerror = () => reject(req.error)
@@ -81,7 +128,7 @@ export class IdbStorage implements KeyValueStorage {
 
     private async transaction<T>(
         mode: IDBTransactionMode,
-        run: (store: IDBObjectStore) => () => T,
+        run: (store: IDBObjectStore, abortWith: (error: unknown) => void) => () => T,
         strict = false,
     ): Promise<T> {
         const db = await this.db
@@ -94,13 +141,14 @@ export class IdbStorage implements KeyValueStorage {
             }
             transaction.onabort = () => reject(transaction.error ?? new DOMException('Storage transaction aborted', 'AbortError'))
             let readResult: () => T
-            try {
-                readResult = run(transaction.objectStore(STORE))
-            } catch (error) {
-                // A failed request can already have aborted the transaction
-                // before a subsequent request throws. Preserve that first cause.
+            const abortWith = (error: unknown) => {
                 reject(transaction.error ?? error)
-                try { transaction.abort() } catch {}
+                try { transaction.abort() } catch { /* already inactive */ }
+            }
+            try {
+                readResult = run(transaction.objectStore(STORE), abortWith)
+            } catch (error) {
+                abortWith(error)
                 return
             }
             // Request success can still be followed by a transaction abort.
@@ -140,6 +188,50 @@ export class IdbStorage implements KeyValueStorage {
                 store.put(storageValue(second[1]), second[0])
             }
             return () => {}
+        })
+    }
+    async commitSave(commit: SaveCommit): Promise<SaveResult> {
+        validateSave(commit)
+        return this.transaction('readwrite', (store, abortWith) => {
+            const { checkpoint, expected, queue, mayWrite } = commit
+            let result: SaveResult = 'inactive'
+            const reads = checkpoint.map(([key]) => store.get(key))
+            reads[1]!.onsuccess = () => {
+                try {
+                    if (!mayWrite()) return
+                    if (!reads.every((read, i) => {
+                        const bytes = this.readBytes(read.result)
+                        return (read.result === undefined || bytes !== null) && sameBytes(bytes, expected[i]!)
+                    })) {
+                        result = 'conflict'
+                        return
+                    }
+                    for (const [key, value] of checkpoint) store.put(storageValue(value), key)
+                    if (queue) {
+                        if (queue.bytes) store.put(storageValue(queue.bytes), queue.key)
+                        else store.delete(queue.key)
+                    }
+                    result = 'committed'
+                } catch (error) { abortWith(error) }
+            }
+            return () => result
+        })
+    }
+    async discardReplica(pagePrefix: string, mayDiscard: (pair: StoragePair) => boolean): Promise<boolean> {
+        return this.transaction('readwrite', (store, abortWith) => {
+            const base = store.get(pagePrefix + 'base'), state = store.get(pagePrefix + 'state')
+            // Every key starting with pending/ sorts before pending0.
+            const pending = store.count(IDBKeyRange.bound(pagePrefix + 'pending/', pagePrefix + 'pending0', false, true))
+            let removed = false
+            pending.onsuccess = () => {
+                try {
+                    if (pending.result || !mayDiscard([this.readBytes(base.result), this.readBytes(state.result)])) return
+                    store.delete(pagePrefix + 'base')
+                    store.delete(pagePrefix + 'state')
+                    removed = true
+                } catch (error) { abortWith(error) }
+            }
+            return () => removed
         })
     }
     async setStrict(key: string, value: Uint8Array): Promise<void> {
