@@ -8,14 +8,13 @@
 
 import { announceDockOpen, onOtherDockOpen } from './dock'
 import { useCallback, useEffect, useState } from 'react'
-import { apiBase, clerkPublishableKey } from '../settings'
-import { authHeaders } from '../authedAsset'
+import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
 import { getAuthToken, hostedAccountRequest, localPreferenceOwner, selfHostJwt } from '../auth'
 import { ago, authorLabel, groupTimeline, type HistoryPoint, type TimelineRow } from './history-timeline'
 import { panelRow, rowAction, rowMeta } from './panel-styles'
 
-type HistoryScope = { relay: string; provider: string; owner: string }
-const scopeChanged = 'The account or relay changed. Reopen history before clearing it.'
+type HistoryScope = { relay: string; provider: string; owner: string; revoked?: true }
+const scopeChanged = 'The account or relay changed. Reopen history before trying again.'
 
 function historyScope(): HistoryScope | null {
     const relay = apiBase()
@@ -24,8 +23,8 @@ function historyScope(): HistoryScope | null {
     return owner ? { relay, provider, owner } : null
 }
 
-function stillSelected({ relay, provider, owner }: HistoryScope): boolean {
-    return apiBase() === relay && clerkPublishableKey() === provider && localPreferenceOwner() === owner
+function stillSelected({ relay, provider, owner, revoked }: HistoryScope): boolean {
+    return !revoked && apiBase() === relay && clerkPublishableKey() === provider && localPreferenceOwner() === owner
 }
 
 async function scopedHistoryHeaders(scope: HistoryScope): Promise<Record<string, string>> {
@@ -59,6 +58,32 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
     const [error, setError] = useState<string | null>(null)
     const [loadedScope, setLoadedScope] = useState<HistoryScope | null>(null)
     const [confirmClear, setConfirmClear] = useState<HistoryScope | null>(null)
+    const [clearResult, setClearResult] = useState<string | null>(null)
+
+    const reportError = useCallback((e: unknown) => {
+        if (e instanceof Error && e.message === scopeChanged) {
+            setLoadedScope(null)
+            setConfirmClear(null)
+            setRows([])
+            setClearResult(null)
+        }
+        setError(e instanceof Error ? e.message : String(e))
+    }, [])
+
+    useEffect(() => {
+        if (!loadedScope) return
+        const listener = new AbortController()
+        const check = () => {
+            if (!stillSelected(loadedScope)) {
+                // A detected switch also invalidates actions still awaiting a token.
+                loadedScope.revoked = true
+                reportError(new Error(scopeChanged))
+            }
+        }
+        watchRelayChange(check, listener.signal)
+        window.addEventListener('storage', check, { signal: listener.signal })
+        return () => listener.abort()
+    }, [loadedScope, reportError])
 
     const load = useCallback(async (expected?: HistoryScope) => {
         setError(null)
@@ -93,53 +118,56 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                 body.points.reduce((m, p) => Math.max(m, p.snapSeq ?? 0), 0),
             )
         } catch (e) {
-            setError(String(e))
+            reportError(e)
         }
-    }, [docId, pageId])
+    }, [docId, pageId, reportError])
 
     useEffect(() => {
         if (open) void load()
     }, [open, load])
 
+    const postHistory = useCallback(async (
+        scope: HistoryScope, action: 'revert' | 'clear-history',
+        target?: { toSeq: number } | { toSnapshot: number },
+    ) => {
+        const headers = await scopedHistoryHeaders(scope)
+        if (!stillSelected(scope)) throw new Error(scopeChanged)
+        if (target) headers['content-type'] = 'application/json'
+        const r = await fetch(
+            `${scope.relay}/api/documents/${docId}/pages/${pageId}/${action}`,
+            { method: 'POST', headers, redirect: 'error', body: target && JSON.stringify(target) },
+        )
+        if (!stillSelected(scope)) throw new Error(scopeChanged)
+        if (!r.ok) throw new Error(`${action} ${r.status}`)
+        return r
+    }, [docId, pageId])
+
     const restore = useCallback(
         async (target: { toSeq: number } | { toSnapshot: number }, key: string) => {
+            if (!loadedScope) return
             setBusy(key)
             setError(null)
+            setClearResult(null)
             try {
-                const r = await fetch(
-                    `${apiBase()}/api/documents/${docId}/pages/${pageId}/revert`,
-                    {
-                        method: 'POST',
-                        headers: { ...(await authHeaders()), 'content-type': 'application/json' },
-                        body: JSON.stringify(target),
-                    },
-                )
-                if (!r.ok) throw new Error(`revert ${r.status}`)
-                await load()
+                await postHistory(loadedScope, 'revert', target)
+                await load(loadedScope)
             } catch (e) {
-                setError(String(e))
+                reportError(e)
             } finally {
                 setBusy(null)
             }
         },
-        [docId, pageId, load],
+        [loadedScope, load, postHistory, reportError],
     )
 
     // Clear older history without touching the current page. Some checkpoints
     // stay available to offline tablets. Anything removed cannot be restored.
-    const [clearResult, setClearResult] = useState<string | null>(null)
     const clearHistory = useCallback(async (scope: HistoryScope) => {
         setBusy('clear-history')
         setError(null)
         setClearResult(null)
         try {
-            const headers = await scopedHistoryHeaders(scope)
-            if (!stillSelected(scope)) throw new Error(scopeChanged)
-            const r = await fetch(
-                `${scope.relay}/api/documents/${docId}/pages/${pageId}/clear-history`,
-                { method: 'POST', headers, redirect: 'error' },
-            )
-            if (!r.ok) throw new Error(`clear ${r.status}`)
+            const r = await postHistory(scope, 'clear-history')
             const result = (await r.json()) as {
                 opsDeleted: number
                 snapshotsDeleted: number
@@ -153,12 +181,11 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
             )
             await load(scope)
         } catch (e) {
-            if (e instanceof Error && e.message === scopeChanged) setLoadedScope(null)
-            setError(String(e))
+            reportError(e)
         } finally {
             setBusy(null)
         }
-    }, [docId, pageId, load])
+    }, [load, postHistory, reportError])
 
     const badge: React.CSSProperties = {
         cursor: 'pointer',
@@ -248,7 +275,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                                 data-restore={
                                     row.snapSeq !== undefined ? `snap-${row.snapSeq}` : `${row.seq}`
                                 }
-                                disabled={busy !== null}
+                                disabled={busy !== null || loadedScope === null}
                                 onClick={() =>
                                     void restore(
                                         row.snapSeq !== undefined
@@ -279,8 +306,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                                     } else if (loadedScope && stillSelected(loadedScope)) {
                                         setConfirmClear(loadedScope)
                                     } else {
-                                        setLoadedScope(null)
-                                        setError(scopeChanged)
+                                        reportError(new Error(scopeChanged))
                                     }
                                 }}
                                 style={{

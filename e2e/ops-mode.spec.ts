@@ -9,7 +9,7 @@
  * page's log and sharing one would cross streams between tests.
  */
 
-import { test, expect, type Page, type BrowserContext } from "@playwright/test";
+import { test, expect, type Page, type BrowserContext, type Locator } from "@playwright/test";
 import { useCloudMode, CLOUD_ORIGIN, E2E_USER } from "./cloud-mode";
 import {
   deviceToken,
@@ -36,6 +36,19 @@ async function waitForSynced(page: Page): Promise<void> {
   await expect(page.getByTestId("sync-status")).toHaveText("synced", {
     timeout: 30_000,
   });
+}
+
+async function clickAfterSelectionChange(button: Locator, change: "account" | "relay") {
+  // A selection changed inside this document does not fire its own storage
+  // event; the panel must check separately before sending a mutation.
+  await button.evaluate((element, target) => {
+    const key = target === "account" ? "weft-dev-user" : "weft-server-url";
+    const old = localStorage.getItem(key)!;
+    const next = target === "account" ? "second-history-account" : location.origin + "/another-relay";
+    localStorage.setItem(key, next);
+    element.click();
+    localStorage.setItem(key, old);
+  }, change);
 }
 
 async function opsCount(page: Page, pageId: string): Promise<number> {
@@ -647,7 +660,22 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   await expect(result).toHaveText("No history was removed.");
   await expect(restoreButtons).toHaveCount(rowCount - 1);
 
-  // restore the oldest push (last row): back to one stroke's shapes
+  // An older restore handle belongs to the account which loaded the timeline.
+  let reverts = 0;
+  const revertPath = `**/pages/${TABLET_PAGE}/revert`;
+  await page.route(revertPath, route => {
+    reverts++;
+    return route.abort();
+  });
+  await clickAfterSelectionChange(restoreButtons.last(), "account");
+  await expect(historyPanel).toContainText("The account or relay changed. Reopen history before trying again.");
+  await expect(historyPanel.getByTestId("history-row")).toHaveCount(0);
+  expect(reverts).toBe(0);
+  await page.unroute(revertPath);
+  await page.getByTestId("history-toggle").click();
+  await page.getByTestId("history-toggle").click();
+
+  // A fresh timeline can still restore the oldest push (one stroke).
   await restoreButtons.last().click();
   await expect
     .poll(async () => page.locator(".tl-shape").count(), { timeout: 30_000 })
@@ -677,19 +705,9 @@ for (const change of ["account", "relay"] as const) {
       return route.abort();
     });
 
-    // A selection changed inside this document does not fire its own storage
-    // event; the panel must check separately before sending a delete.
-    await button.evaluate((element, target) => {
-      const key = target === "account" ? "weft-dev-user" : "weft-server-url";
-      const old = localStorage.getItem(key)!;
-      const next = target === "account" ? "second-history-account" : location.origin + "/another-relay";
-      localStorage.setItem(key, next);
-      element.click();
-      localStorage.setItem(key, old);
-    }, change);
-    await expect(panel).toContainText("The account or relay changed. Reopen history before clearing it.");
-    await expect(button).toHaveText("clear history…");
-    await expect(button).toBeDisabled();
+    await clickAfterSelectionChange(button, change);
+    await expect(panel).toContainText("The account or relay changed. Reopen history before trying again.");
+    await expect(panel.getByTestId("history-row")).toHaveCount(0);
     expect(clearPosts).toBe(0);
 
     // Reselecting the original connection does not turn the failed click
