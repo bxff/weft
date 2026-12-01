@@ -62,7 +62,12 @@
                 }
             }
             if (!r.ok) throw new Error(`Server error minting token (${r.status}).`)
-            token = ((await r.json()) as { token: string }).token
+            const reply = (await r.json().catch(() => null)) as { token?: unknown } | null
+            const received = reply?.token
+            if (typeof received !== 'string' || !/^chd_[0-9a-f]{32}$/.test(received)) {
+                throw new Error('Weft did not return a valid tablet token. Try again.')
+            }
+            token = received
         } catch (e) {
             mintError = String(e instanceof Error ? e.message : e)
         } finally {
