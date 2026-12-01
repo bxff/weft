@@ -34,6 +34,7 @@ import {
     RectangleToolbarItem,
     RhombusToolbarItem,
     SelectToolbarItem,
+    renderHtmlFromRichText,
     StarToolbarItem,
     TextToolbarItem,
     Tldraw,
@@ -51,9 +52,10 @@ import {
 
 function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
     const win = window as typeof window & {
-        __weftController?: { editRootText(e: object): Promise<void> }
+        __weftController?: StudioController
     }
     const api = win.__weftController
+    if (api && !api.canEditDeviceText) return
     const begin = () => {
         if (selectTool) editor.setCurrentTool('select')
         editor.setEditingShape('shape:device-text' as never)
@@ -104,7 +106,7 @@ const uiOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { StudioController, type PageGeometry, type PageMeta } from './controller'
+import { StudioController, type DeviceTextConflict, type PageGeometry, type PageMeta } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
@@ -815,6 +817,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     const [syncOpen, setSyncOpen] = useState(false)
     useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
     const [fatal, setFatal] = useState<string | null>(null)
+    const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
+    const [draftCopied, setDraftCopied] = useState(false)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
     const [meta, setMeta] = useState<PageMeta | null>(null)
@@ -833,6 +837,14 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 authorUuid: authorUuid(),
                 fontUrl: '/fonts/ShantellSans.ttf',
                 onPageAvailable: () => setAvailableController(controller),
+                onDeviceTextConflict: (draft) => {
+                    setTextConflict(draft === null ? null : { controller, draft })
+                    setDraftCopied(false)
+                    if (draft !== null) {
+                        announceDockOpen('sync')
+                        setSyncOpen(false)
+                    }
+                },
                 onStatus: (s) => {
                     const detail = (s as { detail?: string }).detail
                     const ops = (s as { ops?: number }).ops ?? 0
@@ -856,6 +868,23 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     )
 
     const pageUnavailable = availableController !== controller
+    const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null
+    async function copyConflictDraft() {
+        if (!conflictDraft || !navigator.clipboard) return
+        try {
+            if (editor && typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+                await navigator.clipboard.write([new ClipboardItem({
+                    'text/html': new Blob([renderHtmlFromRichText(editor, conflictDraft.richText)], { type: 'text/html' }),
+                    'text/plain': new Blob([conflictDraft.text], { type: 'text/plain' }),
+                })])
+            } else {
+                await navigator.clipboard.writeText(conflictDraft.text)
+            }
+            setDraftCopied(true)
+        } catch {
+            // The read-only draft can still be selected and copied manually.
+        }
+    }
 
     // Session lifecycle, re-run whenever the controller changes (i.e. a
     // page/doc switch) against the SAME persistent editor. The previous
@@ -869,7 +898,10 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
         const live = window as unknown as { __weftEditor?: Editor; __weftController?: StudioController }
         live.__weftEditor = editor
         live.__weftController = controller
-        setDeviceTextCommit(editor, (richText) => void controller.commitDeviceText(richText).catch(() => {}))
+        setDeviceTextCommit(editor, {
+            canEdit: () => controller.canEditDeviceText,
+            commit: (richText) => void controller.commitDeviceText(richText).catch(() => {}),
+        })
         // clear the prior page off the shared editor (no old listener records
         // these deletes: the previous controller was disposed in cleanup first).
         // history:'ignore' so the wipe is never undoable.
@@ -1103,6 +1135,28 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
             {/* the weft dock: every editor overlay control in ONE cluster
                 (desktop bottom-right, phones top-right — see .wf-dock) */}
             <div className="wf-dock" inert={pageUnavailable}>
+            {conflictDraft && (
+                <div data-testid="device-text-conflict" className="wf-panel">
+                    <div role="alert" className="wf-panel-head">Device text changed</div>
+                    <div className="wf-panel-body" style={panelProse}>
+                        <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
+                        <textarea
+                            aria-label="Your unsaved device text"
+                            readOnly
+                            value={conflictDraft.text}
+                            onFocus={(event) => event.currentTarget.select()}
+                        />
+                        <div>
+                            <button type="button" onClick={() => void copyConflictDraft()}>
+                                {draftCopied ? 'Copied' : 'Copy draft'}
+                            </button>{' '}
+                            <button type="button" onClick={() => controller.useCurrentDeviceText()}>
+                                Discard my draft
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
             <LayersPanel controller={controller} />
             <HistoryPanel docId={docId} pageId={pageId} />
             {meta && (
@@ -1121,7 +1175,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
             <button
                 data-testid="sync-status"
                 className="wf-dock-item"
-                data-active={syncOpen}
+                data-active={syncOpen || !!conflictDraft}
+                disabled={!!conflictDraft}
                 style={{ cursor: 'pointer' }}
                 onClick={() =>
                     setSyncOpen((v) => {
@@ -1136,14 +1191,16 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                         height: 6,
                         borderRadius: 999,
                         background:
-                            status === 'synced'
+                            conflictDraft
+                                ? 'var(--yellow)'
+                                : status === 'synced'
                                 ? 'var(--blue)'
                                 : status.startsWith('offline')
                                   ? 'var(--gray-5)'
                                   : 'var(--gray-7)',
                     }}
                 />
-                {status}
+                {conflictDraft ? 'text needs review' : status}
             </button>
             {tabletStale !== '' && (
                 <span
@@ -1155,7 +1212,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                     {tabletStale}
                 </span>
             )}
-            {syncOpen && (
+            {syncOpen && !conflictDraft && (
                 <div data-testid="sync-panel" className="wf-panel">
                     <div className="wf-panel-head">sync</div>
                     <div className="wf-panel-body" style={panelProse}>

@@ -628,6 +628,86 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   await ctx.close();
 });
 
+test("DEVICE TEXT: preserve the draft when another tab changes the column during editing", async ({
+  page,
+  browser,
+}) => {
+  const textPage = "a0b1c2d3-0000-4000-a000-00000000ab22";
+  const url = `/app/${NOTEBOOK}/${textPage}`;
+  const column = '.tl-shape[data-shape-type="device-text"]';
+  const editRootText = (p: Page, edit: object) =>
+    p.evaluate((change) => (
+      window as unknown as {
+        __weftController: { editRootText(e: object): Promise<void> };
+      }
+    ).__weftController.editRootText(change), edit);
+  const focusDraft = (p: Page) => p.evaluate(() => {
+    (window as unknown as {
+      __weftEditor: { setEditingShape(id: string): void };
+    }).__weftEditor.setEditingShape("shape:device-text");
+  });
+
+  await page.goto(url);
+  await waitForSynced(page);
+  await editRootText(page, { create: {}, inserts: [{ afterKey: null, text: "Original" }] });
+  await expect(page.locator(column)).toContainText("Original");
+  await waitForSynced(page);
+  const peer = await freshOpsClient(browser);
+  const clean = await freshOpsClient(browser);
+  try {
+    const b = await peer.newPage();
+    await b.goto(url);
+    await expect(b.locator(column)).toContainText("Original");
+    const draft = page.locator(`${column} .ProseMirror`);
+    await focusDraft(page);
+    await draft.press("End");
+    await page.keyboard.type(" draft");
+    await expect(draft).toHaveText("Original draft");
+
+    await editRootText(b, { inserts: [{ afterKey: null, text: "Peer " }] });
+    await waitForSynced(b);
+    // Wait until the native CRDT has the peer edit; TipTap must still show
+    // exactly what was under the user's caret.
+    await expect.poll(() => page.evaluate(() => (
+      window as unknown as {
+        __weftController: { rootTextPositions(): unknown[] };
+      }
+    ).__weftController.rootTextPositions().length)).toBe("Peer Original".length);
+    await expect(draft).toHaveText("Original draft");
+    await page.keyboard.press("Escape");
+    const conflict = page.getByTestId("device-text-conflict");
+    await expect(conflict).toBeVisible();
+    await expect(page.getByTestId("sync-status")).toHaveText("text needs review");
+    await expect(conflict.getByRole("textbox")).toHaveValue("Original draft");
+    await expect(page.locator(column)).toContainText("Peer Original");
+
+    const c = await clean.newPage();
+    await c.goto(url);
+    await expect(c.locator(column)).toContainText("Peer Original");
+    await expect(c.locator(column)).not.toContainText("draft");
+
+    await conflict.getByRole("button", { name: "Discard my draft" }).click();
+    await expect(conflict).toHaveCount(0);
+    await focusDraft(page);
+    await expect(draft).toHaveText("Peer Original");
+
+    // An unchanged draft is not a conflict, even when a peer edits again.
+    await editRootText(b, { inserts: [{ afterKey: null, text: "Another " }] });
+    await waitForSynced(b);
+    await expect.poll(() => page.evaluate(() => (
+      window as unknown as {
+        __weftController: { rootTextPositions(): unknown[] };
+      }
+    ).__weftController.rootTextPositions().length)).toBe("Another Peer Original".length);
+    await page.keyboard.press("Escape");
+    await expect(page.locator(column)).toContainText("Another Peer Original");
+    await expect(conflict).toHaveCount(0);
+  } finally {
+    await peer.close();
+    await clean.close();
+  }
+});
+
 test("DEVICE TEXT: native shape editing creates and edits the text column", async ({
   page,
 }) => {

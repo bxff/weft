@@ -24,6 +24,7 @@ import {
     type TLEventInfo,
     type TLShape,
     type TLShapeId,
+    type TLRichText,
 } from 'tldraw'
 import {
     OfflineSession,
@@ -66,6 +67,7 @@ import {
     END_MARKER,
     Pen,
     type Line,
+    writeBlocks,
 } from '@weft/rm-format'
 import {
     nodeKindForParagraph,
@@ -106,6 +108,11 @@ const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABC
 type AnchorOffset = { dx: number; dy: number }
 const NO_ANCHOR: AnchorOffset = { dx: 0, dy: 0 }
 
+function sameBytes(a: Uint8Array | undefined, b: Uint8Array | undefined): boolean {
+    if (!a || !b) return !a && !b
+    return a.length === b.length && a.every((byte, i) => byte === b[i])
+}
+
 function shapeAnchor(shape: TLShape): AnchorOffset {
     const { weftAnchorX, weftAnchorY } = shape.meta
     return {
@@ -128,6 +135,8 @@ function overlayShapeType(kind: OverlayShape['kind']): TLShape['type'] {
     return kind === 'draw-native' ? 'draw' : kind
 }
 
+export type DeviceTextConflict = { text: string; richText: TLRichText }
+
 export interface ControllerOptions {
     transport: Transport
     docId: string
@@ -139,6 +148,7 @@ export interface ControllerOptions {
         { state: 'saving-locally'; ops: number } |
         { state: 'local-save-failed'; detail: string }) => void
     onPageAvailable?: () => void
+    onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
 
 export interface PageGeometry {
@@ -244,7 +254,9 @@ export class StudioController {
     private pendingCommands = new Set<Promise<void>>()
     private renderAfterRetry = new Set<() => void>()
     private deviceTextWork: Promise<void> | null = null
-    private deviceTextDraft: unknown = undefined
+    private projectedDeviceText: { native: Uint8Array; richText: TLRichText } | null = null
+    private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText'] } | null = null
+    private deviceTextConflict = false
     /** Editor store listener unsubscribe. The editor outlives the controller,
      *  so this must be removed on dispose or dead controllers keep reacting to
      *  the next page's edits. */
@@ -1729,7 +1741,7 @@ export class StudioController {
         // tldraw batches store listeners until the next animation frame.
         // Navigation must observe edits made in the same event as the click.
         this.editor?.store._flushHistory()
-        return !!this.editor?.getEditingShapeId() || this.deviceTextDraft !== undefined ||
+        return !!this.editor?.getEditingShapeId() || this.deviceTextDraft !== null ||
             !!this.deviceTextWork || !!this.saveFailure || this.pendingCommands.size > 0 ||
             !!this.flushing || this.hasQueuedShapeEdits
     }
@@ -1744,7 +1756,9 @@ export class StudioController {
                 this.editor.store._flushHistory()
                 if (this.debounce) clearTimeout(this.debounce)
                 if (this.deviceTextWork) await this.deviceTextWork
-                if (this.deviceTextDraft !== undefined) await this.commitDeviceText(this.deviceTextDraft)
+                if (this.deviceTextConflict) throw new Error('Resolve your device text draft before leaving')
+                if (this.deviceTextDraft) await this.queueDeviceTextDraft(this.deviceTextDraft)
+                if (this.deviceTextConflict) throw new Error('Resolve your device text draft before leaving')
                 await Promise.all([...this.pendingCommands])
                 await this.flush()
                 if (this.disposed) return
@@ -1766,7 +1780,7 @@ export class StudioController {
                 // Input can arrive while the IndexedDB transaction commits.
             } while (!this.disposed && this.hasUnsavedEdits)
         } catch (e) {
-            this.saveFailure = Symbol()
+            if (!this.deviceTextConflict) this.saveFailure = Symbol()
             throw e
         }
     }
@@ -1996,8 +2010,7 @@ export class StudioController {
         return this.trackCommand(this.applyRootText(edit))
     }
 
-    private async applyRootText(edit: Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>): Promise<void> {
-        if (this.disposed) return
+    private async prepareRootTextEdit(): Promise<void> {
         // Project edits against their original anchor offsets before
         // applying the text change that will reflow the scene.
         if (this.debounce) clearTimeout(this.debounce)
@@ -2005,8 +2018,16 @@ export class StudioController {
         if (this.disposed) return
         this.editor.store._flushHistory()
         await this.flush()
+    }
+
+    private async applyRootText(edit: Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>): Promise<void> {
         if (this.disposed) return
-        await this.applyLocal([{ type: 'edit-root-text', ...edit }], () => {
+        await this.prepareRootTextEdit()
+        if (!this.disposed) await this.session.withStableLocalView(() => this.writeRootText(edit))
+    }
+
+    private writeRootText(edit: Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>): Promise<void> {
+        return this.applyLocal([{ type: 'edit-root-text', ...edit }], () => {
             this.requestSceneRebuild()
             this.onMetaChanged?.()
         })
@@ -2032,12 +2053,14 @@ export class StudioController {
         // richText mid-edit resets the TipTap caret to the document start, so
         // an echo landing between keystrokes teleported the cursor and the
         // next characters landed at position 0 (" EDITEDHello device...").
-        // The commit diff aligns against the live char ids at commit time, so
-        // skipping here just defers convergence to the commit/blur.
+        // Remember the exact native state behind the shape the user saw.
         if (this.editor.getEditingShapeId() === id) return
-        const text = this.session.document.tree().rootText
+        const doc = this.session.document
+        const text = doc.tree().rootText
+        const block = doc.rootTextBlock
         const existing = this.editor.getShape(id)
-        if (!text) {
+        if (!text || !block) {
+            this.projectedDeviceText = null
             if (existing) this.remote(() => this.editor.deleteShapes([id]))
             return
         }
@@ -2094,17 +2117,52 @@ export class StudioController {
             if (existing) this.editor.updateShape(record as never)
             else this.editor.createShape(record as never)
         })
+        // Pending ops can mutate the working block in place. Retain its bytes,
+        // not a reference that would change under an open editor.
+        this.projectedDeviceText = { native: writeBlocks([block]), richText }
+    }
+
+    get canEditDeviceText(): boolean {
+        return !this.deviceTextDraft && !this.deviceTextWork
+    }
+
+    useCurrentDeviceText(): void {
+        if (!this.deviceTextConflict) return
+        this.deviceTextDraft = null
+        this.deviceTextConflict = false
+        this.opts.onDeviceTextConflict?.(null)
+        this.syncDeviceTextShape()
     }
 
     /** Commit a finished device-text edit (tldraw's TipTap doc): flatten to
      *  lines, diff the text (one insert + one delete range), then align
      *  paragraph styles where the user changed a node KIND. */
-    commitDeviceText(richText: unknown): Promise<void> {
-        this.deviceTextDraft = richText
-        const work = (this.deviceTextWork ?? Promise.resolve()).catch(() => {}).then(async () => {
-            await this.commitDeviceTextNow(richText)
-            if (this.deviceTextDraft === richText) this.deviceTextDraft = undefined
-        })
+    commitDeviceText(richText: TLRichText): Promise<void> {
+        if (!this.canEditDeviceText) return this.deviceTextWork ?? Promise.resolve()
+        return this.queueDeviceTextDraft({ richText, base: this.projectedDeviceText })
+    }
+
+    private queueDeviceTextDraft(draft: NonNullable<StudioController['deviceTextDraft']>): Promise<void> {
+        this.deviceTextDraft = draft
+        const work = this.prepareRootTextEdit().then(() =>
+            this.session.withStableLocalView(async () => {
+                if (this.disposed) return
+                const lines = richTextToLines(draft.richText)
+                const current = this.session.document.rootTextBlock
+                if (!sameBytes(draft.base?.native, current ? writeBlocks([current]) : undefined)) {
+                    // Entering and leaving an unchanged editor should simply
+                    // show the incoming edit, not manufacture a conflict.
+                    if (!draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))) {
+                        this.deviceTextConflict = true
+                        this.opts.onDeviceTextConflict?.({ text: lines.map((line) => line.text).join('\n'), richText: draft.richText })
+                    }
+                } else {
+                    await this.commitDeviceTextNow(lines)
+                }
+                if (!this.deviceTextConflict && this.deviceTextDraft === draft) this.deviceTextDraft = null
+                this.syncDeviceTextShape()
+            }),
+        )
         this.deviceTextWork = work
         void work.finally(() => {
             if (this.deviceTextWork === work) this.deviceTextWork = null
@@ -2112,9 +2170,8 @@ export class StudioController {
         return work
     }
 
-    private async commitDeviceTextNow(richText: unknown): Promise<void> {
+    private async commitDeviceTextNow(lines: RichLine[]): Promise<void> {
         try {
-            const lines = richTextToLines(richText as never)
             const draft = lines.map((l) => l.text).join('\n')
             const text = this.session.document.tree().rootText
             const current = text
@@ -2145,7 +2202,7 @@ export class StudioController {
                     afterKey: ins.after >= 0 ? positions[ins.after]!.key : null,
                     text: ins.text,
                 }))
-                await this.editRootText({
+                await this.writeRootText({
                     ...(text ? {} : { create: {} }),
                     ...(inserts.length ? { inserts } : {}),
                     ...(deleteKeys.length ? { deleteKeys } : {}),
@@ -2215,15 +2272,13 @@ export class StudioController {
                     if (differs) styles.push([key, write.value, extra, indent])
                 }
             }
-            if (styles.length) await this.editRootText({ styles })
+            if (styles.length) await this.writeRootText({ styles })
             // marks pass: reconcile inline bold/italic (rm format codes 1-4)
             await this.commitDeviceTextMarks(lines)
         } catch (err) {
             console.error('weft: device-text commit failed:', err)
             throw err
         }
-        // Replay the render that was skipped while the caret was active.
-        if (!this.disposed) this.syncDeviceTextShape()
     }
 
     /** Make the stored format codes produce the editor's bold/italic runs.
@@ -2248,7 +2303,7 @@ export class StudioController {
             return
         }
         if (plan.deleteIds.length === 0 && plan.inserts.length === 0) return
-        await this.editRootText({
+        await this.writeRootText({
             ...(plan.deleteIds.length
                 ? { deleteKeys: plan.deleteIds.map((id) => crdtIdKey(id)) }
                 : {}),

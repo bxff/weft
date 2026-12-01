@@ -110,6 +110,7 @@ export class OfflineSession {
     private lastSnapshotSeq = 0
     private bootstrapped = false
     private inflight: Promise<void> | null = null
+    private localEdit: Promise<unknown> | null = null
     private unsubscribe: (() => void) | null = null
     private retryTimer: ReturnType<typeof setInterval> | null = null
     private disposed = false
@@ -276,6 +277,7 @@ export class OfflineSession {
                 if (!Array.isArray(ops) || !ops.every((op) => op && typeof op.type === 'string')) {
                     return
                 }
+                while (this.localEdit) await this.localEdit.catch(() => {})
                 await this.writePending(async () => {
                     if (this.disposed) return
                     if (ops.length === 0) {
@@ -488,17 +490,28 @@ export class OfflineSession {
         await this.reconcile()
     }
 
-    /**
-     * Push pending ops / pull foreign changes. Safe to call any time;
-     * concurrent calls await the same in-flight run (a second call made
-     * DURING a run schedules nothing new — pending ops queued mid-run are
-     * picked up by the run's own loop).
-     */
     private inflightAt = 0
     private generation = 0
 
+    /** Keep validation and local writes together without waiting for the relay.
+     * An in-flight request can finish, but only installs its result after the
+     * edit is staged. The callback must not wait for sync acknowledgement. */
+    withStableLocalView<T>(edit: () => Promise<T>): Promise<T> {
+        const previous = this.localEdit ?? this.pendingWrites
+        const work = previous.catch(() => {}).then(edit)
+        const gate = work.finally(() => {
+            if (this.localEdit === gate) this.localEdit = null
+        })
+        this.localEdit = gate
+        return gate
+    }
+
+    /** Push local edits and pull peer changes, serialized for this page. */
     reconcile(): Promise<void> {
         if (this.disposed) return Promise.resolve()
+        if (this.localEdit) {
+            return this.localEdit.catch(() => {}).then(() => this.reconcile())
+        }
         // Watchdog backstop: transport calls hard-timeout (20s), but if
         // `inflight` ever stays pending past the watchdog, abandon the chain
         // instead of queueing behind it forever. The generation counter
@@ -608,6 +621,7 @@ export class OfflineSession {
             )
         }
         let committed = false
+        while (this.localEdit) await this.localEdit.catch(() => {})
         await this.writePending(async () => {
             // The watchdog may have replaced this run during the relay call
             // or while this acknowledgement waited for a queue transfer.
@@ -671,6 +685,7 @@ export class OfflineSession {
             if (!active()) return false
             records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0)
         }
+        while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
 
         const batch = records.map((r) => decodeOp(r.op))
