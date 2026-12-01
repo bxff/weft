@@ -10,6 +10,7 @@ const environment = `${base}/_app/env.js`
 const offlineEnvironmentQuery = `?weft-offline=${encodeURIComponent(version)}`
 const manifestPath = `${base}/_app/offline-notebook.json`
 const stagedHeader = 'x-weft-notebook-staged'
+const activationHeader = 'x-weft-notebook-activated'
 const entryPaths = ['start', 'app'].map(name => build.find(path => path.startsWith(`${base}/_app/immutable/entry/${name}.`)))
 const immutable = new Set(build.filter((path) => path.startsWith(`${base}/_app/immutable/`)))
 const fonts = files.filter((path) => path.startsWith(`${base}/fonts/`) && /\.(?:[ot]tf|woff2?)$/.test(path))
@@ -100,7 +101,10 @@ worker.addEventListener('install', (event) => {
             // A cached shell must keep its own environment even if the
             // network is available by the time its modules are requested.
             const headers = new Headers(html.headers)
-            for (const name of ['content-encoding', 'content-length', 'etag', stagedHeader]) headers.delete(name)
+            for (const name of ['content-encoding', 'content-length', 'etag', stagedHeader, activationHeader]) headers.delete(name)
+            const priorShell = wasPresent ? await cache.match(shell) : undefined
+            const priorActivation = priorShell?.headers.get(activationHeader)
+            if (priorActivation) headers.set(activationHeader, priorActivation)
             if (previousName) headers.set(stagedHeader, '1')
             const pinned = source.replaceAll(`"${environment}"`, `"${environment}${offlineEnvironmentQuery}"`)
             await cache.put(shell, new Response(pinned, { headers }))
@@ -133,12 +137,26 @@ worker.addEventListener('activate', (event) => {
         // CacheStorage keys are in creation order. While this worker was
         // waiting, a still newer worker may have started staging its cache.
         // Retire predecessors only, never that newer worker's files.
-        const keys = await caches.keys()
+        const keys = (await caches.keys()).filter(key => key.startsWith(cachePrefix))
         const current = keys.indexOf(cacheName)
         if (current !== -1) {
-            const predecessors = keys.slice(0, current).filter(key => key.startsWith(cachePrefix))
+            const shells = await Promise.all(keys.map(cacheName => caches.match(shell, { cacheName })))
+            const activationOrder = shells.map(response => Number(response?.headers.get(activationHeader)) || 0)
+            const currentShell = shells[current]
+            if (currentShell) {
+                const headers = new Headers(currentShell.headers)
+                headers.set(activationHeader, String(Math.max(...activationOrder) + 1))
+                await (await caches.open(cacheName)).put(shell, new Response(currentShell.body, { headers }))
+            }
+
+            // After a rollback the immediately prior active artifact need
+            // not be the last one physically created. For completed caches,
+            // prefer its durable activation order. Pre-staging caches use
+            // creation order, and later in-progress caches remain untouched.
+            const predecessors = keys.slice(0, current).map((key, index) => ({ key, order: activationOrder[index]! })).reverse()
+                .sort((a, b) => b.order - a.order)
             let keptUsable = false
-            for (const key of predecessors.reverse()) {
+            for (const { key } of predecessors) {
                 if (!keptUsable && await isUsablePredecessor(key)) keptUsable = true
                 else await caches.delete(key)
             }

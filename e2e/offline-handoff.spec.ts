@@ -23,11 +23,15 @@ test('offline release handoff stages the next editor before retiring the visited
     const nextEntry = oldEntry.replace(/(start\.)[^.]+(\.js)$/, '$1handoff-next$2')
     expect(nextEntry).not.toBe(oldEntry)
     const nextVersion = `${manifest.version}-next`
+    const laterVersion = `${manifest.version}-later`
+    const laterEntry = nextEntry.replace('handoff-next', 'handoff-later')
+    const versions = [manifest.version, nextVersion, laterVersion]
+    const entries = [oldEntry, nextEntry, laterEntry]
     const [builtWorker, builtShell, start, env] = await Promise.all(
         [worker, shell, oldEntry, environment].map(path => readFile(join(BUILD, path), 'utf8')),
     )
     const envFor = (version: string) => env + `\n// ${version}`
-    let next = false
+    let deployment = 0
     let rejectEntry = true
     let rejectRollbackEnvironment = false
     let requestedNextEntry = 0
@@ -40,27 +44,27 @@ test('offline release handoff stages the next editor before retiring the visited
         try {
             const url = new URL(request.url!, 'http://localhost')
             const path = url.pathname
+            const version = versions[deployment]!
+            const deployedEntry = entries[deployment]!
             response.setHeader('cache-control', 'no-cache')
             const respond = (type: string, data: string | Uint8Array) => {
                 response.setHeader('content-type', type)
                 response.end(data)
             }
             if (path === worker) {
-                return respond('text/javascript', next
-                    ? builtWorker.replaceAll(manifest.version, nextVersion).replaceAll(oldEntry, nextEntry)
-                    : builtWorker)
+                return respond('text/javascript', builtWorker
+                    .replaceAll(manifest.version, version).replaceAll(oldEntry, deployedEntry))
             }
             if (path === environment) {
-                if (!next && rejectRollbackEnvironment) {
+                if (deployment === 0 && rejectRollbackEnvironment) {
                     rejectedRollbackEnvironment++
                     response.statusCode = 503
                     return response.end('rollback environment not deployed yet')
                 }
-                return respond('text/javascript', envFor(next ? nextVersion : manifest.version))
+                return respond('text/javascript', envFor(version))
             }
             if (path === manifestUrl) {
-                const version = next ? nextVersion : manifest.version
-                const assets = next ? manifest.assets.map(path => path === oldEntry ? nextEntry : path) : manifest.assets
+                const assets = manifest.assets.map(path => path === oldEntry ? deployedEntry : path)
                 const stableHashes = {
                     ...manifest.stableHashes,
                     [environment]: createHash('sha256').update(envFor(version)).digest('hex'),
@@ -68,15 +72,15 @@ test('offline release handoff stages the next editor before retiring the visited
                 return respond('application/json', JSON.stringify({ version, assets, stableHashes }))
             }
             if (path === note || path === shell) {
-                return respond('text/html', next ? builtShell.replaceAll(oldEntry, nextEntry) : builtShell)
+                return respond('text/html', builtShell.replaceAll(oldEntry, deployedEntry))
             }
-            if (path === nextEntry) {
-                requestedNextEntry++
-                if (rejectEntry) {
+            if (path === nextEntry || path === laterEntry) {
+                if (path === nextEntry) requestedNextEntry++
+                if (path === nextEntry && rejectEntry) {
                     response.statusCode = 503
                     return response.end('not staged yet')
                 }
-                return respond('text/javascript', start + '\n// next startup module')
+                return respond('text/javascript', start + '\n// ' + deployedEntry)
             }
             if (path.startsWith('/api/')) {
                 const headers: Record<string, string> = { authorization: AUTH }
@@ -141,7 +145,7 @@ test('offline release handoff stages the next editor before retiring the visited
             return abandoned.split(':').at(-1)!
         }, environment)
 
-        next = true
+        deployment = 1
         await update(page)
         await expect.poll(() => requestedNextEntry).toBe(1)
         await expect.poll(() => page.evaluate(async () => {
@@ -209,7 +213,7 @@ test('offline release handoff stages the next editor before retiring the visited
 
         // Roll back to the same artifact (and old cache key), not a rebuild.
         // An interrupted reinstall must not discard its working offline copy.
-        next = false
+        deployment = 0
         rejectRollbackEnvironment = true
         serving = true
         await context.setOffline(false)
@@ -235,7 +239,26 @@ test('offline release handoff stages the next editor before retiring the visited
         expect(await reopened?.text()).toContain('?weft-offline=' + manifest.version + '"')
         await expect(status(rolledBack)).toHaveText('offline')
         await expect.poll(() => shapes(rolledBack)).toBe(initialShapes)
+
+        // Deploy again after rollback. The active predecessor is the now
+        // reactivated original, not the earlier next build's newer cache key.
+        deployment = 2
+        serving = true
+        await context.setOffline(false)
+        await update(rolledBack)
+        await expect.poll(() => rolledBack.evaluate(async () =>
+            (await navigator.serviceWorker.getRegistration())?.waiting?.state,
+        )).toBe('installed')
+        await clearHttp(rolledBack)
         await rolledBack.close()
+        serving = false
+        await context.setOffline(true)
+        const later = await context.newPage()
+        await later.goto(origin + note)
+        await expect(status(later)).toHaveText('offline')
+        await expect.poll(() => shapes(later)).toBe(initialShapes)
+        await expect.poll(() => cacheVersions(later)).toEqual([manifest.version, laterVersion])
+        await later.close()
     } finally {
         server.closeAllConnections()
         await new Promise<void>(resolve => server.close(() => resolve()))
