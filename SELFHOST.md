@@ -456,9 +456,11 @@ The manifest uses these fields.
 | `baseSha256`, `branchSha256` | Lowercase SHA-256 digests of the two files. |
 
 Edits to existing strokes, layers, text, or images require a different
-workflow. The relay refuses an unsupported capture and a changed head.
+workflow. The relay refuses unsupported captures and new requests based on
+a changed head.
 The command prints the accepted revision and capture digest on success.
-If the reply is lost or the head changes, keep both files and inspect the
-relay page. Updating the head and retrying an old capture can restore a
-stroke erased after the first attempt. The command leaves the capture
-files and live notebook store intact.
+If the reply is lost, retry the original manifest and files with the same
+device link. The relay returns the original acceptance even if newer edits
+have changed the page. To see what is on the page now, read its current
+revision. If the relay refuses the request because the head changed, keep
+both files and inspect the relay page before preparing a new capture.
