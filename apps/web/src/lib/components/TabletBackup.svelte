@@ -36,7 +36,8 @@
         </p>
         <p class="my-2">
             In a current <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a>
-            with Bun installed, run <code class="wf-icode">bun install</code>, then:
+            with Bun installed, run <code class="wf-icode">bun install</code>. To open the desktop
+            backup wizard, run <code class="wf-icode">bun apps/cli/src/desktop.ts</code>. For the terminal workflow:
         </p>
         <div class="my-2">
             <code class="wf-code"><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
@@ -55,9 +56,10 @@
             may exist only on the tablet.
         </p>
         <p class="my-2">
-            Check for missing files and import a copy to make sure it’s editable. Stock USB
-            import is limited to <strong>100 MB per file</strong>. Verify another restore path
-            for larger files before resetting.
+            Check for missing files before changing the tablet. Stock USB import allows up to
+            <strong>100 MB per file</strong>. Verify a separate restore path for larger or unsupported
+            archives. If you have a separate disposable tablet, you can test an import there.
+            After the reset, import and check your documents on the tablet before installing Weft.
         </p>
     {:else}
         <p class="my-2">
