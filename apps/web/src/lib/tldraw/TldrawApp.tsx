@@ -396,7 +396,10 @@ function PageChrome({
         let cancelled = false
         setPdfImage(null)
         setSourceCold(false)
-        void (async () => {
+        let retry: ReturnType<typeof setTimeout> | undefined
+        let delay = 5000
+        let waitingFor: (() => boolean) | undefined
+        const load = async () => {
             try {
                 // Resolve the source FIRST (revalidating cache access, sourceFile.ts):
                 // small files come back as whole bytes (cached, offline-capable);
@@ -411,6 +414,7 @@ function PageChrome({
                 const active = () => !cancelled && isCurrent()
                 if (!active()) return
                 if (source.kind === 'cold') {
+                    waitingFor = isCurrent
                     setSourceCold(true)
                     setPdfImage(null)
                     return
@@ -437,6 +441,8 @@ function PageChrome({
                         h: number
                     }
                     onPdfSize?.(entry.w, entry.h)
+                    waitingFor = undefined
+                    setSourceCold(false)
                     setPdfImage(entry.data)
                     return
                 }
@@ -483,6 +489,8 @@ function PageChrome({
                 } as never).promise
                 if (!active()) return
                 const data = canvas.toDataURL('image/jpeg', 0.85)
+                waitingFor = undefined
+                setSourceCold(false)
                 setPdfImage(data)
                 if (!scope) return
                 try {
@@ -500,10 +508,24 @@ function PageChrome({
                 }
             } catch (e) {
                 console.warn('pdf underlay failed:', e)
+            } finally {
+                if (waitingFor?.() && !cancelled) scheduleRetry()
             }
-        })()
+        }
+        // Source uploads do not broadcast an event. Probe only while this
+        // same account is still waiting in a visible, connected editor.
+        const scheduleRetry = () => {
+            retry = setTimeout(() => {
+                if (cancelled || !waitingFor?.()) return
+                if (document.hidden || !navigator.onLine) scheduleRetry()
+                else void load()
+            }, delay)
+            delay = Math.min(60_000, delay * 2)
+        }
+        void load()
         return () => {
             cancelled = true
+            clearTimeout(retry)
         }
     }, [meta.docType, pdfIndex, docId])
 
@@ -586,8 +608,8 @@ function PageChrome({
                             textAlign: 'center',
                         }}
                     >
-                        The PDF for this document lives on your tablet only right now. Your notes
-                        and ink still sync; open the document on the tablet to bring the PDF here.
+                        Open this document on your connected tablet. The PDF will appear here
+                        when its source finishes syncing.
                     </div>
                 </div>
             )}

@@ -349,20 +349,39 @@ use=$(df --output=pcent /data | tail -1 | tr -dc 0-9)
 Blobs are plain files and the DB is one SQLite file, so this is the entire
 procedure. There is no application-level storage tiering to operate.
 
-### Backup (single-provider baseline)
+### Back up and restore the relay
 
-Two layers, both provider-local (add an off-site replica later if you want
-to survive provider-level loss):
+Set `WEFT_BACKUP_DIR` to a separate mounted volume. Every
+`WEFT_BACKUP_INTERVAL_MIN` (default 60), the relay publishes a directory with
+`weft.db` and its matching `files/` tree, including native snapshots and
+source documents. It keeps the last `WEFT_BACKUP_KEEP` captures (default 24).
+Copy completed capture directories to an independent host or provider to
+survive loss of the primary host. SQLite or WAL replication alone omits the
+external files. A VPS snapshot kept by the same provider has the same
+provider failure risk.
 
-1. **Built-in snapshots**: set `WEFT_BACKUP_DIR=/backup` (a SECOND volume)
-   and the server writes a `VACUUM INTO` DB snapshot + blob-tree copy every
-   `WEFT_BACKUP_INTERVAL_MIN` (60), keeping `WEFT_BACKUP_KEEP` (24).
-   Alternatively run Litestream against the SQLite file with a `file://`
-   replica on that volume for continuous WAL streaming.
-2. **Host snapshots**: your hosting provider’s VPS snapshots, on a schedule.
+For a relay enrolled in the deletion ledger, stop the old primary and
+restore into a new directory on the replacement host. Fetch the current
+ledger and trusted minimum generation from outside the archive. For example:
 
-Restore = stop container, copy the newest snapshot pair back into /data,
-start. Test it once before launch, not during an incident.
+```sh
+bun apps/cloud/src/restore-backup.ts --offline \
+  --archive "$CAPTURE" --destination "$NEW_DIRECTORY" \
+  --ledger "$WEFT_DELETION_LEDGER_PATH" --deployment "$WEFT_DELETION_DEPLOYMENT" \
+  --minimum-generation "$WEFT_DELETION_MIN_GENERATION"
+```
+
+The command replays later deletions before it publishes `relay.db` and its
+matching `relay.db-files/`. Keep the ledger configuration at relay startup.
+For an unenrolled backup, restore both `weft.db` and `files/` together in a
+new directory as `relay.db` and `relay.db-files/`. An archive that predates
+ledger enrollment requires separate handling before use in an enrolled
+deployment. Verify a restored notebook and its external files before routing
+clients to the new primary.
+
+Monitor available space on both the data and backup mounts. Check the age
+of the newest successfully transferred off-host capture at its destination.
+The relay's storage quota and local rotation do not measure this transfer.
 
 For durable browser image saves, upgrade the relay before the browser. See the
 [rollout and rollback notes](docs/image-publication-rollout.md). The new browser
@@ -471,3 +490,19 @@ device link. The relay returns the original acceptance even if newer edits
 have changed the page. To see what is on the page now, read its current
 revision. If the relay refuses the request because the head changed, keep
 both files and inspect the relay page before preparing a new capture.
+
+### Explicit GitHub release install
+
+Once a stable tablet release is published, opt in from a computer with a
+trusted, signed-in GitHub CLI:
+
+```sh
+bunx @bxff/weft setup --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
+```
+
+This checks the exact binary's GitHub provenance, architecture, release tag
+and source commit before uploading it. Verified installs use the manual
+rollback path and reject older releases or changes to a previously installed
+version's source or binary. The first verified install establishes the
+version floor; legacy deployments have no verified version receipt. Plain
+`setup` still uses the existing source/relay install path.
