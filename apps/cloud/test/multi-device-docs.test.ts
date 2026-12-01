@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CloudStore } from '../src/store'
+import { startCloud } from '../src/server'
 
 const U = 'u'
 const KEY_A = 'a'.repeat(64)
@@ -254,7 +255,7 @@ test('a first device report cannot delete; a blank or invalid sample does not er
     const s = freshStore()
     s.putDocuments(U, JSON.stringify({ documents: [notebook(['first', 'second'], 100)] }))
     push(s, KEY_B, [notebook(['first'], 200)])
-    push(s, null, [notebook(['first'], 300)])
+    push(s, null, [notebook([], 300)])
     expect(pageOrder(s)).toEqual(['first', 'second'])
     push(s, KEY_B, [notebook([], 400)])
     push(s, KEY_B, [notebook(['first', 'first'], 500)])
@@ -304,7 +305,7 @@ test('the first legacy device report appends a new page in an existing notebook 
     try {
         // Existing notebook, already stored when the catalogue schema ships.
         relay.putDocuments(U, JSON.stringify({ documents: [notebook(['first', 'second', 'third'], 100)] }))
-        push(relay, null, [notebook(['web-only', 'third'], 200)])
+        push(relay, null, [doc('web-only', 'Another notebook', 200)])
         expect(pageOrder(relay)).toEqual(['first', 'second', 'third'])
         const firstReport = notebook(['third', 'second', 'offline-added'], 300)
         push(relay, KEY_A, [firstReport])
@@ -336,7 +337,7 @@ test('re-including a notebook from a stale copy cannot revive its only retired p
 })
 
 
-test('only observed, explicitly retired pages may be removed; partial and web reports cannot remove them', () => {
+test('native retirement only accepts observed, explicitly deleted pages; web cannot forge retirement evidence', () => {
     const s = freshStore()
     push(s, KEY_A, [notebook(['first', 'second', 'third'], 100)])
     // New token cannot retire an unseen live page, even with a tombstone.
@@ -346,7 +347,7 @@ test('only observed, explicitly retired pages may be removed; partial and web re
     expect(pageOrder(s)).toEqual(['first', 'second', 'third'])
     // Legacy/v1 omissions or partial reads by a known token are inconclusive.
     push(s, KEY_A, [notebook(['third'], 130)])
-    push(s, null, [notebook(['first', 'third'], 140)], ['second'])
+    push(s, null, [notebook(['first', 'second', 'third'], 140)], ['second'])
     expect(pageOrder(s)).toEqual(['first', 'second', 'third'])
     // Multiple sparse reports never erase the evidence of observing second.
     push(s, KEY_A, [notebook(['third'], 150)], ['second'])
@@ -377,4 +378,44 @@ test('last-page refusal keeps observations so a later replacement can retire the
     expect(pageOrder(s)).toEqual(['replacement'])
     push(s, KEY_B, [notebook(['first'], 500)])
     expect(pageOrder(s)).toEqual(['replacement'])
+})
+
+test('authenticated legacy writers can give an explicit order without reviving retired pages', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-catalogue-legacy-writers-'))
+    process.env.CLOUD_DEV_USER = '1'
+    const relay = startCloud({ port: 0, db: join(dir, 'relay.db') })
+    const endpoint = `http://localhost:${relay.port}/api/documents`
+    const browser = { authorization: `Bearer dev:${U}` }
+    const apiKey = { 'x-api-key': relay.store.mintApiKey(U, 'legacy notebook editor').key }
+    const write = async (headers: Record<string, string>, ids: string[], modified: number) => {
+        const r = await fetch(endpoint, { method: 'PUT', headers,
+            body: JSON.stringify({ documents: [notebook(ids, modified)] }) })
+        expect(r.status).toBe(200)
+    }
+    try {
+        push(relay.store, KEY_A, [notebook(['first', 'second', 'retired'], 100)])
+        push(relay.store, KEY_A, [notebook(['first', 'second'], 200)], ['retired'])
+        await write(browser, ['second', 'new', 'first', 'retired'], 300)
+        expect(pageOrder(relay.store)).toEqual(['second', 'new', 'first'])
+        await write(apiKey, ['first', 'second', 'new'], 290) // stale writes retain the winning order
+        expect(pageOrder(relay.store)).toEqual(['second', 'new', 'first'])
+        await write(apiKey, ['first', 'new', 'second'], 310)
+        expect(pageOrder(relay.store)).toEqual(['first', 'new', 'second'])
+        await write(browser, ['first'], 320) // deliberate non-empty legacy removal
+        expect(pageOrder(relay.store)).toEqual(['first'])
+        await write(apiKey, [], 330)
+        await write(browser, ['retired'], 340)
+        expect(pageOrder(relay.store)).toEqual(['first'])
+
+        // Reappearance has no current catalogue to fall back to, but native
+        // retirement survives even if this writer has never seen the page.
+        relay.store.putDocuments(U, '{"documents":[]}')
+        await write(apiKey, ['retired'], 350)
+        expect(stored(relay.store).has('shared')).toBe(false)
+        await write(browser, ['retired', 'another'], 360)
+        expect(pageOrder(relay.store)).toEqual(['another'])
+    } finally {
+        relay.stop()
+        rmSync(dir, { force: true, recursive: true })
+    }
 })

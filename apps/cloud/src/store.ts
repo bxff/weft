@@ -2296,8 +2296,8 @@ export class CloudStore {
     };
     const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
-      const base = lm(next) >= lm(prev) ? { ...next } : { ...prev };
-      const out: Doc = base;
+      const nextWins = lm(next) >= lm(prev);
+      const out: Doc = nextWins ? { ...next } : { ...prev };
       const stamps: Stamps = {};
       for (const f of ["name", "parent"] as const) {
         const nextClaim = claim(next, f, prev[f]);
@@ -2341,8 +2341,16 @@ export class CloudStore {
       const current = notebookPageIds(prev) ?? (knownNotebook ? [] : null);
       if (current) {
         const deleted = new Set(previouslyRetired);
-        const catalogue = mergeNotebookCatalogue(current, reported, priorCatalogues.get(id), deleted, nativeDeletes);
-        const preferred = lm(next) >= lm(prev) ? nextPages : prevPages;
+        // Session/API clients can still submit an explicit, newer catalogue
+        // for this supplied doc (legacy PUT contract). Unlike tablet reports,
+        // that is not a partial local observation, but it cannot retire or
+        // restore a natively retired page, or erase the last live page.
+        const requested = !deviceKey && nextWins
+          ? notebookPageIds(next)?.filter(pid => !deleted.has(pid)) : undefined;
+        const catalogue = requested?.length
+          ? requested
+          : mergeNotebookCatalogue(current, reported, priorCatalogues.get(id), deleted, nativeDeletes);
+        const preferred = nextWins ? nextPages : prevPages;
         out.type = "notebook";
         out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
         const live = new Set(catalogue);
