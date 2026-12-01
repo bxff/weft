@@ -92,6 +92,10 @@ test("the offline observer compares Free expiry with cap pressure and a tablet-o
     const live = new Database(db);
     try {
       live.query("UPDATE page_snapshots SET unmatched_ink_erases=? WHERE user_id=? AND doc=? AND page=?").run(erase, ...ids);
+      live.query("INSERT OR IGNORE INTO page_floors (user_id,doc,page) VALUES (?,?,?)").run(...ids);
+      live.query("INSERT INTO changes (user_id,doc,page,revision,created_at) VALUES (?,?,?,'ops:10+7',0)").run(...ids);
+      live.query("INSERT INTO device_doc_manifests (user_id,doc,device,page_catalogue) VALUES (?,?,'fixture',?)")
+        .run(USER, pdf.id, JSON.stringify([pdf.pages[0]!.id]));
       live.query("INSERT INTO page_op_batch_receipts VALUES (?,?,?,'batch','a',1,1)").run(...ids);
       live.query("INSERT INTO page_snapshot_receipts VALUES (?,?,?,'snapshot','a',0,1,0)").run(...ids);
       live.query("INSERT INTO page_native_branch_receipts VALUES (?,?,?,'capture','a',0,1,0)").run(...ids);
@@ -168,6 +172,8 @@ test("the offline observer compares Free expiry with cap pressure and a tablet-o
     try {
       for (const [table, column, changed, original] of [
         ["page_snapshots", "unmatched_ink_erases", null, erase],
+        ["page_floors", "publication_floor", 7, 0],
+        ["page_floors", "shared_tablet_merge", 1, 0],
         ["page_native_branch_receipts", "request_hash", "b", "a"],
         ["page_op_batch_receipts", "request_hash", "b", "a"],
         ["page_snapshot_receipts", "request_hash", "b", "a"],
@@ -178,6 +184,15 @@ test("the offline observer compares Free expiry with cap pressure and a tablet-o
         expect(drift.docs.find(row => row.doc === pdf.id)?.status).toBe("independent-history-unproven");
         expect((await runRetentionShadow(db, pressure)).window.admission).toBe("pause");
         update.run(original, ...ids);
+      }
+      for (const [sql, changed, original] of [
+        ["UPDATE changes SET revision=? WHERE user_id=? AND doc=? AND created_at=0", "ops:9+7", "ops:10+7"],
+        ["UPDATE device_doc_manifests SET page_catalogue=? WHERE user_id=? AND doc=? AND device='fixture'", "[]", JSON.stringify([pdf.pages[0]!.id])],
+      ] as const) {
+        const update = archive.query(sql);
+        expect(update.run(changed, USER, pdf.id).changes).toBe(1);
+        expect((await runRetentionShadow(db, { ...projected, now: at51 })).window.candidates).toEqual([notebook.id]);
+        update.run(original, USER, pdf.id);
       }
       // A lineage-only change carries quota and affects future text replay
       // even though it leaves the native checkpoint bytes unchanged.

@@ -177,7 +177,7 @@ function opMarker(opSeq: number, snapSeq: number): string {
 }
 
 /** Stable ordering across equivalent restored schemas with different column order. */
-function retainedFields(row: Record<string, unknown>, except: string) {
+function retainedFields(row: Record<string, unknown>, except?: string) {
   return Object.keys(row).filter(key => key !== except).sort().map(key => [key, row[key]]);
 }
 
@@ -889,19 +889,24 @@ export class CloudStore {
       // Only the on-disk location is specific to this copy.
       include(["snapshot", retainedFields(row, "path"), sha256hex(bytes)]);
     }
-    for (const row of this.db.query<{ page: string; floor_seq: number }, [string, string]>(
-      "SELECT page, floor_seq FROM page_floors WHERE user_id=? AND doc=? ORDER BY page",
-    ).iterate(user, doc)) include(["floor", row.page, row.floor_seq]);
-    // Replaying a tablet or browser write depends on its original receipt even
-    // when the native bytes, snapshot and operation cursor have not changed.
+    // These rows govern which historical heads may be published, retried or
+    // pulled, and whether a tablet may retire pages during reconciliation.
     for (const [table, order] of [
+      ["page_floors", "page"],
+      ["changes", "seq"],
+      ["device_doc_manifests", "device"],
+      ["sync_exclusions", "doc"],
+      ["device_excluded_present", "device"],
+      ["web_opens", "doc"],
       ["page_native_branch_receipts", "page, capture_id"],
       ["page_snapshot_receipts", "page, publication_id"],
       ["page_op_batch_receipts", "page, batch_id"],
       ["duplicate_recoveries", "doc"],
     ] as const) {
-      for (const row of this.db.query(`SELECT * FROM ${table} WHERE user_id=? AND doc=? ORDER BY ${order}`).iterate(user, doc)) {
-        include([table, row]);
+      for (const row of this.db.query<Record<string, unknown>, [string, string]>(
+        `SELECT * FROM ${table} WHERE user_id=? AND doc=? ORDER BY ${order}`,
+      ).iterate(user, doc)) {
+        include([table, retainedFields(row)]);
       }
     }
     const retired = this.db.query<{ pages: string }, [string]>(
@@ -910,15 +915,19 @@ export class CloudStore {
     include(["retired", JSON.parse(retired?.pages ?? "{}")[doc] ?? []]);
     // A checkpoint may supersede a legacy page or overlay in the current
     // projection. The report still counts their retained bytes as reclaimable.
-    for (const row of this.db.query<{ page: string; revision: string; bytes: Uint8Array }, [string, string]>(
-      "SELECT page, revision, bytes FROM pages WHERE user_id=? AND doc=? ORDER BY page",
-    ).iterate(user, doc)) include(["legacy", row.page, row.revision, sha256hex(row.bytes)]);
+    for (const table of ["pages", "thumbnails"] as const) {
+      for (const row of this.db.query<Record<string, unknown> & { bytes: Uint8Array; etag?: string | null }, [string, string]>(
+        `SELECT * FROM ${table} WHERE user_id=? AND doc=? ORDER BY page`,
+      ).iterate(user, doc)) {
+        const content = sha256hex(row.bytes);
+        const expected = table === "pages" ? row.revision : row.etag;
+        if (expected != null && expected !== content) throw new Error("Retained page data integrity mismatch");
+        include([table, retainedFields(row, "bytes"), content]);
+      }
+    }
     for (const row of this.db.query<{ page: string; json: string }, [string, string]>(
       "SELECT page, json FROM overlays WHERE user_id=? AND doc=? ORDER BY page",
     ).iterate(user, doc)) include(["overlay", row.page, row.json]);
-    for (const row of this.db.query<{ page: string; bytes: Uint8Array }, [string, string]>(
-      "SELECT page, bytes FROM thumbnails WHERE user_id=? AND doc=? ORDER BY page",
-    ).iterate(user, doc)) include(["thumbnail", row.page, sha256hex(row.bytes)]);
     return hash.digest("hex");
   }
 
