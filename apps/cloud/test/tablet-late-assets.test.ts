@@ -102,9 +102,11 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         await until(() => existsSync(b.native) && existsSync(join(b.dir, `${DOC}.metadata`)))
         const native = readFileSync(b.native)
         expect(RmDocument.parse(native).blocks.filter(block => block.type === 'sceneImageItem')).toHaveLength(2)
-        const upload = async (uuid: string, bytes = png) => {
-            const response = await fetch(page + `/assets/${uuid}.png`, {
-                method: 'PUT', headers: { 'x-device-token': sourceToken }, body: bytes as unknown as BodyInit,
+        const upload = async (uuid: string, bytes = png, predecessor?: Buffer) => {
+            const headers: Record<string, string> = { 'x-device-token': sourceToken }
+            if (predecessor) headers['if-match'] = `"${new Bun.CryptoHasher('sha256').update(predecessor).digest('hex')}"`
+            const response = await fetch(page + `/assets/${uuid}.png` + (predecessor ? '/replace' : ''), {
+                method: 'PUT', headers, body: bytes as unknown as BodyInit,
             })
             expect(response.ok).toBe(true)
         }
@@ -123,9 +125,9 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         expect(readFileSync(b.asset(missed))).toEqual(png)
         expect(readFileSync(b.native)).toEqual(native)
 
-        // A relay history restore changes the bytes under the existing name.
+        // A confirmed replacement changes the bytes under the existing name.
         const replacement = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX9sAAAAASUVORK5CYII=', 'base64')
-        await upload(live, replacement)
+        await upload(live, replacement, png)
         await until(() => readFileSync(b.asset(live)).equals(replacement))
         expect(readFileSync(b.asset(missed))).toEqual(png)
         expect(readFileSync(b.native)).toEqual(native)
@@ -134,8 +136,8 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         const file = b.asset(live)
         const dirty = Buffer.from('unpublished local bytes')
         writeFileSync(file, dirty)
-        await upload(live, png)
-        await upload(missed, replacement)
+        await upload(live, png, replacement)
+        await upload(missed, replacement, png)
         await until(() => readFileSync(b.asset(missed)).equals(replacement))
         expect(readFileSync(file)).toEqual(dirty)
         writeFileSync(file, replacement)
@@ -170,7 +172,7 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         writeFileSync(file, png)
         utimesSync(file, new Date(nextTime), new Date(nextTime))
         const independentRelayBytes = Buffer.from('independent relay bytes')
-        await upload(live, independentRelayBytes)
+        await upload(live, independentRelayBytes, replacement)
         const replaceAsset = cloud.store.putAssetConditionally.bind(cloud.store)
         let held = false
         cloud.store.putAssetConditionally = (...args) => {
@@ -243,6 +245,44 @@ test('asset creation and replacement are conditional and an unknown reply can sa
         await competing.text()
         expect(cloud.store.usageBytes(account, 'created')).toBe(charged)
         expect(await (await fetch(origin + named, { headers })).text()).toBe(fresh)
+    } finally {
+        cloud.stop()
+    }
+})
+
+test('legacy image uploads can create and retry without overwriting a newer version', async () => {
+    const cloud = startCloud({ port: 0, db: ':memory:' })
+    const named = `http://127.0.0.1:${cloud.port}/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
+    const account = 'legacy-tablet-assets'
+    const legacy = { 'x-device-token': cloud.store.mintDeviceToken(account, 'previous tablet') }
+    const modern = { 'x-device-token': cloud.store.mintDeviceToken(account, 'current tablet') }
+    const put = (body: string) => fetch(named, { method: 'PUT', headers: legacy, body })
+    try {
+        const created = await put('first image')
+        expect(created.status).toBe(200)
+        expect(await created.json()).toEqual({ ok: true })
+        const first = await fetch(named, { headers: modern })
+        const etag = first.headers.get('etag')!
+        expect(await first.text()).toBe('first image')
+
+        const replacement = await fetch(named + '/replace', {
+            method: 'PUT', headers: { ...modern, 'if-match': etag }, body: 'next image',
+        })
+        expect(replacement.status).toBe(200)
+        await replacement.text()
+        const charged = cloud.store.usageBytes(account, 'created')
+
+        const stale = await put('first image')
+        expect(stale.status).toBe(409)
+        expect(await stale.json()).toMatchObject({ reason: 'asset-exists' })
+        expect(await (await fetch(named, { headers: modern })).text()).toBe('next image')
+
+        cloud.store.setUserQuota(account, 'created', charged)
+        const identical = await put('next image')
+        expect(identical.status).toBe(200)
+        expect(await identical.json()).toEqual({ ok: true })
+        expect(cloud.store.usageBytes(account, 'created')).toBe(charged)
+        expect(await (await fetch(named, { headers: modern })).text()).toBe('next image')
     } finally {
         cloud.stop()
     }
