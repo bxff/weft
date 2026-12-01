@@ -39,7 +39,7 @@ export interface ImageSnapshotIdentity {
     authority: string
     base: number
     assetHash: string
-    canSend: () => boolean
+    canSend: (bearer: string | null | undefined) => boolean
 }
 
 export interface PageChangedEvent {
@@ -99,7 +99,7 @@ export interface Transport {
     /** Upload an image asset into the page's resource dir. */
     putAsset(doc: string, page: string, filename: string, bytes: Uint8Array, canSend?: () => boolean): Promise<void>
     putPlacementAsset?(doc: string, page: string, filename: string, bytes: Uint8Array,
-        authority: string, sha256: string, canSend: () => boolean): Promise<void>
+        authority: string, sha256: string, canSend: ImageSnapshotIdentity['canSend']): Promise<void>
     readonly pageEventsConnection?: object | undefined
     subscribe(handler: (event: PageEvent) => void, onConnected?: () => void): () => void
 

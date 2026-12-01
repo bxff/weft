@@ -308,7 +308,7 @@ export class HttpTransport implements Transport {
     }
 
     async putPlacementAsset(doc: string, page: string, filename: string, bytes: Uint8Array,
-        authority: string, sha256: string, canSend: () => boolean): Promise<void> {
+        authority: string, sha256: string, canSend: ImageSnapshotIdentity['canSend']): Promise<void> {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/placement-assets/${encodeURIComponent(filename)}`, {
             method: 'PUT',
             headers: { 'content-type': 'application/octet-stream', 'x-weft-snapshot-authority': authority,

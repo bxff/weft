@@ -126,6 +126,8 @@ export interface OfflineSessionOptions extends ApplyOptions {
      */
     historyAuthor?: string
     imagePublicationScope?: () => string | null
+    /** Validate the actual bearer immediately before a scoped photo write. */
+    imagePublicationBearerAllowed?: (bearer: string | null | undefined) => boolean
     onHeldImages?: (jobs: HeldImage[], legacy: boolean) => void
     /** Current account and relay, when they still own this editor. */
     eraseEvidenceScope?: () => string | null
@@ -217,6 +219,10 @@ export class OfflineSession {
     }
 
     private photoKey(key: string): string { return `image-photo-v1/${key}` }
+
+    private photoBearerAllowed(bearer: string | null | undefined): boolean {
+        return this.opts.imagePublicationBearerAllowed?.(bearer) ?? true
+    }
 
     private publishHeldImages() {
         const jobs = this.imagePrefix() ? [...this.heldImages.values()] : []
@@ -321,7 +327,7 @@ export class OfflineSession {
                 }
                 try {
                     await this.transport.putPlacementAsset(this.docId, this.pageId, image.filename, photo,
-                        authority, image.placementAssetHash, active)
+                        authority, image.placementAssetHash, bearer => active() && this.photoBearerAllowed(bearer))
                 } catch (error) {
                     if (!active()) return false
                     if (!(error instanceof ImagePublicationRefused)) throw error
@@ -398,10 +404,13 @@ export class OfflineSession {
 
     private async sendImagePublication(gen: number): Promise<void> {
         const publication = this.imagePublication!
-        const active = () => !this.disposed && gen === this.generation && this.imagePublication === publication && !!this.imagePrefix()
+        const prefix = this.imagePrefix()
+        if (!prefix || !publication.key.startsWith(prefix)) return
+        const active = () => !this.disposed && gen === this.generation &&
+            this.imagePublication === publication && this.imagePrefix() === prefix
         if (!active()) return
         const receipt = await this.transport.putImageSnapshot!(this.docId, this.pageId, publication.batch.bytes, {
-            ...publication.batch, canSend: active,
+            ...publication.batch, canSend: bearer => active() && this.photoBearerAllowed(bearer),
         })
         if (!active()) return
         if (!Number.isSafeInteger(receipt.seq) || receipt.seq <= publication.batch.base) {
