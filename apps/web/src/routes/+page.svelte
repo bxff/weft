@@ -75,11 +75,15 @@
                 won&rsquo;t appear in reMarkable&rsquo;s apps.
             </p>
 
-            <p class="my-4">
-                The hosted beta is free and doesn&rsquo;t require reMarkable Connect.
-                The code is open source if you&rsquo;d rather run it yourself.
-                <a href="/pricing" class="wf-link">See pricing &rarr;</a>
-            </p>
+            <section id="pricing" aria-labelledby="pricing-heading" class="mt-8 border-t border-[var(--gray-2)] pt-4">
+                <h2 id="pricing-heading" class="mb-2 text-lg text-[var(--gray-e)]">Pricing</h2>
+                <p>The hosted beta is free and doesn&rsquo;t require reMarkable Connect.</p>
+                <p class="mt-2">
+                    Weft is open source. If you
+                    <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md" class="wf-link">self-host</a>,
+                    you cover hosting and storage. Public editor deployments also need a valid tldraw license key.
+                </p>
+            </section>
         </div>
     </main>
 
