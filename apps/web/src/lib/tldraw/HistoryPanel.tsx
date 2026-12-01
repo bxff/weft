@@ -80,18 +80,30 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
         [docId, pageId, load],
     )
 
-    // Clear this page's history: frees storage, live page untouched,
-    // irreversible (hence the two-click confirm).
+    // Clear older history without touching the current page. Some checkpoints
+    // stay available to offline tablets. Anything removed cannot be restored.
     const [confirmClear, setConfirmClear] = useState(false)
+    const [clearResult, setClearResult] = useState<string | null>(null)
     const clearHistory = useCallback(async () => {
         setBusy('clear-history')
         setError(null)
+        setClearResult(null)
         try {
             const r = await fetch(
                 `${apiBase()}/api/documents/${docId}/pages/${pageId}/clear-history`,
                 { method: 'POST', headers: await authHeaders() },
             )
             if (!r.ok) throw new Error(`clear ${r.status}`)
+            const result = (await r.json()) as {
+                opsDeleted: number
+                snapshotsDeleted: number
+                olderCheckpointsRetained?: boolean
+            }
+            const removed = result.opsDeleted > 0 || result.snapshotsDeleted > 0
+            setClearResult(
+                (removed ? 'Older history was removed.' : 'No history was removed.') +
+                (result.olderCheckpointsRetained ? ' Older checkpoints were kept for sync.' : ''),
+            )
             await load()
         } catch (e) {
             setError(String(e))
@@ -226,9 +238,14 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                                 }}
                             >
                                 {confirmClear
-                                    ? 'really clear? frees space, cannot be undone'
+                                    ? 'remove older history? this cannot be undone'
                                     : 'clear history…'}
                             </button>
+                            {clearResult && (
+                                <div role="status" style={{ ...rowMeta, marginTop: 4 }}>
+                                    {clearResult}
+                                </div>
+                            )}
                         </div>
                     )}
                     </div>

@@ -2069,10 +2069,9 @@ export function startCloud(
         );
       }
 
-      // Clear one page's edit history (#56): raises the truncation floor to
-      // just below the head and drops the unreachable ops + snapshots. Live
-      // bytes are untouched; storage frees immediately; lagging clients
-      // re-bootstrap via the #52 410/OpsTruncated path. Irreversible.
+      // Clear older history below the page's truncation floor. Live bytes
+      // are untouched; lagging clients re-bootstrap via 410. The response
+      // reports what was removed and whether older checkpoints remain.
       const clearMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/clear-history$/.exec(path);
       if (clearMatch && req.method === "POST") {

@@ -490,6 +490,14 @@ test("HISTORY UI: timeline lists edits; panel restore reverts and un-reverts", a
   await expect
     .poll(async () => page.locator(".tl-shape").count(), { timeout: 30_000 })
     .toBe(shapesTwo);
+  const historyPanel = page.getByTestId("history-panel");
+  const clear = historyPanel.getByTestId("history-clear");
+  await clear.click();
+  await expect(clear).toHaveText("remove older history? this cannot be undone");
+  await clear.click();
+  await expect(historyPanel.getByRole("status")).toHaveText(
+    "Older history was removed. Older checkpoints were kept for sync.",
+  );
 });
 
 test("HISTORY UI: CHECKPOINT rows are restorable (migrated page = checkpoints-only timeline)", async ({
@@ -616,6 +624,28 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
     .toBeGreaterThanOrEqual(1);
   const rowCount = await page.getByTestId("history-row").count();
   expect(await restoreButtons.count()).toBe(rowCount - 1);
+
+  const historyPanel = page.getByTestId("history-panel");
+  const clear = historyPanel.getByTestId("history-clear");
+  await clear.click();
+  await clear.click();
+  const result = historyPanel.getByRole("status");
+  await expect(result).toHaveText(
+    "No history was removed. Older checkpoints were kept for sync.",
+  );
+  await expect(restoreButtons).toHaveCount(rowCount - 1);
+
+  // An older relay doesn't know about retained checkpoints, but its counts
+  // still let the browser report that this action did not remove any history.
+  await page.route("**/clear-history", async (route) => {
+    const response = await route.fetch();
+    const { opsDeleted, snapshotsDeleted, floor } = await response.json();
+    await route.fulfill({ response, json: { opsDeleted, snapshotsDeleted, floor } });
+  });
+  await clear.click();
+  await clear.click();
+  await expect(result).toHaveText("No history was removed.");
+  await expect(restoreButtons).toHaveCount(rowCount - 1);
 
   // restore the oldest push (last row): back to one stroke's shapes
   await restoreButtons.last().click();

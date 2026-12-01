@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BelowFloorError, CloudStore, CheckpointUnavailableError } from "../src/store";
 import { startCloud, type CloudServer } from "../src/server";
-import { Pen, PenColor, RmDocument, crdtId } from "@weft/rm-format";
+import { Pen, PenColor, RmDocument, crdtId, createRootText, insertText } from "@weft/rm-format";
 import { polylineToPoints, type Xy } from "@weft/rm-ink/pure";
 import {
   applyOps,
@@ -497,11 +497,13 @@ test("POST /clear-history: live bytes identical, storage freed, old points gone,
     opsDeleted: number;
     snapshotsDeleted: number;
     floor: number;
+    olderCheckpointsRetained: boolean;
   };
   // Clear history retains the head op. Usage counter updates are not ops.
   expect(body.opsDeleted).toBe(opsBefore - 1);
   expect(body.snapshotsDeleted).toBeGreaterThan(0); // the old checkpoints
   expect(body.floor).toBeGreaterThan(0);
+  expect(body.olderCheckpointsRetained).toBe(true); // boundary checkpoint
 
   // the live page is byte-identical
   const liveAfter = await (
@@ -533,7 +535,9 @@ test("POST /clear-history: live bytes identical, storage freed, old points gone,
     `${base}/api/documents/${DOC}/pages/${PAGE}/clear-history`,
     { method: "POST", headers: h() },
   );
-  expect(((await again.json()) as { opsDeleted: number }).opsDeleted).toBe(0);
+  expect(await again.json()).toEqual({
+    opsDeleted: 0, snapshotsDeleted: 0, floor: body.floor, olderCheckpointsRetained: true,
+  });
   // and the retained tail still streams fine from the floor
   expect(
     (
@@ -545,6 +549,52 @@ test("POST /clear-history: live bytes identical, storage freed, old points gone,
   ).toBe(200);
 });
 
+
+test("POST /clear-history reports retained same-cursor tablet checkpoints without changing them", async () => {
+  const DOC = "clear-tablet";
+  const PAGE = "clear-tablet";
+  const token = server.store.mintDeviceToken(USER, "clear history tablet");
+  const endpoint = `${base}/api/documents/${DOC}/pages/${PAGE}`;
+  const deviceHeaders = { "x-device-token": token };
+  const native = RmDocument.empty(WEB_AUTHOR);
+  const put = (revision?: string) => fetch(endpoint + "/rm", {
+    method: "PUT",
+    headers: { ...deviceHeaders, ...(revision ? { "x-base-revision": revision } : {}) },
+    body: native.serialize() as unknown as BodyInit,
+  });
+  const history = () => fetch(endpoint + "/history", { headers: h() });
+  const clear = async () => {
+    const response = await fetch(endpoint + "/clear-history", { method: "POST", headers: h() });
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+
+  expect((await put()).status).toBe(200);
+  const seeded = await (await history()).json();
+  expect(seeded.points).toHaveLength(1);
+  expect(await clear()).toEqual({
+    opsDeleted: 0, snapshotsDeleted: 0, floor: 0, olderCheckpointsRetained: false,
+  });
+
+  const first = await fetch(endpoint + "/rm", { headers: deviceHeaders });
+  const tokenAtFirst = first.headers.get("x-rm-revision")!;
+  createRootText(native);
+  insertText(native, null, "tablet edit", { authorUuid: WEB_AUTHOR });
+  expect((await put(tokenAtFirst)).status).toBe(200);
+  const before = await (await history()).json();
+  expect(before.head).toBe(0);
+  expect(before.points.map(({ kind }: { kind: string }) => kind)).toEqual(["snapshot", "snapshot"]);
+  const bytesBefore = await (await fetch(endpoint + "/rm", { headers: deviceHeaders })).arrayBuffer();
+  const quotaBefore = server.store.usageBytes(USER, "created");
+
+  expect(await clear()).toEqual({
+    opsDeleted: 0, snapshotsDeleted: 0, floor: 0, olderCheckpointsRetained: true,
+  });
+  expect(await (await history()).json()).toEqual(before);
+  expect(server.store.usageBytes(USER, "created")).toBe(quotaBefore);
+  expect(await (await fetch(endpoint + "/rm", { headers: deviceHeaders })).arrayBuffer()).toEqual(bytesBefore);
+  expect(server.store.getSnapshotBytes(USER, DOC, PAGE, seeded.points[0].snapSeq)).not.toBeNull();
+});
 
 test("missing or corrupt history checkpoint refuses reads, reverts and trimming until restored", async () => {
   const dir = mkdtempSync(join(tmpdir(), "weft-required-checkpoint-"));

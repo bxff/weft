@@ -573,14 +573,15 @@ export class CloudStore {
    * bytes stay identical; lagging clients re-bootstrap via 410), then every
    * snapshot pinned below the floor (unreachable by stateAt, revert markers
    * included) is retired in that transaction. Files are removed after commit
-   * and usage triggers refund the bytes. No-op for blob pages and pages with no
-   * history before the current operation.
+   * and usage triggers refund the bytes. Checkpoints at/above the floor can
+   * share an op seq (notably tablet text edits at seq 0). Keep them: offline
+   * tablets can still name an older checkpoint as the base of their edits.
    */
   clearPageHistory(
     user: string,
     doc: string,
     page: string,
-  ): { opsDeleted: number; snapshotsDeleted: number; floor: number } {
+  ): { opsDeleted: number; snapshotsDeleted: number; floor: number; olderCheckpointsRetained: boolean } {
     return this.publishPage(user, doc, page, () => {
       // After a successful clear only the head operation remains. Do not
       // create another checkpoint (and revision) when there is nothing to clear.
@@ -597,7 +598,11 @@ export class CloudStore {
       ).all(user, doc, page, floor);
       this.notePrunedPublications(user, doc, page, retired);
       for (const row of retired) this.retiredPageFiles!.push(row.path);
-      return { opsDeleted, snapshotsDeleted: retired.length, floor };
+      const olderCheckpointsRetained = !!this.db.query(
+        `SELECT 1 FROM page_snapshots
+         WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 1 OFFSET 1`,
+      ).get(user, doc, page);
+      return { opsDeleted, snapshotsDeleted: retired.length, floor, olderCheckpointsRetained };
     });
   }
 

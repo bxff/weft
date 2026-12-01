@@ -1104,7 +1104,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 (desktop bottom-right, phones top-right — see .wf-dock) */}
             <div className="wf-dock" inert={pageUnavailable}>
             <LayersPanel controller={controller} />
-            <HistoryPanel docId={docId} pageId={pageId} />
+            <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
             {meta && (
                 <TemplatePanel
                     docId={docId}
