@@ -20,6 +20,8 @@ import { spawn, type Subprocess } from 'bun'
 import { startCloud, type CloudServer } from '../src/server'
 import { RmDocument, Pen, PenColor, crdtId } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
+import { encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
+import { prepareNotebookRestore, requestDuplicateRecovery } from '../../cli/src/recovery'
 
 const ROOT = join(import.meta.dir, '../../..')
 // WEFT_RMSYNCD overrides for CI (the daemon job builds + points here); a
@@ -778,3 +780,156 @@ itDaemon('an independently paired daemon preserves the full notebook and edits a
         rmSync(root, { force: true, recursive: true })
     }
 }, 40_000)
+
+itDaemon('tablet Duplicate preserves native bytes and recovers only the explicitly selected editable overlay', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-recovery-identity-'))
+    const nativeDirectory = join(root, 'xochitl')
+    const config = join(root, 'cloud.json')
+    const original = '95100000-0000-4000-a000-000000000001'
+    const duplicate = '95100000-0000-4000-a000-000000000002'
+    const folder = '95100000-0000-4000-a000-000000000003'
+    const page = '95100000-0000-4000-a000-000000000004'
+    const copiedPage = '95100000-0000-4000-a000-000000000005'
+    const native = pageWith([[-100, 100, 100, 500]])
+    const user = 'recovery-identity'
+    const overlay: OverlayDocument = { shapes: [{
+        shapeId: 'shape:editable', kind: 'geo', x: 10, y: 20, rotation: 0,
+        props: { geo: 'rectangle' }, rendered: [], renderRevision: '', state: 'live',
+        version: { actor: 'f73f497f-0000-4000-a000-000000000000', ts: 1 },
+    }] }
+    const editedOverlay: OverlayDocument = {
+        shapes: overlay.shapes.map(shape => ({
+            ...shape, x: 30, props: { geo: 'ellipse' }, version: { ...shape.version, ts: 2 },
+        })),
+    }
+    const relay = startCloud({ port: 0, db: join(root, 'relay.db') })
+    const origin = `http://localhost:${relay.port}`
+    const token = relay.store.mintDeviceToken(user, 'synthetic tablet')
+    const link = new Bun.CryptoHasher('sha256').update(`${origin}|${token}`).digest('hex')
+    const recoveryDirectory = join(root, 'recovery-v1', link)
+    const options = { nativeDirectory, recoveryDirectory }
+    const manifest = (id: string, pageId: string) => join(recoveryDirectory, id, pageId, 'checkpoint.json')
+    const writeMetadata = (id: string, name: string, parent: string, type = 'DocumentType') =>
+        writeFileSync(join(nativeDirectory, id + '.metadata'), JSON.stringify({
+            type, visibleName: name, parent, lastModified: String(Date.now()),
+        }))
+    const writeNotebook = (id: string, name: string, pageId: string) => {
+        mkdirSync(join(nativeDirectory, id), { recursive: true })
+        writeFileSync(join(nativeDirectory, id, pageId + '.rm'), native)
+        writeFileSync(join(nativeDirectory, id + '.content'), JSON.stringify({
+            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: pageId }] },
+        }))
+        writeMetadata(id, name, '')
+    }
+    const start = () => spawn([
+        DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', nativeDirectory,
+        '--templates-dir', join(root, 'templates'), '--cloud-config', config,
+    ], {
+        env: { ...process.env, WEFT_TABLET_RECOVERY: '1', CLOUD_PULL_SECS: '2' },
+        stderr: 'ignore', stdout: 'ignore',
+    })
+    let child: Subprocess | undefined
+    const stop = async () => {
+        if (!child) return
+        child.kill('SIGKILL')
+        await child.exited
+        child = undefined
+    }
+    try {
+        mkdirSync(join(root, 'templates'))
+        writeFileSync(config, JSON.stringify({ url: origin, token }))
+        writeNotebook(original, 'Recovery source', page)
+        relay.store.putSnapshot(user, original, page, encodeSnapshot(native, overlay))
+
+        child = start()
+        await until(async () => existsSync(manifest(original, page)) || null)
+        await until(async () => {
+            if (!existsSync(join(root, 'cloud-state.json'))) return null
+            const state = JSON.parse(readFileSync(join(root, 'cloud-state.json'), 'utf8'))
+            return state.revisions?.[`${original}/${page}`] ? true : null
+        })
+        await stop()
+        const before = prepareNotebookRestore({ ...options, notebookId: original })
+        expect(before.pages[0]?.overlay).toEqual(overlay)
+
+        // While the daemon is down, move the whole notebook and model stock
+        // Duplicate with fresh notebook/page IDs but identical native bytes.
+        writeMetadata(folder, 'Target folder', '', 'CollectionType')
+        writeMetadata(original, 'Recovery source', folder)
+        writeNotebook(duplicate, 'Recovery source copy', copiedPage)
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(before)
+        expect(() => prepareNotebookRestore({ ...options, notebookId: duplicate })).toThrow()
+
+        // A browser edit after Duplicate changes the overlay, not the native
+        // page. The bytes of the stock copy also match this newer state.
+        const edit = await fetch(`${origin}/api/documents/${original}/pages/${page}/snapshot`, {
+            method: 'PUT',
+            headers: { authorization: `Bearer dev:${user}` },
+            body: Buffer.from(encodeSnapshot(native, editedOverlay)),
+        })
+        expect(edit.status).toBe(200)
+        child = start()
+        await until(async () => existsSync(manifest(duplicate, copiedPage)) || null)
+        const after = await until(async () => {
+            const candidate = prepareNotebookRestore({ ...options, notebookId: original })
+            return JSON.stringify(candidate.pages[0]?.overlay) !== JSON.stringify(before.pages[0]?.overlay)
+                ? candidate : null
+        })
+        expect(after.pages[0]?.overlay).toMatchObject(editedOverlay)
+        const { documents } = JSON.parse(relay.store.getDocuments(user))
+        expect(documents).toHaveLength(3) // original, native copy, destination folder
+        expect(documents.filter((d: { id: string }) => d.id === original || d.id === duplicate))
+            .toEqual(expect.arrayContaining([
+                expect.objectContaining({ id: original, parent: folder, pages: [expect.objectContaining({ id: page })] }),
+                expect.objectContaining({ id: duplicate, parent: '', pages: [expect.objectContaining({ id: copiedPage })] }),
+            ]))
+        const copy = prepareNotebookRestore({ ...options, notebookId: duplicate })
+        expect(copy.pages[0]?.nativeBase64).toBe(before.pages[0]?.nativeBase64)
+        expect(copy.pages[0]?.nativeBase64).toBe(after.pages[0]?.nativeBase64)
+        expect(copy.pages[0]?.overlay).toMatchObject({ shapes: [] })
+
+        await stop()
+        writeMetadata(duplicate, 'Recovery source copy', folder)
+        child = start()
+        // Wait for restart reconciliation rather than reading only stale
+        // recovery files before the new process has seen the notebook.
+        await until(async () => {
+            const { documents: latest } = JSON.parse(relay.store.getDocuments(user))
+            return latest.some((d: { id: string; parent: string }) => d.id === duplicate && d.parent === folder)
+                ? true : null
+        })
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(after)
+        expect(prepareNotebookRestore({ ...options, notebookId: duplicate })).toEqual(copy)
+
+        const request = {
+            cloud: origin, apiKey: relay.store.mintApiKey(user, 'synthetic recovery').key,
+            source: original, target: duplicate,
+        }
+        const plan = await requestDuplicateRecovery(request)
+        expect(plan?.pages).toEqual([
+            { sourcePage: page, targetPage: copiedPage, sourceRevision: expect.stringMatching(/^ops:/) },
+        ])
+        await requestDuplicateRecovery({ ...request, checkpoint: plan!.checkpoint })
+        const restoredOverlay = await fetch(`${origin}/api/documents/${duplicate}/pages/${copiedPage}/overlay`, {
+            headers: { 'x-api-key': request.apiKey },
+        })
+        expect(restoredOverlay.status).toBe(200)
+        expect(await restoredOverlay.json()).toEqual(after.pages[0]?.overlay)
+
+        // Local sidecars are refreshed by the recovery sweep. Restart to
+        // exercise that sweep deterministically with the copied native file.
+        await stop()
+        child = start()
+        const restored = await until(async () => {
+            const candidate = prepareNotebookRestore({ ...options, notebookId: duplicate })
+            return candidate.pages[0]?.overlay.shapes.length ? candidate : null
+        })
+        expect(restored.pages[0]?.overlay).toEqual(after.pages[0]?.overlay)
+        expect(restored.pages[0]?.nativeBase64).toBe(copy.pages[0]?.nativeBase64)
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(after)
+    } finally {
+        await stop()
+        relay.stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 30_000)

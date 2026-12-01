@@ -8,7 +8,7 @@ export const ACCOUNT_PURGE_ORDER = [
   "sync_exclusions", "web_opens", "documents", "failure_reports", "changes",
   "templates", "thumbnails", "overlays", "assets", "pages", "page_floors",
   "page_ops", "page_snapshots", "files", "user_quotas",
-  "recovery_imports", "recovery_epochs", "user_usage",
+  "recovery_imports", "duplicate_recoveries", "recovery_epochs", "user_usage",
 ] as const;
 // Guarded notebook saves may add these tables even when disabled at runtime.
 const RECEIPT_TABLES = {

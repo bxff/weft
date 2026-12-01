@@ -155,18 +155,22 @@ function serializeRestore(restore: unknown): string {
     return body
 }
 
+function recoveryUrl(cloud: string, path: string): URL {
+    const url = new URL(cloud)
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) || url.username || url.password || url.search || url.hash) {
+        throw Error('Use an HTTPS relay URL (HTTP is only allowed on localhost)')
+    }
+    return new URL(path, url.toString().replace(/\/?$/, '/'))
+}
+
 export async function submitNotebookRestore(opts: {
     cloud: string
     apiKey: string
     restore: ReturnType<typeof prepareNotebookRestore>
     fetch?: typeof fetch
 }) {
-    const url = new URL(opts.cloud)
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-    if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) || url.username || url.password || url.search || url.hash) {
-        throw Error('Use an HTTPS relay URL (HTTP is only allowed on localhost)')
-    }
-    const r = await (opts.fetch ?? fetch)(new URL('api/recovery/notebook', url.toString().replace(/\/?$/, '/')), {
+    const r = await (opts.fetch ?? fetch)(recoveryUrl(opts.cloud, 'api/recovery/notebook'), {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': opts.apiKey },
         body: serializeRestore(opts.restore),
@@ -183,4 +187,41 @@ export async function submitNotebookRestore(opts: {
     if (!result || result.ok !== true || result.notebookId !== opts.restore.notebook.id) {
         throw Error('The relay did not confirm the restore. Check the destination before continuing.')
     }
+}
+
+export async function requestDuplicateRecovery(opts: {
+    cloud: string
+    apiKey: string
+    source: string
+    target: string
+    checkpoint?: string
+    fetch?: typeof fetch
+}) {
+    const { source, target, checkpoint } = opts
+    if (!uuid.test(source) || !uuid.test(target) || source === target || (checkpoint !== undefined && !digest.test(checkpoint))) {
+        throw Error('Use two different notebook UUIDs and a SHA-256 checkpoint from the preview')
+    }
+    const r = await (opts.fetch ?? fetch)(recoveryUrl(opts.cloud, 'api/recovery/duplicate'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': opts.apiKey },
+        body: JSON.stringify({ source, target, checkpoint }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(120_000),
+    })
+    const result = await r.json().catch(() => null)
+    if (!r.ok) {
+        const detail = typeof result?.error === 'string' ? ' ' + result.error : ''
+        throw Error(`Duplicate recovery failed (HTTP ${r.status}).${detail}`)
+    }
+    if (checkpoint) {
+        if (result?.status !== 'applied') throw Error('The relay did not confirm recovery. Retry the same checkpoint.')
+        return null
+    }
+    if (result?.status !== 'preview' || typeof result.checkpoint !== 'string' || !digest.test(result.checkpoint) ||
+        !Array.isArray(result.pages) || !result.pages.length || !result.pages.every((p: Record<string, unknown>) =>
+            p && typeof p.sourcePage === 'string' && uuid.test(p.sourcePage) &&
+            typeof p.targetPage === 'string' && uuid.test(p.targetPage) && typeof p.sourceRevision === 'string')) {
+        throw Error('The relay did not return a valid recovery preview')
+    }
+    return result as { checkpoint: string; pages: { sourcePage: string; targetPage: string; sourceRevision: string }[] }
 }

@@ -23,7 +23,7 @@ import {
 } from "./auth";
 import { SnapshotImageConflict, encodeSnapshot } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
-import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
+import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
 import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
@@ -1173,6 +1173,45 @@ export function startCloud(
         }
         emit(user, { type: "doc.list.changed" });
         return json({ ok: true });
+      }
+
+      if (path === "/api/recovery/duplicate" && req.method === "POST") {
+        if (auth.via !== "apikey") return json({ error: "Duplicate recovery requires an account API key" }, 403);
+        const body = await readJson(req, 1024);
+        if ("error" in body) return body.error;
+        let data: ReturnType<typeof parseDuplicateRecovery>;
+        try {
+          data = parseDuplicateRecovery(JSON.parse(body.text));
+        } catch (error) {
+          return json({ error: error instanceof Error ? error.message : "Invalid duplicate recovery request" }, 400);
+        }
+        let result: ReturnType<typeof store.recoverDuplicate>;
+        try {
+          result = store.recoverDuplicate(user, data, stage => {
+            if (stage === "before") {
+              const guard = uploadGuard(user, data.target);
+              if (guard) throw guard;
+              return;
+            }
+            const limit = quotaFor(user, "created");
+            if (limit > 0 && store.usageBytes(user, "created") > limit) throw quotaError(user, "created");
+            const capacity = atCapacity(user);
+            if (capacity) throw capacity;
+          });
+        } catch (error) {
+          if (error instanceof Response) return error;
+          throw error;
+        }
+        if ("error" in result) return json(result, 409);
+        if (result.status === "applied") {
+          for (const { targetPage } of result.pages) {
+            emit(user, {
+              type: "page.changed", doc: data.target, page: targetPage,
+              revision: store.deviceRevision(user, data.target, targetPage), origin: "client", originClientId: null,
+            });
+          }
+        }
+        return json(result, result.status === "applied" && result.pages.length > 0 ? 201 : 200);
       }
 
       if (path === "/api/recovery/notebook" && req.method === "POST") {
