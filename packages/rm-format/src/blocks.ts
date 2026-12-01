@@ -190,6 +190,8 @@ export interface TextItem {
     deletedLength: number
     /** string fragment | format code | null (no value subblock on wire). */
     value: string | number | null
+    /** Original value body when the canonical writer would discard bytes. */
+    valueWire?: { decoded: string | number; bytes: Uint8Array }
 }
 
 /** Any block we could not fully parse: preserved verbatim. */
@@ -613,14 +615,15 @@ function readRootText(reader: TaggedBlockReader, version: BlockVersion): RootTex
         const leftId = reader.readId(3)
         const rightId = reader.readId(4)
         const deletedLength = reader.readInt(5)
-        let value: string | number | null = null
+        const item: TextItem = { itemId, leftId, rightId, deletedLength, value: null }
         if (reader.hasSubblock(6)) {
-            const [text, fmt] = reader.readStringWithFormat(6)
-            value = fmt !== null ? fmt : text
+            const [text, fmt, original] = reader.readStringWithFormat(6)
+            item.value = fmt ?? text
+            if (original) item.valueWire = { decoded: item.value, bytes: original }
         }
         const itemExtra = reader.endSubblock()
         if (itemExtra.length > 0) throw new Error('text item leftover')
-        textItems.push({ itemId, leftId, rightId, deletedLength, value })
+        textItems.push(item)
     }
     assertEmpty(reader.endSubblock(), 'rootText 2.1.1')
     assertEmpty(reader.endSubblock(), 'rootText 2.1')
@@ -919,7 +922,9 @@ function writeBlockBody(writer: TaggedBlockWriter, block: RmBlock): void {
                                 writer.writeId(3, item.leftId)
                                 writer.writeId(4, item.rightId)
                                 writer.writeInt(5, item.deletedLength)
-                                if (item.value !== null) {
+                                if (item.valueWire && item.value === item.valueWire.decoded) {
+                                    writer.writeBytesSubblock(6, item.valueWire.bytes)
+                                } else if (item.value !== null) {
                                     if (typeof item.value === 'number') {
                                         writer.writeStringWithFormat(6, '', item.value)
                                     } else {

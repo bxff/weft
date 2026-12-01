@@ -123,15 +123,27 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 expect(await devices(bearer(keys[user]))).toEqual([])
                 await expect(page.getByRole('link', { name: 'Read the Hosted Terms' })).toHaveAttribute('href', '/terms')
                 await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
-                const paired = page.waitForResponse(response => response.url() === pairUrl && response.request().method() === 'POST')
-                await generate.click()
-                const response = await paired
+                const attempt = async () => {
+                    const paired = page.waitForResponse(response => response.url() === pairUrl && response.request().method() === 'POST')
+                    await generate.click()
+                    return paired
+                }
+                const response = await attempt()
                 expect(response.status()).toBe(expected)
                 expect(calls).toBe(1)
 
                 if (expected === 503) {
                     expect(await response.json()).toMatchObject({ reason: 'capacity' })
-                    await expect(page.getByText('Server error minting token (503).')).toBeVisible()
+                    const capacity = page.getByText('This Weft server is at capacity.', { exact: false })
+                    await expect(capacity).toBeVisible()
+                    await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeDisabled()
+                    await expect(generate).toBeEnabled()
+
+                    const retry = await attempt()
+                    expect(retry.status()).toBe(503)
+                    expect(await retry.json()).toMatchObject({ reason: 'capacity' })
+                    expect(calls).toBe(2)
+                    await expect(capacity).toBeVisible()
                     expect(await devices(bearer(keys[user]))).toEqual([])
                     return
                 }

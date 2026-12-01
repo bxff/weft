@@ -5,7 +5,7 @@
  */
 
 import { RmDocument } from '@weft/rm-format'
-import { applyOps, type ApplyOptions, type LocalOp } from './apply-ops'
+import { applyOps, type ApplyOptions, type ImageMoveOp, type LocalOp } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
     applyInkDeltas,
@@ -24,6 +24,7 @@ import type { OpRecord, PageEvent, Transport } from './transport'
 import {
     EngineFailure,
     type FailureReport,
+    type ItemRef,
     type OverlayDocument,
     type OverlayShape,
     type ViewPatch,
@@ -113,6 +114,7 @@ export class OfflineSession {
     private lastSnapshotSeq = 0
     private bootstrapped = false
     private inflight: Promise<void> | null = null
+    private localEdit: Promise<unknown> | null = null
     private unsubscribe: (() => void) | null = null
     private retryTimer: ReturnType<typeof setInterval> | null = null
     private disposed = false
@@ -234,12 +236,12 @@ export class OfflineSession {
     }
 
     /** Keep queue mutations ordered while a transfer waits for storage commit. */
-    private writePending(fn: () => Promise<void>): Promise<void> {
+    private writePending<T>(fn: () => Promise<T>): Promise<T> {
         const write = this.pendingWrites.then(() => {
             if (this.unverifiedOutboxOnClose) throw new Error('Could not verify the saved outbox before closing')
             return fn()
         })
-        this.pendingWrites = write.catch(() => {})
+        this.pendingWrites = write.then(() => {}, () => {})
         return write
     }
 
@@ -283,6 +285,7 @@ export class OfflineSession {
                 if (!Array.isArray(ops) || !ops.every((op) => op && typeof op.type === 'string')) {
                     return
                 }
+                while (this.localEdit) await this.localEdit.catch(() => {})
                 await this.writePending(async () => {
                     if (this.disposed) return
                     if (ops.length === 0) {
@@ -344,6 +347,7 @@ export class OfflineSession {
         base: RmDocument
         overlayVersion: number
         applied: LocalOp[]
+        imageMoves: Map<ImageMoveOp, ItemRef> | undefined
     } | null = null
 
     /** Cheap change-detection key: any content-affecting mutation moves it.
@@ -386,20 +390,25 @@ export class OfflineSession {
             incr.applied.length <= this.pendingOps.length &&
             incr.applied.every((op, i) => op === this.pendingOps[i])
         ) {
-            applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
+            const { imageMoves } = applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
+            if (imageMoves) {
+                incr.imageMoves ??= new Map()
+                for (const [op, ref] of imageMoves) incr.imageMoves.set(op, ref)
+            }
             incr.applied = [...this.pendingOps]
             this.viewCache = { key, doc: incr.doc, overlay: incr.overlay }
             return this.viewCache
         }
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
-        applyOps(doc, overlay, this.pendingOps, this.opts)
+        const { imageMoves } = applyOps(doc, overlay, this.pendingOps, this.opts)
         this.viewIncr = {
             doc,
             overlay,
             base: this.baseDoc,
             overlayVersion: this.overlayVersion,
             applied: [...this.pendingOps],
+            imageMoves,
         }
         this.viewCache = { key, doc, overlay }
         return this.viewCache
@@ -408,6 +417,12 @@ export class OfflineSession {
     /** Local view = base with pending ops applied. */
     get document(): RmDocument {
         return this.buildView().doc
+    }
+
+    /** The exact replacement minted for this pending gesture in the current view. */
+    imageMoveTarget(op: ImageMoveOp): ItemRef | undefined {
+        const { doc } = this.buildView()
+        if (this.viewIncr?.doc === doc) return this.viewIncr.imageMoves?.get(op)
     }
 
     get currentOverlay(): OverlayDocument {
@@ -561,17 +576,51 @@ export class OfflineSession {
         await this.reconcile()
     }
 
-    /**
-     * Push pending ops / pull foreign changes. Safe to call any time;
-     * concurrent calls await the same in-flight run (a second call made
-     * DURING a run schedules nothing new — pending ops queued mid-run are
-     * picked up by the run's own loop).
-     */
     private inflightAt = 0
     private generation = 0
 
+    /** Plan against a stable local view, then commit the entire journal once.
+     * Each staged op is visible to the next planning step. A failed write
+     * rolls back this edit only. In-flight relay replies wait to change the
+     * view, but the local edit never waits for the relay. */
+    async applyStableLocalBatch<T>(plan: (stage: (op: LocalOp) => void) => T): Promise<T> {
+        const previous = this.localEdit ?? this.pendingWrites
+        const work = previous.catch(() => {}).then(() => this.writePending(async () => {
+            const start = this.pendingOps.length
+            const wasCommitted = this.pendingLocallyCommitted
+            try {
+                const result = plan((op) => {
+                    this.pendingOps.push(op)
+                    this.pendingVersion++
+                })
+                const changed = this.pendingOps.length !== start
+                if (changed) await this.commitPendingEdits()
+                return { result, changed }
+            } catch (error) {
+                this.pendingOps.splice(start)
+                this.pendingVersion++
+                this.pendingLocallyCommitted = wasCommitted
+                throw error
+            }
+        }))
+        const gate = work.finally(() => {
+            if (this.localEdit === gate) this.localEdit = null
+        })
+        this.localEdit = gate
+        const { result, changed } = await gate
+        if (changed && !this.disposed) {
+            this.status({ state: 'pending', ops: this.pendingOps.length })
+            void this.reconcile()
+        }
+        return result
+    }
+
+    /** Push local edits and pull peer changes, serialized for this page. */
     reconcile(): Promise<void> {
         if (this.disposed) return Promise.resolve()
+        if (this.localEdit) {
+            return this.localEdit.catch(() => {}).then(() => this.reconcile())
+        }
         // Watchdog backstop: transport calls hard-timeout (20s), but if
         // `inflight` ever stays pending past the watchdog, abandon the chain
         // instead of queueing behind it forever. The generation counter
@@ -681,6 +730,7 @@ export class OfflineSession {
             )
         }
         let committed = false
+        while (this.localEdit) await this.localEdit.catch(() => {})
         await this.writePending(async () => {
             // The watchdog may have replaced this run during the relay call
             // or while this acknowledgement waited for a queue transfer.
@@ -744,6 +794,7 @@ export class OfflineSession {
             if (!active()) return false
             records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0)
         }
+        while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
 
         const batch = records.map((r) => decodeOp(r.op))

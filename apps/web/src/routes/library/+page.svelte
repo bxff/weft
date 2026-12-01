@@ -2,21 +2,21 @@
     import { onMount } from 'svelte'
     import { page } from '$app/state'
     import { replaceState } from '$app/navigation'
-    import { transport, cachedDocuments } from '$lib/transport'
-    import { connection, watchRelayChange } from '$lib/settings'
+    import { transport, cachedDocuments, scopedDocuments, LibrarySelectionChanged } from '$lib/transport'
+    import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import { readCachedDocumentList } from '$lib/library-cache'
-    import { currentUserLabel, signIn, signOut, getAuthToken, ensureClerk, isKnownSignedOut, localPreferenceOwner } from '$lib/auth'
+    import { clerkEnabled, signIn, signOut, ensureClerk, isKnownSignedOut, libraryViewScope, libraryUserLabel } from '$lib/auth'
     import { EngineFailure, type DocumentInfo } from '@weft/sync-engine'
     import AuthImg from '$lib/components/AuthImg.svelte'
     import { clearAssetMisses } from '$lib/authedAsset'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
 
     let docs = $state<DocumentInfo[]>([])
-    let health = $state<{ model: string; firmware: string } | null>(null)
     let error = $state<string | null>(null)
     let unauthorized = $state(false)
     let loaded = $state(false)
     let thumbnailRefresh = $state(0)
+    let beforeCoverRevalidate = $state<Promise<void> | undefined>(undefined)
     // The open folder lives in the URL (?folder=...) so leaving for a note and
     // returning lands in the same folder.
     let currentFolder = $state(page.url.searchParams.get('folder') ?? '')
@@ -27,23 +27,73 @@
         else url.searchParams.delete('folder')
         replaceState(url, {})
     }
-    let cloud = $state(false)
     let userLabel = $state<string | null>(null)
+    let setupFlow = $state(page.url.searchParams.get('setup') === '1')
+    const setupMessages = {
+        checking: ['Checking your tablet…', 'Checking whether a tablet has reached Weft.'],
+        'not-started': ['Set up your tablet to sync', 'Connect your reMarkable to this account to see its notebooks here.'],
+        waiting: ['Waiting for your tablet', 'A setup command exists for this account. Run it if you haven’t yet, then keep your tablet awake and on Wi-Fi.'],
+        active: ['A tablet reached Weft', 'No notebooks have appeared yet. The first upload can take a while. If your tablet has notebooks, check which are included in sync.'],
+        contacted: ['Waiting for a tablet check-in', 'A tablet has connected to this account before. If you expect notebooks here, wake it and check its Wi-Fi and sync settings.'],
+        unavailable: ['No notebooks in Weft yet', 'We couldn’t check tablet status. If you just set it up, leave it awake and on Wi-Fi and check again.'],
+    } as const
+    let setupState = $state<keyof typeof setupMessages>('checking')
+    let checkAgain = () => {}
+
+    function finishSetupView() {
+        setupFlow = false
+        const url = new URL(page.url)
+        url.searchParams.delete('setup')
+        replaceState(url, {})
+    }
+
+    let viewScope = $state<string | null>(null)
+    let checkingAccount = $state(true)
+    let signingOut = $state(false)
+    let leaving = () => {}
+    let rejectedScope: string | null = null
+
+    function paintSelectedAccount() {
+        const scope = libraryViewScope()
+        if (scope !== null && scope === rejectedScope) return
+        userLabel = libraryUserLabel(scope)
+        if (viewScope !== scope) {
+            viewScope = scope
+            setupState = 'checking'
+            const cached = readCachedDocumentList(scope)
+            docs = cached ?? []
+            loaded = cached !== null
+            if (scope !== null) {
+                unauthorized = false
+                error = null
+            }
+        }
+    }
 
     async function loadDocuments(source = transport(), refresh = false, signal?: AbortSignal) {
+        const startedScope = libraryViewScope()
         try {
-            const fresh = await cachedDocuments(source, refresh)
-            if (signal?.aborted) return
+            const { scope, docs: fresh } = await scopedDocuments(source, refresh)
+            if (signal?.aborted || signingOut || scope !== libraryViewScope()) return
+            rejectedScope = null
+            paintSelectedAccount()
             docs = fresh
             unauthorized = false
             error = null
+            loaded = true
         } catch (failure) {
-            if (signal?.aborted) return
-            unauthorized = failure instanceof EngineFailure && failure.error._tag === 'Unauthorized'
-            if (unauthorized) docs = []
+            if (signal?.aborted || signingOut || failure instanceof LibrarySelectionChanged ||
+                (startedScope !== null && startedScope !== libraryViewScope())) return
+            const wasUnauthorized = failure instanceof EngineFailure && failure.error._tag === 'Unauthorized'
+            unauthorized = wasUnauthorized
+            if (wasUnauthorized) {
+                rejectedScope = libraryViewScope()
+                docs = []
+                viewScope = null
+                userLabel = null
+            }
             error = String(failure)
-        } finally {
-            if (!signal?.aborted) loaded = true
+            loaded = true
         }
     }
 
@@ -52,59 +102,118 @@
         const reopen = () => {
             relayWatcher.abort()
             docs = []
+            viewScope = null
             userLabel = null
             location.reload()
         }
+        leaving = () => relayWatcher.abort()
         watchRelayChange(reopen, relayWatcher.signal)
-        let owner = localPreferenceOwner()
-        const checkAccount = () => {
-            if (relayWatcher.signal.aborted) return
-            const next = localPreferenceOwner()
-            if (owner !== null && next !== owner && (next !== null || isKnownSignedOut())) reopen()
-            else if (next !== null) owner = next
-        }
-        window.addEventListener('storage', checkAccount, { signal: relayWatcher.signal })
         const source = transport()
-        const initialRead = loadDocuments(source, false, relayWatcher.signal)
-        let stopAccountWatch: void | (() => void)
-        void ensureClerk().then((clerk) => {
+        const signal = relayWatcher.signal
+        let checkingSetup = false
+        let olderRelay = false
+        const refreshLibrary = async (refresh = false) => {
+            await loadDocuments(source, refresh, signal)
+            const scope = viewScope
+            if (signal.aborted || !scope || scope !== libraryViewScope() ||
+                error || docs.length || checkingSetup || olderRelay) return
+            checkingSetup = true
+            try {
+                const status = await source.tabletSetup(signal, token => !!token && libraryViewScope(token) === scope)
+                if (signal.aborted || scope !== libraryViewScope()) return
+                olderRelay = status === null
+                setupState = status ? (status.active ? 'active' : status.state) : 'unavailable'
+            } catch {
+                if (!signal.aborted && scope === libraryViewScope()) setupState = 'unavailable'
+            } finally {
+                checkingSetup = false
+            }
+        }
+        checkAgain = () => void refreshLibrary(true)
+        // A warm cover can paint immediately. Give the first socket catch-up
+        // a short chance to replace, rather than duplicate, its background
+        // GET. Missing images never wait; a slow/absent socket cannot stall a
+        // warm revalidation once this deadline has passed.
+        let allowCoverValidation = () => {}
+        beforeCoverRevalidate = new Promise<void>(resolve => (allowCoverValidation = resolve))
+        const coverDeadline = setTimeout(allowCoverValidation, 120)
+        const revalidateCovers = () => {
+            clearTimeout(coverDeadline)
+            allowCoverValidation()
+        }
+        if (source.pageEventsConnection) revalidateCovers()
+        const checkAccount = (readNewAccount = false) => {
             if (relayWatcher.signal.aborted) return
-            checkAccount()
-            if (!relayWatcher.signal.aborted) stopAccountWatch = clerk?.addListener(checkAccount)
-        }).catch(() => {})
-        // Re-entering the library: forget remembered 404s so thumbnails that
-        // arrived while away get one fresh attempt instead of a blank tile.
+            const previous = viewScope
+            const next = libraryViewScope()
+            if (previous !== null && next !== previous && (next !== null || isKnownSignedOut())) reopen()
+            else {
+                paintSelectedAccount()
+                if (readNewAccount && next !== null && next !== previous && next !== rejectedScope) {
+                    void refreshLibrary()
+                }
+            }
+        }
+        const provider = clerkPublishableKey()
+        window.addEventListener('storage', () => {
+            if (clerkPublishableKey() !== provider) reopen()
+            else checkAccount(true)
+        }, { signal: relayWatcher.signal })
         clearAssetMisses()
-        cloud = connection().mode === 'cloud'
-        if (cloud) {
-            void currentUserLabel().then((label) => {
-                if (!relayWatcher.signal.aborted) userLabel = label
+        paintSelectedAccount()
+        let firstReadSettled = false
+        void refreshLibrary().finally(() => (firstReadSettled = true))
+        let stopAccountWatch: void | (() => void)
+        if (clerkEnabled()) {
+            void ensureClerk().then((clerk) => {
+                if (relayWatcher.signal.aborted) return
+                // The SDK can confirm the same owner before a fresh token
+                // or library GET finishes. Reuse just that owner's cache now.
+                checkAccount(firstReadSettled)
+                if (!relayWatcher.signal.aborted) stopAccountWatch = clerk?.addListener(() => checkAccount(true))
+            }).catch(() => {}).finally(() => {
+                if (!relayWatcher.signal.aborted) checkingAccount = false
             })
-        }
-        // Paint the selected account's last successful list while refreshing.
-        const cached = readCachedDocumentList()
-        if (cached) {
-            docs = cached
-            loaded = true
-        }
-        void initialRead.then(() => {
-            if (relayWatcher.signal.aborted) return
-            void source.health().then((fresh) => {
-                if (!relayWatcher.signal.aborted) health = fresh
-            }).catch(() => {})
-        })
+        } else checkingAccount = false
         const unsubscribe = source.subscribeDocList(() => {
             // New content may include thumbnails that previously 404'd.
             clearAssetMisses()
             thumbnailRefresh++
-            void loadDocuments(source, false, relayWatcher.signal)
+            revalidateCovers()
+            void refreshLibrary()
         })
+        // The doc-list socket is the normal update path. During guided setup,
+        // also check briefly in the foreground if that connection is blocked.
+        const deadline = Date.now() + 120_000
+        const setupTimer = setupFlow ? window.setInterval(() => {
+            if (!setupFlow || docs.length || unauthorized || Date.now() >= deadline) {
+                window.clearInterval(setupTimer)
+            } else if (!document.hidden) {
+                void refreshLibrary()
+            }
+        }, 10_000) : undefined
+        window.addEventListener('online', () => void refreshLibrary(), { signal })
+        document.addEventListener('visibilitychange', () => {
+            if (setupFlow && !docs.length && !document.hidden) void refreshLibrary()
+        }, { signal })
         return () => {
             relayWatcher.abort()
+            window.clearInterval(setupTimer)
+            revalidateCovers()
             stopAccountWatch?.()
             unsubscribe()
         }
     })
+
+    function leaveAccount() {
+        signingOut = true
+        leaving()
+        docs = []
+        viewScope = null
+        userLabel = null
+        loaded = false
+        void signOut().catch(() => {}).finally(() => location.reload())
+    }
 
     // Folders sit above the documents and sort alphabetically, matching the tablet.
     const folders = $derived(
@@ -401,18 +510,18 @@
 <div
     class="min-h-screen"
     ondragenter={(e) => {
-        if (!cloud || !isFileDrag(e)) return
+        if (!viewScope || !isFileDrag(e)) return
         e.preventDefault()
         fileDragDepth += 1
     }}
     ondragover={(e) => {
-        if (cloud && isFileDrag(e)) e.preventDefault()
+        if (viewScope && isFileDrag(e)) e.preventDefault()
     }}
     ondragleave={(e) => {
-        if (cloud && isFileDrag(e)) fileDragDepth = Math.max(0, fileDragDepth - 1)
+        if (viewScope && isFileDrag(e)) fileDragDepth = Math.max(0, fileDragDepth - 1)
     }}
     ondrop={(e) => {
-        if (!cloud || !isFileDrag(e)) return
+        if (!viewScope || !isFileDrag(e)) return
         e.preventDefault()
         fileDragDepth = 0
         const files = Array.from(e.dataTransfer?.files ?? [])
@@ -433,22 +542,24 @@
                  one row instead of squishing into a column -->
             <nav class="flex shrink-0 items-center gap-3 text-[1rem] sm:gap-4">
                 <span class="hidden text-gray-7 sm:inline">
-                    {#if cloud}{userLabel ?? ''}{:else if health}{health.model || 'tablet'}{:else}offline{/if}
+                    {userLabel ?? (checkingAccount ? 'Checking account…' : '')}
                 </span>
                 <span class="hidden text-gray-6 sm:inline">|</span>
                 <a href="/settings" class="wf-nav">Settings</a>
-                {#if cloud && userLabel}
-                    <button class="wf-nav cursor-pointer" onclick={() => void signOut().then(() => location.reload())}>
+                {#if viewScope && userLabel}
+                    <button class="wf-nav cursor-pointer" onclick={leaveAccount}>
                         Sign out
                     </button>
+                {:else if checkingAccount}
+                    <span class="invisible wf-nav" aria-hidden="true">Sign out</span>
                 {/if}
             </nav>
         </div>
     </header>
 
-    {#if cloud}<StorageBanner />{/if}
+    {#if viewScope}<StorageBanner />{/if}
 
-    {#if importBusy || importErrors.length}
+    {#if viewScope && (importBusy || importErrors.length)}
         <div class="mx-auto max-w-[1280px] px-4 pt-4 text-[13px]">
             {#if importBusy}<p style="color: var(--gray-7)">Importing {importBusy}…</p>{/if}
             {#each importErrors as err (err)}
@@ -459,8 +570,8 @@
 
     <main class="mx-auto max-w-[1280px] px-4 pb-20">
         {#if !loaded}
-            <p class="py-24 text-center text-gray-7">Loading…</p>
-        {:else if unauthorized && cloud}
+            <p class="py-24 text-center text-gray-7" role="status">Loading notebooks…</p>
+        {:else if unauthorized}
             <div class="mx-auto mt-24 max-w-sm border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
                 <p class="text-gray-7">Signed out</p>
                 <h2 class="mt-3 text-2xl font-bold" style="color: var(--gray-f)">Sign in to see your notebooks</h2>
@@ -469,20 +580,33 @@
         {:else if error && docs.length === 0}
             <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
                 <p class="text-gray-7">Couldn’t load your notebooks.</p>
-                <button onclick={() => void loadDocuments(transport(), true)} class="wf-link mt-5 inline-block cursor-pointer">Retry</button>
+                <button onclick={() => checkAgain()} class="wf-link mt-5 inline-block cursor-pointer">Retry</button>
             </div>
-        {:else if cloud && docs.length === 0}
+        {:else if viewScope && docs.length === 0}
             <!-- A successful empty list is the setup state. -->
             <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
-                <p class="text-gray-7">No notebooks yet</p>
-                <h2 class="mt-3 text-2xl font-bold" style="color: var(--gray-f)">Set up your tablet to sync</h2>
-                <p class="mt-3 text-sm leading-relaxed" style="color: var(--gray-7)">
-                    You're signed in. Pair your reMarkable once and its notebooks
-                    sync to your account here automatically.
-                </p>
-                <a href="/install" class="wf-link mt-5 inline-block">Set up your tablet &rarr;</a>
+                <div role="status">
+                    <h2 class="text-2xl font-bold" style="color: var(--gray-f)">{setupMessages[setupState][0]}</h2>
+                    <p class="mt-3 text-sm leading-relaxed text-gray-7">{setupMessages[setupState][1]}</p>
+                </div>
+                {#if setupState !== 'checking'}
+                    <div class="mt-5 flex flex-wrap items-center justify-center gap-4">
+                        {#if setupState === 'active' || setupState === 'contacted'}
+                            <a href="/settings" class="wf-link">Sync settings</a>
+                        {:else}
+                            <a href="/install" class="wf-link">Setup instructions &rarr;</a>
+                        {/if}
+                        <button onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
+                    </div>
+                {/if}
             </div>
-        {:else}
+        {:else if viewScope}
+            {#if setupFlow}
+                <div class="flex flex-wrap items-baseline justify-between gap-2 pt-4 text-sm text-gray-7">
+                    <p>Notebook names can appear before their pages and files finish uploading.</p>
+                    <button onclick={finishSetupView} class="wf-link cursor-pointer">Dismiss</button>
+                </div>
+            {/if}
             <!-- title row -->
             <div class="flex items-baseline justify-between border-b py-8" style="border-color: var(--gray-2)">
                 <div class="flex items-baseline gap-4">
@@ -609,7 +733,7 @@
                         <div class="group">
                         <a
                             href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
-                            draggable={cloud}
+                            draggable={true}
                             ondragstart={(e) => {
                                 dragId = doc.id
                                 e.dataTransfer?.setData('text/plain', doc.id)
@@ -624,13 +748,16 @@
                                 class="relative aspect-[3/4] overflow-hidden border transition group-hover:border-[var(--gray-f)]"
                                 style="border-color: var(--gray-2); border-radius: var(--radius); background-color: var(--gray-1)"
                             >
-                                <AuthImg
-                                    paths={thumbPaths}
-                                    refreshKey={thumbnailRefresh}
-                                    alt=""
-                                    class="absolute inset-0 h-full w-full object-cover object-top"
-                                    placeholder={doc.name}
-                                />
+                                {#key `${viewScope}/${coverPageId}`}
+                                    <AuthImg
+                                        paths={thumbPaths}
+                                        refreshKey={thumbnailRefresh}
+                                        beforeRevalidate={beforeCoverRevalidate}
+                                        alt=""
+                                        class="absolute inset-0 h-full w-full object-cover object-top"
+                                        placeholder={doc.name}
+                                    />
+                                {/key}
                                 {#if doc.type !== 'notebook'}
                                     <span class="absolute top-2 right-2 border px-1.5 py-0.5 text-gray-7" style="background: var(--gray-0); border-color: var(--gray-3); border-radius: 2px; font-size: 9.5px">
                                         {doc.type}
@@ -644,19 +771,17 @@
                         </a>
                         <div class="flex items-baseline justify-between">
                             <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
-                            {#if cloud}
-                                <button
-                                    class="wf-move-btn text-[10.5px]"
-                                    style="color: var(--gray-6); background: none; border: none; cursor: pointer; padding: 0"
-                                    data-testid={`move-open-${doc.id}`}
-                                    onclick={(e) => {
-                                        e.preventDefault()
-                                        moveTarget = doc
-                                    }}
-                                >
-                                    move…
-                                </button>
-                            {/if}
+                            <button
+                                class="wf-move-btn text-[10.5px]"
+                                style="color: var(--gray-6); background: none; border: none; cursor: pointer; padding: 0"
+                                data-testid={`move-open-${doc.id}`}
+                                onclick={(e) => {
+                                    e.preventDefault()
+                                    moveTarget = doc
+                                }}
+                            >
+                                move…
+                            </button>
                         </div>
                         </div>
                     {/if}
@@ -665,7 +790,7 @@
         {/if}
     </main>
 
-    {#if moveTarget}
+    {#if viewScope && moveTarget}
         {#snippet moveNode(items: DocumentInfo[], depth: number)}
             {#each items as f (f.id)}
                 <div class="flex items-center gap-1" style={`padding-left: ${depth * 16}px`}>
