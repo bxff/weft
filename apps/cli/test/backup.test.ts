@@ -394,11 +394,24 @@ test('desktop backup requires its loopback origin and session and verifies saved
                 expect(requests).toEqual(['/documents/'])
                 expect((await post('/backup')).status).toBe(202)
                 const done = await finished()
+                expect(done.freshBackup).toBe(true)
                 expect(done.report.downloadComplete).toBe(true)
                 expect(done.report.documents[0].archiveType).toBe('notebook')
                 expect(done.report.documents[0].archiveSha256).toMatch(/^[a-f0-9]{64}$/)
                 expect(await readFile(join(output, 'library/Notebook.rmdoc'))).toEqual(note)
-                expect((await verifyStockBackup(output)).downloadComplete).toBe(true)
+                expect((await post('/verify', { output })).status).toBe(202)
+                const saved = await finished()
+                expect(saved.report.downloadComplete).toBe(true)
+                expect(saved.freshBackup).toBe(false)
+
+                const manifestPath = join(output, 'manifest.json')
+                const original = await readFile(manifestPath, 'utf8')
+                const manifest = JSON.parse(original)
+                for (const mismatch of [{ saved: 2 }, { totalArchiveBytes: note.length + 1 }, { overUsbImportLimit: 1 }]) {
+                    await writeFile(manifestPath, JSON.stringify({ ...manifest, ...mismatch }))
+                    await expect(verifyStockBackup(output)).rejects.toThrow('inconsistent archive counts or sizes')
+                }
+                await writeFile(manifestPath, original)
 
                 const edited = Buffer.from(note)
                 edited[12] ^= 1

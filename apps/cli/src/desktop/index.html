@@ -40,7 +40,11 @@
             <p>The USB list covers items visible under <strong>My files</strong>. Check your tablet for cloud-only items and download them first. USB cannot verify deleted items, account data, settings, tags, or custom templates. Folder paths are recorded, but you rebuild folders when importing.</p>
             <p>An archive checksum confirms saved bytes. The tablet may report no revision for some files, and an unchanged list cannot prove a snapshot of the whole tablet. Check editable ink, annotations, and pages after import. If something important is missing or cannot be imported, keep the tablet as it is until you have another verified copy.</p>
             <p id="restore-blocker" class="aside">Scan and save a backup to check which archives this wizard can guide you through importing.</p>
-            <label id="review-row" class="check" hidden><input type="checkbox" id="review"> I’ve reviewed what’s missing and separately protected anything else I need.</label>
+            <div id="review-row" hidden>
+                <p><a href="https://weft.page/install" target="_blank" rel="noopener noreferrer">Prepare your Weft setup command</a> before changing the tablet. For self-hosted Weft, open your own server’s setup page.</p>
+                <label class="check"><input type="checkbox" id="review"> I’ve prepared the setup command and protected the files I need to restore.</label>
+            </div>
+            <label id="existing-row" class="check" hidden><input type="checkbox" id="existing-reset"> The tablet has already been reset. Show import instructions for this backup.</label>
         </section>
         <section id="developer" aria-labelledby="developer-title" hidden>
             <h2 id="developer-title">Enable Developer Mode on the tablet</h2>

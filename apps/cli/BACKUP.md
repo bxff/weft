@@ -12,7 +12,9 @@ From a source checkout with Bun installed, run `bun install` and then
 talks only to a local helper. Scan the tablet, review the inventory and free
 space, and save the archives to a new backup folder. Use **Verify saved backup**
 to recheck its manifest and archive checksums, including after restarting the
-wizard. Use **Quit** in the wizard to stop the helper.
+wizard. This checks only the saved copy and can guide a manual import after
+the tablet has already reset. Make a fresh USB backup to get pre-reset
+guidance. Use **Quit** in the wizard to stop the helper.
 
 The guided setup pauses on missing, unverifiable, or unsupported archives.
 It can guide manual stock USB import for native notebooks, PDFs, and EPUBs

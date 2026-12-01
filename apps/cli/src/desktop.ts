@@ -19,12 +19,13 @@ export function startBackupWizard(stockOrigin?: string) {
     let progress: SavedDocument[] = []
     let available: string | null = null
     let report: BackupReport | undefined
+    let freshBackup = false
     let error: string | undefined
     let active: AbortController | undefined
     let phase: 'scan' | 'backup' | 'verify' | undefined
     let closing = false
 
-    const getState = () => ({ output, inventory, available, report, error, progress, phase })
+    const getState = () => ({ output, inventory, available, report, freshBackup, error, progress, phase })
     const begin = (name: NonNullable<typeof phase>, run: (signal: AbortSignal) => Promise<void>) => {
         active = new AbortController()
         const signal = active.signal
@@ -86,6 +87,7 @@ export function startBackupWizard(stockOrigin?: string) {
                     report = await saveStockBackup({
                         output, items: inventory, signal, progress: result => { progress.push(result) },
                     }, stockOrigin)
+                    freshBackup = report.downloadComplete
                 })
                 return json(getState(), 202)
             }
@@ -100,6 +102,7 @@ export function startBackupWizard(stockOrigin?: string) {
                 inventory = []
                 progress = []
                 report = undefined
+                freshBackup = false
                 available = null
                 if (path === '/scan') begin('scan', async signal => {
                     available = (await backupAvailableSpace(output))?.toString() ?? null

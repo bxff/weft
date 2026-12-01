@@ -427,17 +427,30 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
     }
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as BackupReport
     if (!Array.isArray(manifest?.documents) || !Array.isArray(manifest.folders)) throw Error('This backup has no complete inventory report')
+    if (manifest.downloadComplete === true) {
+        const archiveSizes = manifest.documents.map(result => result?.archiveBytes)
+        if (manifest.verificationError != null || manifest.saved < 1 || manifest.saved !== archiveSizes.length ||
+            manifest.documents.some(result => result?.error !== undefined) ||
+            archiveSizes.some(size => !Number.isSafeInteger(size) || size! <= 0) ||
+            !Number.isSafeInteger(manifest.totalArchiveBytes) ||
+            manifest.totalArchiveBytes !== archiveSizes.reduce<number>((sum, size) => sum + size!, 0) ||
+            manifest.overUsbImportLimit !== archiveSizes.filter(size => size! > USB_IMPORT_LIMIT).length) {
+            throw Error('The completed backup manifest has inconsistent archive counts or sizes')
+        }
+    }
     const paths = new Set<string>()
+    const ids = new Set<string>()
     const checkItem = (item: StockItem, kind: StockItem['kind']) => {
         if (!item || typeof item.id !== 'string' || !UUID.test(item.id) || item.kind !== kind ||
             !Array.isArray(item.sourcePath) || item.sourcePath.some(segment => typeof segment !== 'string') ||
             typeof item.localPath !== 'string' || !item.localPath.startsWith('library/') ||
             (kind === 'document' && !item.localPath.endsWith('.rmdoc')) ||
             item.localPath.split('/').some(part => part === '..' || part === '.' || !part) ||
-            /[<>:"\\|?*\p{Cc}\p{Cf}]/u.test(item.localPath) || paths.has(item.localPath)) {
+            /[<>:"\\|?*\p{Cc}\p{Cf}]/u.test(item.localPath) || paths.has(item.localPath) || ids.has(item.id.toLowerCase())) {
             throw Error('The backup contains an invalid archive path or inventory row')
         }
         paths.add(item.localPath)
+        ids.add(item.id.toLowerCase())
     }
     for (const folder of manifest.folders) checkItem(folder, 'folder')
     let totalArchiveBytes = 0
