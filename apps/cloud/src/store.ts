@@ -6,6 +6,7 @@
 import { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
+import { mergeNotebookCatalogue, notebookPageIds } from "./notebook-catalogue";
 import { opStorageColumn, opUsageSize, packOp, readStoredOp, storedOpSelect, type OpStorageColumn, type StoredOp } from "./op-storage";
 import { ensureUsageTriggers } from "./usage-triggers";
 import { guardDeletionLedgerStartup } from "./offline-restore-ledger";
@@ -254,7 +255,8 @@ export class CloudStore {
             CREATE TABLE IF NOT EXISTS documents (
                 user_id TEXT NOT NULL PRIMARY KEY,
                 json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                retired_notebook_pages TEXT NOT NULL DEFAULT '{}'
             );
             CREATE TABLE IF NOT EXISTS device_tokens (
                 token TEXT PRIMARY KEY,
@@ -339,6 +341,7 @@ export class CloudStore {
             -- that never had the doc means "not synced to me yet", never "deleted".
             CREATE TABLE IF NOT EXISTS device_doc_manifests (
                 user_id TEXT NOT NULL, device TEXT NOT NULL, doc TEXT NOT NULL,
+                page_catalogue TEXT,
                 PRIMARY KEY (user_id, device, doc)
             );
             -- Per-user per-class quota overrides (bytes; 0 = explicitly
@@ -374,6 +377,13 @@ export class CloudStore {
                 PRIMARY KEY (user_id, device, doc)
             );
         `);
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='page_catalogue'").get()) {
+      this.db.run("ALTER TABLE device_doc_manifests ADD COLUMN page_catalogue TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('documents') WHERE name='retired_notebook_pages'").get()) {
+      this.db.run("ALTER TABLE documents ADD COLUMN retired_notebook_pages TEXT NOT NULL DEFAULT '{}'");
+    }
+
     // Retain each excluded doc's display info: excluding drops it from
     // GET /api/documents (the list the exclusion tree is built from), so without
     // a remembered name/type/parent the doc could never be re-included from the
@@ -2267,17 +2277,18 @@ export class CloudStore {
      *  (merge-only, no deletion authority). */
     deviceKey: string | null,
   ): string {
-    type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown } & {
+    return this.db.transaction(() => this.mergeDocumentsLocked(userId, incomingJson, deviceKey)).immediate();
+  }
+
+  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null): string {
+    type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseDocs = (json: string): Doc[] => {
-      try {
-        const v = JSON.parse(json) as { documents?: unknown };
-        return Array.isArray(v.documents) ? (v.documents as Doc[]) : [];
-      } catch {
-        return [];
-      }
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown } => {
+      try { return JSON.parse(json) ?? {}; }
+      catch { return {}; }
     };
+    const parseDocs = (documents: unknown): Doc[] => Array.isArray(documents) ? documents : [];
     const lm = (d: Doc): number => {
       const v = d.lastModified;
       const n = typeof v === "string" ? Number(v) : v;
@@ -2289,8 +2300,19 @@ export class CloudStore {
       d !== null &&
       typeof (d as Doc).id === "string" &&
       ((d as Doc).id as string).length > 0;
-    const incoming = parseDocs(incomingJson).filter(isDoc);
-    const stored = parseDocs(this.getDocuments(userId));
+    const report = parseManifest(incomingJson);
+    const incoming = parseDocs(report.documents).filter(isDoc);
+    const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents);
+    const deletedSidecar = deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
+      ? new Map(Object.entries(report.nativeDeletedPages)) : new Map<string, unknown>();
+    const retired = new Map(Object.entries(JSON.parse(
+      this.db.query<{ retired: string }, [string]>(
+        "SELECT retired_notebook_pages AS retired FROM documents WHERE user_id=?",
+      ).get(userId)?.retired ?? "{}",
+    ) as Record<string, string[]>));
+    let retiredChanged = false;
+    const priorCatalogues = deviceKey ? this.deviceCatalogues(userId, deviceKey) : new Map<string, string[]>();
+    const reportedCatalogues = new Map<string, string[]>();
 
     // #80: per-field LWW for name and parent, so a web MOVE can never clobber
     // a concurrent tablet RENAME (and vice versa). Each doc may carry
@@ -2300,9 +2322,9 @@ export class CloudStore {
     //    claim nothing, so carried-through values can't win;
     //  - a writer WITHOUT them (the daemon; legacy clients) claims both at
     //    its whole-doc lastModified, matching the device's single-stamp
-    //    model. Everything else (pages, template, cover…) still follows the
-    //    whole-doc lastModified winner, and the stored doc records the merged
-    //    stamps for the next round.
+    //    model. Unversioned metadata follows the whole-doc winner, while
+    //    notebook membership compares the device's own previous report. The
+    //    stored document records merged stamps for the next round.
     type Stamps = { name?: number; parent?: number };
     const stampsOf = (d: Doc): Stamps | null => {
       const fs = (d as { fieldStamps?: unknown }).fieldStamps;
@@ -2333,10 +2355,10 @@ export class CloudStore {
       const s = stampsOf(d);
       return s?.[f] ?? lm(d);
     };
-    const mergeDoc = (prev: Doc, next: Doc): Doc => {
+    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
-      const base = lm(next) >= lm(prev) ? { ...next } : { ...prev };
-      const out: Doc = base;
+      const nextWins = lm(next) >= lm(prev);
+      const out: Doc = nextWins ? { ...next } : { ...prev };
       const stamps: Stamps = {};
       for (const f of ["name", "parent"] as const) {
         const nextClaim = claim(next, f, prev[f]);
@@ -2372,6 +2394,35 @@ export class CloudStore {
       };
       const prevPages = pagesOf(prev);
       const nextPages = pagesOf(next);
+      const previouslyRetired = retired.get(id);
+      // A missing .content is reported as an empty notebook by old daemons.
+      // Let a later valid PDF/EPUB repair that placeholder; do not guess
+      // notebook membership without any positive notebook evidence.
+      const knownNotebook = (prev.type === "notebook" && next.type === "notebook") || !!previouslyRetired?.length;
+      const current = notebookPageIds(prev) ?? (knownNotebook ? [] : null);
+      if (current) {
+        const deleted = new Set(previouslyRetired);
+        // Session/API clients can still submit an explicit, newer catalogue
+        // for this supplied doc (legacy PUT contract). Unlike tablet reports,
+        // that is not a partial local observation, but it cannot retire or
+        // restore a natively retired page, or erase the last live page.
+        const requested = !deviceKey && nextWins
+          ? notebookPageIds(next)?.filter(pid => !deleted.has(pid)) : undefined;
+        const catalogue = requested?.length
+          ? requested
+          : mergeNotebookCatalogue(current, reported, priorCatalogues.get(id), deleted, nativeDeletes);
+        const preferred = nextWins ? nextPages : prevPages;
+        out.type = "notebook";
+        out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
+        const live = new Set(catalogue);
+        for (const field of ["coverPage", "lastOpenedPage"]) {
+          if (typeof out[field] === "string" && !live.has(out[field])) delete out[field];
+        }
+        if (deleted.size > (previouslyRetired?.length ?? 0)) {
+          retired.set(id, [...deleted]);
+          retiredChanged = true;
+        }
+      }
       const basePages = pagesOf(out);
       const allStamps = stamps as unknown as Record<string, number>;
       for (const [pid, basePage] of basePages) {
@@ -2407,7 +2458,35 @@ export class CloudStore {
     for (const d of incoming) {
       incomingIds.add(d.id);
       const prev = merged.get(d.id);
-      merged.set(d.id, prev ? mergeDoc(prev, d) : d);
+      const catalogue = deviceKey ? notebookPageIds(d) : null;
+      const deletedIds = deletedSidecar.get(d.id);
+      const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
+        ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
+        : []);
+      const prior = priorCatalogues.get(d.id);
+      if (prev) {
+        merged.set(d.id, mergeDoc(d.id, prev, d, catalogue, nativeDeletes));
+      } else {
+        // An excluded/unlisted notebook can reappear. Do not infer a
+        // restoration of retired pages just because a stale device has them.
+        const retiredPages = new Set(retired.get(d.id));
+        if (retiredPages.size) {
+          if (!notebookPageIds(d)) continue;
+          d.pages = (d.pages as { id: string }[]).filter(p => !retiredPages.has(p.id));
+          if (!(d.pages as unknown[]).length) continue;
+        }
+        merged.set(d.id, d);
+      }
+      if (catalogue) {
+        // Missing/unaccepted removals must not forget what this tablet saw.
+        // In particular, a safe-last-page refusal is retryable once the
+        // same tablet reports a valid replacement along with its tombstone.
+        const committed = new Set(retired.get(d.id));
+        const accepted = new Set([...nativeDeletes].filter(id => committed.has(id)));
+        reportedCatalogues.set(d.id, mergeNotebookCatalogue(prior ?? [], catalogue, prior, new Set(), accepted));
+      } else if (prior) {
+        reportedCatalogues.set(d.id, prior);
+      }
     }
     if (deviceKey && incoming.length > 0) {
       // MULTI-TABLET deletion authority: a device may only delete docs it
@@ -2459,6 +2538,7 @@ export class CloudStore {
         userId,
         deviceKey,
         [...incomingIds],
+        reportedCatalogues,
       );
     }
 
@@ -2487,7 +2567,18 @@ export class CloudStore {
 
     const json = JSON.stringify({ documents: [...merged.values()] });
     this.putDocuments(userId, json);
+    if (retiredChanged) {
+      this.db.run("UPDATE documents SET retired_notebook_pages=? WHERE user_id=?",
+        [JSON.stringify(Object.fromEntries(retired)), userId]);
+    }
     return json;
+  }
+
+  private deviceCatalogues(userId: string, deviceKey: string): Map<string, string[]> {
+    const rows = this.db.query<{ doc: string; page_catalogue: string }, [string, string]>(
+      "SELECT doc, page_catalogue FROM device_doc_manifests WHERE user_id=? AND device=? AND page_catalogue IS NOT NULL",
+    ).all(userId, deviceKey);
+    return new Map(rows.map(({ doc, page_catalogue }) => [doc, JSON.parse(page_catalogue) as string[]]));
   }
 
   /** True when ANY device's manifest contains this doc (device-backed). */
@@ -2514,6 +2605,7 @@ export class CloudStore {
     userId: string,
     deviceKey: string,
     docs: string[],
+    catalogues: Map<string, string[]>,
   ): void {
     this.db.transaction(() => {
       this.db.run(
@@ -2521,9 +2613,12 @@ export class CloudStore {
         [userId, deviceKey],
       );
       const ins = this.db.query(
-        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc) VALUES (?,?,?)",
+        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc, page_catalogue) VALUES (?,?,?,?)",
       );
-      for (const d of docs) ins.run(userId, deviceKey, d);
+      for (const d of docs) {
+        const catalogue = catalogues.get(d);
+        ins.run(userId, deviceKey, d, catalogue ? JSON.stringify(catalogue) : null);
+      }
     })();
   }
 
