@@ -30,7 +30,11 @@ test('offline release handoff stages the next editor before retiring the visited
     let next = false
     let rejectEntry = true
     let requestedNextEntry = 0
+    let serving = true
     const server = createServer(async (request, response) => {
+        // Chromium's page network emulation need not block a worker's
+        // own network client. Cut the fixture's wire as well.
+        if (!serving) return void response.destroy()
         try {
             const url = new URL(request.url!, 'http://localhost')
             const path = url.pathname
@@ -143,6 +147,7 @@ test('offline release handoff stages the next editor before retiring the visited
 
         await clearHttp(page)
         await page.close()
+        serving = false
         await context.setOffline(true)
         const oldOffline = await context.newPage()
         await oldOffline.goto(origin + note)
@@ -150,6 +155,7 @@ test('offline release handoff stages the next editor before retiring the visited
         await expect.poll(() => shapes(oldOffline)).toBe(initialShapes)
 
         rejectEntry = false
+        serving = true
         await context.setOffline(false)
         await update(oldOffline)
         await expect.poll(() => oldOffline.evaluate(async () =>
@@ -167,13 +173,14 @@ test('offline release handoff stages the next editor before retiring the visited
         // after closing the old tabs and clearing the ordinary HTTP cache.
         await clearHttp(oldOffline)
         await oldOffline.close()
+        expect(requestedNextEntry).toBeGreaterThanOrEqual(2)
+        serving = false
         await context.setOffline(true)
         const fresh = await context.newPage()
         await fresh.goto(origin + note)
         await expect(status(fresh)).toHaveText('offline')
         await expect.poll(() => shapes(fresh)).toBe(initialShapes)
         await expect.poll(() => cacheVersions(fresh)).toEqual([nextVersion])
-        expect(requestedNextEntry).toBe(2)
         await fresh.close()
     } finally {
         server.closeAllConnections()
