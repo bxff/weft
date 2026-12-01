@@ -75,10 +75,33 @@
                 won&rsquo;t appear in reMarkable&rsquo;s apps.
             </p>
 
-            <section id="pricing" aria-labelledby="pricing-heading" class="mt-8 border-t border-[var(--gray-2)] pt-4">
-                <h2 id="pricing-heading" class="mb-2 text-lg text-[var(--gray-e)]">Pricing</h2>
-                <p>The hosted beta is free and doesn&rsquo;t require reMarkable Connect.</p>
-                <p class="mt-2">
+            <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
+                <h2 id="pricing-heading" class="text-xl text-[var(--gray-e)]">Pricing</h2>
+                <p class="mt-2 mb-4">The hosted beta is free and doesn&rsquo;t require reMarkable Connect. These plans are for launch, with prices in USD.</p>
+
+                <div class="grid gap-3 md:grid-cols-3">
+                    <article class="plan">
+                        <h3>Weft</h3>
+                        <p class="price">Free</p>
+                        <p class="price-note">No card required</p>
+                        <p>Notebooks and PDFs opened and synced in the past 50 days stay ready in your browser within your storage allowance. Bring older files back when your tablet is online.</p>
+                        <a class="wf-link" href="/install">Try the free beta &rarr;</a>
+                    </article>
+                    <article class="plan" style="border-top-color: var(--blue)">
+                        <h3>Weft+</h3>
+                        <p class="price">$3.99<span> / month</span></p>
+                        <p class="price-note">or $39.99/year, billed upfront</p>
+                        <p>Keep your whole library ready to edit in the browser, even with your tablet off. Includes a larger storage allowance and no inactivity cutoff.</p>
+                    </article>
+                    <article class="plan">
+                        <h3>Enterprise</h3>
+                        <p class="price">Custom</p>
+                        <p>Tell us about your organization and how you want to use Weft.</p>
+                        <a class="wf-link" href="mailto:musaab.khan@protonmail.com?subject=Weft%20Enterprise">Contact us &rarr;</a>
+                    </article>
+                </div>
+
+                <p class="mt-4">
                     Weft is open source. If you
                     <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md" class="wf-link">self-host</a>,
                     you cover hosting and storage. Public editor deployments also need a valid tldraw license key.
@@ -89,3 +112,20 @@
 
     <SiteFooter />
 </div>
+
+<style>
+    .plan {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: .9rem;
+        padding: 1.25rem;
+        border: 1px solid var(--gray-3);
+        background: var(--gray-1);
+    }
+    .plan h3 { color: var(--gray-e); }
+    .price { font-size: 1.9rem; line-height: 1.1; color: var(--gray-f); }
+    .price span, .price-note { font-size: .875rem; color: var(--gray-b); }
+    .price-note { margin-top: -.55rem; }
+    .plan a { margin-top: auto; padding-top: .35rem; }
+</style>
