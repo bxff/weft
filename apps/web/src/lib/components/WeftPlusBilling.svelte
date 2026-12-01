@@ -6,7 +6,7 @@
         plan: 'plus'; period: 'month' | 'annual'; paidThrough: number; ending: boolean
     }
 
-    let state = $state<BillingState | null>(null)
+    let subscription = $state<BillingState | null>(null)
     let message = $state('')
     let busy = $state(false)
     let node = $state<HTMLDivElement>()
@@ -27,7 +27,7 @@
             if (owner && !isCurrent(owner)) {
                 removeCheckout()
                 owner = null
-                state = null
+                subscription = null
                 message = ''
             }
         }, lifetime.signal)
@@ -60,13 +60,13 @@
             })
             if (!isCurrent(scope)) return
             if (response.status === 404) {
-                state = null
+                subscription = null
                 return
             }
             if (!response.ok) throw new Error()
             const value: BillingState = await response.json()
             if (!isCurrent(scope)) return
-            state = value
+            subscription = value
             if (cancel && value.plan === 'plus' && !value.ending) {
                 message = 'Cancellation has not been confirmed. Refresh your billing status before trying again.'
             }
@@ -74,7 +74,7 @@
             if (!owner || !isCurrent(owner)) return
             if (cancel) message = 'Cancellation has not been confirmed. Refresh your billing status before trying again.'
             else {
-                state = null
+                subscription = null
                 message = 'Billing status is unavailable. Try again in a moment.'
             }
         } finally {
@@ -84,7 +84,7 @@
 
     async function checkout() {
         const scope = owner
-        if (busy || !scope || !isCurrent(scope) || state?.plan !== 'free' || !state.checkout || unmount) return
+        if (busy || !scope || !isCurrent(scope) || subscription?.plan !== 'free' || !subscription.checkout || unmount) return
         busy = true
         message = ''
         try {
@@ -106,29 +106,29 @@
     }
 
     function cancel() {
-        if (!busy && state?.plan === 'plus' && !state.ending &&
+        if (!busy && subscription?.plan === 'plus' && !subscription.ending &&
             window.confirm('Cancel Weft+ at the end of the current billing period?')) void update(true)
     }
 </script>
 
-{#if state || message}
+{#if subscription || message}
     <div class="mt-5 space-y-2 text-[14px]" data-testid="billing-preview">
         <h3 class="font-medium">Weft+ billing preview</h3>
         <p>Checkout uses Clerk’s test payment gateway.</p>
-        {#if state?.plan === 'free'}
+        {#if subscription?.plan === 'free'}
             <p>You’re on Free. No payment card is required.</p>
-            {#if state.checkout}
+            {#if subscription.checkout}
                 <p>Weft+ is $3.99 monthly or $39.99 annually in USD. Annual billing is paid upfront.</p>
                 <button class="wf-link" onclick={() => void checkout()} disabled={busy}>Show checkout options</button>
                 <div bind:this={node}></div>
             {/if}
-        {:else if state?.plan === 'plus'}
-            <p>Weft+ · {state.period === 'month' ? 'Monthly' : 'Annual'}</p>
+        {:else if subscription?.plan === 'plus'}
+            <p>Weft+ · {subscription.period === 'month' ? 'Monthly' : 'Annual'}</p>
             <p>
-                {state.ending ? 'Your Plus access ends' : 'Your current billing period ends'}
-                {new Date(state.paidThrough).toLocaleDateString(undefined, { dateStyle: 'medium' })}.
+                {subscription.ending ? 'Your Plus access ends' : 'Your current billing period ends'}
+                {new Date(subscription.paidThrough).toLocaleDateString(undefined, { dateStyle: 'medium' })}.
             </p>
-            {#if !state.ending}
+            {#if !subscription.ending}
                 <button class="wf-link" onclick={cancel} disabled={busy || !!message}>Cancel renewal</button>
             {/if}
         {/if}
