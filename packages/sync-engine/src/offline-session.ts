@@ -19,7 +19,7 @@ import {
 } from './ops'
 import { decodeSnapshot, encodeSnapshot } from './snapshot'
 import { applyMoveRewrites, auditOverlay, reconcile as reconcilePolicy } from './reconciler'
-import type { KeyValueStorage } from './storage'
+import type { KeyValueStorage, StorageEntry } from './storage'
 import type { OpRecord, PageEvent, Transport } from './transport'
 import {
     EngineFailure,
@@ -69,6 +69,8 @@ export interface OfflineSessionOptions extends ApplyOptions {
      * Defaults to primary (single-context callers: tests, tools).
      */
     cachePrimary?: boolean
+    /** Stable, verified connection+account identity. Never guess ownership of a legacy unscoped queue. */
+    replicaScope?: string
     /**
      * Run `fn` while exclusively holding the given author's cross-tab lock,
      * or return false if unavailable (that author's tab is alive). Orphan
@@ -104,6 +106,7 @@ export class OfflineSession {
     private pendingOps: LocalOp[] = []
     private checkpointDirty = false
     private pendingWrites = Promise.resolve()
+    private unverifiedOutboxOnClose = false
     private pendingLocallyCommitted = true
     private overlay: OverlayDocument = { shapes: [] }
     private opCursor = 0
@@ -138,7 +141,8 @@ export class OfflineSession {
     ) {}
 
     private key(suffix: string): string {
-        return `page/${this.docId}/${this.pageId}/${suffix}`
+        const scope = this.opts.replicaScope
+        return `page/${scope ? encodeURIComponent(scope) + '/' : ''}${this.docId}/${this.pageId}/${suffix}`
     }
 
     static async open(
@@ -245,7 +249,10 @@ export class OfflineSession {
 
     /** Keep queue mutations ordered while a transfer waits for storage commit. */
     private writePending<T>(fn: () => Promise<T>): Promise<T> {
-        const write = this.pendingWrites.then(fn)
+        const write = this.pendingWrites.then(() => {
+            if (this.unverifiedOutboxOnClose) throw new Error('Could not verify the saved outbox before closing')
+            return fn()
+        })
         this.pendingWrites = write.then(() => {}, () => {})
         return write
     }
@@ -476,6 +483,72 @@ export class OfflineSession {
         } else {
             this.localPublishTimer = undefined
             void this.reconcile()
+        }
+    }
+
+    deferredDraftNamespace(): string {
+        if (!this.opts.replicaScope) throw new Error('Deferred drafts require a scoped notebook replica')
+        return this.key('deferred/')
+    }
+
+    deferredDraftStorageKey(draftId: string): string {
+        return `${this.deferredDraftNamespace()}${this.opts.authorUuid}/${encodeURIComponent(draftId)}`
+    }
+
+    /** Move one already-durable editor draft into this author's outbox.
+     *  The caller owns the draft namespace/author lease and supplies its exact
+     *  captured value and scope check. Projection is not visible to the
+     *  sync engine until the local transition is committed. */
+    async applyDeferredDraft(
+        draft: StorageEntry, ops: LocalOp[], isCurrent: () => boolean,
+    ): Promise<boolean> {
+        if (!ops.length) return false
+        const prefix = this.deferredDraftStorageKey('')
+        if (!draft[0].startsWith(prefix) || draft[0].length === prefix.length) return false
+        const consume = this.storage.consume?.bind(this.storage)
+        if (!consume) throw new Error('Atomic draft storage unavailable')
+        let committed = false
+        await this.writePending(async () => {
+            const mayWrite = () => !this.disposed && isCurrent()
+            if (!mayWrite()) return
+            const next = [...this.pendingOps, ...ops]
+            const destination: StorageEntry = [this.pendingKey(), new TextEncoder().encode(JSON.stringify(next))]
+            try {
+                if (!await consume(draft, destination, mayWrite)) return
+            } catch (error) {
+                // Resolve the outcome under the same writer lock. A consumed
+                // draft can already be in the outbox even if its result was lost.
+                const stored = await this.readOutboxAfterFailedTransfer(destination[0])
+                if (!stored || stored.length !== destination[1].length ||
+                    !stored.every((byte, i) => byte === destination[1][i])) throw error
+            }
+            this.pendingOps = next
+            // The atomic transfer stored the entire outbox, including any
+            // ordinary edits whose prior local write failed.
+            this.pendingLocallyCommitted = true
+            this.pendingVersion++
+            committed = true
+        })
+        if (committed && !this.disposed) {
+            this.status({ state: 'pending', ops: this.pendingOps.length })
+            void this.reconcile()
+        }
+        return committed
+    }
+
+    private async readOutboxAfterFailedTransfer(key: string): Promise<Uint8Array | null> {
+        for (;;) {
+            try {
+                return await this.storage.get(key)
+            } catch (error) {
+                if (this.disposed) {
+                    // A drained write must never overwrite an outbox whose
+                    // last transaction we could not verify before closing.
+                    this.unverifiedOutboxOnClose = true
+                    throw error
+                }
+                await new Promise<void>(resolve => setTimeout(resolve, 1000))
+            }
         }
     }
 
