@@ -347,7 +347,7 @@ impl Store {
         Ok(hex::encode(new_hash))
     }
 
-    /// Write an image asset into the page's resource dir.
+    #[cfg(test)]
     pub fn write_asset(
         &self,
         doc: &str,
@@ -355,6 +355,18 @@ impl Store {
         file: &str,
         bytes: &[u8],
     ) -> std::io::Result<()> {
+        self.write_asset_if(doc, page, file, bytes, || true).map(|_| ())
+    }
+
+    /// Install an image only while the expected resource remains unchanged.
+    pub fn write_asset_if(
+        &self,
+        doc: &str,
+        page: &str,
+        file: &str,
+        bytes: &[u8],
+        still_current: impl FnOnce() -> bool,
+    ) -> std::io::Result<Option<u64>> {
         // Traversal guard: doc/page/file come from cloud JSON and are joined
         // into a root-owned path, so `..` ids could write outside the store as root.
         if !safe_id(doc) || !safe_id(page) || file.contains('/') || file.contains("..") {
@@ -365,7 +377,14 @@ impl Store {
         }
         let dir = self.xochitl_dir.join(doc).join(page);
         std::fs::create_dir_all(&dir)?;
-        atomic_write(&dir.join(file), bytes)
+        atomic_write_checked(&dir.join(file), bytes, |staged| {
+            if !still_current() {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "asset changed during download"));
+            }
+            Ok(staged.metadata()?.modified().ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|time| time.as_millis() as u64))
+        })
     }
 
     /// Materialize a complete notebook catalogue before making it visible.
@@ -1067,6 +1086,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Write via temp file + fsync + atomic rename in the target directory.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_checked(path, bytes, |_| Ok(()))
+}
+
+fn atomic_write_checked<T>(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce(&std::fs::File) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
@@ -1074,16 +1101,18 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         ".weft-tmp-{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("x")
     ));
-    {
+    let checked = {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-    }
+        check(&f)
+    };
+    let result = checked.inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })?;
     std::fs::rename(&tmp, path)?;
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
     }
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]
