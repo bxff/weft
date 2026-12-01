@@ -38,12 +38,21 @@ current native pages, their assets, and the source file. A report key, catalogue
 open time, or fetch request alone does not prove what the tablet has synced.
 Record known offline open attempts as `{ "doc": "...", "at": 1804406400000 }`.
 
-A window candidate needs matching current tablet evidence and a separate copy
-whose editable state and retained history match. Use a verified stopped restore
+The Free simulation first nominates eligible documents past the 50-day window.
+If an incoming write still exceeds the cap, it can also rotate strictly colder
+source files on in-window documents. Each proposed drop requires a completed
+online sync, a current tablet copy with no pending edits and an independently
+restored copy matching the catalogue entry, editable state and history. Early
+rotation keeps the hosted ink, shapes and history. If verified colder files
+cannot release enough bytes, the incoming write pauses. Plus and unknown plans
+have no simulated age or early source drops.
+
+The report fingerprints retained checkpoint erase metadata, operation history,
+retry receipts, page retirements and covers alongside the current page data. Use a verified stopped restore
 with its matching `weft.db-files` directory for each supplied backup. The
 report counts the metered and stored payload bytes in the supplied copies.
-Stored payload excludes SQLite overhead, shared templates, and filesystem
-allocation. A copied relay database can contain account data, so handle the
+Stored payload includes checkpoint erase metadata. It excludes receipt bookkeeping,
+SQLite overhead, shared templates, and filesystem allocation. A copied relay database can contain account data, so handle the
 scenario and results as private operator data.
 
 The command reads the captured state and writes a report to stdout. It does not

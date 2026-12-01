@@ -243,6 +243,12 @@ function snapshotUsageSize(prefix = ""): string {
   return `(${prefix}size + COALESCE(LENGTH(CAST(${prefix}unmatched_ink_erases AS BLOB)), 0))`;
 }
 
+function meteredSize(table: string, column: string | null, opColumn: OpStorageColumn, row: "" | "NEW." | "OLD." = "") {
+  if (table === "page_ops") return opUsageSize(opColumn, row);
+  if (table === "page_snapshots") return snapshotUsageSize(row);
+  return storageBytes(column, row);
+}
+
 function storedUnmatchedErases(raw: string | null | undefined): OpRef[] {
   if (raw === null || raw === undefined) return [];
   try {
@@ -698,10 +704,8 @@ export class CloudStore {
             )`,
     );
     for (const [t, col, cls] of USAGE_TABLES) {
-      const ins = t === "page_ops" ? opUsageSize(this.opColumn, "NEW.") :
-        t === "page_snapshots" ? snapshotUsageSize("NEW.") : storageBytes(col, "NEW.");
-      const del = t === "page_ops" ? opUsageSize(this.opColumn, "OLD.") :
-        t === "page_snapshots" ? snapshotUsageSize("OLD.") : storageBytes(col, "OLD.");
+      const ins = meteredSize(t, col, this.opColumn, "NEW.");
+      const del = meteredSize(t, col, this.opColumn, "OLD.");
       ensureUsageTriggers(this.db, t, cls, del, ins);
     }
     this.recomputeUsage();
@@ -713,8 +717,7 @@ export class CloudStore {
     this.db.transaction(() => {
       this.db.run("DELETE FROM user_usage");
       for (const [t, col, cls] of USAGE_TABLES) {
-        const size = t === "page_ops" ? opUsageSize(this.opColumn) :
-          t === "page_snapshots" ? snapshotUsageSize() : storageBytes(col);
+        const size = meteredSize(t, col, this.opColumn);
         this.db.run(
           `INSERT INTO user_usage(user_id, class, bytes)
              SELECT user_id, '${cls}', COALESCE(SUM(${size}), 0) FROM ${t} GROUP BY user_id
@@ -739,9 +742,9 @@ export class CloudStore {
     const usage = new Map<string, Record<StorageClass, number> & { payload: number }>();
     for (const [table, column, storageClass] of USAGE_TABLES) {
       if (table === "templates") continue; // account-wide, never charged to an individual document
-      const size = table === "page_ops" ? opUsageSize(this.opColumn) : storageBytes(column);
+      const size = meteredSize(table, column, this.opColumn);
       const payload = table === "page_ops" ? `length(${this.opColumn})`
-        : column === "size" ? column : column ? `length(CAST(${column} AS BLOB))` : "0";
+        : column === "size" ? size : column ? `length(CAST(${column} AS BLOB))` : "0";
       for (const row of this.db.query<{ doc: string; bytes: number; payload: number }, [string]>(
         `SELECT doc, SUM(${size}) AS bytes, SUM(${payload}) AS payload FROM ${table} WHERE user_id=? GROUP BY doc`,
       ).iterate(user)) {
@@ -779,22 +782,49 @@ export class CloudStore {
     ).iterate(user, doc)) {
       include(["op", row.page, row.seq, row.author, row.ts, sha256hex(readStoredOp(row))]);
     }
-    for (const row of this.db.query<{ page: string; seq: number; op_seq: number; revert: number; ts: number }, [string, string]>(
-      "SELECT page, seq, op_seq, revert, ts FROM page_snapshots WHERE user_id=? AND doc=? ORDER BY seq",
+    for (const row of this.db.query<{ page: string; seq: number; op_seq: number; revert: number; ts: number; erases: string | null }, [string, string]>(
+      "SELECT page, seq, op_seq, revert, ts, unmatched_ink_erases AS erases FROM page_snapshots WHERE user_id=? AND doc=? ORDER BY seq",
     ).iterate(user, doc)) {
       const bytes = this.getSnapshotBytes(user, doc, row.page, row.seq, true);
       if (!bytes) throw new CheckpointUnavailableError();
-      include(["snapshot", row.page, row.seq, row.op_seq, row.revert, row.ts, sha256hex(bytes)]);
+      include(["snapshot", row.page, row.seq, row.op_seq, row.revert, row.ts, storedUnmatchedErases(row.erases), sha256hex(bytes)]);
     }
     for (const row of this.db.query<{ page: string; floor_seq: number }, [string, string]>(
       "SELECT page, floor_seq FROM page_floors WHERE user_id=? AND doc=? ORDER BY page",
     ).iterate(user, doc)) include(["floor", row.page, row.floor_seq]);
+    // Replaying a tablet or browser write depends on its original receipt even
+    // when the native bytes, snapshot and operation cursor have not changed.
+    for (const [table, order] of [
+      ["page_native_branch_receipts", "page, capture_id"],
+      ["page_snapshot_receipts", "page, publication_id"],
+      ["page_op_batch_receipts", "page, batch_id"],
+      ["duplicate_recoveries", "doc"],
+    ] as const) {
+      for (const row of this.db.query(`SELECT * FROM ${table} WHERE user_id=? AND doc=? ORDER BY ${order}`).iterate(user, doc)) {
+        include([table, row]);
+      }
+    }
+    const retired = this.db.query<{ pages: string }, [string]>(
+      "SELECT retired_notebook_pages AS pages FROM documents WHERE user_id=?",
+    ).get(user);
+    include(["retired", JSON.parse(retired?.pages ?? "{}")[doc] ?? []]);
+    // A checkpoint may supersede a legacy page or overlay in the current
+    // projection. The report still counts their retained bytes as reclaimable.
+    for (const row of this.db.query<{ page: string; revision: string; bytes: Uint8Array }, [string, string]>(
+      "SELECT page, revision, bytes FROM pages WHERE user_id=? AND doc=? ORDER BY page",
+    ).iterate(user, doc)) include(["legacy", row.page, row.revision, sha256hex(row.bytes)]);
+    for (const row of this.db.query<{ page: string; json: string }, [string, string]>(
+      "SELECT page, json FROM overlays WHERE user_id=? AND doc=? ORDER BY page",
+    ).iterate(user, doc)) include(["overlay", row.page, row.json]);
+    for (const row of this.db.query<{ page: string; bytes: Uint8Array }, [string, string]>(
+      "SELECT page, bytes FROM thumbnails WHERE user_id=? AND doc=? ORDER BY page",
+    ).iterate(user, doc)) include(["thumbnail", row.page, sha256hex(row.bytes)]);
     return hash.digest("hex");
   }
 
   /** The same source-rotation order used by the live quota path, without writing. */
-  previewSourceRotation(user: string, incomingDoc: string, needed: number) {
-    return this.colderSources(user, incomingDoc, needed)?.map(({ doc, size }) => ({ doc, size })) ?? null;
+  previewSourceRotation(user: string, incomingDoc: string, needed: number, eligible?: ReadonlySet<string>) {
+    return this.colderSources(user, incomingDoc, needed, eligible)?.map(({ doc, size }) => ({ doc, size })) ?? null;
   }
 
   close(): void { this.db.close(); }
@@ -2848,13 +2878,13 @@ export class CloudStore {
   }
 
   /** Plan enough strictly colder removals, or return null without taking any. */
-  private colderSources(user: string, incomingDoc: string, needed: number) {
+  private colderSources(user: string, incomingDoc: string, needed: number, eligible?: ReadonlySet<string>) {
     const incomingLastOpened = this.docLastOpened(user, incomingDoc);
     const colder = this.db.query<{ doc: string; path: string; size: number }, [string, string]>(
       "SELECT doc, path, size FROM files WHERE user_id=? AND doc!=? ORDER BY doc",
     ).all(user, incomingDoc)
       .map(row => ({ ...row, lastOpened: this.docLastOpened(user, row.doc) }))
-      .filter(row => row.lastOpened < incomingLastOpened)
+      .filter(row => row.lastOpened < incomingLastOpened && (!eligible || eligible.has(row.doc)))
       .sort((a, b) => a.lastOpened - b.lastOpened);
     for (let i = 0; i < colder.length; i++) {
       needed -= colder[i]!.size;
