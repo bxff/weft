@@ -2360,7 +2360,15 @@ async fn push_documents(
             docs.retain(|d| !excluded.contains(&d.id));
         }
     }
-    let body = serde_json::json!({ "documents": docs, "excludedInfo": excluded_info });
+    // Outside the catalogue so pre-upgrade relays ignore the evidence.
+    let native_deleted_pages: std::collections::BTreeMap<_, _> = docs
+        .iter()
+        .filter(|doc| !doc.native_deleted_pages.is_empty())
+        .map(|doc| (&doc.id, &doc.native_deleted_pages))
+        .collect();
+    let body = serde_json::json!({
+        "documents": docs, "excludedInfo": excluded_info, "nativeDeletedPages": native_deleted_pages,
+    });
     // Dedup like every sibling pusher: the list only changes on metadata
     // edits, but this ran on EVERY 15s tick — a full doc-tree PUT each time.
     // Hash the serialized body and skip when nothing moved. In-memory only:
@@ -3756,6 +3764,7 @@ mod exclusion_tests {
             parent: parent.into(),
             kind: kind.into(),
             pages: vec![],
+            native_deleted_pages: vec![],
             last_modified: None,
             created_time: None,
             last_opened: None,

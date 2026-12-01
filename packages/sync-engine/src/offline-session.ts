@@ -5,7 +5,7 @@
  */
 
 import { RmDocument } from '@weft/rm-format'
-import { applyOps, type ApplyOptions, type LocalOp } from './apply-ops'
+import { applyOps, type ApplyOptions, type ImageMoveOp, type LocalOp } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
     applyInkDeltas,
@@ -24,6 +24,7 @@ import type { OpRecord, PageEvent, Transport } from './transport'
 import {
     EngineFailure,
     type FailureReport,
+    type ItemRef,
     type OverlayDocument,
     type OverlayShape,
     type ViewPatch,
@@ -337,6 +338,7 @@ export class OfflineSession {
         base: RmDocument
         overlayVersion: number
         applied: LocalOp[]
+        imageMoves: Map<ImageMoveOp, ItemRef> | undefined
     } | null = null
 
     /** Cheap change-detection key: any content-affecting mutation moves it.
@@ -379,20 +381,25 @@ export class OfflineSession {
             incr.applied.length <= this.pendingOps.length &&
             incr.applied.every((op, i) => op === this.pendingOps[i])
         ) {
-            applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
+            const { imageMoves } = applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
+            if (imageMoves) {
+                incr.imageMoves ??= new Map()
+                for (const [op, ref] of imageMoves) incr.imageMoves.set(op, ref)
+            }
             incr.applied = [...this.pendingOps]
             this.viewCache = { key, doc: incr.doc, overlay: incr.overlay }
             return this.viewCache
         }
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
-        applyOps(doc, overlay, this.pendingOps, this.opts)
+        const { imageMoves } = applyOps(doc, overlay, this.pendingOps, this.opts)
         this.viewIncr = {
             doc,
             overlay,
             base: this.baseDoc,
             overlayVersion: this.overlayVersion,
             applied: [...this.pendingOps],
+            imageMoves,
         }
         this.viewCache = { key, doc, overlay }
         return this.viewCache
@@ -401,6 +408,12 @@ export class OfflineSession {
     /** Local view = base with pending ops applied. */
     get document(): RmDocument {
         return this.buildView().doc
+    }
+
+    /** The exact replacement minted for this pending gesture in the current view. */
+    imageMoveTarget(op: ImageMoveOp): ItemRef | undefined {
+        const { doc } = this.buildView()
+        if (this.viewIncr?.doc === doc) return this.viewIncr.imageMoves?.get(op)
     }
 
     get currentOverlay(): OverlayDocument {
