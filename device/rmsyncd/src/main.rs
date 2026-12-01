@@ -56,7 +56,7 @@ async fn main() {
     let dbus = if no_dbus {
         None
     } else {
-        match dbus::start().await {
+        match dbus::start(&firmware).await {
             Ok(conn) => Some(conn),
             Err(error) => {
                 eprintln!("rmsyncd: cannot claim the editor D-Bus service: {error}");
@@ -65,8 +65,8 @@ async fn main() {
         }
     };
 
-    if let Some(conn) = &dbus {
-        let mut messages = zbus::MessageStream::from(conn.as_ref());
+    if let Some(bus) = &dbus {
+        let mut messages = zbus::MessageStream::from(bus.connection());
         tokio::spawn(async move {
             loop {
                 match messages.try_next().await {
