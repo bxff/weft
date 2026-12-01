@@ -39,8 +39,9 @@ export function provisionLedger(path: string, deployment: string) {
 }
 
 /** Acknowledge nothing until intent commits on the separate volume. */
-export function recordDeletion(path: string, deployment: string, user: string) {
+export function recordDeletion(path: string, deployment: string, user: string, providerTag?: string) {
   if (!user || !lstatSync(path).isFile()) throw new Error("An existing external ledger is required");
+  if (providerTag !== undefined && !validProviderTag(providerTag)) throw new Error("Invalid deletion provider binding");
   const ledger = new Database(path, { readwrite: true, create: false });
   try {
     ledger.run("PRAGMA synchronous=FULL");
@@ -48,13 +49,33 @@ export function recordDeletion(path: string, deployment: string, user: string) {
       if (ledger.query<{ id: string }, string[]>("SELECT id FROM installation").get()?.id !== deployment) {
         throw new Error("Wrong ledger identity");
       }
-      ledger.run("INSERT INTO deletion_intents(user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING", [user]);
+      const inserted = ledger.run("INSERT INTO deletion_intents(user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING", [user]).changes > 0;
+      if (providerTag !== undefined) {
+        // Add provider routing only for explicitly bound jobs. Existing
+        // ledger rows continue to mean storage deletion alone.
+        ledger.run(`CREATE TABLE IF NOT EXISTS deletion_provider_jobs (
+          user_id TEXT PRIMARY KEY, provider_tag TEXT NOT NULL
+        ) WITHOUT ROWID`);
+        const saved = ledger.query<{ provider_tag: string }, [string]>(
+          "SELECT provider_tag FROM deletion_provider_jobs WHERE user_id=?",
+        ).get(user);
+        if (inserted) {
+          ledger.run("INSERT INTO deletion_provider_jobs VALUES (?, ?)", [user, providerTag]);
+        } else if (!saved) {
+          // Changing an old storage-only sequence would let a stale ledger at
+          // that same trusted generation omit the new provider job.
+          throw new Error("Existing deletion intent has no provider binding");
+        } else if (saved.provider_tag !== providerTag) {
+          throw new Error("Deletion provider binding changed");
+        }
+      }
       return ledger.query<{ seq: number }, [string]>("SELECT seq FROM deletion_intents WHERE user_id=?").get(user)!.seq;
     }).immediate();
   } finally { ledger.close(); }
 }
 
-type DeletionIntent = { seq: number; user_id: string };
+type DeletionIntent = { seq: number; user_id: string; provider_tag: string | null };
+const validProviderTag = (tag: string): boolean => tag.length === 64 && !/[^0-9a-f]/.test(tag);
 
 function externalLedgerPath(path: string): string {
   if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
@@ -73,10 +94,14 @@ export function readDeletionIntents(path: string, deployment: string, minimumGen
       if (ledger.query<{ id: string }, []>("SELECT id FROM installation").get()?.id !== deployment) {
         throw new Error("Wrong ledger identity");
       }
-      const items = ledger.query<DeletionIntent, []>(
-        "SELECT seq,user_id FROM deletion_intents ORDER BY seq",
+      const hasJobs = ledger.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deletion_provider_jobs'").get();
+      const items = ledger.query<DeletionIntent, []>(hasJobs
+        ? `SELECT i.seq,i.user_id,j.provider_tag FROM deletion_intents i
+           LEFT JOIN deletion_provider_jobs j ON j.user_id=i.user_id ORDER BY i.seq`
+        : "SELECT seq,user_id,NULL AS provider_tag FROM deletion_intents ORDER BY seq",
       ).all();
-      if (items.length < minimumGeneration || items.some(({ seq, user_id }, i) => seq !== i + 1 || !user_id)) {
+      if (items.length < minimumGeneration || items.some(({ seq, user_id, provider_tag }, i) =>
+        seq !== i + 1 || !user_id || (provider_tag !== null && !validProviderTag(provider_tag)))) {
         throw new Error("Ledger is stale or malformed");
       }
       return items;
@@ -91,8 +116,8 @@ function replayDeletionFences(db: Database, intents: DeletionIntent[]): void {
     throw new Error("Stored deletion fence is absent from the external ledger");
   }
   const already = new Set(fenced.map(row => row.user_id));
-  for (const { user_id } of intents) {
-    if (!already.has(user_id)) stageAccountPurge(db, user_id);
+  for (const { user_id, provider_tag } of intents) {
+    if (!already.has(user_id) || provider_tag !== null) stageAccountPurge(db, user_id, provider_tag ?? undefined);
   }
 }
 
