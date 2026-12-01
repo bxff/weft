@@ -658,6 +658,52 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   await ctx.close();
 });
 
+for (const change of ["account", "relay"] as const) {
+  test(`HISTORY UI: clearing requires a new confirmation when the ${change} changes`, async ({ page }) => {
+    const sheet = crypto.randomUUID();
+    await devicePut(await deviceToken(), NOTEBOOK, sheet, await inkRm(1));
+    await page.goto(`/app/${NOTEBOOK}/${sheet}`);
+    await waitForSynced(page);
+
+    const panel = page.getByTestId("history-panel");
+    await page.getByTestId("history-toggle").click();
+    const button = panel.getByTestId("history-clear");
+    await button.click();
+    await expect(button).toHaveText("remove older history? this cannot be undone");
+
+    let clearPosts = 0;
+    await page.route("**/clear-history", route => {
+      clearPosts++;
+      return route.abort();
+    });
+
+    // A selection changed inside this document does not fire its own storage
+    // event; the panel must check separately before sending a delete.
+    await button.evaluate((element, target) => {
+      const key = target === "account" ? "weft-dev-user" : "weft-server-url";
+      const old = localStorage.getItem(key)!;
+      const next = target === "account" ? "second-history-account" : location.origin + "/another-relay";
+      localStorage.setItem(key, next);
+      element.click();
+      localStorage.setItem(key, old);
+    }, change);
+    await expect(panel).toContainText("The account or relay changed. Reopen history before clearing it.");
+    await expect(button).toHaveText("clear history…");
+    await expect(button).toBeDisabled();
+    expect(clearPosts).toBe(0);
+
+    // Reselecting the original connection does not turn the failed click
+    // into permission to clear. Reopen and give a fresh two-click confirmation.
+    await page.unroute("**/clear-history");
+    await page.getByTestId("history-toggle").click();
+    await page.getByTestId("history-toggle").click();
+    await button.click();
+    await expect(button).toHaveText("remove older history? this cannot be undone");
+    await button.click();
+    await expect(panel.getByRole("status")).toHaveText("No history was removed.");
+  });
+}
+
 test("DEVICE TEXT: native shape editing creates and edits the text column", async ({
   page,
 }) => {

@@ -596,6 +596,34 @@ test("POST /clear-history reports retained same-cursor tablet checkpoints withou
   expect(server.store.getSnapshotBytes(USER, DOC, PAGE, seeded.points[0].snapSeq)).not.toBeNull();
 });
 
+test("POST /clear-history reports a sole checkpoint older than the live head", async () => {
+  const doc = "clear-single-checkpoint";
+  const page = "page";
+  const endpoint = `${base}/api/documents/${doc}/pages/${page}`;
+  const snapSeq = server.store.putSnapshot(USER, doc, page,
+    encodeSnapshot(RmDocument.empty(WEB_AUTHOR).serialize(), { shapes: [] }));
+  server.store.appendOps(USER, doc, page, [encodeOp({
+    op: "delete-object", id: "removed-object", version: { ts: 1, actor: "browser" },
+  })], "browser");
+  const history = () => fetch(endpoint + "/history", { headers: h() }).then(r => r.json());
+  const before = await history();
+  expect(before.head).toBeGreaterThan(0);
+  expect(before.points.filter(({ kind }: { kind: string }) => kind === "snapshot")).toEqual([
+    expect.objectContaining({ seq: 0, snapSeq }),
+  ]);
+  const response = await fetch(endpoint + "/clear-history", { method: "POST", headers: h() });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    opsDeleted: 0, snapshotsDeleted: 0, floor: 0, olderCheckpointsRetained: true,
+  });
+  expect(await history()).toEqual(before);
+  const restore = await fetch(endpoint + "/revert", {
+    method: "POST", headers: h({ "content-type": "application/json" }),
+    body: JSON.stringify({ toSnapshot: snapSeq }),
+  });
+  expect(restore.status).toBe(200);
+});
+
 test("missing or corrupt history checkpoint refuses reads, reverts and trimming until restored", async () => {
   const dir = mkdtempSync(join(tmpdir(), "weft-required-checkpoint-"));
   const relay = startCloud({ port: 0, db: join(dir, "t.db") });

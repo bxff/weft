@@ -598,10 +598,13 @@ export class CloudStore {
       ).all(user, doc, page, floor);
       this.notePrunedPublications(user, doc, page, retired);
       for (const row of retired) this.retiredPageFiles!.push(row.path);
-      const olderCheckpointsRetained = !!this.db.query(
-        `SELECT 1 FROM page_snapshots
-         WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 1 OFFSET 1`,
-      ).get(user, doc, page);
+      const latest = this.db.query<{ op_seq: number }, [string, string, string]>(
+        `SELECT op_seq FROM page_snapshots
+         WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 2`,
+      ).all(user, doc, page);
+      // A sole checkpoint is also restorable if newer ops follow it.
+      const olderCheckpointsRetained = latest.length > 1 ||
+        (latest[0] !== undefined && latest[0].op_seq < this.latestOpSeq(user, doc, page));
       return { opsDeleted, snapshotsDeleted: retired.length, floor, olderCheckpointsRetained };
     });
   }
