@@ -6,14 +6,21 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
     const shell = '/app/shell/shell.html'
     const cleanShell = '/app/shell/shell'
     const manifest = '/_app/offline-notebook.json'
-    const paths = ['/service-worker.js', '/_app/env.js', shell, manifest]
+    const listing = await request.get(manifest)
+    expect(listing.ok()).toBe(true)
+    const { assets: startup } = await listing.json() as { assets: string[] }
+    const notebookNode = startup.find(path => path.startsWith('/_app/immutable/nodes/') && !path.includes('/nodes/0.'))!
+    expect(notebookNode).toBeTruthy()
+    const paths = ['/service-worker.js', '/_app/env.js', shell, manifest, ...startup]
     const assets = new Map(await Promise.all(paths.map(async (path) => {
         const response = await request.get(path)
         expect(response.ok()).toBe(true)
         return [path, { body: await response.body(), type: response.headers()['content-type']! }] as const
     })))
     const requests: string[] = []
-    const server = createServer((req, res) => {
+    const nodeRequested = Promise.withResolvers<void>()
+    const releaseNode = Promise.withResolvers<void>()
+    const server = createServer(async (req, res) => {
         const path = req.url ?? ''
         requests.push(path)
         if (path === '/') {
@@ -21,6 +28,10 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
         } else if (path === shell) {
             res.writeHead(308, { Location: cleanShell }).end()
         } else {
+            if (path === notebookNode) {
+                nodeRequested.resolve()
+                await releaseNode.promise
+            }
             const asset = assets.get(path === cleanShell ? shell : path)
             if (asset) res.writeHead(200, { 'Content-Type': asset.type }).end(asset.body)
             else res.writeHead(404).end()
@@ -30,6 +41,12 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
     try {
         await page.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`)
         await page.evaluate(async () => { await navigator.serviceWorker.register('/service-worker.js') })
+        await nodeRequested.promise
+        expect(await page.evaluate(async (path) => ({
+            controlled: Boolean(navigator.serviceWorker.controller),
+            shell: Boolean(await caches.match(path)),
+        }), shell)).toEqual({ controlled: false, shell: false })
+        releaseNode.resolve()
         await page.waitForFunction(() => !!navigator.serviceWorker.controller, undefined, { timeout: 5_000 })
         expect(requests).toContain(shell)
         expect(requests).toContain(cleanShell)
@@ -39,6 +56,7 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
             return response ? { redirected: response.redirected, type: response.headers.get('content-type') } : null
         }, shell)).toEqual({ redirected: false, type: expect.stringContaining('text/html') })
     } finally {
+        releaseNode.resolve()
         await page.close()
         await new Promise<void>((resolve) => server.close(() => resolve()))
     }

@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Pen, PenColor, RmDocument, crdtId } from "@weft/rm-format";
+import { Pen, PenColor, RmDocument, crdtId, createRootText, insertText, linearizeRootText } from "@weft/rm-format";
 import { HttpTransport, MemoryStorage, OfflineSession, applyOps, encodeOp, encodeSnapshot, idToOpRef, lineBlockToAddOp } from "@weft/sync-engine";
 import { startCloud } from "../src/server";
 import { COMPACT_EVERY_N_OPS, saveReceiptBytes, SNAPSHOT_KEEP } from "../src/store";
@@ -30,9 +30,11 @@ function liveLines(bytes: Uint8Array) {
   return RmDocument.parse(bytes).blocks.filter(block => block.type === "sceneLineItem" && !block.deletedLength && block.line);
 }
 
-function open(dbPath: string, guardedSaveEpoch = "") {
+function open(dbPath: string, guardedSaveEpoch = "", options: {
+  nativeTextConvergence?: boolean; experimentalNativeBranch?: boolean;
+} = {}) {
   process.env.CLOUD_DEV_USER = "1";
-  const relay = startCloud({ db: dbPath, port: 0, guardedSaveEpoch });
+  const relay = startCloud({ db: dbPath, port: 0, guardedSaveEpoch, ...options });
   const origin = `http://127.0.0.1:${relay.port}`;
   const client = new HttpTransport({ baseUrl: origin, getAuthToken: () => `dev:${account}` });
   return {
@@ -705,4 +707,135 @@ test("a guarded snapshot charges retained erase metadata and preserves an accept
     expect(await retried.json()).toEqual(receipt);
     expect(relay.store.usageBytes(account, "created")).toBe(retainedUsage);
   } finally { relay.close(); }
+});
+
+test("one checkpoint preserves ink erase and text lineage through truncation, rewind, and all three receipts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "weft-both-checkpoint-sidecars-"));
+  const dbPath = join(dir, "relay.sqlite");
+  const authority = crypto.randomUUID();
+  const options = { nativeTextConvergence: true, experimentalNativeBranch: true };
+  let relay = open(dbPath, authority, options);
+  const inspect = new Database(dbPath);
+  const metadata = (seq = relay.store.latestSnapshotSeq(account, docId, pageId)) => inspect.query<
+    { size: number; text_lineage: string | null; unmatched_ink_erases: string | null }, [number]
+  >("SELECT size, text_lineage, unmatched_ink_erases FROM page_snapshots WHERE seq=?").get(seq)!;
+  const sidecars = (seq?: number) => {
+    const { text_lineage, unmatched_ink_erases } = metadata(seq);
+    return { text_lineage, unmatched_ink_erases };
+  };
+  try {
+    const { blank, add } = draw();
+    const original = RmDocument.parse(blank);
+    createRootText(original);
+    const anchor = insertText(original, null, "AZ", { authorUuid: author });
+    const base = pinBlank(relay, original.serialize());
+    const revision = (await relay.get()).revision;
+    const web = RmDocument.parse(original.serialize());
+    const tablet = RmDocument.parse(original.serialize());
+    insertText(web, anchor, "browser", { authorUuid: "77777777-7777-4777-8777-777777777777" });
+    insertText(tablet, anchor, "tablet", { authorUuid: author });
+    relay.store.putSnapshotMerged(account, docId, pageId, encodeSnapshot(web.serialize(), { shapes: [] }), revision);
+    relay.store.applyDevicePut(account, docId, pageId, tablet.serialize(), revision);
+    expect(metadata().text_lineage).toBeTruthy();
+    const erased = relay.store.appendOps(account, docId, pageId, [encodeOp({ op: "tombstone", id: add.id })], author);
+    const originalBoth = relay.store.compact(account, docId, pageId).snapshotSeq!;
+    const expected = sidecars(originalBoth);
+    expect(expected.unmatched_ink_erases).toBe(JSON.stringify([add.id]));
+    expect(expected.text_lineage).toBeTruthy();
+    expect(sidecars(base)).toEqual({ unmatched_ink_erases: null, text_lineage: null });
+
+    relay.store.appendOps(account, docId, pageId, [encodeOp({
+      op: "delete-object", id: "shape:unused", version: { actor: author, ts: 1 },
+    })], author);
+    const compacted = relay.store.compact(account, docId, pageId, { keepAll: false, keepRecentOps: 0 });
+    expect(compacted.opsTruncated).toBe(1);
+    expect(sidecars()).toEqual(expected);
+    relay.store.revertTo(account, docId, pageId, erased.lastSeq);
+    expect(sidecars()).toEqual(expected);
+    relay.store.revertToSnapshot(account, docId, pageId, originalBoth);
+    expect(sidecars()).toEqual(expected);
+
+    const predecessor = relay.store.latestSnapshot(account, docId, pageId)!;
+    const snapshot = new Uint8Array(predecessor.bytes);
+    const usage = relay.store.usageBytes(account, "created");
+    const { text_lineage, unmatched_ink_erases } = expected;
+    const largestField = Math.max(Buffer.byteLength(text_lineage!), Buffer.byteLength(unmatched_ink_erases!));
+    const id = crypto.randomUUID();
+    const save = () => relay.request(endpoint + "/snapshot", {
+      method: "POST", body: snapshot,
+      headers: { ...auth, connection: "close", "x-weft-save-epoch": authority, "x-snapshot-publication-id": id,
+        "x-snapshot-base-seq": String(predecessor.seq) },
+    });
+    // The body, receipt and either sidecar fit individually. Together their
+    // retained size crosses the same account cap inside the guarded commit.
+    relay.store.setUserQuota(account, "created", usage + snapshot.length + saveReceiptBytes(account, docId, pageId) + largestField);
+    expect((await save()).status).toBe(507);
+    expect(relay.store.usageBytes(account, "created")).toBe(usage);
+    expect(relay.store.latestSnapshotSeq(account, docId, pageId)).toBe(predecessor.seq);
+    relay.store.setUserQuota(account, "created", null);
+    const accepted = await save();
+    expect(accepted.status).toBe(200);
+    const receipt = await accepted.json();
+    expect(sidecars()).toEqual(expected);
+    const photo = await publishPhoto(relay);
+    expect(sidecars()).toEqual(expected);
+
+    const preCapture = await relay.get();
+    const capture = RmDocument.parse(preCapture.bytes);
+    capture.appendLine({
+      kind: "line", tool: Pen.BALLPOINT_2, color: PenColor.BLACK, thicknessScale: 2, startingLength: 0,
+      timestamp: crdtId(0, 0), moveId: null,
+      points: [20, 30].map(x => ({ x, y: 70, width: 30, speed: 0, pressure: 128, direction: 0 })),
+    }, { authorUuid: "88888888-8888-4888-8888-888888888888" });
+    const capturedBytes = new Uint8Array(capture.serialize());
+    const device = relay.store.mintDeviceToken(account, "same capture owner");
+    const other = relay.store.mintDeviceToken(account, "separate device");
+    const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+    const uploadCapture = (token?: string) => relay.request(endpoint + "/native-branch", {
+      method: "PUT", body: capturedBytes,
+      headers: {
+        ...(token ? { "x-device-token": token } : auth), connection: "close",
+        "x-base-revision": preCapture.revision, "x-weft-native-base-sha256": sha256(preCapture.bytes),
+        "if-match": `"${preCapture.revision}"`,
+      },
+    });
+    const preCaptureUsage = relay.store.usageBytes(account, "created");
+    expect((await uploadCapture()).status).toBe(403);
+    const captureSave = await uploadCapture(device);
+    expect(captureSave.status).toBe(200);
+    const captureReceipt = await captureSave.json();
+    expect(captureReceipt.branchSha256).toBe(sha256(capturedBytes));
+    expect(relay.store.usageBytes(account, "created") - preCaptureUsage).toBeGreaterThan(saveReceiptBytes(account, docId, pageId));
+    relay.store.compact(account, docId, pageId);
+    expect(sidecars()).toEqual(expected);
+    const charged = relay.store.usageBytes(account, "created");
+    relay.close();
+    const nextAuthority = crypto.randomUUID();
+    relay = open(dbPath, nextAuthority, options);
+    expect(relay.store.usageBytes(account, "created")).toBe(charged);
+    relay.store.setUserQuota(account, "created", charged);
+    expect(await (await save()).json()).toEqual(receipt);
+    expect(await (await photo.request(relay)).json()).toEqual({ ...photo.receipt, authority: nextAuthority });
+    expect((await uploadCapture(other)).status).toBe(412);
+    expect(await (await uploadCapture(device)).json()).toEqual(captureReceipt);
+    expect(sidecars()).toEqual(expected);
+    expect(relay.store.usageBytes(account, "created")).toBe(charged);
+    relay.store.setUserQuota(account, "created", null);
+
+    const retainedAliases = relay.store.guardedTextAliases(account, docId, pageId, relay.store.latestSnapshotSeq(account, docId, pageId));
+    await relay.client.appendOps(docId, pageId, [encodeOp(add)], author);
+    const current = RmDocument.parse((await relay.get()).bytes);
+    expect(liveLines(current.serialize()).map(block => block.type === "sceneLineItem" && block.line?.points[0]?.x)).toEqual([20]);
+    expect(metadata().unmatched_ink_erases).toBeNull();
+    expect(metadata().text_lineage).toBe(text_lineage);
+    expect(relay.store.guardedTextAliases(account, docId, pageId, relay.store.latestSnapshotSeq(account, docId, pageId)))
+      .toEqual(retainedAliases);
+    const labels = linearizeRootText(current.tree().rootText!).flatMap(paragraph => paragraph.spans.map(span => span.text)).join("");
+    expect(labels).toBe("AtabletbrowserZ");
+    expect([...current.tree().walk()].filter(([, item]) => item.kind === "image")).toHaveLength(1);
+  } finally {
+    inspect.close();
+    relay.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

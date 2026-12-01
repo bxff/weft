@@ -6,7 +6,7 @@
 
 import { encodePublicationBytes, newPublicationId, type BrowserPublication } from './browser-publication'
 import { RmDocument, type CrdtId } from '@weft/rm-format'
-import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, layerRefToId, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
+import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, layerRefToId, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, resolveAcceptedTextIds, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
     applyInkDeltas,
@@ -1271,6 +1271,7 @@ export class OfflineSession {
         if (!publication || !active()) return false
         const receipt = await this.transport.publishBrowserSave!(this.docId, this.pageId, publication)
         if (!active()) return false
+        let aliases: Readonly<Record<string, string>> | undefined
         if (receipt.kind === 'stale' && this.pendingOps.some(op =>
             op.type === 'edit-root-text' && !op.textIntentId && (
                 op.inserts?.some(insert => insert.afterKey !== null) ||
@@ -1318,11 +1319,25 @@ export class OfflineSession {
                     this.pendingVersion++
                 },
             }, false)
+            if (active() && receipt.kind === 'snapshot' && receipt.authority && publication.textRefs &&
+                (this.pendingOps.length > publication.count || this.capturedRootText.size > 0) &&
+                this.transport.guardedTextAliases) {
+                // The validated receipt and operation tail established this
+                // exact checkpoint. Resolve its native ID projection before
+                // retiring the accepted prefix or rewriting later intents.
+                aliases = await this.transport.guardedTextAliases(
+                    this.docId, this.pageId, this.lastSnapshotSeq, receipt.authority,
+                )
+            }
         }
         await this.writePending(async () => {
             if (!active()) return
+            const resolve = aliases ? resolveAcceptedTextIds(this.baseDoc, aliases) : undefined
+            const accept = (edit: LocalOp) => publication.textRefs ? acceptedTextEdit(edit, publication.textRefs, resolve) : edit
             const rest = receipt.kind === 'stale' ? this.pendingOps : this.pendingOps.slice(publication.count)
-                .map(op => publication.textRefs ? acceptedTextEdit(op, publication.textRefs) : op)
+                .map(accept)
+            const captured = receipt.kind !== 'stale' && publication.textRefs
+                ? [...this.capturedRootText].map(([id, edit]) => ({ id, edit, remapped: accept(edit) as RootTextEdit })) : []
             const queue = rest.length ? encodePending(rest, undefined, this.pendingRelayAuthority) : null
             // Persist the proven replacement basis and retire the request in
             // the same transaction, including when the request was rejected.
@@ -1330,10 +1345,8 @@ export class OfflineSession {
                 key: this.pendingKey(), bytes: queue,
             })) return
             this.checkpointDirty = false
-            if (receipt.kind !== 'stale' && publication.textRefs) {
-                for (const [id, edit] of this.capturedRootText) {
-                    this.capturedRootText.set(id, acceptedTextEdit(edit, publication.textRefs) as RootTextEdit)
-                }
+            for (const { id, edit, remapped } of captured) {
+                if (this.capturedRootText.get(id) === edit) this.capturedRootText.set(id, remapped)
             }
             this.pendingOps = rest
             if (!rest.length) this.pendingRelayAuthority = undefined
@@ -1512,8 +1525,10 @@ export class OfflineSession {
             return imageScope !== null && isImagePublicationAuthority(snapshotAuthority) &&
                 snapshotAuthority !== (cachedAuthority ?? eraseAuthority)
         }
+        const verifyLegacySnapshot = !forcePhotoCheckpoint && !this.opts.guardedSaves && !receiptFold && !this.publication &&
+            this.lastSnapshotSeq > 0 && this.observedSnapshotSeq !== this.lastSnapshotSeq
         let sinceSnapshot = this.bootstrapped && !receiptFold?.requireSnapshot && !forcePhotoCheckpoint
-            ? this.lastSnapshotSeq : undefined
+            ? this.lastSnapshotSeq - Number(verifyLegacySnapshot) : undefined
         const readSnapshot = (since?: number) => this.transport.getSnapshot!(this.docId, this.pageId, since, observeSnapshot)
         let snap = await readSnapshot(sinceSnapshot)
         if (!active()) return false
@@ -1586,7 +1601,15 @@ export class OfflineSession {
             candidateSnapshot === this.lastSnapshotSeq && candidateCursor === this.opCursor
         const batch = records.map((r) => decodeOp(r.op))
         const replacement = snap ? decodeSnapshot(snap.bytes) : null
-        const replacementDoc = replacement ? RmDocument.parse(replacement.rm) : null
+        let replace = !!snap
+        if (verifyLegacySnapshot && !reset && snap && replacement && snap.seq === this.lastSnapshotSeq && !snap.revert) {
+            const local = this.baseDoc.serialize()
+            const observedOverlay = mergeOverlayDocuments(this.overlay, replacement.overlay)
+            replace = replacement.rm.length !== local.length || replacement.rm.some((byte, index) => byte !== local[index]) ||
+                JSON.stringify(observedOverlay.shapes) !== JSON.stringify(this.overlay.shapes) ||
+                JSON.stringify(observedOverlay.tombstones ?? {}) !== JSON.stringify(this.overlay.tombstones ?? {})
+        }
+        const replacementDoc = replace && replacement ? RmDocument.parse(replacement.rm) : null
         receiptFold?.verify(snap?.seq ?? (reset || receiptFold.requireSnapshot ? 0 : this.lastSnapshotSeq),
             records.at(-1)?.seq ?? snap?.opSeq ?? (reset ? 0 : this.opCursor), observed)
         // A receipt proves remote durability, not successful local folding.
@@ -1638,8 +1661,8 @@ export class OfflineSession {
             // Follow one canonical guarded projection. Queued upsert objects
             // can be mutated by native move audit; replaying their mirror move
             // after a post-audit upsert would translate the same shape twice.
-            const publishReplacement = snap && !canonicalGuarded ? this.opts.onPatchBatch : undefined
-            const auditFolded = !!snap || canonicalGuarded
+            const publishReplacement = replace && !canonicalGuarded ? this.opts.onPatchBatch : undefined
+            const auditFolded = replace || canonicalGuarded
             const collectReplacement = auditFolded ? (patch: ViewPatch) => {
                 if (patch.type === 'shape-edited') repairs.push(patch)
                 else if (!publishReplacement && !canonicalGuarded) notifyPatch(patch)
@@ -1652,21 +1675,23 @@ export class OfflineSession {
                 this.overlayVersion++
             }
             if (trackGuardedAuthority) this.checkpointRelayAuthority = observed ?? null
-            if (snap && replacement && replacementDoc) {
-                const { rm, overlay } = replacement
-                this.baseDoc = replacementDoc
-                nativeBytes = rm
-                // The explicit revert can rewind versions. Ordinary checkpoints merge
-                // with the existing overlay to retain already-known newer records.
-                this.overlay = snap.revert || reset ? overlay : mergeOverlayDocuments(this.overlay, overlay)
+            if (snap) {
+                if (replacement && replacementDoc) {
+                    const { rm, overlay } = replacement
+                    this.baseDoc = replacementDoc
+                    nativeBytes = rm
+                    // The explicit revert can rewind versions. Ordinary checkpoints merge
+                    // with the existing overlay to retain already-known newer records.
+                    this.overlay = snap.revert || reset ? overlay : mergeOverlayDocuments(this.overlay, overlay)
+                    this.overlayVersion++
+                }
                 this.opCursor = snap.opSeq
                 this.lastSnapshotSeq = snap.seq
-                this.overlayVersion++
             }
-            const snapshotBase = snap ? this.baseDoc : null
+            const snapshotBase = replace ? this.baseDoc : null
             // A single-patch subscriber also observes the individual changes since
             // this checkpoint. Compare ink after the tail has established ownership.
-            const priorInk = snap && !publishReplacement && !canonicalGuarded &&
+            const priorInk = replace && !publishReplacement && !canonicalGuarded &&
                 batch.some(op => op.op === 'add' || op.op === 'tombstone')
                 ? snapshotKnownState(this.baseDoc) : null
             if (records.length) {
@@ -1683,7 +1708,7 @@ export class OfflineSession {
                 if (diff.foreignAdds.length) notifyPatch({ type: 'ink-added', items: diff.foreignAdds })
                 if (diff.foreignDeletes.length) notifyPatch({ type: 'ink-removed', items: diff.foreignDeletes })
             }
-            if (snap || reset || canonicalGuarded) {
+            if (replace || reset || canonicalGuarded) {
                 const patch = { type: 'document-replaced' } as const
                 if (notifyBatch) notifyBatch([patch])
                 else notifyPatch(patch)
