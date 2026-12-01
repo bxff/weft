@@ -32,6 +32,11 @@ try {
         error => error.status === 1 && /^Usage: weft backup --output NEW_FOLDER/m.test(error.stderr),
         'packed backup should load its implementation and ZIP dependency',
     )
+    const dryRelink = run(join(consumer, 'node_modules/.bin/weft'), [
+        'link', '--cloud', 'https://relay.example', '--token', 'test-token', '--dry-run',
+    ], consumer)
+    assert.match(dryRelink, /Dry run: would update the link/)
+    assert.ok(!dryRelink.includes('test-token'))
     console.log(`CLI smoke passed: ${archives[0]}`)
 } finally {
     rmSync(scratch, { recursive: true, force: true })
