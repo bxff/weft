@@ -20,11 +20,12 @@ const documentId = "shared-synthetic-id";
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwtKey = publicKey.export({ type: "spki", format: "pem" }).toString();
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-function session(factorAge = 0) {
+function session(factorAge = 0, delegated = false) {
   const now = Math.floor(Date.now() / 1000);
   const body = b64({ alg: "RS256", typ: "JWT", kid: "weft-local-deletion-worker-rsa" }) + "." + b64({
     sub: owner, azp: origin, iss: issuer, sid: "sess_loopback", iat: now, nbf: now - 5, exp: now + 60,
     fva: [factorAge, -1],
+    ...(delegated && { act: { sub: "user_synthetic_actor", sid: "sess_loopback", iss: "https://dashboard.clerk.com" } }),
   });
   return body + "." + sign("RSA-SHA256", Buffer.from(body), privateKey).toString("base64url");
 }
@@ -41,7 +42,7 @@ function closeRelay(relay: CloudServer | undefined) {
   relay.store.close();
 }
 
-for (const scenario of ["lost-result", "rejection", "ambiguous-404", "failed-local-fence"] as const) {
+for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-success", "failed-local-fence"] as const) {
   test(`ledger-backed hosted deletion survives ${scenario}`, async () => {
     const scratch = mkdtempSync(join(tmpdir(), "weft-provider-worker-"));
     const primary = join(scratch, "primary.db");
@@ -83,6 +84,10 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "failed-loc
       }
       if (scenario === "rejection" && !allow) {
         finish(403, { errors: [{ code: "authorization_invalid", message: "Synthetic provider rejected the request" }] });
+        return;
+      }
+      if (scenario === "unrelated-success" && !allow) {
+        finish(200, { object: "user", id: peer, deleted: true });
         return;
       }
       if (!present.delete(owner)) {
@@ -151,6 +156,8 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "failed-loc
       expect(readDeletionIntents(ledger, deployment, 0)).toEqual([]);
 
       if (scenario === "failed-local-fence") {
+        expect((await requestDeletion(session(0, true), "DELETE")).status).toBe(403);
+        expect(readDeletionIntents(ledger, deployment, 0)).toEqual([]);
         spyOn(relay.store, "stageAccountPurge").mockImplementation(() => { throw new Error("injected local fence failure"); });
         const response = await requestDeletion(session(), "DELETE").catch(() => null);
         if (response) expect(response.status).toBe(503);
@@ -196,7 +203,9 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "failed-loc
       // Require a second attempt after an unrelated 404. Completing the job
       // on that response must fail even if the test stops the worker quickly.
       const failedAttempts = scenario === "ambiguous-404" ? 2 : 1;
-      const firstStatus = scenario === "lost-result" ? "connection-closed" : scenario === "ambiguous-404" ? 404 : 403;
+      const firstStatus = {
+        "lost-result": "connection-closed", "ambiguous-404": 404, rejection: 403, "unrelated-success": 200,
+      }[scenario];
       await waitFor(() => outcomes.length === failedAttempts);
       expect(outcomes).toEqual(Array.from({ length: failedAttempts }, () => ({
         method: "DELETE", path: "/v1/users/" + owner, status: firstStatus,

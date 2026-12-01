@@ -21,7 +21,10 @@ async function deleteHostedClerkUser(user: string, secret: string): Promise<void
     method: "DELETE", headers: { authorization: "Bearer " + secret },
     redirect: "error", signal: AbortSignal.timeout(10_000),
   });
-  if (response.status === 404) {
+  if (response.status === 200) {
+    const body = await response.json().catch(() => null) as { id?: unknown; deleted?: unknown } | null;
+    if (body?.id === user && body.deleted === true) return;
+  } else if (response.status === 404) {
     // Clerk's documented UserNotFound response can follow a lost result.
     // A proxy/route 404 alone is not evidence the subject was deleted.
     const body = await response.json().catch(() => null) as { errors?: { code?: unknown }[] } | null;
@@ -29,7 +32,6 @@ async function deleteHostedClerkUser(user: string, secret: string): Promise<void
         body.errors[0]?.code === "resource_not_found") return;
   } else {
     await response.body?.cancel();
-    if (response.ok) return;
   }
   throw new Error("Account provider deletion failed");
 }

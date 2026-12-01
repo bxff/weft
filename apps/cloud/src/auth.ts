@@ -141,7 +141,8 @@ export async function authenticate(
         const payload = await verifyToken(token, { secretKey, jwtKey: testClerkJwtKey })
         if (!payload.sub) return null
         const firstFactor = Array.isArray(payload.fva) ? payload.fva[0] : undefined
-        const clerkSession = typeof payload.sid === 'string' && payload.sid.length > 0 &&
+        // A delegated (Clerk actor) session cannot authorize self-deletion.
+        const clerkSession = payload.act === undefined && typeof payload.sid === 'string' && payload.sid.length > 0 &&
             Number.isSafeInteger(payload.iat) && Number.isSafeInteger(payload.exp) &&
             typeof firstFactor === 'number' && Number.isSafeInteger(firstFactor) && firstFactor >= 0
             ? { issued: payload.iat, expires: payload.exp, firstFactorAgeMinutes: firstFactor } : undefined
