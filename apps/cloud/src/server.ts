@@ -21,12 +21,14 @@ import {
 } from "./store";
 import {
   authenticate,
+  isRecentClerkSession,
   selfHostEnabled,
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
 import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
+import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
@@ -225,6 +227,7 @@ export function startCloud(
     port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
     /** Constructor-only public key for a signed synthetic Clerk session. */
     testClerkJwtKey?: string;
+    testAccountDeletionRetryMs?: number;
     testBillingProvider?: BillingProvider;
     experimentalNativeBranch?: boolean;
   } = {},
@@ -254,6 +257,9 @@ export function startCloud(
   // Standard browser downloads cannot attach an Authorization header.
   const accountExports = new Map<string, { userId: string; expires: number }>();
   const exportHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
+  const deletionConfig = accountDeletionConfig(process.env);
+  let deletion: ReturnType<typeof startAccountDeletion> | null = null;
+  let stopping = false;
   const dbPath = opts.db ?? ":memory:";
   const store = new CloudStore(dbPath);
   store.guardDeletionLedgerStartup(dbPath, process.env);
@@ -655,6 +661,7 @@ export function startCloud(
           model: "cloud",
           authMode,
           accountExport,
+          accountDeletion: !!deletionConfig,
           ...(guardedSaves ? { guardedSaveEpoch: snapshotAuthority } : {}),
         }, 200, { "cache-control": "no-store" });
       }
@@ -788,6 +795,12 @@ export function startCloud(
         return serveStatic(staticDir, path, req);
       }
 
+      const deleteAccount = path === "/api/account" && req.method === "DELETE";
+      const deletionHeaders = { "cache-control": "no-store" };
+      if (deleteAccount && (!deletionConfig || req.headers.get("origin") !== deletionConfig.origin)) {
+        return json({ error: "not found" }, 404, deletionHeaders);
+      }
+
       const billingStatus = path === "/api/account/billing/status";
       const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
       if (billingPath && (!billingPreview || req.headers.get("origin") !== billingPreview.origin)) {
@@ -852,6 +865,9 @@ export function startCloud(
       }
       if (!auth) return json({ error: "unauthorized" }, 401);
       const user = auth.userId;
+      if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
+        return json({ error: "account-closed" }, 410, deletionHeaders);
+      }
       // Tablet SYNC-LOOP heartbeat (per device — one live tablet must not
       // mask a dead sibling). Touched on EVERY device-authed request, not
       // just the 15s exclusions tick: during a big initial push the loop is
@@ -879,6 +895,44 @@ export function startCloud(
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (deleteAccount) {
+        if (!deletionConfig || !deletion || auth.via !== "clerk" ||
+            auth.clerkIssuer !== deletionConfig.issuer || auth.clerkAuthorizedParty !== deletionConfig.origin) {
+          return json({ error: "not found" }, 404, deletionHeaders);
+        }
+        const body = await readJson(req, 128);
+        if ("error" in body) return body.error;
+        let confirmation: unknown;
+        try { confirmation = (JSON.parse(body.text) as { confirm?: unknown } | null)?.confirm; }
+        catch { return json({ error: "invalid confirmation" }, 400, deletionHeaders); }
+        if (confirmation !== "DELETE") return json({ error: "confirmation-required" }, 400, deletionHeaders);
+        if (!isRecentClerkSession(auth)) return json({ error: "recent-sign-in-required" }, 403, deletionHeaders);
+        req.signal.throwIfAborted();
+        if (!store.isAccountFenced(user)) {
+          try {
+            deletion.stage(user);
+          } catch {
+            // An external commit may have survived an error. Stop the
+            // listener and close the DB before another request can write.
+            console.error("weft-cloud: halted after an uncertain account deletion; restart with the trusted ledger");
+            try { stop(); } finally { store.close(); }
+            return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
+          }
+          closeSockets(user, () => true);
+          syncHeartbeats.delete(user);
+          for (const [ticket, identity] of wsTickets) {
+            if (identity.userId === user) wsTickets.delete(ticket);
+          }
+          for (const [ticket, grant] of accountExports) {
+            if (grant.userId === user) accountExports.delete(ticket);
+          }
+        }
+        const job = store.manualDeletion(user, deletionConfig.providerTag);
+        if (!job) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
+        if (!job.completed) return json({ status: "pending" }, 202, deletionHeaders);
+        return new Response(null, { status: 204, headers: { ...CORS, ...deletionHeaders } });
+      }
 
       if (billingPath && billingPreview) {
         if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== billingPreview.origin ||
@@ -2663,6 +2717,10 @@ export function startCloud(
     },
     websocket: {
       open(ws) {
+        if (stopping || store.isAccountFenced(ws.data.userId)) {
+          ws.close(1008, "account closed");
+          return;
+        }
         const set = sockets.get(ws.data.userId) ?? new Set();
         // Per-user connection cap (abuse guard): sockets hold server memory
         // and fanout work, and nothing else bounded how many one account
@@ -2724,15 +2782,16 @@ export function startCloud(
       "weft-cloud: no auth configured. Set WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted).",
     );
   }
-  return {
-    port,
-    store,
-    stop: () => {
-      if (backupTimer) clearInterval(backupTimer);
-      if (changesPruneTimer) clearInterval(changesPruneTimer);
-      server.stop(true);
-    },
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    deletion?.stop();
+    if (backupTimer) clearInterval(backupTimer);
+    if (changesPruneTimer) clearInterval(changesPruneTimer);
+    server.stop(true);
   };
+  if (deletionConfig) deletion = startAccountDeletion(store, deletionConfig, opts.testAccountDeletionRetryMs);
+  return { port, store, stop };
 }
 
 if (import.meta.main) {
