@@ -16,14 +16,14 @@ const AUTHOR_A = 'c8050a7c-0000-4000-a000-000000000001'
 const AUTHOR_B = 'c8050a7c-0000-4000-a000-000000000002'
 const empty = () => RmDocument.empty('f73f497f-0000-4000-a000-000000000000').serialize()
 
-function edit(native: Uint8Array, x: number, authorUuid: string, undoX?: number) {
+function edit(native: Uint8Array, x: number | null, authorUuid: string, undoX?: number) {
     const doc = RmDocument.parse(native)
     if (undoX !== undefined) {
         const index = doc.blocks.findIndex(b => b.type === 'sceneLineItem' && b.line?.points[0]?.x === undoX)
         expect(index).toBeGreaterThanOrEqual(0)
         doc.blocks.splice(index, 1) // native undo removes the block altogether
     }
-    doc.appendLine({
+    if (x !== null) doc.appendLine({
         kind: 'line', tool: Pen.MARKER_2, color: PenColor.BLACK, thicknessScale: 2,
         startingLength: 0, timestamp: crdtId(0, 1), moveId: null,
         points: polylineToPoints([{ x, y: 30 }, { x, y: 300 }], { width: 20 }),
@@ -62,6 +62,11 @@ function relay(root: string, user: string) {
             const response = await fetch(origin + '/api/pair', { method: 'POST', headers, body: '{}' })
             expect(response.ok).toBe(true)
             return (await response.json() as { token: string }).token
+        },
+        async revoke(token: string) {
+            const device = cloud.store.listDeviceTokens(user).find(t => t.token === token)!
+            const response = await fetch(origin + '/api/devices/' + device.id, { method: 'DELETE', headers })
+            expect(response.ok).toBe(true)
         },
         put(token: string, native: Uint8Array, base: string) {
             return fetch(url, {
@@ -211,6 +216,7 @@ test('shared mode promotion does not acknowledge unseen bases, quota failures, o
             expect(new Uint8Array(await page.arrayBuffer())).toEqual(original)
             expect((await service.revisions()).headers.get('etag')).toBe(etag)
             expect(backend.isOpModePage(user, DOC, PAGE)).toBe(false)
+            expect(backend.requiresSharedTabletMerge(user, DOC, PAGE)).toBe(false)
             expect(backend.usageBytes(user, 'created')).toBe(original.length)
         }
         await inspectLegacy()
@@ -251,6 +257,69 @@ test('shared mode promotion does not acknowledge unseen bases, quota failures, o
         expect((await service.revisions()).headers.get('etag')).toBe(after)
         expect((await service.put(b, edit(earlier, 300, AUTHOR_B), old)).status).toBe(422)
         expect(liveXs(new Uint8Array(await (await service.page()).arrayBuffer()))).toEqual([50, 100, 200])
+    } finally {
+        service.cloud.stop()
+        rmSync(root, { force: true, recursive: true })
+    }
+})
+
+test('revocation and restart do not re-enable resurrection of already deleted ink', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-shared-ink-revoke-'))
+    const user = 'shared-ink-revoke'
+    let service = relay(root, user)
+    try {
+        const a = await service.pair()
+        const b = await service.pair()
+        const original = edit(edit(empty(), 100, AUTHOR_A), 200, AUTHOR_A)
+        const first = await service.put(a, original, '')
+        expect(first.ok).toBe(true)
+        const { revision: base } = await first.json() as { revision: string }
+        const undone = await service.put(b, edit(original, null, AUTHOR_B, 100), base)
+        expect(undone.ok).toBe(true)
+        await service.revoke(b)
+        service.cloud.stop()
+        service = relay(root, user)
+        expect(service.cloud.store.hasMultipleDeviceClients(user)).toBe(false)
+        const edited = await service.put(a, edit(original, 300, AUTHOR_B), base)
+        expect(edited.ok).toBe(true)
+        expect(await edited.json()).toMatchObject({ merged: true })
+        expect(liveXs(new Uint8Array(await (await service.page()).arrayBuffer()))).toEqual([200, 300])
+    } finally {
+        service.cloud.stop()
+        rmSync(root, { force: true, recursive: true })
+    }
+})
+
+test('a redrawn stroke reusing a deleted ink ID is not silently acknowledged', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-shared-ink-redraw-'))
+    const service = relay(root, 'shared-ink-redraw')
+    try {
+        const a = await service.pair()
+        const b = await service.pair()
+        const original = edit(edit(empty(), 100, AUTHOR_A), 200, AUTHOR_A)
+        const first = await service.put(a, original, '')
+        expect(first.ok).toBe(true)
+        const { revision: base } = await first.json() as { revision: string }
+        const undone = await service.put(b, edit(original, null, AUTHOR_B, 200), base)
+        expect(undone.ok).toBe(true)
+        const { revision: head } = await undone.json() as { revision: string }
+        const edited = edit(original, 300, AUTHOR_A, 200)
+        const stroke = (native: Uint8Array, x: number) => RmDocument.parse(native).blocks
+            .find(b => b.type === 'sceneLineItem' && b.line?.points[0]?.x === x)
+        const old = stroke(original, 200)
+        const redraw = stroke(edited, 300)
+        expect(old?.type).toBe('sceneLineItem')
+        expect(redraw?.type).toBe('sceneLineItem')
+        if (old?.type !== 'sceneLineItem' || redraw?.type !== 'sceneLineItem') throw new Error('missing fixture ink')
+        expect(redraw.itemId).toEqual(old.itemId)
+        const etag = (await service.revisions()).headers.get('etag')
+        const conflict = await service.put(a, edited, base)
+        expect(conflict.status).toBe(422)
+        expect(await conflict.json()).toMatchObject({ reason: 'ambiguous-tablet-ink' })
+        const page = await service.page()
+        expect(page.headers.get('x-rm-revision')).toBe(head)
+        expect(liveXs(new Uint8Array(await page.arrayBuffer()))).toEqual([100])
+        expect((await service.revisions()).headers.get('etag')).toBe(etag)
     } finally {
         service.cloud.stop()
         rmSync(root, { force: true, recursive: true })

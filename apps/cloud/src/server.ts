@@ -9,6 +9,7 @@ import {
   BelowFloorError,
   CheckpointUnavailableError,
   SharedTabletBaseUnavailable,
+  SharedTabletInkConflict,
   CloudStore,
   type StorageClass,
   type StoredFailureReport,
@@ -2233,7 +2234,8 @@ export function startCloud(
             const client = req.headers.get("x-client-id") ?? "unknown";
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
-            const sharedTablet = auth.via === "device" && store.hasMultipleDeviceClients(user);
+            const sharedTablet = auth.via === "device" &&
+              (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
             // First upload (nothing to merge) is still a blob. The first
             // shared, changed write pins that exact common base before it
             // can be replaced. Single-tablet and opaque client paths stay as
@@ -2256,6 +2258,9 @@ export function startCloud(
                   // Older daemons treated 409 as permission to overwrite
                   // from the relay. Keep the local edit for reconciliation.
                   return json({ error: "Shared tablet edit needs its original revision", reason: "missing-tablet-base" }, 422);
+                }
+                if (error instanceof SharedTabletInkConflict) {
+                  return json({ error: "A tablet reused an ink ID for a different stroke", reason: "ambiguous-tablet-ink" }, 422);
                 }
                 throw error;
               }

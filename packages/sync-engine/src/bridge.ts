@@ -328,22 +328,58 @@ function liveLineKeys(rm: Uint8Array): Set<string> {
     )
 }
 
+/** Compare decoded line values with portable author references across files. */
+function lineValue(d: RmDocument, b: SceneLineItemBlock): string {
+    return JSON.stringify({
+        dead: b.deletedLength,
+        parent: idToOpRef(d, b.parentId),
+        left: idToOpRef(d, b.leftId),
+        right: idToOpRef(d, b.rightId),
+        line: b.line
+            ? {
+                  tool: b.line.tool,
+                  color: b.line.color,
+                  thicknessScale: b.line.thicknessScale,
+                  startingLength: b.line.startingLength,
+                  timestamp: idToOpRef(d, b.line.timestamp),
+                  moveId: b.line.moveId ? idToOpRef(d, b.line.moveId) : null,
+                  points: b.line.points,
+              }
+            : null,
+    })
+}
+
+function sameLineExtension(a: Uint8Array, b: Uint8Array): boolean {
+    return a.length === b.length && a.every((byte, index) => byte === b[index])
+}
+
 /** A tablet may still carry a live stroke it observed before a sibling
  * removed it. Native undo can leave no dead block at the relay's head, so
  * diffing directly against that head would misread the old stroke as new.
  * Carry the deletion forward as a tombstone, keeping any anchors that point
- * at it. A stroke not live in the exact base is never changed here. */
+ * at it. A stroke not live in the exact base is never changed here.
+ * Return null if a restored/undone allocation reused the ID for a different
+ * stroke: acknowledging it as deleted would overwrite a real local edit. */
 export function preserveSharedInkDeletes(
     baseRm: Uint8Array, headRm: Uint8Array, deviceRm: Uint8Array,
-): Uint8Array {
-    const observed = liveLineKeys(baseRm)
+): Uint8Array | null {
+    const base = RmDocument.parse(baseRm)
     const current = liveLineKeys(headRm)
-    for (const key of current) observed.delete(key)
-    if (!observed.size) return deviceRm
+    const removed = new Map([...lineItems(base)].filter(([key, state]) =>
+        !state.dead && !current.has(key.toLowerCase()),
+    ).map(([key, state]) => [key.toLowerCase(), state.block]))
+    if (!removed.size) return deviceRm
     const device = RmDocument.parse(deviceRm)
     let changed = false
     for (const [key, state] of lineItems(device)) {
-        if (state.dead || !observed.has(key.toLowerCase())) continue
+        if (state.dead) continue
+        const previouslyObserved = removed.get(key.toLowerCase())
+        if (!previouslyObserved) continue
+        // An unknown extension may also carry a real ink edit. Do not
+        // silently normalize away bytes this codec cannot compare semantically.
+        if (lineValue(base, previouslyObserved) !== lineValue(device, state.block) ||
+            !sameLineExtension(previouslyObserved.extraData, state.block.extraData) ||
+            !sameLineExtension(previouslyObserved.extraValueData, state.block.extraValueData)) return null
         state.block.deletedLength = 1
         state.block.line = null
         state.block.extraValueData = new Uint8Array()
@@ -389,24 +425,6 @@ export function contentBeyond(pusherRm: Uint8Array, cloudRm: Uint8Array): boolea
 export function deviceLinesReproduced(deviceRm: Uint8Array, reconRm: Uint8Array): boolean {
     const dev = RmDocument.parse(deviceRm)
     const rec = RmDocument.parse(reconRm)
-    const proj = (d: RmDocument, b: SceneLineItemBlock) =>
-        JSON.stringify({
-            dead: b.deletedLength,
-            parent: idToOpRef(d, b.parentId),
-            left: idToOpRef(d, b.leftId),
-            right: idToOpRef(d, b.rightId),
-            line: b.line
-                ? {
-                      tool: b.line.tool,
-                      color: b.line.color,
-                      thicknessScale: b.line.thicknessScale,
-                      startingLength: b.line.startingLength,
-                      timestamp: idToOpRef(d, b.line.timestamp),
-                      moveId: b.line.moveId ? idToOpRef(d, b.line.moveId) : null,
-                      points: b.line.points,
-                  }
-                : null,
-        })
     const keyOf = (d: RmDocument, id: CrdtId) => {
         const r = idToOpRef(d, id)
         return `${r.author ?? 'sys'}:${r.clock}`
@@ -415,12 +433,12 @@ export function deviceLinesReproduced(deviceRm: Uint8Array, reconRm: Uint8Array)
     for (const b of rec.blocks) {
         if (b.type !== 'sceneLineItem') continue
         const blk = b as SceneLineItemBlock
-        got.set(keyOf(rec, blk.itemId), proj(rec, blk))
+        got.set(keyOf(rec, blk.itemId), lineValue(rec, blk))
     }
     for (const b of dev.blocks) {
         if (b.type !== 'sceneLineItem') continue
         const blk = b as SceneLineItemBlock
-        if (got.get(keyOf(dev, blk.itemId)) !== proj(dev, blk)) return false
+        if (got.get(keyOf(dev, blk.itemId)) !== lineValue(dev, blk)) return false
     }
     return true
 }

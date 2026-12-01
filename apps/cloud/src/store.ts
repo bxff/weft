@@ -124,6 +124,8 @@ export class BelowFloorError extends Error {
 
 /** A shared tablet write must not guess which ink the tablet has seen. */
 export class SharedTabletBaseUnavailable extends Error {}
+/** The same observed native ID now names materially different ink. */
+export class SharedTabletInkConflict extends Error {}
 
 /** A known checkpoint cannot be read safely. */
 export class CheckpointUnavailableError extends Error {
@@ -394,6 +396,9 @@ export class CloudStore {
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_floors') WHERE name='publication_floor'").get()) {
       this.db.run("ALTER TABLE page_floors ADD COLUMN publication_floor INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_floors') WHERE name='shared_tablet_merge'").get()) {
+      this.db.run("ALTER TABLE page_floors ADD COLUMN shared_tablet_merge INTEGER NOT NULL DEFAULT 0");
     }
 
     // Existing change sequence covers normal page writes. Track independent
@@ -1306,6 +1311,13 @@ export class CloudStore {
         this.recordOpChange(user, doc, page, originClient);
         result.changed = true; // invalidate revision ETags on mode change
       }
+      if (sharedTablet) {
+        // A revoke/expiry does not erase edits the old sibling already made.
+        // Keep the shared merge rules attached to this page, not the registry.
+        this.db.run(`INSERT INTO page_floors(user_id, doc, page, shared_tablet_merge) VALUES (?,?,?,1)
+          ON CONFLICT(user_id, doc, page) DO UPDATE SET shared_tablet_merge=1
+          WHERE shared_tablet_merge=0`, [user, doc, page]);
+      }
       if (checkStorage && this.stagedPageFiles!.length > stagedCount) {
         this.pruneSupersededSnapshots(user, doc, page);
       }
@@ -1337,6 +1349,7 @@ export class CloudStore {
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
     const reconciled = requireExactBase && causalBase && !currentNativeBase
       ? preserveSharedInkDeletes(causalBase, prev, bytes) : bytes;
+    if (!reconciled) throw new SharedTabletInkConflict();
     const repairedStaleInk = reconciled !== bytes;
     bytes = reconciled;
     // Backup-restore CLONES can share an author uuid + Lamport counter, so
@@ -3434,6 +3447,11 @@ export class CloudStore {
   /** Existing relay enrollment, without reading raw device credentials. */
   hasPairedDevice(userId: string): boolean {
     return !!this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? LIMIT 1").get(userId);
+  }
+
+  requiresSharedTabletMerge(user: string, doc: string, page: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM page_floors WHERE user_id=? AND doc=? AND page=?
+      AND shared_tablet_merge=1`).get(user, doc, page);
   }
 
   /** Unused install codes do not count as a second tablet. Device auth
