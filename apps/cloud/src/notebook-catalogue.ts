@@ -12,27 +12,32 @@ export function notebookPageIds(doc: { type?: unknown; pages?: unknown }): strin
 }
 
 /** Apply only changes from a tablet's own view. A stale view may delete pages
- * it actually saw, not simply everything it lacks. Keep unseen sibling pages
+ * it actually saw and now reports explicitly deleted, not everything it lacks. Keep unseen sibling pages
  * in their current slots if the tablet reordered only its own known pages.
+ * A first report can add, but has no evidence for deletion or reorder.
  * Retain deletion evidence across tablet replacement or re-pairing. */
 export function mergeNotebookCatalogue(
   current: string[], incoming: string[] | null, observed: string[] | undefined,
-  deleted: Set<string>,
+  deleted: Set<string>, nativeDeletes: ReadonlySet<string>,
 ): string[] {
-  if (!incoming || !observed) return current;
+  if (!incoming) return current;
+  const known = new Set([...current, ...(observed ?? []), ...deleted]);
+  const additions = incoming.filter(id => !known.has(id));
+  if (!observed) return current.concat(additions);
   const seen = new Set(observed);
   const received = new Set(incoming);
-  const live = current.filter(id => !seen.has(id) || received.has(id));
-  const known = new Set([...current, ...observed, ...deleted]);
-  const additions = incoming.filter(id => !known.has(id));
+  const removed = current.filter(id => seen.has(id) && !received.has(id) && nativeDeletes.has(id));
+  const removedSet = new Set(removed);
+  const live = current.filter(id => !removedSet.has(id));
   if (!live.length && !additions.length) return current; // no empty/retired-only catalogue
-  for (const id of current) if (seen.has(id) && !received.has(id)) deleted.add(id);
+  for (const id of removed) deleted.add(id);
 
-  if (current.length === observed.length && current.every((id, i) => id === observed[i])) {
-    return incoming.filter(id => !deleted.has(id)); // exact base: take the complete, intentional order
+  if (current.length === observed.length && current.every((id, i) => id === observed[i]) &&
+      live.every(id => received.has(id))) {
+    return incoming.filter(id => !deleted.has(id)); // current, complete base: take the intentional order
   }
 
-  const editable = new Set(live.filter(id => seen.has(id)));
+  const editable = new Set(live.filter(id => seen.has(id) && received.has(id)));
   const before = observed.filter(id => editable.has(id));
   const after = incoming.filter(id => editable.has(id));
   // Bringing the same order as the last report must NOT undo a sibling reorder.

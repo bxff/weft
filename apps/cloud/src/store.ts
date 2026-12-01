@@ -2223,14 +2223,11 @@ export class CloudStore {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseDocs = (json: string): Doc[] => {
-      try {
-        const v = JSON.parse(json) as { documents?: unknown };
-        return Array.isArray(v.documents) ? (v.documents as Doc[]) : [];
-      } catch {
-        return [];
-      }
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown } => {
+      try { return JSON.parse(json) ?? {}; }
+      catch { return {}; }
     };
+    const parseDocs = (documents: unknown): Doc[] => Array.isArray(documents) ? documents : [];
     const lm = (d: Doc): number => {
       const v = d.lastModified;
       const n = typeof v === "string" ? Number(v) : v;
@@ -2242,8 +2239,11 @@ export class CloudStore {
       d !== null &&
       typeof (d as Doc).id === "string" &&
       ((d as Doc).id as string).length > 0;
-    const incoming = parseDocs(incomingJson).filter(isDoc);
-    const stored = parseDocs(this.getDocuments(userId));
+    const report = parseManifest(incomingJson);
+    const incoming = parseDocs(report.documents).filter(isDoc);
+    const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents);
+    const deletedSidecar = deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
+      ? new Map(Object.entries(report.nativeDeletedPages)) : new Map<string, unknown>();
     const retired = new Map(Object.entries(JSON.parse(
       this.db.query<{ retired: string }, [string]>(
         "SELECT retired_notebook_pages AS retired FROM documents WHERE user_id=?",
@@ -2294,7 +2294,7 @@ export class CloudStore {
       const s = stampsOf(d);
       return s?.[f] ?? lm(d);
     };
-    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null): Doc => {
+    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
       const base = lm(next) >= lm(prev) ? { ...next } : { ...prev };
       const out: Doc = base;
@@ -2333,17 +2333,23 @@ export class CloudStore {
       };
       const prevPages = pagesOf(prev);
       const nextPages = pagesOf(next);
-      const current = notebookPageIds(prev);
+      const previouslyRetired = retired.get(id);
+      // A missing .content is reported as an empty notebook by old daemons.
+      // Let a later valid PDF/EPUB repair that placeholder; do not guess
+      // notebook membership without any positive notebook evidence.
+      const knownNotebook = (prev.type === "notebook" && next.type === "notebook") || !!previouslyRetired?.length;
+      const current = notebookPageIds(prev) ?? (knownNotebook ? [] : null);
       if (current) {
-        const deleted = new Set(retired.get(id));
-        const catalogue = mergeNotebookCatalogue(current, reported, priorCatalogues.get(id), deleted);
+        const deleted = new Set(previouslyRetired);
+        const catalogue = mergeNotebookCatalogue(current, reported, priorCatalogues.get(id), deleted, nativeDeletes);
         const preferred = lm(next) >= lm(prev) ? nextPages : prevPages;
+        out.type = "notebook";
         out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
         const live = new Set(catalogue);
         for (const field of ["coverPage", "lastOpenedPage"]) {
           if (typeof out[field] === "string" && !live.has(out[field])) delete out[field];
         }
-        if (deleted.size > (retired.get(id)?.length ?? 0)) {
+        if (deleted.size > (previouslyRetired?.length ?? 0)) {
           retired.set(id, [...deleted]);
           retiredChanged = true;
         }
@@ -2384,16 +2390,28 @@ export class CloudStore {
       incomingIds.add(d.id);
       const prev = merged.get(d.id);
       const catalogue = deviceKey ? notebookPageIds(d) : null;
-      const previousReport = catalogue ?? priorCatalogues.get(d.id);
-      if (previousReport) reportedCatalogues.set(d.id, previousReport);
+      const deletedIds = deletedSidecar.get(d.id);
+      const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
+        ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
+        : []);
+      const prior = priorCatalogues.get(d.id);
+      if (catalogue) {
+        // A partial legacy report must not make the device forget pages it
+        // already read. A later explicit native tombstone can still retire them.
+        reportedCatalogues.set(d.id, mergeNotebookCatalogue(prior ?? [], catalogue, prior, new Set(), nativeDeletes));
+      } else if (prior) {
+        reportedCatalogues.set(d.id, prior);
+      }
       if (prev) {
-        merged.set(d.id, mergeDoc(d.id, prev, d, catalogue));
+        merged.set(d.id, mergeDoc(d.id, prev, d, catalogue, nativeDeletes));
       } else {
         // An excluded/unlisted notebook can reappear. Do not infer a
         // restoration of retired pages just because a stale device has them.
         const retiredPages = new Set(retired.get(d.id));
-        if (notebookPageIds(d) && retiredPages.size) {
+        if (retiredPages.size) {
+          if (!notebookPageIds(d)) continue;
           d.pages = (d.pages as { id: string }[]).filter(p => !retiredPages.has(p.id));
+          if (!(d.pages as unknown[]).length) continue;
         }
         merged.set(d.id, d);
       }

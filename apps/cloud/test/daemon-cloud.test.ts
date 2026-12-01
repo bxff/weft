@@ -429,7 +429,7 @@ itDaemon('solo tablet Undo and Redo do not replace the local drawing after brows
 itDaemon('an already paired sibling cannot erase an offline-unseen page by editing ink', async () => {
     const disk = mkdtempSync(join(tmpdir(), 'weft-catalogue-offline-'))
     const notebook = crypto.randomUUID()
-    const [first, second, third] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+    const [first, second, third, fourth] = Array.from({ length: 4 }, () => crypto.randomUUID())
     const headers = { authorization: 'Bearer dev:catalogue-partition-test' }
     const documents = async (withAuth: Record<string, string> = headers) =>
         (await (await fetch(`${cloudUrl}/api/documents`, { headers: withAuth })).json() as {
@@ -472,7 +472,7 @@ itDaemon('an already paired sibling cannot erase an offline-unseen page by editi
             },
         }
     }
-    const a = await device('a'), b = await device('b')
+    const a = await device('a'), b = await device('b'), newlyPaired = await device('new-pairing')
     const stamp = Date.now() + 60_000 // deliberately newer than the competing catalogue
     const initial = pageWith([[0, 0, 40, 1]])
     const updated = pageWith([[0, 0, 40, 1], [300, 300, 350, 350]])
@@ -514,8 +514,23 @@ itDaemon('an already paired sibling cannot erase an offline-unseen page by editi
         b.meta(stamp + 4); b.start()
         await until(async () => (await documents())?.lastModified === stamp + 4 ? true : null)
         expect(await order()).toEqual([second, third])
+
+        // First report through a new pairing: a pre-existing offline page
+        // must become visible, not get remembered as already published. Keep
+        // the canonical order, the unseen third page, and first's deletion.
+        newlyPaired.catalogue([fourth, first, second])
+        newlyPaired.ink(fourth, updated); newlyPaired.meta(stamp + 5)
+        newlyPaired.start()
+        await until(async () => await publishedInk(fourth, updated) ? true : null)
+        expect(await order()).toEqual([second, third, fourth])
+        await newlyPaired.stop()
+        const restartStamp = stamp + 40_000
+        newlyPaired.meta(restartStamp)
+        newlyPaired.start()
+        await until(async () => ((await documents())?.lastModified ?? 0) >= restartStamp ? true : null)
+        expect(await order()).toEqual([second, third, fourth])
     } finally {
-        await Promise.all([a.stop(), b.stop()])
+        await Promise.all([a.stop(), b.stop(), newlyPaired.stop()])
         rmSync(disk, { recursive: true, force: true })
     }
 }, 40_000)

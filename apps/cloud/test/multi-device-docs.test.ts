@@ -7,7 +7,7 @@
  * first tablet's library.
  */
 import { expect, test } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CloudStore } from '../src/store'
@@ -30,8 +30,11 @@ const doc = (id: string, name: string, lm: number, extra: object = {}) => ({
     ...extra,
 })
 
-const push = (s: CloudStore, key: string | null, docs: object[]) =>
-    s.mergeDocuments(U, JSON.stringify({ documents: docs }), key)
+const push = (s: CloudStore, key: string | null, docs: object[], retiredNotebookPages?: string[]) =>
+    s.mergeDocuments(U, JSON.stringify({
+        documents: docs,
+        nativeDeletedPages: retiredNotebookPages && { shared: retiredNotebookPages },
+    }), key)
 
 const stored = (s: CloudStore): Map<string, { deleted?: boolean; name?: string; lastModified?: number }> => {
     const parsed = JSON.parse(s.getDocuments(U)) as { documents: { id: string }[] }
@@ -229,7 +232,7 @@ test('a stale sibling writing newer ink cannot retire a page or undo a deliberat
     push(s, KEY_B, [notebook(['first', 'second'], 999)])
     expect(pageOrder(s)).toEqual(['second', 'new', 'first'])
     // B intentionally deletes a page it observed; not the unseen 'new'.
-    push(s, KEY_B, [notebook(['second'], 1000)])
+    push(s, KEY_B, [notebook(['second'], 1000)], ['first'])
     expect(pageOrder(s)).toEqual(['second', 'new'])
     // New pairing is not permission to revive the deleted page.
     s.dropDeviceState(U, KEY_A)
@@ -247,7 +250,7 @@ test('a stale tablet can reorder its known pages without moving a sibling page',
     expect(pageOrder(s)).toEqual(['second', 'new', 'first'])
 })
 
-test('old devices report a baseline only; a blank or invalid sample does not erase it', () => {
+test('a first device report cannot delete; a blank or invalid sample does not erase its base', () => {
     const s = freshStore()
     s.putDocuments(U, JSON.stringify({ documents: [notebook(['first', 'second'], 100)] }))
     push(s, KEY_B, [notebook(['first'], 200)])
@@ -270,16 +273,18 @@ test('a retired page stays retired after reopening, even after the old tablet re
         const both = notebook(['first', 'retired'], 100)
         push(relay, KEY_A, [both])
         push(relay, KEY_B, [both])
-        push(relay, KEY_A, [notebook(['first'], 200)])
+        push(relay, KEY_A, [notebook(['first'], 200)], ['retired'])
         expect(pageOrder(relay)).toEqual(['first'])
         close()
         relay = new CloudStore(path)
 
         // Retry the deletion after reconnect, and reset B's device identity.
-        push(relay, KEY_A, [notebook(['first'], 201)])
+        push(relay, KEY_A, [notebook(['first'], 201)], ['retired'])
         relay.dropDeviceState(U, KEY_B)
         const newKey = 'c'.repeat(64)
-        push(relay, newKey, [notebook(['first', 'retired'], 300)])
+        push(relay, newKey, [notebook(['first', 'retired', 'from-b'], 300)])
+        expect(pageOrder(relay)).toEqual(['first', 'from-b'])
+        // Lost ACK / repeated first report cannot duplicate the addition.
         push(relay, newKey, [notebook(['first', 'retired', 'from-b'], 301)])
         push(relay, KEY_A, [notebook(['first', 'from-a'], 302)])
         expect(pageOrder(relay)).toEqual(['first', 'from-b', 'from-a'])
@@ -287,5 +292,73 @@ test('a retired page stays retired after reopening, even after the old tablet re
         expect(pageOrder(relay)).toEqual(['first', 'from-b', 'from-a'])
     } finally {
         close()
+    }
+})
+
+
+test('the first legacy device report appends a new page in an existing notebook and survives reopening', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-catalogue-first-'))
+    const path = join(dir, 'catalogue.db')
+    let relay = new CloudStore(path)
+    const close = () => (relay as unknown as { db: { close(): void } }).db.close()
+    try {
+        // Existing notebook, already stored when the catalogue schema ships.
+        relay.putDocuments(U, JSON.stringify({ documents: [notebook(['first', 'second', 'third'], 100)] }))
+        push(relay, null, [notebook(['web-only', 'third'], 200)])
+        expect(pageOrder(relay)).toEqual(['first', 'second', 'third'])
+        const firstReport = notebook(['third', 'second', 'offline-added'], 300)
+        push(relay, KEY_A, [firstReport])
+        expect(pageOrder(relay)).toEqual(['first', 'second', 'third', 'offline-added'])
+        close()
+        relay = new CloudStore(path)
+        push(relay, KEY_A, [firstReport])
+        expect(pageOrder(relay)).toEqual(['first', 'second', 'third', 'offline-added'])
+    } finally {
+        close()
+        rmSync(dir, { force: true, recursive: true })
+    }
+})
+
+test('re-including a notebook from a stale copy cannot revive its only retired page', () => {
+    const s = freshStore()
+    push(s, KEY_A, [notebook(['retired', 'live'], 100)])
+    push(s, KEY_B, [notebook(['retired'], 110)])
+    push(s, KEY_A, [notebook(['live'], 120)], ['retired'])
+    s.setSyncExclusions(U, ['shared'])
+    push(s, KEY_B, [doc('other', 'Other', 130)])
+    expect(stored(s).has('shared')).toBe(false)
+    s.setSyncExclusions(U, [])
+    push(s, KEY_B, [notebook(['retired'], 140), doc('other', 'Other', 130)])
+    push(s, KEY_B, [notebook(['retired'], 150), doc('other', 'Other', 130)])
+    expect(stored(s).has('shared')).toBe(false)
+    push(s, KEY_B, [notebook(['retired', 'different-id'], 160), doc('other', 'Other', 130)])
+    expect(pageOrder(s)).toEqual(['different-id'])
+})
+
+
+test('only observed, explicitly retired pages may be removed; partial and web reports cannot remove them', () => {
+    const s = freshStore()
+    push(s, KEY_A, [notebook(['first', 'second', 'third'], 100)])
+    // New token cannot retire an unseen live page, even with a tombstone.
+    push(s, KEY_B, [notebook(['first', 'third'], 110)], ['second'])
+    expect(pageOrder(s)).toEqual(['first', 'second', 'third'])
+    push(s, KEY_B, [notebook(['first', 'third'], 120)], ['second'])
+    expect(pageOrder(s)).toEqual(['first', 'second', 'third'])
+    // Legacy/v1 omissions or partial reads by a known token are inconclusive.
+    push(s, KEY_A, [notebook(['third'], 130)])
+    push(s, null, [notebook(['first', 'third'], 140)], ['second'])
+    expect(pageOrder(s)).toEqual(['first', 'second', 'third'])
+    // Multiple sparse reports never erase the evidence of observing second.
+    push(s, KEY_A, [notebook(['third'], 150)], ['second'])
+    expect(pageOrder(s)).toEqual(['first', 'third'])
+    expect(stored(s).get('shared')).not.toHaveProperty('nativeDeletedPages')
+})
+
+test('a complete PDF or EPUB can repair its earlier untyped empty catalogue', () => {
+    for (const type of ['pdf', 'epub']) {
+        const s = freshStore()
+        push(s, KEY_A, [notebook([], 100)]) // tablet read no .content yet
+        push(s, KEY_A, [doc('shared', 'Reading', 200, { type, pages: [{ id: 'source', fileIndex: 0 }] })])
+        expect(stored(s).get('shared')).toMatchObject({ type, pages: [{ id: 'source', fileIndex: 0 }] })
     }
 })
