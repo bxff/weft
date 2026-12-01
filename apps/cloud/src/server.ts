@@ -1638,7 +1638,7 @@ export function startCloud(
           string,
           string,
         ];
-        return json({ files: store.listAssets(user, doc, page) });
+        return json(store.assetCatalogue(user, doc, page));
       }
 
       // New browsers never upload to the legacy writable route. An old
@@ -1669,6 +1669,32 @@ export function startCloud(
           emit(user, { type: "page.asset.changed", doc, page, file });
         }
         return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+      }
+
+      const conditionalAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)\/replace$/.exec(path);
+      if (conditionalAsset && req.method === "PUT") {
+        const { doc, page } = pageParams(conditionalAsset);
+        const file = conditionalAsset[3]!;
+        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+          return json({ error: "bad asset filename" }, 400);
+        }
+        if (auth.via !== "device") return json({ error: "Device session required" }, 403);
+        const ifMatch = req.headers.get("if-match");
+        const ifNoneMatch = req.headers.get("if-none-match");
+        const predecessor = ifMatch === null ? undefined : /^"([a-f0-9]{64})"$/.exec(ifMatch)?.[1];
+        if (!(predecessor && ifNoneMatch === null) && !(ifMatch === null && ifNoneMatch === "*")) {
+          return json({ error: "invalid asset predecessor condition" }, 400);
+        }
+        const denied = excludedUpload(user, doc);
+        if (denied) return denied;
+        const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
+        if ("error" in body) return body.error;
+        const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, predecessor ?? null,
+          growth => storageGuard(user, growth, doc));
+        if (saved.kind === "blocked") return saved.response;
+        if (saved.kind === "stale") return json({ error: "asset predecessor changed", reason: "asset-predecessor" }, 412);
+        if (saved.changed) emit(user, { type: "page.asset.changed", doc, page, file });
+        return json({ ok: true }, 200, { etag: quoteEtag(saved.digest) });
       }
 
       const assetMatch =

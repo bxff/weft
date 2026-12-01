@@ -2316,6 +2316,29 @@ export class CloudStore {
     );
   }
 
+  /** Device writes must prove the predecessor (or prove the filename is new). */
+  putAssetConditionally<T>(
+    user: string, doc: string, page: string, file: string, bytes: Uint8Array,
+    expected: string | null, admit: (growth: number) => T | null,
+  ): { kind: "accepted"; changed: boolean; digest: string } | { kind: "stale" } | { kind: "blocked"; response: T } {
+    const digest = sha256hex(bytes);
+    const write = this.db.transaction(() => {
+      const existing = this.getAsset(user, doc, page, file);
+      const current = existing ? sha256hex(existing) : null;
+      // A lost acknowledgment can retry the same bytes without spending quota.
+      if (current === digest) return { kind: "accepted", changed: false, digest } as const;
+      if (current !== expected) return { kind: "stale" } as const;
+      const response = admit(Math.max(0, bytes.length - (existing?.length ?? 0)));
+      if (response !== null) return { kind: "blocked", response } as const;
+      this.db.run(
+        "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)",
+        [user, doc, page, file, bytes, digest],
+      );
+      return { kind: "accepted", changed: true, digest } as const;
+    });
+    return withFullDurability(this.db, () => write.immediate(), "at-least-FULL");
+  }
+
   /** Existing rows may lack a hash after upgrade. Their marker changes on
    * the first subsequent PUT, and remains stable until the bytes are replaced. */
   private recoveryAssetMarker(
@@ -2465,6 +2488,16 @@ export class CloudStore {
       )
       .all(user, doc, page)
       .map((r) => r.file);
+  }
+
+  assetCatalogue(user: string, doc: string, page: string) {
+    const rows = this.db.query<{ file: string; etag: string | null }, [string, string, string]>(
+      "SELECT file, etag FROM assets WHERE user_id=? AND doc=? AND page=? ORDER BY file",
+    ).all(user, doc, page);
+    return {
+      files: rows.map(({ file }) => file),
+      digests: Object.fromEntries(rows.flatMap(({ file, etag }) => etag ? [[file, etag]] : [])),
+    };
   }
 
   getAsset(

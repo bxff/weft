@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
@@ -56,7 +56,7 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
     }
 }
 
-;(hasDaemon ? test : test.skip)('late assets reach a second tablet live and after a missed event without changing ink', async () => {
+;(hasDaemon ? test : test.skip)('late and replaced assets reach a second tablet without changing native page bytes', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-late-assets-'))
     process.env.CLOUD_DEV_USER = '1'
     const cloud = startCloud({ port: 0, db: join(root, 'relay.db') })
@@ -102,9 +102,9 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         await until(() => existsSync(b.native) && existsSync(join(b.dir, `${DOC}.metadata`)))
         const native = readFileSync(b.native)
         expect(RmDocument.parse(native).blocks.filter(block => block.type === 'sceneImageItem')).toHaveLength(2)
-        const upload = async (uuid: string) => {
+        const upload = async (uuid: string, bytes = png) => {
             const response = await fetch(page + `/assets/${uuid}.png`, {
-                method: 'PUT', headers: { 'x-device-token': sourceToken }, body: png as unknown as BodyInit,
+                method: 'PUT', headers: { 'x-device-token': sourceToken }, body: bytes as unknown as BodyInit,
             })
             expect(response.ok).toBe(true)
         }
@@ -122,6 +122,68 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         await until(() => existsSync(b.asset(missed)))
         expect(readFileSync(b.asset(missed))).toEqual(png)
         expect(readFileSync(b.native)).toEqual(native)
+
+        // A relay history restore changes the bytes under the existing name.
+        const replacement = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX9sAAAAASUVORK5CYII=', 'base64')
+        await upload(live, replacement)
+        await until(() => readFileSync(b.asset(live)).equals(replacement))
+        expect(readFileSync(b.asset(missed))).toEqual(png)
+        expect(readFileSync(b.native)).toEqual(native)
+
+        // A local edit temporarily blocks only its own remote replacement.
+        const file = b.asset(live)
+        const dirty = Buffer.from('unpublished local bytes')
+        writeFileSync(file, dirty)
+        await upload(live, png)
+        await upload(missed, replacement)
+        await until(() => readFileSync(b.asset(missed)).equals(replacement))
+        expect(readFileSync(file)).toEqual(dirty)
+        writeFileSync(file, replacement)
+        // The relay emits an asset wake without changing the catalogue marker.
+        await upload(missed, replacement)
+        await until(() => readFileSync(file).equals(png))
+
+        // A restored timestamp after an offline edit still uploads new bytes.
+        const stateFile = join(b.dir, '..', 'cloud-state.json')
+        const key = `${DOC}/${PAGE}/${live}.png`
+        const acceptedTime = Math.floor(statSync(file).mtimeMs)
+        const acceptedHash = new Bun.CryptoHasher('sha256').update(png).digest('hex')
+        await until(() => {
+            const data = JSON.parse(readFileSync(stateFile, 'utf8'))
+            return data.assets?.[key] === acceptedTime && data.asset_digests?.[key] === acceptedHash
+        })
+        await b.stop()
+        writeFileSync(file, replacement)
+        utimesSync(file, new Date(acceptedTime), new Date(acceptedTime))
+        expect(Math.floor(statSync(file).mtimeMs)).toBe(acceptedTime)
+        b.start()
+        await until(async () => {
+            const response = await fetch(`${page}/assets/${live}.png`, { headers: auth })
+            return Buffer.from(await response.arrayBuffer()).equals(replacement)
+        })
+        expect(readFileSync(b.native)).toEqual(native)
+
+        const nextTime = Math.floor(statSync(file).mtimeMs)
+        const nextHash = new Bun.CryptoHasher('sha256').update(replacement).digest('hex')
+        await until(() => JSON.parse(readFileSync(stateFile, 'utf8')).asset_digests?.[key] === nextHash)
+        await b.stop()
+        writeFileSync(file, png)
+        utimesSync(file, new Date(nextTime), new Date(nextTime))
+        const independentRelayBytes = Buffer.from('independent relay bytes')
+        await upload(live, independentRelayBytes)
+        const replaceAsset = cloud.store.putAssetConditionally.bind(cloud.store)
+        let held = false
+        cloud.store.putAssetConditionally = (...args) => {
+            const result = replaceAsset(...args)
+            if (args[3] === `${live}.png` && args[5] === nextHash && result.kind === 'stale') held = true
+            return result
+        }
+        b.start()
+        await until(() => held)
+        const untouched = await fetch(`${page}/assets/${live}.png`, { headers: auth })
+        expect(Buffer.from(await untouched.arrayBuffer())).toEqual(independentRelayBytes)
+        expect(readFileSync(file)).toEqual(png)
+        expect(readFileSync(b.native)).toEqual(native)
     } finally {
         await a.stop()
         await b.stop()
@@ -129,3 +191,59 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         rmSync(root, { force: true, recursive: true })
     }
 }, 30_000)
+
+test('asset creation and replacement are conditional and an unknown reply can safely retry', async () => {
+    process.env.CLOUD_DEV_USER = '1'
+    const cloud = startCloud({ port: 0, db: ':memory:' })
+    const origin = `http://127.0.0.1:${cloud.port}`
+    const named = `/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
+    const route = named + '/replace'
+    const account = 'late-tablet-assets'
+    const token = cloud.store.mintDeviceToken(account, 'asset publisher')
+    const headers = { 'x-device-token': token, connection: 'close' }
+    const digest = (value: string) => new Bun.CryptoHasher('sha256').update(value).digest('hex')
+    const replace = (condition: Record<string, string>, body: string, signal = AbortSignal.timeout(5000)) =>
+        fetch(origin + route, { method: 'PUT', headers: { ...headers, ...condition }, body, signal })
+    const old = 'common base'
+    const fresh = 'tablet replacement'
+    const parallel = 'independent replacement'
+    const create = { 'if-none-match': '*' }
+    const match = { 'if-match': `"${digest(old)}"` }
+    try {
+        const invalid = await replace({ ...create, ...match }, old)
+        expect(invalid.status).toBe(400)
+        await invalid.text()
+        const initial = await replace(create, old)
+        expect(initial.headers.get('etag')).toBe(match['if-match'])
+        await initial.text()
+        const existing = await replace(create, 'first-seen local bytes')
+        expect(existing.status).toBe(412)
+        expect(await existing.json()).toEqual({ error: 'asset predecessor changed', reason: 'asset-predecessor' })
+
+        const loseResponse = new AbortController()
+        const saveAsset = cloud.store.putAssetConditionally.bind(cloud.store)
+        cloud.store.putAssetConditionally = (...args) => {
+            const saved = saveAsset(...args)
+            if (saved.kind === 'accepted' && saved.changed) loseResponse.abort()
+            return saved
+        }
+        await expect(replace(match, fresh, AbortSignal.any([loseResponse.signal, AbortSignal.timeout(5000)])))
+            .rejects.toMatchObject({ name: 'AbortError' })
+        expect(loseResponse.signal.aborted).toBe(true)
+        expect(await (await fetch(origin + named, { headers })).text()).toBe(fresh)
+
+        const charged = cloud.store.usageBytes(account, 'created')
+        cloud.store.setUserQuota(account, 'created', charged)
+        const retry = await replace(match, fresh)
+        expect(retry.status).toBe(200)
+        expect(retry.headers.get('etag')).toBe(`"${digest(fresh)}"`)
+        await retry.text()
+        const competing = await replace(match, parallel)
+        expect(competing.status).toBe(412)
+        await competing.text()
+        expect(cloud.store.usageBytes(account, 'created')).toBe(charged)
+        expect(await (await fetch(origin + named, { headers })).text()).toBe(fresh)
+    } finally {
+        cloud.stop()
+    }
+})
