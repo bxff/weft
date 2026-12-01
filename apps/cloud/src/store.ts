@@ -34,9 +34,10 @@ import {
   contentBeyond,
   deviceLinesReproduced,
   rekeyCloneCollisions,
-  diffToOps,
+  diffDocuments,
   preserveSharedInkDeletes,
   verifyRemovedInkIdentity,
+  verifyRetainedInkErase,
   InkIdentityConflict,
   gateTabletInkByBase,
   SceneEraseAuthorConflict,
@@ -1551,9 +1552,15 @@ export class CloudStore {
       : baseRevision ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
     if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
-    if (causalBase && !currentNativeBase) {
+    const headDoc = RmDocument.parse(prev);
+    const submittedBytes = bytes;
+    let submittedDoc: RmDocument | undefined;
+    if (causalBase) {
       try {
-        verifyRemovedInkIdentity(RmDocument.parse(causalBase), RmDocument.parse(prev), RmDocument.parse(bytes));
+        const baseDoc = currentNativeBase ? headDoc : RmDocument.parse(causalBase);
+        submittedDoc = RmDocument.parse(submittedBytes);
+        verifyRetainedInkErase(baseDoc, headDoc, submittedDoc);
+        if (!currentNativeBase) verifyRemovedInkIdentity(baseDoc, headDoc, submittedDoc);
       } catch (error) {
         if (error instanceof InkIdentityConflict) throw new SharedTabletInkConflict();
         throw error;
@@ -1579,7 +1586,8 @@ export class CloudStore {
     }
     // Carry-through ink from an older native base cannot undo a later
     // removal or restoration.
-    const { ops: rawOps, complete } = diffToOps(prev, bytes);
+    const nextDoc = bytes === submittedBytes && submittedDoc ? submittedDoc : RmDocument.parse(bytes);
+    const { ops: rawOps, complete } = diffDocuments(headDoc, nextDoc);
     const { ops, rejectedAdd } = gateTabletInkByBase(rawOps, causalBase);
     // diffToOps can't represent a device UNDO (xochitl removes the block
     // outright, not as a tombstone), so a stroke deleted on the tablet lived

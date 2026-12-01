@@ -66,6 +66,10 @@ function isSceneErase(block: RmBlock): block is SceneTombstoneItemBlock {
     return block.type === 'sceneTombstoneItem' && block.deletedLength > 0 && !('__wireType' in block)
 }
 
+function isValuelessLineErase(block: RmBlock): block is SceneLineItemBlock {
+    return block.type === 'sceneLineItem' && block.deletedLength > 0 && block.line === null
+}
+
 function sceneTombstones(doc: RmDocument, authors = doc.authorTable()): Map<string, SceneTombstoneItemBlock> {
     const result = new Map<string, SceneTombstoneItemBlock>()
     for (const block of doc.blocks) {
@@ -89,8 +93,7 @@ function inkErasePlacements(doc: RmDocument, includeSceneErasures = false): Set<
     const authors = doc.authorTable()
     const erased = new Set<string>()
     for (const block of doc.blocks) {
-        if (!(block.type === 'sceneLineItem' && block.deletedLength > 0 && block.line === null)
-            && !(includeSceneErasures && isSceneErase(block))) continue
+        if (!isValuelessLineErase(block) && !(includeSceneErasures && isSceneErase(block))) continue
         const key = inkPlacement(block, authors)
         if (key !== undefined) erased.add(key)
     }
@@ -230,7 +233,7 @@ export function diffToOps(prevRm: Uint8Array | null, nextRm: Uint8Array): DiffRe
     return diffDocuments(prevRm ? RmDocument.parse(prevRm) : null, RmDocument.parse(nextRm))
 }
 
-function diffDocuments(prevDoc: RmDocument | null, nextDoc: RmDocument): DiffResult {
+export function diffDocuments(prevDoc: RmDocument | null, nextDoc: RmDocument): DiffResult {
     const prevErased = prevDoc ? sceneTombstones(prevDoc) : new Map<string, SceneTombstoneItemBlock>()
     const nextErased = sceneTombstones(nextDoc)
     const prev = prevDoc ? lineItems(prevDoc, prevErased) : new Map<string, LineState>()
@@ -428,6 +431,54 @@ function sameInkLine(base: RmDocument, before: SceneLineItemBlock, branch: RmDoc
 }
 
 export class InkIdentityConflict extends Error {}
+
+function erasedInkIdentities(doc: RmDocument): Set<string> {
+    const authors = doc.authorTable()
+    const erased = new Set<string>()
+    for (const block of doc.blocks) {
+        if (!isValuelessLineErase(block) && !isSceneErase(block)) continue
+        const key = knownInkKey(block.itemId, authors)
+        if (key !== undefined) erased.add(key)
+    }
+    return erased
+}
+
+function inkLineRefsAreKnown(block: SceneLineItemBlock, authors: ReadonlyMap<number, string>): boolean {
+    const refs = [block.parentId, block.leftId, block.rightId, block.line?.timestamp, block.line?.moveId]
+    return refs.every(ref => !ref || knownInkKey(ref, authors) !== undefined)
+}
+
+/** A valueless erase cannot prove the contents of a live duplicate. Use
+ * the confirmed file to distinguish an old duplicate from unseen ink. */
+export function verifyRetainedInkErase(base: RmDocument, head: RmDocument, branch: RmDocument): void {
+    const erasedAtBase = erasedInkIdentities(base)
+    if (!erasedAtBase.size) return
+    const erasedAtHead = head === base ? erasedAtBase : erasedInkIdentities(head)
+    const erasedOnBranch = erasedInkIdentities(branch)
+    const retained = new Set([...erasedAtBase].filter(key => erasedAtHead.has(key) && erasedOnBranch.has(key)))
+    if (!retained.size) return
+
+    const baseAuthors = base.authorTable()
+    const prior = new Map<string, SceneLineItemBlock[]>()
+    for (const block of base.blocks) {
+        if (!isLiveLine(block)) continue
+        const key = knownInkKey(block.itemId, baseAuthors)
+        if (key === undefined || !retained.has(key) || !inkLineRefsAreKnown(block, baseAuthors)) continue
+        const records = prior.get(key)
+        if (records) records.push(block)
+        else prior.set(key, [block])
+    }
+    const branchAuthors = branch.authorTable()
+    for (const block of branch.blocks) {
+        if (!isLiveLine(block)) continue
+        const key = knownInkKey(block.itemId, branchAuthors)
+        if (key === undefined || !retained.has(key)) continue
+        if (!inkLineRefsAreKnown(block, branchAuthors)
+            || !prior.get(key)?.some(previous => sameInkLine(base, previous, branch, block))) {
+            throw new InkIdentityConflict('A retained stroke erase accompanies unverified live ink')
+        }
+    }
+}
 
 /** An older branch may reuse the ID of a concurrently removed stroke for
  * fresh ink. Only matching content can be suppressed as carry-through. */
