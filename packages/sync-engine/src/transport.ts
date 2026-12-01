@@ -65,6 +65,9 @@ export interface OpRecord {
     ts: number
 }
 
+/** Authority and optional account scope of the bearer used for a page read. */
+export type ObservePageAuthority = (authority: string | undefined, scope?: string) => void
+
 export interface Transport {
     health(): Promise<{ firmware: string; model: string; daemon: string }>
     listDocuments(): Promise<DocumentInfo[]>
@@ -99,7 +102,7 @@ export interface Transport {
         page: string,
         sinceSeq: number,
         snapshotSeq?: number,
-        observeAuthority?: (authority: string | undefined) => void,
+        observeAuthority?: ObservePageAuthority,
     ): Promise<OpRecord[]>
     /** Latest whole-page snapshot, or null. `opSeq` is the op-log head folded
      *  into it: reconstruct = these bytes + opsSince(opSeq). `ifSeqGt` makes
@@ -111,7 +114,7 @@ export interface Transport {
         doc: string,
         page: string,
         ifSeqGt?: number,
-        observeAuthority?: (authority: string | undefined) => void,
+        observeAuthority?: ObservePageAuthority,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Store a whole-page snapshot; returns its seq. */
     putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string): Promise<{ seq: number; merged?: boolean }>
