@@ -1678,7 +1678,7 @@ export class OfflineSession {
                 if (diff.foreignAdds.length) notifyPatch({ type: 'ink-added', items: diff.foreignAdds })
                 if (diff.foreignDeletes.length) notifyPatch({ type: 'ink-removed', items: diff.foreignDeletes })
             }
-            if (snap || canonicalGuarded) {
+            if (snap || reset || canonicalGuarded) {
                 const patch = { type: 'document-replaced' } as const
                 if (notifyBatch) notifyBatch([patch])
                 else notifyPatch(patch)
