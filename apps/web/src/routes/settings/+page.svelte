@@ -1,11 +1,12 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange } from '$lib/settings'
+    import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange, clerkPublishableKey } from '$lib/settings'
     import { libraryCacheScope } from '$lib/library-cache'
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import AccountDataControls from '$lib/components/AccountDataControls.svelte'
+    import WeftPlusBilling from '$lib/components/WeftPlusBilling.svelte'
 
     let selfHost = $state(false)
     let serverUrl = $state('')
@@ -309,6 +310,9 @@
                     Sign out →
                 </button>
                 <AccountDataControls />
+                {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
+                    <WeftPlusBilling />
+                {/if}
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
                     Sign in and your reMarkable notebooks sync to your account, free, from

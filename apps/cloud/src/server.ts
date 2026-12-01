@@ -27,6 +27,7 @@ import {
 } from "./auth";
 import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
+import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
@@ -224,6 +225,7 @@ export function startCloud(
     port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
     /** Constructor-only public key for a signed synthetic Clerk session. */
     testClerkJwtKey?: string;
+    testBillingProvider?: BillingProvider;
     experimentalNativeBranch?: boolean;
   } = {},
 ): CloudServer {
@@ -245,6 +247,8 @@ export function startCloud(
   const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
   const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
     !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
+  const billingPreview = createBillingPreview(process.env, opts.testBillingProvider);
+  const billingHeaders = { "cache-control": "private, no-store" };
   const activeExports = new Set<string>();
   // One outstanding ticket per account, consumed before its browser download.
   // Standard browser downloads cannot attach an Authorization header.
@@ -784,6 +788,12 @@ export function startCloud(
         return serveStatic(staticDir, path, req);
       }
 
+      const billingStatus = path === "/api/account/billing/status";
+      const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
+      if (billingPath && (!billingPreview || req.headers.get("origin") !== billingPreview.origin)) {
+        return json({ error: "not found" }, 404, billingHeaders);
+      }
+
       if ((path === "/api/account/export" || path === "/api/account/export/download") &&
           (!accountExport || req.headers.get("origin") !== accountOrigin)) {
         return json({ error: "not found" }, 404, exportHeaders);
@@ -869,6 +879,21 @@ export function startCloud(
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (billingPath && billingPreview) {
+        if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== billingPreview.origin ||
+            auth.clerkIssuer !== billingPreview.issuer) return json({ error: "not found" }, 404, billingHeaders);
+        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+        try {
+          const state = billingStatus
+            ? await billingPreview.status(user)
+            : await billingPreview.cancelAtPeriodEnd(user, () => !req.signal.aborted && !store.isAccountFenced(user));
+          if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+          return json(state, state.plan === "unknown" ? 503 : 200, billingHeaders);
+        } catch {
+          return json({ plan: "unknown", checkout: false }, 503, billingHeaders);
+        }
+      }
 
       if (path === "/api/account/export" && req.method === "POST") {
         if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== accountOrigin ||
@@ -1208,7 +1233,7 @@ export function startCloud(
       }
 
       if (path === "/api/recovery/duplicate" && req.method === "POST") {
-        if (auth.via !== "apikey") return json({ error: "Duplicate recovery requires an account API key" }, 403);
+        if (auth.via === "device" || auth.via === "ticket") return json({ error: "Duplicate recovery requires an account credential" }, 403);
         const body = await readJson(req, 1024);
         if ("error" in body) return body.error;
         let data: ReturnType<typeof parseDuplicateRecovery>;
