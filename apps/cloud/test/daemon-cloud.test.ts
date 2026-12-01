@@ -195,7 +195,7 @@ afterAll(() => {
     cloud?.stop()
 })
 
-for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'capacity', 'quota'] as const) {
+for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'invalid-source-ack', 'capacity', 'quota'] as const) {
     itDaemon(`first inventory and existing files: ${failure} relay failure`, async () => {
         const root = mkdtempSync(join(tmpdir(), 'weft-first-inventory-'))
         const tabletStore = join(root, 'xochitl')
@@ -215,6 +215,10 @@ for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'capacity',
         }
         writeFileSync(join(tabletStore, DOC, `${PAGE}.rm`), localInk)
         writeFileSync(join(tabletStore, `${pdfDoc}.pdf`), localPdf)
+        if (failure === 'invalid-source-ack') {
+            mkdirSync(join(tabletStore, pdfDoc), { recursive: true })
+            writeFileSync(join(tabletStore, pdfDoc, `${pdfPage}.rm`), localInk)
+        }
 
         const headers = { authorization: `Bearer dev:first-inventory-${failure}` }
         const pair = await fetch(`${cloudUrl}/api/pair`, { method: 'POST', headers, body: '{}' })
@@ -248,6 +252,11 @@ for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'capacity',
                         attempts.filter((a) => a.file === pdf).length === 1) {
                         return new Response(null, { status: 522 })
                     }
+                    if (pathname === pdf && failure === 'invalid-source-ack' &&
+                        attempts.filter((a) => a.file === pdf).length === 1) {
+                        // A partial 2xx without the relay's receipt cannot confirm a source transfer.
+                        return new Response('{"ok":')
+                    }
                     if (pathname === pdf && failure === 'capacity') {
                         return Response.json({ reason: 'capacity' }, { status: 503 })
                     }
@@ -279,13 +288,18 @@ for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'capacity',
                 return r.ok ? new Uint8Array(await r.arrayBuffer()) : null
             }, 5_000)
             expect(bytesEqual(inkBytes, localInk)).toBe(true)
-            const retryPdf = failure === 'temporary' || failure === 'edge-timeout'
+            const retryPdf = failure === 'temporary' || failure === 'edge-timeout' || failure === 'invalid-source-ack'
             if (retryPdf) {
                 const pdfBytes = await until(async () => {
                     const r = await fetchStored(pdf)
                     return r.status === 200 ? r.text() : null
                 }, 5_000)
                 expect(pdfBytes).toBe(localPdf)
+                if (failure === 'invalid-source-ack') {
+                    const annotation = await fetchStored(`/api/documents/${pdfDoc}/pages/${pdfPage}/rm`)
+                    expect(annotation.status).toBe(200)
+                    expect(bytesEqual(new Uint8Array(await annotation.arrayBuffer()), localInk)).toBe(true)
+                }
                 expect(attempts.filter((a) => a.file === ink)).toHaveLength(failure === 'temporary' ? 2 : 1)
             } else if (failure === 'truncated-ack') {
                 await until(async () => ticks >= 3 ? true : null, 5_000)

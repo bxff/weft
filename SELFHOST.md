@@ -247,6 +247,10 @@ Use the token from your own setup page. The source installer finds the build
 in `device/target` and does not download a binary. See the
 [tablet installer guide](device/installer/README.md) for setup and safeguards.
 
+Update your relay before installing a tablet daemon that uses conditional image
+uploads. If the relay is older, existing images remain readable and the daemon
+keeps new or changed image files on the tablet until it can upload them safely.
+
 To use the packaged setup command for a Paper Pro, serve a trusted aarch64
 `rmsyncd` binary you built or verified yourself. After the build above, run:
 
@@ -391,16 +395,22 @@ Tablet Duplicate creates a separate notebook and does not automatically copy
 its editable Weft state. A folder move retains the original notebook identity
 and its overlay. This process covers whole notebook duplicates.
 
-The `restore-duplicate` command can attach the editable overlay from a selected
-source notebook on this relay to an already synced duplicate. Wait for both
+In the library, choose **recover shapes…** on the duplicate before opening it
+in the browser. Weft checks for source notebooks with matching native pages.
+Select the original, review its current page revisions and choose **Copy editable
+shapes**. If several originals match, use the notebook names and IDs to identify
+the one whose current shapes you want. The `restore-duplicate` command below
+provides the same preview and copy by notebook ID.
+
+Wait for both
 notebooks to finish syncing and keep the duplicate closed in the browser and
 idle on the tablet until recovery completes. The relay can check only edits
 and assets it has received. Tablet edits that arrive later still use regular
 sync. Both notebooks must have
 1–32 blank-template pages, with an unambiguous byte-for-byte match for every
-page. This command supports up to 16 MiB per notebook and requires complete
+page. Recovery supports up to 16 MiB per notebook and requires complete
 source checkpoints. Pages with images, assets, or existing destination
-browser state already on the relay are outside this command. The preview uses
+browser state already on the relay are outside this recovery flow. The preview uses
 the source's current relay checkpoints. Identical native bytes can represent
 several different browser overlays, so confirm these are the source revisions
 you want. To restore the original notebook from saved tablet checkpoints into
