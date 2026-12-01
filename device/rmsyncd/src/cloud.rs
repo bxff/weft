@@ -1036,7 +1036,6 @@ async fn push_assets(
         let mtime = metadata.modified().ok().and_then(mtime_value_ms);
         let stamp = AssetFileStamp::from_metadata(&metadata);
         let confirmed = cloud.asset_digests.get(&key).cloned();
-        let known_to_legacy = cloud.assets.contains_key(&key);
         let same_file = stamp.as_ref().is_some_and(|stamp| cloud.asset_file_stamps.get(&key) == Some(stamp));
         let same_legacy_mtime = confirmed.is_none()
             && mtime.is_some_and(|mtime| cloud.assets.get(&key) == Some(&mtime));
@@ -1062,19 +1061,22 @@ async fn push_assets(
             "{}/api/documents/{doc}/pages/{page}/assets/{name}",
             config.url
         );
-        let legacy_body = (confirmed.is_none() && !known_to_legacy).then(|| bytes.clone());
         let mut request = client.put(format!("{url}/replace")).header("x-device-token", &config.token);
         request = match &confirmed {
             Some(predecessor) => request.header("if-match", format!("\"{predecessor}\"")),
             None => request.header("if-none-match", "*"),
         };
-        let accepted = match (send_upload(cloud, request.body(bytes)).await, legacy_body) {
-            (Ok(response), _) => response.status() == reqwest::StatusCode::OK
+        let accepted = match send_upload(cloud, request.body(bytes)).await {
+            Ok(response) => response.status() == reqwest::StatusCode::OK
                 && asset_response_digest(&response) == Some(digest.as_str()),
-            (Err(UploadError::Rejected { status: 404, .. }), Some(bytes)) => {
-                upload_new_legacy_asset(cloud, client, config, &url, bytes, &digest).await
+            Err(UploadError::Rejected { status: 404, .. }) if confirmed.is_none() => {
+                let present = legacy_asset_matches(client, config, &url, &digest).await;
+                if !present {
+                    eprintln!("cloud: asset push {name} held: relay does not support safe asset writes");
+                }
+                present
             }
-            (Err(error), _) => {
+            Err(error) => {
                 eprintln!("cloud: asset push {name} held: {error}");
                 false
             }
@@ -1091,32 +1093,17 @@ async fn push_assets(
     }
 }
 
-/// Relays without the conditional route retain first-upload compatibility.
-/// A known filename always stays on the conditional route.
-async fn upload_new_legacy_asset(
-    cloud: &mut CloudState,
+/// Legacy relays can confirm existing bytes but cannot create a name safely:
+/// another writer can fill the name between a missing read and a blind PUT.
+async fn legacy_asset_matches(
     client: &reqwest::Client,
     config: &CloudConfig,
     url: &str,
-    bytes: Vec<u8>,
     digest: &str,
 ) -> bool {
-    let Ok(response) = client.get(url).header("x-device-token", &config.token).send().await else {
-        return false;
-    };
-    match response.status() {
-        reqwest::StatusCode::OK => asset_response_digest(&response) == Some(digest),
-        reqwest::StatusCode::NOT_FOUND => send_upload(
-            cloud,
-            client
-                .put(url)
-                .header("x-device-token", &config.token)
-                .body(bytes),
-        )
-        .await
-        .is_ok(),
-        _ => false,
-    }
+    client.get(url).header("x-device-token", &config.token).send().await.is_ok_and(|response| {
+        response.status() == reqwest::StatusCode::OK && asset_response_digest(&response) == Some(digest)
+    })
 }
 
 /// Push xochitl's own rendered page thumbnail (<doc>.thumbnails/<page>.png) so
@@ -3607,8 +3594,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_legacy_relay_receives_a_new_asset_but_cannot_replace_an_existing_one() {
-        use axum::{body::Bytes, extract::Path, http::StatusCode, routing::get, Router};
+    async fn a_legacy_relay_cannot_overwrite_an_asset_created_after_the_probe() {
+        use axum::{body::Bytes, extract::Path, http::StatusCode, response::IntoResponse, routing::get, Router};
         use std::sync::Mutex;
 
         let disk = tempfile::tempdir().unwrap();
@@ -3616,6 +3603,7 @@ mod tests {
         store.write_asset(STAMP_DOC, STAMP_PAGE, "confirmed.png", b"updated file").unwrap();
         store.write_asset(STAMP_DOC, STAMP_PAGE, "old-state.png", b"no verified predecessor").unwrap();
         store.write_asset(STAMP_DOC, STAMP_PAGE, "remote.png", b"local conflict").unwrap();
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "same.png", b"already shared").unwrap();
         let dir = disk.path().join(STAMP_DOC).join(STAMP_PAGE);
         std::fs::write(dir.join(".resource"), b"new file").unwrap();
         std::os::unix::fs::symlink(".resource", dir.join("new.png")).unwrap();
@@ -3629,21 +3617,40 @@ mod tests {
         };
 
         let gets = Arc::new(Mutex::new(Vec::new()));
-        let puts = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::new(Mutex::new(HashMap::from([
+            ("remote.png".to_owned(), b"existing relay asset".to_vec()),
+            ("same.png".to_owned(), b"already shared".to_vec()),
+        ])));
         let relay = Router::new().route(
             "/api/documents/{doc}/pages/{page}/assets/{file}",
             get({
                 let gets = gets.clone();
-                move |Path((_, _, file)): Path<(String, String, String)>| async move {
-                    let exists = file == "remote.png";
-                    gets.lock().unwrap().push(file);
-                    if exists { StatusCode::OK } else { StatusCode::NOT_FOUND }
+                let received = received.clone();
+                move |Path((_, _, file)): Path<(String, String, String)>| {
+                    let received = received.clone();
+                    gets.lock().unwrap().push(file.clone());
+                    async move {
+                        let mut received = received.lock().unwrap();
+                        if let Some(bytes) = received.get(&file) {
+                            let etag = format!("\"{}\"", crate::store::sha256_hex(bytes));
+                            return (StatusCode::OK, [("etag", etag)]).into_response();
+                        }
+                        if file == "new.png" {
+                            // A competing writer creates it while this request still
+                            // returns the previously observed missing status.
+                            received.insert(file, b"competing relay asset".to_vec());
+                        }
+                        StatusCode::NOT_FOUND.into_response()
+                    }
                 }
             }).put({
-                let puts = puts.clone();
-                move |Path((_, _, file)): Path<(String, String, String)>, bytes: Bytes| async move {
-                    puts.lock().unwrap().push((file, bytes.to_vec()));
-                    StatusCode::OK
+                let received = received.clone();
+                move |Path((_, _, file)): Path<(String, String, String)>, bytes: Bytes| {
+                    let received = received.clone();
+                    async move {
+                        received.lock().unwrap().insert(file, bytes.to_vec());
+                        StatusCode::OK
+                    }
                 }
             }),
         );
@@ -3660,10 +3667,13 @@ mod tests {
         push_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await;
         let mut read_names = gets.lock().unwrap().clone();
         read_names.sort();
-        assert_eq!(read_names, ["new.png", "remote.png"]);
-        assert_eq!(*puts.lock().unwrap(), [("new.png".to_owned(), b"new file".to_vec())]);
+        assert_eq!(read_names, ["new.png", "old-state.png", "remote.png", "same.png"]);
+        assert_eq!(received.lock().unwrap()["new.png"], b"competing relay asset");
+        assert!(!received.lock().unwrap().contains_key("old-state.png"));
+        assert!(!cloud.asset_digests.contains_key(&key("new.png")));
         assert_eq!(cloud.asset_digests[&key("confirmed.png")], old);
         assert!(!cloud.asset_digests.contains_key(&key("remote.png")));
+        assert_eq!(cloud.asset_digests[&key("same.png")], crate::store::sha256_hex(b"already shared"));
 
         let remote = crate::store::sha256_hex(b"remote replacement");
         let linked = pull_asset(
