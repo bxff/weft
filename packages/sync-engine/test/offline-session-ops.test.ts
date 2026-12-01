@@ -107,7 +107,7 @@ describe('OfflineSession op-mode', () => {
         try {
             await reading.promise
             const edit = shapeOp('shape:local')
-            await session.withStableLocalView(() => session.apply([edit]))
+            await session.applyStableLocalBatch((stage) => stage(edit))
             const queued = await storage.get(`page/${DOC}/${PAGE}/pending/${AUTHOR_A}`)
             expect(JSON.parse(new TextDecoder().decode(queued!))).toEqual([edit])
             expect(session.pendingCount).toBe(1)

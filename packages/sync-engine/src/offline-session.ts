@@ -231,9 +231,9 @@ export class OfflineSession {
     }
 
     /** Keep queue mutations ordered while a transfer waits for storage commit. */
-    private writePending(fn: () => Promise<void>): Promise<void> {
+    private writePending<T>(fn: () => Promise<T>): Promise<T> {
         const write = this.pendingWrites.then(fn)
-        this.pendingWrites = write.catch(() => {})
+        this.pendingWrites = write.then(() => {}, () => {})
         return write
     }
 
@@ -493,17 +493,40 @@ export class OfflineSession {
     private inflightAt = 0
     private generation = 0
 
-    /** Keep validation and local writes together without waiting for the relay.
-     * An in-flight request can finish, but only installs its result after the
-     * edit is staged. The callback must not wait for sync acknowledgement. */
-    withStableLocalView<T>(edit: () => Promise<T>): Promise<T> {
+    /** Plan against a stable local view, then commit the entire journal once.
+     * Each staged op is visible to the next planning step. A failed write
+     * rolls back this edit only. In-flight relay replies wait to change the
+     * view, but the local edit never waits for the relay. */
+    async applyStableLocalBatch<T>(plan: (stage: (op: LocalOp) => void) => T): Promise<T> {
         const previous = this.localEdit ?? this.pendingWrites
-        const work = previous.catch(() => {}).then(edit)
+        const work = previous.catch(() => {}).then(() => this.writePending(async () => {
+            const start = this.pendingOps.length
+            const wasCommitted = this.pendingLocallyCommitted
+            try {
+                const result = plan((op) => {
+                    this.pendingOps.push(op)
+                    this.pendingVersion++
+                })
+                const changed = this.pendingOps.length !== start
+                if (changed) await this.commitPendingEdits()
+                return { result, changed }
+            } catch (error) {
+                this.pendingOps.splice(start)
+                this.pendingVersion++
+                this.pendingLocallyCommitted = wasCommitted
+                throw error
+            }
+        }))
         const gate = work.finally(() => {
             if (this.localEdit === gate) this.localEdit = null
         })
         this.localEdit = gate
-        return gate
+        const { result, changed } = await gate
+        if (changed && !this.disposed) {
+            this.status({ state: 'pending', ops: this.pendingOps.length })
+            void this.reconcile()
+        }
+        return result
     }
 
     /** Push local edits and pull peer changes, serialized for this page. */

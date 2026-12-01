@@ -9,7 +9,7 @@
  * page's log and sharing one would cross streams between tests.
  */
 
-import { test, expect, type Page, type BrowserContext } from "@playwright/test";
+import { test, expect, type Page, type BrowserContext, type Locator } from "@playwright/test";
 import { useCloudMode, CLOUD_ORIGIN, E2E_USER } from "./cloud-mode";
 import {
   deviceToken,
@@ -628,6 +628,18 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   await ctx.close();
 });
 
+async function placeCaretAtTextEnd(editor: Locator): Promise<void> {
+  await editor.evaluate((element) => {
+    (element as HTMLElement).focus();
+    const range = document.createRange();
+    range.selectNodeContents(element.lastElementChild ?? element);
+    range.collapse(false);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+}
+
 test("DEVICE TEXT: preserve the draft when another tab changes the column during editing", async ({
   page,
   browser,
@@ -658,11 +670,21 @@ test("DEVICE TEXT: preserve the draft when another tab changes the column during
     const b = await peer.newPage();
     await b.goto(url);
     await expect(b.locator(column)).toContainText("Original");
-    const draft = page.locator(`${column} .ProseMirror`);
+    let draft = page.locator(`${column} .ProseMirror`);
     await focusDraft(page);
-    await draft.press("End");
+    await placeCaretAtTextEnd(draft);
     await page.keyboard.type(" draft");
     await expect(draft).toHaveText("Original draft");
+
+    const context = page.context();
+    const sibling = await context.newPage();
+    await sibling.goto(url);
+    await expect(sibling.locator(column)).toContainText("Original");
+    await focusDraft(sibling);
+    const siblingDraft = sibling.locator(`${column} .ProseMirror`);
+    await placeCaretAtTextEnd(siblingDraft);
+    await sibling.keyboard.type(" sibling");
+    await expect(siblingDraft).toHaveText("Original sibling");
 
     await editRootText(b, { inserts: [{ afterKey: null, text: "Peer " }] });
     await waitForSynced(b);
@@ -674,8 +696,13 @@ test("DEVICE TEXT: preserve the draft when another tab changes the column during
       }
     ).__weftController.rootTextPositions().length)).toBe("Peer Original".length);
     await expect(draft).toHaveText("Original draft");
+    await expect.poll(() => sibling.evaluate(() => Reflect.get(window, "__weftController").rootTextPositions().length))
+      .toBe("Peer Original".length);
+    await sibling.keyboard.press("Escape");
+    await expect(sibling.getByTestId("device-text-conflict").getByRole("textbox"))
+      .toHaveValue("Original sibling");
     await page.keyboard.press("Escape");
-    const conflict = page.getByTestId("device-text-conflict");
+    let conflict = page.getByTestId("device-text-conflict");
     await expect(conflict).toBeVisible();
     await expect(page.getByTestId("sync-status")).toHaveText("text needs review");
     await expect(conflict.getByRole("textbox")).toHaveValue("Original draft");
@@ -686,6 +713,21 @@ test("DEVICE TEXT: preserve the draft when another tab changes the column during
     await expect(c.locator(column)).toContainText("Peer Original");
     await expect(c.locator(column)).not.toContainText("draft");
 
+    // Recover both drafts, even if neither renderer performs another save.
+    await sibling.close({ runBeforeUnload: false });
+    await page.close({ runBeforeUnload: false });
+    page = await context.newPage();
+    await page.goto(url);
+    conflict = page.getByTestId("device-text-conflict");
+    draft = page.locator(`${column} .ProseMirror`);
+    await expect(conflict.getByRole("textbox")).toBeVisible();
+    await expect(page.locator(column)).toContainText("Peer Original");
+    const first = await conflict.getByRole("textbox").inputValue();
+    expect(["Original draft", "Original sibling"]).toContain(first);
+    await conflict.getByRole("button", { name: "Discard my draft" }).click();
+    await expect(conflict.getByRole("textbox")).toHaveValue(
+      first === "Original draft" ? "Original sibling" : "Original draft",
+    );
     await conflict.getByRole("button", { name: "Discard my draft" }).click();
     await expect(conflict).toHaveCount(0);
     await focusDraft(page);
@@ -705,6 +747,73 @@ test("DEVICE TEXT: preserve the draft when another tab changes the column during
   } finally {
     await peer.close();
     await clean.close();
+  }
+});
+
+test("DEVICE TEXT: retry a rejected local draft without syncing a partial edit", async ({ page, browser }) => {
+  const id = crypto.randomUUID();
+  const url = `/app/${NOTEBOOK}/${id}`;
+  const column = '.tl-shape[data-shape-type="device-text"]';
+  await page.goto(url);
+  await waitForSynced(page);
+  await page.evaluate(() => Reflect.get(window, "__weftController").editRootText({
+    create: {}, inserts: [{ afterKey: null, text: "Original" }],
+  }));
+  await expect(page.locator(column)).toContainText("Original");
+  await waitForSynced(page);
+
+  await page.evaluate(() => {
+    const session = Reflect.get(window, "__weftController").session;
+    const storage = session.storage;
+    const write = storage.set.bind(storage);
+    let reject = true;
+    storage.set = (key: string, bytes: Uint8Array) => {
+      if (reject && key.includes('/pending/')) {
+        reject = false;
+        return Promise.reject(new DOMException('Synthetic text quota error', 'QuotaExceededError'));
+      }
+      return write(key, bytes);
+    };
+    Reflect.get(window, "__weftEditor").setEditingShape("shape:device-text");
+  });
+  const draft = page.locator(`${column} .ProseMirror`);
+  await placeCaretAtTextEnd(draft);
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ControlOrMeta+b");
+  await page.keyboard.type("Bold draft");
+  await expect(draft.locator("strong")).toHaveText("Bold draft");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+
+  const queue = await page.evaluate(async () => {
+    const session = Reflect.get(window, "__weftController").session;
+    await session.reconcile();
+    return { count: session.pendingCount, stored: !!await session.storage.get(session.pendingKey()) };
+  });
+  expect(queue).toEqual({ count: 0, stored: false });
+
+  const independent = await freshOpsClient(browser);
+  try {
+    const b = await independent.newPage();
+    await b.goto(url);
+    await expect(b.locator(column)).toHaveText("Original");
+    await page.getByTestId("sync-status").click();
+    await page.getByRole("button", { name: "Retry local save" }).click();
+    await waitForSynced(page);
+    await expect(page.getByTestId("device-text-conflict")).toHaveCount(0);
+    await expect(b.locator(column)).toContainText("Bold draft");
+    await b.reload();
+    await waitForSynced(b);
+    await expect(b.locator(column)).toContainText("Bold draft");
+
+    const { RmDocument, linearizeRootText } = await import("../packages/rm-format/src/index");
+    const response = await b.request.get(`/api/documents/${NOTEBOOK}/pages/${id}/rm`);
+    expect(response.ok()).toBe(true);
+    const native = RmDocument.parse(new Uint8Array(await response.body())).tree().rootText!;
+    expect(linearizeRootText(native).map(p => p.spans.map(s => s.text).join(""))).toEqual(["Original", "Bold draft"]);
+    expect(linearizeRootText(native)[1]!.spans).toEqual([{ text: "Bold draft", bold: true, italic: false }]);
+  } finally {
+    await independent.close();
   }
 });
 
@@ -829,9 +938,8 @@ test("DEVICE TEXT: native shape editing creates and edits the text column", asyn
   // still catches a real regression (past shifts were 5-20px)
   expect(Math.abs(editPen.y - staticPen.y)).toBeLessThan(3);
 
-  // edit entry selects all; collapse to the end before appending
-  await page.keyboard.press("Meta+ArrowDown");
-  await page.keyboard.press("Control+End");
+  // Set the caret without relying on platform-specific Home/End behavior.
+  await placeCaretAtTextEnd(col2.locator(".ProseMirror"));
   await page.keyboard.type(" EDITED");
   await page.mouse.click(staticBox.x + 700, staticBox.y + 500);
   await expect(col2).toContainText("Second line EDITED", { timeout: 15_000 });

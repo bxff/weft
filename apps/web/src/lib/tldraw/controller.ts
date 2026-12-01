@@ -135,7 +135,8 @@ function overlayShapeType(kind: OverlayShape['kind']): TLShape['type'] {
     return kind === 'draw-native' ? 'draw' : kind
 }
 
-export type DeviceTextConflict = { text: string; richText: TLRichText }
+export type DeviceTextConflict = { text: string; richText: TLRichText; saved: boolean }
+type RootTextEdit = Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>
 
 export interface ControllerOptions {
     transport: Transport
@@ -146,7 +147,7 @@ export interface ControllerOptions {
     fontUrl?: string
     onStatus?: (status: SyncStatus |
         { state: 'saving-locally'; ops: number } |
-        { state: 'local-save-failed'; detail: string }) => void
+        { state: 'local-save-failed' | 'text-save-failed'; detail: string }) => void
     onPageAvailable?: () => void
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
@@ -256,7 +257,9 @@ export class StudioController {
     private deviceTextWork: Promise<void> | null = null
     private projectedDeviceText: { native: Uint8Array; richText: TLRichText } | null = null
     private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText'] } | null = null
-    private deviceTextConflict = false
+    private deviceTextConflict: DeviceTextConflict & { key: string | null } | null = null
+    private deviceTextSaveFailed = false
+    private deviceTextScope: string | null = null
     /** Editor store listener unsubscribe. The editor outlives the controller,
      *  so this must be removed on dispose or dead controllers keep reacting to
      *  the next page's edits. */
@@ -412,6 +415,7 @@ export class StudioController {
         ])
         if (this.disposed) return
         const primaryAtOpen = cachePrimary || this.pageLockRelease !== null
+        this.deviceTextScope = libraryCacheScope()
         this.sessionOpening = OfflineSession.open(
             storage,
             this.opts.transport,
@@ -428,7 +432,7 @@ export class StudioController {
                 onPatchBatch: (patches) => this.onPatches(patches),
                 onStatus: (status) => {
                     this.lastSessionStatus = status
-                    if (!this.disposed && !this.drawStagePending && !this.drawSaveFailed) this.opts.onStatus?.(status)
+                    if (!this.disposed && !this.drawStagePending && !this.drawSaveFailed && !this.deviceTextSaveFailed) this.opts.onStatus?.(status)
                 },
                 onPageAvailable: () => {
                     if (this.disposed) return
@@ -444,6 +448,8 @@ export class StudioController {
         // A closing controller already waits for this session and drains it.
         if (this.disposed) return
         if (!primaryAtOpen && this.pageLockRelease) void this.session.promoteToCachePrimary()
+        await this.restoreDeviceTextConflict()
+        if (this.disposed) return
         this.registerImageDrop()
         this.renderInitial()
         lap('render')
@@ -1742,7 +1748,7 @@ export class StudioController {
         // Navigation must observe edits made in the same event as the click.
         this.editor?.store._flushHistory()
         return !!this.editor?.getEditingShapeId() || this.deviceTextDraft !== null ||
-            !!this.deviceTextWork || !!this.saveFailure || this.pendingCommands.size > 0 ||
+            (!!this.deviceTextConflict && !this.deviceTextConflict.saved) || !!this.deviceTextWork || !!this.saveFailure || this.pendingCommands.size > 0 ||
             !!this.flushing || this.hasQueuedShapeEdits
     }
 
@@ -1756,9 +1762,9 @@ export class StudioController {
                 this.editor.store._flushHistory()
                 if (this.debounce) clearTimeout(this.debounce)
                 if (this.deviceTextWork) await this.deviceTextWork
-                if (this.deviceTextConflict) throw new Error('Resolve your device text draft before leaving')
+                if (this.deviceTextConflict && !this.deviceTextConflict.saved) throw new Error('Copy your text draft before leaving')
                 if (this.deviceTextDraft) await this.queueDeviceTextDraft(this.deviceTextDraft)
-                if (this.deviceTextConflict) throw new Error('Resolve your device text draft before leaving')
+                if (this.deviceTextConflict && !this.deviceTextConflict.saved) throw new Error('Copy your text draft before leaving')
                 await Promise.all([...this.pendingCommands])
                 await this.flush()
                 if (this.disposed) return
@@ -2006,7 +2012,7 @@ export class StudioController {
      * anchored ink reflows on the next render because anchor offsets are
      * recomputed from the updated text.
      */
-    editRootText(edit: Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>): Promise<void> {
+    editRootText(edit: RootTextEdit): Promise<void> {
         return this.trackCommand(this.applyRootText(edit))
     }
 
@@ -2020,14 +2026,10 @@ export class StudioController {
         await this.flush()
     }
 
-    private async applyRootText(edit: Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>): Promise<void> {
+    private async applyRootText(edit: RootTextEdit): Promise<void> {
         if (this.disposed) return
         await this.prepareRootTextEdit()
-        if (!this.disposed) await this.session.withStableLocalView(() => this.writeRootText(edit))
-    }
-
-    private writeRootText(edit: Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>): Promise<void> {
-        return this.applyLocal([{ type: 'edit-root-text', ...edit }], () => {
+        await this.applyLocal([{ type: 'edit-root-text', ...edit }], () => {
             this.requestSceneRebuild()
             this.onMetaChanged?.()
         })
@@ -2123,15 +2125,68 @@ export class StudioController {
     }
 
     get canEditDeviceText(): boolean {
-        return !this.deviceTextDraft && !this.deviceTextWork
+        return !this.deviceTextDraft && !this.deviceTextWork && !this.deviceTextConflict
     }
 
-    useCurrentDeviceText(): void {
-        if (!this.deviceTextConflict) return
-        this.deviceTextDraft = null
-        this.deviceTextConflict = false
-        this.opts.onDeviceTextConflict?.(null)
-        this.syncDeviceTextShape()
+    private deviceTextConflictPrefix(): string | null {
+        if (!this.deviceTextScope || this.deviceTextScope !== libraryCacheScope()) return null
+        const page = [this.opts.docId, this.opts.pageId].map(encodeURIComponent).join('/')
+        return `device-text-draft/${this.deviceTextScope}/${page}/`
+    }
+
+    private setDeviceTextConflict(conflict: StudioController['deviceTextConflict']): void {
+        this.deviceTextConflict = conflict
+        if (!this.disposed) this.opts.onDeviceTextConflict?.(conflict)
+    }
+
+    private async restoreDeviceTextConflict(replacing: StudioController['deviceTextConflict'] = null): Promise<void> {
+        const prefix = this.deviceTextConflictPrefix()
+        try {
+            for (const key of prefix ? await storage.keys(prefix) : []) {
+                const bytes = await storage.get(key)
+                if (!bytes) continue
+                try {
+                    const richText = JSON.parse(new TextDecoder().decode(bytes)) as TLRichText
+                    const text = richTextToLines(richText).map((line) => line.text).join('\n')
+                    if (this.disposed || this.deviceTextConflictPrefix() !== prefix || this.deviceTextConflict !== replacing) return
+                    this.setDeviceTextConflict({ text, richText, key, saved: true })
+                    return
+                } catch {
+                    // Preserve unreadable bytes; continue looking for a valid draft.
+                }
+            }
+        } catch {
+            // An unavailable cache is not a valid draft to display.
+        }
+        if (replacing && this.deviceTextConflict === replacing) this.setDeviceTextConflict(null)
+    }
+
+    private async preserveDeviceTextConflict(richText: TLRichText, text: string): Promise<void> {
+        const prefix = this.deviceTextConflictPrefix()
+        let key: string | null = null
+        if (prefix) {
+            try {
+                const destination = prefix + uuidv4()
+                await storage.set(destination, new TextEncoder().encode(JSON.stringify(richText)))
+                key = destination
+            } catch {
+                // Do not promise survival when the browser rejected the draft write.
+            }
+        }
+        this.setDeviceTextConflict({ text, richText, key, saved: key !== null })
+    }
+
+    async useCurrentDeviceText(): Promise<void> {
+        const conflict = this.deviceTextConflict
+        if (!conflict) return
+        if (conflict.key) {
+            const prefix = this.deviceTextConflictPrefix()
+            if (!prefix || !conflict.key.startsWith(prefix)) return
+            await storage.delete(conflict.key)
+        }
+        if (this.disposed || this.deviceTextConflict !== conflict) return
+        await this.restoreDeviceTextConflict(conflict)
+        if (!this.disposed) this.syncDeviceTextShape()
     }
 
     /** Commit a finished device-text edit (tldraw's TipTap doc): flatten to
@@ -2144,25 +2199,7 @@ export class StudioController {
 
     private queueDeviceTextDraft(draft: NonNullable<StudioController['deviceTextDraft']>): Promise<void> {
         this.deviceTextDraft = draft
-        const work = this.prepareRootTextEdit().then(() =>
-            this.session.withStableLocalView(async () => {
-                if (this.disposed) return
-                const lines = richTextToLines(draft.richText)
-                const current = this.session.document.rootTextBlock
-                if (!sameBytes(draft.base?.native, current ? writeBlocks([current]) : undefined)) {
-                    // Entering and leaving an unchanged editor should simply
-                    // show the incoming edit, not manufacture a conflict.
-                    if (!draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))) {
-                        this.deviceTextConflict = true
-                        this.opts.onDeviceTextConflict?.({ text: lines.map((line) => line.text).join('\n'), richText: draft.richText })
-                    }
-                } else {
-                    await this.commitDeviceTextNow(lines)
-                }
-                if (!this.deviceTextConflict && this.deviceTextDraft === draft) this.deviceTextDraft = null
-                this.syncDeviceTextShape()
-            }),
-        )
+        const work = this.commitDeviceTextDraft(draft)
         this.deviceTextWork = work
         void work.finally(() => {
             if (this.deviceTextWork === work) this.deviceTextWork = null
@@ -2170,7 +2207,39 @@ export class StudioController {
         return work
     }
 
-    private async commitDeviceTextNow(lines: RichLine[]): Promise<void> {
+    private async commitDeviceTextDraft(draft: NonNullable<StudioController['deviceTextDraft']>): Promise<void> {
+        try {
+            await this.prepareRootTextEdit()
+            if (this.disposed) return
+            const lines = richTextToLines(draft.richText)
+            const conflict = await this.session.applyStableLocalBatch((stage) => {
+                if (this.disposed) return false
+                const current = this.session.document.rootTextBlock
+                if (!sameBytes(draft.base?.native, current ? writeBlocks([current]) : undefined)) {
+                    // Leaving an unchanged editor should simply show the peer edit.
+                    return !draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))
+                }
+                this.stageDeviceText(lines, (edit) => stage({ type: 'edit-root-text', ...edit }))
+                return false
+            })
+            if (conflict) await this.preserveDeviceTextConflict(draft.richText, lines.map((line) => line.text).join('\n'))
+        } catch (error) {
+            this.deviceTextSaveFailed = true
+            if (!this.disposed) this.opts.onStatus?.({ state: 'text-save-failed', detail: String(error) })
+            throw error
+        }
+        if (this.deviceTextDraft === draft) this.deviceTextDraft = null
+        if (this.deviceTextSaveFailed) {
+            this.deviceTextSaveFailed = false
+            if (!this.disposed) this.opts.onStatus?.(this.lastSessionStatus)
+        }
+        if (!this.disposed) {
+            this.requestSceneRebuild()
+            this.onMetaChanged?.()
+        }
+    }
+
+    private stageDeviceText(lines: RichLine[], stage: (edit: RootTextEdit) => void): void {
         try {
             const draft = lines.map((l) => l.text).join('\n')
             const text = this.session.document.tree().rootText
@@ -2202,7 +2271,7 @@ export class StudioController {
                     afterKey: ins.after >= 0 ? positions[ins.after]!.key : null,
                     text: ins.text,
                 }))
-                await this.writeRootText({
+                stage({
                     ...(text ? {} : { create: {} }),
                     ...(inserts.length ? { inserts } : {}),
                     ...(deleteKeys.length ? { deleteKeys } : {}),
@@ -2272,9 +2341,9 @@ export class StudioController {
                     if (differs) styles.push([key, write.value, extra, indent])
                 }
             }
-            if (styles.length) await this.writeRootText({ styles })
+            if (styles.length) stage({ styles })
             // marks pass: reconcile inline bold/italic (rm format codes 1-4)
-            await this.commitDeviceTextMarks(lines)
+            this.stageDeviceTextMarks(lines, stage)
         } catch (err) {
             console.error('weft: device-text commit failed:', err)
             throw err
@@ -2283,7 +2352,7 @@ export class StudioController {
 
     /** Make the stored format codes produce the editor's bold/italic runs.
      *  No-op when they already match (planFormatEdits is idempotent). */
-    private async commitDeviceTextMarks(lines: RichLine[]): Promise<void> {
+    private stageDeviceTextMarks(lines: RichLine[], stage: (edit: RootTextEdit) => void): void {
         const text = this.session.document.tree().rootText
         if (!text) return
         const target: { bold: boolean; italic: boolean }[] = []
@@ -2303,7 +2372,7 @@ export class StudioController {
             return
         }
         if (plan.deleteIds.length === 0 && plan.inserts.length === 0) return
-        await this.writeRootText({
+        stage({
             ...(plan.deleteIds.length
                 ? { deleteKeys: plan.deleteIds.map((id) => crdtIdKey(id)) }
                 : {}),

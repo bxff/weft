@@ -1140,6 +1140,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                     <div role="alert" className="wf-panel-head">Device text changed</div>
                     <div className="wf-panel-body" style={panelProse}>
                         <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
+                        {!conflictDraft.saved && <p>This draft isn't saved on this device. Copy it before closing this tab.</p>}
                         <textarea
                             aria-label="Your unsaved device text"
                             readOnly
@@ -1150,7 +1151,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                             <button type="button" onClick={() => void copyConflictDraft()}>
                                 {draftCopied ? 'Copied' : 'Copy draft'}
                             </button>{' '}
-                            <button type="button" onClick={() => controller.useCurrentDeviceText()}>
+                            <button type="button" onClick={() => void controller.useCurrentDeviceText().catch(() => {})}>
                                 Discard my draft
                             </button>
                         </div>
@@ -1234,6 +1235,14 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                 </button>
                             </>
                         )}
+                        {syncDetail.state === 'text-save-failed' && (
+                            <>
+                                Could not save your device text in this browser. Keep this tab open.{' '}
+                                <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
+                                    Retry local save
+                                </button>
+                            </>
+                        )}
                         {syncDetail.state === 'pending' && (
                             <>
                                 Saving {syncDetail.ops || 'your latest'}{' '}
@@ -1252,7 +1261,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                             syncDetail.state !== 'pending' &&
                             syncDetail.state !== 'offline' &&
                             syncDetail.state !== 'saving-locally' &&
-                            syncDetail.state !== 'local-save-failed' && (
+                            syncDetail.state !== 'local-save-failed' &&
+                            syncDetail.state !== 'text-save-failed' && (
                                 <>
                                     Syncing hit a problem: {syncDetail.detail ?? 'unknown'}.
                                     Your edits stay in this browser; nothing is lost.
