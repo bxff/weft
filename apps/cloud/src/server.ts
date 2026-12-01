@@ -220,9 +220,11 @@ export function startCloud(
     port?: number; db?: string; staticDir?: string;
     /** Constructor-only public key for a signed synthetic Clerk session. */
     testClerkJwtKey?: string;
+    experimentalNativeBranch?: boolean;
   } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
+  const experimentalNativeBranch = opts.experimentalNativeBranch ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_BRANCH === "1");
   // Restore requires taking the relay offline. A replacement process (even
   // an ordinary restart) cannot authorize replay under the retired authority.
   const snapshotAuthority = crypto.randomUUID();
@@ -791,6 +793,13 @@ export function startCloud(
           activeExports.delete(grant.userId);
           return json({ error: "export unavailable; please retry" }, 503, exportHeaders);
         }
+      }
+
+      const pageMatch =
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay|native-branch)$/.exec(path);
+      // Disabled staged imports must not touch tablet authentication timestamps.
+      if (pageMatch?.[3] === "native-branch" && !experimentalNativeBranch) {
+        return json({ error: "native-branch-disabled" }, 403);
       }
 
       let auth = await authenticate(req, store, opts.testClerkJwtKey);
@@ -2225,8 +2234,6 @@ export function startCloud(
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
       }
 
-      const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay|native-branch)$/.exec(path);
       if (pageMatch?.[3]) {
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
