@@ -270,6 +270,42 @@ test('staged ink cannot reuse an item ID deleted from the relay head', async () 
     }
 })
 
+test('a staged native ink append preserves an untouched text value', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:' })
+    try {
+        const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
+        const doc = RmDocument.parse(tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), draw(10)))
+        createRootText(doc)
+        insertText(doc, null, '\uFEFFNotebook', { authorUuid: TABLET_AUTHOR })
+        const seed = doc.serialize()
+        const marker = Buffer.from([0xef, 0xbb, 0xbf])
+        expect(Buffer.from(seed).includes(marker)).toBe(true)
+        relay.store.putSnapshot(U, D, P, encodeSnapshotFixture(seed))
+        const base = relay.store.reconstructDevicePage(U, D, P)
+        const token = relay.store.mintDeviceToken(U, 'synthetic test tablet')
+        const staged = tabletDraw(base.bytes, draw(30))
+        const reply = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`, {
+            method: 'PUT',
+            headers: {
+                'x-device-token': token,
+                'x-base-revision': base.revision,
+                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(base.bytes).digest('hex'),
+                'if-match': `"${base.revision}"`,
+            },
+            body: Buffer.from(staged),
+        })
+        expect(reply.status).toBe(200)
+        const after = relay.store.reconstructDevicePage(U, D, P).bytes
+        expect(liveLines(after)).toBe(2)
+        expect(Buffer.from(after).includes(marker)).toBe(true)
+        expect(writeBlocks([RmDocument.parse(after).rootTextBlock!])).toEqual(
+            writeBlocks([RmDocument.parse(base.bytes).rootTextBlock!]),
+        )
+    } finally {
+        relay.stop()
+    }
+})
+
 test('a tablet glyph PUT is incomplete -> publishes a snapshot', () => {
     const s = freshStore()
     const doc = RmDocument.empty(WEB_AUTHOR)
