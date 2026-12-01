@@ -118,9 +118,12 @@ export type LocalOp =
           inserts?: { afterKey: string | null; text?: string; codes?: number[] }[]
           deleteKeys?: string[]
           /** [anchor char key, ParagraphStyle, wire extra bytes (size /
-           *  indent property pairs) or undefined] LWW sets. */
-          styles?: [string, number, number[] | undefined][]
+           *  indent property pairs) or undefined, native indent override?] LWW sets.
+           * A persisted boolean uses the legacy clear-indent flag. */
+          styles?: [anchor: string, style: number, extra?: number[], indent?: number | null | boolean][]
       }
+
+export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
 
 export interface ApplyOptions {
     authorUuid: string
@@ -143,6 +146,7 @@ export interface ApplyOptions {
 export interface ApplyResult {
     deltas: Op[]
     complete: boolean
+    imageMoves?: Map<ImageMoveOp, ItemRef>
 }
 
 export function applyOps(
@@ -175,12 +179,14 @@ function applyLocalOps(
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
     const deltas: Op[] = []
+    let imageMoves: Map<ImageMoveOp, ItemRef> | undefined
     const upsert = (shape: OverlayShape, existing: OverlayShape | undefined) => {
         if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
         else overlay.shapes.push(shape)
         deltas.push({
             op: 'upsert-object', id: shape.shapeId, objType: shape.kind, props: shape.props,
             transform: { x: shape.x, y: shape.y, rotation: shape.rotation },
+            ...(shape.coordinateSpace && { coordinateSpace: shape.coordinateSpace }),
             ...(shape.opacity !== undefined && { opacity: shape.opacity }),
             ...(shape.opacityVersion && { opacityVersion: shape.opacityVersion }),
             rendered: shape.rendered, version: shape.version, renderRevision: shape.renderRevision,
@@ -244,7 +250,8 @@ function applyLocalOps(
                     const edited = mergeShapeOpacity({ ...op.shape, rendered: existing.rendered, state: 'live' }, existing, deletedAt)
                     const opacityWritten = edited.opacity !== undefined && (existing.opacity === undefined ||
                         compareVersion(edited.opacityVersion ?? edited.version, existing.opacityVersion ?? existing.version) > 0)
-                    if (opacityWritten) {
+                    // The stored pose format can change without changing the projected ink.
+                    if (opacityWritten || edited.coordinateSpace !== existing.coordinateSpace) {
                         upsert(mergeBrowserOrder(edited, existing), existing)
                     } else {
                         const next = mergeBrowserOrder(existing, op.shape)
@@ -490,21 +497,21 @@ function applyLocalOps(
             case 'move-image': {
                 complete = false // tombstone+re-add of an image: not op-replayable yet
                 const resolver = new RefResolver(doc)
-                const id = resolver.toId(op.item)
-                if (!id) break
-                const block = doc.blocks.find(
-                    (b) =>
-                        b.type === 'sceneImageItem' &&
-                        b.itemId.part1 === id.part1 &&
-                        b.itemId.part2 === id.part2,
+                const authorUuid = op.item.authorUuid.toLowerCase()
+                const matches = doc.blocks.filter(block =>
+                    'itemId' in block && block.itemId?.part2 === op.item.clock &&
+                    resolver.toRef(block.itemId)?.authorUuid === authorUuid,
                 )
-                if (!block || block.type !== 'sceneImageItem' || !block.image) break
+                const [block] = matches
+                if (matches.length !== 1 || block?.type !== 'sceneImageItem' || block.deletedLength || !block.image) break
                 const image = block.image
-                doc.tombstone(id)
-                doc.appendImage(
+                doc.tombstone(block.itemId)
+                const moved = doc.appendImage(
                     { ...image, vertices: [...op.vertices] },
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
+                imageMoves ??= new Map()
+                imageMoves.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
                 break
             }
             case 'edit-root-text': {
@@ -527,10 +534,14 @@ function applyLocalOps(
                     }
                 }
                 if (op.deleteKeys?.length) deleteText(doc, op.deleteKeys.map(parseKey))
-                for (const [key, style, extra] of op.styles ?? []) {
+                for (const [key, style, extra, storedIndent] of op.styles ?? []) {
+                    const indent = typeof storedIndent === 'boolean'
+                        ? storedIndent ? null : undefined
+                        : storedIndent
                     setParagraphStyle(doc, parseKey(key), style, {
                         authorUuid: opts.authorUuid,
                         ...(extra?.length ? { extra: new Uint8Array(extra) } : {}),
+                        ...(indent !== undefined ? { indent } : {}),
                     })
                 }
                 break
@@ -606,7 +617,7 @@ function applyLocalOps(
             }
         }
     }
-    return { deltas, complete }
+    return { deltas, complete, ...(imageMoves && { imageMoves }) }
 }
 
 export function hashStrokes(strokes: InkStroke[]): string {

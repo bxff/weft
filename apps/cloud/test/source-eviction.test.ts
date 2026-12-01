@@ -45,6 +45,13 @@ async function resident(): Promise<string[]> {
   const r = await fetch(`${base}/api/sources`, { headers: dh() });
   return ((await r.json()) as { docs: string[] }).docs.sort();
 }
+async function available(): Promise<string[]> {
+  const r = await fetch(`${base}/api/usage/breakdown?include=source-availability`, {
+    headers: { authorization: `Bearer dev:${USER}` },
+  });
+  expect(r.status).toBe(200);
+  return ((await r.json()) as { availableSources: string[] }).availableSources;
+}
 async function fileStatus(doc: string): Promise<number> {
   const r = await fetch(`${base}/api/documents/${doc}/file`, { headers: dh() });
   return r.status; // 200 resident, 204 tablet-only
@@ -74,6 +81,7 @@ test("hotter source evicts the coldest resident; colder-than-all stays tablet-on
   // push C (hotter than A and B) -> evicts the COLDEST resident (A) to fit
   expect(await pushFile("C", 500)).toBe(200);
   expect(await resident()).toEqual(["B", "C"]);
+  expect(await available()).toEqual(["B", "C"]);
   expect(await fileStatus("A")).toBe(204); // A evicted -> tablet-only
   expect(await fileStatus("C")).toBe(200); // C resident
 
@@ -92,4 +100,5 @@ test("hotter source evicts the coldest resident; colder-than-all stays tablet-on
   expect(await pushFile("D", 500)).toBe(507);
   expect(await fileStatus("D")).toBe(204);
   expect(await resident()).toEqual(["A", "C"]); // unchanged
+  expect(await available()).toEqual(["A", "C"]);
 });

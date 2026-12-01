@@ -4,7 +4,7 @@
  * header and return a blob: URL (no token in the URL, nothing leaks to logs).
  */
 import { apiBase } from './settings'
-import { getAuthToken } from './auth'
+import { getAuthToken, libraryViewScope } from './auth'
 import { idb } from './idb'
 import { libraryCacheScope } from './library-cache'
 
@@ -123,8 +123,7 @@ async function readThumbCache(
     path: string,
 ): Promise<{ bytes: Uint8Array; etag: string } | null> {
     try {
-        const bytes = await idb.get(`thumb/${path}`)
-        const metaRaw = await idb.get(`thumbmeta/${path}`)
+        const [bytes, metaRaw] = await idb.getPair(`thumb/${path}`, `thumbmeta/${path}`)
         if (!bytes || !metaRaw) return null
         const meta = JSON.parse(new TextDecoder().decode(metaRaw)) as { etag?: string }
         return { bytes, etag: meta.etag ?? '' }
@@ -133,10 +132,10 @@ async function readThumbCache(
     }
 }
 
-async function writeThumbCache(path: string, bytes: Uint8Array, etag: string): Promise<void> {
+async function writeThumbCache(path: string, bytes: Uint8Array, etag: string, current: () => boolean): Promise<void> {
     try {
-        await idb.set(`thumb/${path}`, bytes)
-        await idb.set(`thumbmeta/${path}`, new TextEncoder().encode(JSON.stringify({ etag })))
+        await idb.setPair([`thumb/${path}`, bytes],
+            [`thumbmeta/${path}`, new TextEncoder().encode(JSON.stringify({ etag }))], current)
     } catch {
         // cache is best-effort (private mode, quota)
     }
@@ -144,29 +143,35 @@ async function writeThumbCache(path: string, bytes: Uint8Array, etag: string): P
 
 async function dropThumbCache(path: string): Promise<void> {
     try {
-        await idb.delete(`thumb/${path}`)
-        await idb.delete(`thumbmeta/${path}`)
+        await idb.delete(`thumb/${path}`, `thumbmeta/${path}`)
     } catch {
         // best-effort
     }
 }
 
 /** Fetch a thumbnail path: cached copy now, background revalidation behind. */
-export async function fetchThumbnail(path: string): Promise<ThumbnailResult> {
+export async function fetchThumbnail(path: string, beforeRevalidate?: Promise<void>): Promise<ThumbnailResult> {
     const relay = apiBase()
-    const scope = libraryCacheScope()
+    const scope = libraryViewScope()
     if (!scope) return { url: null, fresh: Promise.resolve(undefined) }
     const key = `${scope}/${path}`
     const generation = thumbnailGeneration
-    const stillSelected = () => scope === libraryCacheScope() && generation === thumbnailGeneration
+    const stillSelected = () => scope === libraryViewScope() && generation === thumbnailGeneration
+    const thumbHeaders = async () => {
+        const token = await getAuthToken()
+        return token && stillSelected() && scope === libraryViewScope(token)
+            ? { authorization: `Bearer ${token}` } as Record<string, string> : null
+    }
     const cached = await readThumbCache(key)
     if (!stillSelected()) return { url: null, fresh: Promise.resolve(undefined) }
     if (cached) {
         const url = thumbUrlFor(key, cached.etag, cached.bytes)
         const fresh = (async (): Promise<string | null | undefined> => {
             try {
-                const headers = await authHeaders(relay)
+                if (beforeRevalidate) await beforeRevalidate
                 if (!stillSelected()) return undefined
+                const headers = await thumbHeaders()
+                if (!headers) return undefined
                 if (cached.etag) headers['if-none-match'] = cached.etag
                 const r = await fetch(`${relay}${path}`, { headers })
                 if (!stillSelected()) return undefined
@@ -179,7 +184,7 @@ export async function fetchThumbnail(path: string): Promise<ThumbnailResult> {
                 const bytes = new Uint8Array(await r.arrayBuffer())
                 if (!stillSelected()) return undefined
                 const etag = r.headers.get('etag') ?? ''
-                await writeThumbCache(key, bytes, etag)
+                await writeThumbCache(key, bytes, etag, stillSelected)
                 return stillSelected() ? thumbUrlFor(key, etag, bytes) : undefined
             } catch {
                 return undefined // offline: the cache stands
@@ -194,8 +199,8 @@ export async function fetchThumbnail(path: string): Promise<ThumbnailResult> {
     }
     missCache.delete(key)
     try {
-        const headers = await authHeaders(relay)
-        if (!stillSelected()) return { url: null, fresh: Promise.resolve(undefined) }
+        const headers = await thumbHeaders()
+        if (!headers) return { url: null, fresh: Promise.resolve(undefined) }
         const r = await fetch(`${relay}${path}`, { headers })
         if (!stillSelected()) return { url: null, fresh: Promise.resolve(undefined) }
         if (r.status === 204 || r.status === 404) {
@@ -206,7 +211,7 @@ export async function fetchThumbnail(path: string): Promise<ThumbnailResult> {
         const bytes = new Uint8Array(await r.arrayBuffer())
         if (!stillSelected()) return { url: null, fresh: Promise.resolve(undefined) }
         const etag = r.headers.get('etag') ?? ''
-        await writeThumbCache(key, bytes, etag)
+        await writeThumbCache(key, bytes, etag, stillSelected)
         return { url: stillSelected() ? thumbUrlFor(key, etag, bytes) : null, fresh: Promise.resolve(undefined) }
     } catch {
         return { url: null, fresh: Promise.resolve(undefined) }

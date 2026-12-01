@@ -1,3 +1,4 @@
+import { parseDeviceIndent } from './device-text-richtext'
 import {
     commands,
     Extension,
@@ -25,6 +26,15 @@ const DeviceStyleAttr = Extension.create({
             {
                 types: ['paragraph', 'heading'],
                 attributes: {
+                    deviceIndent: {
+                        default: null,
+                        parseHTML: (el: HTMLElement) =>
+                            parseDeviceIndent(el.getAttribute('data-device-indent')) ?? null,
+                        renderHTML: (attrs: Record<string, unknown>) =>
+                            attrs.deviceIndent == null
+                                ? {}
+                                : { 'data-device-indent': String(attrs.deviceIndent) },
+                    },
                     deviceStyle: {
                         default: null,
                         parseHTML: (el: HTMLElement) => {
@@ -35,6 +45,23 @@ const DeviceStyleAttr = Extension.create({
                             attrs.deviceStyle == null
                                 ? {}
                                 : { 'data-device-style': String(attrs.deviceStyle) },
+                    },
+                },
+            },
+            {
+                types: ['listItem'],
+                attributes: {
+                    deviceListDepthOffset: {
+                        default: null,
+                        parseHTML: (el: HTMLElement) =>
+                            parseDeviceIndent(el.getAttribute('data-device-list-depth-offset')) ?? null,
+                        renderHTML: (attrs: Record<string, unknown>) => {
+                            const offset = parseDeviceIndent(attrs.deviceListDepthOffset)
+                            return offset ? {
+                                'data-device-list-depth-offset': String(offset),
+                                style: `--weft-recorded-depth-offset: ${offset}`,
+                            } : {}
+                        },
                     },
                 },
             },
@@ -130,6 +157,11 @@ function hasUnsupportedMarks(marks: readonly Mark[]): boolean {
     return marks.length > 1 || marks.some((mark) => !isDeviceMark(mark))
 }
 
+function wasNumbered(item: Node): boolean {
+    const style = item.firstChild?.attrs.deviceStyle
+    return style === 10 || style === 11
+}
+
 const DeviceInput = Extension.create({
     name: 'weftDeviceInput',
     priority: 1200,
@@ -145,6 +177,28 @@ const DeviceInput = Extension.create({
         return [
             new Plugin({
                 props: { clipboardParser: new TabletClipboardParser(this.editor.schema) },
+                appendTransaction(transactions, previous, state) {
+                    if (!transactions.some((transaction) => transaction.docChanged)) return null
+                    const start = previous.doc.content.findDiffStart(state.doc.content)
+                    if (start === null) return null
+                    const end = previous.doc.content.findDiffEnd(state.doc.content)?.b ?? start
+                    const update = state.tr
+                    state.doc.nodesBetween(start, Math.max(start, end), (item, pos, list) => {
+                        if (item.type.name !== 'listItem' || list?.type.name !== 'bulletList' || wasNumbered(item)) return
+                        const at = update.doc.resolve(pos)
+                        if (at.depth < 3 || at.node(at.depth - 2).type.name !== 'bulletList') return
+                        const parent = at.node(at.depth - 1)
+                        if (wasNumbered(parent)) return
+                        const parentOffset = parseDeviceIndent(parent.attrs.deviceListDepthOffset) ?? 0
+                        const offset = parseDeviceIndent(item.attrs.deviceListDepthOffset) ?? 0
+                        // A list edit can move a flat bullet under an imported orphan.
+                        // Inherit the parent's skipped levels before painting or saving the child.
+                        if (offset < parentOffset) {
+                            update.setNodeMarkup(pos, undefined, { ...item.attrs, deviceListDepthOffset: parentOffset })
+                        }
+                    })
+                    return update.docChanged ? update : null
+                },
                 filterTransaction(transaction, state) {
                     if (transaction.storedMarks && hasUnsupportedMarks(transaction.storedMarks))
                         return false

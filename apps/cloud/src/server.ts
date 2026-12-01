@@ -8,6 +8,8 @@
 import {
   BelowFloorError,
   CheckpointUnavailableError,
+  SharedTabletBaseUnavailable,
+  SharedTabletInkConflict,
   CloudStore,
   type StorageClass,
   type StoredFailureReport,
@@ -18,8 +20,9 @@ import {
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { encodeSnapshot } from "@weft/sync-engine";
-import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
+import { SnapshotImageConflict, encodeSnapshot } from "@weft/sync-engine";
+import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
+import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
 import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
@@ -212,9 +215,16 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
 }
 
 export function startCloud(
-  opts: { port?: number; db?: string; staticDir?: string } = {},
+  opts: {
+    port?: number; db?: string; staticDir?: string;
+    /** Constructor-only public key for a signed synthetic Clerk session. */
+    testClerkJwtKey?: string;
+  } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
+  // Restore requires taking the relay offline. A replacement process (even
+  // an ordinary restart) cannot authorize replay under the retired authority.
+  const snapshotAuthority = crypto.randomUUID();
   // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
   // never both, else the self-host branch silently shadows Clerk.
   if (process.env.WEFT_PASSWORD && process.env.CLERK_SECRET_KEY) {
@@ -222,7 +232,18 @@ export function startCloud(
       "Set only one of WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted), not both.",
     );
   }
-  const store = new CloudStore(opts.db ?? ":memory:");
+  const accountOrigin = process.env.WEFT_ACCOUNT_AUTHORIZED_ORIGIN;
+  const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
+  const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
+    !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
+  const activeExports = new Set<string>();
+  // One outstanding ticket per account, consumed before its browser download.
+  // Standard browser downloads cannot attach an Authorization header.
+  const accountExports = new Map<string, { userId: string; expires: number }>();
+  const exportHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
+  const dbPath = opts.db ?? ":memory:";
+  const store = new CloudStore(dbPath);
+  store.guardDeletionLedgerStartup(dbPath, process.env);
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
   // so a leaked token can't live forever.
   store.pruneStaleDeviceTokens();
@@ -334,11 +355,11 @@ export function startCloud(
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-publication-status, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -503,15 +524,12 @@ export function startCloud(
    *  exclusion (server-side backstop so a stale daemon can't leak an excluded
    *  doc), watermark, then the per-user quota of the write's class (files =
    *  sources, else created). */
-  const uploadGuard = (uid: string, doc?: string): Response | null => {
-    if (doc && store.isDocExcluded(uid, doc)) {
-      return json(
-        { error: "this document is excluded from sync", reason: "excluded" },
-        403,
-      );
-    }
-    return atCapacity(uid);
-  };
+  const excludedUpload = (uid: string, doc?: string): Response | null =>
+    doc && store.isDocExcluded(uid, doc)
+      ? json({ error: "this document is excluded from sync", reason: "excluded" }, 403)
+      : null;
+  const uploadGuard = (uid: string, doc?: string): Response | null =>
+    excludedUpload(uid, doc) ?? atCapacity(uid);
   const storageGuard = (
     uid: string,
     incoming: number,
@@ -607,6 +625,7 @@ export function startCloud(
           firmware: "",
           model: "cloud",
           authMode,
+          accountExport,
         });
       }
 
@@ -739,7 +758,41 @@ export function startCloud(
         return serveStatic(staticDir, path, req);
       }
 
-      let auth = await authenticate(req, store);
+      if ((path === "/api/account/export" || path === "/api/account/export/download") &&
+          (!accountExport || req.headers.get("origin") !== accountOrigin)) {
+        return json({ error: "not found" }, 404, exportHeaders);
+      }
+
+      if (path === "/api/account/export/download" && req.method === "POST") {
+        if (req.headers.get("content-type")?.split(";")[0] !==
+            "application/x-www-form-urlencoded") return json({ error: "not found" }, 404, exportHeaders);
+        const body = await readBytes(req, 128);
+        if ("error" in body) return body.error;
+        // Put the bearer grant in the form body, never a URL/access-log query.
+        const ticket = new URLSearchParams(new TextDecoder().decode(body.bytes)).get("ticket") ?? "";
+        const grant = accountExports.get(ticket);
+        accountExports.delete(ticket);
+        if (!grant || grant.expires <= Date.now() ||
+            store.isAccountFenced(grant.userId)) return json({ error: "not found" }, 404, exportHeaders);
+        if (activeExports.has(grant.userId) || activeExports.size >= 2) {
+          return json({ error: "export busy; please retry" }, 409, exportHeaders);
+        }
+        activeExports.add(grant.userId);
+        try {
+          return new Response(streamNotebookExport(store, grant.userId, () => activeExports.delete(grant.userId)), {
+            headers: {
+              ...exportHeaders, "content-type": "application/x-tar",
+              "content-disposition": 'attachment; filename="weft-notebooks.tar"',
+              "x-content-type-options": "nosniff",
+            },
+          });
+        } catch {
+          activeExports.delete(grant.userId);
+          return json({ error: "export unavailable; please retry" }, 503, exportHeaders);
+        }
+      }
+
+      let auth = await authenticate(req, store, opts.testClerkJwtKey);
       // #70: a browser WS connects with a single-use ?ticket= instead of the
       // session JWT in the URL. Resolve it here (authenticate() only knows
       // headers/JWTs). Consume the nonce unconditionally — even an expired one
@@ -783,6 +836,32 @@ export function startCloud(
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (path === "/api/account/export" && req.method === "POST") {
+        if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== accountOrigin ||
+            auth.clerkIssuer !== providerIssuer) return json({ error: "not found" }, 404, exportHeaders);
+        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, exportHeaders);
+        if (activeExports.has(user) || activeExports.size >= 2) {
+          return json({ error: "export busy; please retry" }, 409, exportHeaders);
+        }
+        activeExports.add(user);
+        try {
+          for (const [ticket, grant] of accountExports) {
+            if (grant.userId === user || grant.expires <= Date.now()) accountExports.delete(ticket);
+          }
+          if (await accountExportHasMissingImages(store, user, req.signal)) {
+            return json({ error: "export-missing-images" }, 409, exportHeaders);
+          }
+          req.signal.throwIfAborted();
+          if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, exportHeaders);
+        } finally {
+          activeExports.delete(user);
+        }
+        const now = Date.now();
+        const ticket = crypto.randomUUID();
+        accountExports.set(ticket, { userId: user, expires: now + 30_000 });
+        return json({ ticket }, 200, exportHeaders);
+      }
 
       // Admin quota control (STORAGE-PLAN §1): set/clear one user's per-class
       // override without ssh+sqlite. Body: { userId, class, bytes } — bytes
@@ -925,6 +1004,18 @@ export function startCloud(
         // not just on its next re-validation tick.
         if (revoked) closeSockets(user, (d) => d.apiKey === revoked);
         return json({ ok: revoked !== null }, revoked !== null ? 200 : 404);
+      }
+
+      // Read-only account-level hint for an empty library. Neither a minted
+      // credential nor recent requests prove that any files have uploaded.
+      if (path === "/api/tablet-setup" && req.method === "GET") {
+        if (auth.via === "apikey" || auth.via === "device") {
+          return json({ error: "tablet setup requires sign-in" }, 403);
+        }
+        const state = store.tabletSetupState(user);
+        const active = state === "contacted" && [...(syncHeartbeats.get(user)?.values() ?? [])]
+          .some((last) => Date.now() - last < 60_000);
+        return json({ state, active }, 200, { "cache-control": "no-store" });
       }
 
       // Paired devices (tablet pairing tokens): list + revoke. Like key
@@ -1081,6 +1172,45 @@ export function startCloud(
         }
         emit(user, { type: "doc.list.changed" });
         return json({ ok: true });
+      }
+
+      if (path === "/api/recovery/duplicate" && req.method === "POST") {
+        if (auth.via !== "apikey") return json({ error: "Duplicate recovery requires an account API key" }, 403);
+        const body = await readJson(req, 1024);
+        if ("error" in body) return body.error;
+        let data: ReturnType<typeof parseDuplicateRecovery>;
+        try {
+          data = parseDuplicateRecovery(JSON.parse(body.text));
+        } catch (error) {
+          return json({ error: error instanceof Error ? error.message : "Invalid duplicate recovery request" }, 400);
+        }
+        let result: ReturnType<typeof store.recoverDuplicate>;
+        try {
+          result = store.recoverDuplicate(user, data, stage => {
+            if (stage === "before") {
+              const guard = uploadGuard(user, data.target);
+              if (guard) throw guard;
+              return;
+            }
+            const limit = quotaFor(user, "created");
+            if (limit > 0 && store.usageBytes(user, "created") > limit) throw quotaError(user, "created");
+            const capacity = atCapacity(user);
+            if (capacity) throw capacity;
+          });
+        } catch (error) {
+          if (error instanceof Response) return error;
+          throw error;
+        }
+        if ("error" in result) return json(result, 409);
+        if (result.status === "applied") {
+          for (const { targetPage } of result.pages) {
+            emit(user, {
+              type: "page.changed", doc: data.target, page: targetPage,
+              revision: store.deviceRevision(user, data.target, targetPage), origin: "client", originClientId: null,
+            });
+          }
+        }
+        return json(result, result.status === "applied" && result.pages.length > 0 ? 201 : 200);
       }
 
       if (path === "/api/recovery/notebook" && req.method === "POST") {
@@ -1394,12 +1524,14 @@ export function startCloud(
       }
 
       // Per-doc storage breakdown (#55): which documents the bytes belong
-      // to (blob/ops/snapshots/source) — the "why is my storage full"
-      // answer, and (via sourceBytes) the residency signal for the settings
-      // tree's "tablet only" chip.
+      // to (blob/ops/snapshots/source) and which sources have backing files
+      // now. Neither reports whether a tablet has finished syncing.
       if (path === "/api/usage/breakdown" && req.method === "GET") {
         return json({
           docs: store.usageByDoc(user),
+          ...(url.searchParams.get("include") === "source-availability"
+            ? { availableSources: store.availableSources(user) }
+            : {}),
           created: {
             bytes: store.usageBytes(user, "created"),
             limit: quotaFor(user, "created"),
@@ -1474,6 +1606,36 @@ export function startCloud(
           string,
         ];
         return json({ files: store.listAssets(user, doc, page) });
+      }
+
+      // New browsers never upload to the legacy writable route. An old
+      // relay cannot turn an unrecognized authority header into an upload.
+      const placementAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/placement-assets\/([a-f0-9-]{36}\.(?:png|jpg))$/.exec(path);
+      if (placementAsset && req.method === "PUT") {
+        const { doc, page } = pageParams(placementAsset);
+        const file = placementAsset[3]!;
+        if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+        if (req.headers.get("x-weft-snapshot-authority") !== snapshotAuthority) return json({ error: "Image placement authority changed" }, 409);
+        const excluded = excludedUpload(user, doc);
+        if (excluded) return excluded;
+        const body = await readBytes(req, 20 * 1024 * 1024);
+        if ("error" in body) return body.error;
+        if (!store.canPlaceBrowserImage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
+        const digest = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
+        if (digest !== req.headers.get("x-weft-publication-asset-sha256")) return json({ error: "Image bytes do not match" }, 409);
+        // Only the exact same asset may retry under a placement name. Check
+        // before admission: a retry cannot consume a second copy of quota.
+        const existing = store.getAsset(user, doc, page, file);
+        if (existing) {
+          const prior = new Bun.CryptoHasher("sha256").update(existing).digest("hex");
+          if (prior !== digest) return json({ error: "Image bytes do not match existing placement" }, 409);
+        } else {
+          const guard = storageGuard(user, body.bytes.length, doc);
+          if (guard) return guard;
+          store.putAsset(user, doc, page, file, body.bytes);
+          emit(user, { type: "page.asset.changed", doc, page, file });
+        }
+        return json({ ok: true }, 200, { etag: quoteEtag(digest) });
       }
 
       const assetMatch =
@@ -1785,12 +1947,44 @@ export function startCloud(
 
       // Snapshot channel (#45): whole-page compacted .rm at a version.
       const snapMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/snapshot$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-once)$/.exec(path);
       if (snapMatch) {
         const { doc, page } = pageParams(snapMatch);
+        const guarded = snapMatch[3] === "snapshot-once";
         if (req.method === "PUT") {
+          const publication = req.headers.get("x-weft-publication-id");
+          const expectedAuthority = req.headers.get("x-weft-snapshot-authority");
+          const predecessor = req.headers.get("x-weft-publication-base");
+          const assetHash = req.headers.get("x-weft-publication-asset-sha256");
+          const base = Number(predecessor);
+          if (guarded) {
+            if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+            const excluded = excludedUpload(user, doc);
+            if (excluded) return excluded;
+            if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !expectedAuthority || !/^[a-f0-9-]{36}$/.test(expectedAuthority) ||
+                !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
+                !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
+              return json({ error: "Invalid snapshot publication identity" }, 400);
+            }
+          } else if (publication !== null || expectedAuthority !== null || predecessor !== null || assetHash !== null) {
+            return json({ error: "Use the exact-publication route" }, 400);
+          }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
+          if (guarded) {
+            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+              expectedAuthority === snapshotAuthority,
+              () => storageGuard(user, body.bytes.length));
+            if ("rejected" in saved) {
+              // This gate is only reachable after exact receipt lookup and
+              // the same-authority, unpruned predecessor checks.
+              saved.rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
+              return saved.rejected;
+            }
+            if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
+            if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
+            return json({ seq: saved.seq, merged: saved.merged, authority: snapshotAuthority });
+          }
           { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
           // merge-published: concurrent tablet edits (text/anchors) that this
           // client has not seen union in instead of being clobbered
@@ -1812,7 +2006,7 @@ export function startCloud(
           // must pull it back or its replica misses that content.
           return json({ seq, merged });
         }
-        if (req.method === "GET") {
+        if (req.method === "GET" && !guarded) {
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
           // a legacy blob page must receive its content, not a 404-empty page.
           store.seedSnapshotFromBlob(user, doc, page);
@@ -1820,7 +2014,7 @@ export function startCloud(
           // 204, not 404: "no snapshot yet" is the NORMAL bootstrap answer
           // for ops-only and empty pages — a 404 makes the browser log a
           // console error on every page open (owner-reported noise)
-          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding" };
+          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding", "x-weft-snapshot-authority": snapshotAuthority };
           if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes
@@ -1930,10 +2124,9 @@ export function startCloud(
         );
       }
 
-      // Clear one page's edit history (#56): raises the truncation floor to
-      // just below the head and drops the unreachable ops + snapshots. Live
-      // bytes are untouched; storage frees immediately; lagging clients
-      // re-bootstrap via the #52 410/OpsTruncated path. Irreversible.
+      // Clear older history below the page's truncation floor. Live bytes
+      // are untouched; lagging clients re-bootstrap via 410. The response
+      // reports what was removed and whether older checkpoints remain.
       const clearMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/clear-history$/.exec(path);
       if (clearMatch && req.method === "POST") {
@@ -2093,7 +2286,14 @@ export function startCloud(
             const client = req.headers.get("x-client-id") ?? "unknown";
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
-            if (store.isOpModePage(user, doc, page)) {
+            const sharedTablet = auth.via === "device" &&
+              (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
+            // First upload (nothing to merge) is still a blob. The first
+            // shared, changed write pins that exact common base before it
+            // can be replaced. Single-tablet and opaque client paths stay as
+            // they were.
+            if (store.isOpModePage(user, doc, page) ||
+                (sharedTablet && store.hasLegacyPage(user, doc, page))) {
               const guard = uploadGuard(user, doc);
               if (guard) return guard;
               const limit = quotaFor(user, "created");
@@ -2103,9 +2303,23 @@ export function startCloud(
                   if (limit > 0 && after > before && after > limit) {
                     throw quotaError(user, "created", before);
                   }
-                });
+                }, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
+                if (error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
+                  // Older daemons treat 409 as permission to fetch a different
+                  // page. A 422 keeps the tablet edit; the current revision
+                  // binds a new daemon's deferred pull to this exact relay head.
+                  const currentRevision = store.isOpModePage(user, doc, page)
+                    ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
+                  const missing = error instanceof SharedTabletBaseUnavailable;
+                  return json({
+                    error: missing ? "Shared tablet edit needs its original revision"
+                      : "A tablet reused an ink ID for a different stroke",
+                    reason: missing ? "missing-tablet-base" : "ambiguous-tablet-ink",
+                    currentRevision,
+                  }, 422);
+                }
                 throw error;
               }
               if (result.changed) {
@@ -2196,6 +2410,9 @@ export function startCloud(
       if (err instanceof RootTextAuthorConflict) {
         // A legacy tablet treats 409 as permission to fetch a different page.
         return json({ error: "unresolved-text-author" }, 422);
+      }
+      if (err instanceof SnapshotImageConflict) {
+        return json({ error: "unresolved-image-merge" }, 422);
       }
       if (err instanceof Error && "code" in err &&
           (err.code === "ENOSPC" || err.code === "EDQUOT" || err.code === "SQLITE_FULL")) {
