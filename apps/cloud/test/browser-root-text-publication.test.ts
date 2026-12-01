@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { RmDocument, linearizeRootText, writeBlocks } from '@weft/rm-format'
+import { Pen, PenColor, RmDocument, crdtId, linearizeRootText, writeBlocks } from '@weft/rm-format'
 import { applyOps, encodeOp, encodeSnapshot } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 
@@ -49,6 +49,29 @@ test('root-text publication retries exactly and cannot overwrite newer native pa
         const put = (body = textFragment, requestHeaders = headers) => call(`${basePath}/root-text-once`, {
             method: 'PUT', headers: requestHeaders, body,
         })
+
+        // A first tablet save can arrive after the browser read 204 but
+        // before its receipt. A legacy blob has no snapshot or op sequence.
+        const legacy = RmDocument.empty(browser)
+        legacy.appendLine({
+            kind: 'line', tool: Pen.BALLPOINT_2, color: PenColor.BLACK,
+            timestamp: crdtId(0, 0), moveId: null, thicknessScale: 1, startingLength: 0,
+            points: [1, 2].map(x => ({ x, y: x, speed: 0, direction: 0, width: 2, pressure: 255 })),
+        }, { authorUuid: browser })
+        const tabletBytes = legacy.serialize()
+        const tablet = await call(`${basePath}/rm`, { method: 'PUT', headers: device, body: tabletBytes })
+        expect(tablet.status).toBe(200)
+        const originalHead = cloud.store.reconstructDevicePage(userId, doc, page)
+        const originalUsage = cloud.store.usageBytes(userId, 'created')
+        const staleEmpty = await put()
+        expect(staleEmpty.status).toBe(409)
+        expect(await staleEmpty.json()).toMatchObject({ code: 'uncommitted' })
+        expect(cloud.store.reconstructDevicePage(userId, doc, page)).toEqual(originalHead)
+        expect(cloud.store.latestSnapshot(userId, doc, page)).toBeNull()
+        const preserved = await call(`${basePath}/rm`, { headers: user })
+        expect(new Uint8Array(await preserved.arrayBuffer())).toEqual(tabletBytes)
+        expect(cloud.store.usageBytes(userId, 'created')).toBe(originalUsage)
+        expect((await call(`${basePath}/snapshot`, { headers: user })).status).toBe(200)
 
         const peer = crypto.randomUUID()
         const shared = RmDocument.empty(peer)
