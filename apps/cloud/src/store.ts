@@ -30,7 +30,7 @@ import { basename, dirname, join, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
-import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import {
   reconstructRm,
@@ -2054,6 +2054,9 @@ export class CloudStore {
         }
       }
     }
+    // The stroke diff cannot see opaque native text. A concurrent stroke alone
+    // must never cause a different opaque value to be acknowledged and lost.
+    if (faithful && !currentNativeBase) verifyOpaqueRootText(nextDoc, headDoc);
     let after = replay;
     let savedLineage: RootTextLineage | undefined;
     if (!faithful) {
