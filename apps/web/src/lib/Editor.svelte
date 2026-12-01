@@ -4,6 +4,7 @@
     import { navigating } from '$app/state'
     import type { StudioController } from './tldraw/controller'
     import { useReplica } from './replicaSweep'
+    import type { HeldImage } from '@weft/sync-engine'
 
     let { docId, pageId }: { docId: string; pageId: string } = $props()
     let downloadFailed = $state(false)
@@ -22,6 +23,12 @@
     let createElement: typeof import('react').createElement | null = null
     let TldrawApp: typeof import('./tldraw/TldrawApp').TldrawApp | null = null
     let controller: StudioController | null = null
+    let held = $state<HeldImage[]>([])
+    let legacyHeld = $state(false)
+    let imageRecoveryNeedsSecureConnection = $state(false)
+    let imageNotice = $state('')
+    let imageAction = $state(false)
+    let unwatchImages: (() => void) | undefined
     let frozen: { docId: string; pageId: string; focus: HTMLElement | null } | null = null
     function resumeEditor(restoreFocus = false) {
         if (!frozen) return
@@ -44,7 +51,13 @@
         })
     }
     const onController = (next: StudioController | null) => {
+        unwatchImages?.()
         controller = next
+        held = []
+        legacyHeld = false
+        imageRecoveryNeedsSecureConnection = next?.interruptedImageRecovery === 'secure-connection-required'
+        imageNotice = ''
+        unwatchImages = next?.watchHeldImages((jobs, legacy) => { held = jobs; legacyHeld = legacy })
         // React can swap the persistent editor after SvelteKit has committed.
         if (next && frozen && (frozen.docId !== docId || frozen.pageId !== pageId)) resumeEditor()
     }
@@ -52,6 +65,28 @@
     let saveError = $state('')
     let navigation = 0
     let historyEntry = ''
+
+    async function handleImage(id: string, discard = false) {
+        const source = controller
+        if (!source || imageAction || (discard && !window.confirm('Remove this local copy? This will not change the notebook on the relay.'))) return
+        imageAction = true
+        imageNotice = ''
+        try {
+            if (discard) await source.discardHeldImage(id)
+            else {
+                const { name, blob } = await source.downloadHeldImage(id)
+                if (controller !== source) return
+                const url = URL.createObjectURL(blob)
+                const link = document.createElement('a')
+                link.href = url
+                link.download = name
+                link.click()
+                setTimeout(() => URL.revokeObjectURL(url), 10_000)
+            }
+        } catch (error) {
+            if (controller === source) imageNotice = error instanceof Error ? error.message : 'This local image is unavailable.'
+        } finally { imageAction = false }
+    }
     afterNavigate(() => {
         historyEntry = JSON.stringify(history.state)
         if (frozen?.docId === docId && frozen.pageId === pageId) resumeEditor()
@@ -142,6 +177,7 @@
         })()
         return () => {
             cancelled = true
+            unwatchImages?.()
             root?.unmount()
             root = null
         }
@@ -159,6 +195,25 @@
 </script>
 
 <div bind:this={container} class="fixed inset-0"></div>
+
+{#if imageRecoveryNeedsSecureConnection}
+    <p class="fixed bottom-3 left-3 z-[500] max-w-72 border bg-white px-3 py-2 text-xs text-black" data-testid="image-connection-help">
+        To recover interrupted photo uploads, open Weft over HTTPS or at localhost.
+    </p>
+{:else if held.length || legacyHeld}
+    <details class="fixed bottom-3 left-3 z-[500] max-w-72 border bg-white px-3 py-2 text-xs text-black" data-testid="held-images">
+        <summary>{held.length ? `${held.length} image ${held.length === 1 ? 'save needs' : 'saves need'} attention` : 'Older image draft needs attention'}</summary>
+        {#if legacyHeld}<p class="my-2">An older draft is still on this browser, but its account cannot be verified. It was not sent again.</p>{/if}
+        {#each held as job (job.id)}
+            <div class="my-2" data-testid="held-image">
+                <p>{job.uncommitted ? 'Not placed. You can download the photo and add it again.' : 'Placement not confirmed. Check this notebook before adding the photo again.'}</p>
+                <button type="button" class="mr-2 underline" disabled={imageAction} onclick={() => handleImage(job.id)}>Download photo</button>
+                <button type="button" class="underline" disabled={imageAction} onclick={() => handleImage(job.id, true)}>Remove local copy</button>
+            </div>
+        {/each}
+        {#if imageNotice}<p role="alert">{imageNotice}</p>{/if}
+    </details>
+{/if}
 
 {#if downloadFailed}
     <div role="alert" class="fixed bottom-4 left-1/2 z-[500] -translate-x-1/2 rounded bg-white px-3 py-2 text-black">

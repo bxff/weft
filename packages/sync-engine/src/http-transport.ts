@@ -4,7 +4,8 @@
  */
 
 import { EngineFailure, type OverlayDocument } from './types'
-import type { DocumentInfo, ObservePageAuthority, OpRecord, PageEvent, PutResult, Transport } from './transport'
+import { ImagePublicationRefused, isImagePublicationAuthority } from './image-publication'
+import type { DocumentInfo, ObserveOperationAuthority, ObservePageAuthority, OpRecord, PageEvent, PutResult, ImageSnapshotIdentity, Transport } from './transport'
 
 /** base64 <-> bytes that works in the browser and Bun (ops are small). */
 function bytesToB64(bytes: Uint8Array): string {
@@ -306,6 +307,19 @@ export class HttpTransport implements Transport {
         }
     }
 
+    async putPlacementAsset(doc: string, page: string, filename: string, bytes: Uint8Array,
+        authority: string, sha256: string, canSend: () => boolean): Promise<void> {
+        const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/placement-assets/${encodeURIComponent(filename)}`, {
+            method: 'PUT',
+            headers: { 'content-type': 'application/octet-stream', 'x-weft-snapshot-authority': authority,
+                'x-weft-publication-asset-sha256': sha256 },
+            body: bytes as unknown as BodyInit,
+        }, this.base, canSend)
+        if ([400, 403, 404, 409, 413, 507].includes(r.status) ||
+            (r.ok && r.headers.get('etag') !== `"${sha256}"`)) throw new ImagePublicationRefused('asset')
+        if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `PUT placement asset ${r.status}` })
+    }
+
     // ----- op + snapshot channel -----
 
     async appendOps(
@@ -335,7 +349,7 @@ export class HttpTransport implements Transport {
         page: string,
         sinceSeq: number,
         snapshotSeq?: number,
-        observeAuthority?: ObservePageAuthority,
+        observeAuthority?: ObserveOperationAuthority,
     ): Promise<OpRecord[]> {
         const records: OpRecord[] = []
         let cursor = sinceSeq
@@ -343,6 +357,8 @@ export class HttpTransport implements Transport {
         let unstamped = false
         // Each page of the bounded range must come from the same authority.
         let authority: string | null | undefined
+        let sawAuthority = false
+        let completeHead = true
         let scope: string | null | undefined
         for (;;) {
             const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`,
@@ -359,7 +375,8 @@ export class HttpTransport implements Transport {
             }
             if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET ops ${r.status}` })
             if (observeAuthority) {
-                const replyAuthority = r.headers.get('x-weft-snapshot-authority') || null
+                const replyAuthority = r.headers.get('x-weft-snapshot-authority')
+                sawAuthority ||= replyAuthority !== null
                 authority = authority === undefined || authority === replyAuthority ? replyAuthority : null
             }
             const body = (await r.json()) as {
@@ -376,7 +393,10 @@ export class HttpTransport implements Transport {
             if (body.head !== undefined && (!Number.isSafeInteger(body.head) || body.head < cursor)) {
                 throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Invalid operation head' })
             }
-            if (body.head === undefined) scope = null
+            if (body.head === undefined) {
+                scope = null
+                completeHead = false
+            }
             // Bound the read to the first response's head even while peers edit.
             head ??= body.head
             let last = cursor
@@ -404,7 +424,8 @@ export class HttpTransport implements Transport {
                 throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: latest.seq })
             }
         }
-        observeAuthority?.(unstamped ? undefined : authority ?? undefined, unstamped ? undefined : scope ?? undefined)
+        observeAuthority?.(unstamped ? undefined : authority ?? undefined,
+            unstamped ? undefined : scope ?? undefined, !unstamped && completeHead && !sawAuthority)
         return records
     }
 
@@ -463,6 +484,40 @@ export class HttpTransport implements Transport {
         const { seq, merged } = await readReplyObject(r, operation)
         if (!isSequence(seq, 1) || (merged !== undefined && typeof merged !== 'boolean')) throw invalidReply(operation)
         return merged === undefined ? { seq } : { seq, merged }
+    }
+
+    async putImageSnapshot(doc: string, page: string, bytes: Uint8Array, identity: ImageSnapshotIdentity):
+        Promise<{ seq: number; authority: string }> {
+        // An older relay does not recognize this endpoint and cannot
+        // silently consume the body as an ordinary snapshot.
+        const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot-once`, {
+            method: 'PUT',
+            headers: {
+                'content-type': 'application/octet-stream',
+                'x-weft-snapshot-authority': identity.authority,
+                'x-weft-publication-id': identity.id,
+                'x-weft-publication-base': String(identity.base),
+                'x-weft-publication-asset-sha256': identity.assetHash,
+            },
+            body: bytes as unknown as BodyInit,
+        }, this.base, identity.canSend)
+        if ((r.status === 507 || r.status === 503) &&
+            r.headers.get('x-weft-publication-status') === 'uncommitted-admission') {
+            throw new ImagePublicationRefused('admission')
+        }
+        // A size limit can reject the current request without looking up
+        // an earlier attempt. Keep the original without asserting absence.
+        if (r.status === 413) throw new ImagePublicationRefused('unknown')
+        if (r.status === 409 || r.status === 404) {
+            const reply = await r.json().catch(() => null) as { code?: unknown } | null
+            const reason = reply?.code
+            throw new ImagePublicationRefused(reason === 'authority' || reason === 'asset' || reason === 'uncommitted' ? reason : 'unknown')
+        }
+        const operation = 'PUT image snapshot'
+        expectOkReply(r, operation)
+        const { seq, authority } = await readReplyObject(r, operation)
+        if (!isSequence(seq, 1) || !isImagePublicationAuthority(authority)) throw invalidReply(operation)
+        return { seq, authority }
     }
 
     subscribe(handler: (event: PageEvent) => void, onConnected?: () => void): () => void {

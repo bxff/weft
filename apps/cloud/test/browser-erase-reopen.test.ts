@@ -65,6 +65,7 @@ function fixture() {
         user = USER,
         baseUrl = address,
         owner = scope(`dev:${user}`, baseUrl),
+        imageRecovery = false,
     } = {}) {
         closeEditor()
         client = new HttpTransport({
@@ -79,6 +80,7 @@ function fixture() {
         session = await OfflineSession.open(storage, client, DOC, PAGE, {
             authorUuid: WEB_AUTHOR, clientId: 'test-editor', retryIntervalMs: 100_000,
             eraseEvidenceScope: () => owner, onPatch() {},
+            ...(imageRecovery ? { imagePublicationScope: () => owner } : {}),
         })
         await session.reconcile()
         return session
@@ -116,11 +118,11 @@ function fixture() {
     return { relay, address, storage, ink, scope, open, append, rememberErase, stop }
 }
 
-test.each(['pending add', 'empty first read'])('reopening before the socket retains the accepted erase (%s)', async timing => {
+test.each(['pending add', 'empty first read', 'photo recovery newly enabled'])('reopening before the socket retains the accepted erase (%s)', async timing => {
     const f = fixture()
     try {
         await f.rememberErase()
-        const beforeAdd = timing === 'empty first read' ? await f.open() : undefined
+        const beforeAdd = timing === 'pending add' ? undefined : await f.open({ imageRecovery: timing === 'photo recovery newly enabled' })
         if (beforeAdd) expect(liveInk(beforeAdd.document)).toBe(0)
         await f.append(f.ink.add)
         const reopened = beforeAdd ?? await f.open()
