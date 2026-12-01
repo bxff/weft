@@ -8,6 +8,8 @@
 import {
   BelowFloorError,
   CheckpointUnavailableError,
+  SharedTabletBaseUnavailable,
+  SharedTabletInkConflict,
   CloudStore,
   type StorageClass,
   type StoredFailureReport,
@@ -1004,6 +1006,18 @@ export function startCloud(
         return json({ ok: revoked !== null }, revoked !== null ? 200 : 404);
       }
 
+      // Read-only account-level hint for an empty library. Neither a minted
+      // credential nor recent requests prove that any files have uploaded.
+      if (path === "/api/tablet-setup" && req.method === "GET") {
+        if (auth.via === "apikey" || auth.via === "device") {
+          return json({ error: "tablet setup requires sign-in" }, 403);
+        }
+        const state = store.tabletSetupState(user);
+        const active = state === "contacted" && [...(syncHeartbeats.get(user)?.values() ?? [])]
+          .some((last) => Date.now() - last < 60_000);
+        return json({ state, active }, 200, { "cache-control": "no-store" });
+      }
+
       // Paired devices (tablet pairing tokens): list + revoke. Like key
       // management, this requires a session — a device/api-key caller
       // cannot enumerate or revoke devices (containment). Lets a user
@@ -1471,12 +1485,14 @@ export function startCloud(
       }
 
       // Per-doc storage breakdown (#55): which documents the bytes belong
-      // to (blob/ops/snapshots/source) — the "why is my storage full"
-      // answer, and (via sourceBytes) the residency signal for the settings
-      // tree's "tablet only" chip.
+      // to (blob/ops/snapshots/source) and which sources have backing files
+      // now. Neither reports whether a tablet has finished syncing.
       if (path === "/api/usage/breakdown" && req.method === "GET") {
         return json({
           docs: store.usageByDoc(user),
+          ...(url.searchParams.get("include") === "source-availability"
+            ? { availableSources: store.availableSources(user) }
+            : {}),
           created: {
             bytes: store.usageBytes(user, "created"),
             limit: quotaFor(user, "created"),
@@ -2069,10 +2085,9 @@ export function startCloud(
         );
       }
 
-      // Clear one page's edit history (#56): raises the truncation floor to
-      // just below the head and drops the unreachable ops + snapshots. Live
-      // bytes are untouched; storage frees immediately; lagging clients
-      // re-bootstrap via the #52 410/OpsTruncated path. Irreversible.
+      // Clear older history below the page's truncation floor. Live bytes
+      // are untouched; lagging clients re-bootstrap via 410. The response
+      // reports what was removed and whether older checkpoints remain.
       const clearMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/clear-history$/.exec(path);
       if (clearMatch && req.method === "POST") {
@@ -2232,7 +2247,14 @@ export function startCloud(
             const client = req.headers.get("x-client-id") ?? "unknown";
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
-            if (store.isOpModePage(user, doc, page)) {
+            const sharedTablet = auth.via === "device" &&
+              (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
+            // First upload (nothing to merge) is still a blob. The first
+            // shared, changed write pins that exact common base before it
+            // can be replaced. Single-tablet and opaque client paths stay as
+            // they were.
+            if (store.isOpModePage(user, doc, page) ||
+                (sharedTablet && store.hasLegacyPage(user, doc, page))) {
               const guard = uploadGuard(user, doc);
               if (guard) return guard;
               const limit = quotaFor(user, "created");
@@ -2242,9 +2264,23 @@ export function startCloud(
                   if (limit > 0 && after > before && after > limit) {
                     throw quotaError(user, "created", before);
                   }
-                });
+                }, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
+                if (error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
+                  // Older daemons treat 409 as permission to fetch a different
+                  // page. A 422 keeps the tablet edit; the current revision
+                  // binds a new daemon's deferred pull to this exact relay head.
+                  const currentRevision = store.isOpModePage(user, doc, page)
+                    ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
+                  const missing = error instanceof SharedTabletBaseUnavailable;
+                  return json({
+                    error: missing ? "Shared tablet edit needs its original revision"
+                      : "A tablet reused an ink ID for a different stroke",
+                    reason: missing ? "missing-tablet-base" : "ambiguous-tablet-ink",
+                    currentRevision,
+                  }, 422);
+                }
                 throw error;
               }
               if (result.changed) {

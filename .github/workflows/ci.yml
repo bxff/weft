@@ -63,7 +63,11 @@ jobs:
         working-directory: device
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
-      - run: bun test apps/cloud/test/daemon-cloud.test.ts
+      - run: bun test apps/cloud/test/daemon-cloud.test.ts apps/cloud/test/tablet-late-assets.test.ts
+        env:
+          WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
+      - name: Verify shared ink with two offline tablet daemons
+        run: bun test apps/cloud/test/tablet-shared-ink.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
 

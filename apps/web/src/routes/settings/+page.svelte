@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { connection, setCloudUrl, isSelfHosted, docsUrl } from '$lib/settings'
+    import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange } from '$lib/settings'
+    import { libraryCacheScope } from '$lib/library-cache'
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
@@ -37,6 +38,7 @@
     // just updates; sign-out (label null) is handled by signOut().
     async function onClerkChange() {
         const label = await currentUserLabel()
+        refreshSyncScope()
         if (seenLabel !== null && label !== null && label !== seenLabel) {
             try {
                 localStorage.removeItem('weft-docs-cache')
@@ -51,36 +53,58 @@
         userLabel = label
     }
 
-    // Per-doc storage breakdown, class meters (notes vs PDFs), the residency
-    // chip for tablet-only sources, and daemon-filed sync failure reports.
+    // File availability and usage are separate: the bytes recorded for a
+    // document do not prove that the relay still has its source file.
     interface DocUsage {
         doc: string
         blobBytes: number
         opsBytes: number
         snapshotBytes: number
-        sourceBytes: number
         totalBytes: number
     }
     interface ClassUsage {
         bytes: number
         limit: number
     }
-    let usage = $state<{ docs: DocUsage[]; created: ClassUsage; sources: ClassUsage } | null>(
+    let usage = $state<{
+        docs: DocUsage[]
+        created: ClassUsage
+        sources: ClassUsage
+        availableSources?: string[]
+    } | null>(
         null,
     )
-    let docNames = $state<Record<string, string>>({})
+    let syncLoad = $state<'loading' | 'ready' | 'error'>('loading')
+    let syncLoadAttempt = $state(0)
     let reports = $state<{ tag: string; message: string; source: string }[]>([])
     // Selective sync: docs/folders kept off the cloud.
     let allDocs = $state<{ id: string; name: string; type: string; parent?: string }[]>([])
     let excluded = $state<Set<string>>(new Set())
     let exclusionsBusy = $state(false)
+    let exclusionSaveFailed = $state(false)
+    interface SyncContext {
+        relay: string
+        scope: string | null
+        controller: AbortController
+    }
+    let syncContext: SyncContext | undefined
+
+    function syncContextCurrent({ relay, scope, controller }: SyncContext): boolean {
+        return !controller.signal.aborted && relay === apiBase() && scope === libraryCacheScope()
+    }
+
+    function refreshSyncScope() {
+        if (!syncContext || syncContext.controller.signal.aborted || syncContextCurrent(syncContext)) return
+        syncContext.controller.abort()
+        syncLoadAttempt++
+    }
 
     // tree shape + per-doc sizes for the selective-sync list
-    const docIds = $derived(new Set(allDocs.map((d) => d.id)))
+    const parentsOf = $derived(new Map(allDocs.map((d) => [d.id, d.parent])))
     const childrenOf = $derived.by(() => {
         const m = new Map<string, typeof allDocs>()
         for (const d of allDocs) {
-            const p = d.parent && docIds.has(d.parent) ? d.parent : ''
+            const p = d.parent && parentsOf.has(d.parent) ? d.parent : ''
             const list = m.get(p) ?? []
             list.push(d)
             m.set(p, list)
@@ -96,16 +120,29 @@
     const sizeOf = $derived(
         new Map((usage?.docs ?? []).map((d) => [d.doc, d.totalBytes])),
     )
-    // Residency: a pdf/epub with no source bytes on the cloud is "tablet only":
-    // still fully synced (ink, text, thumbnails), just no PDF underlay until
-    // opened somewhere. Independent of the exclusion checkbox.
-    const sourceBytesOf = $derived(
-        new Map((usage?.docs ?? []).map((d) => [d.doc, d.sourceBytes])),
+    const availableSources = $derived(
+        Array.isArray(usage?.availableSources) ? new Set(usage.availableSources) : null,
     )
-    const tabletOnly = (d: { id: string; type: string }) =>
-        (d.type === 'pdf' || d.type === 'epub') &&
-        !excluded.has(d.id) &&
-        (sourceBytesOf.get(d.id) ?? 0) === 0
+    function exclusionLabel(id: string): string | null {
+        if (excluded.has(id)) return 'Excluded from sync'
+        if (!excluded.size) return null
+        const seen = new Set([id])
+        let parent = parentsOf.get(id)
+        while (parent && parent !== 'trash' && !seen.has(parent)) {
+            if (excluded.has(parent)) return 'Excluded by folder'
+            seen.add(parent)
+            parent = parentsOf.get(parent)
+        }
+        return null
+    }
+    const selectedPdfs = $derived(allDocs.filter(d => d.type === 'pdf' && !exclusionLabel(d.id)))
+    const availablePdfs = $derived(selectedPdfs.filter(d => availableSources?.has(d.id)).length)
+    function sourceLabel(d: { id: string; type: string }): string | null {
+        if (d.type !== 'pdf' && d.type !== 'epub') return null
+        const kind = d.type === 'pdf' ? 'PDF' : 'Preview'
+        if (!availableSources) return `${kind} status unknown`
+        return `${kind} ${availableSources.has(d.id) ? 'available' : 'unavailable'}`
+    }
     // folders show the total of everything inside them
     function treeSize(id: string): number {
         let n = sizeOf.get(id) ?? 0
@@ -133,81 +170,116 @@
         return p > 0 && p < 1 ? '<1%' : `${Math.round(p)}%`
     }
 
-    async function toggleExcluded(id: string) {
+    async function toggleExcluded(event: MouseEvent, id: string) {
+        // Show the last acknowledged preference, not the browser's default toggle.
+        event.preventDefault()
+        const context = syncContext
+        if (exclusionsBusy || syncLoad !== 'ready' || !context?.scope || !syncContextCurrent(context)) return
         const next = new Set(excluded)
         if (next.has(id)) next.delete(id)
         else next.add(id)
         exclusionsBusy = true
+        exclusionSaveFailed = false
         try {
-            const { apiBase } = await import('$lib/settings')
             const { authHeaders } = await import('$lib/authedAsset')
-            const r = await fetch(`${apiBase()}/api/sync-exclusions`, {
+            const headers = await authHeaders(context.relay)
+            if (!syncContextCurrent(context)) return
+            const r = await fetch(`${context.relay}/api/sync-exclusions`, {
                 method: 'PUT',
-                headers: { ...(await authHeaders()), 'content-type': 'application/json' },
+                headers: { ...headers, 'content-type': 'application/json' },
                 body: JSON.stringify({ docs: [...next] }),
+                signal: AbortSignal.any([context.controller.signal, AbortSignal.timeout(15_000)]),
             })
-            if (r.ok) excluded = next
+            const receipt = r.ok ? (await r.json()) as { ok?: unknown } | null : null
+            if (receipt?.ok !== true) throw new Error('Save failed')
+            if (syncContextCurrent(context)) excluded = next
+        } catch {
+            if (syncContextCurrent(context)) exclusionSaveFailed = true
         } finally {
-            exclusionsBusy = false
+            if (syncContextCurrent(context)) exclusionsBusy = false
+            else refreshSyncScope()
         }
     }
     const gb = (n: number) =>
         n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`
 
-    onMount(() => {
-        if (connection().mode !== 'cloud') return
-        void (async () => {
-            try {
-                const { apiBase } = await import('$lib/settings')
-                const { authHeaders } = await import('$lib/authedAsset')
-                const h = await authHeaders()
-                const [u, d, f, x] = await Promise.all([
-                    fetch(`${apiBase()}/api/usage/breakdown`, { headers: h }),
-                    fetch(`${apiBase()}/api/documents`, { headers: h }),
-                    fetch(`${apiBase()}/api/telemetry/failures`, { headers: h }),
-                    fetch(`${apiBase()}/api/sync-exclusions`, { headers: h }),
-                ])
-                if (u.ok) usage = (await u.json()) as typeof usage
-                if (d.ok) {
-                    const body = (await d.json()) as {
-                        documents: { id: string; name: string; type: string; parent?: string }[]
-                    }
-                    docNames = Object.fromEntries(body.documents.map((x2) => [x2.id, x2.name]))
-                    allDocs = body.documents
-                }
-                if (x.ok) {
-                    const body = (await x.json()) as {
-                        docs: string[]
-                        info?: { id: string; name: string | null; type: string | null; parent: string | null }[]
-                    }
-                    excluded = new Set(body.docs)
-                    // Excluded docs are dropped from the cloud list, so merge
-                    // their remembered info back in to keep a re-tickable row
-                    // (else they can never be re-included from the web).
-                    const have = new Set(allDocs.map((d2) => d2.id))
-                    for (const e of body.info ?? []) {
-                        if (have.has(e.id)) continue
-                        allDocs = [
-                            ...allDocs,
-                            {
-                                id: e.id,
-                                name: e.name ?? '(excluded)',
-                                type: e.type ?? 'notebook',
-                                parent: e.parent ?? '',
-                            },
-                        ]
-                        if (!(e.id in docNames)) docNames[e.id] = e.name ?? '(excluded)'
-                    }
-                }
-                if (f.ok) {
-                    const body = (await f.json()) as { reports: typeof reports }
-                    reports = body.reports ?? []
-                }
-            } catch {
-                /* section is best-effort */
-            }
-        })()
+    $effect(() => {
+        if (!userLabel) return
+        syncLoadAttempt
+        const controller = new AbortController()
+        const context = { relay: apiBase(), scope: libraryCacheScope(), controller }
+        syncContext = context
+        watchRelayChange(refreshSyncScope, controller.signal)
+        window.addEventListener('storage', refreshSyncScope, { signal: controller.signal })
+        void loadSyncSettings(context)
+        return () => {
+            controller.abort()
+            syncContext = undefined
+        }
     })
+
+    async function loadSyncSettings(context: SyncContext) {
+        syncLoad = 'loading'
+        usage = null
+        reports = []
+        exclusionsBusy = false
+        exclusionSaveFailed = false
+        const { relay, controller: { signal } } = context
+        try {
+            if (!context.scope) throw new Error('No active sync session')
+            const { authHeaders } = await import('$lib/authedAsset')
+            const headers = await authHeaders(relay)
+            if (!syncContextCurrent(context)) return refreshSyncScope()
+            async function request<T>(path: string): Promise<T> {
+                const response = await fetch(relay + path, {
+                    headers,
+                    cache: 'no-store',
+                    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+                })
+                if (!response.ok) throw new Error(`Sync settings request failed (${response.status})`)
+                return await response.json() as T
+            }
+
+            // Sizes and device reports are useful even on their own. Neither
+            // should block the notebook/exclusion controls.
+            function optional<T>(path: string, apply: (body: T) => void) {
+                void request<T>(path).then(body => {
+                    if (syncContextCurrent(context)) apply(body)
+                }).catch(() => {})
+            }
+            optional<NonNullable<typeof usage>>('/api/usage/breakdown?include=source-availability', body => { usage = body })
+            optional<{ reports: typeof reports }>('/api/telemetry/failures', body => { reports = body.reports ?? [] })
+
+            const [{ documents }, exclusions] = await Promise.all([
+                request<{ documents: typeof allDocs }>('/api/documents'),
+                request<{
+                    docs: string[]
+                    info?: { id: string; name: string | null; type: string | null; parent: string | null }[]
+                }>('/api/sync-exclusions'),
+            ])
+            if (!syncContextCurrent(context)) return refreshSyncScope()
+
+            // Excluded documents disappear from the cloud list, but users
+            // still need their remembered rows to enable sync again.
+            const have = new Set(documents.map(d => d.id))
+            const remembered = (exclusions.info ?? []).filter(d => !have.has(d.id)).map(d => ({
+                id: d.id,
+                name: d.name ?? '(excluded)',
+                type: d.type ?? 'notebook',
+                parent: d.parent ?? '',
+            }))
+            if (!Array.isArray(exclusions.docs) || exclusions.docs.some(id => typeof id !== 'string')) {
+                throw new Error('Invalid sync exclusion list')
+            }
+            const nextExcluded = new Set(exclusions.docs)
+            allDocs = [...documents, ...remembered]
+            excluded = nextExcluded
+            syncLoad = 'ready'
+        } catch {
+            if (syncContextCurrent(context)) syncLoad = 'error'
+            else refreshSyncScope()
+        }
+    }
 
     function save() {
         // empty override = use the hosted default; a URL = self-host
@@ -276,14 +348,13 @@
         </p>
     </section>
 
-    <!-- Gate on the session: signed-out users have no storage/doc tree (would
-         render a permanent "loading…"). -->
+    <!-- Signed-out users have no storage or sync settings. -->
     {#if connection().mode === 'cloud' && userLabel}
         <section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)" data-testid="storage-section">
             <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Storage &amp; sync</h2>
             <!-- Only the sources (PDFs & books) meter: notes & ink have no
                  meaningful cap, so that meter is omitted. -->
-            {#if usage}
+            {#if syncLoad === 'ready' && usage}
                 <div class="mt-3 grid gap-2 text-[13px]" style="color: var(--gray-b)" data-testid="storage-meters">
                     <div class="flex items-baseline gap-3">
                         <span class="w-36 shrink-0">PDFs &amp; books</span>
@@ -296,16 +367,31 @@
                 </div>
             {/if}
             <p class="mt-3 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-                Your notes and ink always sync. PDFs and books have their own space; when it
-                fills up, the ones that don't fit stay on the tablet ("tablet only" below) and
-                sync back to the cloud once there's room in that space. Uncheck a notebook or
-                folder to keep it off the cloud entirely (unchecking a folder covers everything
-                inside it). Sizes include each document's files and its edit history. Content
-                that already reached the cloud stays there for now (full un-sync is coming).
-                Need more space? Ask us, it's free during the beta.
+                These statuses show which files Weft's server had at the last check, not
+                whether tablet sync is complete. Books use a converted preview, not the original
+                EPUB. Weft may remove older files from the server to make room.
             </p>
+            <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
+                Uncheck an item to exclude it from sync. Excluding a folder covers its contents.
+                Unchecking doesn't remove existing server copies. Sizes include edit history.
+            </p>
+            {#if syncLoad !== 'error'}
+                <div class="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[13px]">
+                    {#if syncLoad === 'ready' && availableSources && selectedPdfs.length}
+                        <p style="color: var(--gray-b)" data-testid="pdf-availability-summary">
+                            {availablePdfs} of {selectedPdfs.length} selected PDFs available on the web
+                        </p>
+                    {/if}
+                    <button class="wf-link cursor-pointer disabled:opacity-50" type="button"
+                        disabled={syncLoad === 'loading' || exclusionsBusy} onclick={() => syncLoadAttempt++}>
+                        {syncLoad === 'loading' ? 'Checking…' : 'Check again'}
+                    </button>
+                </div>
+            {/if}
             {#snippet syncNode(items: typeof allDocs, depth: number)}
                 {#each items as d (d.id)}
+                    {@const source = sourceLabel(d)}
+                    {@const exclusion = source ? exclusionLabel(d.id) : null}
                     <div
                         class="flex items-baseline gap-2 py-0.5"
                         style={`padding-left: ${depth * 18}px`}
@@ -328,28 +414,24 @@
                                 checked={!excluded.has(d.id)}
                                 indeterminate={d.type === 'folder' && partiallyExcluded(d.id)}
                                 disabled={exclusionsBusy}
-                                onchange={() => void toggleExcluded(d.id)}
+                                onclick={(event) => void toggleExcluded(event, d.id)}
                                 class="accent-[var(--blue)]"
                                 data-testid={`sync-toggle-${d.id}`}
                             />
                             <span class="truncate">
                                 {d.type === 'folder' ? `${d.name}/` : d.name}
                             </span>
-                            {#if tabletOnly(d)}
-                                <!-- residency, not intent: box stays checked,
-                                     only the PDF isn't resident right now -->
-                                <span
-                                    class="ml-auto shrink-0 border px-1.5 py-px"
-                                    style="color: var(--gray-6); border-color: var(--gray-3); border-radius: 999px; font-size: 10.5px"
-                                    data-testid={`residency-chip-${d.id}`}
-                                    title="The PDF is on your tablet only. It syncs back to the cloud when there's room in the PDF space."
-                                >
-                                    tablet only
+                            {#if source}
+                                <span class="ml-auto flex flex-wrap justify-end gap-x-2 gap-y-0.5 text-[11px]" style="color: var(--gray-7)">
+                                    <span data-testid={`residency-chip-${d.id}`}>{source}</span>
+                                    {#if exclusion}
+                                        <span data-testid={`source-exclusion-${d.id}`}>{exclusion}</span>
+                                    {/if}
                                 </span>
                             {/if}
                             {#if treeSize(d.id) > 0}
                                 <span
-                                    class="shrink-0 {tabletOnly(d) ? '' : 'ml-auto'}"
+                                    class="shrink-0 {source ? '' : 'ml-auto'}"
                                     style="color: var(--gray-6); font-size: 11px"
                                 >
                                     {gb(treeSize(d.id))}
@@ -366,12 +448,26 @@
                 class="mt-4 flex max-h-96 flex-col overflow-y-auto text-[13px]"
                 style="color: var(--gray-b)"
             >
-                {#if allDocs.length === 0}
-                    <span style="color: var(--gray-6)">loading…</span>
+                {#if syncLoad === 'loading'}
+                    <span role="status" style="color: var(--gray-6)">Loading notebooks…</span>
+                {:else if syncLoad === 'error'}
+                    <p role="alert" style="color: var(--red)">
+                        Could not load your sync settings. Check your connection and try again.
+                    </p>
+                    <button class="wf-link mt-2 self-start cursor-pointer" onclick={() => syncLoadAttempt++}>
+                        Retry
+                    </button>
+                {:else if allDocs.length === 0}
+                    <span role="status" style="color: var(--gray-6)">No notebooks or folders to manage yet.</span>
                 {:else}
                     {@render syncNode(childrenOf.get('') ?? [], 0)}
                 {/if}
             </div>
+            {#if exclusionSaveFailed}
+                <p role="alert" class="mt-3 text-[13px]" style="color: var(--red)">
+                    Could not confirm the sync change. Try again.
+                </p>
+            {/if}
             {#if reports.length > 0}
                 <p class="mt-5 text-[13px]" style="color: var(--yellow)" data-testid="sync-reports">
                     {reports.length} sync issue{reports.length === 1 ? '' : 's'} reported by your

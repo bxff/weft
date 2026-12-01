@@ -180,7 +180,9 @@ export function cachedDocuments(
                     throw error
                 }
                 const cached = readCachedDocumentList(scope)
-                if (cached) return cached
+                // A cached empty list cannot tell a first-time user whether
+                // the relay is reachable or the tablet has sent its library.
+                if (cached?.length) return cached
                 throw error
             }
         }

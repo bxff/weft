@@ -55,7 +55,7 @@ import {
     RM_SCALE,
     type InkStroke,
 } from '@weft/rm-ink'
-import { RefResolver, remapImagesByUuid, type LiveImage } from '@weft/sync-engine'
+import { RefResolver, type ImageMoveOp } from '@weft/sync-engine'
 import {
     crdtIdKey,
     type Point,
@@ -165,6 +165,11 @@ export interface PageMeta {
         pageWidth: number
         pageHeight: number
     } | null
+}
+
+/** An inserted note belongs to the document but has no source PDF page. */
+export function pdfSourcePageIndex({ docType, fileIndex }: PageMeta): number | null {
+    return docType === 'pdf' || docType === 'epub' ? fileIndex : null
 }
 
 /** EVIDENCE E17: ink units per PDF point (exact on Quran customZoom axes). */
@@ -790,7 +795,7 @@ export class StudioController {
         } catch {
             // no DOM (tests) or layout failure: ink/image extents stand alone
         }
-        if (this.pageMeta.docType === 'pdf' || this.pageMeta.docType === 'epub') {
+        if (pdfSourcePageIndex(this.pageMeta) !== null) {
             // PDF page rect in ink units is MediaBox * 227/72, horizontally
             // centered, top at y=0. (customZoom* fields are viewport state,
             // placeholder defaults on bestFit docs.)
@@ -947,9 +952,8 @@ export class StudioController {
             const inkKey = inkIdToKey.get(s.id)
             if (inkKey !== undefined) {
                 // tablet ink whose item left the doc (erase / re-key), except an
-                // rm-image being moved/resized now: the device re-keying its item
-                // must not delete the shape under the drag (flush's
-                // remapImageIdentities rebinds by asset uuid).
+                // rm-image being moved/resized now: leave it under the pointer
+                // until the flush can resolve its exact source.
                 if (!wantInk.has(inkKey) && !this.pendingImageMoves.has(s.id)) toDelete.push(s.id)
                 continue
             }
@@ -1572,7 +1576,7 @@ export class StudioController {
 
     private noteChange(record: TLShape, before?: TLShape): void {
         if (record.typeName !== 'shape') return
-        this.pendingDeletes.delete(record.id)
+        const canceledDelete = this.pendingDeletes.delete(record.id)
         if (record.meta.rmBrush && before && record.x === before.x && record.y === before.y &&
             record.rotation === before.rotation && record.parentId === before.parentId) {
             if (record.type === 'draw' && before.type === 'draw' &&
@@ -1585,7 +1589,9 @@ export class StudioController {
             record.type === 'image' &&
             (record.meta as { rmBrush?: string })?.rmBrush === 'rm-image'
         ) {
-            // embedded RM image dragged/resized/rotated in tldraw
+            // Restoring a deletion that never reached the document keeps the
+            // original native item. A real move already in the queue still runs.
+            if (!before && canceledDelete) return
             this.pendingImageMoves.add(record.id)
             return
         }
@@ -1839,14 +1845,14 @@ export class StudioController {
 
         // Wait for the end of a native gesture before capturing its geometry.
         // Reflow may have arrived while the SDK still held its start positions.
-        const imageRemaps = new Map<string, number[]>()
+        const imageMoves = new Map<string, ImageMoveOp>()
         let inkTransformKeys: string[] = []
         if (!this.editor.inputs.getIsPointing()) {
             for (const shapeId of this.pendingImageMoves) {
                 const op = this.projectImageMove(shapeId)
                 if (!op) continue
                 ops.push(op)
-                imageRemaps.set(shapeId, op.vertices)
+                imageMoves.set(shapeId, op)
             }
             this.pendingImageMoves.clear()
             inkTransformKeys = this.projectInkTransforms(ops)
@@ -1925,6 +1931,7 @@ export class StudioController {
             if (orderChanged) this.collectSplitBrowserTies(ops)
             await this.applyLocal(ops, () => {
                 if (this.disposed) return
+                if (imageMoves.size) this.rebindMovedImages(imageMoves)
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
                 const wonByPeer = ops.some(op => {
@@ -1942,7 +1949,6 @@ export class StudioController {
                 if (orderChanged || this.browserOrderNeedsRefresh || this.browserOrderTies.size > 0) {
                     this.remote(() => this.applyBrowserOrderTies())
                 }
-                if (imageRemaps.size) this.remapImageIdentities(imageRemaps)
                 if (inkTransformKeys.length > 0) this.rebindTransformedInk(inkTransformKeys)
             }, stageDraw ? PUBLICATION_COALESCE_MS : 0)
         }
@@ -2483,7 +2489,7 @@ export class StudioController {
     }
 
     /** Project a dragged/resized/rotated rm-image shape to a move-image op. */
-    private projectImageMove(shapeId: string): Extract<LocalOp, { type: 'move-image' }> | null {
+    private projectImageMove(shapeId: string): ImageMoveOp | null {
         const shape = this.editor.getShape(shapeId as TLShapeId)
         if (!shape || shape.type !== 'image') return null
         const entry = [...this.inkShapes.entries()].find(([, id]) => id === shape.id)
@@ -2513,55 +2519,28 @@ export class StudioController {
         return { type: 'move-image', item: { authorUuid, clock }, vertices }
     }
 
-    /**
-     * A move tombstones + re-appends the item (device-native pattern), so
-     * the itemRef changes: rebind every live image item to its tldraw shape
-     * by asset uuid (one placement per asset in our documents).
-     */
-    private remapImageIdentities(projected: ReadonlyMap<string, number[]>): void {
-        const doc = this.session.document
-        const resolver = new RefResolver(doc)
-        // asset uuid -> existing tldraw shape id (from current, now-stale
-        // mappings). Rebinding by UUID — not document order — is what keeps
-        // multi-image pages correct: a moved image tombstones+re-appends, so
-        // file order changes, and an order-based rebind swaps the placements.
-        const byUuid = new Map<string, TLShapeId>()
-        const offByShape = new Map<TLShapeId, { dx: number; dy: number }>()
-        const quadByShape = new Map<string, readonly number[]>()
-        for (const [key, id] of this.inkShapes) {
-            const shape = this.editor.getShape(id)
-            if (shape?.type !== 'image') continue
-            const off = this.inkShapeOff.get(key)
-            if (off) offByShape.set(id, off)
-            // Rebinding one moved photo must not acknowledge a deferred
-            // tablet refresh of a different photo.
-            const quad = projected.get(id) ?? this.inkImageQuads.get(key)
-            if (quad) quadByShape.set(id, quad)
-            this.dropInkBinding(key)
-            const uuid = this.imageShapeAssetUuid(id)
-            if (uuid) byUuid.set(uuid, id)
+    /** Keep the editor shape (and its Undo history) bound to the exact
+     * replacement minted for its move. One asset may have many placements. */
+    private rebindMovedImages(moves: ReadonlyMap<string, ImageMoveOp>): void {
+        let needsRefresh = false
+        for (const [shapeId, op] of moves) {
+            const oldKey = itemRefKey(op.item)
+            const replacement = this.session.imageMoveTarget(op)
+            const newKey = replacement && itemRefKey(replacement)
+            const boundShape = this.inkShapes.get(oldKey)
+            if (!newKey || boundShape !== shapeId || this.inkShapes.has(newKey)) {
+                needsRefresh = true
+                continue
+            }
+            const off = this.inkShapeOff.get(oldKey)
+            this.dropInkBinding(oldKey)
+            this.inkShapes.set(newKey, boundShape)
+            this.inkImageQuads.set(newKey, op.vertices)
+            if (off) this.inkShapeOff.set(newKey, off)
         }
-        const live: LiveImage[] = []
-        for (const block of doc.blocks) {
-            if (block.type !== 'sceneImageItem' || block.deletedLength > 0 || !block.image) continue
-            const ref = resolver.toRef(block.itemId)
-            if (!ref) continue
-            live.push({
-                uuid: bytesToUuidLE(block.image.uuid.value),
-                refKey: itemRefKey(ref),
-            })
-        }
-        // UUID-keyed rebind (pure + unit-tested): order-based rebinding swaps
-        // placements on multi-image pages because a move reorders the blocks.
-        for (const [refKey, shapeId] of remapImagesByUuid(live, byUuid)) {
-            this.inkShapes.set(refKey, shapeId as TLShapeId)
-            const quad = quadByShape.get(shapeId)
-            if (quad) this.inkImageQuads.set(refKey, quad)
-            // carry the applied anchor offset across the re-key, or the next
-            // reflow would shift the shape by the FULL offset instead of the delta
-            const off = offByShape.get(shapeId as TLShapeId)
-            if (off) this.inkShapeOff.set(refKey, off)
-        }
+        // If the source disappeared, render the current document without
+        // borrowing a shape ID from some other placement of the same photo.
+        if (needsRefresh) this.reconcileToSessionState()
     }
 
     /** Bake user move/resize/rotate of tablet ink into the doc: one
@@ -2687,22 +2666,6 @@ export class StudioController {
             this.inkLineSources.set(newKey, block.line)
             if (off) this.inkShapeOff.set(newKey, off)
         }
-    }
-
-    /** The asset uuid behind a rendered rm-image shape (its asset's filename
-     *  stem, e.g. `<uuid>.png` -> `<uuid>`), or null if not resolvable. */
-    private imageShapeAssetUuid(id: TLShapeId): string | null {
-        const shape = this.editor.getShape(id)
-        if (shape?.type !== 'image') return null
-        if (typeof shape.meta.weftNativeImageUuid === 'string') return shape.meta.weftNativeImageUuid
-        const assetId = (shape.props as { assetId?: string }).assetId
-        if (!assetId) return null
-        const asset = this.editor.getAsset(assetId as never) as
-            | { props?: { name?: string } }
-            | undefined
-        const name = asset?.props?.name
-        if (!name) return null
-        return name.replace(/\.[^.]+$/, '').toLowerCase()
     }
 
     /** Wall-clock LWW version for an edit (D7): ts = client wall-clock now,
@@ -3372,7 +3335,7 @@ export class StudioController {
                         if (!id) continue
                         // an rm-image being moved/resized right now: the device
                         // re-keyed its item, but deleting the shape would drop
-                        // the user's drag — remapImageIdentities rebinds on flush
+                        // the user's drag before its exact source can be resolved on flush
                         if (this.pendingImageMoves.has(id)) continue
                         toDelete.push(id)
                         this.dropInkBinding(itemRefKey(ref))
