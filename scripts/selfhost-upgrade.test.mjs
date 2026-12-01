@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import {
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  rmSync, writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const repo = fileURLToPath(new URL('..', import.meta.url))
+const script = resolve(repo, 'scripts/selfhost-upgrade.sh')
+const tag = 'selfhost-v0.1.2'
+
+function run(cmd, args, cwd, env = process.env) {
+  const result = spawnSync(cmd, args, { cwd, env, encoding: 'utf8' })
+  if (result.error) throw result.error
+  return result
+}
+
+function fixture(t) {
+  const scratch = mkdtempSync(join(tmpdir(), 'weft-upgrade-unit-'))
+  t.after(() => rmSync(scratch, { recursive: true, force: true }))
+  // Resolve /var -> /private/var on macOS before comparing Docker mount paths.
+  const cwd = run('pwd', ['-P'], scratch).stdout.trim()
+  const dir = join(cwd, 'deploy')
+  const mock = join(cwd, 'mock')
+  const disk = join(cwd, 'disk')
+  mkdirSync(join(dir, 'apps/web'), { recursive: true })
+  mkdirSync(join(dir, 'apps/cloud'), { recursive: true })
+  mkdirSync(mock)
+  mkdirSync(join(disk, 'data/weft.db-files'), { recursive: true })
+  cpSync(join(repo, 'docker-compose.yml'), join(dir, 'docker-compose.yml'))
+  cpSync(join(repo, 'docker-compose.selfhost.yml'), join(dir, 'docker-compose.selfhost.yml'))
+  writeFileSync(join(dir, 'apps/cloud/Dockerfile'), 'FROM scratch\n')
+  writeFileSync(join(dir, 'apps/web/package.json'), '{}\n')
+  writeFileSync(join(dir, '.gitignore'), '.env\nbuild/\n.weft-upgrade/\n')
+  writeFileSync(join(dir, 'app-revision'), 'old\n')
+  function git(...args) {
+    const result = run('git', args, dir)
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  git('init')
+  git('config', 'user.email', 'weft-upgrade-ci@example.invalid')
+  git('config', 'user.name', 'Weft test')
+  git('add', '.')
+  git('commit', '-m', 'Current source')
+  const old = git('rev-parse', 'HEAD')
+  writeFileSync(join(dir, 'app-revision'), 'new\n')
+  git('add', 'app-revision')
+  git('commit', '-m', 'Next source')
+  const target = git('rev-parse', 'HEAD')
+  git('tag', tag)
+  git('switch', '--detach', old)
+  mkdirSync(join(dir, 'apps/web/build'))
+  writeFileSync(join(dir, 'apps/web/build/index.html'), '<p>old</p>')
+  writeFileSync(join(dir, 'apps/web/.env'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
+  const database = run('bun', ['-e', 'import { Database } from "bun:sqlite"; const db=new Database(process.argv.at(-1));db.exec("CREATE TABLE notes (content text); INSERT INTO notes VALUES (\'keep me\')");db.close()', join(disk, 'data/weft.db')], dir)
+  assert.equal(database.status, 0, database.stderr)
+  writeFileSync(join(disk, 'data/weft.db-files/note'), 'bytes')
+  const docker = run('which', ['docker'], cwd).stdout.trim()
+  writeFileSync(join(mock, 'docker'), `#!/usr/bin/env node
+const fs=require('node:fs'), p=require('node:path'), cp=require('node:child_process');
+const args=process.argv.slice(2), d=process.env.MOCK_DISK, mode=process.env.MOCK_MODE;
+const original='a'.repeat(64), changed='b'.repeat(64);
+const current=fs.existsSync(p.join(d, 'activated'))?changed:original;
+const failure=code=>process.exit(code), output=data=>console.log(data);
+fs.appendFileSync(p.join(d,'events'), JSON.stringify(args)+'\\n');
+if(args[0]==='compose'){
+  if(args.includes('config')){
+    const r=cp.spawnSync(process.env.REAL_DOCKER,args,{stdio:'inherit'});
+    failure(r.status??1);
+  }
+  if(args.includes('ps')) output(current);
+  else if(args.includes('up')){
+    if(mode==='activation-fail') failure(42);
+    fs.writeFileSync(p.join(d,'activated'),'on');
+  } else failure(2);
+}else if(args[0]==='inspect'){
+  if(args.includes('--format')){
+    output(args.includes('{{.Id}}')?current:process.env.MOCK_TARGET);
+  }else{
+    const labels={'com.docker.compose.oneoff':'False'};
+    if(current===changed) labels['org.opencontainers.image.revision']=process.env.MOCK_TARGET;
+    else if(process.env.MOCK_DEPLOYED) labels['org.opencontainers.image.revision']=process.env.MOCK_DEPLOYED;
+    output(JSON.stringify([{Image:'sha256:'+'d'.repeat(64),State:{Running:true},Config:{
+      Labels:labels,Env:['CLOUD_DB=/data/weft.db','CLOUD_STATIC_DIR=/web']
+    },Mounts:[{Destination:'/data',Type:'volume',Name:'weft-upgrade-fixture_cloud-data',RW:true},
+      {Destination:'/web',Type:'bind',Source:p.join(process.cwd(),'apps/web/build'),RW:false}]}]));
+  }
+}else if(args[0]==='ps') output(current);
+else if(args[0]==='cp'){
+  if(mode==='copy-fail') failure(41);
+  fs.cpSync(p.join(d,'data'),args[2],{recursive:true});
+}else if(!['build','tag','start','stop','exec'].includes(args[0])) failure(2);
+`)
+  const realBun = run('which', ['bun'], cwd).stdout.trim()
+  writeFileSync(join(mock, 'bun'), `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $1 == install ]]; then exit 0; fi
+if [[ $1 == run ]]; then
+  [[ $(cat app-revision) == new && -f apps/web/.env ]] || exit 5
+  mkdir -p apps/web/build
+  printf '<p>new</p>' > apps/web/build/index.html
+else exec ${JSON.stringify(realBun)} "$@"
+fi
+`)
+  for (const bin of readdirSync(mock)) chmodSync(join(mock, bin), 0o755)
+  const state = join(dir, '.weft-upgrade')
+  function upgrade({ mode = '', from = '', deployed = '', revision = target } = {}) {
+    return run('bash', [script, tag, revision], dir, {
+      ...process.env, PATH: mock + ':' + process.env.PATH,
+      MOCK_DISK: disk, MOCK_MODE: mode, MOCK_TARGET: target, MOCK_DEPLOYED: deployed,
+      COMPOSE_PROJECT_NAME: 'weft-upgrade-fixture', REAL_DOCKER: docker,
+      WEFT_COMPOSE_OVERRIDES: '', WEFT_HEALTH_URL: '', WEFT_UPGRADE_EXPECT_FROM: from,
+    })
+  }
+  return {
+    dir, old, target, git, upgrade, state,
+    backups: () => readdirSync(join(state, 'backups')),
+    events: () => existsSync(join(disk, 'events'))
+      ? readFileSync(join(disk, 'events'), 'utf8').trim().split('\n').map(JSON.parse)
+      : [],
+  }
+}
+
+test('managed upgrade backs up data, switches exact source and keeps operator settings', (t) => {
+  const f = fixture(t)
+  const first = f.upgrade()
+  assert.equal(first.status, 0, first.stderr)
+  assert.equal(f.git('rev-parse', 'HEAD'), f.target)
+  assert.equal(readFileSync(join(f.dir, 'apps/web/build/index.html'), 'utf8'), '<p>new</p>')
+  assert.equal(readFileSync(join(f.dir, 'apps/web/.env'), 'utf8'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
+  assert.equal(f.backups().length, 1)
+  const backup = join(f.state, 'backups', f.backups()[0])
+  assert.match(readFileSync(join(backup, 'data/weft.db'), 'utf8'), /^SQLite format 3/)
+  assert.equal(readFileSync(join(backup, 'data/weft.db-files/note'), 'utf8'), 'bytes')
+  assert.equal(readFileSync(join(backup, 'web-build/index.html'), 'utf8'), '<p>old</p>')
+  assert.equal(existsSync(join(f.state, 'activation-pending')), false)
+  const second = f.upgrade({ from: f.target })
+  assert.equal(second.status, 0, second.stderr)
+  assert.match(second.stdout, /no deployment change/)
+  assert.equal(f.backups().length, 1)
+})
+
+test('tag/SHA and active managed revision mismatch refuse before build or downtime', (t) => {
+  const f = fixture(t)
+  assert.match(f.upgrade({ revision: '1'.repeat(40) }).stderr, /does not match the approved commit/)
+  assert.match(f.upgrade({ from: '1'.repeat(40) }).stderr, /checkout changed/)
+  assert.match(f.upgrade({ from: f.old }).stderr, /require a managed release/)
+  assert.match(f.upgrade({ from: f.old, deployed: f.target }).stderr, /does not match the running/)
+  assert.equal(f.events().some((args) => ['build', 'stop'].includes(args[0])), false)
+})
+
+test('backup failure restarts exactly the prior stopped container', (t) => {
+  const f = fixture(t)
+  assert.notEqual(f.upgrade({ mode: 'copy-fail' }).status, 0)
+  assert.equal(f.git('rev-parse', 'HEAD'), f.old)
+  assert.equal(readFileSync(join(f.dir, 'apps/web/build/index.html'), 'utf8'), '<p>old</p>')
+  assert.deepEqual(f.events().filter((args) => args[0] === 'start'), [['start', 'a'.repeat(64)]])
+  assert.equal(existsSync(join(f.state, 'activation-pending')), false)
+})
+
+test('failed activation preserves backup and marker and never rolls back writes', (t) => {
+  const f = fixture(t)
+  const result = f.upgrade({ mode: 'activation-fail' })
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /No automatic rollback was attempted/)
+  assert.equal(f.git('rev-parse', 'HEAD'), f.target)
+  assert.equal(existsSync(join(f.state, 'activation-pending')), true)
+  assert.equal(f.events().some((args) => args[0] === 'start'), false)
+  assert.match(f.upgrade().stderr, /earlier activation needs operator review/)
+})
