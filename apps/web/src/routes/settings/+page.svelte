@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { connection, setCloudUrl, isSelfHosted, docsUrl } from '$lib/settings'
+    import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange } from '$lib/settings'
+    import { libraryCacheScope } from '$lib/library-cache'
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
@@ -37,6 +38,7 @@
     // just updates; sign-out (label null) is handled by signOut().
     async function onClerkChange() {
         const label = await currentUserLabel()
+        refreshSyncScope()
         if (seenLabel !== null && label !== null && label !== seenLabel) {
             try {
                 localStorage.removeItem('weft-docs-cache')
@@ -68,12 +70,30 @@
     let usage = $state<{ docs: DocUsage[]; created: ClassUsage; sources: ClassUsage } | null>(
         null,
     )
-    let docNames = $state<Record<string, string>>({})
+    let syncLoad = $state<'loading' | 'ready' | 'error'>('loading')
+    let syncLoadAttempt = $state(0)
     let reports = $state<{ tag: string; message: string; source: string }[]>([])
     // Selective sync: docs/folders kept off the cloud.
     let allDocs = $state<{ id: string; name: string; type: string; parent?: string }[]>([])
     let excluded = $state<Set<string>>(new Set())
     let exclusionsBusy = $state(false)
+    let exclusionSaveFailed = $state(false)
+    interface SyncContext {
+        relay: string
+        scope: string | null
+        controller: AbortController
+    }
+    let syncContext: SyncContext | undefined
+
+    function syncContextCurrent({ relay, scope, controller }: SyncContext): boolean {
+        return !controller.signal.aborted && relay === apiBase() && scope === libraryCacheScope()
+    }
+
+    function refreshSyncScope() {
+        if (!syncContext || syncContext.controller.signal.aborted || syncContextCurrent(syncContext)) return
+        syncContext.controller.abort()
+        syncLoadAttempt++
+    }
 
     // tree shape + per-doc sizes for the selective-sync list
     const docIds = $derived(new Set(allDocs.map((d) => d.id)))
@@ -103,6 +123,7 @@
         new Map((usage?.docs ?? []).map((d) => [d.doc, d.sourceBytes])),
     )
     const tabletOnly = (d: { id: string; type: string }) =>
+        usage !== null &&
         (d.type === 'pdf' || d.type === 'epub') &&
         !excluded.has(d.id) &&
         (sourceBytesOf.get(d.id) ?? 0) === 0
@@ -133,81 +154,115 @@
         return p > 0 && p < 1 ? '<1%' : `${Math.round(p)}%`
     }
 
-    async function toggleExcluded(id: string) {
+    async function toggleExcluded(event: MouseEvent, id: string) {
+        // Show the last acknowledged preference, not the browser's default toggle.
+        event.preventDefault()
+        const context = syncContext
+        if (exclusionsBusy || syncLoad !== 'ready' || !context?.scope || !syncContextCurrent(context)) return
         const next = new Set(excluded)
         if (next.has(id)) next.delete(id)
         else next.add(id)
         exclusionsBusy = true
+        exclusionSaveFailed = false
         try {
-            const { apiBase } = await import('$lib/settings')
             const { authHeaders } = await import('$lib/authedAsset')
-            const r = await fetch(`${apiBase()}/api/sync-exclusions`, {
+            const headers = await authHeaders(context.relay)
+            if (!syncContextCurrent(context)) return
+            const r = await fetch(`${context.relay}/api/sync-exclusions`, {
                 method: 'PUT',
-                headers: { ...(await authHeaders()), 'content-type': 'application/json' },
+                headers: { ...headers, 'content-type': 'application/json' },
                 body: JSON.stringify({ docs: [...next] }),
+                signal: AbortSignal.any([context.controller.signal, AbortSignal.timeout(15_000)]),
             })
-            if (r.ok) excluded = next
+            const receipt = r.ok ? (await r.json()) as { ok?: unknown } | null : null
+            if (receipt?.ok !== true) throw new Error('Save failed')
+            if (syncContextCurrent(context)) excluded = next
+        } catch {
+            if (syncContextCurrent(context)) exclusionSaveFailed = true
         } finally {
-            exclusionsBusy = false
+            if (syncContextCurrent(context)) exclusionsBusy = false
+            else refreshSyncScope()
         }
     }
     const gb = (n: number) =>
         n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`
 
-    onMount(() => {
-        if (connection().mode !== 'cloud') return
-        void (async () => {
-            try {
-                const { apiBase } = await import('$lib/settings')
-                const { authHeaders } = await import('$lib/authedAsset')
-                const h = await authHeaders()
-                const [u, d, f, x] = await Promise.all([
-                    fetch(`${apiBase()}/api/usage/breakdown`, { headers: h }),
-                    fetch(`${apiBase()}/api/documents`, { headers: h }),
-                    fetch(`${apiBase()}/api/telemetry/failures`, { headers: h }),
-                    fetch(`${apiBase()}/api/sync-exclusions`, { headers: h }),
-                ])
-                if (u.ok) usage = (await u.json()) as typeof usage
-                if (d.ok) {
-                    const body = (await d.json()) as {
-                        documents: { id: string; name: string; type: string; parent?: string }[]
-                    }
-                    docNames = Object.fromEntries(body.documents.map((x2) => [x2.id, x2.name]))
-                    allDocs = body.documents
-                }
-                if (x.ok) {
-                    const body = (await x.json()) as {
-                        docs: string[]
-                        info?: { id: string; name: string | null; type: string | null; parent: string | null }[]
-                    }
-                    excluded = new Set(body.docs)
-                    // Excluded docs are dropped from the cloud list, so merge
-                    // their remembered info back in to keep a re-tickable row
-                    // (else they can never be re-included from the web).
-                    const have = new Set(allDocs.map((d2) => d2.id))
-                    for (const e of body.info ?? []) {
-                        if (have.has(e.id)) continue
-                        allDocs = [
-                            ...allDocs,
-                            {
-                                id: e.id,
-                                name: e.name ?? '(excluded)',
-                                type: e.type ?? 'notebook',
-                                parent: e.parent ?? '',
-                            },
-                        ]
-                        if (!(e.id in docNames)) docNames[e.id] = e.name ?? '(excluded)'
-                    }
-                }
-                if (f.ok) {
-                    const body = (await f.json()) as { reports: typeof reports }
-                    reports = body.reports ?? []
-                }
-            } catch {
-                /* section is best-effort */
-            }
-        })()
+    $effect(() => {
+        if (!userLabel) return
+        syncLoadAttempt
+        const controller = new AbortController()
+        const context = { relay: apiBase(), scope: libraryCacheScope(), controller }
+        syncContext = context
+        watchRelayChange(refreshSyncScope, controller.signal)
+        window.addEventListener('storage', refreshSyncScope, { signal: controller.signal })
+        void loadSyncSettings(context)
+        return () => {
+            controller.abort()
+            syncContext = undefined
+        }
     })
+
+    async function loadSyncSettings(context: SyncContext) {
+        syncLoad = 'loading'
+        usage = null
+        reports = []
+        exclusionsBusy = false
+        exclusionSaveFailed = false
+        const { relay, controller: { signal } } = context
+        try {
+            if (!context.scope) throw new Error('No active sync session')
+            const { authHeaders } = await import('$lib/authedAsset')
+            const headers = await authHeaders(relay)
+            if (!syncContextCurrent(context)) return refreshSyncScope()
+            async function request<T>(path: string): Promise<T> {
+                const response = await fetch(relay + path, {
+                    headers,
+                    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+                })
+                if (!response.ok) throw new Error(`Sync settings request failed (${response.status})`)
+                return await response.json() as T
+            }
+
+            // Sizes and device reports are useful even on their own. Neither
+            // should block the notebook/exclusion controls.
+            function optional<T>(path: string, apply: (body: T) => void) {
+                void request<T>(path).then(body => {
+                    if (syncContextCurrent(context)) apply(body)
+                }).catch(() => {})
+            }
+            optional<NonNullable<typeof usage>>('/api/usage/breakdown', body => { usage = body })
+            optional<{ reports: typeof reports }>('/api/telemetry/failures', body => { reports = body.reports ?? [] })
+
+            const [{ documents }, exclusions] = await Promise.all([
+                request<{ documents: typeof allDocs }>('/api/documents'),
+                request<{
+                    docs: string[]
+                    info?: { id: string; name: string | null; type: string | null; parent: string | null }[]
+                }>('/api/sync-exclusions'),
+            ])
+            if (!syncContextCurrent(context)) return refreshSyncScope()
+
+            // Excluded documents disappear from the cloud list, but users
+            // still need their remembered rows to enable sync again.
+            const have = new Set(documents.map(d => d.id))
+            const remembered = (exclusions.info ?? []).filter(d => !have.has(d.id)).map(d => ({
+                id: d.id,
+                name: d.name ?? '(excluded)',
+                type: d.type ?? 'notebook',
+                parent: d.parent ?? '',
+            }))
+            if (!Array.isArray(exclusions.docs) || exclusions.docs.some(id => typeof id !== 'string')) {
+                throw new Error('Invalid sync exclusion list')
+            }
+            const nextExcluded = new Set(exclusions.docs)
+            allDocs = [...documents, ...remembered]
+            excluded = nextExcluded
+            syncLoad = 'ready'
+        } catch {
+            if (syncContextCurrent(context)) syncLoad = 'error'
+            else refreshSyncScope()
+        }
+    }
 
     function save() {
         // empty override = use the hosted default; a URL = self-host
@@ -276,14 +331,13 @@
         </p>
     </section>
 
-    <!-- Gate on the session: signed-out users have no storage/doc tree (would
-         render a permanent "loading…"). -->
+    <!-- Signed-out users have no storage or sync settings. -->
     {#if connection().mode === 'cloud' && userLabel}
         <section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)" data-testid="storage-section">
             <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Storage &amp; sync</h2>
             <!-- Only the sources (PDFs & books) meter: notes & ink have no
                  meaningful cap, so that meter is omitted. -->
-            {#if usage}
+            {#if syncLoad === 'ready' && usage}
                 <div class="mt-3 grid gap-2 text-[13px]" style="color: var(--gray-b)" data-testid="storage-meters">
                     <div class="flex items-baseline gap-3">
                         <span class="w-36 shrink-0">PDFs &amp; books</span>
@@ -328,7 +382,7 @@
                                 checked={!excluded.has(d.id)}
                                 indeterminate={d.type === 'folder' && partiallyExcluded(d.id)}
                                 disabled={exclusionsBusy}
-                                onchange={() => void toggleExcluded(d.id)}
+                                onclick={(event) => void toggleExcluded(event, d.id)}
                                 class="accent-[var(--blue)]"
                                 data-testid={`sync-toggle-${d.id}`}
                             />
@@ -366,12 +420,26 @@
                 class="mt-4 flex max-h-96 flex-col overflow-y-auto text-[13px]"
                 style="color: var(--gray-b)"
             >
-                {#if allDocs.length === 0}
-                    <span style="color: var(--gray-6)">loading…</span>
+                {#if syncLoad === 'loading'}
+                    <span role="status" style="color: var(--gray-6)">Loading notebooks…</span>
+                {:else if syncLoad === 'error'}
+                    <p role="alert" style="color: var(--red)">
+                        Could not load your sync settings. Check your connection and try again.
+                    </p>
+                    <button class="wf-link mt-2 self-start cursor-pointer" onclick={() => syncLoadAttempt++}>
+                        Retry
+                    </button>
+                {:else if allDocs.length === 0}
+                    <span role="status" style="color: var(--gray-6)">No notebooks or folders to manage yet.</span>
                 {:else}
                     {@render syncNode(childrenOf.get('') ?? [], 0)}
                 {/if}
             </div>
+            {#if exclusionSaveFailed}
+                <p role="alert" class="mt-3 text-[13px]" style="color: var(--red)">
+                    Could not confirm the sync change. Try again.
+                </p>
+            {/if}
             {#if reports.length > 0}
                 <p class="mt-5 text-[13px]" style="color: var(--yellow)" data-testid="sync-reports">
                     {reports.length} sync issue{reports.length === 1 ? '' : 's'} reported by your
