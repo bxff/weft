@@ -74,7 +74,7 @@ function renderRestore(report, folder) {
     else if (unsupported.length) messages.textContent =
         `${unsupported.length} checked archive(s) need a separate verified import path. This wizard cannot guide the reset or setup for this backup.`
     else {
-        messages.textContent = 'Every listed archive passed local checks and fits the stock USB importer. You will check the restored documents on the tablet after import.'
+        messages.textContent = 'Every listed archive passed local checks and is within the documented USB import size limit. Import and open each archive on the tablet to verify its contents.'
         get('review-row').hidden = false
         get('restore-folder').textContent = folder
         for (const entry of report.documents) {

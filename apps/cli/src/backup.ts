@@ -3,7 +3,7 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
 import { get, type IncomingMessage } from 'node:http'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { Transform } from 'node:stream'
+import { addAbortSignal, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
 import { openPromise } from 'yauzl'
@@ -204,7 +204,8 @@ function fingerprint(items: StockItem[]): string {
         JSON.stringify([id, kind, fileType, sourcePath, revision, modified, tabletBytes])).sort())
 }
 
-async function verifyArchive(filename: string, document: StockItem): Promise<string> {
+async function verifyArchive(filename: string, document: StockItem, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted()
     const zip = await openPromise(filename, { autoClose: false })
     const entries = new Map<string, number>()
     const metadataName = `${document.id}.metadata`
@@ -213,6 +214,7 @@ async function verifyArchive(filename: string, document: StockItem): Promise<str
     let content: Record<string, unknown> | undefined
     try {
         for await (const entry of zip.eachEntry()) {
+            signal?.throwIfAborted()
             if (entries.has(entry.fileName)) throw Error('Archive contains duplicate entries')
             entries.set(entry.fileName, entry.uncompressedSize)
             const isHeader = entry.fileName === contentName || entry.fileName === metadataName
@@ -220,6 +222,7 @@ async function verifyArchive(filename: string, document: StockItem): Promise<str
             let checksum = 0
             const chunks: Buffer[] = []
             const stream = await zip.openReadStreamPromise(entry)
+            if (signal) addAbortSignal(signal, stream)
             for await (const chunk of stream) {
                 checksum = crc32(chunk, checksum)
                 if (isHeader) chunks.push(chunk)
@@ -263,7 +266,7 @@ async function exportDocument(origin: string, output: string, document: StockIte
         })
         await pipeline(response, checksum, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal })
         if (!response.complete) throw Error('USB response was interrupted')
-        const archiveType = await verifyArchive(temporary, document)
+        const archiveType = await verifyArchive(temporary, document, signal)
         signal?.throwIfAborted()
         const file = await open(temporary, 'r+')
         let measured: number
@@ -457,7 +460,7 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             const hash = createHash('sha256')
             for await (const chunk of createReadStream(filename, { signal })) hash.update(chunk)
             if (hash.digest('hex') !== prior.archiveSha256) throw Error('The saved archive checksum no longer matches')
-            const archiveType = await verifyArchive(filename, document)
+            const archiveType = await verifyArchive(filename, document, signal)
             signal?.throwIfAborted()
             totalArchiveBytes += info.size
             documents.push({ ...prior, archiveType, overUsbImportLimit: info.size > USB_IMPORT_LIMIT })
