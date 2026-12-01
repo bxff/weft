@@ -4,11 +4,13 @@
  * KeyValueStorage; reconcile() syncs with the tablet as a peer, tolerant of any offline duration.
  */
 
-import { RmDocument } from '@weft/rm-format'
-import { applyOps, type ApplyOptions, type ImageMoveOp, type LocalOp } from './apply-ops'
+import { encodePublicationBytes, newPublicationId, type BrowserPublication } from './browser-publication'
+import { RmDocument, type CrdtId } from '@weft/rm-format'
+import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
     applyInkDeltas,
+    compareVersion,
     decodeOp,
     encodeOp,
     isRetainedInkEraseKey,
@@ -19,9 +21,9 @@ import {
     type Op,
     type TombstoneOp,
 } from './ops'
-import { decodeSnapshot, encodeSnapshot } from './snapshot'
+import { decodeSnapshot, encodeSnapshot, encodeSnapshotBatch } from './snapshot'
 import { applyMoveRewrites, auditOverlay, reconcile as reconcilePolicy } from './reconciler'
-import type { KeyValueStorage } from './storage'
+import { sameBytes, type KeyValueStorage, type StoragePair } from './storage'
 import type { OpRecord, PageEvent, Transport } from './transport'
 import {
     EngineFailure,
@@ -31,6 +33,33 @@ import {
     type OverlayShape,
     type ViewPatch,
 } from './types'
+
+function decodePending(bytes: Uint8Array): {
+    ops: LocalOp[]; publication: BrowserPublication | undefined; authority: string | null | undefined
+} {
+    const saved = JSON.parse(new TextDecoder().decode(bytes))
+    const ops = Array.isArray(saved) ? saved : saved?.version === 1 ? saved.ops : null
+    if (!Array.isArray(ops) || !ops.every(op => op && typeof op.type === 'string')) {
+        throw new Error('Invalid pending save queue')
+    }
+    const publication = Array.isArray(saved) ? undefined : saved.publication as BrowserPublication
+    if (publication && (
+        typeof publication.id !== 'string' || typeof publication.payload !== 'string' ||
+        (publication.kind !== 'ops' && publication.kind !== 'snapshot') ||
+        !Number.isSafeInteger(publication.count) || publication.count < 1 || publication.count > ops.length ||
+        !Number.isSafeInteger(publication.baseSeq) || publication.baseSeq < 0
+    )) throw new Error('Invalid prepared save')
+    const authority = Array.isArray(saved) ? undefined : saved.authority as unknown
+    if (authority !== undefined && authority !== null && typeof authority !== 'string') {
+        throw new Error('Invalid pending relay authority')
+    }
+    return { ops, publication, authority: authority === undefined ? publication?.relayEpoch : authority }
+}
+
+function encodePending(ops: LocalOp[], publication?: BrowserPublication, authority?: string | null): Uint8Array {
+    return new TextEncoder().encode(JSON.stringify(publication || authority !== undefined
+        ? { version: 1, ops, publication, authority } : ops))
+}
 
 interface PersistedState {
     baseRevision: string
@@ -43,9 +72,9 @@ interface PersistedState {
     opCursor?: number
     /** Highest snapshot seq applied (triggers re-bootstrap). */
     lastSnapshotSeq?: number
+    relayAuthority?: string | null
     /** Snapshot seq adopted from a relay read, rather than a PUT receipt. */
     observedSnapshotSeq?: number
-    /** Unmatched erases that the native base cannot encode on its own. */
     inkEraseEvidence?: InkEraseEvidence
 }
 
@@ -57,8 +86,8 @@ interface InkEraseEvidence {
     keys: string[]
 }
 
-function validInkEraseEvidence(evidence: InkEraseEvidence | undefined, snapshotSeq: number, opCursor: number) {
-    return evidence && typeof evidence.scope === 'string' && evidence.scope.length > 0 &&
+function validInkEraseEvidence(evidence: InkEraseEvidence | undefined, snapshotSeq: number, opCursor: number): evidence is InkEraseEvidence {
+    return !!evidence && typeof evidence.scope === 'string' && evidence.scope.length > 0 &&
         typeof evidence.authority === 'string' && evidence.authority.length > 0 &&
         Number.isSafeInteger(snapshotSeq) && snapshotSeq >= 0 && evidence.snapshotSeq === snapshotSeq &&
         Number.isSafeInteger(opCursor) && opCursor > 0 && evidence.opCursor === opCursor &&
@@ -70,6 +99,7 @@ export type SyncStatus =
     | { state: 'synced' }
     | { state: 'pending'; ops: number }
     | { state: 'offline'; ops: number }
+    | { state: 'held'; ops: number }
     | { state: 'error'; detail: string }
 
 export interface OfflineSessionOptions extends ApplyOptions {
@@ -119,13 +149,24 @@ export interface OfflineSessionOptions extends ApplyOptions {
     historyAuthor?: string
     /** Current account and relay, when they still own this editor. */
     eraseEvidenceScope?: () => string | null
+    /** Enable only after the relay supports guarded save receipts. */
+    guardedSaves?: boolean
+    /** The visible editor may still have an edit not yet staged in the engine. */
+    canApplyGuardedRepair?: (basis: OverlayShape) => boolean
 }
 
 export class OfflineSession {
     private baseDoc!: RmDocument
     private baseRevision = ''
     private pendingOps: LocalOp[] = []
+    private publication: BrowserPublication | undefined
+    private checkpointRelayAuthority: string | null = null
+    private pendingRelayAuthority: string | null | undefined
+    private confirmedPrefix = 0
+    private readonly parkedRepairs = new Set<string>()
+    private deferredOrphan = false
     private checkpointDirty = false
+    private diskCheckpoint: StoragePair = [null, null]
     private pendingWrites = Promise.resolve()
     private pendingLocallyCommitted = true
     private overlay: OverlayDocument = { shapes: [] }
@@ -134,8 +175,7 @@ export class OfflineSession {
      *  snapshot.seq means re-bootstrap: covers compaction and ops with no
      *  replayable delta (image/layer), whose state lives only in the snapshot. */
     private lastSnapshotSeq = 0
-    // A tombstone whose add has not arrived is absent from the native bytes.
-    // Keep recent evidence between pulls from one live checkpoint and connection.
+    // Carry unmatched erases only within one live checkpoint and connection.
     private recentInkErases = new Set<string>()
     private recentInkConnection: object | undefined
     private recentInkAuthority: string | undefined
@@ -178,11 +218,17 @@ export class OfflineSession {
         await session.adoptOrphanPending()
         // the page may have changed while NO session was watching (tablet
         // moves/erases of our rendered shapes): audit before the view binds
-        if (session.runAudit()) await session.persist()
+        if (session.runAudit(patch => {
+            if ((opts.guardedSaves || session.publication) && patch.type === 'shape-edited') session.emitGuardedRepair(patch)
+            else opts.onPatch(patch)
+        })) await session.persist()
         if (session.bootstrapped || session.pendingOps.length) opts.onPageAvailable?.()
         session.unsubscribe = transport.subscribe((event) => void session.onRemote(event), () => void session.reconcile())
         session.retryTimer = setInterval(
-            () => void session.reconcile(),
+            () => {
+                if (session.opts.guardedSaves && session.cachePrimary) session.deferredOrphan = true
+                void session.reconcile()
+            },
             opts.retryIntervalMs ?? 15_000,
         )
         // first reconcile in the background; local state is usable immediately
@@ -194,22 +240,41 @@ export class OfflineSession {
         return this.key(`pending/${this.opts.authorUuid}`)
     }
 
+    private get tracksRelayAuthority(): boolean {
+        return !!(this.opts.guardedSaves && this.transport.usesRelayIncarnation)
+    }
+
+    private heldForRelayAuthority(): EngineFailure {
+        return new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Native edits stay local until their relay authority can be verified' })
+    }
+
     private async load(): Promise<void> {
-        const [baseBytes, stateRaw] = await this.storage.getPair(this.key('base'), this.key('state'))
+        const [baseBytes, stateRaw] = this.diskCheckpoint = await this.storage.getPair(this.key('base'), this.key('state'))
         // per-author key: two tabs can never clobber each other's unflushed ops
         const pendingRaw = await this.storage.get(this.pendingKey())
         if (pendingRaw) {
-            try {
-                this.pendingOps = JSON.parse(new TextDecoder().decode(pendingRaw)) as LocalOp[]
-            } catch {
-                this.pendingOps = [] // corrupt queue: nothing safe to replay
-            }
+            const saved = decodePending(pendingRaw)
+            this.pendingOps = saved.ops
+            this.publication = saved.publication
+            this.pendingRelayAuthority = saved.authority
         }
         if (baseBytes && stateRaw) {
             // local replica exists: offline-capable immediately
             this.baseDoc = RmDocument.parse(baseBytes)
             const state = JSON.parse(new TextDecoder().decode(stateRaw)) as PersistedState
             this.baseRevision = state.baseRevision
+            this.overlay = state.overlay
+            this.opCursor = state.opCursor ?? 0
+            this.lastSnapshotSeq = state.lastSnapshotSeq ?? 0
+            this.checkpointRelayAuthority = state.relayAuthority ?? null
+            if (state.observedSnapshotSeq === this.lastSnapshotSeq) {
+                this.observedSnapshotSeq = state.observedSnapshotSeq
+            }
+            if (this.opts.eraseEvidenceScope &&
+                validInkEraseEvidence(state.inkEraseEvidence, this.lastSnapshotSeq, this.opCursor) &&
+                this.confirmedEraseCheckpoint(state.inkEraseEvidence.authority)) {
+                this.inkEraseEvidence = state.inkEraseEvidence
+            }
             // LEGACY migration: pending ops used to live in the state blob.
             // Only the cache primary adopts them (a second tab adopting too
             // would double-flush; each applyOps run mints fresh ids, so the
@@ -219,16 +284,6 @@ export class OfflineSession {
                 this.pendingOps.push(...state.pendingOps)
                 await this.persistPending()
                 await this.persist()
-            }
-            this.overlay = state.overlay
-            this.opCursor = state.opCursor ?? 0
-            this.lastSnapshotSeq = state.lastSnapshotSeq ?? 0
-            if (state.observedSnapshotSeq === this.lastSnapshotSeq) {
-                this.observedSnapshotSeq = state.observedSnapshotSeq
-                if (this.opts.eraseEvidenceScope &&
-                    validInkEraseEvidence(state.inkEraseEvidence, this.lastSnapshotSeq, this.opCursor)) {
-                    this.inkEraseEvidence = state.inkEraseEvidence
-                }
             }
             // a persisted replica is already bootstrapped (it has a cursor +
             // base); pull resumes from opCursor.
@@ -245,6 +300,61 @@ export class OfflineSession {
         this.opCursor = 0
     }
 
+    private confirmedEraseCheckpoint(authority: string): boolean {
+        return this.observedSnapshotSeq === this.lastSnapshotSeq ||
+            (!!this.opts.guardedSaves && this.checkpointRelayAuthority === authority)
+    }
+
+    private checkpointEntries(nativeBytes?: Uint8Array) {
+        const base = nativeBytes ?? this.baseDoc.serialize()
+        const state: PersistedState = {
+            baseRevision: this.baseRevision,
+            overlay: this.overlay,
+            opCursor: this.opCursor,
+            lastSnapshotSeq: this.lastSnapshotSeq,
+            ...(!this.opts.guardedSaves && !this.publication && this.observedSnapshotSeq !== undefined
+                ? { observedSnapshotSeq: this.observedSnapshotSeq } : {}),
+            ...(this.inkEraseEvidence ? { inkEraseEvidence: this.inkEraseEvidence } : {}),
+            ...(this.tracksRelayAuthority && { relayAuthority: this.checkpointRelayAuthority }),
+        }
+        const stateBytes = new TextEncoder().encode(JSON.stringify(state))
+        return [[this.key('base'), base], [this.key('state'), stateBytes]] as const
+    }
+
+    /** All guarded cache writes share one exact-predecessor rule. A tab
+     * that lost the race cannot clear its immutable journal or overwrite the
+     * winning replica. Reopen from the winner rather than guessing lineage. */
+    private async commitGuardedCheckpoint(
+        checkpoint: ReturnType<OfflineSession['checkpointEntries']>,
+        mayWrite: () => boolean,
+        queue?: { key: string; bytes: Uint8Array | null },
+    ): Promise<boolean> {
+        if (!this.storage.commitSave) throw new Error('Atomic save storage unavailable')
+        const expected = this.diskCheckpoint
+        if ((expected[0] === null) !== (expected[1] === null) ||
+            ![this.lastSnapshotSeq, this.opCursor].every(value => Number.isSafeInteger(value) && value >= 0)) {
+            throw new Error('Cannot replace incomplete checkpoint')
+        }
+        if (expected[1]) {
+            const previous = JSON.parse(new TextDecoder().decode(expected[1])) as PersistedState
+            const oldSnapshot = previous.lastSnapshotSeq ?? 0
+            const oldCursor = previous.opCursor ?? 0
+            const changedAuthority = this.tracksRelayAuthority && !!this.checkpointRelayAuthority &&
+                previous.relayAuthority !== this.checkpointRelayAuthority
+            if (![oldSnapshot, oldCursor].every(value => Number.isSafeInteger(value) && value >= 0) ||
+                (!changedAuthority && (this.lastSnapshotSeq < oldSnapshot || this.opCursor < oldCursor ||
+                    (this.lastSnapshotSeq === oldSnapshot && this.opCursor === oldCursor &&
+                        (!sameBytes(checkpoint[0][1], expected[0]) || !sameBytes(checkpoint[1][1], expected[1])))))) {
+                throw new Error('Cannot replace checkpoint: relay frontier changed')
+            }
+        }
+        const result = await this.storage.commitSave({ expected, checkpoint, ...(queue ? { queue } : {}), mayWrite })
+        if (result === 'conflict') throw new Error('Another tab saved a newer checkpoint. Reopen this page to retry.')
+        if (result === 'inactive') return false
+        this.diskCheckpoint = [checkpoint[0][1], checkpoint[1][1]]
+        return true
+    }
+
     private async persist(gen = this.generation, nativeBytes?: Uint8Array): Promise<void> {
         // one maintainer per page across tabs (the cache primary); a second
         // writer would interleave a base from one tab with a cursor from
@@ -252,17 +362,10 @@ export class OfflineSession {
         const active = () => gen === this.generation && (!this.disposed || this.drainingWrites) && this.cachePrimary
         if (this.disposed || !active()) return
         this.checkpointDirty = true
-        const base = nativeBytes ?? this.baseDoc.serialize()
-        const state: PersistedState = {
-            baseRevision: this.baseRevision,
-            overlay: this.overlay,
-            opCursor: this.opCursor,
-            lastSnapshotSeq: this.lastSnapshotSeq,
-            ...(this.observedSnapshotSeq !== undefined ? { observedSnapshotSeq: this.observedSnapshotSeq } : {}),
-            ...(this.inkEraseEvidence ? { inkEraseEvidence: this.inkEraseEvidence } : {}),
-        }
-        const stateBytes = new TextEncoder().encode(JSON.stringify(state))
-        const write = this.storage.setPair([this.key('base'), base], [this.key('state'), stateBytes], active)
+        const checkpoint = this.checkpointEntries(nativeBytes)
+        const write = (this.opts.guardedSaves || this.publication)
+            ? this.commitGuardedCheckpoint(checkpoint, active).then(() => {})
+            : this.storage.setPair(...checkpoint, active)
         this.checkpointWrites.add(write)
         try {
             await write
@@ -290,7 +393,7 @@ export class OfflineSession {
         }
         await this.storage.set(
             this.pendingKey(),
-            new TextEncoder().encode(JSON.stringify(this.pendingOps)),
+            encodePending(this.pendingOps, this.publication, this.pendingRelayAuthority),
         )
     }
 
@@ -302,6 +405,7 @@ export class OfflineSession {
     private async adoptOrphanPending(): Promise<void> {
         const transfer = this.storage.setAndDelete?.bind(this.storage)
         if (!this.cachePrimary || !this.opts.adoptOrphanAuthor || !transfer) return
+        this.deferredOrphan = false
         const prefix = this.key('pending/')
         for (const key of await this.storage.keys(prefix)) {
             if (this.disposed) return
@@ -310,15 +414,9 @@ export class OfflineSession {
             await this.opts.adoptOrphanAuthor(author, async () => {
                 const raw = await this.storage.get(key)
                 if (!raw) return
-                let ops: LocalOp[]
-                try {
-                    ops = JSON.parse(new TextDecoder().decode(raw)) as LocalOp[]
-                } catch {
-                    return // preserve unreadable source bytes
-                }
-                if (!Array.isArray(ops) || !ops.every((op) => op && typeof op.type === 'string')) {
-                    return
-                }
+                let saved: ReturnType<typeof decodePending>
+                try { saved = decodePending(raw) } catch { return } // keep unreadable bytes
+                const { ops, publication, authority } = saved
                 while (this.localEdit) await this.localEdit.catch(() => {})
                 await this.writePending(async () => {
                     if (this.disposed) return
@@ -326,10 +424,19 @@ export class OfflineSession {
                         await this.storage.delete(key)
                         return
                     }
+                    // An immutable prefix cannot be inserted behind other edits.
+                    if (this.pendingOps.length && (publication ||
+                        (this.tracksRelayAuthority && authority !== this.pendingRelayAuthority))) {
+                        this.deferredOrphan = true
+                        return
+                    }
                     const combined = [...this.pendingOps, ...ops]
-                    const bytes = new TextEncoder().encode(JSON.stringify(combined))
-                    await transfer(this.pendingKey(), bytes, key)
+                    const adopted = publication ?? this.publication
+                    const combinedAuthority = this.pendingOps.length ? this.pendingRelayAuthority : authority
+                    await transfer(this.pendingKey(), encodePending(combined, adopted, combinedAuthority), key)
+                    this.pendingRelayAuthority = combinedAuthority
                     this.pendingOps = combined
+                    this.publication = adopted
                     this.pendingVersion++
                 })
             })
@@ -372,7 +479,7 @@ export class OfflineSession {
      */
     private pendingVersion = 0
     private overlayVersion = 0
-    private viewCache: { key: string; doc: RmDocument; overlay: OverlayDocument } | null = null
+    private viewCache: { key: string; doc: RmDocument; overlay: OverlayDocument; mintedText?: Map<string, CrdtId> } | null = null
     /** Working copy for the pending slow path: base+overlay identity it was
      *  built from, plus the exact pending ops already applied to it. */
     private viewIncr: {
@@ -381,6 +488,7 @@ export class OfflineSession {
         base: RmDocument
         overlayVersion: number
         applied: LocalOp[]
+        mintedText: Map<string, CrdtId>
         imageMoves: Map<ImageMoveOp, ItemRef> | undefined
     } | null = null
 
@@ -390,7 +498,26 @@ export class OfflineSession {
         return `${this.baseRevision}|${this.pendingVersion}|${this.overlayVersion}`
     }
 
-    private buildView(): { doc: RmDocument; overlay: OverlayDocument } {
+    private buildView(): { doc: RmDocument; overlay: OverlayDocument; mintedText?: Map<string, CrdtId> } {
+        try {
+            return this.buildPendingView()
+        } catch (error) {
+            if (!(error instanceof NativeTextReferenceConflict)) throw error
+            // Pending replay can fail after changing its private working copy.
+            // Never paint that partial result or remove the durable queue.
+            this.viewIncr = null
+            this.viewCache = {
+                key: this.viewKey, doc: this.baseDoc, overlay: structuredClone(this.overlay),
+            }
+            return this.viewCache
+        }
+    }
+
+    private buildPendingView(): { doc: RmDocument; overlay: OverlayDocument; mintedText?: Map<string, CrdtId> } {
+        const pending = this.confirmedPrefix
+            ? this.pendingOps.slice(this.confirmedPrefix).map(op => this.publication?.textRefs
+                ? acceptedTextEdit(op, this.publication.textRefs) : op)
+            : this.pendingOps
         const key = this.viewKey
         if (this.viewCache && this.viewCache.key === key) return this.viewCache
         // Fast path: with no pending local ops, the view IS the base — return
@@ -402,7 +529,7 @@ export class OfflineSession {
         // which can't be frozen, but freezing the block array stops the main
         // add/remove/replace vector. Safe because base is only ever read or
         // replaced wholesale, never mutated in place.
-        if (this.pendingOps.length === 0) {
+        if (pending.length === 0) {
             if (!Object.isFrozen(this.baseDoc)) {
                 Object.freeze(this.baseDoc.blocks)
                 Object.freeze(this.baseDoc)
@@ -421,30 +548,32 @@ export class OfflineSession {
             incr &&
             incr.base === this.baseDoc &&
             incr.overlayVersion === this.overlayVersion &&
-            incr.applied.length <= this.pendingOps.length &&
-            incr.applied.every((op, i) => op === this.pendingOps[i])
+            incr.applied.length <= pending.length &&
+            incr.applied.every((op, i) => op === pending[i])
         ) {
-            const { imageMoves } = applyOps(incr.doc, incr.overlay, this.pendingOps.slice(incr.applied.length), this.opts)
+            const { imageMoves } = applyOps(incr.doc, incr.overlay, pending.slice(incr.applied.length), this.opts, incr.mintedText)
             if (imageMoves) {
                 incr.imageMoves ??= new Map()
                 for (const [op, ref] of imageMoves) incr.imageMoves.set(op, ref)
             }
-            incr.applied = [...this.pendingOps]
-            this.viewCache = { key, doc: incr.doc, overlay: incr.overlay }
+            incr.applied = [...pending]
+            this.viewCache = { key, doc: incr.doc, overlay: incr.overlay, mintedText: incr.mintedText }
             return this.viewCache
         }
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
-        const { imageMoves } = applyOps(doc, overlay, this.pendingOps, this.opts)
+        const mintedText = new Map<string, CrdtId>()
+        const { imageMoves } = applyOps(doc, overlay, pending, this.opts, mintedText)
         this.viewIncr = {
             doc,
             overlay,
             base: this.baseDoc,
             overlayVersion: this.overlayVersion,
-            applied: [...this.pendingOps],
+            applied: [...pending],
+            mintedText,
             imageMoves,
         }
-        this.viewCache = { key, doc, overlay }
+        this.viewCache = { key, doc, overlay, mintedText }
         return this.viewCache
     }
 
@@ -467,6 +596,12 @@ export class OfflineSession {
         return this.pendingOps.length
     }
 
+    /** Return only this author's committed outbox. Reading does not retry,
+     * clear or interpret the immutable publication. */
+    async readGuardedOutbox(): Promise<Uint8Array | null> {
+        return this.opts.guardedSaves && !this.disposed ? this.storage.get(this.pendingKey()) : null
+    }
+
     /** Reconcile must not publish the in-memory queue until its local write
      *  commits. A failed write leaves the edits for an explicit save retry or
      *  a later apply, both of which persist the entire queue. */
@@ -487,13 +622,124 @@ export class OfflineSession {
 
     private localPublishTimer: ReturnType<typeof setTimeout> | undefined
 
-    /** Apply local edits: durability never waits for the optional relay coalescing window. */
-    async apply(ops: LocalOp[], publishDelayMs = 0): Promise<void> {
-        await this.writePending(async () => {
-            this.pendingOps.push(...ops)
-            this.pendingVersion++
-            await this.commitPendingEdits()
-        })
+    // The controller may hold a captured edit while flushing ink. Keep that
+    // edit addressable if a dependency is acknowledged before it gets queued.
+    private capturedRootText = new Map<string, RootTextEdit>()
+    private capturedRootTextAuthority = new Map<string, string | null>()
+
+    /** Capture before any controller awaits: numeric slots belong to the current edited view. */
+    captureRootTextEdit(edit: RootTextEdit, basis?: RootTextEdit): RootTextEdit {
+        if (!this.opts.guardedSaves || edit.textIntentId) return edit
+        const intent = newPublicationId()
+        let captured: RootTextEdit
+        if (basis?.textIntentId) {
+            const held = this.capturedRootText.get(basis.textIntentId)
+            if (!held) throw new NativeTextReferenceConflict('Rendered native text basis is unavailable')
+            const references = new Map(basis.deleteKeys?.map((key, i) => [key, held.deleteKeys![i]!]))
+            captured = {
+                ...mapRootTextReferences(edit, key => {
+                    const ref = references.get(key)
+                    if (ref === undefined) throw new NativeTextReferenceConflict('Rendered native character is unavailable')
+                    return ref
+                }),
+                textIntentId: intent,
+            }
+        } else {
+            const view = this.buildView()
+            captured = captureTextReferences(view.doc, edit, intent, view.mintedText ?? new Map())
+        }
+        this.capturedRootText.set(captured.textIntentId!, captured)
+        if (this.tracksRelayAuthority) this.capturedRootTextAuthority.set(captured.textIntentId!, basis?.textIntentId
+            ? this.capturedRootTextAuthority.get(basis.textIntentId) ?? null
+            : this.checkpointRelayAuthority)
+        return captured
+    }
+
+    captureRootTextBasis(keys: string[]): RootTextEdit {
+        const source: RootTextEdit = { type: 'edit-root-text', deleteKeys: keys }
+        const captured = this.captureRootTextEdit(source)
+        return captured.textIntentId ? { ...source, textIntentId: captured.textIntentId } : source
+    }
+
+    /** Build dependent text, paragraph and mark writes on an isolated page.
+     * The first write fences the entire semantic basis during later replay,
+     * including a remote head that arrives while the journal is being saved. */
+    planRootText(
+        compose: (doc: RmDocument, add: (edit: RootTextEdit, basis?: RootTextEdit) => void) => void,
+        authorityBasis?: RootTextEdit,
+    ): RootTextEdit[] {
+        if (!this.opts.guardedSaves) throw new Error('Guarded native text planning is unavailable')
+        const view = this.buildView()
+        const doc = RmDocument.parse(view.doc.serialize())
+        const minted = new Map(view.mintedText)
+        const overlay = { shapes: [] }
+        const plan: RootTextEdit[] = []
+        const expectedTextBasis = nativeTextPlanBasis(doc)
+        try {
+            compose(doc, (edit, basis) => {
+                const fenced = !plan.length
+                    ? { ...edit, expectedTextBasis } : edit
+                const captured = basis ? this.captureRootTextEdit(fenced, basis)
+                    : captureTextReferences(doc, fenced, newPublicationId(), minted)
+                this.capturedRootText.set(captured.textIntentId!, captured)
+                if (this.tracksRelayAuthority && !basis) this.capturedRootTextAuthority.set(captured.textIntentId!,
+                    authorityBasis?.textIntentId
+                        ? this.capturedRootTextAuthority.get(authorityBasis.textIntentId) ?? null
+                        : this.checkpointRelayAuthority)
+                plan.push(captured)
+                applyOps(doc, overlay, [captured], this.opts, minted)
+            })
+            return plan
+        } catch (error) {
+            for (const edit of plan) this.releaseCapturedRootText(edit)
+            throw error
+        }
+    }
+
+    releaseCapturedRootText(edit: RootTextEdit): void {
+        if (edit.textIntentId) {
+            this.capturedRootText.delete(edit.textIntentId)
+            this.capturedRootTextAuthority.delete(edit.textIntentId)
+        }
+    }
+
+    /** Apply local edits: instant and durable, tablet not required. */
+    async apply(ops: LocalOp[], beforeEnqueue?: () => void, publishDelayMs = 0): Promise<void> {
+        // Capture the basis the caller edited, not whichever process answers
+        // a later publication or whatever a peer has since pulled.
+        const captured = ops.map(op => op.type === 'edit-root-text' ? this.captureRootTextEdit(op) : op)
+        const authorities = new Set(captured.map(op => op.type === 'edit-root-text' && op.textIntentId
+            ? this.capturedRootTextAuthority.get(op.textIntentId) ?? null : this.checkpointRelayAuthority))
+        const authority = authorities.size === 1 ? authorities.values().next().value! : null
+        try {
+            await this.writePending(async () => {
+                beforeEnqueue?.()
+                let pendingAuthority = this.pendingRelayAuthority
+                if (this.tracksRelayAuthority) {
+                    if (!this.pendingOps.length) pendingAuthority = authority
+                    else if (pendingAuthority !== authority) pendingAuthority = null
+                }
+                const next = captured.map(op => op.type === 'edit-root-text' && op.textIntentId
+                    ? this.capturedRootText.get(op.textIntentId) ?? op : op)
+                if (next.some(op => op.type === 'edit-root-text' && op.expectedTextBasis !== undefined)) {
+                    // A failed write must not leave a partially enqueued rich
+                    // plan in memory for the next commit to enqueue again.
+                    const pending = [...this.pendingOps, ...next]
+                    await this.storage.set(this.pendingKey(), encodePending(pending, this.publication, pendingAuthority))
+                    this.pendingRelayAuthority = pendingAuthority
+                    this.pendingOps = pending
+                    this.pendingLocallyCommitted = true
+                    this.pendingVersion++
+                } else {
+                    this.pendingRelayAuthority = pendingAuthority
+                    this.pendingOps.push(...next)
+                    this.pendingVersion++
+                    await this.commitPendingEdits()
+                }
+            })
+        } finally {
+            for (const op of captured) if (op.type === 'edit-root-text') this.releaseCapturedRootText(op)
+        }
         if (this.disposed) return
         this.status({ state: 'pending', ops: this.pendingOps.length })
         if (this.localPublishTimer) clearTimeout(this.localPublishTimer)
@@ -629,6 +875,30 @@ export class OfflineSession {
             // to record its acknowledgement behind a storage transfer.
             await this.pendingWrites
             if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
+            // A saved request may already have committed. Resolve it before
+            // observing new state and minting more IDs from raw actions.
+            if (this.publication || this.opts.guardedSaves) {
+                if (!this.transport.publishBrowserSave || !this.storage.commitSave) {
+                    throw new Error('Guarded save support unavailable')
+                }
+                if (!this.pendingOps.length && this.deferredOrphan) await this.adoptOrphanPending()
+                if (!this.publication) {
+                    const skipped = await this.pullOps(gen)
+                    await this.pendingWrites
+                    if (skipped && this.pendingOps.length && gen === this.generation && !this.disposed) {
+                        await this.pullOps(gen, true)
+                    }
+                    if (!this.pendingLocallyCommitted) return
+                    await this.preparePublication(gen)
+                }
+                const retry = await this.deliverPublication(gen)
+                if (gen !== this.generation || this.disposed) return
+                this.status(this.pendingOps.length ? { state: 'pending', ops: this.pendingOps.length } : { state: 'synced' })
+                if (retry) this.scheduleQuickRetry()
+                else if (this.pendingOps.length || this.deferredOrphan) void this.reconcile()
+                else this.quickRetryBackoff = 1_000
+                return
+            }
             // pull BEFORE push: caught up to the head first means a snapshot we
             // publish for an incomplete op reflects all foreign state, and the
             // common case (foreign changes, no local pending) is one round-trip.
@@ -649,7 +919,10 @@ export class OfflineSession {
             )
         } catch (e) {
             if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
-            if (e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable') {
+            if (e instanceof EngineFailure && e.error._tag === 'GuardedSaveHeld' && this.pendingOps.length) {
+                this.status({ state: 'held', ops: this.pendingOps.length })
+            } else if (e instanceof EngineFailure &&
+                (e.error._tag === 'DeviceUnreachable' || e.error._tag === 'GuardedSaveHeld')) {
                 this.status({ state: 'offline', ops: this.pendingOps.length })
             } else {
                 this.status({ state: 'error', detail: String(e) })
@@ -677,6 +950,121 @@ export class OfflineSession {
             this.quickRetryTimer = null
             void this.reconcile()
         }, delay)
+    }
+
+    private async preparePublication(gen: number): Promise<void> {
+        // Reading a clean page needs no write capability; only a durable
+        // draft needs a guarded relay before it can leave this browser.
+        if (this.disposed || gen !== this.generation || !this.pendingOps.length || this.publication) return
+        await this.writePending(async () => {
+            if (this.disposed || gen !== this.generation || !this.pendingOps.length || this.publication) return
+            const relayEpoch = this.checkpointRelayAuthority
+            if (this.tracksRelayAuthority && (!relayEpoch || this.pendingRelayAuthority !== relayEpoch)) {
+                throw this.heldForRelayAuthority()
+            }
+            if (this.pendingOps.some(op => op.type === 'edit-root-text' && !op.textIntentId && (
+                op.inserts?.some(insert => insert.afterKey !== null) || op.deleteKeys?.length || op.styles?.length
+            ))) throw new Error('Legacy native text references need recovery before publishing')
+            const doc = RmDocument.parse(this.baseDoc.serialize())
+            const overlay = structuredClone(this.overlay)
+            const mintedText = new Map<string, CrdtId>()
+            const { deltas, complete } = applyOps(doc, overlay, this.pendingOps, this.opts, mintedText)
+            const blobs = deltas.map(encodeOp)
+            const baseSeq = this.lastSnapshotSeq
+            const author = this.opts.historyAuthor ?? this.opts.authorUuid
+            const isOps = complete && blobs.length > 0
+            const publication: BrowserPublication = {
+                id: newPublicationId(), baseSeq, count: this.pendingOps.length,
+                ...(relayEpoch ? { relayEpoch } : {}),
+                kind: isOps ? 'ops' : 'snapshot',
+                ...(mintedText.size ? { textRefs: publicationTextReferences(doc, mintedText) } : {}),
+                payload: isOps ? JSON.stringify({ baseSeq, batch: { ops: blobs.map(encodePublicationBytes), author } })
+                    : encodePublicationBytes(encodeSnapshotBatch({ snapshot: encodeSnapshot(doc.serialize(), overlay), deltas: blobs, author })),
+            }
+            await this.storage.set(this.pendingKey(), encodePending(this.pendingOps, publication, this.pendingRelayAuthority))
+            this.publication = publication
+        })
+    }
+
+    /** true means retry with backoff; only an explicit unaccepted stale
+     * response permits throwing away wire bytes or preparing a new request. */
+    private async deliverPublication(gen: number): Promise<boolean> {
+        const publication = this.publication
+        const active = () => !this.disposed && gen === this.generation && this.publication === publication
+        if (!publication || !active()) return false
+        const receipt = await this.transport.publishBrowserSave!(this.docId, this.pageId, publication)
+        if (!active()) return false
+        if (receipt.kind === 'stale' && this.pendingOps.some(op =>
+            op.type === 'edit-root-text' && !op.textIntentId && (
+                op.inserts?.some(insert => insert.afterKey !== null) ||
+                op.deleteKeys?.length || op.styles?.length
+            )
+        )) {
+            // These intents still contain file-local author indexes. A
+            // replacement can reorder authors; do not write to a wrong anchor.
+            throw new Error('Cannot yet rebase pending native text anchors safely')
+        }
+        if (receipt.kind === 'stale') {
+            // A conflicting reply cannot establish a new basis on its own.
+            // Keep the exact old request until its successor is readable
+            // with a complete tail from the authority that saw the request.
+            await this.pullOps(gen, true, {
+                requireSnapshot: true,
+                ...(publication.relayEpoch !== undefined && { authority: publication.relayEpoch }),
+                verify: (seq, cursor, observed) => {
+                    const sameCheckpointAuthority = publication.relayEpoch === undefined ||
+                        this.checkpointRelayAuthority === observed
+                    if (!Number.isSafeInteger(receipt.currentSeq) || receipt.currentSeq <= publication.baseSeq ||
+                        seq < receipt.currentSeq || (sameCheckpointAuthority &&
+                            (seq < this.lastSnapshotSeq || cursor < this.opCursor))) {
+                        throw new Error('Relay replacement checkpoint is not yet readable')
+                    }
+                },
+            }, false)
+        } else {
+            if (publication.relayEpoch !== undefined && receipt.authority === undefined) {
+                throw this.heldForRelayAuthority()
+            }
+            await this.pullOps(gen, true, {
+                // An exact receipt may survive a relay restart. Scope the
+                // read to the authority that returned it, so an unrelated
+                // replacement cannot satisfy the same numeric cursor.
+                ...(receipt.authority !== undefined && { authority: receipt.authority }),
+                verify: (seq, cursor) => {
+                    const present = receipt.kind === 'ops' ? cursor >= receipt.lastSeq : seq >= receipt.seq
+                    if (!present) throw new Error('Relay save is not yet readable')
+                },
+                complete: () => {
+                    // Hide the optimistic copy only after the authority has
+                    // been folded successfully, before the view is notified.
+                    this.confirmedPrefix = publication.count
+                    this.pendingVersion++
+                },
+            }, false)
+        }
+        await this.writePending(async () => {
+            if (!active()) return
+            const rest = receipt.kind === 'stale' ? this.pendingOps : this.pendingOps.slice(publication.count)
+                .map(op => publication.textRefs ? acceptedTextEdit(op, publication.textRefs) : op)
+            const queue = rest.length ? encodePending(rest, undefined, this.pendingRelayAuthority) : null
+            // Persist the proven replacement basis and retire the request in
+            // the same transaction, including when the request was rejected.
+            if (!await this.commitGuardedCheckpoint(this.checkpointEntries(), active, {
+                key: this.pendingKey(), bytes: queue,
+            })) return
+            this.checkpointDirty = false
+            if (receipt.kind !== 'stale' && publication.textRefs) {
+                for (const [id, edit] of this.capturedRootText) {
+                    this.capturedRootText.set(id, acceptedTextEdit(edit, publication.textRefs) as RootTextEdit)
+                }
+            }
+            this.pendingOps = rest
+            if (!rest.length) this.pendingRelayAuthority = undefined
+            this.publication = undefined
+            this.confirmedPrefix = 0
+            this.pendingVersion++
+        })
+        return receipt.kind === 'stale'
     }
 
     /** Push pending local ops as commutative deltas. opCursor is NOT advanced
@@ -748,132 +1136,272 @@ export class OfflineSession {
         }
     }
 
+    /** A semantic inverse is only valid against the shape that produced its
+     * glyph indices. Park a blocked repair until the next authoritative audit;
+     * never replay stale indices over a newer optimistic local projection. */
+    private emitGuardedRepair(patch: Extract<ViewPatch, { type: 'shape-edited' }>): void {
+        const basis = this.overlay.shapes.find(shape => shape.shapeId === patch.shapeId)
+        const visible = this.currentOverlay.shapes.find(shape => shape.shapeId === patch.shapeId)
+        if (!basis || !visible || compareVersion(basis.version, visible.version) !== 0 ||
+            basis.renderRevision !== visible.renderRevision || basis.state !== visible.state ||
+            this.opts.canApplyGuardedRepair?.(basis) === false) {
+            this.parkedRepairs.add(patch.shapeId)
+            return
+        }
+        this.opts.onPatch(patch)
+        this.parkedRepairs.delete(patch.shapeId)
+    }
+
     /** Stage the snapshot and its operation tail before replacing the current page. */
-    private async pullOps(gen: number): Promise<boolean> {
+    private async pullOps(
+        gen: number,
+        forceTail = false,
+        receiptFold?: {
+            requireSnapshot?: true
+            authority?: string
+            verify: (snapshotSeq: number, cursor: number, authority: string | null | undefined) => void
+            complete?: () => void
+        },
+        persistCheckpoint = true,
+    ): Promise<boolean> {
         const active = () => gen === this.generation && !this.disposed
         const connection = this.transport.pageEventsConnection
         const scopeAtStart = this.opts.eraseEvidenceScope?.()
-        const sinceSnapshot = this.bootstrapped ? this.lastSnapshotSeq : undefined
         let snapshotAuthority: string | undefined
         let snapshotScope: string | undefined
         let tailAuthority: string | undefined
         let tailScope: string | undefined
-        const observeSnapshot = (authority: string | undefined, scope?: string) => {
-            snapshotAuthority = authority
+        let observed: string | null | undefined
+        const expectedAuthority = receiptFold?.authority
+        const trackGuardedAuthority = this.tracksRelayAuthority || expectedAuthority !== undefined
+        const observeSnapshot = (stamp: string | undefined, scope?: string, guardedSave?: boolean) => {
+            snapshotAuthority = stamp
             snapshotScope = scope
+            if (!trackGuardedAuthority) return
+            const authority = guardedSave ? stamp ?? null : null
+            if ((expectedAuthority !== undefined && authority !== expectedAuthority) ||
+                (observed !== undefined && observed !== authority)) throw this.heldForRelayAuthority()
+            observed = authority
         }
-        const observeTail = (authority: string | undefined, scope?: string) => {
-            tailAuthority = authority
+        const observeTail = (stamp: string | undefined, scope?: string) => {
+            tailAuthority = stamp
             tailScope = scope
         }
-        let snap = await this.transport.getSnapshot!(this.docId, this.pageId, sinceSnapshot, observeSnapshot)
+        let sinceSnapshot = this.bootstrapped && !receiptFold?.requireSnapshot ? this.lastSnapshotSeq : undefined
+        const readSnapshot = (since?: number) => this.transport.getSnapshot!(this.docId, this.pageId, since, observeSnapshot)
+        let snap = await readSnapshot(sinceSnapshot)
         if (!active()) return false
-        let resetInkHistory = false
+        const verifyAuthority = () => {
+            if (this.tracksRelayAuthority && (
+                (this.checkpointRelayAuthority && !observed) ||
+                (!receiptFold && this.pendingOps.length &&
+                    (this.pendingRelayAuthority ?? null) !== (observed ?? null))
+            )) throw this.heldForRelayAuthority()
+        }
+        verifyAuthority()
+        const newAuthority = !!observed && this.checkpointRelayAuthority !== observed
+        const reset = newAuthority && this.bootstrapped
+        if (reset) {
+            // Sequence counters are meaningful only in their own incarnation.
+            // After an authoritative restart read all data, never merge the old cached page.
+            sinceSnapshot = undefined
+            snap = await readSnapshot()
+        }
+        if (!active()) return false
+        let resetInkHistory = reset
         if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot) {
             resetInkHistory = true
             snap = null
         }
         // A live socket covers edits accepted after this checkpoint was read.
-        const skipTail = sinceSnapshot === undefined && snap?.complete === true &&
+        const skipTail = !forceTail && sinceSnapshot === undefined && snap?.complete === true &&
             connection !== undefined && connection === this.transport.pageEventsConnection &&
             this.pendingOps.length === 0
         let records: OpRecord[]
         try {
-            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? this.opCursor, snap?.seq ?? this.lastSnapshotSeq, observeTail)
+            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId,
+                snap?.opSeq ?? (reset ? 0 : this.opCursor), snap?.seq ?? (reset ? 0 : this.lastSnapshotSeq),
+                observeTail, expectedAuthority ?? observed ?? undefined)
         } catch (e) {
             if (!active()) return false
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
             resetInkHistory = true
             snapshotAuthority = snapshotScope = tailAuthority = tailScope = undefined
-            snap = await this.transport.getSnapshot!(this.docId, this.pageId, undefined, observeSnapshot)
+            snap = await readSnapshot()
             if (!active()) return false
-            records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0, observeTail)
+            records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0,
+                observeTail, expectedAuthority ?? observed ?? undefined)
         }
         while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
+        verifyAuthority()
 
+        const batch = records.map((r) => decodeOp(r.op))
+        const replacement = snap ? decodeSnapshot(snap.bytes) : null
+        const replacementDoc = replacement ? RmDocument.parse(replacement.rm) : null
+        receiptFold?.verify(snap?.seq ?? (reset || receiptFold.requireSnapshot ? 0 : this.lastSnapshotSeq),
+            records.at(-1)?.seq ?? snap?.opSeq ?? (reset ? 0 : this.opCursor), observed)
+        // A receipt proves remote durability, not successful local folding.
+        // Defer observers and keep a rollback copy until the complete
+        // authoritative state exists. A failed fold leaves the outbox visible.
+        const guardedView = !!(this.opts.guardedSaves || receiptFold)
+        const canonicalGuarded = guardedView && (reset || !!snap || records.length > 0 || this.parkedRepairs.size > 0)
         const liveConnection = connection === this.transport.pageEventsConnection ? connection : undefined
-        const authority = snapshotAuthority === tailAuthority ? snapshotAuthority : undefined
+        const inkAuthority = snapshotAuthority === tailAuthority ? snapshotAuthority : undefined
         const scope = snapshotScope === tailScope && snapshotScope === this.opts.eraseEvidenceScope?.() &&
             (!scopeAtStart || scopeAtStart === snapshotScope) ? snapshotScope : undefined
         const previousEvidence = this.inkEraseEvidence
-        // A reopened editor may pull before its socket connects. Only the
-        // same authenticated relay range can extend the saved evidence.
-        const resumed = !snap && !resetInkHistory && previousEvidence && scope && authority &&
-            previousEvidence.scope === scope && previousEvidence.authority === authority &&
+        const resumed = !snap && !resetInkHistory && previousEvidence && scope && inkAuthority &&
+            previousEvidence.scope === scope && previousEvidence.authority === inkAuthority &&
             previousEvidence.snapshotSeq === this.lastSnapshotSeq && previousEvidence.opCursor === this.opCursor &&
-            this.observedSnapshotSeq === this.lastSnapshotSeq
+            this.confirmedEraseCheckpoint(inkAuthority)
         const scopedCarry = !this.opts.eraseEvidenceScope || (scope !== undefined && (!resetInkHistory || snap !== null))
-        const carryErases = (liveConnection !== undefined && authority !== undefined && scopedCarry) || Boolean(resumed)
-        if (resumed) {
-            this.recentInkErases = new Set(previousEvidence.keys)
-        } else if (this.opts.eraseEvidenceScope || resetInkHistory ||
-            liveConnection !== this.recentInkConnection || authority !== this.recentInkAuthority) {
-            this.recentInkErases.clear()
+        const carryErases = (liveConnection !== undefined && inkAuthority !== undefined && scopedCarry) || Boolean(resumed)
+        const prior = canonicalGuarded ? {
+            baseDoc: this.baseDoc,
+            overlay: this.overlay,
+            opCursor: this.opCursor,
+            lastSnapshotSeq: this.lastSnapshotSeq,
+            overlayVersion: this.overlayVersion,
+            authority: this.checkpointRelayAuthority,
+            recentInkErases: this.recentInkErases,
+            recentInkConnection: this.recentInkConnection,
+            recentInkAuthority: this.recentInkAuthority,
+        } : null
+        const notifications: Array<() => void> = []
+        const notify = (fn: () => void) => {
+            if (guardedView) notifications.push(fn)
+            else fn()
         }
-        this.recentInkConnection = liveConnection
-        this.recentInkAuthority = authority
-        const batch = records.map((r) => decodeOp(r.op))
-        // A replacement paints the final checkpoint and tail together. Keep
-        // follow-up repairs separate, after the source shapes are installed.
-        const publishReplacement = snap ? this.opts.onPatchBatch : undefined
-        const repairs: ViewPatch[] = []
-        const collectReplacement = snap ? (patch: ViewPatch) => {
-            if (patch.type === 'shape-edited') repairs.push(patch)
-            else if (!publishReplacement) this.opts.onPatch(patch)
-        } : undefined
-        const previous = snap && !snap.revert && this.bootstrapped ? this.baseDoc : null
+        const notifyPatch = (patch: ViewPatch) => notify(() => this.opts.onPatch(patch))
+        const notifyBatch = this.opts.onPatchBatch
+            ? (patches: readonly ViewPatch[]) => notify(() => this.opts.onPatchBatch!(patches))
+            : undefined
         let nativeBytes: Uint8Array | undefined
-        if (snap) {
-            const { rm, overlay } = decodeSnapshot(snap.bytes)
-            this.baseDoc = RmDocument.parse(rm)
-            this.recentInkErases.clear()
-            nativeBytes = rm
-            // The explicit revert can rewind versions. Ordinary checkpoints merge
-            // with the existing overlay to retain already-known newer records.
-            this.overlay = snap.revert ? overlay : mergeOverlayDocuments(this.overlay, overlay)
-            this.opCursor = snap.opSeq
-            this.lastSnapshotSeq = snap.seq
-            this.overlayVersion++
-        }
-        const snapshotBase = snap ? this.baseDoc : null
-        // A single-patch subscriber also observes the individual changes since
-        // this checkpoint. Compare ink after the tail has established ownership.
-        const priorInk = snap && !publishReplacement && batch.some(op => op.op === 'add' || op.op === 'tombstone')
-            ? snapshotKnownState(this.baseDoc) : null
-        if (records.length) {
-            this.applyOpBatch(batch, carryErases, collectReplacement)
-            this.opCursor = records[records.length - 1]!.seq
+        let repaired: boolean
+        const repairs: Array<Extract<ViewPatch, { type: 'shape-edited' }>> = []
+        if (prior) this.overlay = structuredClone(prior.overlay)
+        try {
+            if (resumed) {
+                this.recentInkErases = new Set(previousEvidence.keys)
+            } else if (this.opts.eraseEvidenceScope || resetInkHistory || snap ||
+                liveConnection !== this.recentInkConnection || inkAuthority !== this.recentInkAuthority) {
+                this.recentInkErases = new Set()
+            }
+            this.recentInkConnection = liveConnection
+            this.recentInkAuthority = inkAuthority
+            // Follow one canonical guarded projection. Queued upsert objects
+            // can be mutated by native move audit; replaying their mirror move
+            // after a post-audit upsert would translate the same shape twice.
+            const publishReplacement = snap && !canonicalGuarded ? this.opts.onPatchBatch : undefined
+            const auditFolded = !!snap || canonicalGuarded
+            const collectReplacement = auditFolded ? (patch: ViewPatch) => {
+                if (patch.type === 'shape-edited') repairs.push(patch)
+                else if (!publishReplacement && !canonicalGuarded) notifyPatch(patch)
+            } : undefined
+            const previous = auditFolded && !snap?.revert && !reset && this.bootstrapped ? this.baseDoc : null
+            if (reset) {
+                this.baseDoc = RmDocument.empty(this.opts.authorUuid)
+                this.overlay = { shapes: [] }
+                this.opCursor = this.lastSnapshotSeq = 0
+                this.overlayVersion++
+            }
+            if (trackGuardedAuthority) this.checkpointRelayAuthority = observed ?? null
+            if (snap && replacement && replacementDoc) {
+                const { rm, overlay } = replacement
+                this.baseDoc = replacementDoc
+                nativeBytes = rm
+                // The explicit revert can rewind versions. Ordinary checkpoints merge
+                // with the existing overlay to retain already-known newer records.
+                this.overlay = snap.revert ? overlay : mergeOverlayDocuments(this.overlay, overlay)
+                this.opCursor = snap.opSeq
+                this.lastSnapshotSeq = snap.seq
+                this.overlayVersion++
+            }
+            const snapshotBase = snap ? this.baseDoc : null
+            // A single-patch subscriber also observes the individual changes since
+            // this checkpoint. Compare ink after the tail has established ownership.
+            const priorInk = snap && !publishReplacement && !canonicalGuarded &&
+                batch.some(op => op.op === 'add' || op.op === 'tombstone')
+                ? snapshotKnownState(this.baseDoc) : null
+            if (records.length) {
+                this.applyOpBatch(batch, carryErases, collectReplacement, notifyPatch, notifyBatch)
+                this.opCursor = records[records.length - 1]!.seq
+            }
+            const replayedInk = snapshotBase && snapshotBase !== this.baseDoc
+            repaired = auditFolded ? this.runAudit(collectReplacement, {
+                previous: replayedInk ? snapshotBase : previous,
+                beforeSnapshot: replayedInk ? previous : null,
+            }) : false
+            if (priorInk) {
+                const diff = diffPage(priorInk, this.baseDoc, this.overlay)
+                if (diff.foreignAdds.length) notifyPatch({ type: 'ink-added', items: diff.foreignAdds })
+                if (diff.foreignDeletes.length) notifyPatch({ type: 'ink-removed', items: diff.foreignDeletes })
+            }
+            if (snap || canonicalGuarded) {
+                const patch = { type: 'document-replaced' } as const
+                if (notifyBatch) notifyBatch([patch])
+                else notifyPatch(patch)
+            }
+            if (!guardedView) for (const repair of repairs) notifyPatch(repair)
+        } catch (error) {
+            if (prior) {
+                this.baseDoc = prior.baseDoc
+                this.overlay = prior.overlay
+                this.opCursor = prior.opCursor
+                this.lastSnapshotSeq = prior.lastSnapshotSeq
+                this.overlayVersion = prior.overlayVersion
+                this.checkpointRelayAuthority = prior.authority
+                this.recentInkErases = prior.recentInkErases
+                this.recentInkConnection = prior.recentInkConnection
+                this.recentInkAuthority = prior.recentInkAuthority
+            }
+            throw error
         }
         if (snap || this.lastSnapshotSeq === 0) this.observedSnapshotSeq = this.lastSnapshotSeq
-        this.inkEraseEvidence = scope && authority && this.recentInkErases.size && this.observedSnapshotSeq === this.lastSnapshotSeq
-            ? { scope, authority, snapshotSeq: this.lastSnapshotSeq, opCursor: this.opCursor, keys: [...this.recentInkErases] }
+        this.inkEraseEvidence = scope && inkAuthority && this.recentInkErases.size && this.confirmedEraseCheckpoint(inkAuthority)
+            ? { scope, authority: inkAuthority, snapshotSeq: this.lastSnapshotSeq, opCursor: this.opCursor, keys: [...this.recentInkErases] }
             : undefined
-        const replayedInk = snapshotBase && snapshotBase !== this.baseDoc
-        const repaired = snap ? this.runAudit(collectReplacement, {
-            previous: replayedInk ? snapshotBase : previous,
-            beforeSnapshot: replayedInk ? previous : null,
-        }) : false
-        if (priorInk) {
-            const diff = diffPage(priorInk, this.baseDoc, this.overlay)
-            if (diff.foreignAdds.length) this.opts.onPatch({ type: 'ink-added', items: diff.foreignAdds })
-            if (diff.foreignDeletes.length) this.opts.onPatch({ type: 'ink-removed', items: diff.foreignDeletes })
+        receiptFold?.complete?.()
+        let repaintNeeded = false
+        const observeConfirmed = (callback: () => void) => {
+            try {
+                callback()
+            } catch {
+                // A paint failure cannot unwind an accepted publication or
+                // stop its exact checkpoint and journal retirement. Exceptions
+                // from view code can embed note text; don't report their detail.
+                this.reportFailure('codec', 'ViewPatch', 'Guarded view observer failed')
+                repaintNeeded = true
+            }
         }
-        if (snap) {
-            const patch = { type: 'document-replaced' } as const
-            if (publishReplacement) publishReplacement([patch])
-            else this.opts.onPatch(patch)
-            for (const repair of repairs) this.opts.onPatch(repair)
+        for (const callback of notifications) observeConfirmed(callback)
+        if (canonicalGuarded) {
+            // A superseding projection or native edit can eliminate the old
+            // repair. The final audit, not this in-memory set, is authoritative.
+            const repairIds = new Set(repairs.map(repair => repair.shapeId))
+            for (const id of this.parkedRepairs) if (!repairIds.has(id)) this.parkedRepairs.delete(id)
+            for (const repair of repairs) observeConfirmed(() => this.emitGuardedRepair(repair))
         }
         const first = !this.bootstrapped
-        if (first || snap || records.length || this.checkpointDirty || (previousEvidence && !this.inkEraseEvidence)) {
+        const clearedEvidence = !this.opts.guardedSaves && previousEvidence && !this.inkEraseEvidence
+        if (persistCheckpoint && (first || newAuthority || snap || records.length || this.checkpointDirty || clearedEvidence)) {
             await this.persist(gen, records.length || repaired ? undefined : nativeBytes)
         }
         if (!active()) return false
         if (first) {
             this.bootstrapped = true
-            this.opts.onPageAvailable?.()
+            if (guardedView) observeConfirmed(() => this.opts.onPageAvailable?.())
+            else this.opts.onPageAvailable?.()
+        }
+        if (repaintNeeded && active()) {
+            // One bounded full reconciliation of the visible page. Never retry
+            // a partial semantic repair or use repaint as an ack requirement.
+            const patch = { type: 'document-replaced' } as const
+            observeConfirmed(() => this.opts.onPatchBatch
+                ? this.opts.onPatchBatch([patch])
+                : this.opts.onPatch(patch))
         }
         return skipTail
     }
@@ -884,20 +1412,26 @@ export class OfflineSession {
      *  actually changed the live overlay — a STALE op (lower version) or our own
      *  echo (equal version) is dropped, so the view never churns or "flips back"
      *  to an older edit. */
-    private applyOpBatch(batch: Op[], carryErases: boolean, capture?: (patch: ViewPatch) => void): void {
+    private applyOpBatch(
+        batch: Op[],
+        carryErases: boolean,
+        capture?: (patch: ViewPatch) => void,
+        notifyPatch = this.opts.onPatch,
+        notifyBatch = this.opts.onPatchBatch,
+    ): void {
         const patches: ViewPatch[] = []
         const publish = () => {
-            if (patches.length) this.opts.onPatchBatch?.(patches.splice(0))
+            if (patches.length) notifyBatch?.(patches.splice(0))
         }
         const emit = capture ?? ((patch: ViewPatch) => {
-            if (this.opts.onPatchBatch && patch.type !== 'shape-edited') {
+            if (notifyBatch && patch.type !== 'shape-edited') {
                 patches.push(patch)
                 return
             }
             // A repair projects a local write using the state at this point in
             // the pull. Apply earlier paints before handing off the repair.
             publish()
-            this.opts.onPatch(patch)
+            notifyPatch(patch)
         })
         const inkOps = batch.filter(
             (o): o is AddItemOp | TombstoneOp => o.op === 'add' || o.op === 'tombstone',

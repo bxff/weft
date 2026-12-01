@@ -3,6 +3,7 @@
  * a relay in hosted mode, or the in-memory fake for tests/demo).
  */
 
+import type { BrowserPublication, BrowserReceipt } from './browser-publication'
 import type { OverlayDocument } from './types'
 
 export interface DocumentInfo {
@@ -66,7 +67,7 @@ export interface OpRecord {
 }
 
 /** Authority and optional account scope of the bearer used for a page read. */
-export type ObservePageAuthority = (authority: string | undefined, scope?: string) => void
+export type ObservePageAuthority = (authority: string | undefined, scope?: string, guardedSave?: boolean) => void
 
 export interface Transport {
     health(): Promise<{ firmware: string; model: string; daemon: string }>
@@ -103,6 +104,7 @@ export interface Transport {
         sinceSeq: number,
         snapshotSeq?: number,
         observeAuthority?: ObservePageAuthority,
+        expectedAuthority?: string,
     ): Promise<OpRecord[]>
     /** Latest whole-page snapshot, or null. `opSeq` is the op-log head folded
      *  into it: reconstruct = these bytes + opsSince(opSeq). `ifSeqGt` makes
@@ -116,6 +118,9 @@ export interface Transport {
         ifSeqGt?: number,
         observeAuthority?: ObservePageAuthority,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
+    /** Send a previously staged publication, with no legacy fallback. */
+    readonly usesRelayIncarnation?: boolean
+    publishBrowserSave?(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt>
     /** Store a whole-page snapshot; returns its seq. */
     putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string): Promise<{ seq: number; merged?: boolean }>
 }
