@@ -307,7 +307,7 @@ export class CloudStore {
                 -- 1 = a revert head-rewrite: pinned at the current head, its bytes
                 -- are a past state superseding intervening ops without deleting
                 -- them. Live and time-travel treat it as authoritative for targets
-                -- at/after its op_seq (newest-snapshot rule), so stateAt(head)==live
+                -- at/after its op_seq, so stateAt(head)==live
                 -- after a revert; targets before op_seq exclude it and raw-replay.
                 -- Also exempts revert markers from SNAPSHOT_KEEP pruning.
                 revert INTEGER NOT NULL DEFAULT 0,
@@ -2891,20 +2891,11 @@ export class CloudStore {
     );
   }
 
-  /** The snapshot best-suited to reconstruct op seq `target`: the newest one
-   *  (by seq) whose folded-in op head (op_seq) is <= target. Null when none
-   *  qualifies (replay from an empty doc).
-   *
-   *  Revert snapshots are NOT skipped — they are authoritative checkpoints for
-   *  any target at/after the op head they pin (op_seq). This is the SAME
-   *  selection rule the live path uses (latestSnapshot = newest by seq, no
-   *  revert filter), so stateAt(head) == reconstructDevicePage(head) even after
-   *  a revert. A revert pins the past state at the current head H; for target
-   *  >= H the revert snapshot is the base and only ops in (H, target] replay,
-   *  reproducing the reverted state (plus any post-revert edits) exactly as the
-   *  device sees them. For target < H the revert (op_seq H) is excluded by the
-   *  op_seq<=target bound, so an older faithful checkpoint + raw replay yields
-   *  the truthful pre-revert state at that past op seq. */
+  /** Choose the latest covered op cursor within the target, breaking ties
+   *  by snapshot sequence (several tablet checkpoints can share a cursor).
+   *  Compaction writes a new row at an older floor. That row cannot replace
+   *  a retained revert checkpoint at a later cursor, since replaying the
+   *  revert marker alone cannot reproduce the restored state. */
   private snapshotForSeq(
     user: string,
     doc: string,
@@ -2917,7 +2908,8 @@ export class CloudStore {
         [string, string, string, number]
       >(
         `SELECT op_seq, path, size, sha256 FROM page_snapshots
-                 WHERE user_id=? AND doc=? AND page=? AND op_seq<=? ORDER BY seq DESC LIMIT 1`,
+                 WHERE user_id=? AND doc=? AND page=? AND op_seq<=?
+                 ORDER BY op_seq DESC, seq DESC LIMIT 1`,
       )
       .get(user, doc, page, target);
     if (!row) return null;
@@ -3028,8 +3020,8 @@ export class CloudStore {
    * Revert the live head to a past op seq `target` WITHOUT losing history.
    *
    * Two coupled writes make the reverted state authoritative for BOTH the live
-   * device path and time-travel, using the ONE snapshot-selection rule
-   * (snapshotForSeq/latestSnapshot both pick the newest snapshot by seq):
+   * device path and time-travel, since both select the new snapshot at the
+   * post-revert head:
    *
    *  1) Append a no-op revert MARKER op, advancing the op head from H to H'.
    *     The marker carries no ink/overlay payload, so reconstruct ignores it —
@@ -3172,7 +3164,7 @@ export class CloudStore {
    * opsSince(op_seq)) is byte-identical before and after this call — the live
    * device path (reconstructDevicePage) and any time-travel target >= H.
    * Proof: the new checkpoint pins op_seq=H and its bytes == stateAt(H), and
-   * snapshotForSeq/latestSnapshot both pick the newest snapshot by seq; for any
+   * both live and historical replay select that head checkpoint; for any
    * target >= H the base becomes this checkpoint and only ops in (H, target]
    * replay — the same result as before, since replaying (0, H] then (H, target]
    * folds into the checkpoint.

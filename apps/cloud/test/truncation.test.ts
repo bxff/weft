@@ -550,6 +550,55 @@ test("POST /clear-history: live bytes identical, storage freed, old points gone,
 });
 
 
+test("POST /clear-history preserves the rewound state at the retained boundary", async () => {
+  const doc = "clear-after-rewind";
+  const page = "page";
+  const endpoint = `${base}/api/documents/${doc}/pages/${page}`;
+  const store = server.store;
+  const add = (id: string) => store.appendOps(USER, doc, page, [encodeOp({
+    op: "upsert-object", id, objType: "note", props: {},
+    transform: { x: 0, y: 0, rotation: 0 }, rendered: [],
+    version: { ts: 1, actor: "browser" },
+  })], "browser").lastSeq;
+  const at = async (seq: number) => {
+    const response = await fetch(endpoint + "/at?seq=" + seq, { headers: h() });
+    expect(response.status).toBe(200);
+    return decodeSnapshot(new Uint8Array(await response.arrayBuffer())).overlay.shapes.map(shape => shape.shapeId);
+  };
+
+  const first = add("kept");
+  const beforeRewind = add("rewound-away");
+  const rewind = await fetch(endpoint + "/revert", {
+    method: "POST", headers: h({ "content-type": "application/json" }),
+    body: JSON.stringify({ toSeq: first }),
+  });
+  expect(rewind.status).toBe(200);
+  const rewindHead = store.latestOpSeq(USER, doc, page);
+  const boundary = add("added-after-rewind");
+  const head = add("latest");
+  expect(await at(boundary)).toEqual(["kept", "added-after-rewind"]);
+
+  // Normal retention writes a checkpoint at an earlier cursor than the
+  // rewind, but the retained rewind must still replace the edits before it.
+  store.compact(USER, doc, page, { keepAll: false, keepRecentOps: head - beforeRewind });
+  expect(store.truncationFloor(USER, doc, page)).toBe(first);
+  const afterRetention = await at(rewindHead);
+  const clear = await fetch(endpoint + "/clear-history", { method: "POST", headers: h() });
+  expect(clear.status).toBe(200);
+  expect(await clear.json()).toMatchObject({ floor: boundary, olderCheckpointsRetained: true });
+  expect({
+    afterRetention,
+    atBoundaryAfterClear: await at(boundary),
+    liveAfterClear: (await (await fetch(endpoint + "/overlay", { headers: h() })).json()).shapes.map(
+      (shape: { shapeId: string }) => shape.shapeId,
+    ),
+  }).toEqual({
+    afterRetention: ["kept"],
+    atBoundaryAfterClear: ["kept", "added-after-rewind"],
+    liveAfterClear: ["kept", "added-after-rewind", "latest"],
+  });
+});
+
 test("POST /clear-history reports retained same-cursor tablet checkpoints without changing them", async () => {
   const DOC = "clear-tablet";
   const PAGE = "clear-tablet";
