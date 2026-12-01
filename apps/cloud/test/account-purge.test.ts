@@ -175,20 +175,23 @@ test("a device-authorized source upload waiting on its body cannot write after t
 const receiptTables = {
   page_op_batch_receipts: "batch_id TEXT NOT NULL, request_hash TEXT NOT NULL, first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL, PRIMARY KEY (user_id, doc, page, batch_id)",
   page_snapshot_receipts: "publication_id TEXT NOT NULL, request_hash TEXT NOT NULL, base_seq INTEGER NOT NULL, seq INTEGER NOT NULL, merged INTEGER NOT NULL, PRIMARY KEY (user_id, doc, page, publication_id)",
+  page_native_branch_receipts: "capture_id TEXT NOT NULL, request_hash TEXT NOT NULL, op_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, merged INTEGER NOT NULL, PRIMARY KEY (user_id, doc, page, capture_id)",
 } as const;
 
-test("purge handles guarded-save migration, including orphan receipts and a peer with colliding IDs", () => {
+test("purge handles durable receipt migrations, including orphan receipts and a peer with colliding IDs", () => {
   const root = mkdtempSync(join(tmpdir(), "weft-account-receipts-"));
   const path = join(root, "relay.db");
   const original = new CloudStore(path);
   const db = new Database(path);
+  const row = (table: string, user: string) =>
+    [user, doc, page, "id", "hash", 1, 1, ...(table === "page_op_batch_receipts" ? [] : [0])];
   try {
     for (const [table, definition] of Object.entries(receiptTables)) {
       db.run(`CREATE TABLE IF NOT EXISTS ${table} (
         user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, ${definition}
       ) WITHOUT ROWID`);
       for (const user of [target, other]) {
-        const values = [user, doc, page, "id", "hash", 1, 1, ...(table === "page_snapshot_receipts" ? [0] : [])];
+        const values = row(table, user);
         db.run(`INSERT INTO ${table} VALUES (${values.map(() => "?").join(",")})`, values);
       }
     }
@@ -201,9 +204,9 @@ test("purge handles guarded-save migration, including orphan receipts and a peer
       expect(db.query(`SELECT user_id FROM ${table}`).all()).toEqual([{ user_id: other }]);
       expect(() => db.run(`UPDATE ${table} SET user_id=? WHERE user_id=?`, [target, other]))
         .toThrow("Account is fenced");
-      expect(() => db.run(`INSERT INTO ${table} SELECT ?,doc,page,${table === "page_snapshot_receipts"
-        ? "publication_id,request_hash,base_seq,seq,merged" : "batch_id,request_hash,first_seq,last_seq"}
-        FROM ${table} WHERE user_id=?`, [target, other])).toThrow("Account is fenced");
+      const values = row(table, target);
+      expect(() => db.run(`INSERT INTO ${table} VALUES (${values.map(() => "?").join(",")})`, values))
+        .toThrow("Account is fenced");
     }
   } finally {
     db.close();

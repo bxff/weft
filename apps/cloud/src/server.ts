@@ -2405,19 +2405,24 @@ export function startCloud(
           if (req.method === "PUT") {
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
-            let proof: { head: string; baseSha256: string } | undefined;
+            const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
+            let proof: { head: string; baseSha256: string; deviceDigest: string } | undefined;
             if (uploadBranch) {
-              if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
+              if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
               const head = /^"(ops:\d+\+\d+)"$/.exec(req.headers.get("if-match") ?? "")?.[1];
               const baseSha256 = req.headers.get("x-weft-native-base-sha256") ?? "";
               if (!head || !/^[0-9a-f]{64}$/.test(baseSha256) ||
                   !/^(ops:\d+\+\d+|[0-9a-f]{64})$/.test(base)) {
                 return json({ error: "Invalid native branch proof" }, 400);
               }
-              proof = { head, baseSha256 };
+              proof = { head, baseSha256, deviceDigest: new Bun.CryptoHasher("sha256").update(branchToken).digest("hex") };
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
+            // A staged upload can spend time reading its body after authentication.
+            if (branchToken && store.userForDeviceToken(branchToken) !== user) {
+              return json({ error: "unauthorized" }, 401);
+            }
             const sharedTablet = auth.via === "device" &&
               (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
             // First upload (nothing to merge) is still a blob. The first
@@ -2426,7 +2431,7 @@ export function startCloud(
             // they were.
             if (store.isOpModePage(user, doc, page) ||
                 (sharedTablet && store.hasLegacyPage(user, doc, page))) {
-              const guard = uploadGuard(user, doc);
+              const guard = proof ? excludedUpload(user, doc) : uploadGuard(user, doc);
               if (guard) return guard;
               const limit = quotaFor(user, "created");
               let result;
@@ -2437,7 +2442,10 @@ export function startCloud(
                   }
                 };
                 result = proof
-                  ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, checkStorage)
+                  ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, () => {
+                      const capacity = atCapacity(user);
+                      if (capacity) throw capacity;
+                    }, checkStorage)
                   : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
@@ -2476,9 +2484,8 @@ export function startCloud(
               // merged: the stored state holds content the tablet's bytes
               // lack (server-side union of concurrent web edits) — the
               // daemon pulls right back so the tablet converges now.
-              if (uploadBranch) {
-                const branchSha256 = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
-                return json({ revision: result.revision, merged: result.merged, branchSha256 });
+              if ("branchSha256" in result) {
+                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256 });
               }
               return json({ revision: result.revision, merged: result.merged });
             }
