@@ -1735,8 +1735,14 @@ export function startCloud(
         if (req.method === "PUT") {
           const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
           if ("error" in body) return body.error;
-          { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
-          store.putAsset(user, doc, page, file, body.bytes);
+          const excluded = excludedUpload(user, doc);
+          if (excluded) return excluded;
+          // Older tablets and browsers can publish fresh names or retry the
+          // same bytes. Only the conditional route can replace existing bytes.
+          const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, null,
+            growth => storageGuard(user, growth, doc));
+          if (saved.kind === "blocked") return saved.response;
+          if (saved.kind === "stale") return json({ error: "asset already exists", reason: "asset-exists" }, 409);
           emit(user, { type: "page.asset.changed", doc, page, file });
           return json({ ok: true });
         }

@@ -372,6 +372,10 @@ or at localhost. Remote plaintext browser sessions still upload photos
 through the original path. If Weft cannot confirm an image save, check the
 notebook before re-adding it. Do not clear browser site data while an image save is unresolved.
 
+Older browsers and tablets can still upload new image filenames and retry
+identical bytes. Replacing an existing filename requires an updated tablet
+daemon that can confirm which image version it is replacing.
+
 ### Optional tablet recovery checkpoints
 
 Normal tablet sync does not write recovery checkpoints. To capture editable
