@@ -417,3 +417,35 @@ of `--dry-run`. The relay applies the whole mapping only if it still matches
 that digest. Neither notebook's native bytes are replaced. If the relay
 connection drops during apply, repeat the command with the same digest for
 confirmation.
+
+#### Append ink from an isolated native page
+
+Use `rmsyncd --publish-native-branch capture.json --cloud-config cloud.json`
+to append new strokes from a separately edited copy of one page. Use the
+existing link configuration for the relay account that owns the page. Keep
+the configuration private.
+
+Save the original `.rm` bytes and the `x-rm-revision` returned by the
+relay's authenticated `GET /api/documents/{doc}/pages/{page}/rm` before
+editing the copy. Put the original and edited files alongside the manifest
+in a separate directory outside the live notebook store. Use real copies
+and simple filenames. Each file can be up to 32 MiB. If the live store is
+at a custom location, pass it with `--xochitl-dir` so the command can
+exclude it.
+
+The manifest uses these fields.
+
+| Field | Value |
+| --- | --- |
+| `doc`, `page` | The target notebook and page IDs. |
+| `baseRevision` | The exact revision recorded with the original file. |
+| `head` | The relay's current page revision, read before publication. It must be an `ops:…+…` revision. |
+| `baseFile`, `branchFile` | The two filenames beside the manifest. |
+| `baseSha256`, `branchSha256` | Lowercase SHA-256 digests of the two files. |
+
+Edits to existing strokes, layers, text, or images require a different
+workflow. The relay refuses an unsupported capture and a changed head.
+The command prints the accepted revision and capture digest on success.
+If the connection drops, keep both files and inspect the relay page before
+trying again. This command leaves the capture files and live notebook store
+unchanged.
