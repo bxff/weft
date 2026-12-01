@@ -8,6 +8,7 @@
 import {
   BelowFloorError,
   CheckpointUnavailableError,
+  SharedTabletBaseUnavailable,
   CloudStore,
   type StorageClass,
   type StoredFailureReport,
@@ -2232,7 +2233,13 @@ export function startCloud(
             const client = req.headers.get("x-client-id") ?? "unknown";
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
-            if (store.isOpModePage(user, doc, page)) {
+            const sharedTablet = auth.via === "device" && store.hasMultipleDeviceClients(user);
+            // First upload (nothing to merge) is still a blob. The first
+            // shared, changed write pins that exact common base before it
+            // can be replaced. Single-tablet and opaque client paths stay as
+            // they were.
+            if (store.isOpModePage(user, doc, page) ||
+                (sharedTablet && store.hasLegacyPage(user, doc, page))) {
               const guard = uploadGuard(user, doc);
               if (guard) return guard;
               const limit = quotaFor(user, "created");
@@ -2242,9 +2249,14 @@ export function startCloud(
                   if (limit > 0 && after > before && after > limit) {
                     throw quotaError(user, "created", before);
                   }
-                });
+                }, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
+                if (error instanceof SharedTabletBaseUnavailable) {
+                  // Older daemons treated 409 as permission to overwrite
+                  // from the relay. Keep the local edit for reconciliation.
+                  return json({ error: "Shared tablet edit needs its original revision", reason: "missing-tablet-base" }, 422);
+                }
                 throw error;
               }
               if (result.changed) {

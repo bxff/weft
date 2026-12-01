@@ -328,6 +328,30 @@ function liveLineKeys(rm: Uint8Array): Set<string> {
     )
 }
 
+/** A tablet may still carry a live stroke it observed before a sibling
+ * removed it. Native undo can leave no dead block at the relay's head, so
+ * diffing directly against that head would misread the old stroke as new.
+ * Carry the deletion forward as a tombstone, keeping any anchors that point
+ * at it. A stroke not live in the exact base is never changed here. */
+export function preserveSharedInkDeletes(
+    baseRm: Uint8Array, headRm: Uint8Array, deviceRm: Uint8Array,
+): Uint8Array {
+    const observed = liveLineKeys(baseRm)
+    const current = liveLineKeys(headRm)
+    for (const key of current) observed.delete(key)
+    if (!observed.size) return deviceRm
+    const device = RmDocument.parse(deviceRm)
+    let changed = false
+    for (const [key, state] of lineItems(device)) {
+        if (state.dead || !observed.has(key.toLowerCase())) continue
+        state.block.deletedLength = 1
+        state.block.line = null
+        state.block.extraValueData = new Uint8Array()
+        changed = true
+    }
+    return changed ? device.serialize() : deviceRm
+}
+
 /**
  * Does `cloudRm` hold content that `pusherRm` lacks? Backs the `merged` flag:
  * a pusher whose file misses any of the stored state must pull it back or its
