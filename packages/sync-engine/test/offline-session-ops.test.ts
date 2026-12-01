@@ -299,6 +299,13 @@ describe('OfflineSession op-mode', () => {
         const { lastSeq } = await daemon.appendOps(DOC, PAGE, deltas.map(encodeOp), AUTHOR_B)
 
         const put = daemon.putSnapshot.bind(daemon)
+        const observed: string[] = []
+        const get = daemon.getSnapshot.bind(daemon)
+        daemon.getSnapshot = async (...args) => {
+            const snapshot = await get(...args)
+            if (snapshot) observed.push(`ops:${snapshot.opSeq}+${snapshot.seq}`)
+            return snapshot
+        }
         const submitted: Array<{ baseRevision?: string; latestOp?: number }> = []
         daemon.putSnapshot = async (doc: string, page: string, bytes: Uint8Array, baseRevision?: string) => {
             const ops = await daemon.opsSince(doc, page, 0)
@@ -316,7 +323,8 @@ describe('OfflineSession op-mode', () => {
             await session.apply([{ type: 'create-layer', label: 'Second' }])
             await settle(session)
             expect(submitted).toHaveLength(2)
-            expect(submitted[1]!.baseRevision).toBeUndefined()
+            expect(submitted[1]!.baseRevision).toBe(`ops:${submitted[0]!.latestOp}+2`)
+            expect(observed).toContain(submitted[1]!.baseRevision)
         } finally {
             session.dispose()
         }
@@ -335,6 +343,7 @@ describe('OfflineSession op-mode', () => {
             overlay, baseRevision: '', opCursor: 0, lastSnapshotSeq: seq,
             ...(observed ? { observedSnapshotSeq: seq } : {}),
         }
+        daemon.getSnapshot = async () => null
         await storage.setPair([`${key}/base`, bytes], [`${key}/state`, new TextEncoder().encode(JSON.stringify(state))])
         const put = daemon.putSnapshot.bind(daemon)
         const submitted: (string | undefined)[] = []

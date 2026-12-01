@@ -175,3 +175,44 @@ test('real @clerk/clerk-js lazy-loads from the key and degrades when Clerk is do
         page.getByRole('button', { name: /Sign in with Google/ }),
     ).toBeVisible({ timeout: 20_000 })
 })
+
+test('hosted account deletion binds the typed confirmation to the selected account', async ({ page }) => {
+    await enterClerkCloudMode(page, { mock: true })
+    await page.goto('/settings')
+    await page.getByRole('button', { name: /Sign in with Google/ }).click()
+    await expect(page.getByText('Signed in as clerk@example.com')).toBeVisible()
+    const open = page.getByRole('button', { name: 'Delete account…', exact: true })
+    await expect(open).toHaveCount(0)
+
+    await page.route(relay.origin + '/api/health', async route => route.fulfill({
+        json: { authMode: 'clerk', accountExport: false, accountDeletion: true },
+    }))
+    let deletes = 0
+    await page.route(relay.origin + '/api/account', async route => {
+        if (route.request().method() === 'OPTIONS') return route.continue()
+        expect(route.request().method()).toBe('DELETE')
+        expect(route.request().headers().authorization).toMatch(/^Bearer fixture\./)
+        expect(route.request().postDataJSON()).toEqual({ confirm: 'DELETE' })
+        deletes++
+        return route.fulfill({ status: 202, json: { status: 'pending' } })
+    })
+    await page.reload()
+    await open.click()
+    const confirm = page.getByRole('button', { name: 'Delete account', exact: true })
+    await expect(confirm).toBeDisabled()
+    await page.getByLabel('Type DELETE to confirm').fill('DELETE')
+    await page.evaluate(() => {
+        const fixture = (window as unknown as { __WEFT_CLERK_MOCK__: object }).__WEFT_CLERK_MOCK__
+        Object.defineProperty(fixture, 'user', { get: () => ({ id: 'different-user' }) })
+    })
+    await confirm.click()
+    await expect(page.getByRole('status').filter({ hasText: 'account or server changed' })).toBeVisible()
+    expect(deletes).toBe(0)
+
+    await page.reload()
+    await open.click()
+    await page.getByLabel('Type DELETE to confirm').fill('DELETE')
+    await confirm.click()
+    await expect(page.getByRole('status').filter({ hasText: 'Deletion is in progress' })).toBeVisible()
+    expect(deletes).toBe(1)
+})

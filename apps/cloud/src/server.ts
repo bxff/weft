@@ -21,17 +21,19 @@ import {
 } from "./store";
 import {
   authenticate,
+  isRecentClerkSession,
   selfHostEnabled,
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
 import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
+import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
-import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
+import { RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict } from "@weft/rm-format";
 import { createReadStream, openSync, readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { createBrotliCompress, createGzip, constants as zlib } from "node:zlib";
@@ -220,17 +222,26 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
   return new Response(null, { status: 406, headers });
 }
 
+function rootTextRefusalReason(error: unknown) {
+  if (error instanceof RootTextWireConflict) return "unsupported-native-text-value";
+  if (error instanceof RootTextIdentityConflict) return "unresolved-text-identity";
+  if (error instanceof RootTextAuthorConflict) return "unresolved-text-author";
+}
+
 export function startCloud(
   opts: {
     port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
     /** Constructor-only public key for a signed synthetic Clerk session. */
     testClerkJwtKey?: string;
+    testAccountDeletionRetryMs?: number;
     testBillingProvider?: BillingProvider;
     experimentalNativeBranch?: boolean;
+    nativeTextConvergence?: boolean;
   } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
   const experimentalNativeBranch = opts.experimentalNativeBranch ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_BRANCH === "1");
+  const nativeTextConvergence = opts.nativeTextConvergence ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_TEXT_CONVERGENCE === "1");
   // Keep the same live relay authority as specialized placements. A restored
   // database can reuse an old snapshot number, but never this process nonce.
   const snapshotAuthority = opts.guardedSaveEpoch || crypto.randomUUID();
@@ -254,8 +265,11 @@ export function startCloud(
   // Standard browser downloads cannot attach an Authorization header.
   const accountExports = new Map<string, { userId: string; expires: number }>();
   const exportHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
+  const deletionConfig = accountDeletionConfig(process.env);
+  let deletion: ReturnType<typeof startAccountDeletion> | null = null;
+  let stopping = false;
   const dbPath = opts.db ?? ":memory:";
-  const store = new CloudStore(dbPath);
+  const store = new CloudStore(dbPath, { nativeTextConvergence });
   store.guardDeletionLedgerStartup(dbPath, process.env);
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
   // so a leaked token can't live forever.
@@ -566,8 +580,12 @@ export function startCloud(
     const limit = quotaFor(user, "created");
     if (limit > 0 && after > before && after > limit) throw quotaError(user, "created", before);
   };
-  const withCheckpointEraseQuota = <T>(user: string, doc: string, page: string, write: () => T): T | Response =>
-    respondToAdmission(() => store.publishWithCheckpointEraseQuota(user, doc, page, write, checkRetainedCheckpointQuota(user)));
+  const withCheckpointMetadataQuota = <T>(user: string, doc: string, page: string, write: () => T): T | Response =>
+    respondToAdmission(() => store.publishWithCheckpointMetadataQuota(user, doc, page, () => {
+      const result = write();
+      if (nativeTextConvergence && result instanceof Response) throw result;
+      return result;
+    }, checkRetainedCheckpointQuota(user)));
   const overHeader = (req: Request, cap: number) =>
     Number(req.headers.get("content-length") ?? 0) > cap;
 
@@ -656,6 +674,7 @@ export function startCloud(
           model: "cloud",
           authMode,
           accountExport,
+          accountDeletion: !!deletionConfig,
           ...(guardedSaves ? { guardedSaveEpoch: snapshotAuthority } : {}),
         }, 200, { "cache-control": "no-store" });
       }
@@ -789,6 +808,12 @@ export function startCloud(
         return serveStatic(staticDir, path, req);
       }
 
+      const deleteAccount = path === "/api/account" && req.method === "DELETE";
+      const deletionHeaders = { "cache-control": "no-store" };
+      if (deleteAccount && (!deletionConfig || req.headers.get("origin") !== deletionConfig.origin)) {
+        return json({ error: "not found" }, 404, deletionHeaders);
+      }
+
       const billingStatus = path === "/api/account/billing/status";
       const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
       if (billingPath && (!billingPreview || req.headers.get("origin") !== billingPreview.origin)) {
@@ -853,6 +878,9 @@ export function startCloud(
       }
       if (!auth) return json({ error: "unauthorized" }, 401);
       const user = auth.userId;
+      if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
+        return json({ error: "account-closed" }, 410, deletionHeaders);
+      }
       // Tablet SYNC-LOOP heartbeat (per device — one live tablet must not
       // mask a dead sibling). Touched on EVERY device-authed request, not
       // just the 15s exclusions tick: during a big initial push the loop is
@@ -880,6 +908,44 @@ export function startCloud(
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (deleteAccount) {
+        if (!deletionConfig || !deletion || auth.via !== "clerk" ||
+            auth.clerkIssuer !== deletionConfig.issuer || auth.clerkAuthorizedParty !== deletionConfig.origin) {
+          return json({ error: "not found" }, 404, deletionHeaders);
+        }
+        const body = await readJson(req, 128);
+        if ("error" in body) return body.error;
+        let confirmation: unknown;
+        try { confirmation = (JSON.parse(body.text) as { confirm?: unknown } | null)?.confirm; }
+        catch { return json({ error: "invalid confirmation" }, 400, deletionHeaders); }
+        if (confirmation !== "DELETE") return json({ error: "confirmation-required" }, 400, deletionHeaders);
+        if (!isRecentClerkSession(auth)) return json({ error: "recent-sign-in-required" }, 403, deletionHeaders);
+        req.signal.throwIfAborted();
+        if (!store.isAccountFenced(user)) {
+          try {
+            deletion.stage(user);
+          } catch {
+            // An external commit may have survived an error. Stop the
+            // listener and close the DB before another request can write.
+            console.error("weft-cloud: halted after an uncertain account deletion; restart with the trusted ledger");
+            try { stop(); } finally { store.close(); }
+            return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
+          }
+          closeSockets(user, () => true);
+          syncHeartbeats.delete(user);
+          for (const [ticket, identity] of wsTickets) {
+            if (identity.userId === user) wsTickets.delete(ticket);
+          }
+          for (const [ticket, grant] of accountExports) {
+            if (grant.userId === user) accountExports.delete(ticket);
+          }
+        }
+        const job = store.manualDeletion(user, deletionConfig.providerTag);
+        if (!job) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
+        if (!job.completed) return json({ status: "pending" }, 202, deletionHeaders);
+        return new Response(null, { status: 204, headers: { ...CORS, ...deletionHeaders } });
+      }
 
       if (billingPath && billingPreview) {
         if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== billingPreview.origin ||
@@ -2004,10 +2070,11 @@ export function startCloud(
               );
               if (g) return g;
             }
+            // The experimental ordinary path checks the whole publication below.
             const range = store.appendBrowserOps(user, doc, page, ops, author, () => {
               const guard = storageGuard(user, receiptStorage, doc);
               if (guard) throw guard;
-            });
+            }, guarded || !nativeTextConvergence);
             if (ops.length > 0) {
               // record a change row so the codec-dumb daemon pulls these
               // ops down to the tablet (it GETs /rm = reconstructed).
@@ -2039,7 +2106,8 @@ export function startCloud(
               throw error;
             }
           } else {
-            const result = respondToAdmission(() => store.publishPage(user, doc, page, append));
+            const result = nativeTextConvergence ? withCheckpointMetadataQuota(user, doc, page, append)
+              : respondToAdmission(() => store.publishPage(user, doc, page, append));
             if (result instanceof Response) return result;
             range = result;
           }
@@ -2111,7 +2179,7 @@ export function startCloud(
           }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
-          const saved = withCheckpointEraseQuota(user, doc, page, () =>
+          const saved = withCheckpointMetadataQuota(user, doc, page, () =>
             store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
               expectedAuthority === snapshotAuthority, () => storageGuard(user, body.bytes.length)));
           if (saved instanceof Response || "rejected" in saved) {
@@ -2200,6 +2268,19 @@ export function startCloud(
           return json({ seq, merged }, 200, receiptHeaders);
         }
         if (!isBatch && req.method === "GET") {
+          const textAliasSeq = url.searchParams.get("guarded-text-aliases");
+          if (nativeTextConvergence && guardedSaves && textAliasSeq !== null) {
+            const seq = Number(textAliasSeq);
+            if (!/^\d+$/.test(textAliasSeq) || !Number.isSafeInteger(seq) || seq <= 0) {
+              return json({ error: "Invalid text checkpoint" }, 400);
+            }
+            const aliases = store.guardedTextAliases(user, doc, page, seq);
+            if (!aliases) return json({ error: "Text checkpoint is no longer retained" }, 404);
+            return json({ seq, aliases }, 200, {
+              "cache-control": "private, no-store", "x-weft-snapshot-authority": snapshotAuthority,
+              "x-weft-guarded-save": "1",
+            });
+          }
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
           // a legacy blob page must receive its content, not a 404-empty page.
           store.seedSnapshotFromBlob(user, doc, page);
@@ -2341,7 +2422,7 @@ export function startCloud(
           toSeq?: unknown;
           toSnapshot?: unknown;
         };
-        const result = withCheckpointEraseQuota(user, doc, page, () => {
+        const result = withCheckpointMetadataQuota(user, doc, page, () => {
           store.seedSnapshotFromBlob(user, doc, page);
           // Restore to a stored CHECKPOINT by its snapshot seq. Op seqs cannot
           // address tablet-authored history (every daemon push folds a snapshot
@@ -2506,14 +2587,9 @@ export function startCloud(
                 (sharedTablet && store.hasLegacyPage(user, doc, page))) {
               const guard = proof ? excludedUpload(user, doc) : uploadGuard(user, doc);
               if (guard) return guard;
-              const limit = quotaFor(user, "created");
               let result;
               try {
-                const checkStorage = (before: number, after: number) => {
-                  if (limit > 0 && after > before && after > limit) {
-                    throw quotaError(user, "created", before);
-                  }
-                };
+                const checkStorage = checkRetainedCheckpointQuota(user);
                 result = proof
                   ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, () => {
                       const capacity = atCapacity(user);
@@ -2522,12 +2598,14 @@ export function startCloud(
                   : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
-                if (error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
+                const textRefusal = nativeTextConvergence ? rootTextRefusalReason(error) : undefined;
+                if (textRefusal || error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
                   // Older daemons treat 409 as permission to fetch a different
                   // page. A 422 keeps the tablet edit; the current revision
                   // binds a new daemon's deferred pull to this exact relay head.
                   const currentRevision = store.isOpModePage(user, doc, page)
                     ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
+                  if (textRefusal) return json({ error: textRefusal, reason: textRefusal, currentRevision }, 422);
                   const missing = error instanceof SharedTabletBaseUnavailable;
                   return json({
                     error: missing ? "Shared tablet edit needs its original revision"
@@ -2636,10 +2714,8 @@ export function startCloud(
       if (err instanceof NativeBranchConflict) {
         return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);
       }
-      if (err instanceof RootTextAuthorConflict) {
-        // A legacy tablet treats 409 as permission to fetch a different page.
-        return json({ error: "unresolved-text-author" }, 422);
-      }
+      const textRefusal = rootTextRefusalReason(err);
+      if (textRefusal) return json({ error: textRefusal }, 422);
       if (err instanceof SnapshotImageConflict) {
         return json({ error: "unresolved-image-merge" }, 422);
       }
@@ -2664,6 +2740,10 @@ export function startCloud(
     },
     websocket: {
       open(ws) {
+        if (stopping || store.isAccountFenced(ws.data.userId)) {
+          ws.close(1008, "account closed");
+          return;
+        }
         const set = sockets.get(ws.data.userId) ?? new Set();
         // Per-user connection cap (abuse guard): sockets hold server memory
         // and fanout work, and nothing else bounded how many one account
@@ -2725,15 +2805,16 @@ export function startCloud(
       "weft-cloud: no auth configured. Set WEFT_PASSWORD (self-host) or CLERK_SECRET_KEY (hosted).",
     );
   }
-  return {
-    port,
-    store,
-    stop: () => {
-      if (backupTimer) clearInterval(backupTimer);
-      if (changesPruneTimer) clearInterval(changesPruneTimer);
-      server.stop(true);
-    },
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    deletion?.stop();
+    if (backupTimer) clearInterval(backupTimer);
+    if (changesPruneTimer) clearInterval(changesPruneTimer);
+    server.stop(true);
   };
+  if (deletionConfig) deletion = startAccountDeletion(store, deletionConfig, opts.testAccountDeletionRetryMs);
+  return { port, store, stop };
 }
 
 if (import.meta.main) {

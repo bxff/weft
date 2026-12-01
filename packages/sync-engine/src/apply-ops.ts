@@ -17,6 +17,7 @@ import {
     insertText,
     insertFormatCode,
     deleteText,
+    rootTextCharPositions,
     setParagraphStyle,
     type CrdtId,
     type Point,
@@ -254,9 +255,34 @@ export function publicationTextReferences(doc: RmDocument, minted: ReadonlyMap<s
     return Object.fromEntries([...minted].map(([key, id]) => [key, portableTextId(authors, id)]))
 }
 
-export function acceptedTextEdit(edit: LocalOp, accepted: Readonly<Record<string, string>>): LocalOp {
+export function resolveAcceptedTextIds(
+    doc: RmDocument, aliases: Readonly<Record<string, string>>,
+): (logical: string) => string {
+    const authors = doc.authorTable()
+    const text = doc.rootTextBlock?.text
+    const current = new Map<string, string | null>()
+    for (const entry of text ? rootTextCharPositions(text) : []) {
+        const wire = portableTextId(authors, entry.id)
+        const logical = Object.hasOwn(aliases, wire) ? aliases[wire]! : wire
+        const previous = current.get(logical)
+        current.set(logical, previous !== undefined && previous !== wire ? null : wire)
+    }
+    return logical => {
+        const wire = current.get(logical)
+        if (!wire) throw new NativeTextReferenceConflict('The accepted text ID cannot be verified in the current checkpoint')
+        return wire
+    }
+}
+
+export function acceptedTextEdit(
+    edit: LocalOp, accepted: Readonly<Record<string, string>>, resolve?: (logical: string) => string,
+): LocalOp {
     if (edit.type !== 'edit-root-text' || !edit.textIntentId) return edit
-    return mapRootTextReferences(edit, key => Object.hasOwn(accepted, key) ? accepted[key]! : key)
+    return mapRootTextReferences(edit, key => {
+        if (!Object.hasOwn(accepted, key)) return key
+        const logical = accepted[key]!
+        return resolve ? resolve(logical) : logical
+    })
 }
 
 export interface ApplyOptions {
