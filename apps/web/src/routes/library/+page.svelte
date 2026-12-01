@@ -2,17 +2,16 @@
     import { onMount } from 'svelte'
     import { page } from '$app/state'
     import { replaceState } from '$app/navigation'
-    import { transport, cachedDocuments } from '$lib/transport'
-    import { connection, watchRelayChange } from '$lib/settings'
+    import { transport, cachedDocuments, scopedDocuments } from '$lib/transport'
+    import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import { readCachedDocumentList } from '$lib/library-cache'
-    import { currentUserLabel, signIn, signOut, getAuthToken, ensureClerk, isKnownSignedOut, localPreferenceOwner } from '$lib/auth'
+    import { clerkEnabled, signIn, signOut, ensureClerk, isKnownSignedOut, libraryViewScope, libraryUserLabel } from '$lib/auth'
     import { EngineFailure, type DocumentInfo } from '@weft/sync-engine'
     import AuthImg from '$lib/components/AuthImg.svelte'
     import { clearAssetMisses } from '$lib/authedAsset'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
 
     let docs = $state<DocumentInfo[]>([])
-    let health = $state<{ model: string; firmware: string } | null>(null)
     let error = $state<string | null>(null)
     let unauthorized = $state(false)
     let loaded = $state(false)
@@ -27,23 +26,44 @@
         else url.searchParams.delete('folder')
         replaceState(url, {})
     }
-    let cloud = $state(false)
     let userLabel = $state<string | null>(null)
+    let viewScope = $state<string | null>(null)
+    let checkingAccount = $state(true)
+    let signingOut = $state(false)
+    let leaving = () => {}
+
+    function paintSelectedAccount() {
+        const scope = libraryViewScope()
+        userLabel = libraryUserLabel(scope)
+        if (viewScope !== scope) {
+            viewScope = scope
+            const cached = readCachedDocumentList(scope)
+            docs = cached ?? []
+            loaded = cached !== null
+        }
+    }
 
     async function loadDocuments(source = transport(), refresh = false, signal?: AbortSignal) {
+        const startedScope = libraryViewScope()
         try {
-            const fresh = await cachedDocuments(source, refresh)
-            if (signal?.aborted) return
+            const { scope, docs: fresh } = await scopedDocuments(source, refresh)
+            if (signal?.aborted || signingOut || scope !== libraryViewScope()) return
+            paintSelectedAccount()
             docs = fresh
             unauthorized = false
             error = null
         } catch (failure) {
-            if (signal?.aborted) return
-            unauthorized = failure instanceof EngineFailure && failure.error._tag === 'Unauthorized'
-            if (unauthorized) docs = []
+            if (signal?.aborted || signingOut || (startedScope !== null && startedScope !== libraryViewScope())) return
+            const wasUnauthorized = failure instanceof EngineFailure && failure.error._tag === 'Unauthorized'
+            unauthorized = wasUnauthorized && (isKnownSignedOut() || viewScope === null)
+            if (wasUnauthorized) {
+                docs = []
+                viewScope = null
+                userLabel = null
+            }
             error = String(failure)
         } finally {
-            if (!signal?.aborted) loaded = true
+            if (!signal?.aborted && !signingOut) loaded = true
         }
     }
 
@@ -52,47 +72,39 @@
         const reopen = () => {
             relayWatcher.abort()
             docs = []
+            viewScope = null
             userLabel = null
             location.reload()
         }
+        leaving = () => relayWatcher.abort()
         watchRelayChange(reopen, relayWatcher.signal)
-        let owner = localPreferenceOwner()
         const checkAccount = () => {
             if (relayWatcher.signal.aborted) return
-            const next = localPreferenceOwner()
-            if (owner !== null && next !== owner && (next !== null || isKnownSignedOut())) reopen()
-            else if (next !== null) owner = next
+            const next = libraryViewScope()
+            if (viewScope !== null && next !== viewScope && (next !== null || isKnownSignedOut())) reopen()
+            else paintSelectedAccount()
         }
-        window.addEventListener('storage', checkAccount, { signal: relayWatcher.signal })
-        const source = transport()
-        const initialRead = loadDocuments(source, false, relayWatcher.signal)
-        let stopAccountWatch: void | (() => void)
-        void ensureClerk().then((clerk) => {
-            if (relayWatcher.signal.aborted) return
-            checkAccount()
-            if (!relayWatcher.signal.aborted) stopAccountWatch = clerk?.addListener(checkAccount)
-        }).catch(() => {})
-        // Re-entering the library: forget remembered 404s so thumbnails that
-        // arrived while away get one fresh attempt instead of a blank tile.
+        const provider = clerkPublishableKey()
+        window.addEventListener('storage', () => {
+            if (clerkPublishableKey() !== provider) reopen()
+            else checkAccount()
+        }, { signal: relayWatcher.signal })
         clearAssetMisses()
-        cloud = connection().mode === 'cloud'
-        if (cloud) {
-            void currentUserLabel().then((label) => {
-                if (!relayWatcher.signal.aborted) userLabel = label
+        paintSelectedAccount()
+        const source = transport()
+        void loadDocuments(source, false, relayWatcher.signal)
+        let stopAccountWatch: void | (() => void)
+        if (clerkEnabled()) {
+            void ensureClerk().then((clerk) => {
+                if (relayWatcher.signal.aborted) return
+                // The SDK can confirm the same owner before a fresh token
+                // or library GET finishes. Reuse just that owner's cache now.
+                checkAccount()
+                if (!relayWatcher.signal.aborted) stopAccountWatch = clerk?.addListener(checkAccount)
+            }).catch(() => {}).finally(() => {
+                if (!relayWatcher.signal.aborted) checkingAccount = false
             })
-        }
-        // Paint the selected account's last successful list while refreshing.
-        const cached = readCachedDocumentList()
-        if (cached) {
-            docs = cached
-            loaded = true
-        }
-        void initialRead.then(() => {
-            if (relayWatcher.signal.aborted) return
-            void source.health().then((fresh) => {
-                if (!relayWatcher.signal.aborted) health = fresh
-            }).catch(() => {})
-        })
+        } else checkingAccount = false
         const unsubscribe = source.subscribeDocList(() => {
             // New content may include thumbnails that previously 404'd.
             clearAssetMisses()
@@ -105,6 +117,16 @@
             unsubscribe()
         }
     })
+
+    function leaveAccount() {
+        signingOut = true
+        leaving()
+        docs = []
+        viewScope = null
+        userLabel = null
+        loaded = false
+        void signOut().catch(() => {}).finally(() => location.reload())
+    }
 
     // Folders sit above the documents and sort alphabetically, matching the tablet.
     const folders = $derived(
@@ -401,18 +423,18 @@
 <div
     class="min-h-screen"
     ondragenter={(e) => {
-        if (!cloud || !isFileDrag(e)) return
+        if (!viewScope || !isFileDrag(e)) return
         e.preventDefault()
         fileDragDepth += 1
     }}
     ondragover={(e) => {
-        if (cloud && isFileDrag(e)) e.preventDefault()
+        if (viewScope && isFileDrag(e)) e.preventDefault()
     }}
     ondragleave={(e) => {
-        if (cloud && isFileDrag(e)) fileDragDepth = Math.max(0, fileDragDepth - 1)
+        if (viewScope && isFileDrag(e)) fileDragDepth = Math.max(0, fileDragDepth - 1)
     }}
     ondrop={(e) => {
-        if (!cloud || !isFileDrag(e)) return
+        if (!viewScope || !isFileDrag(e)) return
         e.preventDefault()
         fileDragDepth = 0
         const files = Array.from(e.dataTransfer?.files ?? [])
@@ -433,22 +455,24 @@
                  one row instead of squishing into a column -->
             <nav class="flex shrink-0 items-center gap-3 text-[1rem] sm:gap-4">
                 <span class="hidden text-gray-7 sm:inline">
-                    {#if cloud}{userLabel ?? ''}{:else if health}{health.model || 'tablet'}{:else}offline{/if}
+                    {userLabel ?? (checkingAccount ? 'Checking account…' : '')}
                 </span>
                 <span class="hidden text-gray-6 sm:inline">|</span>
                 <a href="/settings" class="wf-nav">Settings</a>
-                {#if cloud && userLabel}
-                    <button class="wf-nav cursor-pointer" onclick={() => void signOut().then(() => location.reload())}>
+                {#if viewScope && userLabel}
+                    <button class="wf-nav cursor-pointer" onclick={leaveAccount}>
                         Sign out
                     </button>
+                {:else if checkingAccount}
+                    <span class="invisible wf-nav" aria-hidden="true">Sign out</span>
                 {/if}
             </nav>
         </div>
     </header>
 
-    {#if cloud}<StorageBanner />{/if}
+    {#if viewScope}<StorageBanner />{/if}
 
-    {#if importBusy || importErrors.length}
+    {#if viewScope && (importBusy || importErrors.length)}
         <div class="mx-auto max-w-[1280px] px-4 pt-4 text-[13px]">
             {#if importBusy}<p style="color: var(--gray-7)">Importing {importBusy}…</p>{/if}
             {#each importErrors as err (err)}
@@ -459,8 +483,8 @@
 
     <main class="mx-auto max-w-[1280px] px-4 pb-20">
         {#if !loaded}
-            <p class="py-24 text-center text-gray-7">Loading…</p>
-        {:else if unauthorized && cloud}
+            <p class="py-24 text-center text-gray-7" role="status">Loading notebooks…</p>
+        {:else if unauthorized}
             <div class="mx-auto mt-24 max-w-sm border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
                 <p class="text-gray-7">Signed out</p>
                 <h2 class="mt-3 text-2xl font-bold" style="color: var(--gray-f)">Sign in to see your notebooks</h2>
@@ -471,7 +495,7 @@
                 <p class="text-gray-7">Couldn’t load your notebooks.</p>
                 <button onclick={() => void loadDocuments(transport(), true)} class="wf-link mt-5 inline-block cursor-pointer">Retry</button>
             </div>
-        {:else if cloud && docs.length === 0}
+        {:else if viewScope && docs.length === 0}
             <!-- A successful empty list is the setup state. -->
             <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
                 <p class="text-gray-7">No notebooks yet</p>
@@ -482,7 +506,7 @@
                 </p>
                 <a href="/install" class="wf-link mt-5 inline-block">Set up your tablet &rarr;</a>
             </div>
-        {:else}
+        {:else if viewScope}
             <!-- title row -->
             <div class="flex items-baseline justify-between border-b py-8" style="border-color: var(--gray-2)">
                 <div class="flex items-baseline gap-4">
@@ -609,7 +633,7 @@
                         <div class="group">
                         <a
                             href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
-                            draggable={cloud}
+                            draggable={true}
                             ondragstart={(e) => {
                                 dragId = doc.id
                                 e.dataTransfer?.setData('text/plain', doc.id)
@@ -644,19 +668,17 @@
                         </a>
                         <div class="flex items-baseline justify-between">
                             <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
-                            {#if cloud}
-                                <button
-                                    class="wf-move-btn text-[10.5px]"
-                                    style="color: var(--gray-6); background: none; border: none; cursor: pointer; padding: 0"
-                                    data-testid={`move-open-${doc.id}`}
-                                    onclick={(e) => {
-                                        e.preventDefault()
-                                        moveTarget = doc
-                                    }}
-                                >
-                                    move…
-                                </button>
-                            {/if}
+                            <button
+                                class="wf-move-btn text-[10.5px]"
+                                style="color: var(--gray-6); background: none; border: none; cursor: pointer; padding: 0"
+                                data-testid={`move-open-${doc.id}`}
+                                onclick={(e) => {
+                                    e.preventDefault()
+                                    moveTarget = doc
+                                }}
+                            >
+                                move…
+                            </button>
                         </div>
                         </div>
                     {/if}
@@ -665,7 +687,7 @@
         {/if}
     </main>
 
-    {#if moveTarget}
+    {#if viewScope && moveTarget}
         {#snippet moveNode(items: DocumentInfo[], depth: number)}
             {#each items as f (f.id)}
                 <div class="flex items-center gap-1" style={`padding-left: ${depth * 16}px`}>

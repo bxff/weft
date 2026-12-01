@@ -1,0 +1,309 @@
+import { expect, test, type BrowserContext } from '@playwright/test'
+import { spawn } from 'node:child_process'
+import { readFileSync, readdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+
+test.use({ serviceWorkers: 'block', trace: 'off', screenshot: 'off' })
+
+const DOC = 'b1240000-0000-1000-a124-000000000000'
+const PAGE = 'b1230000-0000-1000-a123-000000000000'
+const THUMB = `/api/documents/${DOC}/pages/${PAGE}/thumbnail`
+const PROVIDER = 'pk_test_fixture'
+const PAINT_TIMEOUT = 6_000
+
+/** Serve the real built SPA and real relay; only issuing the fake provider's
+ * browser auth state and signing keys is synthetic. */
+async function relay(mode: 'clerk' | 'password') {
+    const root = join(import.meta.dirname, '..')
+    const child = spawn(join(homedir(), '.bun/bin/bun'), ['--no-env-file', '--eval', `
+        import { generateKeyPairSync, sign } from 'node:crypto'
+        import { startCloud } from './apps/cloud/src/server.ts'
+        const mode = ${JSON.stringify(mode)}
+        if (mode === 'clerk') process.env.CLERK_SECRET_KEY = 'sk_test_synthetic_library_provider'
+        else process.env.WEFT_PASSWORD = 'test-only-library-password'
+        process.env.HOST = '127.0.0.1'
+        const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+        const issuer = 'https://library-provider.example.invalid'
+        function token(sub, age) {
+            const now = Math.floor(Date.now() / 1000)
+            const part = x => Buffer.from(JSON.stringify(x)).toString('base64url')
+            const message = part({ alg: 'RS256', kid: 'test', typ: 'JWT' }) + '.' + part({
+                iss: issuer, sub, sid: 'session-' + sub, nbf: now - 120, iat: now - 120, exp: now + age,
+            })
+            return message + '.' + sign('sha256', Buffer.from(message), privateKey).toString('base64url')
+        }
+        const cloud = startCloud({ port: 0, db: ':memory:', staticDir: 'apps/web/build',
+            testClerkJwtKey: publicKey.export({ format: 'pem', type: 'spki' }).toString() })
+        for (const owner of mode === 'clerk' ? ['alpha', 'beta'] : ['self']) {
+            const doc = ${JSON.stringify(DOC)}, page = ${JSON.stringify(PAGE)}
+            cloud.store.putDocuments(owner, JSON.stringify({ documents: [
+                { id: doc, name: 'Notebook ' + owner, type: 'notebook', parent: '', pages: [{ id: page }] },
+            ] }))
+            if (owner !== 'beta') cloud.store.putThumbnail(owner, doc, page, Buffer.from(
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAwsAAAAASUVORK5CYII=', 'base64'))
+        }
+        console.log('library-ready ' + JSON.stringify({ port: cloud.port, issuer,
+            alpha: token('alpha', 500), beta: token('beta', 500), expired: token('alpha', -60) }))
+    `], { cwd: root, env: {}, stdio: ['ignore', 'pipe', 'inherit'] })
+    const exited = new Promise<void>(resolve => {
+        child.once('close', () => resolve())
+        child.once('error', () => resolve())
+    })
+    const close = async () => { child.kill(); await exited }
+    const lines = createInterface({ input: child.stdout })
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    try {
+        const info = await new Promise<{ port: number; issuer: string; alpha: string; beta: string; expired: string }>((resolve, reject) => {
+            deadline = setTimeout(() => reject(new Error('Library relay did not start')), 10_000)
+            lines.on('line', line => {
+                if (line.startsWith('library-ready ')) resolve(JSON.parse(line.slice(14)))
+            })
+            void exited.then(() => reject(new Error('Library relay exited early')))
+        })
+        return { ...info, origin: 'http://127.0.0.1:' + info.port, close }
+    } catch (error) {
+        await close()
+        throw error
+    } finally {
+        clearTimeout(deadline)
+        lines.close()
+        child.stdout.resume()
+    }
+}
+
+function clerkChunk() {
+    const dir = join(import.meta.dirname, '../apps/web/build/_app/immutable/chunks')
+    const sdk = readdirSync(dir).find(name => name.endsWith('.js') &&
+        /\bas Clerk,.*\bas ClerkAPIResponseError,/.test(readFileSync(join(dir, name), 'utf8')))
+    if (!sdk) throw new Error('Expected the built app’s lazy Clerk chunk')
+    return '/_app/immutable/chunks/' + sdk
+}
+
+/** Substitute the provider at the deferred SDK import, not the app's
+ * auth/storage code. The browser uses the signed fixture bearer on real APIs. */
+async function clerkFixture(context: BrowserContext, fixture: Awaited<ReturnType<typeof relay>>) {
+    let provider = 'alpha' as 'alpha' | 'beta' | null
+    let providerGate: Promise<void> | undefined
+    let documentsGate: Promise<void> | undefined
+    let network = true
+    let cover304 = 0
+    let heldProvider = 0
+    let heldDocuments = 0
+    const sdk = clerkChunk()
+    await context.addInitScript(({ alpha, beta, provider }) => {
+        localStorage.setItem('weft-clerk-pk', provider)
+        Object.assign(window, { fixtureLibraryTokens: { alpha, beta } })
+    }, { alpha: fixture.alpha, beta: fixture.beta, provider: PROVIDER })
+    await context.route('**/*', async route => {
+        const url = new URL(route.request().url())
+        if (url.origin !== fixture.origin) return route.abort()
+        if (url.pathname === sdk) return route.fulfill({
+            contentType: 'application/javascript',
+            body: `export class Clerk {
+                listeners=new Set()
+                async load() { this.owner=(await (await fetch('/fixture/provider')).json()).owner }
+                get user() { return this.owner ? {id:this.owner,username:this.owner,
+                    primaryEmailAddress:{emailAddress:this.owner+'@example.invalid'}} : null }
+                get session() { return this.owner ? {id:'session-'+this.owner,
+                    getToken:async()=>window.fixtureLibraryTokens[this.owner]} : null }
+                addListener(fn) { this.listeners.add(fn); return ()=>this.listeners.delete(fn) }
+                async signOut() {
+                    await fetch('/fixture/logout', {method:'POST'})
+                    this.owner=null
+                    for(const fn of this.listeners) fn()
+                }
+            }`,
+        })
+        if (url.pathname === '/fixture/provider') {
+            if (providerGate) { heldProvider++; await providerGate }
+            if (!network) return route.abort('connectionfailed')
+            return route.fulfill({ json: { owner: provider } })
+        }
+        if (url.pathname === '/fixture/logout') {
+            provider = null
+            return route.fulfill({ status: 204 })
+        }
+        if (url.pathname === '/api/documents' && documentsGate) { heldDocuments++; await documentsGate }
+        if (url.pathname.startsWith('/api/') && !network) return route.abort('connectionfailed')
+        if (url.pathname === THUMB && route.request().headers()['if-none-match']) {
+            const response = await route.fetch()
+            if (response.status() === 304) cover304++
+            return route.fulfill({ response })
+        }
+        return route.continue()
+    })
+    return {
+        setProvider(owner: typeof provider) { provider = owner },
+        setNetwork(value: boolean) { network = value },
+        setGates(auth?: Promise<void>, docs?: Promise<void>) { providerGate = auth; documentsGate = docs },
+        counts: () => ({ cover304, heldProvider, heldDocuments }),
+    }
+}
+
+const stages = ['fresh', 'expired'] as const
+for (const stage of stages) {
+    test(`hard reload uses just the confirmed Clerk account's warm cover (${stage} bearer)`, async ({ page, context }) => {
+        const fixture = await relay('clerk')
+        const authGate = Promise.withResolvers<void>()
+        const docsGate = Promise.withResolvers<void>()
+        try {
+            const mock = await clerkFixture(context, fixture)
+            const notebook = page.getByRole('link', { name: /Notebook alpha/ })
+            const picture = notebook.locator('img')
+            const signOut = page.getByRole('button', { name: 'Sign out' })
+            await page.goto(fixture.origin + '/library')
+            await expect(picture).toBeVisible()
+            await expect(signOut).toBeVisible()
+
+            if (stage === 'expired') {
+                await page.evaluate(({ value, publishableKey, relay }) => {
+                    sessionStorage.setItem('weft-clerk-token', JSON.stringify({ value, publishableKey, relay }))
+                }, { value: fixture.expired, publishableKey: PROVIDER, relay: fixture.origin })
+            }
+            mock.setGates(authGate.promise, docsGate.promise)
+            const before = mock.counts()
+            await page.reload({ waitUntil: 'domcontentloaded' })
+            await expect.poll(() => mock.counts().heldProvider).toBeGreaterThan(before.heldProvider)
+            await expect(page.getByRole('link', { name: 'Settings' })).toBeVisible()
+            await expect(page.getByText('Checking account…', { exact: true })).toBeVisible()
+            await expect(signOut).toHaveCount(0)
+            await expect(page.getByText('alpha@example.invalid', { exact: true })).toHaveCount(0)
+            if (stage === 'expired') {
+                await expect(page.getByRole('status').filter({ hasText: 'Loading notebooks' })).toBeVisible()
+                await expect(notebook).toHaveCount(0)
+                expect(mock.counts().heldDocuments).toBe(before.heldDocuments)
+            } else await expect(picture).toBeVisible({ timeout: PAINT_TIMEOUT })
+
+            authGate.resolve()
+            await expect(signOut).toBeVisible()
+            await expect.poll(() => mock.counts().heldDocuments).toBeGreaterThan(before.heldDocuments)
+            // The relay list is still held: both title and image must come from
+            // the local cache, and the relay confirms the old PNG via 304.
+            await expect(picture).toBeVisible({ timeout: PAINT_TIMEOUT })
+            await expect.poll(() => mock.counts().cover304).toBeGreaterThan(before.cover304)
+        } finally {
+            authGate.resolve()
+            docsGate.resolve()
+            await fixture.close()
+        }
+    })
+}
+
+test('hard reload cannot paint another Clerk account’s title or thumbnail, nor an expired offline cache', async ({ page, context }) => {
+    const fixture = await relay('clerk')
+    const authGate = Promise.withResolvers<void>()
+    try {
+        const mock = await clerkFixture(context, fixture)
+        const alpha = page.getByRole('link', { name: /Notebook alpha/ })
+        await page.goto(fixture.origin + '/library')
+        await expect(alpha.locator('img')).toBeVisible()
+        await page.getByRole('button', { name: 'Sign out' }).click()
+        await expect(page.getByText('Sign in to see your notebooks')).toBeVisible()
+        await expect(alpha).toHaveCount(0)
+        mock.setProvider('beta')
+        const other = await context.newPage()
+        await other.goto(fixture.origin)
+        await other.evaluate(({ relay, provider, issuer, value }) => {
+            // Account selection is the existing cross-tab sign-in record.
+            localStorage.setItem(`weft-clerk-active/${encodeURIComponent(relay)}/${encodeURIComponent(provider)}`,
+                JSON.stringify(['clerk', issuer, 'beta']))
+            sessionStorage.setItem('weft-clerk-token', JSON.stringify({ value, publishableKey: provider, relay }))
+        }, { relay: fixture.origin, provider: PROVIDER, issuer: fixture.issuer, value: fixture.beta })
+        await other.close()
+        mock.setGates(authGate.promise)
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await expect(page.getByText('Checking account…', { exact: true })).toBeVisible()
+        await expect(alpha).toHaveCount(0)
+        await expect(page.getByText('alpha@example.invalid', { exact: true })).toHaveCount(0)
+        authGate.resolve()
+        const beta = page.getByRole('link', { name: /Notebook beta/ })
+        await expect(beta).toBeVisible()
+        await expect(beta.locator('img')).toHaveCount(0) // same doc/page IDs, beta really has no cover
+        await expect(page.getByText('beta@example.invalid', { exact: true })).toBeVisible()
+
+        await page.evaluate(() => sessionStorage.removeItem('weft-clerk-token'))
+        mock.setNetwork(false)
+        await page.reload()
+        await expect(page.getByText(/Sign in to see your notebooks|Couldn’t load your notebooks/)).toBeVisible()
+        await expect(alpha).toHaveCount(0)
+        await expect(beta).toHaveCount(0)
+        await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0)
+    } finally {
+        authGate.resolve()
+        await fixture.close()
+    }
+})
+
+test('the first upgraded Clerk load does not read a legacy cache without tenant identity', async ({ page, context }) => {
+    const fixture = await relay('clerk')
+    const docsGate = Promise.withResolvers<void>()
+    try {
+        const mock = await clerkFixture(context, fixture)
+        mock.setGates(undefined, docsGate.promise)
+        await page.goto(fixture.origin + '/api/health')
+        await page.evaluate(({ relay, value, issuer, provider, doc, sheet }) => {
+            localStorage.setItem(`weft-clerk-active/${encodeURIComponent(relay)}/${encodeURIComponent(provider)}`,
+                JSON.stringify(['clerk', issuer, 'alpha']))
+            sessionStorage.setItem('weft-clerk-token', JSON.stringify({ value, publishableKey: provider, relay }))
+            const oldScope = encodeURIComponent(JSON.stringify([relay, 'clerk:alpha']))
+            localStorage.setItem('weft-docs-cache/' + oldScope, JSON.stringify([
+                { id: doc, name: 'Unattributed legacy title', parent: '', type: 'notebook', pages: [{ id: sheet }] },
+            ]))
+        }, { relay: fixture.origin, value: fixture.alpha, issuer: fixture.issuer, provider: PROVIDER, doc: DOC, sheet: PAGE })
+        await page.goto(fixture.origin + '/library')
+        await expect.poll(() => mock.counts().heldDocuments).toBeGreaterThan(0)
+        await expect(page.getByText('Unattributed legacy title')).toHaveCount(0)
+        await expect(page.getByText('Loading notebooks…')).toBeVisible()
+        docsGate.resolve()
+        await expect(page.getByRole('link', { name: /Notebook alpha/ }).locator('img')).toBeVisible()
+    } finally {
+        docsGate.resolve()
+        await fixture.close()
+    }
+})
+
+test('password self-host reload keeps its warm cover without waiting for the relay', async ({ page, context }) => {
+    const fixture = await relay('password')
+    const docsGate = Promise.withResolvers<void>()
+    let hold = false
+    let heldDocuments = 0
+    let cover304 = 0
+    try {
+        const login = await fetch(fixture.origin + '/api/login', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ password: 'test-only-library-password' }),
+        })
+        expect(login.ok).toBe(true)
+        const { token } = await login.json()
+        await page.addInitScript(({ origin, token }) => {
+            localStorage.setItem('weft-clerk-pk', '')
+            localStorage.setItem('weft-selfhost-jwt/' + encodeURIComponent(origin), token)
+        }, { origin: fixture.origin, token })
+        await context.route('**/*', async route => {
+            const url = new URL(route.request().url())
+            if (url.origin !== fixture.origin) return route.abort()
+            if (url.pathname === '/api/documents' && hold) { heldDocuments++; await docsGate.promise }
+            if (url.pathname === THUMB && route.request().headers()['if-none-match']) {
+                const response = await route.fetch()
+                if (response.status() === 304) cover304++
+                return route.fulfill({ response })
+            }
+            return route.continue()
+        })
+        const cover = page.getByRole('link', { name: /Notebook self/ }).locator('img')
+        await page.goto(fixture.origin + '/library')
+        await expect(cover).toBeVisible()
+        const before = cover304
+        hold = true
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await expect.poll(() => heldDocuments).toBeGreaterThan(0)
+        await expect(cover).toBeVisible()
+        await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible()
+        await expect.poll(() => cover304).toBeGreaterThan(before)
+    } finally {
+        docsGate.resolve()
+        await fixture.close()
+    }
+})
