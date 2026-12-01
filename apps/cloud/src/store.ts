@@ -1264,7 +1264,7 @@ export class CloudStore {
       id: string; type: string; deleted?: boolean; parent?: string; lastModified?: number;
       pages?: { id: string; template?: string; deleted?: boolean }[];
     };
-    const conflict = (error: string) => ({ error });
+    const conflict = (error: string, targetUnavailable?: true) => ({ error, targetUnavailable });
     const plan = () => {
       const receipt = this.db.query<{ source_doc: string; digest: string }, [string, string]>(
         "SELECT source_doc, digest FROM duplicate_recoveries WHERE user_id=? AND doc=?",
@@ -1272,7 +1272,7 @@ export class CloudStore {
       if (receipt) {
         return receipt.source_doc === source && receipt.digest === checkpoint
           ? { status: "applied" as const, pages: [] }
-          : conflict("This duplicate already has a recovery receipt");
+          : conflict("This duplicate already has a recovery receipt", true);
       }
       const { documents } = JSON.parse(this.getDocuments(user)) as { documents: Notebook[] };
       const sourceBook = documents.find(d => d.id === source);
@@ -1299,12 +1299,12 @@ export class CloudStore {
         const current = this.getPage(user, target, id);
         if (!current || this.isOpModePage(user, target, id) || this.getOverlay(user, target, id) !== null ||
             this.listAssets(user, target, id).length) {
-          return conflict("Duplicate pages must be synced as untouched native pages with no assets");
+          return conflict("Duplicate pages must be synced as untouched native pages with no assets", true);
         }
         bytes += current.bytes.byteLength;
-        if (bytes > maxBytes) return conflict("Duplicate recovery is limited to 16 MiB of native pages");
+        if (bytes > maxBytes) return conflict("Duplicate recovery is limited to 16 MiB of native pages", true);
         if (sha256hex(current.bytes) !== current.revision || byNative.has(current.revision)) {
-          return conflict("Duplicate pages cannot be matched uniquely by their native bytes");
+          return conflict("Duplicate pages cannot be matched uniquely by their native bytes", true);
         }
         const seq = this.db.query<{ seq: number | null }, [string, string, string]>(
           "SELECT MAX(seq) AS seq FROM changes WHERE user_id=? AND doc=? AND page=?",

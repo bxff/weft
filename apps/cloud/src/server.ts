@@ -1208,7 +1208,7 @@ export function startCloud(
       }
 
       if (path === "/api/recovery/duplicate" && req.method === "POST") {
-        if (auth.via !== "apikey") return json({ error: "Duplicate recovery requires an account API key" }, 403);
+        if (auth.via === "device" || auth.via === "ticket") return json({ error: "Duplicate recovery requires an account credential" }, 403);
         const body = await readJson(req, 1024);
         if ("error" in body) return body.error;
         let data: ReturnType<typeof parseDuplicateRecovery>;
