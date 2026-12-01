@@ -371,6 +371,13 @@ export class CloudStore {
         ? mkdtempSync(join(tmpdir(), "weft-files-"))
         : join(dirname(resolve(path)), `${basename(path)}-files`);
     if (readOnly) return;
+    // Inspect both tables before the additive migrations erase their age.
+    // Guarded image publication was introduced with both receipt columns.
+    const snapshotColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_snapshots)").all();
+    const floorColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_floors)").all();
+    const predatesGuardedImages = snapshotColumns.length > 0 && floorColumns.length > 0 &&
+      !snapshotColumns.some(({ name }) => name === "publication") &&
+      !floorColumns.some(({ name }) => name === "publication_floor");
     mkdirSync(this.filesDir, { recursive: true });
     // Required for the usage counters: `files` is written INSERT OR REPLACE, and
     // SQLite fires a replaced row's AFTER DELETE trigger only with
@@ -649,9 +656,9 @@ export class CloudStore {
       this.db.run("ALTER TABLE assets ADD COLUMN etag TEXT");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('assets') WHERE name='guarded_write'").get()) {
-      // The old table did not record which route supplied a file. Preserve
-      // existing bytes unless a writer can prove the exact predecessor.
-      this.db.run("ALTER TABLE assets ADD COLUMN guarded_write INTEGER NOT NULL DEFAULT 1");
+      // Later historical rows may have come from either route. Protect those
+      // bytes unless a writer proves the predecessor.
+      this.db.run(`ALTER TABLE assets ADD COLUMN guarded_write INTEGER NOT NULL DEFAULT ${predatesGuardedImages ? 0 : 1}`);
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='sha256'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN sha256 TEXT");
@@ -2583,7 +2590,7 @@ export class CloudStore {
     bytes: Uint8Array,
   ): void {
     this.db.run(
-      `INSERT INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO assets (user_id, doc, page, file, bytes, etag, guarded_write) VALUES (?, ?, ?, ?, ?, ?, 1)
        ON CONFLICT(user_id, doc, page, file) DO UPDATE SET bytes=excluded.bytes, etag=excluded.etag`,
       [user, doc, page, file, bytes, sha256hex(bytes)],
     );
