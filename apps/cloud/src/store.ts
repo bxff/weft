@@ -243,12 +243,6 @@ function snapshotUsageSize(prefix = ""): string {
   return `(${prefix}size + COALESCE(LENGTH(CAST(${prefix}unmatched_ink_erases AS BLOB)), 0))`;
 }
 
-function meteredSize(table: string, column: string | null, opColumn: OpStorageColumn, row: "" | "NEW." | "OLD." = "") {
-  if (table === "page_ops") return opUsageSize(opColumn, row);
-  if (table === "page_snapshots") return snapshotUsageSize(row);
-  return storageBytes(column, row);
-}
-
 function storedUnmatchedErases(raw: string | null | undefined): OpRef[] {
   if (raw === null || raw === undefined) return [];
   try {
@@ -704,11 +698,17 @@ export class CloudStore {
             )`,
     );
     for (const [t, col, cls] of USAGE_TABLES) {
-      const ins = meteredSize(t, col, this.opColumn, "NEW.");
-      const del = meteredSize(t, col, this.opColumn, "OLD.");
+      const ins = this.usageSize(t, col, "NEW.");
+      const del = this.usageSize(t, col, "OLD.");
       ensureUsageTriggers(this.db, t, cls, del, ins);
     }
     this.recomputeUsage();
+  }
+
+  private usageSize(table: string, column: string | null, prefix: "" | "OLD." | "NEW." = ""): string {
+    if (table === "page_ops") return opUsageSize(this.opColumn, prefix);
+    if (table === "page_snapshots") return snapshotUsageSize(prefix);
+    return storageBytes(column, prefix);
   }
 
   /** Rebuild every user_usage counter from the actual table sums, healing any
@@ -717,7 +717,7 @@ export class CloudStore {
     this.db.transaction(() => {
       this.db.run("DELETE FROM user_usage");
       for (const [t, col, cls] of USAGE_TABLES) {
-        const size = meteredSize(t, col, this.opColumn);
+        const size = this.usageSize(t, col);
         this.db.run(
           `INSERT INTO user_usage(user_id, class, bytes)
              SELECT user_id, '${cls}', COALESCE(SUM(${size}), 0) FROM ${t} GROUP BY user_id
@@ -742,7 +742,7 @@ export class CloudStore {
     const usage = new Map<string, Record<StorageClass, number> & { payload: number }>();
     for (const [table, column, storageClass] of USAGE_TABLES) {
       if (table === "templates") continue; // account-wide, never charged to an individual document
-      const size = meteredSize(table, column, this.opColumn);
+      const size = this.usageSize(table, column);
       const payload = table === "page_ops" ? `length(${this.opColumn})`
         : column === "size" ? size : column ? `length(CAST(${column} AS BLOB))` : "0";
       for (const row of this.db.query<{ doc: string; bytes: number; payload: number }, [string]>(
@@ -782,12 +782,17 @@ export class CloudStore {
     ).iterate(user, doc)) {
       include(["op", row.page, row.seq, row.author, row.ts, sha256hex(readStoredOp(row))]);
     }
-    for (const row of this.db.query<{ page: string; seq: number; op_seq: number; revert: number; ts: number; erases: string | null }, [string, string]>(
-      "SELECT page, seq, op_seq, revert, ts, unmatched_ink_erases AS erases FROM page_snapshots WHERE user_id=? AND doc=? ORDER BY seq",
+    type Checkpoint = Record<string, unknown> & { page: string; seq: number; unmatched_ink_erases: string | null };
+    for (const row of this.db.query<Checkpoint, [string, string]>(
+      "SELECT * FROM page_snapshots WHERE user_id=? AND doc=? ORDER BY seq",
     ).iterate(user, doc)) {
       const bytes = this.getSnapshotBytes(user, doc, row.page, row.seq, true);
       if (!bytes) throw new CheckpointUnavailableError();
-      include(["snapshot", row.page, row.seq, row.op_seq, row.revert, row.ts, storedUnmatchedErases(row.erases), sha256hex(bytes)]);
+      storedUnmatchedErases(row.unmatched_ink_erases);
+      // Future checkpoint fields can change replay without changing the blob.
+      // Only the on-disk location is specific to this copy.
+      const metadata = Object.keys(row).filter(key => key !== "path").sort().map(key => [key, row[key]]);
+      include(["snapshot", metadata, sha256hex(bytes)]);
     }
     for (const row of this.db.query<{ page: string; floor_seq: number }, [string, string]>(
       "SELECT page, floor_seq FROM page_floors WHERE user_id=? AND doc=? ORDER BY page",

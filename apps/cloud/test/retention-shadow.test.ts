@@ -179,6 +179,20 @@ test("the offline observer compares Free expiry with cap pressure and a tablet-o
         expect((await runRetentionShadow(db, pressure)).window.admission).toBe("pause");
         update.run(original, ...ids);
       }
+      // A newer relay can retain more checkpoint metadata than this observer
+      // knows how to interpret. Equal canonical bytes must not hide drift.
+      const currentDb = new Database(db);
+      try {
+        for (const copy of [currentDb, archive]) {
+          if (!copy.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='text_lineage'").get()) {
+            copy.run("ALTER TABLE page_snapshots ADD COLUMN text_lineage TEXT");
+          }
+        }
+        const lineage = archive.query("UPDATE page_snapshots SET text_lineage=? WHERE user_id=? AND doc=? AND page=?");
+        lineage.run('{"synthetic:1":{"clock":2}}', ...ids);
+        expect((await runRetentionShadow(db, { ...projected, now: at51 })).window.candidates).toEqual([notebook.id]);
+        lineage.run(null, ...ids);
+      } finally { currentDb.close(); }
       const current = JSON.parse(cloud.store.getDocuments(USER));
       const renamed = structuredClone(current);
       renamed.documents.find((entry: { id: string }) => entry.id === pdf.id).name = "Different restored name";
