@@ -490,9 +490,9 @@ async function setup(): Promise<void> {
           })()
     console.log(
         CLOUD
-            ? `\nDone. Your tablet now mirrors to ${CLOUD}. Open your notes on the web app you paired from.`
+            ? `\nWeft installed and started. The tablet will try to sync to ${CLOUD}.\nKeep it awake and connected to Wi-Fi, and open Library in the web app to check.\nNotebook names can appear before their pages and files finish uploading.`
             : keptUrl
-              ? `\nDone. Redeployed and kept your existing settings (still syncing to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
+              ? `\nDone. Redeployed and kept your existing settings (configured to sync to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
               : `\nDone, but no cloud is configured yet: the tablet won't sync anywhere.\nRun 'weft setup --cloud <url> --token <chd_...>' (or use the web setup page).`,
     )
 }

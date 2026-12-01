@@ -521,9 +521,9 @@ export class CloudStore {
   /**
    * Per-document storage breakdown. Grouped into created blobs (pages +
    * overlays + assets + thumbnails), op log, snapshots, and the source file
-   * (pdf/epub), kept separate because sources have their own quota class and
-   * `sourceBytes > 0` is the residency signal (a source-less pdf/epub doc is
-   * tablet-only). Descending by total. Per-user items with no doc (templates,
+   * (pdf/epub), kept separate because sources have their own quota class.
+   * Byte totals are not evidence that a file can be read. Descending by total.
+   * Per-user items with no doc (templates,
    * failure reports) aren't listed, so the sum can be slightly below the usage
    * counters.
    */
@@ -2055,6 +2055,23 @@ export class CloudStore {
       .map((r) => r.doc);
   }
 
+  /** Source IDs with their full expected backing file at the time of the
+   * settings check. Unlike the daemon inventory, this checks the disk without
+   * reading file contents or changing the existing quota/eviction behavior. */
+  availableSources(user: string): string[] {
+    const rows = this.db
+      .query<{ doc: string; path: string; size: number }, [string]>(
+        "SELECT doc, path, size FROM files WHERE user_id=? ORDER BY doc",
+      )
+      .all(user);
+    return rows.filter(({ path, size }) => {
+      const resolved = this.storedBlobPath(path);
+      if (!resolved || size <= 0) return false;
+      const stat = statSync(resolved, { throwIfNoEntry: false });
+      return stat?.isFile() && stat.size === size;
+    }).map(({ doc }) => doc);
+  }
+
   /** Delete a document's source file (row + bytes on disk). Returns the freed
    *  bytes. The source is NOT lost — it still lives on the tablet and re-pushes
    *  when it's hot enough to be resident again. */
@@ -3543,6 +3560,14 @@ export class CloudStore {
   /** Existing relay enrollment, without reading raw device credentials. */
   hasPairedDevice(userId: string): boolean {
     return !!this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? LIMIT 1").get(userId);
+  }
+
+  /** Setup visibility without reading any device credentials. */
+  tabletSetupState(userId: string): "not-started" | "waiting" | "contacted" {
+    const row = this.db.query<{ count: number; usedAt: number | null }, [string]>(
+      "SELECT COUNT(*) AS count, MAX(last_used_at) AS usedAt FROM device_tokens WHERE user_id=?",
+    ).get(userId)!;
+    return row.count === 0 ? "not-started" : row.usedAt === null ? "waiting" : "contacted";
   }
 
   requiresSharedTabletMerge(user: string, doc: string, page: string): boolean {
