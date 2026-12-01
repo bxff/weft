@@ -1,0 +1,211 @@
+import { expect, test } from "bun:test";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Pen, PenColor, RmDocument, crdtId } from "@weft/rm-format";
+import { applyOps, decodeSnapshot, encodeOp, encodeSnapshot, lineBlockToAddOp } from "@weft/sync-engine";
+import { startCloud } from "../src/server";
+import { runRetentionShadow, type ShadowInput } from "../src/retention-shadow";
+
+const DAY = 24 * 60 * 60 * 1000;
+const START = 1_800_000_000_000;
+const USER = "shadow-fixture";
+const browser = { authorization: `Bearer dev:${USER}` };
+
+function draw(author: string, x: number) {
+  const native = RmDocument.empty(author);
+  const line = native.appendLine({
+    kind: "line", tool: Pen.BALLPOINT_2, color: PenColor.BLACK, moveId: null,
+    startingLength: 0, thicknessScale: 1, timestamp: crdtId(0, 0),
+    points: [x, x + 25].map(x => ({ x, y: 10, width: 6, speed: 0, direction: 0, pressure: 128 })),
+  }, { authorUuid: author });
+  return { native, line };
+}
+
+function singlePagePdf() {
+  let text = "%PDF-1.4\n";
+  const entries = ["0000000000 65535 f \n"];
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+  ];
+  for (const [index, object] of objects.entries()) {
+    entries.push(text.length.toString().padStart(10, "0") + " 00000 n \n");
+    text += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = text.length;
+  text += `xref\n0 4\n${entries.join("")}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(text);
+}
+
+function lineCount(native: RmDocument) {
+  return [...native.tree().walk()].filter(([, item]) => item.kind === "line").length;
+}
+
+test("the offline observer compares Free expiry with cap pressure and a tablet-off Plus archive", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "weft-retention-shadow-"));
+  const db = join(dir, "current.db");
+  const old = process.env.CLOUD_DEV_USER;
+  process.env.CLOUD_DEV_USER = "1";
+  const cloud = startCloud({ port: 0, db });
+  const base = `http://127.0.0.1:${cloud.port}/api/documents`;
+  const notebook = { id: crypto.randomUUID(), type: "notebook", pages: [{ id: crypto.randomUUID() }], lastOpened: START };
+  const pdf = { id: crypto.randomUUID(), type: "pdf", pages: [{ id: crypto.randomUUID() }], lastOpened: START };
+  const incoming = { id: crypto.randomUUID(), type: "pdf", pages: [{ id: crypto.randomUUID() }], lastOpened: START + 51 * DAY };
+  const pagePath = (doc: typeof notebook) => `${base}/${doc.id}/pages/${doc.pages[0]!.id}`;
+  const device = { "x-device-token": cloud.store.mintDeviceToken(USER, "fixture tablet") };
+  const source = singlePagePdf();
+  const imageId = crypto.randomUUID(), attachment = imageId + ".png";
+  const thumbnail = Uint8Array.from(Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "base64",
+  ));
+  try {
+    cloud.store.putDocuments(USER, JSON.stringify({ documents: [notebook, pdf, incoming] }));
+    for (const doc of [notebook, pdf]) {
+      const authorUuid = crypto.randomUUID();
+      const { native } = draw(authorUuid, 20);
+      if (doc === pdf) {
+        applyOps(native, { shapes: [] }, [{
+          type: "insert-image", assetUuid: imageId, filename: attachment,
+          vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+        }], { authorUuid });
+        cloud.store.putAsset(USER, doc.id, doc.pages[0]!.id, attachment, thumbnail);
+      }
+      const bytes = native.serialize();
+      const saved = await fetch(pagePath(doc) + "/rm", {
+        method: "PUT", headers: device, body: Buffer.from(bytes),
+      });
+      expect(saved.ok).toBe(true);
+      const seeded = await fetch(pagePath(doc) + "/snapshot", { headers: browser });
+      expect(seeded.ok).toBe(true); // capture editable checkpoint and ink history
+      expect(lineCount(RmDocument.parse(decodeSnapshot(new Uint8Array(await seeded.arrayBuffer())).rm))).toBe(1);
+    }
+    const sourceSaved = await fetch(`${base}/${pdf.id}/file`, {
+      method: "PUT", headers: { ...device, "content-type": "application/pdf" }, body: source,
+    });
+    expect(sourceSaved.ok).toBe(true);
+    const saved = cloud.store.backup(join(dir, "archives"));
+    const restored = join(dir, "restored.db");
+    cpSync(join(saved, "weft.db"), restored);
+    cpSync(join(saved, "files"), restored + "-files", { recursive: true });
+
+    const start: ShadowInput = {
+      user: USER, plan: "free", now: START, capBytes: cloud.store.usageTotal(USER),
+      restoredBackups: [restored],
+    };
+    const capture = await runRetentionShadow(db, start);
+    const evidence = [notebook, pdf].map(doc => {
+      const revision = capture.docs.find(row => row.doc === doc.id)?.revision!;
+      expect(revision).toMatch(/^[a-f0-9]{64}$/);
+      return {
+        doc: doc.id,
+        sync: { result: "complete" as const, openedOnline: true, openedAt: START, completedAt: START, revision },
+        tablet: { revision, pendingEdits: false },
+      };
+    });
+    const projected = { ...start, evidence };
+    expect((await runRetentionShadow(db, projected)).docs.filter(doc => doc.status === "recent")).toHaveLength(2);
+
+    const day49 = await runRetentionShadow(db, { ...projected, now: START + 49 * DAY });
+    expect(day49.window.candidates).toEqual([]);
+    const at51 = START + 51 * DAY;
+    const nearCap = await runRetentionShadow(db, {
+      ...projected, now: at51, incoming: { doc: incoming.id, bytes: source.length, class: "sources" },
+      offlineOpens: [{ doc: notebook.id, at: at51 }, { doc: pdf.id, at: at51 }, { doc: pdf.id, at: START + 49 * DAY }],
+    });
+    expect(nearCap.capOnly.wouldRotate).toEqual([{ doc: pdf.id, size: source.length }]);
+    expect(nearCap.capOnly.admission).toBe("fits");
+    expect(nearCap.window.candidates).toEqual([notebook.id, pdf.id]);
+    expect(nearCap.window.reclaimedMeteredBytes).toBeGreaterThan(source.length);
+    expect(nearCap.window.retainedBackupMeteredBytes).toBe(nearCap.window.reclaimedMeteredBytes);
+    expect(nearCap.window.reclaimablePayloadBytes).toBeGreaterThan(source.length);
+    expect(nearCap.window.retainedBackupPayloadBytes).toBe(nearCap.window.reclaimablePayloadBytes);
+    expect(nearCap.window.offlineOpensNeedingTablet).toBe(2);
+    expect(nearCap.docs.filter(row => row.status === "window-candidate").every(row => row.browserReady)).toBe(true);
+
+    const failed = await runRetentionShadow(db, { ...projected, now: at51, evidence: evidence.map(record => ({
+      ...record, sync: { ...record.sync, result: "failed", openedAt: at51, completedAt: at51 },
+    })) });
+    expect(failed.window.candidates).toEqual([]);
+    expect(failed.docs.find(row => row.doc === notebook.id)?.lastCompletedAt).toBeNull();
+    const offlineOnly = await runRetentionShadow(db, { ...projected, now: at51, evidence: evidence.map(record => ({
+      ...record, sync: { ...record.sync, openedOnline: false, openedAt: at51, completedAt: at51 },
+    })) });
+    expect(offlineOnly.docs.find(row => row.doc === notebook.id)?.lastCompletedAt).toBeNull();
+    const noArchive = await runRetentionShadow(db, { ...projected, now: at51, restoredBackups: [] });
+    expect(noArchive.window.candidates).toEqual([]);
+    expect(noArchive.docs.find(row => row.doc === notebook.id)?.status).toBe("independent-history-unproven");
+    const paused = await runRetentionShadow(db, {
+      ...projected, now: at51, restoredBackups: [],
+      incoming: { doc: incoming.id, bytes: source.length, class: "created" },
+    });
+    expect(paused.window.admission).toBe("pause");
+    const pending = await runRetentionShadow(db, { ...projected, now: at51, evidence: evidence.map(record => ({
+      ...record, tablet: { ...record.tablet, pendingEdits: true },
+    })) });
+    expect(pending.window.candidates).toEqual([]);
+
+    const reopened = await runRetentionShadow(db, { ...projected, now: at51, evidence: evidence.map(record => ({
+      ...record, sync: { ...record.sync, openedAt: at51, completedAt: at51 },
+    })) });
+    expect(reopened.window.candidates).toEqual([]);
+    expect(reopened.docs.filter(row => row.status === "recent").map(row => row.doc)).toEqual([notebook.id, pdf.id]);
+
+    const originalRevisions = cloud.store.readRecoveryRevisions(USER, null).body;
+    const plus = await runRetentionShadow(db, { ...start, plan: "plus", now: at51 });
+    expect(plus.window.candidates).toEqual([]);
+    expect(plus.docs.filter(row => row.status === "plus-no-cutoff" && row.browserReady).map(row => row.doc))
+      .toEqual([notebook.id, pdf.id]);
+    expect((await runRetentionShadow(db, { ...projected, plan: "unknown", now: at51 })).window.candidates).toEqual([]);
+    expect(cloud.store.readRecoveryRevisions(USER, null).body).toEqual(originalRevisions);
+    expect(cloud.store.usageTotal(USER)).toBe(start.capBytes);
+
+    const sourceRead = await fetch(`${base}/${pdf.id}/file`, { headers: browser });
+    expect(new Uint8Array(await sourceRead.arrayBuffer())).toEqual(source);
+    const fromFreshBrowser = await fetch(pagePath(notebook) + "/snapshot", { headers: browser });
+    expect(lineCount(RmDocument.parse(decodeSnapshot(new Uint8Array(await fromFreshBrowser.arrayBuffer())).rm))).toBe(1);
+    const author = crypto.randomUUID();
+    const newInk = draw(author, 80);
+    const edit = await fetch(pagePath(notebook) + "/ops", {
+      method: "POST", headers: { ...browser, "content-type": "application/json" },
+      body: JSON.stringify({ author, ops: [Buffer.from(encodeOp(lineBlockToAddOp(newInk.native, newInk.line))).toString("base64")] }),
+    });
+    expect(edit.ok).toBe(true);
+    const reconnect = await fetch(pagePath(notebook) + "/rm", { headers: device });
+    expect(lineCount(RmDocument.parse(new Uint8Array(await reconnect.arrayBuffer())))).toBe(2);
+    const stale = await runRetentionShadow(db, { ...projected, now: at51 });
+    expect(stale.window.candidates).toEqual([pdf.id]); // the old tablet receipt cannot remove the browser edit
+
+    const scenario = join(dir, "scenario.json");
+    writeFileSync(scenario, JSON.stringify({ ...projected, now: at51 }));
+    const cli = Bun.spawnSync([process.execPath, "run", "--cwd", "apps/cloud", "retention-shadow", db, scenario], {
+      cwd: join(import.meta.dir, "../../.."), stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}` },
+    });
+    if (cli.exitCode) throw new Error(cli.stderr.toString());
+    expect(cli.exitCode).toBe(0);
+    expect(JSON.parse(cli.stdout.toString()).window.candidates).toEqual([pdf.id]);
+
+    const pdfPage = pdf.pages[0]!.id;
+    const sameNative = cloud.store.readRecoveryPage(USER, pdf.id, pdfPage, null, null)!.body!;
+    cloud.store.putSnapshot(USER, pdf.id, pdfPage, encodeSnapshot(
+      new Uint8Array(Buffer.from(sameNative.nativeBase64!, "base64")), sameNative.overlay,
+    ));
+    const historyChanged = await runRetentionShadow(db, { ...projected, now: at51 });
+    expect(historyChanged.docs.find(row => row.doc === pdf.id)?.status).toBe("independent-history-unproven");
+
+    const pdfNative = cloud.store.pageRevisions(USER)[`${pdf.id}/${pdfPage}`];
+    cloud.store.putAsset(USER, pdf.id, pdf.pages[0]!.id, attachment, Uint8Array.of(1, 2, 3));
+    expect(cloud.store.pageRevisions(USER)[`${pdf.id}/${pdf.pages[0]!.id}`]).toBe(pdfNative);
+    const assetChanged = await runRetentionShadow(db, { ...projected, now: at51 });
+    expect(assetChanged.window.candidates).toEqual([]);
+    expect(assetChanged.docs.find(row => row.doc === pdf.id)?.status).toBe("activity-unproven");
+  } finally {
+    cloud.stop();
+    cloud.store.close();
+    if (old === undefined) delete process.env.CLOUD_DEV_USER;
+    else process.env.CLOUD_DEV_USER = old;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);

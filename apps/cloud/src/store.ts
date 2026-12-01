@@ -606,6 +606,71 @@ export class CloudStore {
     return row?.bytes ?? 0;
   }
 
+  /** Read-only cohort accounting using the same logical byte rules as admission. */
+  documentUsage(user: string): Map<string, Record<StorageClass, number> & { payload: number }> {
+    const usage = new Map<string, Record<StorageClass, number> & { payload: number }>();
+    for (const [table, column, storageClass] of USAGE_TABLES) {
+      if (table === "templates") continue; // account-wide, never charged to an individual document
+      const size = table === "page_ops" ? opUsageSize(this.opColumn) : storageBytes(column);
+      const payload = table === "page_ops" ? `length(${this.opColumn})`
+        : column === "size" ? column : column ? `length(CAST(${column} AS BLOB))` : "0";
+      for (const row of this.db.query<{ doc: string; bytes: number; payload: number }, [string]>(
+        `SELECT doc, SUM(${size}) AS bytes, SUM(${payload}) AS payload FROM ${table} WHERE user_id=? GROUP BY doc`,
+      ).iterate(user)) {
+        const total = usage.get(row.doc) ?? { created: 0, sources: 0, payload: 0 };
+        total[storageClass] += row.bytes;
+        total.payload += row.payload;
+        usage.set(row.doc, total);
+      }
+    }
+    return usage;
+  }
+
+  documentStoredPages(user: string): Map<string, Set<string>> {
+    const ranges = USAGE_TABLES.flatMap(([table]) => table === "templates" || table === "files"
+      ? [] : [`SELECT doc, page FROM ${table} WHERE user_id=?1`]);
+    const result = new Map<string, Set<string>>();
+    for (const { doc, page } of this.db.query<{ doc: string; page: string }, [string]>(
+      ranges.join(" UNION "),
+    ).iterate(user)) {
+      const pages = result.get(doc) ?? new Set<string>();
+      pages.add(page);
+      result.set(doc, pages);
+    }
+    return result;
+  }
+
+  /** Exact editable history of a captured document. Absolute blob names do
+   * not belong to the fingerprint because a restore can relocate them. */
+  documentHistoryDigest(user: string, doc: string): string {
+    const hash = new Bun.CryptoHasher("sha256");
+    const include = (value: unknown) => hash.update(JSON.stringify(value) + "\n");
+    for (const row of this.db.query<StoredOp & { page: string; seq: number; author: string | null; ts: number }, [string, string]>(
+      `SELECT page, seq, author, ts, ${storedOpSelect(this.opColumn)}
+       FROM page_ops WHERE user_id=? AND doc=? ORDER BY seq`,
+    ).iterate(user, doc)) {
+      include(["op", row.page, row.seq, row.author, row.ts, sha256hex(readStoredOp(row))]);
+    }
+    for (const row of this.db.query<{ page: string; seq: number; op_seq: number; revert: number; ts: number }, [string, string]>(
+      "SELECT page, seq, op_seq, revert, ts FROM page_snapshots WHERE user_id=? AND doc=? ORDER BY seq",
+    ).iterate(user, doc)) {
+      const bytes = this.getSnapshotBytes(user, doc, row.page, row.seq, true);
+      if (!bytes) throw new CheckpointUnavailableError();
+      include(["snapshot", row.page, row.seq, row.op_seq, row.revert, row.ts, sha256hex(bytes)]);
+    }
+    for (const row of this.db.query<{ page: string; floor_seq: number }, [string, string]>(
+      "SELECT page, floor_seq FROM page_floors WHERE user_id=? AND doc=? ORDER BY page",
+    ).iterate(user, doc)) include(["floor", row.page, row.floor_seq]);
+    return hash.digest("hex");
+  }
+
+  /** The same source-rotation order used by the live quota path, without writing. */
+  previewSourceRotation(user: string, incomingDoc: string, needed: number) {
+    return this.colderSources(user, incomingDoc, needed)?.map(({ doc, size }) => ({ doc, size })) ?? null;
+  }
+
+  close(): void { this.db.close(); }
+
   /** Bytes a user stores across both classes (admin stats, new-user capacity
    *  check). */
   usageTotal(user: string): number {
