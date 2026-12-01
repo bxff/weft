@@ -7,6 +7,7 @@ import { decodePublicationBytes, type BrowserPublication, type BrowserReceipt } 
 import { decodeSnapshot, decodeSnapshotBatch, encodeSnapshot } from '../src/snapshot'
 import { applyOps, type LocalOp } from '../src/apply-ops'
 import { encodeOp } from '../src/ops'
+import type { ObservePageAuthority } from '../src/transport'
 import type { OverlayDocument, ViewPatch } from '../src/types'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 
@@ -283,9 +284,8 @@ test('a rejected rich plan write leaves the prior queue bound to its original re
         readonly usesRelayIncarnation = true
         authority = 'first'
 
-        override getSnapshot(doc: string, page: string, since?: number,
-            observe?: (authority: string | null, guardedSave: boolean) => void) {
-            observe?.(this.authority, true)
+        override getSnapshot(doc: string, page: string, since?: number, observe?: ObservePageAuthority) {
+            observe?.(this.authority, undefined, true)
             return super.getSnapshot(doc, page, since)
         }
 
