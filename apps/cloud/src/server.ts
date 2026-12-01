@@ -2254,13 +2254,19 @@ export function startCloud(
                 }, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
-                if (error instanceof SharedTabletBaseUnavailable) {
-                  // Older daemons treated 409 as permission to overwrite
-                  // from the relay. Keep the local edit for reconciliation.
-                  return json({ error: "Shared tablet edit needs its original revision", reason: "missing-tablet-base" }, 422);
-                }
-                if (error instanceof SharedTabletInkConflict) {
-                  return json({ error: "A tablet reused an ink ID for a different stroke", reason: "ambiguous-tablet-ink" }, 422);
+                if (error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
+                  // Older daemons treat 409 as permission to fetch a different
+                  // page. A 422 keeps the tablet edit; the current revision
+                  // binds a new daemon's deferred pull to this exact relay head.
+                  const currentRevision = store.isOpModePage(user, doc, page)
+                    ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
+                  const missing = error instanceof SharedTabletBaseUnavailable;
+                  return json({
+                    error: missing ? "Shared tablet edit needs its original revision"
+                      : "A tablet reused an ink ID for a different stroke",
+                    reason: missing ? "missing-tablet-base" : "ambiguous-tablet-ink",
+                    currentRevision,
+                  }, 422);
                 }
                 throw error;
               }

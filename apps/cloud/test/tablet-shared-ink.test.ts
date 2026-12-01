@@ -53,10 +53,9 @@ function relay(root: string, user: string) {
     const cloud = startCloud({ port: 0, db })
     const origin = `http://localhost:${cloud.port}`
     const headers = { authorization: `Bearer dev:${user}` }
-    const url = origin + `/api/documents/${DOC}/pages/${PAGE}/rm`
     return {
-        cloud, origin, db, url,
-        page: () => fetch(url, { headers }),
+        cloud, origin, db,
+        page: (id = PAGE) => fetch(origin + `/api/documents/${DOC}/pages/${id}/rm`, { headers }),
         revisions: () => fetch(origin + '/api/revisions', { headers }),
         async pair() {
             const response = await fetch(origin + '/api/pair', { method: 'POST', headers, body: '{}' })
@@ -68,8 +67,8 @@ function relay(root: string, user: string) {
             const response = await fetch(origin + '/api/devices/' + device.id, { method: 'DELETE', headers })
             expect(response.ok).toBe(true)
         },
-        put(token: string, native: Uint8Array, base: string) {
-            return fetch(url, {
+        put(token: string, native: Uint8Array, base: string, id = PAGE) {
+            return fetch(origin + `/api/documents/${DOC}/pages/${id}/rm`, {
                 method: 'PUT',
                 headers: { 'x-device-token': token, 'x-base-revision': base },
                 body: native as unknown as BodyInit,
@@ -90,6 +89,7 @@ function tablet(root: string, relayOrigin: string, name: string, token: string) 
     let child: Subprocess | undefined
     return {
         dir, native,
+        readState: () => JSON.parse(readFileSync(join(home, 'cloud-state.json'), 'utf8')),
         start() {
             child = spawn([DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', dir,
                 '--templates-dir', templates, '--cloud-config', config], {
@@ -325,3 +325,55 @@ test('a redrawn stroke reusing a deleted ink ID is not silently acknowledged', a
         rmSync(root, { force: true, recursive: true })
     }
 })
+
+
+daemonTest('more than 500 rejected-page notifications do not starve an unrelated page', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-shared-ink-feed-'))
+    const user = 'shared-ink-feed'
+    const service = relay(root, user)
+    const a = tablet(root, service.origin, 'source', await service.pair())
+    const b = await service.pair()
+    const other = 'a3333333-3333-4333-a333-333333333333'
+    const healthy = join(a.dir, DOC, other + '.rm')
+    const original = edit(edit(empty(), 100, AUTHOR_A), 200, AUTHOR_A)
+    const refused = edit(original, 300, AUTHOR_A, 200)
+    const baseHash = new Bun.CryptoHasher('sha256').update(original).digest('hex')
+    const key = `${DOC}/${PAGE}`
+    try {
+        writeFileSync(join(a.dir, DOC + '.metadata'), JSON.stringify({
+            visibleName: 'Independent pending page', parent: '', type: 'DocumentType', lastModified: '1750000000000',
+        }))
+        writeFileSync(join(a.dir, DOC + '.content'), JSON.stringify({
+            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: PAGE }, { id: other }] },
+        }))
+        writeFileSync(a.native, original)
+        const baseline = edit(empty(), 700, AUTHOR_A)
+        writeFileSync(healthy, baseline)
+        a.start()
+        await until(async () => a.observed(baseHash) && (await service.page(other)).ok)
+        await a.stop()
+        const removed = await service.put(b, edit(original, null, AUTHOR_B, 200), baseHash)
+        expect(removed.ok).toBe(true)
+        const { revision: confirmedHead } = await removed.json() as { revision: string }
+        writeFileSync(a.native, refused)
+        a.start()
+        await until(() => a.readState().deferred_pages?.[key]?.refusal?.currentRevision === confirmedHead)
+
+        // The route returns at most 500 rows. More than one response should
+        // be consumable even when that rejected page occupies the first one.
+        for (let i = 0; i < 505; i++) service.cloud.store.recordOpChange(user, DOC, PAGE, 'synthetic-feed')
+        const remote = await service.page(other)
+        expect((await service.put(b, edit(baseline, 800, AUTHOR_B), remote.headers.get('x-rm-revision')!, other)).ok).toBe(true)
+        const latest = service.cloud.store.latestChangeSeq(user)
+        // No restart or 40-tick full reconciliation to mask a blocked feed.
+        await until(() => a.readState().since === latest && liveXs(readFileSync(healthy)).join() === '700,800')
+        const left = a.readState()
+        expect(left.revisions[key]).toBe(baseHash)
+        expect(left.pushed[key]).toBe(baseHash)
+        expect(Buffer.from(readFileSync(a.native))).toEqual(Buffer.from(refused))
+    } finally {
+        await a.stop()
+        service.cloud.stop()
+        rmSync(root, { force: true, recursive: true })
+    }
+}, 35_000)
