@@ -25,6 +25,16 @@ function reindex(block: RootTextBlock, expand = charsIn): void {
     block.text.items = new CrdtSequence<string | number>(block.textItems.flatMap(expand))
 }
 
+function isOpaqueRootText(block: RmDocument['blocks'][number]): block is RawBlock {
+    return block.type === 'raw' && block.blockType === BlockType.RootText
+}
+
+export function assertNoOpaqueRootText(doc: RmDocument): void {
+    if (doc.blocks.some(isOpaqueRootText)) {
+        throw new RootTextWireConflict('This page already contains native text Weft cannot edit')
+    }
+}
+
 /** Create an empty root text column (device defaults) on a page without
  *  one. Throws if the page already has typed text. */
 export function createRootText(
@@ -32,6 +42,7 @@ export function createRootText(
     opts: { posX?: number; posY?: number; width?: number } = {},
 ): void {
     if (doc.rootTextBlock) throw new Error('page already has root text')
+    assertNoOpaqueRootText(doc)
     const text: Text = {
         kind: 'text',
         items: new CrdtSequence<string | number>([]),
@@ -421,11 +432,8 @@ export function mergeLegacyRootTextInto(base: RmDocument, other: RmDocument): vo
 }
 
 function verifyOpaqueRootText(base: RmDocument, other: RmDocument): void {
-    const unknown = (doc: RmDocument) => doc.blocks.filter(
-        (block): block is RawBlock => block.type === 'raw' && block.blockType === BlockType.RootText,
-    )
-    const baseRaw = unknown(base)
-    const otherRaw = unknown(other)
+    const baseRaw = base.blocks.filter(isOpaqueRootText)
+    const otherRaw = other.blocks.filter(isOpaqueRootText)
     if (otherRaw.length || (baseRaw.length && other.rootTextBlock)) {
         if (baseRaw.length !== otherRaw.length || baseRaw.some((block, i) => {
             const peer = otherRaw[i]!
