@@ -26,7 +26,6 @@ import {
     type TLDrawShape,
     type TLEventInfo,
     type TLShape,
-    type TLRichText,
     type TLShapeId,
     type TLRichText,
 } from 'tldraw'
