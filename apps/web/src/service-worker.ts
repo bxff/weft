@@ -63,8 +63,10 @@ async function matchesBuild(response: Response, hash: string): Promise<boolean> 
     return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('') === hash
 }
 
-async function stageAsset(cache: Cache, path: string, hash?: string, previous?: Cache): Promise<void> {
-    const old = await previous?.match(path)
+async function stageAsset(cache: Cache, path: string, hash?: string, previousName?: string): Promise<void> {
+    // The predecessor can be retired while this release stages. Looking up
+    // its name must not recreate an empty cache after that happens.
+    const old = previousName ? await caches.match(path, { cacheName: previousName }) : undefined
     // Reuse immutable URLs. A stable filename is safe only when its bytes
     // match, even if the response was freshly downloaded during a rollout.
     const response = old && (!hash || await matchesBuild(old, hash)) ? old : await fetchPublicFile(path, false, !!hash)
@@ -88,9 +90,8 @@ worker.addEventListener('install', (event) => {
             await stageAsset(cache, environment, stableHashes[environment])
             // Never activate a shell-only cache over one that may already work offline.
             if (previousName) {
-                const previous = await caches.open(previousName)
                 for (let i = 0; i < assets.length; i += 4) {
-                    await Promise.all(assets.slice(i, i + 4).map(path => stageAsset(cache, path, stableHashes[path], previous)))
+                    await Promise.all(assets.slice(i, i + 4).map(path => stageAsset(cache, path, stableHashes[path], previousName)))
                 }
             }
             // A cached shell must keep its own environment even if the
