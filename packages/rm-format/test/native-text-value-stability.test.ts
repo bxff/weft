@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { BlockType, writeBlock } from '../src/blocks'
-import { crdtId, deleteText, insertText, RmDocument } from '../src/index'
+import { crdtId, deleteText, insertText, linearizeRootText, mergeRootTextInto, RmDocument, RootTextWireConflict } from '../src/index'
 import { TaggedBlockWriter } from '../src/tagged-block'
 
 const AUTHOR = '3db60462-7158-4c31-a2dd-0f47d0064342'
@@ -68,4 +68,41 @@ test('an unknown trailing value field remains an opaque byte-exact block', () =>
     const document = RmDocument.parse(original)
     expect(document.rootTextBlock).toBeNull()
     expect(document.serialize()).toEqual(original)
+})
+
+const displayed = (page: RmDocument) =>
+    linearizeRootText(page.tree().rootText!).map(para => para.spans.map(span => span.text).join('')).join('\n')
+
+test.each([true, false])('an exact-base deletion can intentionally split a protected value (publisher=%s)', publisher => {
+    const bytes = nativePage('\uFEFFNotebook')
+    const original = RmDocument.parse(bytes)
+    const edited = RmDocument.parse(bytes)
+    deleteText(edited, [ITEM])
+    const [base, peer] = publisher ? [edited, original] : [original, edited]
+    mergeRootTextInto(base, peer, { ancestor: RmDocument.parse(bytes) })
+    expect(displayed(base)).toBe('otebook')
+    expect(RmDocument.parse(base.serialize()).rootTextBlock!.textItems.some(item => item.valueWire)).toBe(false)
+})
+
+test('concurrent runs outside an untouched native value retain its original bytes', () => {
+    const bytes = nativePage('\uFEFFNotebook')
+    const browser = RmDocument.parse(bytes)
+    const peer = RmDocument.parse(bytes)
+    const end = crdtId(ITEM.part1, ITEM.part2 + 'Notebook'.length - 1)
+    insertText(browser, end, '[WEB]', { authorUuid: '11111111-0000-4000-a000-000000000001' })
+    insertText(peer, end, '[PEER]', { authorUuid: '22222222-0000-4000-a000-000000000001' })
+    mergeRootTextInto(browser, peer, { ancestor: RmDocument.parse(bytes) })
+    const saved = RmDocument.parse(browser.serialize())
+    expect(displayed(saved)).toBe('Notebook[WEB][PEER]')
+    expect(saved.rootTextBlock!.textItems[0]!.valueWire?.bytes)
+        .toEqual(RmDocument.parse(bytes).rootTextBlock!.textItems[0]!.valueWire?.bytes)
+})
+
+test('a merge cannot discard a protected value without evidence of an explicit edit', () => {
+    const bytes = nativePage('\uFEFFNotebook')
+    const base = RmDocument.parse(nativePage('Notebook'))
+    const other = RmDocument.parse(bytes)
+    const before = base.serialize()
+    expect(() => mergeRootTextInto(base, other)).toThrow(RootTextWireConflict)
+    expect(base.serialize()).toEqual(before)
 })

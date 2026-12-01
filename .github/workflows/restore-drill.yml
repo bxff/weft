@@ -1,0 +1,84 @@
+name: Clean-host restore drill
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/restore-drill.yml
+      - scripts/restore-drill.ts
+      - apps/cloud/src/backup.ts
+      - apps/cloud/src/offline-restore-ledger.ts
+      - apps/cloud/src/restore-backup.ts
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      generation: ${{ steps.capture.outputs.generation }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - id: capture
+        run: |
+          mkdir "$RUNNER_TEMP/drill"
+          generation=$(bun scripts/restore-drill.ts capture "$RUNNER_TEMP/drill")
+          test "$generation" = 1
+          echo "generation=$generation" >> "$GITHUB_OUTPUT"
+          tar -C "$RUNNER_TEMP/drill" -czf "$RUNNER_TEMP/archive.tar.gz" archive
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: synthetic-archive
+          path: ${{ runner.temp }}/archive.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: synthetic-external-ledger
+          path: ${{ runner.temp }}/drill/external/
+          retention-days: 1
+          if-no-files-found: error
+
+  restore:
+    needs: capture
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: synthetic-archive
+          path: ${{ runner.temp }}/drill
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: synthetic-external-ledger
+          path: ${{ runner.temp }}/drill/external
+      - name: Restore offline and open the retained notebook on a fresh relay
+        env:
+          WEFT_DELETION_LEDGER_PATH: ${{ runner.temp }}/drill/external/ledger.sqlite
+          WEFT_DELETION_DEPLOYMENT: restore-drill
+          WEFT_DELETION_MIN_GENERATION: ${{ needs.capture.outputs.generation }}
+        run: |
+          root="$RUNNER_TEMP/drill"
+          tar -C "$root" -xzf "$root/archive.tar.gz"
+          captures=("$root/archive"/*)
+          test "${#captures[@]}" -eq 1
+          restore() {
+            bun apps/cloud/src/restore-backup.ts --offline --archive "${captures[0]}" \
+              --destination "$root/restored" --ledger "$WEFT_DELETION_LEDGER_PATH" \
+              --deployment "$WEFT_DELETION_DEPLOYMENT" --minimum-generation "$1"
+          }
+          if restore "$((WEFT_DELETION_MIN_GENERATION + 1))" 2>"$root/refused.log"; then exit 1; fi
+          grep -F 'Ledger is stale' "$root/refused.log"
+          test ! -e "$root/restored"
+          restore "$WEFT_DELETION_MIN_GENERATION"
+          bun scripts/restore-drill.ts verify "$root"
