@@ -33,6 +33,7 @@ import {
   deviceLinesReproduced,
   rekeyCloneCollisions,
   diffToOps,
+  preserveSharedInkDeletes,
   gateTombstonesByBase,
   deviceRemovedTombstones,
   mergeForSnapshot,
@@ -122,6 +123,11 @@ export class BelowFloorError extends Error {
     );
   }
 }
+
+/** A shared tablet write must not guess which ink the tablet has seen. */
+export class SharedTabletBaseUnavailable extends Error {}
+/** The same observed native ID now names materially different ink. */
+export class SharedTabletInkConflict extends Error {}
 
 /** A known checkpoint cannot be read safely. */
 export class CheckpointUnavailableError extends Error {
@@ -394,6 +400,9 @@ export class CloudStore {
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_floors') WHERE name='publication_floor'").get()) {
       this.db.run("ALTER TABLE page_floors ADD COLUMN publication_floor INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_floors') WHERE name='shared_tablet_merge'").get()) {
+      this.db.run("ALTER TABLE page_floors ADD COLUMN shared_tablet_merge INTEGER NOT NULL DEFAULT 0");
     }
 
     // Existing change sequence covers normal page writes. Track independent
@@ -873,6 +882,12 @@ export class CloudStore {
       : null;
   }
 
+  hasLegacyPage(user: string, doc: string, page: string): boolean {
+    return !!this.db.query(
+      "SELECT 1 FROM pages WHERE user_id=? AND doc=? AND page=?",
+    ).get(user, doc, page);
+  }
+
   /** CAS write; returns new revision or {conflict} with the current one. */
   putPage(
     userId: string,
@@ -1255,6 +1270,8 @@ export class CloudStore {
    * `baseRevision` (the daemon's x-base-revision) scopes deletion detection
    * to the causal base when it can be reconstructed — see reconstructAtMarker
    * and deviceRemovedTombstones for the exact-vs-heuristic split.
+   * Shared devices must provide that exact base and, before the first
+   * requested change to a legacy page, keep it as the common snapshot.
    */
   applyDevicePut(
     user: string,
@@ -1264,22 +1281,58 @@ export class CloudStore {
     baseRevision = "",
     originClient = "rmsyncd",
     checkStorage?: (before: number, after: number) => void,
+    sharedTablet = false,
   ): { revision: string; changed: boolean; merged: boolean } {
-    return this.publishPage(user, doc, page, () => {
+    const publish = () => this.publishPage(user, doc, page, () => {
       const before = checkStorage ? this.usageBytes(user, "created") : 0;
       const stagedCount = this.stagedPageFiles!.length;
-      const result = this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient);
+      let promoted = false;
+      if (sharedTablet && !this.isOpModePage(user, doc, page)) {
+        const blob = this.getPage(user, doc, page);
+        if (!blob) throw new SharedTabletBaseUnavailable();
+        if (Buffer.compare(blob.bytes, bytes) === 0) {
+          // Lost ACK or a replica beginning with identical bytes. No write or
+          // mode change is needed to acknowledge the current legacy revision.
+          return { revision: blob.revision, changed: false, merged: false };
+        }
+        if (blob.revision !== baseRevision) throw new SharedTabletBaseUnavailable();
+
+        // Pin the common state *before* applying this first edit. Keep the
+        // legacy row unchanged: another offline tablet may still reference
+        // the same exact native SHA instead of an ops revision.
+        this.seedBase(user, doc, page, blob.bytes);
+        promoted = true;
+      }
+      const result = this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet);
+      if (promoted && !result.changed) {
+        this.recordOpChange(user, doc, page, originClient);
+        result.changed = true; // invalidate revision ETags on mode change
+      }
+      if (sharedTablet) {
+        // A revoke/expiry does not erase edits the old sibling already made.
+        // Keep the shared merge rules attached to this page, not the registry.
+        this.db.run(`INSERT INTO page_floors(user_id, doc, page, shared_tablet_merge) VALUES (?,?,?,1)
+          ON CONFLICT(user_id, doc, page) DO UPDATE SET shared_tablet_merge=1
+          WHERE shared_tablet_merge=0`, [user, doc, page]);
+      }
       if (checkStorage && this.stagedPageFiles!.length > stagedCount) {
         this.pruneSupersededSnapshots(user, doc, page);
       }
       checkStorage?.(before, this.usageBytes(user, "created"));
+      if (sharedTablet && this.stagedPageFiles!.length > stagedCount) {
+        // The ACK will leave peers referring to these files. Persist them
+        // and their directory entries before the FULL SQLite commit.
+        for (const path of this.stagedPageFiles!.slice(stagedCount)) this.syncPath(path);
+        this.syncSnapshotDirectories();
+      }
       return result;
     });
+    return sharedTablet ? withFullDurability(this.db, publish, "at-least-FULL") : publish();
   }
 
   private mergeDevicePage(
     user: string, doc: string, page: string, bytes: Uint8Array,
-    baseRevision: string, originClient: string,
+    baseRevision: string, originClient: string, requireExactBase: boolean,
   ): { revision: string; changed: boolean; merged: boolean } {
     const { bytes: prev, revision } = this.reconstructDevicePage(user, doc, page);
     if (Buffer.compare(prev, bytes) === 0) {
@@ -1289,7 +1342,13 @@ export class CloudStore {
         (/^[0-9a-f]{64}$/.test(baseRevision) && sha256hex(prev) === baseRevision)
       ? prev
       : baseRevision ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
+    if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
+    const reconciled = requireExactBase && causalBase && !currentNativeBase
+      ? preserveSharedInkDeletes(causalBase, prev, bytes) : bytes;
+    if (!reconciled) throw new SharedTabletInkConflict();
+    const repairedStaleInk = reconciled !== bytes;
+    bytes = reconciled;
     // Backup-restore CLONES can share an author uuid + Lamport counter, so
     // two different concurrently-drawn strokes alias one (author, clock)
     // id and the diff silently drops one (attack panel). Re-key the
@@ -1405,7 +1464,7 @@ export class CloudStore {
     return {
       revision: this.deviceRevision(user, doc, page),
       changed,
-      merged: rekey.rekeyed > 0 || contentBeyond(bytes, after),
+      merged: repairedStaleInk || rekey.rekeyed > 0 || contentBeyond(bytes, after),
     };
   }
 
@@ -3389,6 +3448,19 @@ export class CloudStore {
   /** Existing relay enrollment, without reading raw device credentials. */
   hasPairedDevice(userId: string): boolean {
     return !!this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? LIMIT 1").get(userId);
+  }
+
+  requiresSharedTabletMerge(user: string, doc: string, page: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM page_floors WHERE user_id=? AND doc=? AND page=?
+      AND shared_tablet_merge=1`).get(user, doc, page);
+  }
+
+  /** Unused install codes do not count as a second tablet. Device auth
+   * records last_used_at before reaching the write route. */
+  hasMultipleDeviceClients(user: string): boolean {
+    return !!this.db.query(
+      "SELECT 1 FROM device_tokens WHERE user_id=? AND last_used_at IS NOT NULL LIMIT 1 OFFSET 1",
+    ).get(user);
   }
 
   /** A user's paired devices. Returns the full token (owner-only session) so
