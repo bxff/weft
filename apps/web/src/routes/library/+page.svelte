@@ -7,6 +7,7 @@
     import { readCachedDocumentList } from '$lib/library-cache'
     import { clerkEnabled, signIn, signOut, ensureClerk, isKnownSignedOut, libraryViewScope, libraryUserLabel } from '$lib/auth'
     import { EngineFailure, type DocumentInfo } from '@weft/sync-engine'
+    import DuplicateRecovery from '$lib/components/DuplicateRecovery.svelte'
     import AuthImg from '$lib/components/AuthImg.svelte'
     import { clearAssetMisses } from '$lib/authedAsset'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
@@ -48,6 +49,7 @@
     }
 
     let viewScope = $state<string | null>(null)
+    let duplicateTarget = $state<DocumentInfo | null>(null)
     let checkingAccount = $state(true)
     let signingOut = $state(false)
     let leaving = () => {}
@@ -58,6 +60,7 @@
         if (scope !== null && scope === rejectedScope) return
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
+            duplicateTarget = null
             viewScope = scope
             setupState = 'checking'
             const cached = readCachedDocumentList(scope)
@@ -769,8 +772,15 @@
                                 <span class="shrink-0 text-[10.5px]" style="color: var(--gray-7)">{sortCaption(doc)}</span>
                             </div>
                         </a>
-                        <div class="flex items-baseline justify-between">
+                        <div class="flex flex-wrap items-baseline justify-between gap-x-2">
                             <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
+                            {#if doc.type === 'notebook' && doc.pages.length <= 32}
+                                <button
+                                    class="text-[10.5px] text-gray-7 hover:underline"
+                                    aria-label={`Recover shapes for ${doc.name}`}
+                                    onclick={() => (duplicateTarget = doc)}
+                                >recover shapes…</button>
+                            {/if}
                             <button
                                 class="wf-move-btn text-[10.5px]"
                                 style="color: var(--gray-6); background: none; border: none; cursor: pointer; padding: 0"
@@ -790,6 +800,11 @@
         {/if}
     </main>
 
+    {#if viewScope && duplicateTarget}
+        {#key duplicateTarget}
+            <DuplicateRecovery scope={viewScope} target={duplicateTarget} documents={docs} close={() => (duplicateTarget = null)} />
+        {/key}
+    {/if}
     {#if viewScope && moveTarget}
         {#snippet moveNode(items: DocumentInfo[], depth: number)}
             {#each items as f (f.id)}

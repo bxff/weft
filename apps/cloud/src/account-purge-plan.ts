@@ -10,10 +10,11 @@ export const ACCOUNT_PURGE_ORDER = [
   "page_ops", "page_snapshots", "files", "user_quotas",
   "recovery_imports", "duplicate_recoveries", "recovery_epochs", "user_usage",
 ] as const;
-// Guarded notebook saves may add these tables even when disabled at runtime.
+// Guarded publications may add these tables even when disabled at runtime.
 const RECEIPT_TABLES = {
   page_op_batch_receipts: ["batch_id", "first_seq", "last_seq"],
   page_snapshot_receipts: ["publication_id", "base_seq", "seq", "merged"],
+  page_native_branch_receipts: ["capture_id", "op_seq", "snapshot_seq", "merged"],
 } as const;
 type ReceiptTable = keyof typeof RECEIPT_TABLES;
 const RECEIPT_NAMES = Object.keys(RECEIPT_TABLES) as ReceiptTable[];

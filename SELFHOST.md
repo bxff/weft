@@ -360,6 +360,14 @@ to survive provider-level loss):
 Restore = stop container, copy the newest snapshot pair back into /data,
 start. Test it once before launch, not during an incident.
 
+For durable browser image saves, upgrade the relay before the browser. See the
+[rollout and rollback notes](docs/image-publication-rollout.md). The new browser
+saves the original photo and its intended placement locally before sending
+either. To recover interrupted photo uploads, open the browser over HTTPS
+or at localhost. Remote plaintext browser sessions still upload photos
+through the original path. If Weft cannot confirm an image save, check the
+notebook before re-adding it. Do not clear browser site data while an image save is unresolved.
+
 ### Optional tablet recovery checkpoints
 
 Normal tablet sync does not write recovery checkpoints. To capture editable
@@ -383,16 +391,22 @@ Tablet Duplicate creates a separate notebook and does not automatically copy
 its editable Weft state. A folder move retains the original notebook identity
 and its overlay. This process covers whole notebook duplicates.
 
-The `restore-duplicate` command can attach the editable overlay from a selected
-source notebook on this relay to an already synced duplicate. Wait for both
+In the library, choose **recover shapes…** on the duplicate before opening it
+in the browser. Weft checks for source notebooks with matching native pages.
+Select the original, review its current page revisions and choose **Copy editable
+shapes**. If several originals match, use the notebook names and IDs to identify
+the one whose current shapes you want. The `restore-duplicate` command below
+provides the same preview and copy by notebook ID.
+
+Wait for both
 notebooks to finish syncing and keep the duplicate closed in the browser and
 idle on the tablet until recovery completes. The relay can check only edits
 and assets it has received. Tablet edits that arrive later still use regular
 sync. Both notebooks must have
 1–32 blank-template pages, with an unambiguous byte-for-byte match for every
-page. This command supports up to 16 MiB per notebook and requires complete
+page. Recovery supports up to 16 MiB per notebook and requires complete
 source checkpoints. Pages with images, assets, or existing destination
-browser state already on the relay are outside this command. The preview uses
+browser state already on the relay are outside this recovery flow. The preview uses
 the source's current relay checkpoints. Identical native bytes can represent
 several different browser overlays, so confirm these are the source revisions
 you want. To restore the original notebook from saved tablet checkpoints into
@@ -445,9 +459,11 @@ The manifest uses these fields.
 | `baseSha256`, `branchSha256` | Lowercase SHA-256 digests of the two files. |
 
 Edits to existing strokes, layers, text, or images require a different
-workflow. The relay refuses an unsupported capture and a changed head.
+workflow. The relay refuses unsupported captures and new requests based on
+a changed head.
 The command prints the accepted revision and capture digest on success.
-If the reply is lost or the head changes, keep both files and inspect the
-relay page. Updating the head and retrying an old capture can restore a
-stroke erased after the first attempt. The command leaves the capture
-files and live notebook store intact.
+If the reply is lost, retry the original manifest and files with the same
+device link. The relay returns the original acceptance even if newer edits
+have changed the page. To see what is on the page now, read its current
+revision. If the relay refuses the request because the head changed, keep
+both files and inspect the relay page before preparing a new capture.

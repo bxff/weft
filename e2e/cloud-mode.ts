@@ -15,20 +15,21 @@ export const CLOUD_ORIGIN = 'http://localhost:9100'
  * commutative op channel) is the sole web sync path — the blob-CAS kill-switch
  * was removed pre-launch, so there is nothing to select.
  */
-export function useCloudMode(): void {
+export function useCloudMode({ managedHosted = false } = {}): void {
     test.use({ extraHTTPHeaders: { authorization: `Bearer dev:${E2E_USER}` } })
     test.beforeEach(async ({ page }) => {
         await page.addInitScript(
-            ([url, user]) => {
+            ([url, user, hosted]) => {
                 // weft-server-url is the cloud-url override read by settings.ts
-                localStorage.setItem('weft-server-url', url!)
+                if (hosted) localStorage.removeItem('weft-server-url')
+                else localStorage.setItem('weft-server-url', url!)
                 localStorage.setItem('weft-dev-user', user!)
                 // empty clerk pk disables Clerk so the dev-token path is used
                 // (the build bakes in a real pk; this runtime override turns it off)
                 localStorage.setItem('weft-clerk-pk', '')
                 localStorage.removeItem('weft-docs-cache')
             },
-            [CLOUD_ORIGIN, E2E_USER],
+            [CLOUD_ORIGIN, E2E_USER, managedHosted] as const,
         )
     })
 }

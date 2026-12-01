@@ -297,7 +297,8 @@ test('a separately staged ink branch merges from its pinned base, never the live
         const accepted = await publish()
         expect(accepted.status).toBe(200)
         const merged = store.reconstructDevicePage(U, D, P)
-        expect(await accepted.json()).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(native) })
+        const receipt = await accepted.json()
+        expect(receipt).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(native) })
         const after = RmDocument.parse(merged.bytes)
         const starts = after.blocks.flatMap(block =>
             block.type === 'sceneLineItem' && block.line && block.deletedLength === 0
@@ -308,9 +309,35 @@ test('a separately staged ink branch merges from its pinned base, never the live
         expect(after.layers().find(layer => layer.label === 'Concurrent layer')?.nodeId).toEqual(concurrentLayer)
         expect(after.blocks.find(block => block.type === 'sceneLineItem'
             && block.line?.points[0]?.x === 20)).toMatchObject({ parentId: concurrentLayer })
-        // The same immutable request is safe after an ambiguous reply.
-        expect((await publish()).status).toBe(412)
+        const settledFeed = store.changesSince(U, 0)
+        const used = store.usageBytes(U, 'created')
+        // An exact historical reply uses no retained quota.
+        store.setUserQuota(U, 'created', used + 1)
+        const repeated = await publish()
+        expect(repeated.status).toBe(200)
+        expect(await repeated.json()).toEqual(receipt)
         expect(store.reconstructDevicePage(U, D, P)).toEqual(merged)
+        expect(store.usageBytes(U, 'created')).toBe(used)
+
+        // Even an empty append would retain a new receipt, so refuse it
+        // atomically if the receipt alone would exceed the retained quota.
+        const noOp = () => publish({
+            'x-base-revision': merged.revision,
+            'x-weft-native-base-sha256': hash(merged.bytes),
+            'if-match': `"${merged.revision}"`,
+        }, merged.bytes)
+        const blocked = await noOp()
+        expect(blocked.status).toBe(507)
+        expect(await blocked.json()).toMatchObject({ reason: 'quota' })
+        expect(store.usageBytes(U, 'created')).toBe(used)
+        store.setUserQuota(U, 'created', 0)
+        const noOpAccepted = await noOp()
+        expect(noOpAccepted.status).toBe(200)
+        expect(await noOpAccepted.json()).toEqual({
+            revision: merged.revision, merged: false, branchSha256: hash(merged.bytes),
+        })
+        expect(store.usageBytes(U, 'created')).toBeGreaterThan(used)
+        expect(store.changesSince(U, 0)).toEqual(settledFeed)
     } finally {
         relay.stop()
     }
