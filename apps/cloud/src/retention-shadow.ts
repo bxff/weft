@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { CloudStore } from "./store";
 
 const WINDOW_MS = 50 * 24 * 60 * 60 * 1000;
@@ -110,7 +111,7 @@ async function documentState(store: CloudStore, user: string, doc: Document, sou
   // Tablet receipt binds exactly the native bytes and all captured assets.
   // The independently restored relay copy must also match the editable overlay and history.
   const native = digest([doc.type, doc.pages, source, pages.map(page => [page.native, page.assets])]);
-  const editable = digest([native, pages.map(page => page.editable)]);
+  const editable = digest([native, ref?.mime, pages.map(page => page.editable)]);
   return { native, editable };
 }
 
@@ -144,6 +145,10 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
     if (live.isAccountFenced(input.user)) throw new Error("Account is fenced");
     const usedBytes = live.usageTotal(input.user);
     const usage = live.documentUsage(input.user);
+    const incoming = input.incoming;
+    const replaced = incoming?.class === "sources" ? usage.get(incoming.doc)?.sources ?? 0 : 0;
+    const growth = (incoming?.bytes ?? 0) - replaced;
+    const needed = input.capBytes > 0 ? Math.max(0, usedBytes + growth - input.capBytes) : 0;
     const restored = backups.map(path => {
       const store = open(path);
       return { store, catalog: new Map(catalog(store, input.user).map(doc => [doc.id, doc])), usage: store.documentUsage(input.user) };
@@ -151,6 +156,7 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
     const byDoc = new Map((input.evidence ?? []).map(item => [item.doc, item]));
     const residentPages = live.documentStoredPages(input.user);
     const docs = [];
+    const eligibleSources = new Set<string>();
     for (const doc of catalog(live, input.user)) {
       const sizes = usage.get(doc.id) ?? { created: 0, sources: 0, payload: 0 };
       const archivedBytes = restored.reduce((sum, backup) => sum + bytesOf(backup.usage.get(doc.id) ?? {
@@ -171,24 +177,26 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
         lastCompletedAt = completeSync(record, revision, input.now);
         const knownPages = new Set(doc.pages?.map(page => page.id));
         const orphanedPages = [...(residentPages.get(doc.id) ?? [])].some(page => !knownPages.has(page));
+        const expired = lastCompletedAt !== null && input.now - lastCompletedAt >= WINDOW_MS;
         if (input.plan === "plus") status = "plus-no-cutoff";
         else if (input.plan === "unknown") status = "plan-unproven";
         else if (!state || orphanedPages || !bytesOf(sizes)) status = "hosted-state-unproven";
         else if (lastCompletedAt === null) status = "activity-unproven";
-        else if (input.now - lastCompletedAt < WINDOW_MS) status = "recent";
+        else if (!expired && !(needed && sizes.sources)) status = "recent";
         else if (record?.tablet?.revision !== revision || record?.tablet?.pendingEdits !== false) status = "tablet-unproven";
         else if (input.incoming?.doc === doc.id) status = "incoming-document";
         else {
-          status = "independent-history-unproven";
+          status = expired ? "independent-history-unproven" : "recent";
           const history = live.documentHistoryDigest(input.user, doc.id);
           for (const backup of restored) {
             const archived = backup.catalog.get(doc.id);
-            if (!archived) continue;
+            if (!archived || !isDeepStrictEqual(doc, archived)) continue;
             try {
               const restoredState = await documentState(backup.store, input.user, archived, backup.usage.get(doc.id)?.sources ?? 0);
               if (restoredState?.editable === state.editable
                 && backup.store.documentHistoryDigest(input.user, doc.id) === history) {
-                status = "window-candidate";
+                if (expired) status = "window-candidate";
+                else eligibleSources.add(doc.id);
                 break;
               }
             } catch {
@@ -213,27 +221,30 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
       });
     }
 
-    const incoming = input.incoming;
-    const replaced = incoming?.class === "sources" ? usage.get(incoming.doc)?.sources ?? 0 : 0;
-    const growth = (incoming?.bytes ?? 0) - replaced;
-    const needed = input.capBytes > 0 ? Math.max(0, usedBytes + growth - input.capBytes) : 0;
     const wouldRotate = incoming?.class === "sources" && needed
       ? live.previewSourceRotation(input.user, incoming.doc, needed) ?? [] : [];
     const rotationBytes = wouldRotate.reduce((bytes, item) => bytes + item.size, 0);
     const candidates = docs.filter(doc => doc.status === "window-candidate");
     const candidateBytes = candidates.reduce((bytes, doc) => bytes + doc.meteredBytes, 0);
+    const remaining = needed - candidateBytes;
+    const pressureRotation = incoming && remaining > 0 && eligibleSources.size
+      ? live.previewSourceRotation(input.user, incoming.doc, remaining, eligibleSources) ?? [] : [];
+    const pressureBytes = pressureRotation.reduce((bytes, source) => bytes + source.size, 0);
+    const archivedPressureBytes = pressureRotation.reduce((sum, source) =>
+      sum + restored.reduce((bytes, backup) => bytes + (backup.usage.get(source.doc)?.sources ?? 0), 0), 0);
     const admission = (reclaimed: number) => !incoming ? "not-requested"
       : reclaimed >= needed ? "fits" : "pause";
     return {
       plan: input.plan, usedBytes, capBytes: input.capBytes, needed, docs,
       capOnly: { wouldRotate, reclaimedMeteredBytes: rotationBytes, admission: admission(rotationBytes) },
       window: {
-        candidates: candidates.map(doc => doc.doc), reclaimedMeteredBytes: candidateBytes,
-        reclaimablePayloadBytes: candidates.reduce((bytes, doc) => bytes + doc.storedPayloadBytes, 0),
-        retainedBackupMeteredBytes: candidates.reduce((bytes, doc) => bytes + doc.archivedBytes, 0),
-        retainedBackupPayloadBytes: candidates.reduce((bytes, doc) => bytes + doc.archivedPayloadBytes, 0),
+        candidates: candidates.map(doc => doc.doc), wouldRotate: pressureRotation,
+        reclaimedMeteredBytes: candidateBytes + pressureBytes,
+        reclaimablePayloadBytes: candidates.reduce((bytes, doc) => bytes + doc.storedPayloadBytes, pressureBytes),
+        retainedBackupMeteredBytes: candidates.reduce((bytes, doc) => bytes + doc.archivedBytes, archivedPressureBytes),
+        retainedBackupPayloadBytes: candidates.reduce((bytes, doc) => bytes + doc.archivedPayloadBytes, archivedPressureBytes),
         offlineOpensNeedingTablet: candidates.reduce((count, doc) => count + doc.offlineOpens, 0),
-        admission: admission(candidateBytes),
+        admission: admission(candidateBytes + pressureBytes),
       },
     };
   } finally {

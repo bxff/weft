@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -85,6 +86,16 @@ test("the offline observer compares Free expiry with cap pressure and a tablet-o
       method: "PUT", headers: { ...device, "content-type": "application/pdf" }, body: source,
     });
     expect(sourceSaved.ok).toBe(true);
+    // These replay receipts and retained erase metadata do not change the visible page.
+    const ids = [USER, pdf.id, pdf.pages[0]!.id];
+    const erase = JSON.stringify([{ author: crypto.randomUUID(), clock: 7 }]);
+    const live = new Database(db);
+    try {
+      live.query("UPDATE page_snapshots SET unmatched_ink_erases=? WHERE user_id=? AND doc=? AND page=?").run(erase, ...ids);
+      live.query("INSERT INTO page_op_batch_receipts VALUES (?,?,?,'batch','a',1,1)").run(...ids);
+      live.query("INSERT INTO page_snapshot_receipts VALUES (?,?,?,'snapshot','a',0,1,0)").run(...ids);
+      live.query("INSERT INTO page_native_branch_receipts VALUES (?,?,?,'capture','a',0,1,0)").run(...ids);
+    } finally { live.close(); }
     const saved = cloud.store.backup(join(dir, "archives"));
     const restored = join(dir, "restored.db");
     cpSync(join(saved, "weft.db"), restored);
@@ -124,6 +135,61 @@ test("the offline observer compares Free expiry with cap pressure and a tablet-o
     expect(nearCap.window.offlineOpensNeedingTablet).toBe(2);
     expect(nearCap.docs.filter(row => row.status === "window-candidate").every(row => row.browserReady)).toBe(true);
 
+    // Cap pressure can rotate only the source of a colder, independently
+    // recoverable in-window PDF. Its notes, history and receipts stay resident.
+    const pressure = { ...projected, now: START + 49 * DAY, incoming: { doc: incoming.id, bytes: source.length, class: "sources" as const } };
+    const verifiedRotation = await runRetentionShadow(db, pressure);
+    expect(verifiedRotation.window.candidates).toEqual([]);
+    expect(verifiedRotation.window.wouldRotate).toEqual([{ doc: pdf.id, size: source.length }]);
+    expect(verifiedRotation.window.reclaimedMeteredBytes).toBe(source.length);
+    expect(verifiedRotation.window.admission).toBe("fits");
+    const expiredNotebookBytes = nearCap.docs.find(row => row.doc === notebook.id)!.meteredBytes;
+    const combined = await runRetentionShadow(db, {
+      ...pressure, now: at51, incoming: { ...pressure.incoming, bytes: expiredNotebookBytes + source.length },
+      evidence: evidence.map(item => item.doc === pdf.id
+        ? { ...item, sync: { ...item.sync, openedAt: at51, completedAt: at51 } } : item),
+    });
+    expect(combined.window.candidates).toEqual([notebook.id]);
+    expect(combined.window.wouldRotate).toEqual([{ doc: pdf.id, size: source.length }]);
+    expect(combined.window.reclaimedMeteredBytes).toBe(expiredNotebookBytes + source.length);
+    expect(combined.window.admission).toBe("fits");
+    for (const scenario of [
+      { ...pressure, plan: "unknown" as const }, { ...pressure, plan: "plus" as const },
+      { ...pressure, restoredBackups: [] },
+      { ...pressure, evidence: evidence.map(item => ({ ...item, tablet: { ...item.tablet, pendingEdits: true } })) },
+      { ...pressure, evidence: evidence.map(item => ({ ...item, sync: { ...item.sync, result: "failed" as const } })) },
+      { ...pressure, incoming: { ...pressure.incoming, bytes: source.length + 1 } },
+    ]) {
+      const blocked = await runRetentionShadow(db, scenario);
+      expect(blocked.window.wouldRotate).toEqual([]);
+      expect(blocked.window.admission).toBe("pause");
+    }
+    const archive = new Database(restored);
+    try {
+      for (const [table, column, changed, original] of [
+        ["page_snapshots", "unmatched_ink_erases", null, erase],
+        ["page_native_branch_receipts", "request_hash", "b", "a"],
+        ["page_op_batch_receipts", "request_hash", "b", "a"],
+        ["page_snapshot_receipts", "request_hash", "b", "a"],
+      ] as const) {
+        const update = archive.query(`UPDATE ${table} SET ${column}=? WHERE user_id=? AND doc=? AND page=?`);
+        update.run(changed, ...ids);
+        const drift = await runRetentionShadow(db, { ...projected, now: at51 });
+        expect(drift.docs.find(row => row.doc === pdf.id)?.status).toBe("independent-history-unproven");
+        expect((await runRetentionShadow(db, pressure)).window.admission).toBe("pause");
+        update.run(original, ...ids);
+      }
+      const current = JSON.parse(cloud.store.getDocuments(USER));
+      const renamed = structuredClone(current);
+      renamed.documents.find((entry: { id: string }) => entry.id === pdf.id).name = "Different restored name";
+      archive.query("UPDATE documents SET json=? WHERE user_id=?").run(JSON.stringify(renamed), USER);
+      expect((await runRetentionShadow(db, { ...projected, now: at51 })).window.candidates).toEqual([notebook.id]);
+      archive.query("UPDATE documents SET json=?, retired_notebook_pages=? WHERE user_id=?")
+        .run(JSON.stringify(current), JSON.stringify({ [pdf.id]: [crypto.randomUUID()] }), USER);
+      expect((await runRetentionShadow(db, { ...projected, now: at51 })).window.candidates).toEqual([notebook.id]);
+      archive.query("UPDATE documents SET retired_notebook_pages='{}' WHERE user_id=?").run(USER);
+    } finally { archive.close(); }
+    expect(capture.docs.reduce((bytes, doc) => bytes + doc.meteredBytes, 0)).toBe(capture.usedBytes);
     const failed = await runRetentionShadow(db, { ...projected, now: at51, evidence: evidence.map(record => ({
       ...record, sync: { ...record.sync, result: "failed", openedAt: at51, completedAt: at51 },
     })) });
