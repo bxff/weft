@@ -148,8 +148,8 @@ fn write_unit(mnt: &Path, install_dir: &Path) -> Result<(), String> {
 }
 
 /// The injected unit. Mirrors the one `weft setup` installs, pointing at the
-/// persistent /home payload. On first boot the ExecStartPre boot-guard re-creates
-/// the xochitl drop-in + firmware self-check.
+/// persistent /home payload. On first boot the boot guard checks compatibility
+/// before it re-creates the xochitl drop-in.
 fn unit_contents(install_dir: &Path) -> String {
     let d = install_dir.display();
     format!(
@@ -160,12 +160,27 @@ fn unit_contents(install_dir: &Path) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStartPre={d}/boot-guard.sh\n\
+         ExecCondition={d}/boot-guard.sh\n\
+         ExecStartPre={d}/boot-guard.sh --repair\n\
          ExecStart={d}/rmsyncd --cloud-config {d}/cloud.json --ota-survival\n\
          Restart=always\n\
+         RestartPreventExitStatus=78\n\
          RestartSec=3\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_slot_checks_the_interface_before_repairing_the_install() {
+        let unit = unit_contents(Path::new("/home/root/weft"));
+        assert!(unit.contains("ExecCondition=/home/root/weft/boot-guard.sh\n"));
+        assert!(unit.contains("ExecStartPre=/home/root/weft/boot-guard.sh --repair\n"));
+        assert!(unit.contains("RestartPreventExitStatus=78\n"));
+    }
 }
