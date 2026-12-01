@@ -1261,9 +1261,14 @@ fn is_sources_quota_full(status: u16, body: &serde_json::Value) -> bool {
     status == 507 && body.get("class").and_then(|v| v.as_str()) == Some("sources")
 }
 
+#[derive(Deserialize)]
+struct SourceUploadAck {
+    ok: bool,
+}
+
 /// Push the document's source PDF (xochitl converts EPUBs to <doc>.pdf), the
-/// underlay the editor renders behind the ink. Deduped by mtime; a quota
-/// refusal records nothing, so the file retries once budget frees.
+/// underlay the editor renders behind the ink. Deduped by mtime after the relay
+/// confirms the upload; a quota refusal records nothing.
 async fn push_file(
     state: &AppState,
     client: &reqwest::Client,
@@ -1323,7 +1328,13 @@ async fn push_file(
     )
     .await
     {
-        Ok(_) => {
+        Ok(response) => {
+            let ack = bounded_json::<SourceUploadAck>(response, 4096).await;
+            if !ack.is_some_and(|ack| ack.ok) {
+                cloud.transient_upload_failure = true;
+                eprintln!("cloud: file push {doc} received an invalid source upload receipt");
+                return PushFileOutcome::Done;
+            }
             cloud.files.insert(doc.to_string(), mtime);
             // debit the local estimate so the next file in this pass is judged
             // against the remaining room (server usage lags our own writes)
