@@ -11,7 +11,8 @@ import { MemoryStorage, type StorageEntry } from '../src/storage'
 import { FakeDaemon } from '../src/fake-daemon'
 import type { ViewPatch } from '../src/types'
 import { applyOps, type LocalOp } from '../src/apply-ops'
-import { applyInkDeltas, encodeOp, lineBlockToAddOp } from '../src/ops'
+import { applyInkDeltas, encodeOp, idToOpRef, lineBlockToAddOp, OP_END, type AddItemOp } from '../src/ops'
+import { encodeSnapshot } from '../src/snapshot'
 import { RmDocument } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 
@@ -92,6 +93,73 @@ async function settle(...sessions: OfflineSession[]) {
 }
 
 describe('OfflineSession op-mode', () => {
+    test('remembers an unseen erase across pulls and accepts actual same-ID ink from a new checkpoint', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        let connection = {}
+        Object.defineProperty(daemon, 'pageEventsConnection', { get: () => connection })
+        let authority = 'first-relay'
+        Object.defineProperty(daemon, 'snapshotAuthority', { get: () => authority })
+        const session = await openSession(daemon, new MemoryStorage(), 'reader', AUTHOR_A)
+        try {
+            await settle(session)
+            const parent = idToOpRef(session.document, session.document.defaultLayerId()!)
+            const add = (clock: number): AddItemOp => ({
+                op: 'add', id: { author: AUTHOR_B, clock }, parent, left: OP_END, right: OP_END,
+                payload: {
+                    kind: 'line', tool: 2, color: 0, startingLength: 0, thicknessScale: 1, moveId: null,
+                    points: [{ x: 10, y: 10, speed: 0, direction: 0, width: 6, pressure: 255 }],
+                },
+            })
+            await daemon.appendOps(DOC, PAGE, [12, 13].map(clock =>
+                encodeOp({ op: 'tombstone', id: { author: AUTHOR_B.toUpperCase(), clock } })), 'other-tab')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(0)
+
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(12))], 'delayed-tab')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(0)
+            const retired = session.document.blocks.find(block => block.type === 'sceneLineItem')!
+            const previousSlot = retired.itemId.part1
+
+            // Actual native Redo came from a newer checkpoint. Its file-local
+            // author slot can differ from the one chosen during normal replay.
+            const native = RmDocument.empty(AUTHOR_B)
+            applyInkDeltas(native, [add(12)])
+            expect(native.blocks.find(block => block.type === 'sceneLineItem')!.itemId.part1).not.toBe(previousSlot)
+            await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(native.serialize(), { shapes: [] }))
+            await settle(session)
+            expect(liveLines(session.document)).toBe(1)
+
+            // Unmatched evidence for the previous checkpoint cannot suppress
+            // operations after the relay installed the new one.
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(13))], 'post-checkpoint')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(2)
+
+            await daemon.appendOps(DOC, PAGE, [encodeOp({
+                op: 'tombstone', id: { author: AUTHOR_B, clock: 14 },
+            })], 'old-connection')
+            await settle(session)
+            connection = {}
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(14))], 'new-connection')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(3)
+
+            await daemon.appendOps(DOC, PAGE, [encodeOp({
+                op: 'tombstone', id: { author: AUTHOR_B, clock: 15 },
+            })], 'old-relay')
+            await settle(session)
+            authority = 'replacement-relay'
+            await daemon.appendOps(DOC, PAGE, [encodeOp(add(15))], 'new-relay')
+            await settle(session)
+            expect(liveLines(session.document)).toBe(4)
+        } finally {
+            session.dispose()
+        }
+    })
+
+
     test('accepted ink replays without parsing the resident page or rewriting its opaque blocks', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         daemon.subscribe = () => () => {}

@@ -68,6 +68,7 @@ export class HttpTransport implements Transport {
     private assetHandlers = new Set<(event?: PageAssetChange) => void>()
     private docListHandlers = new Set<() => void>()
     private ws: WebSocket | null = null
+    private lastSnapshotAuthority: string | undefined
     private wsBackoff = 500
     private readonly lifetime = new AbortController()
 
@@ -82,6 +83,10 @@ export class HttpTransport implements Transport {
 
     get pageEventsConnection(): WebSocket | undefined {
         return this.ws?.readyState === WebSocket.OPEN ? this.ws : undefined
+    }
+
+    get snapshotAuthority(): string | undefined {
+        return this.lastSnapshotAuthority
     }
 
     close(): void {
@@ -392,6 +397,9 @@ export class HttpTransport implements Transport {
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
         )
+        if (r.ok || r.status === 304) {
+            this.lastSnapshotAuthority = r.headers.get('x-weft-snapshot-authority') || undefined
+        }
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET snapshot ${r.status}` })

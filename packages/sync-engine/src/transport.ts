@@ -81,6 +81,8 @@ export interface Transport {
     /** Upload an image asset into the page's resource dir. */
     putAsset(doc: string, page: string, filename: string, bytes: Uint8Array, canSend?: () => boolean): Promise<void>
     readonly pageEventsConnection?: object | undefined
+    /** Relay generation observed by the latest successful snapshot read, if supported. */
+    readonly snapshotAuthority?: string | undefined
     subscribe(handler: (event: PageEvent) => void, onConnected?: () => void): () => void
 
     // ----- op + snapshot channel -----
