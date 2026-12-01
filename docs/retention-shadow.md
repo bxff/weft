@@ -47,7 +47,8 @@ rotation keeps the hosted ink, shapes and history. If verified colder files
 cannot release enough bytes, the incoming write pauses. Plus and unknown plans
 have no simulated age or early source drops.
 
-The report fingerprints retained checkpoint erase metadata, operation history,
+The report fingerprints all retained checkpoint fields except relocatable file paths,
+verifies the checkpoint bytes, and compares operation history,
 retry receipts, page retirements and covers alongside the current page data. Use a verified stopped restore
 with its matching `weft.db-files` directory for each supplied backup. The
 report counts the metered and stored payload bytes in the supplied copies.
