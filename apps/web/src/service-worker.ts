@@ -9,6 +9,7 @@ const cleanShell = `${base}/app/shell/shell`
 const environment = `${base}/_app/env.js`
 const offlineEnvironmentQuery = `?weft-offline=${encodeURIComponent(version)}`
 const manifestPath = `${base}/_app/offline-notebook.json`
+const stagedHeader = 'x-weft-notebook-staged'
 const entryPaths = ['start', 'app'].map(name => build.find(path => path.startsWith(`${base}/_app/immutable/entry/${name}.`)))
 const immutable = new Set(build.filter((path) => path.startsWith(`${base}/_app/immutable/`)))
 const fonts = files.filter((path) => path.startsWith(`${base}/fonts/`) && /\.(?:[ot]tf|woff2?)$/.test(path))
@@ -84,7 +85,9 @@ worker.addEventListener('install', (event) => {
             throw new Error('The notebook shell and editor assets are from different builds')
         }
         const { assets, stableHashes } = await notebookManifest()
-        const previousName = (await caches.keys()).find(key => key !== cacheName && key.startsWith(cachePrefix))
+        const keys = await caches.keys()
+        const previousName = keys.find(key => key !== cacheName && key.startsWith(cachePrefix))
+        const wasPresent = keys.includes(cacheName)
         const cache = await caches.open(cacheName)
         try {
             await stageAsset(cache, environment, stableHashes[environment])
@@ -97,15 +100,33 @@ worker.addEventListener('install', (event) => {
             // A cached shell must keep its own environment even if the
             // network is available by the time its modules are requested.
             const headers = new Headers(html.headers)
-            for (const name of ['content-encoding', 'content-length', 'etag']) headers.delete(name)
+            for (const name of ['content-encoding', 'content-length', 'etag', stagedHeader]) headers.delete(name)
+            if (previousName) headers.set(stagedHeader, '1')
             const pinned = source.replaceAll(`"${environment}"`, `"${environment}${offlineEnvironmentQuery}"`)
             await cache.put(shell, new Response(pinned, { headers }))
         } catch (error) {
-            await caches.delete(cacheName).catch(() => {})
+            // Reinstalling a previously served artifact must not destroy
+            // its existing offline files when this attempt is interrupted.
+            if (!wasPresent) await caches.delete(cacheName).catch(() => {})
             throw error
         }
     })())
 })
+
+async function isUsablePredecessor(cacheName: string): Promise<boolean> {
+    const lookup = (path: string) => caches.match(path, { cacheName })
+    const html = await lookup(shell)
+    if (!html || !await lookup(environment)) return false
+    if (html.headers.get(stagedHeader) === '1') return true
+    // Before staging existed, the browser warmed a visited editor itself.
+    // Do not retain a downloaded shell that never finished its boot preloads.
+    const source = await html.text()
+    const preloads = Array.from(source.matchAll(/href="([^"]+)"/g), match => match[1]!)
+        .filter(path => path.startsWith(`${base}/_app/immutable/`))
+    return ['start', 'app'].every(entry => preloads.some(path =>
+        path.startsWith(`${base}/_app/immutable/entry/${entry}.`))) &&
+        (await Promise.all(preloads.map(lookup))).every(Boolean)
+}
 
 worker.addEventListener('activate', (event) => {
     event.waitUntil((async () => {
@@ -115,8 +136,11 @@ worker.addEventListener('activate', (event) => {
         const keys = await caches.keys()
         const current = keys.indexOf(cacheName)
         if (current !== -1) {
-            for (const key of keys.slice(0, current)) {
-                if (key.startsWith(cachePrefix)) await caches.delete(key)
+            const predecessors = keys.slice(0, current).filter(key => key.startsWith(cachePrefix))
+            let keptUsable = false
+            for (const key of predecessors.reverse()) {
+                if (!keptUsable && await isUsablePredecessor(key)) keptUsable = true
+                else await caches.delete(key)
             }
         }
         await worker.clients.claim()

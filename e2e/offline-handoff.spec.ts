@@ -29,7 +29,9 @@ test('offline release handoff stages the next editor before retiring the visited
     const envFor = (version: string) => env + `\n// ${version}`
     let next = false
     let rejectEntry = true
+    let rejectRollbackEnvironment = false
     let requestedNextEntry = 0
+    let rejectedRollbackEnvironment = 0
     let serving = true
     const server = createServer(async (request, response) => {
         // Chromium's page network emulation need not block a worker's
@@ -48,7 +50,14 @@ test('offline release handoff stages the next editor before retiring the visited
                     ? builtWorker.replaceAll(manifest.version, nextVersion).replaceAll(oldEntry, nextEntry)
                     : builtWorker)
             }
-            if (path === environment) return respond('text/javascript', envFor(next ? nextVersion : manifest.version))
+            if (path === environment) {
+                if (!next && rejectRollbackEnvironment) {
+                    rejectedRollbackEnvironment++
+                    response.statusCode = 503
+                    return response.end('rollback environment not deployed yet')
+                }
+                return respond('text/javascript', envFor(next ? nextVersion : manifest.version))
+            }
             if (path === manifestUrl) {
                 const version = next ? nextVersion : manifest.version
                 const assets = next ? manifest.assets.map(path => path === oldEntry ? nextEntry : path) : manifest.assets
@@ -189,8 +198,38 @@ test('offline release handoff stages the next editor before retiring the visited
         await fresh.goto(origin + note)
         await expect(status(fresh)).toHaveText('offline')
         await expect.poll(() => shapes(fresh)).toBe(initialShapes)
-        await expect.poll(() => cacheVersions(fresh)).toEqual([nextVersion, futureVersion])
+        const generations = [manifest.version, nextVersion, futureVersion]
+        await expect.poll(() => cacheVersions(fresh)).toEqual(generations)
+
+        // Roll back to the same artifact (and old cache key), not a rebuild.
+        // An interrupted reinstall must not discard its working offline copy.
+        next = false
+        rejectRollbackEnvironment = true
+        serving = true
+        await context.setOffline(false)
+        await update(fresh)
+        await expect.poll(() => rejectedRollbackEnvironment).toBeGreaterThan(0)
+        await expect.poll(() => fresh.evaluate(async () => {
+            const registration = await navigator.serviceWorker.getRegistration()
+            return !registration?.installing && !registration?.waiting
+        })).toBe(true)
+        expect(await cacheVersions(fresh)).toEqual(generations)
+
+        rejectRollbackEnvironment = false
+        await update(fresh)
+        await expect.poll(() => fresh.evaluate(async () =>
+            (await navigator.serviceWorker.getRegistration())?.waiting?.state,
+        )).toBe('installed')
+        await clearHttp(fresh)
         await fresh.close()
+        serving = false
+        await context.setOffline(true)
+        const rolledBack = await context.newPage()
+        const reopened = await rolledBack.goto(origin + note)
+        expect(await reopened?.text()).toContain('?weft-offline=' + manifest.version + '"')
+        await expect(status(rolledBack)).toHaveText('offline')
+        await expect.poll(() => shapes(rolledBack)).toBe(initialShapes)
+        await rolledBack.close()
     } finally {
         server.closeAllConnections()
         await new Promise<void>(resolve => server.close(() => resolve()))
