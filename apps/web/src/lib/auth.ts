@@ -26,6 +26,8 @@ export interface ClerkLike {
         primaryEmailAddress?: { emailAddress: string } | null
     } | null
     openSignIn(): void
+    mountPricingTable?(target: HTMLDivElement, props?: { newSubscriptionRedirectUrl?: string }): void
+    unmountPricingTable?(target: HTMLDivElement): void
     /** Hosted-portal sign-in (redirects to Clerk's Account Portal, has Google
      *  SSO, then back). Works without bundled UI components. */
     redirectToSignIn?(opts?: { signInForceRedirectUrl?: string; signUpForceRedirectUrl?: string }): Promise<unknown> | void
