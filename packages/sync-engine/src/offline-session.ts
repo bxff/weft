@@ -41,6 +41,8 @@ interface PersistedState {
     opCursor?: number
     /** Highest snapshot seq applied (triggers re-bootstrap). */
     lastSnapshotSeq?: number
+    /** Snapshot seq adopted from a relay read, rather than a PUT receipt. */
+    observedSnapshotSeq?: number
 }
 
 export type SyncStatus =
@@ -109,6 +111,7 @@ export class OfflineSession {
      *  snapshot.seq means re-bootstrap: covers compaction and ops with no
      *  replayable delta (image/layer), whose state lives only in the snapshot. */
     private lastSnapshotSeq = 0
+    private observedSnapshotSeq: number | undefined
     private bootstrapped = false
     private inflight: Promise<void> | null = null
     private localEdit: Promise<unknown> | null = null
@@ -191,6 +194,9 @@ export class OfflineSession {
             this.overlay = state.overlay
             this.opCursor = state.opCursor ?? 0
             this.lastSnapshotSeq = state.lastSnapshotSeq ?? 0
+            if (state.observedSnapshotSeq === this.lastSnapshotSeq) {
+                this.observedSnapshotSeq = state.observedSnapshotSeq
+            }
             // a persisted replica is already bootstrapped (it has a cursor +
             // base); pull resumes from opCursor.
             this.bootstrapped = true
@@ -219,6 +225,7 @@ export class OfflineSession {
             overlay: this.overlay,
             opCursor: this.opCursor,
             lastSnapshotSeq: this.lastSnapshotSeq,
+            ...(this.observedSnapshotSeq !== undefined ? { observedSnapshotSeq: this.observedSnapshotSeq } : {}),
         }
         const stateBytes = new TextEncoder().encode(JSON.stringify(state))
         const write = this.storage.setPair([this.key('base'), base], [this.key('state'), stateBytes], active)
@@ -643,6 +650,10 @@ export class OfflineSession {
      *  op with a lower seq is never skipped). */
     private async pushPendingOps(gen: number): Promise<void> {
         if (this.pendingOps.length === 0) return
+        const baseRevision = this.observedSnapshotSeq === this.lastSnapshotSeq
+            && (this.opCursor > 0 || this.lastSnapshotSeq > 0)
+            ? `ops:${this.opCursor}+${this.lastSnapshotSeq}`
+            : undefined
         const ops = [...this.pendingOps]
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
@@ -690,6 +701,7 @@ export class OfflineSession {
                 this.docId,
                 this.pageId,
                 encodeSnapshot(doc.serialize(), overlay),
+                baseRevision,
             )
             if (!merged && gen === this.generation && !this.disposed) {
                 this.lastSnapshotSeq = Math.max(this.lastSnapshotSeq, seq)
@@ -755,6 +767,7 @@ export class OfflineSession {
             this.applyOpBatch(batch, collectReplacement)
             this.opCursor = records[records.length - 1]!.seq
         }
+        if (snap || this.lastSnapshotSeq === 0) this.observedSnapshotSeq = this.lastSnapshotSeq
         const replayedInk = snapshotBase && snapshotBase !== this.baseDoc
         const repaired = snap ? this.runAudit(collectReplacement, {
             previous: replayedInk ? snapshotBase : previous,
