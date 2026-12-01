@@ -1098,8 +1098,9 @@ export class OfflineSession {
 
         const liveConnection = connection === this.transport.pageEventsConnection ? connection : undefined
         const authority = snapshotAuthority === tailAuthority ? snapshotAuthority : undefined
-        const scope = snapshotScope === tailScope && snapshotScope === this.opts.eraseEvidenceScope?.() &&
+        const verifiedSnapshotScope = snapshotScope === this.opts.eraseEvidenceScope?.() &&
             (!scopeAtStart || scopeAtStart === snapshotScope) ? snapshotScope : undefined
+        const scope = verifiedSnapshotScope === tailScope ? verifiedSnapshotScope : undefined
         // A reopened editor may pull before its socket connects. Only the
         // same authenticated relay range can extend the saved evidence.
         const resumed = !force && !snap && !resetInkHistory && previousEvidence && scope && authority &&
@@ -1181,7 +1182,10 @@ export class OfflineSession {
         // when it contributed no operations to the photo's source state.
         const checkpointAlone = skipTail || (legacyPhotoTail && records.length === 0)
         const imageAuthority = checkpointAlone ? snapshotAuthority : authority
-        this.snapshotAuthority = sameImageScope && isImagePublicationAuthority(imageAuthority) ? imageAuthority : null
+        const photoReadScope = skipTail ? verifiedSnapshotScope : scope
+        const verifiedPhotoOwner = !this.opts.eraseEvidenceScope || photoReadScope !== undefined
+        this.snapshotAuthority = sameImageScope && verifiedPhotoOwner && isImagePublicationAuthority(imageAuthority)
+            ? imageAuthority : null
         const authorityChanged = sameImageScope
             ? this.snapshotAuthority !== cachedAuthority ||
                 (!!this.cachedImageAuthority && this.cachedImageAuthority.scope !== imageScope)
