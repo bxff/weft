@@ -58,12 +58,14 @@ try {
     ])
     assert.deepEqual((await list.json()).documents, [], 'the isolated account starts with an empty library')
     const session = process.env.WEFT_UPGRADE_CHECKOUT ? (await list.request().allHeaders()).authorization : undefined
-    await expect(page.getByText('No notebooks yet')).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Set up your tablet to sync' })).toBeVisible()
     const font = await page.request.get(origin + '/fonts/rm/NotoSans-Regular.ttf')
     assert.equal(font.status(), 200)
     assert.deepEqual((await font.body()).subarray(0, 4), Buffer.from([0, 1, 0, 0]))
 
-    await page.goto(origin + '/install')
+    // The upgrade smoke opens the predecessor before replacing it.
+    await page.getByRole('link', { name: /^(?:Set up your tablet|Setup instructions)/ }).click()
+    await expect(page).toHaveURL(origin + '/install')
     const paired = page.waitForResponse((r) => r.url() === origin + '/api/pair' && r.request().method() === 'POST')
     await page.getByTestId('generate-setup').click()
     const pairing = await paired

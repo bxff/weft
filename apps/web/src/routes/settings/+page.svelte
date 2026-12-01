@@ -53,21 +53,25 @@
         userLabel = label
     }
 
-    // Per-doc storage breakdown, class meters (notes vs PDFs), the residency
-    // chip for tablet-only sources, and daemon-filed sync failure reports.
+    // File availability and usage are separate: the bytes recorded for a
+    // document do not prove that the relay still has its source file.
     interface DocUsage {
         doc: string
         blobBytes: number
         opsBytes: number
         snapshotBytes: number
-        sourceBytes: number
         totalBytes: number
     }
     interface ClassUsage {
         bytes: number
         limit: number
     }
-    let usage = $state<{ docs: DocUsage[]; created: ClassUsage; sources: ClassUsage } | null>(
+    let usage = $state<{
+        docs: DocUsage[]
+        created: ClassUsage
+        sources: ClassUsage
+        availableSources?: string[]
+    } | null>(
         null,
     )
     let syncLoad = $state<'loading' | 'ready' | 'error'>('loading')
@@ -96,11 +100,11 @@
     }
 
     // tree shape + per-doc sizes for the selective-sync list
-    const docIds = $derived(new Set(allDocs.map((d) => d.id)))
+    const parentsOf = $derived(new Map(allDocs.map((d) => [d.id, d.parent])))
     const childrenOf = $derived.by(() => {
         const m = new Map<string, typeof allDocs>()
         for (const d of allDocs) {
-            const p = d.parent && docIds.has(d.parent) ? d.parent : ''
+            const p = d.parent && parentsOf.has(d.parent) ? d.parent : ''
             const list = m.get(p) ?? []
             list.push(d)
             m.set(p, list)
@@ -116,17 +120,29 @@
     const sizeOf = $derived(
         new Map((usage?.docs ?? []).map((d) => [d.doc, d.totalBytes])),
     )
-    // Residency: a pdf/epub with no source bytes on the cloud is "tablet only":
-    // still fully synced (ink, text, thumbnails), just no PDF underlay until
-    // opened somewhere. Independent of the exclusion checkbox.
-    const sourceBytesOf = $derived(
-        new Map((usage?.docs ?? []).map((d) => [d.doc, d.sourceBytes])),
+    const availableSources = $derived(
+        Array.isArray(usage?.availableSources) ? new Set(usage.availableSources) : null,
     )
-    const tabletOnly = (d: { id: string; type: string }) =>
-        usage !== null &&
-        (d.type === 'pdf' || d.type === 'epub') &&
-        !excluded.has(d.id) &&
-        (sourceBytesOf.get(d.id) ?? 0) === 0
+    function exclusionLabel(id: string): string | null {
+        if (excluded.has(id)) return 'Excluded from sync'
+        if (!excluded.size) return null
+        const seen = new Set([id])
+        let parent = parentsOf.get(id)
+        while (parent && parent !== 'trash' && !seen.has(parent)) {
+            if (excluded.has(parent)) return 'Excluded by folder'
+            seen.add(parent)
+            parent = parentsOf.get(parent)
+        }
+        return null
+    }
+    const selectedPdfs = $derived(allDocs.filter(d => d.type === 'pdf' && !exclusionLabel(d.id)))
+    const availablePdfs = $derived(selectedPdfs.filter(d => availableSources?.has(d.id)).length)
+    function sourceLabel(d: { id: string; type: string }): string | null {
+        if (d.type !== 'pdf' && d.type !== 'epub') return null
+        const kind = d.type === 'pdf' ? 'PDF' : 'Preview'
+        if (!availableSources) return `${kind} status unknown`
+        return `${kind} ${availableSources.has(d.id) ? 'available' : 'unavailable'}`
+    }
     // folders show the total of everything inside them
     function treeSize(id: string): number {
         let n = sizeOf.get(id) ?? 0
@@ -217,6 +233,7 @@
             async function request<T>(path: string): Promise<T> {
                 const response = await fetch(relay + path, {
                     headers,
+                    cache: 'no-store',
                     signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
                 })
                 if (!response.ok) throw new Error(`Sync settings request failed (${response.status})`)
@@ -230,7 +247,7 @@
                     if (syncContextCurrent(context)) apply(body)
                 }).catch(() => {})
             }
-            optional<NonNullable<typeof usage>>('/api/usage/breakdown', body => { usage = body })
+            optional<NonNullable<typeof usage>>('/api/usage/breakdown?include=source-availability', body => { usage = body })
             optional<{ reports: typeof reports }>('/api/telemetry/failures', body => { reports = body.reports ?? [] })
 
             const [{ documents }, exclusions] = await Promise.all([
@@ -350,16 +367,31 @@
                 </div>
             {/if}
             <p class="mt-3 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-                Your notes and ink always sync. PDFs and books have their own space; when it
-                fills up, the ones that don't fit stay on the tablet ("tablet only" below) and
-                sync back to the cloud once there's room in that space. Uncheck a notebook or
-                folder to keep it off the cloud entirely (unchecking a folder covers everything
-                inside it). Sizes include each document's files and its edit history. Content
-                that already reached the cloud stays there for now (full un-sync is coming).
-                Need more space? Ask us, it's free during the beta.
+                These statuses show which files Weft's server had at the last check, not
+                whether tablet sync is complete. Books use a converted preview, not the original
+                EPUB. Weft may remove older files from the server to make room.
             </p>
+            <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
+                Uncheck an item to exclude it from sync. Excluding a folder covers its contents.
+                Unchecking doesn't remove existing server copies. Sizes include edit history.
+            </p>
+            {#if syncLoad !== 'error'}
+                <div class="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[13px]">
+                    {#if syncLoad === 'ready' && availableSources && selectedPdfs.length}
+                        <p style="color: var(--gray-b)" data-testid="pdf-availability-summary">
+                            {availablePdfs} of {selectedPdfs.length} selected PDFs available on the web
+                        </p>
+                    {/if}
+                    <button class="wf-link cursor-pointer disabled:opacity-50" type="button"
+                        disabled={syncLoad === 'loading' || exclusionsBusy} onclick={() => syncLoadAttempt++}>
+                        {syncLoad === 'loading' ? 'Checking…' : 'Check again'}
+                    </button>
+                </div>
+            {/if}
             {#snippet syncNode(items: typeof allDocs, depth: number)}
                 {#each items as d (d.id)}
+                    {@const source = sourceLabel(d)}
+                    {@const exclusion = source ? exclusionLabel(d.id) : null}
                     <div
                         class="flex items-baseline gap-2 py-0.5"
                         style={`padding-left: ${depth * 18}px`}
@@ -389,21 +421,17 @@
                             <span class="truncate">
                                 {d.type === 'folder' ? `${d.name}/` : d.name}
                             </span>
-                            {#if tabletOnly(d)}
-                                <!-- residency, not intent: box stays checked,
-                                     only the PDF isn't resident right now -->
-                                <span
-                                    class="ml-auto shrink-0 border px-1.5 py-px"
-                                    style="color: var(--gray-6); border-color: var(--gray-3); border-radius: 999px; font-size: 10.5px"
-                                    data-testid={`residency-chip-${d.id}`}
-                                    title="The PDF is on your tablet only. It syncs back to the cloud when there's room in the PDF space."
-                                >
-                                    tablet only
+                            {#if source}
+                                <span class="ml-auto flex flex-wrap justify-end gap-x-2 gap-y-0.5 text-[11px]" style="color: var(--gray-7)">
+                                    <span data-testid={`residency-chip-${d.id}`}>{source}</span>
+                                    {#if exclusion}
+                                        <span data-testid={`source-exclusion-${d.id}`}>{exclusion}</span>
+                                    {/if}
                                 </span>
                             {/if}
                             {#if treeSize(d.id) > 0}
                                 <span
-                                    class="shrink-0 {tabletOnly(d) ? '' : 'ml-auto'}"
+                                    class="shrink-0 {source ? '' : 'ml-auto'}"
                                     style="color: var(--gray-6); font-size: 11px"
                                 >
                                     {gb(treeSize(d.id))}

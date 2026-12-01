@@ -22,7 +22,7 @@ import {
 } from "./auth";
 import { SnapshotImageConflict, encodeSnapshot } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
-import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
+import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
 import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
@@ -1006,6 +1006,18 @@ export function startCloud(
         return json({ ok: revoked !== null }, revoked !== null ? 200 : 404);
       }
 
+      // Read-only account-level hint for an empty library. Neither a minted
+      // credential nor recent requests prove that any files have uploaded.
+      if (path === "/api/tablet-setup" && req.method === "GET") {
+        if (auth.via === "apikey" || auth.via === "device") {
+          return json({ error: "tablet setup requires sign-in" }, 403);
+        }
+        const state = store.tabletSetupState(user);
+        const active = state === "contacted" && [...(syncHeartbeats.get(user)?.values() ?? [])]
+          .some((last) => Date.now() - last < 60_000);
+        return json({ state, active }, 200, { "cache-control": "no-store" });
+      }
+
       // Paired devices (tablet pairing tokens): list + revoke. Like key
       // management, this requires a session — a device/api-key caller
       // cannot enumerate or revoke devices (containment). Lets a user
@@ -1160,6 +1172,45 @@ export function startCloud(
         }
         emit(user, { type: "doc.list.changed" });
         return json({ ok: true });
+      }
+
+      if (path === "/api/recovery/duplicate" && req.method === "POST") {
+        if (auth.via !== "apikey") return json({ error: "Duplicate recovery requires an account API key" }, 403);
+        const body = await readJson(req, 1024);
+        if ("error" in body) return body.error;
+        let data: ReturnType<typeof parseDuplicateRecovery>;
+        try {
+          data = parseDuplicateRecovery(JSON.parse(body.text));
+        } catch (error) {
+          return json({ error: error instanceof Error ? error.message : "Invalid duplicate recovery request" }, 400);
+        }
+        let result: ReturnType<typeof store.recoverDuplicate>;
+        try {
+          result = store.recoverDuplicate(user, data, stage => {
+            if (stage === "before") {
+              const guard = uploadGuard(user, data.target);
+              if (guard) throw guard;
+              return;
+            }
+            const limit = quotaFor(user, "created");
+            if (limit > 0 && store.usageBytes(user, "created") > limit) throw quotaError(user, "created");
+            const capacity = atCapacity(user);
+            if (capacity) throw capacity;
+          });
+        } catch (error) {
+          if (error instanceof Response) return error;
+          throw error;
+        }
+        if ("error" in result) return json(result, 409);
+        if (result.status === "applied") {
+          for (const { targetPage } of result.pages) {
+            emit(user, {
+              type: "page.changed", doc: data.target, page: targetPage,
+              revision: store.deviceRevision(user, data.target, targetPage), origin: "client", originClientId: null,
+            });
+          }
+        }
+        return json(result, result.status === "applied" && result.pages.length > 0 ? 201 : 200);
       }
 
       if (path === "/api/recovery/notebook" && req.method === "POST") {
@@ -1473,12 +1524,14 @@ export function startCloud(
       }
 
       // Per-doc storage breakdown (#55): which documents the bytes belong
-      // to (blob/ops/snapshots/source) — the "why is my storage full"
-      // answer, and (via sourceBytes) the residency signal for the settings
-      // tree's "tablet only" chip.
+      // to (blob/ops/snapshots/source) and which sources have backing files
+      // now. Neither reports whether a tablet has finished syncing.
       if (path === "/api/usage/breakdown" && req.method === "GET") {
         return json({
           docs: store.usageByDoc(user),
+          ...(url.searchParams.get("include") === "source-availability"
+            ? { availableSources: store.availableSources(user) }
+            : {}),
           created: {
             bytes: store.usageBytes(user, "created"),
             limit: quotaFor(user, "created"),
