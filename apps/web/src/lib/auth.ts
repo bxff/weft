@@ -11,6 +11,8 @@ const DEV_KEY = 'weft-dev-user'
 const LEGACY_SELFHOST_JWT_KEY = 'weft-selfhost-jwt'
 const selfHostSessionKey = (relay: string) => `weft-selfhost-jwt/${encodeURIComponent(relay)}`
 let pendingSelfHostLogin: AbortController | undefined
+const accountSelectionChanged = 'weft-account-selection-changed'
+const notifyAccountSelection = () => window.dispatchEvent(new Event(accountSelectionChanged))
 
 /**
  * The slice of Clerk the app touches. @clerk/clerk-js satisfies it
@@ -83,6 +85,7 @@ export async function selfHostLogin(password: string): Promise<void> {
         // The old key has no recorded issuer and cannot be safely migrated.
         localStorage.removeItem(LEGACY_SELFHOST_JWT_KEY)
         localStorage.removeItem(DEV_KEY)
+        notifyAccountSelection()
     } catch (error) {
         if (signal.aborted) throw new Error('The account or relay changed during sign-in')
         throw error
@@ -262,6 +265,7 @@ async function refreshClerkToken(): Promise<string | null> {
         if (selected !== account && (selected !== selectedBefore ||
             (selected !== null && selected !== priorAccount && !signInChangedSession))) return null
         localStorage.setItem(key, account)
+        if (selected !== account) notifyAccountSelection()
         if (signInChangedSession) forgetClerkSignIn(key)
         cachedToken = { value, publishableKey, relay }
         try {
@@ -327,11 +331,100 @@ export function localPreferenceOwner(): string | null {
     return user ? `dev:${user}` : null
 }
 
+export type GuardedPageScope = {
+    readonly relay: string
+    readonly owner: string
+    readonly clerkAccount: string | null
+    readonly key: string
+}
+
+/** No legacy or unattributed offline data is read into a guarded session. */
+export function guardedPageScope(): GuardedPageScope | null {
+    const owner = localPreferenceOwner()
+    if (!owner) return null
+    const relay = connection().cloudUrl
+    const provider = clerkPublishableKey()
+    const account = provider ? localStorage.getItem(clerkAccountKey(relay, provider)) : null
+    if (provider && (!account || `clerk:${clerkSelectionSubject(account)}` !== owner)) return null
+    const key = encodeURIComponent(JSON.stringify([relay, provider, owner, ...(account ? [account] : [])]))
+    return { relay, owner, clerkAccount: account, key }
+}
+
+/** React even to provider callbacks and writes in this document (storage events
+ * only reach other documents). Subscription and abort lifetime belong to the view. */
+export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal): void {
+    if (signal.aborted) return
+    watchRelayChange(onChange, signal)
+    window.addEventListener('storage', onChange, { signal })
+    window.addEventListener(accountSelectionChanged, onChange, { signal })
+    const provider = clerkPublishableKey()
+    const listen = (clerk: ClerkLike | null) => {
+        if (!clerk || signal.aborted || clerkPublishableKey() !== provider) return
+        const remove = clerk.addListener(() => { if (!signal.aborted) onChange() })
+        if (remove) signal.addEventListener('abort', remove, { once: true })
+        // SDK state may have changed while initialization was pending.
+        onChange()
+    }
+    if (provider) {
+        const clerk = activeClerk()
+        if (clerk) listen(clerk)
+        else void ensureClerk().then(listen).catch(() => {})
+    }
+}
+
+export async function guardedBearer(scope: GuardedPageScope): Promise<string | null> {
+    if (guardedPageScope()?.key !== scope.key) return null
+    const token = await getAuthToken()
+    if (!token || guardedPageScope()?.key !== scope.key) return null
+    // Compare the bearer actually returned, not just the selected account
+    // before/after an asynchronous refresh.
+    if (scope.clerkAccount) return clerkBearerAccount(token) === scope.clerkAccount ? token : null
+    const owner = token.startsWith('dev:') ? token
+        : tokenClaims(token)?.sub === 'self' ? 'self-hosted' : null
+    return owner === scope.owner ? token : null
+}
+
 /** Read the identity used for local selection. The relay still validates the token. */
 function clerkBearerAccount(token: string): string | null {
     const claims = tokenClaims(token)
     if (typeof claims?.sub !== 'string' || !claims.sub || typeof claims.iss !== 'string' || !claims.iss) return null
     return JSON.stringify(['clerk', claims.iss, claims.sub])
+}
+
+/** Identity for the library's local view, not an authorization decision.
+ * An expired bearer alone cannot open a cold library. Once Clerk has confirmed
+ * the same account, its previous issuer selection can identify the cache while
+ * a fresh bearer is still on its way. A supplied bearer must match exactly. */
+export function libraryViewScope(bearer?: string): string | null {
+    const relay = connection().cloudUrl
+    const key = clerkPublishableKey()
+    if (key) {
+        const selection = localStorage.getItem(clerkAccountKey(relay, key))
+        const token = selectedClerkToken()
+        const account = token && validClerkClaims(token.value) ? clerkBearerAccount(token.value) : null
+        const user = activeClerk()?.user?.id
+        const selected = account === selection || (user && user === clerkSelectionSubject(selection))
+            ? selection : null
+        if (!selected || (bearer !== undefined &&
+            (!validClerkClaims(bearer) || clerkBearerAccount(bearer) !== selected))) return null
+        // The old owner-only key did not identify the Clerk tenant. A hosted
+        // upgrade fills the new namespace on the first successful responses,
+        // never imports the old entries. Browser storage isolates app origins.
+        return encodeURIComponent(JSON.stringify([relay, key, selected]))
+    }
+    const token = selfHostJwt()
+    const user = devUser()
+    const owner = token ? 'self-hosted' : user ? `dev:${user}` : null
+    if (bearer !== undefined && bearer !== (token ?? (user ? `dev:${user}` : null))) return null
+    return owner ? encodeURIComponent(JSON.stringify([relay, owner])) : null
+}
+
+/** A display label only after the provider and current cache selection agree. */
+export function libraryUserLabel(scope: string | null): string | null {
+    if (!scope || scope !== libraryViewScope()) return null
+    if (!clerkEnabled()) return selfHostJwt() ? 'self-hosted' : devUser() || null
+    const user = activeClerk()?.user
+    return user?.primaryEmailAddress?.emailAddress ?? user?.username ?? user?.id ?? null
 }
 
 function clerkSelectionSubject(selection: string | null): string | null {
@@ -403,6 +496,7 @@ export async function signOut(): Promise<void> {
         const owner = activeClerk()?.user?.id
         if (selectedClerkToken() || (owner && clerkSelectionSubject(localStorage.getItem(key)) === owner)) {
             localStorage.setItem(key, '')
+            notifyAccountSelection()
         }
     }
     // Drop the previous account's cached doc list: it's plaintext localStorage
@@ -435,5 +529,6 @@ export async function signOut(): Promise<void> {
         localStorage.removeItem(DEV_KEY)
         localStorage.removeItem(selfHostSession)
         localStorage.removeItem(LEGACY_SELFHOST_JWT_KEY)
+        notifyAccountSelection()
     }
 }

@@ -12,14 +12,17 @@
  * same push path deterministically.
  */
 
-import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
 import { startCloud, type CloudServer } from '../src/server'
 import { RmDocument, Pen, PenColor, crdtId } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
+import { encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
+import { prepareNotebookRestore, requestDuplicateRecovery } from '../../cli/src/recovery'
 
 const ROOT = join(import.meta.dir, '../../..')
 // WEFT_RMSYNCD overrides for CI (the daemon job builds + points here); a
@@ -539,6 +542,115 @@ itDaemon('solo tablet Undo and Redo do not replace the local drawing after brows
     }
 }, 30_000)
 
+itDaemon('an already paired sibling cannot erase an offline-unseen page by editing ink', async () => {
+    const disk = mkdtempSync(join(tmpdir(), 'weft-catalogue-offline-'))
+    const notebook = crypto.randomUUID()
+    const [first, second, third, fourth] = Array.from({ length: 4 }, () => crypto.randomUUID())
+    const headers = { authorization: 'Bearer dev:catalogue-partition-test' }
+    const documents = async (withAuth: Record<string, string> = headers) =>
+        (await (await fetch(`${cloudUrl}/api/documents`, { headers: withAuth })).json() as {
+            documents: { id: string; create?: boolean; lastModified?: number; pages: { id: string }[] }[]
+        }).documents.find(d => d.id === notebook)
+    const order = async () => (await documents())?.pages.map(p => p.id)
+    const endpoint = (page: string) => `${cloudUrl}/api/documents/${notebook}/pages/${page}/rm`
+    const device = async (name: string) => {
+        const dir = join(disk, name), home = join(dir, 'xochitl'), templates = join(dir, 'templates')
+        mkdirSync(join(home, notebook), { recursive: true })
+        mkdirSync(templates)
+        const paired = await fetch(`${cloudUrl}/api/pair`, { headers, method: 'POST', body: '{}' })
+        expect(paired.ok).toBe(true)
+        const { token } = await paired.json() as { token: string }
+        const config = join(dir, 'cloud.json')
+        writeFileSync(config, JSON.stringify({ url: cloudUrl, token }))
+        let child: Subprocess | undefined
+        return {
+            headers: { 'x-device-token': token },
+            meta(stamp: number) {
+                writeFileSync(join(home, `${notebook}.metadata`), JSON.stringify({
+                    type: 'DocumentType', parent: '', visibleName: 'Causality fixture', lastModified: String(stamp),
+                }))
+            },
+            catalogue(pages: string[], deleted?: string) {
+                writeFileSync(join(home, `${notebook}.content`), JSON.stringify({
+                    fileType: 'notebook', formatVersion: 2, cPages: {
+                        pages: pages.map(id => id === deleted ? { id, deleted: { value: 1 } } : { id }),
+                    },
+                }))
+            },
+            ink(page: string, bytes: Uint8Array) { writeFileSync(join(home, notebook, `${page}.rm`), bytes) },
+            start() {
+                child = spawn([DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', home,
+                    '--templates-dir', templates, '--cloud-config', config],
+                { env: { ...process.env, CLOUD_PULL_SECS: '1' }, stdout: 'ignore', stderr: 'ignore' })
+            },
+            async stop() {
+                if (child) { child.kill(); await child.exited; child = undefined }
+            },
+        }
+    }
+    const a = await device('a'), b = await device('b'), newlyPaired = await device('new-pairing')
+    const stamp = Date.now() + 60_000 // deliberately newer than the competing catalogue
+    const initial = pageWith([[0, 0, 40, 1]])
+    const updated = pageWith([[0, 0, 40, 1], [300, 300, 350, 350]])
+    const publishedInk = async (id: string, bytes: Uint8Array) => {
+        const r = await fetch(endpoint(id), { headers })
+        return r.ok && bytesEqual(new Uint8Array(await r.arrayBuffer()), bytes)
+    }
+    try {
+        for (const tablet of [a, b]) {
+            tablet.catalogue([first, second])
+            tablet.ink(second, initial)
+            tablet.meta(stamp)
+        }
+        a.start()
+        await until(async () => await publishedInk(second, initial) ? true : null)
+        b.start()
+        await until(async () => {
+            const replicaDoc = await documents(b.headers)
+            return replicaDoc && !replicaDoc.create ? true : null
+        })
+        await Promise.all([a.stop(), b.stop()])
+
+        // A adds a page before B comes back. B only edited the ink on an existing page.
+        a.catalogue([first, second, third]); a.meta(stamp + 1)
+        a.ink(third, initial)
+        a.start()
+        await until(async () => (await order())?.includes(third) && await publishedInk(third, initial) ? true : null)
+        b.ink(second, updated); b.meta(stamp + 2)
+        b.start()
+        await until(async () => await publishedInk(second, updated) ? true : null)
+        expect(await order()).toEqual([first, second, third])
+        expect(await publishedInk(third, initial)).toBe(true)
+
+        // An explicit removal of an observed page, unlike mere absence, survives B.
+        await Promise.all([a.stop(), b.stop()])
+        a.catalogue([first, second, third], first); a.meta(stamp + 3)
+        a.start()
+        await until(async () => (await order())?.join(',') === [second, third].join(',') ? true : null)
+        b.meta(stamp + 4); b.start()
+        await until(async () => (await documents())?.lastModified === stamp + 4 ? true : null)
+        expect(await order()).toEqual([second, third])
+
+        // First report through a new pairing: a pre-existing offline page
+        // must become visible, not get remembered as already published. Keep
+        // the canonical order, the unseen third page, and first's deletion.
+        newlyPaired.catalogue([fourth, first, second])
+        newlyPaired.ink(fourth, updated); newlyPaired.meta(stamp + 5)
+        newlyPaired.start()
+        await until(async () => await publishedInk(fourth, updated) ? true : null)
+        expect(await order()).toEqual([second, third, fourth])
+        await newlyPaired.stop()
+        const restartStamp = stamp + 40_000
+        newlyPaired.meta(restartStamp)
+        newlyPaired.start()
+        await until(async () => ((await documents())?.lastModified ?? 0) >= restartStamp ? true : null)
+        expect(await order()).toEqual([second, third, fourth])
+    } finally {
+        await Promise.all([a.stop(), b.stop(), newlyPaired.stop()])
+        rmSync(disk, { recursive: true, force: true })
+    }
+}, 40_000)
+
 itDaemon('a tablet-token save reaches the local daemon through the change feed', async () => {
     const before = await until(async () => {
         const response = await cloudPage()
@@ -669,3 +781,345 @@ itDaemon('an independently paired daemon preserves the full notebook and edits a
         rmSync(root, { force: true, recursive: true })
     }
 }, 40_000)
+
+itDaemon('tablet Duplicate preserves native bytes and recovers only the explicitly selected editable overlay', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-recovery-identity-'))
+    const nativeDirectory = join(root, 'xochitl')
+    const config = join(root, 'cloud.json')
+    const original = '95100000-0000-4000-a000-000000000001'
+    const duplicate = '95100000-0000-4000-a000-000000000002'
+    const folder = '95100000-0000-4000-a000-000000000003'
+    const page = '95100000-0000-4000-a000-000000000004'
+    const copiedPage = '95100000-0000-4000-a000-000000000005'
+    const native = pageWith([[-100, 100, 100, 500]])
+    const user = 'recovery-identity'
+    const overlay: OverlayDocument = { shapes: [{
+        shapeId: 'shape:editable', kind: 'geo', x: 10, y: 20, rotation: 0,
+        props: { geo: 'rectangle' }, rendered: [], renderRevision: '', state: 'live',
+        version: { actor: 'f73f497f-0000-4000-a000-000000000000', ts: 1 },
+    }] }
+    const editedOverlay: OverlayDocument = {
+        shapes: overlay.shapes.map(shape => ({
+            ...shape, x: 30, props: { geo: 'ellipse' }, version: { ...shape.version, ts: 2 },
+        })),
+    }
+    const relay = startCloud({ port: 0, db: join(root, 'relay.db') })
+    const origin = `http://localhost:${relay.port}`
+    const token = relay.store.mintDeviceToken(user, 'synthetic tablet')
+    const link = new Bun.CryptoHasher('sha256').update(`${origin}|${token}`).digest('hex')
+    const recoveryDirectory = join(root, 'recovery-v1', link)
+    const options = { nativeDirectory, recoveryDirectory }
+    const manifest = (id: string, pageId: string) => join(recoveryDirectory, id, pageId, 'checkpoint.json')
+    const writeMetadata = (id: string, name: string, parent: string, type = 'DocumentType') =>
+        writeFileSync(join(nativeDirectory, id + '.metadata'), JSON.stringify({
+            type, visibleName: name, parent, lastModified: String(Date.now()),
+        }))
+    const writeNotebook = (id: string, name: string, pageId: string) => {
+        mkdirSync(join(nativeDirectory, id), { recursive: true })
+        writeFileSync(join(nativeDirectory, id, pageId + '.rm'), native)
+        writeFileSync(join(nativeDirectory, id + '.content'), JSON.stringify({
+            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: pageId }] },
+        }))
+        writeMetadata(id, name, '')
+    }
+    const start = () => spawn([
+        DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', nativeDirectory,
+        '--templates-dir', join(root, 'templates'), '--cloud-config', config,
+    ], {
+        env: { ...process.env, WEFT_TABLET_RECOVERY: '1', CLOUD_PULL_SECS: '2' },
+        stderr: 'ignore', stdout: 'ignore',
+    })
+    let child: Subprocess | undefined
+    const stop = async () => {
+        if (!child) return
+        child.kill('SIGKILL')
+        await child.exited
+        child = undefined
+    }
+    try {
+        mkdirSync(join(root, 'templates'))
+        writeFileSync(config, JSON.stringify({ url: origin, token }))
+        writeNotebook(original, 'Recovery source', page)
+        relay.store.putSnapshot(user, original, page, encodeSnapshot(native, overlay))
+
+        child = start()
+        await until(async () => existsSync(manifest(original, page)) || null)
+        await until(async () => {
+            if (!existsSync(join(root, 'cloud-state.json'))) return null
+            const state = JSON.parse(readFileSync(join(root, 'cloud-state.json'), 'utf8'))
+            return state.revisions?.[`${original}/${page}`] ? true : null
+        })
+        await stop()
+        const before = prepareNotebookRestore({ ...options, notebookId: original })
+        expect(before.pages[0]?.overlay).toEqual(overlay)
+
+        // While the daemon is down, move the whole notebook and model stock
+        // Duplicate with fresh notebook/page IDs but identical native bytes.
+        writeMetadata(folder, 'Target folder', '', 'CollectionType')
+        writeMetadata(original, 'Recovery source', folder)
+        writeNotebook(duplicate, 'Recovery source copy', copiedPage)
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(before)
+        expect(() => prepareNotebookRestore({ ...options, notebookId: duplicate })).toThrow()
+
+        // A browser edit after Duplicate changes the overlay, not the native
+        // page. The bytes of the stock copy also match this newer state.
+        const edit = await fetch(`${origin}/api/documents/${original}/pages/${page}/snapshot`, {
+            method: 'PUT',
+            headers: { authorization: `Bearer dev:${user}` },
+            body: Buffer.from(encodeSnapshot(native, editedOverlay)),
+        })
+        expect(edit.status).toBe(200)
+        child = start()
+        await until(async () => existsSync(manifest(duplicate, copiedPage)) || null)
+        const after = await until(async () => {
+            const candidate = prepareNotebookRestore({ ...options, notebookId: original })
+            return JSON.stringify(candidate.pages[0]?.overlay) !== JSON.stringify(before.pages[0]?.overlay)
+                ? candidate : null
+        })
+        expect(after.pages[0]?.overlay).toMatchObject(editedOverlay)
+        const { documents } = JSON.parse(relay.store.getDocuments(user))
+        expect(documents).toHaveLength(3) // original, native copy, destination folder
+        expect(documents.filter((d: { id: string }) => d.id === original || d.id === duplicate))
+            .toEqual(expect.arrayContaining([
+                expect.objectContaining({ id: original, parent: folder, pages: [expect.objectContaining({ id: page })] }),
+                expect.objectContaining({ id: duplicate, parent: '', pages: [expect.objectContaining({ id: copiedPage })] }),
+            ]))
+        const copy = prepareNotebookRestore({ ...options, notebookId: duplicate })
+        expect(copy.pages[0]?.nativeBase64).toBe(before.pages[0]?.nativeBase64)
+        expect(copy.pages[0]?.nativeBase64).toBe(after.pages[0]?.nativeBase64)
+        expect(copy.pages[0]?.overlay).toMatchObject({ shapes: [] })
+
+        await stop()
+        writeMetadata(duplicate, 'Recovery source copy', folder)
+        child = start()
+        // Wait for restart reconciliation rather than reading only stale
+        // recovery files before the new process has seen the notebook.
+        await until(async () => {
+            const { documents: latest } = JSON.parse(relay.store.getDocuments(user))
+            return latest.some((d: { id: string; parent: string }) => d.id === duplicate && d.parent === folder)
+                ? true : null
+        })
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(after)
+        expect(prepareNotebookRestore({ ...options, notebookId: duplicate })).toEqual(copy)
+
+        const request = {
+            cloud: origin, apiKey: relay.store.mintApiKey(user, 'synthetic recovery').key,
+            source: original, target: duplicate,
+        }
+        const plan = await requestDuplicateRecovery(request)
+        expect(plan?.pages).toEqual([
+            { sourcePage: page, targetPage: copiedPage, sourceRevision: expect.stringMatching(/^ops:/) },
+        ])
+        await requestDuplicateRecovery({ ...request, checkpoint: plan!.checkpoint })
+        const restoredOverlay = await fetch(`${origin}/api/documents/${duplicate}/pages/${copiedPage}/overlay`, {
+            headers: { 'x-api-key': request.apiKey },
+        })
+        expect(restoredOverlay.status).toBe(200)
+        expect(await restoredOverlay.json()).toEqual(after.pages[0]?.overlay)
+
+        // Local sidecars are refreshed by the recovery sweep. Restart to
+        // exercise that sweep deterministically with the copied native file.
+        await stop()
+        child = start()
+        const restored = await until(async () => {
+            const candidate = prepareNotebookRestore({ ...options, notebookId: duplicate })
+            return candidate.pages[0]?.overlay.shapes.length ? candidate : null
+        })
+        expect(restored.pages[0]?.overlay).toEqual(after.pages[0]?.overlay)
+        expect(restored.pages[0]?.nativeBase64).toBe(copy.pages[0]?.nativeBase64)
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(after)
+    } finally {
+        await stop()
+        relay.stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 30_000)
+
+itDaemon('the real staged native command recovers a lost receipt after restart and Undo', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-staged-capture-'))
+    const db = join(root, 'relay.db')
+    let relay = startCloud({ experimentalNativeBranch: true, port: 0, db })
+    let originalReceipt: unknown
+    const proxy = Bun.serve({
+        port: 0, hostname: '127.0.0.1',
+        async fetch(request) {
+            const response = await fetch(`http://127.0.0.1:${relay.port}` + new URL(request.url).pathname, {
+                method: request.method, headers: request.headers, body: request.body,
+            })
+            if (!originalReceipt && request.url.endsWith('/native-branch') && response.ok) {
+                originalReceipt = await response.json()
+                return new Response(null, { status: 502 })
+            }
+            return response
+        },
+    })
+    const live = join(root, 'xochitl')
+    const capture = join(root, 'capture')
+    const user = 'staged-capture-test'
+    const origin = proxy.url.origin
+    const pageUrl = `${origin}/api/documents/${DOC}/pages/${PAGE}`
+    const token = relay.store.mintDeviceToken(user, 'synthetic tablet')
+    const hash = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const config = join(root, 'cloud.json')
+    const manifest = join(capture, 'capture.json')
+    const liveFile = join(live, 'untouched.rm')
+    const base = pageWith([[0, 0, 40, 60]])
+    const branch = pageWith([[0, 0, 40, 60], [100, 120, 140, 160]])
+    const args = ['--cloud-config', config, '--xochitl-dir', live]
+    const run = async (path = manifest) => {
+        const child = spawn([DAEMON, '--publish-native-branch', path, ...args], {
+            env: { PATH: process.env.PATH, HOME: process.env.HOME },
+            stdout: 'pipe', stderr: 'pipe',
+        })
+        const [exit, out, err] = await Promise.all([
+            child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        ])
+        return { exit, out, err }
+    }
+    try {
+        mkdirSync(live)
+        mkdirSync(capture)
+        writeFileSync(config, JSON.stringify({ url: origin, token }))
+        writeFileSync(liveFile, base)
+        writeFileSync(join(capture, 'base.rm'), base)
+        writeFileSync(join(capture, 'branch.rm'), branch)
+        relay.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(base, { shapes: [] }))
+        const baseRevision = relay.store.deviceRevision(user, DOC, PAGE)
+        const current = RmDocument.parse(base)
+        current.createLayer('Keep this relay layer', { authorUuid: 'ab250001-0000-4000-a000-000000000001' })
+        relay.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(current.serialize(), { shapes: [] }))
+        const head = relay.store.deviceRevision(user, DOC, PAGE)
+        const data = JSON.stringify({
+            doc: DOC, page: PAGE, head, baseRevision,
+            baseFile: 'base.rm', branchFile: 'branch.rm',
+            baseSha256: hash(base), branchSha256: hash(branch),
+        })
+        writeFileSync(manifest, data)
+        const wrongLocation = join(live, 'capture.json')
+        writeFileSync(wrongLocation, data)
+        expect(await run(wrongLocation)).toMatchObject({
+            exit: 1, err: expect.stringContaining('outside the live notebook store'),
+        })
+        writeFileSync(join(capture, 'branch.rm'), base)
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('staged file digest changed') })
+        expect(relay.store.deviceRevision(user, DOC, PAGE)).toBe(head)
+
+        writeFileSync(join(capture, 'branch.rm'), branch)
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('502') })
+        const merged = relay.store.reconstructDevicePage(user, DOC, PAGE)
+        expect(originalReceipt).toEqual({
+            revision: merged.revision, merged: true, branchSha256: hash(branch),
+        })
+        const parsed = RmDocument.parse(merged.bytes)
+        expect(parsed.layers().map(layer => layer.label)).toContain('Keep this relay layer')
+        expect(parsed.blocks.filter(block => block.type === 'sceneLineItem' && block.deletedLength === 0)).toHaveLength(2)
+        // Reconstruct the exact pre-append shape from the editor for the
+        // physical Undo, then restart the relay on the same durable store.
+        const undo = await fetch(pageUrl + '/rm', {
+            method: 'PUT', headers: { 'x-device-token': token, 'x-base-revision': merged.revision },
+            body: Buffer.from(current.serialize()),
+        })
+        expect(undo.status, await undo.clone().text()).toBe(200)
+        relay.store.clearPageHistory(user, DOC, PAGE)
+        expect(relay.store.getSnapshotBytes(user, DOC, PAGE, Number(baseRevision.split('+')[1]))).toBeNull()
+        const undone = relay.store.reconstructDevicePage(user, DOC, PAGE)
+        expect(RmDocument.parse(undone.bytes).blocks.filter(block =>
+            block.type === 'sceneLineItem' && block.deletedLength === 0)).toHaveLength(1)
+        const changes = relay.store.changesSince(user, 0)
+        const usage = relay.store.usageBytes(user, 'created')
+        relay.stop()
+        relay = startCloud({ experimentalNativeBranch: true, port: 0, db })
+
+        const submit = (headers: Record<string, string>, bytes = branch) => fetch(pageUrl + '/native-branch', {
+            method: 'PUT', body: Buffer.from(bytes), headers: {
+                'x-device-token': token, 'x-base-revision': baseRevision,
+                'x-weft-native-base-sha256': hash(base), 'if-match': `"${head}"`, ...headers,
+            },
+        })
+        const sibling = relay.store.mintDeviceToken(user, 'synthetic sibling')
+        expect((await submit({ 'x-device-token': sibling })).status).toBe(412)
+        expect((await submit({ 'x-weft-native-base-sha256': hash(branch) })).status).toBe(412)
+        expect((await submit({ 'x-base-revision': head })).status).toBe(412)
+        expect((await submit({ 'if-match': `"${baseRevision}"` })).status).toBe(412)
+        expect((await submit({}, base)).status).toBe(412)
+
+        const inspection = new Database(db, { readonly: true })
+        try {
+            const snapshot = inspection.query<{ path: string }, [string, string, string]>(
+                'SELECT path FROM page_snapshots WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 1',
+            ).get(user, DOC, PAGE)!
+            const file = join(db + '-files', 'snapshots', basename(snapshot.path))
+            const checkpoint = readFileSync(file)
+            const corrupted = Buffer.from(checkpoint)
+            corrupted[corrupted.length - 1] ^= 1
+            const receipts = () => inspection.query('SELECT * FROM page_native_branch_receipts').all()
+            const stored = receipts()
+            expect(stored).toHaveLength(1)
+            for (const damage of [null, corrupted]) {
+                try {
+                    if (damage) writeFileSync(file, damage)
+                    else rmSync(file)
+                    const refused = await submit({})
+                    expect(refused.status).toBe(503)
+                    expect(await refused.json()).toEqual({
+                        error: 'required checkpoint is unavailable; try again after it is restored',
+                    })
+                    expect(receipts()).toEqual(stored)
+                } finally {
+                    writeFileSync(file, checkpoint)
+                }
+            }
+        } finally { inspection.close() }
+
+        const retry = await run()
+        expect(retry.exit, retry.err).toBe(0)
+        expect(JSON.parse(retry.out)).toEqual(originalReceipt)
+        expect(relay.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(undone)
+        expect(relay.store.changesSince(user, 0)).toEqual(changes)
+        expect(relay.store.usageBytes(user, 'created')).toBe(usage)
+
+        relay.store.setSyncExclusions(user, [DOC])
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('403') })
+        relay.store.setSyncExclusions(user, [])
+        const originalLink = relay.store.listDeviceTokens(user).find(link => link.token === token)!
+        const arrived = Promise.withResolvers<void>()
+        const authenticate = relay.store.userForDeviceToken.bind(relay.store)
+        const observed = spyOn(relay.store, 'userForDeviceToken').mockImplementation(credential => {
+            const owner = authenticate(credential)
+            if (credential === token && owner === user) arrived.resolve()
+            return owner
+        })
+        let stream!: ReadableStreamDefaultController<Uint8Array>
+        const abort = new AbortController()
+        const request = fetch(`http://127.0.0.1:${relay.port}/api/documents/${DOC}/pages/${PAGE}/native-branch`, {
+            method: 'PUT', signal: abort.signal,
+            body: new ReadableStream<Uint8Array>({ start(controller) { stream = controller } }),
+            headers: {
+                'x-device-token': token, 'x-base-revision': baseRevision,
+                'x-weft-native-base-sha256': hash(base), 'if-match': `"${head}"`,
+            },
+        })
+        try {
+            stream.enqueue(branch.subarray(0, 1))
+            await Promise.race([arrived.promise, request.then(() => { throw new Error('Request finished before the body') })])
+            expect(relay.store.revokeDeviceToken(user, originalLink.id)).toBe(token)
+            stream.enqueue(branch.subarray(1))
+            stream.close()
+            expect((await request).status).toBe(401)
+        } finally {
+            abort.abort()
+            await request.catch(() => {})
+            observed.mockRestore()
+        }
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('401') })
+        expect(relay.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(undone)
+        expect(bytesEqual(readFileSync(liveFile), base)).toBe(true)
+        expect(bytesEqual(readFileSync(join(capture, 'base.rm')), base)).toBe(true)
+        expect(bytesEqual(readFileSync(join(capture, 'branch.rm')), branch)).toBe(true)
+        expect(readFileSync(manifest, 'utf8')).toBe(data)
+    } finally {
+        proxy.stop(true)
+        relay.stop()
+        rmSync(root, { force: true, recursive: true })
+    }
+})

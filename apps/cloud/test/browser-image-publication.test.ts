@@ -2,8 +2,8 @@ import { expect, test } from 'bun:test'
 import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RmDocument } from '@weft/rm-format'
-import { applyOps, encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
+import { Pen, PenColor, RmDocument, crdtId } from '@weft/rm-format'
+import { applyOps, encodeOp, encodeSnapshot, EngineFailure, HttpTransport, lineBlockToAddOp, MemoryStorage, OfflineSession, type OverlayDocument } from '@weft/sync-engine'
 import { Database } from 'bun:sqlite'
 import { startCloud, type CloudServer } from '../src/server'
 import { SNAPSHOT_KEEP } from '../src/store'
@@ -262,6 +262,244 @@ test.each(['snapshot parent', 'blob-directory parent'] as const)(
             if (old === undefined) delete process.env.CLOUD_DEV_USER
             else process.env.CLOUD_DEV_USER = old
             rmSync(dir, { recursive: true, force: true })
+        }
+    },
+)
+
+
+test('an exact image receipt refuses an empty base after the first tablet save', async () => {
+    const old = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const cloud = startCloud({ port: 0 })
+    const user = 'late-first-tablet-image'
+    const auth = { authorization: `Bearer dev:${user}` }
+    const doc = crypto.randomUUID(), page = crypto.randomUUID()
+    const api = `http://127.0.0.1:${cloud.port}/api/documents/${doc}/pages/${page}`
+    const authorUuid = crypto.randomUUID()
+    try {
+        cloud.store.putDocuments(user, JSON.stringify({
+            documents: [{ id: doc, name: 'Notebook', type: 'notebook', parent: '', pages: [{ id: page }] }],
+        }))
+        const empty = await fetch(api + '/snapshot', { headers: auth })
+        expect(empty.status).toBe(204)
+        const native = RmDocument.empty(authorUuid)
+        native.appendLine({
+            kind: 'line', tool: Pen.BALLPOINT_2, color: PenColor.BLACK, moveId: null,
+            startingLength: 0, thicknessScale: 1, timestamp: crdtId(0, 0),
+            points: [1, 2].map(x => ({ x, y: x, width: 1, speed: 0, direction: 0, pressure: 255 })),
+        }, { authorUuid })
+        const tabletBytes = native.serialize()
+        const token = cloud.store.mintDeviceToken(user, 'tablet')
+        expect((await fetch(api + '/rm', {
+            method: 'PUT', headers: { 'x-device-token': token }, body: tabletBytes as unknown as BodyInit,
+        })).ok).toBe(true)
+        const imageId = crypto.randomUUID()
+        const filename = imageId + '.png'
+        const pixels = new Uint8Array([1, 2, 3])
+        cloud.store.putAsset(user, doc, page, filename, pixels)
+        const assetHash = new Bun.CryptoHasher('sha256').update(pixels).digest('hex')
+        const packet = (base: RmDocument) => {
+            applyOps(base, { shapes: [] }, [{
+                type: 'insert-image', assetUuid: imageId, filename,
+                vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+            }], { authorUuid })
+            return encodeSnapshot(base.serialize(), { shapes: [] })
+        }
+        const send = (seq: string, body: Uint8Array) => fetch(api + '/snapshot-once', {
+            method: 'PUT', headers: { ...auth,
+                'x-weft-snapshot-authority': empty.headers.get('x-weft-snapshot-authority')!,
+                'x-weft-publication-id': imageId, 'x-weft-publication-base': seq,
+                'x-weft-publication-asset-sha256': assetHash,
+            }, body: body as unknown as BodyInit,
+        })
+        const stale = await send('0', packet(RmDocument.empty(authorUuid)))
+        expect(stale.status).toBe(409)
+        expect(await stale.json()).toMatchObject({ code: 'uncommitted' })
+        expect(cloud.store.latestSnapshot(user, doc, page)).toBeNull()
+        const preserved = await fetch(api + '/rm', { headers: auth })
+        expect(new Uint8Array(await preserved.arrayBuffer())).toEqual(tabletBytes)
+        const refresh = await fetch(api + '/snapshot', { headers: auth })
+        expect(refresh.status).toBe(200)
+        expect((await send(refresh.headers.get('x-snapshot-seq')!, packet(native))).status).toBe(200)
+        const items = [...RmDocument.parse(cloud.store.reconstructDevicePage(user, doc, page).bytes).tree().walk()]
+        const visible = items.flatMap(([, item]) => item.kind === 'image' || item.kind === 'line' ? [item.kind] : [])
+        expect(visible.sort()).toEqual(['image', 'line'])
+    } finally {
+        cloud.stop()
+        if (old === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = old
+    }
+})
+
+test('a photo cannot publish operations read with another account bearer at the same relay', async () => {
+    const previousDevAuth = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const cloud = startCloud({ port: 0 })
+    const baseUrl = `http://127.0.0.1:${cloud.port}`
+    const owner = 'photo-owner', peer = 'other-photo-owner'
+    const doc = crypto.randomUUID(), page = crypto.randomUUID()
+    const authorUuid = crypto.randomUUID()
+    let readPeer = false
+    const transport = new HttpTransport({
+        baseUrl,
+        getAuthToken: () => `dev:${readPeer ? peer : owner}`,
+        scopeForBearer: bearer => bearer,
+    })
+    transport.subscribe = () => () => {}
+    const readOps = transport.opsSince.bind(transport)
+    transport.opsSince = async (...args) => {
+        readPeer = true
+        try { return await readOps(...args) }
+        finally { readPeer = false }
+    }
+    const storage = new MemoryStorage()
+    const strict = Object.assign(storage, { setStrict: storage.set.bind(storage), setPairStrict: storage.setPair.bind(storage) })
+    const held: string[] = []
+    let session: OfflineSession | undefined
+    try {
+        for (const user of [owner, peer]) cloud.store.putDocuments(user, JSON.stringify({
+            documents: [{ id: doc, name: 'Notebook', parent: '', type: 'notebook', pages: [{ id: page }] }],
+        }))
+        const native = RmDocument.empty(authorUuid)
+        const line = native.appendLine({
+            kind: 'line', tool: Pen.BALLPOINT_2, color: PenColor.BLACK, moveId: null,
+            startingLength: 0, thicknessScale: 1, timestamp: crdtId(0, 0),
+            points: [1, 2].map(x => ({ x, y: x, width: 1, speed: 0, direction: 0, pressure: 255 })),
+        }, { authorUuid: crypto.randomUUID() })
+        cloud.store.appendOps(peer, doc, page, [encodeOp(lineBlockToAddOp(native, line))], peer)
+        const snapshot = await fetch(`${baseUrl}/api/documents/${doc}/pages/${page}/snapshot`, {
+            headers: { authorization: `Bearer dev:${owner}` },
+        })
+        expect(snapshot.status).toBe(204)
+        const authority = snapshot.headers.get('x-weft-snapshot-authority')!
+        expect(authority).toBeTruthy()
+        expect(cloud.store.latestSnapshotSeq(peer, doc, page)).toBe(0)
+        session = await OfflineSession.open(strict, transport, doc, page, {
+            authorUuid, clientId: 'account-photo-check', retryIntervalMs: 100_000,
+            imagePublicationScope: () => `dev:${owner}`,
+            eraseEvidenceScope: () => `dev:${owner}`,
+            onHeldImages: jobs => held.splice(0, held.length, ...jobs.map(job => job.id)),
+            onPatch() {},
+        })
+        await session.reconcile()
+        const original = new Uint8Array([1, 2, 3])
+        const assetUuid = crypto.randomUUID(), filename = `${assetUuid}.png`
+        await session.stageImagePlacement({
+            type: 'insert-image', assetUuid, filename,
+            vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+            placementAuthority: authority, placementAssetHash: new Bun.CryptoHasher('sha256').update(original).digest('hex'),
+        }, original)
+        for (let attempt = 0; attempt < 4; attempt++) await session.reconcile()
+        const accepted = cloud.store.reconstructDevicePage(owner, doc, page)
+        const items = [...RmDocument.parse(accepted.bytes).tree().walk()].map(([, item]) => item.kind)
+        expect(items.filter(kind => kind === 'line' || kind === 'image')).toEqual([])
+        expect(cloud.store.latestSnapshotSeq(owner, doc, page)).toBe(0)
+        expect(cloud.store.getAsset(owner, doc, page, filename)).toBeNull()
+        expect(held).toEqual([assetUuid])
+    } finally {
+        session?.dispose()
+        transport.close()
+        cloud.stop()
+        if (previousDevAuth === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previousDevAuth
+    }
+})
+
+test.each(['asset upload', 'reopened snapshot retry'] as const)(
+    'photo %s verifies the actual outgoing bearer', async step => {
+        const previousDevAuth = process.env.CLOUD_DEV_USER
+        process.env.CLOUD_DEV_USER = '1'
+        const cloud = startCloud({ port: 0 })
+        const baseUrl = `http://127.0.0.1:${cloud.port}`
+        const owner = 'saved-photo-owner', peer = 'wrong-photo-owner'
+        const doc = crypto.randomUUID(), page = crypto.randomUUID(), authorUuid = crypto.randomUUID()
+        const assetUuid = crypto.randomUUID(), filename = `${assetUuid}.png`
+        const original = Uint8Array.of(1, 2, 3)
+        const prefix = `image-publication-v1/dev:${owner}/${doc}/${page}/`
+        const storage = new MemoryStorage()
+        const strict = Object.assign(storage, {
+            setStrict: storage.set.bind(storage), setPairStrict: storage.setPair.bind(storage),
+        })
+        let wrongBearer = false, pauseReceipt = step === 'reopened snapshot retry'
+        let allowOwner = false, rejectedBearer = 0
+        const transport = new HttpTransport({
+            baseUrl,
+            getAuthToken: () => `dev:${wrongBearer ? peer : owner}`,
+            scopeForBearer: bearer => bearer,
+        })
+        transport.subscribe = () => () => {}
+        const putAsset = transport.putPlacementAsset.bind(transport)
+        const putReceipt = transport.putImageSnapshot.bind(transport)
+        transport.putPlacementAsset = async (...args) => {
+            wrongBearer = step === 'asset upload' && !allowOwner
+            try { return await putAsset(...args) }
+            finally { wrongBearer = false }
+        }
+        transport.putImageSnapshot = async (...args) => {
+            if (pauseReceipt) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'reopen before receipt' })
+            wrongBearer = step === 'reopened snapshot retry' && !allowOwner
+            try { return await putReceipt(...args) }
+            finally { wrongBearer = false }
+        }
+        const open = () => OfflineSession.open(strict, transport, doc, page, {
+            clientId: 'scoped-photo', authorUuid, retryIntervalMs: 100_000,
+            imagePublicationScope: () => `dev:${owner}`,
+            imagePublicationBearerAllowed: bearer => {
+                if (bearer === `dev:${peer}`) rejectedBearer++
+                return bearer === `dev:${owner}`
+            },
+            eraseEvidenceScope: () => `dev:${owner}`,
+            onPatch() {},
+        })
+        let session: OfflineSession | undefined
+        try {
+            for (const user of [owner, peer]) cloud.store.putDocuments(user, JSON.stringify({
+                documents: [{ id: doc, name: 'Notebook', parent: '', type: 'notebook', pages: [{ id: page }] }],
+            }))
+            const snapshot = await fetch(`${baseUrl}/api/documents/${doc}/pages/${page}/snapshot`, {
+                headers: { authorization: `Bearer dev:${owner}` },
+            })
+            expect(snapshot.status).toBe(204)
+            const authority = snapshot.headers.get('x-weft-snapshot-authority')!
+            expect(authority).toBeTruthy()
+            session = await open()
+            await session.reconcile()
+            await session.stageImagePlacement({
+                type: 'insert-image', assetUuid, filename,
+                vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+                placementAuthority: authority, placementAssetHash: new Bun.CryptoHasher('sha256').update(original).digest('hex'),
+            }, original)
+            await session.reconcile()
+            if (step === 'reopened snapshot retry') {
+                const [key] = await storage.keys(prefix)
+                expect((await storage.get(key!))?.[0]).toBe(1)
+                // A wrong bearer must still refuse even if that account's
+                // page and exact staged asset would allow the guarded write.
+                cloud.store.putAsset(peer, doc, page, filename, original)
+                session.dispose()
+                pauseReceipt = false
+                session = await open()
+                await session.reconcile()
+            } else {
+                expect(cloud.store.getAsset(peer, doc, page, filename)).toBeNull()
+            }
+            expect(rejectedBearer).toBeGreaterThan(0)
+            expect(cloud.store.latestSnapshotSeq(peer, doc, page)).toBe(0)
+            expect(cloud.store.latestSnapshotSeq(owner, doc, page)).toBe(0)
+            expect(await storage.keys(prefix)).toHaveLength(1)
+
+            allowOwner = true
+            for (let attempt = 0; attempt < 4; attempt++) await session.reconcile()
+            const native = RmDocument.parse(cloud.store.reconstructDevicePage(owner, doc, page).bytes)
+            expect([...native.tree().walk()].filter(([, item]) => item.kind === 'image')).toHaveLength(1)
+            expect(cloud.store.latestSnapshotSeq(peer, doc, page)).toBe(0)
+            expect(await storage.keys(prefix)).toHaveLength(0)
+        } finally {
+            session?.dispose()
+            transport.close()
+            cloud.stop()
+            if (previousDevAuth === undefined) delete process.env.CLOUD_DEV_USER
+            else process.env.CLOUD_DEV_USER = previousDevAuth
         }
     },
 )

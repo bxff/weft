@@ -6,12 +6,15 @@
 import { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
+import { mergeNotebookCatalogue, notebookPageIds } from "./notebook-catalogue";
 import { opStorageColumn, opUsageSize, packOp, readStoredOp, storedOpSelect, type OpStorageColumn, type StoredOp } from "./op-storage";
 import { ensureUsageTriggers } from "./usage-triggers";
 import { guardDeletionLedgerStartup } from "./offline-restore-ledger";
 import { drainAccountPurge, initAccountPurge, isAccountFenced, stageAccountPurge, withAccountBlobWrite } from "./account-purge";
 import {
+  accessSync,
   closeSync,
+  constants as fsConstants,
   fsyncSync,
   openSync,
   mkdirSync,
@@ -25,20 +28,28 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
-import type { RecoveryImport } from "./recovery-import";
-import { RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { isDeepStrictEqual } from "node:util";
+import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
+import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import {
   reconstructRm,
+  reconstructInkState,
+  isExplicitInkRef,
   contentBeyond,
   deviceLinesReproduced,
   rekeyCloneCollisions,
-  diffToOps,
+  diffDocuments,
   preserveSharedInkDeletes,
+  verifyRemovedInkIdentity,
+  verifyRetainedInkErase,
+  InkIdentityConflict,
   gateTabletInkByBase,
   SceneEraseAuthorConflict,
   deviceRemovedTombstones,
   removeInferredUndoTombstones,
   mergeForSnapshot,
+  sameNonTextWire,
   mergeOverlayDocuments,
   decodeSnapshot,
   encodeSnapshot,
@@ -46,7 +57,11 @@ import {
   encodeOp,
   foldOverlayOps,
   type Op,
+  type OpRef,
+  type OpVersion,
   type OverlayDocument,
+  type RenderedPart,
+  type SnapshotBatch,
 } from "@weft/sync-engine";
 
 /** Author naming author-table index 1 when seeding an empty reconstructed doc
@@ -138,6 +153,17 @@ export class CheckpointUnavailableError extends Error {
   }
 }
 
+/** A forced ink fold cannot claim to have materialized opaque data. */
+export class UnsupportedEraseFold extends Error {}
+
+export class NativeBranchConflict extends Error {
+  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch") {
+    super(reason);
+  }
+}
+
+type NativeBranchProof = { head: string; baseSha256: string; deviceDigest: string };
+
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
  *  page_ops autoincrement. 0 disables the auto trigger (compact() stays callable). */
@@ -165,6 +191,37 @@ function sha256hex(bytes: Uint8Array): string {
   return hasher.digest("hex");
 }
 
+export interface SnapshotPublication {
+  /** Old process authorities can confirm an exact receipt, never publish. */
+  mayPublish?: boolean;
+  id: string;
+  baseSeq: number;
+}
+
+type GuardedTextBasis = Pick<RootTextMergeLineage, "ancestor" | "publisher">;
+type StaleRootText = { ancestor: RmDocument; text: RmDocument; lineage: RootTextLineage | undefined };
+type CheckpointMetadata = {
+  unmatchedErases?: readonly OpRef[] | undefined;
+  textLineage?: RootTextLineage | undefined;
+};
+
+function understoodRootText(doc: RmDocument) {
+  const roots = doc.blocks.filter(block => block.type === "rootText" ||
+    (block.type === "raw" && block.blockType === BlockType.RootText));
+  return roots.length === 1 && roots[0]?.type === "rootText" ? roots[0] : null;
+}
+
+// Keep the guarded endpoint's error response while letting all strict
+// checkpoint reads bypass ordinary snapshot publication's opaque fallback.
+export class SnapshotUnavailable extends CheckpointUnavailableError {}
+
+type SnapshotPublicationResult<T> =
+  | { kind: "accepted"; seq: number; merged: boolean; duplicate: boolean }
+  | { kind: "stale"; currentSeq: number }
+  | { kind: "reused" }
+  | { kind: "wrong-epoch" }
+  | { kind: "blocked"; response: T };
+
 /**
  * The two storage classes. `created` is the user's own irreplaceable output
  * (pages, ops, snapshots, overlays, assets, thumbnails, templates). `sources`
@@ -173,15 +230,29 @@ function sha256hex(bytes: Uint8Array): string {
  */
 export type StorageClass = "created" | "sources";
 
-// Keep the checkpoint file length separate from its SQLite text lineage.
+// Budget for the receipt ID, request digest, integer fields and SQLite row
+// overhead. The user, notebook and page key bytes are counted separately.
+const SAVE_RECEIPT_OVERHEAD = 256;
+export const saveReceiptBytes = (...key: string[]): number =>
+  SAVE_RECEIPT_OVERHEAD + key.reduce((sum, value) => sum + Buffer.byteLength(value), 0);
+
+function storageBytes(column: string | null, row = ""): string {
+  if (column === "size") return row + column;
+  if (column !== null) return "length(" + row + column + ")";
+  const keyBytes = ["user_id", "doc", "page"].map((key) => "length(CAST(" + row + key + " AS BLOB))");
+  return [SAVE_RECEIPT_OVERHEAD, ...keyBytes].join(" + ");
+}
+
+// The file size remains its exact wire length. Charge both SQLite sidecars.
 function snapshotUsageSize(prefix: "" | "OLD." | "NEW." = ""): string {
-  return `(${prefix}size + COALESCE(length(CAST(${prefix}text_lineage AS BLOB)), 0))`;
+  return `(${prefix}size + COALESCE(length(CAST(${prefix}text_lineage AS BLOB)), 0)
+    + COALESCE(length(CAST(${prefix}unmatched_ink_erases AS BLOB)), 0))`;
 }
 
 /** [table, size column, storage class] for the usage triggers + backfill.
  *  `size` means the table stores a byte count; anything else is measured with
- *  length(). Every blob-bearing table must be listed or its bytes are free. */
-const USAGE_TABLES: [string, string, StorageClass][] = [
+ *  length(). A null column accounts for a retained save receipt. */
+const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["pages", "bytes", "created"],
   ["overlays", "json", "created"],
   ["assets", "bytes", "created"],
@@ -192,7 +263,92 @@ const USAGE_TABLES: [string, string, StorageClass][] = [
   // snapshots by prune.
   ["page_ops", "op", "created"],
   ["page_snapshots", "size", "created"],
+  ["page_op_batch_receipts", null, "created"],
+  ["page_snapshot_receipts", null, "created"],
+  ["page_native_branch_receipts", null, "created"],
 ];
+
+function storedUnmatchedErases(raw: string | null | undefined): OpRef[] {
+  if (raw === null || raw === undefined) return [];
+  try {
+    const refs: unknown = JSON.parse(raw);
+    if (Array.isArray(refs) && refs.every(isExplicitInkRef)) return refs;
+    throw new Error("invalid unmatched ink erase metadata");
+  } catch (cause) {
+    throw new CheckpointUnavailableError(cause);
+  }
+}
+
+function eraseKeys(refs: readonly OpRef[]): Set<string> {
+  return new Set(refs.filter(isExplicitInkRef).map(ref => `${ref.author.toLowerCase()}:${ref.clock}`));
+}
+
+function checkpointInk(bytes: Uint8Array): { rm: Uint8Array; document: RmDocument; overlay: OverlayDocument } | undefined {
+  try {
+    const { rm, overlay } = decodeSnapshot(bytes);
+    if (!Array.isArray(overlay?.shapes)) return undefined;
+    return { rm, document: RmDocument.parse(rm), overlay };
+  } catch {
+    // Legacy raw snapshot bytes remain valid relay payloads. They cannot
+    // supply native ink evidence, but any prior verified evidence survives.
+    return undefined;
+  }
+}
+
+function canFoldVersion(version: OpVersion): boolean {
+  return !!version && Number.isFinite(version.ts) && typeof version.actor === "string";
+}
+
+function canFoldRenderedParts(parts: RenderedPart[]): boolean {
+  return Array.isArray(parts) && parts.every(part => part && typeof part.partKey === "string"
+    && typeof part.contentHash === "string" && Array.isArray(part.items) && part.items.every(item =>
+      item && typeof item.authorUuid === "string" && Number.isSafeInteger(item.clock) && item.clock >= 0));
+}
+
+function canFoldOverlay(overlay: OverlayDocument): boolean {
+  const { shapes, tombstones } = overlay;
+  return shapes.every(shape => shape && typeof shape.shapeId === "string" && typeof shape.kind === "string"
+    && [shape.x, shape.y, shape.rotation].every(Number.isFinite) && canFoldRenderedParts(shape.rendered)
+    && [shape.version, shape.opacityVersion, shape.browserIndexVersion].every(version => version === undefined || canFoldVersion(version)))
+    && (tombstones === undefined || (!!tombstones && typeof tombstones === "object" && !Array.isArray(tombstones)
+      && Object.values(tombstones).every(canFoldVersion)));
+}
+
+function canFoldOperation(bytes: Uint8Array): boolean {
+  const isReference = (ref: OpRef) => isExplicitInkRef(ref) ||
+    (ref?.author === null && Number.isSafeInteger(ref.clock) && ref.clock >= 0);
+  try {
+    const op = decodeOp(bytes) as Op | { op: "revert-marker"; toSeq: number };
+    switch (op?.op) {
+      case "add": return op.payload?.kind === "line" && Array.isArray(op.payload.points)
+        && isReference(op.id) && isReference(op.parent) && isReference(op.left) && isReference(op.right)
+        && (!op.payload.moveId || isReference(op.payload.moveId))
+        && [op.payload.tool, op.payload.color, op.payload.thicknessScale, op.payload.startingLength].every(Number.isFinite)
+        && op.payload.points.every(point => point
+          && [point.x, point.y, point.speed, point.direction, point.width, point.pressure].every(Number.isFinite));
+      case "tombstone": return isReference(op.id);
+      case "upsert-object": return typeof op.id === "string" && typeof op.objType === "string"
+        && !!op.transform && [op.transform.x, op.transform.y, op.transform.rotation].every(Number.isFinite)
+        && canFoldRenderedParts(op.rendered)
+        && [op.version, op.opacityVersion, op.browserIndexVersion].every(version => version === undefined || canFoldVersion(version));
+      case "delete-object": return typeof op.id === "string" && canFoldVersion(op.version);
+      case "revert-marker": return Number.isSafeInteger(op.toSeq) && op.toSeq >= 0;
+      default: return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
+function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
+  const unresolved = eraseKeys(refs);
+  const authors = doc.authorTable();
+  return doc.blocks.some(block => {
+    if (!("itemId" in block) || !block.itemId || !("deletedLength" in block) || block.deletedLength !== 0) return false;
+    const author = authors.get(block.itemId.part1)?.toLowerCase();
+    return !!author && unresolved.has(`${author}:${block.itemId.part2}`);
+  });
+}
 
 export class CloudStore {
   private db: Database;
@@ -201,9 +357,11 @@ export class CloudStore {
   private retiredPageFiles: string[] | null = null;
   /** Directory for large blobs (document source files) kept off the DB. */
   private filesDir: string;
-  constructor(path = ":memory:", { readOnly = false } = {}) {
+  private readonly nativeTextConvergence: boolean;
+  constructor(path = ":memory:", { readOnly = false, nativeTextConvergence = false } = {}) {
     if (readOnly && path === ":memory:") throw new Error("Export snapshot requires a file-backed database");
     this.db = new Database(path, readOnly ? { readonly: true } : undefined);
+    this.nativeTextConvergence = nativeTextConvergence;
     this.opColumn = opStorageColumn(this.db);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
     // keeps the DB small and lets reads stream (HTTP Range) instead of buffering.
@@ -251,6 +409,10 @@ export class CloudStore {
             CREATE TABLE IF NOT EXISTS recovery_imports (
                 user_id TEXT PRIMARY KEY, digest TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS duplicate_recoveries (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, source_doc TEXT NOT NULL,
+                digest TEXT NOT NULL, PRIMARY KEY (user_id, doc)
+            );
             CREATE TABLE IF NOT EXISTS thumbnails (
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
                 bytes BLOB NOT NULL,
@@ -270,7 +432,8 @@ export class CloudStore {
             CREATE TABLE IF NOT EXISTS documents (
                 user_id TEXT NOT NULL PRIMARY KEY,
                 json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                retired_notebook_pages TEXT NOT NULL DEFAULT '{}'
             );
             CREATE TABLE IF NOT EXISTS device_tokens (
                 token TEXT PRIMARY KEY,
@@ -322,6 +485,12 @@ export class CloudStore {
                 op BLOB NOT NULL, author TEXT, ts INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS page_ops_page ON page_ops(user_id, doc, page, seq);
+            CREATE TABLE IF NOT EXISTS page_op_batch_receipts (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
+                batch_id TEXT NOT NULL, request_hash TEXT NOT NULL,
+                first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL,
+                PRIMARY KEY (user_id, doc, page, batch_id)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS page_snapshots (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
@@ -333,13 +502,75 @@ export class CloudStore {
                 -- 1 = a revert head-rewrite: pinned at the current head, its bytes
                 -- are a past state superseding intervening ops without deleting
                 -- them. Live and time-travel treat it as authoritative for targets
-                -- at/after its op_seq (newest-snapshot rule), so stateAt(head)==live
+                -- at/after its op_seq, so stateAt(head)==live
                 -- after a revert; targets before op_seq exclude it and raw-replay.
                 -- Also exempts revert markers from SNAPSHOT_KEEP pruning.
                 revert INTEGER NOT NULL DEFAULT 0,
                 sha256 TEXT
             );
             CREATE INDEX IF NOT EXISTS page_snapshots_page ON page_snapshots(user_id, doc, page, seq);
+            -- A receipt must outlive snapshot pruning: a browser may restart
+            -- and retry an already accepted upload long after it was pruned.
+            CREATE TABLE IF NOT EXISTS page_snapshot_receipts (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
+                publication_id TEXT NOT NULL, request_hash TEXT NOT NULL,
+                base_seq INTEGER NOT NULL, seq INTEGER NOT NULL, merged INTEGER NOT NULL,
+                PRIMARY KEY (user_id, doc, page, publication_id)
+            ) WITHOUT ROWID;
+            -- Pruning retains a head. Removing the entire snapshot stream
+            -- ends the page's lifetime and must also remove its receipts.
+            CREATE TRIGGER IF NOT EXISTS page_snapshot_receipts_after_delete
+            AFTER DELETE ON page_snapshots WHEN NOT EXISTS (
+                SELECT 1 FROM page_snapshots
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_snapshot_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            -- History pruning retains a page stream. Clear append receipts
+            -- only when both its ops and its snapshots have been removed.
+            CREATE TRIGGER IF NOT EXISTS page_op_batches_after_ops_delete
+            AFTER DELETE ON page_ops WHEN NOT EXISTS (
+                SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) AND NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_op_batch_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            CREATE TRIGGER IF NOT EXISTS page_op_batches_after_snapshot_delete
+            AFTER DELETE ON page_snapshots WHEN NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) AND NOT EXISTS (
+                SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_op_batch_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            CREATE TABLE IF NOT EXISTS page_native_branch_receipts (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
+                capture_id TEXT NOT NULL, request_hash TEXT NOT NULL,
+                op_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, merged INTEGER NOT NULL,
+                PRIMARY KEY (user_id, doc, page, capture_id)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS page_native_branch_receipts_after_ops_delete
+            AFTER DELETE ON page_ops WHEN NOT EXISTS (
+                SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) AND NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_native_branch_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            CREATE TRIGGER IF NOT EXISTS page_native_branch_receipts_after_snapshot_delete
+            AFTER DELETE ON page_snapshots WHEN NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) AND NOT EXISTS (
+                SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                DELETE FROM page_native_branch_receipts
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
             -- Truncation floor: the highest op seq retention deleted for a page
             -- (absent/0 = nothing truncated). Persisted explicitly, never derived
             -- from MIN(page_ops.seq), which cannot distinguish "truncated below X"
@@ -355,6 +586,7 @@ export class CloudStore {
             -- that never had the doc means "not synced to me yet", never "deleted".
             CREATE TABLE IF NOT EXISTS device_doc_manifests (
                 user_id TEXT NOT NULL, device TEXT NOT NULL, doc TEXT NOT NULL,
+                page_catalogue TEXT,
                 PRIMARY KEY (user_id, device, doc)
             );
             -- Per-user per-class quota overrides (bytes; 0 = explicitly
@@ -390,6 +622,13 @@ export class CloudStore {
                 PRIMARY KEY (user_id, device, doc)
             );
         `);
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='page_catalogue'").get()) {
+      this.db.run("ALTER TABLE device_doc_manifests ADD COLUMN page_catalogue TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('documents') WHERE name='retired_notebook_pages'").get()) {
+      this.db.run("ALTER TABLE documents ADD COLUMN retired_notebook_pages TEXT NOT NULL DEFAULT '{}'");
+    }
+
     // Retain each excluded doc's display info: excluding drops it from
     // GET /api/documents (the list the exclusion tree is built from), so without
     // a remembered name/type/parent the doc could never be re-included from the
@@ -416,6 +655,15 @@ export class CloudStore {
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='text_lineage'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN text_lineage TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='unmatched_ink_erases'").get()) {
+      this.db.run("ALTER TABLE page_snapshots ADD COLUMN unmatched_ink_erases TEXT");
+    }
+    if (!nativeTextConvergence && this.db.query(
+      "SELECT 1 FROM page_snapshots WHERE text_lineage IS NOT NULL LIMIT 1",
+    ).get()) {
+      this.db.close();
+      throw new Error("This store contains native text lineage and requires the experimental native text option");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_floors') WHERE name='publication_floor'").get()) {
       this.db.run("ALTER TABLE page_floors ADD COLUMN publication_floor INTEGER NOT NULL DEFAULT 0");
@@ -496,10 +744,10 @@ export class CloudStore {
     }).immediate();
   }
 
-  private usageSize(table: string, column: string, prefix: "" | "OLD." | "NEW." = ""): string {
+  private usageSize(table: string, column: string | null, prefix: "" | "OLD." | "NEW." = ""): string {
     if (table === "page_ops") return opUsageSize(this.opColumn, prefix);
     if (table === "page_snapshots") return snapshotUsageSize(prefix);
-    return column === "size" ? `${prefix}size` : `length(${prefix}${column})`;
+    return storageBytes(column, prefix);
   }
 
   /** Rebuild every user_usage counter from the actual table sums. */
@@ -541,9 +789,9 @@ export class CloudStore {
   /**
    * Per-document storage breakdown. Grouped into created blobs (pages +
    * overlays + assets + thumbnails), op log, snapshots, and the source file
-   * (pdf/epub), kept separate because sources have their own quota class and
-   * `sourceBytes > 0` is the residency signal (a source-less pdf/epub doc is
-   * tablet-only). Descending by total. Per-user items with no doc (templates,
+   * (pdf/epub), kept separate because sources have their own quota class.
+   * Byte totals are not evidence that a file can be read. Descending by total.
+   * Per-user items with no doc (templates,
    * failure reports) aren't listed, so the sum can be slightly below the usage
    * counters.
    */
@@ -599,14 +847,15 @@ export class CloudStore {
    * bytes stay identical; lagging clients re-bootstrap via 410), then every
    * snapshot pinned below the floor (unreachable by stateAt, revert markers
    * included) is retired in that transaction. Files are removed after commit
-   * and usage triggers refund the bytes. No-op for blob pages and pages with no
-   * history before the current operation.
+   * and usage triggers refund the bytes. Checkpoints at/above the floor can
+   * share an op seq (notably tablet text edits at seq 0). Keep them: offline
+   * tablets can still name an older checkpoint as the base of their edits.
    */
   clearPageHistory(
     user: string,
     doc: string,
     page: string,
-  ): { opsDeleted: number; snapshotsDeleted: number; floor: number } {
+  ): { opsDeleted: number; snapshotsDeleted: number; floor: number; olderCheckpointsRetained: boolean } {
     return this.publishPage(user, doc, page, () => {
       // After a successful clear only the head operation remains. Do not
       // create another checkpoint (and revision) when there is nothing to clear.
@@ -623,7 +872,14 @@ export class CloudStore {
       ).all(user, doc, page, floor);
       this.notePrunedPublications(user, doc, page, retired);
       for (const row of retired) this.retiredPageFiles!.push(row.path);
-      return { opsDeleted, snapshotsDeleted: retired.length, floor };
+      const latest = this.db.query<{ op_seq: number }, [string, string, string]>(
+        `SELECT op_seq FROM page_snapshots
+         WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 2`,
+      ).all(user, doc, page);
+      // A sole checkpoint is also restorable if newer ops follow it.
+      const olderCheckpointsRetained = latest.length > 1 ||
+        (latest[0] !== undefined && latest[0].op_seq < this.latestOpSeq(user, doc, page));
+      return { opsDeleted, snapshotsDeleted: retired.length, floor, olderCheckpointsRetained };
     });
   }
 
@@ -1066,6 +1322,109 @@ export class CloudStore {
     });
   }
 
+  recoverDuplicate(
+    user: string, { source, target, checkpoint }: DuplicateRecovery,
+    storageCheck: (stage: "before" | "after") => void,
+  ) {
+    type Notebook = {
+      id: string; type: string; deleted?: boolean; parent?: string; lastModified?: number;
+      pages?: { id: string; template?: string; deleted?: boolean }[];
+    };
+    const conflict = (error: string) => ({ error });
+    const plan = () => {
+      const receipt = this.db.query<{ source_doc: string; digest: string }, [string, string]>(
+        "SELECT source_doc, digest FROM duplicate_recoveries WHERE user_id=? AND doc=?",
+      ).get(user, target);
+      if (receipt) {
+        return receipt.source_doc === source && receipt.digest === checkpoint
+          ? { status: "applied" as const, pages: [] }
+          : conflict("This duplicate already has a recovery receipt");
+      }
+      const { documents } = JSON.parse(this.getDocuments(user)) as { documents: Notebook[] };
+      const sourceBook = documents.find(d => d.id === source);
+      const targetBook = documents.find(d => d.id === target);
+      const livePages = (doc: Notebook | undefined) => {
+        if (doc?.type !== "notebook" || doc.deleted || doc.parent === "trash" || !Array.isArray(doc.pages)) return null;
+        const pages = doc.pages.filter(p => !p?.deleted);
+        if (pages.some(p => typeof p?.id !== "string" || !p.id || (p.template && p.template !== "Blank")) ||
+            new Set(pages.map(p => p.id)).size !== pages.length) return null;
+        return pages;
+      };
+      const sourcePages = livePages(sourceBook);
+      const targetPages = livePages(targetBook);
+      if (!sourcePages?.length || sourcePages.length > 32 || sourcePages.length !== targetPages?.length) {
+        return conflict("Choose two live, synced blank-template notebooks with the same 1–32 pages");
+      }
+      if (this.isDocExcluded(user, source) || this.isDocExcluded(user, target)) {
+        return conflict("Both notebooks must be included in sync");
+      }
+      const byNative = new Map<string, { page: string; bytes: Uint8Array; seq: number }>();
+      let bytes = 0;
+      const maxBytes = 16 * 1024 * 1024;
+      for (const { id } of targetPages) {
+        const current = this.getPage(user, target, id);
+        if (!current || this.isOpModePage(user, target, id) || this.getOverlay(user, target, id) !== null ||
+            this.listAssets(user, target, id).length) {
+          return conflict("Duplicate pages must be synced as untouched native pages with no assets");
+        }
+        bytes += current.bytes.byteLength;
+        if (bytes > maxBytes) return conflict("Duplicate recovery is limited to 16 MiB of native pages");
+        if (sha256hex(current.bytes) !== current.revision || byNative.has(current.revision)) {
+          return conflict("Duplicate pages cannot be matched uniquely by their native bytes");
+        }
+        const seq = this.db.query<{ seq: number | null }, [string, string, string]>(
+          "SELECT MAX(seq) AS seq FROM changes WHERE user_id=? AND doc=? AND page=?",
+        ).get(user, target, id)?.seq ?? 0;
+        byNative.set(current.revision, { page: id, bytes: current.bytes, seq });
+      }
+      let checkpointBytes = 0;
+      let hasOverlay = false;
+      const entries = [];
+      for (const { id } of sourcePages) {
+        const row = this.latestSnapshotRow(user, source, id);
+        checkpointBytes += row?.size ?? 0;
+        if (!row?.sha256 || checkpointBytes > maxBytes || row.op_seq !== this.latestOpSeq(user, source, id) ||
+            this.listAssets(user, source, id).length) {
+          return conflict("Source pages need complete checksummed checkpoints without images or pending operations");
+        }
+        const state = this.readRecoveryPage(user, source, id, null, null, { assetPresenceOnly: true });
+        if (!state?.body || state.body.missingAssets.length ||
+            state.body.overlay.shapes.some(s => !["text", "geo", "arrow", "line", "draw-native"].includes(s.kind))) {
+          return conflict("Source checkpoints must contain supported editable shapes and no images");
+        }
+        const match = byNative.get(state.body.nativeSha256);
+        if (!match) return conflict("Every duplicate page must match one source checkpoint byte for byte");
+        byNative.delete(state.body.nativeSha256);
+        const overlay = state.body.overlay;
+        hasOverlay ||= overlay.shapes.length > 0;
+        entries.push({ sourcePage: id, targetPage: match.page, sourceRevision: state.body.revision,
+          nativeSha256: state.body.nativeSha256, targetSeq: match.seq, overlay, native: match.bytes });
+      }
+      if (!hasOverlay) return conflict("The selected source has no editable shapes to recover");
+      const pages = entries.map(({ sourcePage, targetPage, sourceRevision }) =>
+        ({ sourcePage, targetPage, sourceRevision }));
+      const generations = entries.map(({ nativeSha256, targetSeq, overlay }) =>
+        [nativeSha256, targetSeq, sha256hex(Buffer.from(JSON.stringify(overlay)))]);
+      const digest = sha256hex(Buffer.from(JSON.stringify([
+        "duplicate-recovery-v1", user, source, target, targetBook, pages, generations,
+      ])));
+      if (checkpoint === undefined) return { status: "preview" as const, checkpoint: digest, pages };
+      if (digest !== checkpoint) return conflict("The source checkpoint or duplicate changed; preview again");
+      storageCheck("before");
+      for (const { targetPage, native, overlay } of entries) {
+        this.putSnapshot(user, target, targetPage, encodeSnapshot(native, overlay), false, 0);
+        this.recordOpChange(user, target, targetPage, "recovery");
+      }
+      this.db.run("INSERT INTO duplicate_recoveries VALUES (?,?,?,?)", [user, target, source, digest]);
+      storageCheck("after");
+      return { status: "applied" as const, pages };
+    };
+    // Preview reads one consistent version. Apply validates the entire notebook
+    // again in the same durable publisher that writes every destination page.
+    return checkpoint === undefined ? this.db.transaction(plan)()
+      : this.publishPage(user, target, "", plan);
+  }
+
   /** Snapshot filenames and both relay-created directories must survive
    * before committing rows that refer to them. */
   private syncSnapshotDirectories(): void {
@@ -1090,7 +1449,7 @@ export class CloudStore {
       if (sha256hex(bytes) !== snapshot.sha256) return false;
       const base = decodeSnapshot(bytes);
       const ops = this.opsInRange(user, doc, page, snapshot.op_seq, this.latestOpSeq(user, doc, page));
-      const current = reconstructRm(base.rm, ops, DEVICE_BRIDGE_AUTHOR);
+      const current = reconstructRm(base.rm, ops, DEVICE_BRIDGE_AUTHOR, storedUnmatchedErases(snapshot.unmatched_ink_erases));
       for (const [, item] of RmDocument.parse(current).tree().walk()) {
         if (item.kind !== "image") continue;
         if (!item.filename) return false;
@@ -1108,18 +1467,43 @@ export class CloudStore {
   /** Use a durable commit for acknowledged page writes: synchronize new checkpoint
    * files before the outer durable SQLite commit. Unlink old files only
    * after a durable transaction has removed their rows. */
-  publishPage<T>(
-    user: string, doc: string, page: string, write: () => T,
-    checkStorage?: (before: number, after: number) => void,
-  ): T {
-    const transaction = () => this.publishPageTransaction(user, doc, page, write, checkStorage);
+  publishPage<T>(user: string, doc: string, page: string, write: () => T): T {
+    const transaction = () => this.publishPageTransaction(user, doc, page, write);
     return this.stagedPageFiles ? transaction() : withFullDurability(this.db, transaction, "at-least-FULL");
   }
 
-  private publishPageTransaction<T>(
-    user: string, doc: string, page: string, write: () => T,
-    checkStorage?: (before: number, after: number) => void,
+  /** Check retained checkpoint metadata before publishing. The text experiment
+   * also checks the complete retained size of its publication. */
+  publishWithCheckpointMetadataQuota<T>(
+    user: string,
+    doc: string,
+    page: string,
+    write: () => T,
+    checkStorage: (before: number, after: number) => void,
   ): T {
+    return this.publishPage(user, doc, page, () => this.withCheckpointMetadataQuota(user, doc, page, write, checkStorage));
+  }
+
+  private withCheckpointMetadataQuota<T>(
+    user: string, doc: string, page: string,
+    write: () => T, checkStorage?: (before: number, after: number) => void,
+  ): T {
+    if (!checkStorage) return write();
+    const before = this.usageBytes(user, "created");
+    const previous = this.latestSnapshotSeq(user, doc, page);
+    const result = write();
+    const addedMetadataCheckpoint = this.db.query(
+      `SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq>?
+       AND (unmatched_ink_erases IS NOT NULL OR text_lineage IS NOT NULL) LIMIT 1`,
+    ).get(user, doc, page, previous);
+    if (addedMetadataCheckpoint || this.nativeTextConvergence) {
+      if (this.latestSnapshotSeq(user, doc, page) > previous) this.pruneSupersededSnapshots(user, doc, page);
+      checkStorage(before, this.usageBytes(user, "created"));
+    }
+    return result;
+  }
+
+  private publishPageTransaction<T>(user: string, doc: string, page: string, write: () => T): T {
     const outer = this.stagedPageFiles;
     const files = outer ?? [];
     const outerRetired = this.retiredPageFiles;
@@ -1131,12 +1515,7 @@ export class CloudStore {
     let result: T;
     try {
       result = this.db.transaction(() => {
-        const before = checkStorage ? this.usageBytes(user, "created") : 0;
         const value = write();
-        if (checkStorage) {
-          if (files.length > start) this.pruneSupersededSnapshots(user, doc, page);
-          checkStorage(before, this.usageBytes(user, "created"));
-        }
         if (!outer && files.length) {
           for (const path of files) this.syncPath(path);
           this.syncSnapshotDirectories();
@@ -1152,7 +1531,7 @@ export class CloudStore {
       this.retiredPageFiles = outerRetired;
     }
     if (!outer) for (const path of retired) this.removeSnapshotFile(path);
-    if (!outer && files.length && !checkStorage) {
+    if (!outer && files.length) {
       try {
         this.pruneSupersededSnapshots(user, doc, page);
       } catch (error) {
@@ -1197,7 +1576,11 @@ export class CloudStore {
   /** Materialize the current .rm for the daemon's GET /rm from the latest
    *  snapshot + the ops after it. Revision is an op-head marker (ops commute,
    *  so the daemon's CAS base is advisory, not enforced — see applyDevicePut). */
-  reconstructDevicePage(user: string, doc: string, page: string): CloudPage {
+  reconstructDevicePage(user: string, doc: string, page: string): CloudPage;
+  reconstructDevicePage(user: string, doc: string, page: string, includeEraseEvidence: true): CloudPage & { unmatchedErases: OpRef[] };
+  reconstructDevicePage(
+    user: string, doc: string, page: string, includeEraseEvidence = false,
+  ): CloudPage | (CloudPage & { unmatchedErases: OpRef[] }) {
     let missingCheckpoint = 0;
     const replaced = (seq: number): boolean => {
       const firstRetained = this.db.query<{ seq: number }, [string, string, string, number]>(
@@ -1223,7 +1606,10 @@ export class CloudStore {
         }
       }
       const ops = this.opsInRange(user, doc, page, snap?.op_seq ?? 0, head);
-      return { checkpoint, ops, revision: opMarker(head, snap?.seq ?? 0) };
+      return {
+        checkpoint, ops, revision: opMarker(head, snap?.seq ?? 0),
+        checkpointErases: storedUnmatchedErases(snap?.unmatched_ink_erases),
+      };
     });
 
     let result: ReturnType<typeof read>;
@@ -1238,8 +1624,9 @@ export class CloudStore {
       result = read.immediate({ seq: missingCheckpoint, error });
     }
     const snapRm = result.checkpoint ? decodeSnapshot(result.checkpoint).rm : null;
-    const bytes = reconstructRm(snapRm, result.ops, DEVICE_BRIDGE_AUTHOR);
-    return { bytes, revision: result.revision };
+    const ink = reconstructInkState(snapRm, result.ops, DEVICE_BRIDGE_AUTHOR, result.checkpointErases);
+    const pageState = { bytes: ink.rm, revision: result.revision };
+    return includeEraseEvidence ? { ...pageState, unmatchedErases: ink.unmatchedErases } : pageState;
   }
 
   /**
@@ -1272,14 +1659,16 @@ export class CloudStore {
     const snapSeq = Number(m[2]);
     if (!Number.isSafeInteger(opHead) || !Number.isSafeInteger(snapSeq)) return null;
     let snapOpSeq = 0;
+    let checkpointErases: OpRef[] = [];
     if (snapSeq > 0) {
       const row = this.db
-        .query<{ op_seq: number }, [string, string, string, number]>(
-          "SELECT op_seq FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
+        .query<{ op_seq: number; unmatched_ink_erases: string | null }, [string, string, string, number]>(
+          "SELECT op_seq, unmatched_ink_erases FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
         )
         .get(user, doc, page, snapSeq);
       if (!row) return null;
       snapOpSeq = row.op_seq;
+      checkpointErases = storedUnmatchedErases(row.unmatched_ink_erases);
     }
     // the replay range (snapOpSeq, opHead] must be fully retained
     if (opHead < snapOpSeq || this.truncationFloor(user, doc, page) > snapOpSeq) return null;
@@ -1297,16 +1686,129 @@ export class CloudStore {
       snapRm = decodeSnapshot(bytes).rm;
     }
     const ops = this.opsInRange(user, doc, page, snapOpSeq, opHead);
-    return reconstructRm(snapRm, ops, DEVICE_BRIDGE_AUTHOR);
+    return reconstructRm(snapRm, ops, DEVICE_BRIDGE_AUTHOR, checkpointErases);
+  }
+
+  /** A reconstructable state isn't always a state ever published for this page. */
+  private hasPublishedNativeBase(user: string, doc: string, page: string, marker: string): boolean {
+    if (/^[0-9a-f]{64}$/.test(marker)) {
+      return this.getPage(user, doc, page)?.revision === marker;
+    }
+    const snapshot = /^ops:(\d+)\+(\d+)$/.exec(marker);
+    if (!snapshot) return false;
+    const opHead = Number(snapshot[1]);
+    const snapSeq = Number(snapshot[2]);
+    if (!Number.isSafeInteger(opHead) || !Number.isSafeInteger(snapSeq) || opHead + snapSeq <= 0) {
+      return false;
+    }
+    return this.db.query(
+      "SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=? AND op_seq=?",
+    ).get(user, doc, page, snapSeq, opHead) !== null
+      || this.db.query(
+        "SELECT 1 FROM changes WHERE user_id=? AND doc=? AND page=? AND revision=? LIMIT 1",
+      ).get(user, doc, page, marker) !== null;
+  }
+
+  applyNativeBranch(
+    user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
+    originClient: string, proof: NativeBranchProof,
+    checkAdmission: () => void, checkStorage: (before: number, after: number) => void,
+  ): { revision: string; changed: boolean; merged: boolean; branchSha256: string } {
+    const branchSha256 = sha256hex(bytes);
+    const captureId = sha256hex(Buffer.from(JSON.stringify([
+      proof.deviceDigest, baseRevision, proof.baseSha256, proof.head, branchSha256,
+    ])));
+    return this.publishGuardedPage(user, doc, page, () => {
+      if (!this.isOpModePage(user, doc, page)) {
+        throw new NativeBranchConflict("native-base-unproven");
+      }
+      const current = this.reconstructDevicePage(user, doc, page);
+      const prior = this.db.query<
+        { op_seq: number; snapshot_seq: number; merged: number }, [string, string, string, string, string]
+      >(`SELECT op_seq, snapshot_seq, merged FROM page_native_branch_receipts
+          WHERE user_id=? AND doc=? AND page=? AND capture_id=? AND request_hash=?`)
+        .get(user, doc, page, captureId, branchSha256);
+      if (prior) {
+        return {
+          kind: "accepted", revision: opMarker(prior.op_seq, prior.snapshot_seq),
+          changed: false, merged: prior.merged === 1, branchSha256,
+        };
+      }
+      if (proof.head !== current.revision) {
+        throw new NativeBranchConflict("native-head-changed");
+      }
+      checkAdmission();
+      const base = baseRevision === current.revision ? current.bytes
+        : this.hasPublishedNativeBase(user, doc, page, baseRevision)
+          ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
+      if (!base || sha256hex(base) !== proof.baseSha256) {
+        throw new NativeBranchConflict("native-base-unproven");
+      }
+      const head = RmDocument.parse(current.bytes);
+      // Appending ops reserializes the current checkpoint as well as the capture.
+      if (Buffer.compare(head.serialize(), current.bytes) !== 0) {
+        throw new NativeBranchConflict("unsupported-native-branch");
+      }
+      const staged = stagedInkAdditions(base, bytes, head);
+      if (!staged) {
+        throw new NativeBranchConflict("unsupported-native-branch");
+      }
+      const { operations, newInk } = staged;
+      const usage = this.usageBytes(user, "created");
+      if (operations.length) {
+        const stagedCount = this.stagedPageFiles!.length;
+        this.appendOps(user, doc, page, operations.map(encodeOp), DEVICE_BRIDGE_AUTHOR);
+        if (!preservesStagedInk(head, this.reconstructDevicePage(user, doc, page).bytes, operations, newInk)) {
+          throw new NativeBranchConflict("unsupported-native-branch");
+        }
+        if (this.stagedPageFiles!.length > stagedCount) {
+          this.pruneSupersededSnapshots(user, doc, page);
+        }
+        this.recordOpChange(user, doc, page, originClient);
+      }
+      const opSeq = this.latestOpSeq(user, doc, page);
+      const snapshotSeq = this.latestSnapshotSeq(user, doc, page);
+      const merged = Buffer.compare(current.bytes, base) !== 0;
+      this.db.run(`
+        INSERT INTO page_native_branch_receipts
+         (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `, [user, doc, page, captureId, branchSha256, opSeq, snapshotSeq, merged ? 1 : 0]);
+      checkStorage(usage, this.usageBytes(user, "created"));
+      return {
+        kind: "accepted", revision: opMarker(opSeq, snapshotSeq),
+        changed: operations.length > 0, merged, branchSha256,
+      };
+    });
   }
 
   private checkpointTextLineage(user: string, doc: string, page: string, marker: string): RootTextLineage | undefined {
     const seq = /^ops:\d+\+(\d+)$/.exec(marker)?.[1];
     if (!seq || seq === "0") return;
+    return this.readCheckpointTextLineage(user, doc, page, Number(seq));
+  }
+
+  private readCheckpointTextLineage(user: string, doc: string, page: string, seq: number): RootTextLineage | undefined {
     const row = this.db.query<{ text_lineage: string | null }, [string, string, string, number]>(
       "SELECT text_lineage FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
-    ).get(user, doc, page, Number(seq));
+    ).get(user, doc, page, seq);
     return parseTextLineage(row?.text_lineage);
+  }
+
+  guardedTextAliases(user: string, doc: string, page: string, seq: number): Record<string, string> | null {
+    const row = this.db.query<{ text_lineage: string | null }, [string, string, string, number]>(
+      "SELECT text_lineage FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
+    ).get(user, doc, page, seq);
+    if (!row) return null;
+    const aliases: Record<string, string> = {};
+    for (const [physical, projection] of Object.entries(parseTextLineage(row.text_lineage) ?? {})) {
+      if (projection.clock === undefined) continue;
+      const split = physical.lastIndexOf(":");
+      const author = physical.slice(0, split);
+      if (author.startsWith("slot-")) continue;
+      aliases[`${author}@${physical.slice(split + 1)}`] = `${author}@${projection.clock}`;
+    }
+    return aliases;
   }
 
   private mergeTextLineage(
@@ -1400,7 +1902,8 @@ export class CloudStore {
     user: string, doc: string, page: string, bytes: Uint8Array,
     baseRevision: string, originClient: string, requireExactBase: boolean,
   ): { revision: string; changed: boolean; merged: boolean } {
-    const { bytes: prev, revision } = this.reconstructDevicePage(user, doc, page);
+    const before = this.reconstructDevicePage(user, doc, page, true);
+    const { bytes: prev, revision, unmatchedErases } = before;
     if (Buffer.compare(prev, bytes) === 0) {
       return { revision, changed: false, merged: false };
     }
@@ -1410,6 +1913,20 @@ export class CloudStore {
       : baseRevision ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
     if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
+    const headDoc = RmDocument.parse(prev);
+    const submittedBytes = bytes;
+    let submittedDoc: RmDocument | undefined;
+    if (causalBase) {
+      try {
+        const baseDoc = currentNativeBase ? headDoc : RmDocument.parse(causalBase);
+        submittedDoc = RmDocument.parse(submittedBytes);
+        verifyRetainedInkErase(baseDoc, headDoc, submittedDoc);
+        if (!currentNativeBase) verifyRemovedInkIdentity(baseDoc, headDoc, submittedDoc);
+      } catch (error) {
+        if (error instanceof InkIdentityConflict) throw new SharedTabletInkConflict();
+        throw error;
+      }
+    }
     const reconciled = requireExactBase && causalBase && !currentNativeBase
       ? preserveSharedInkDeletes(causalBase, prev, bytes) : bytes;
     if (!reconciled) throw new SharedTabletInkConflict();
@@ -1430,7 +1947,11 @@ export class CloudStore {
     }
     // Carry-through ink from an older native base cannot undo a later
     // removal or restoration.
-    const { ops: rawOps, complete } = diffToOps(prev, bytes);
+    const nextDoc = bytes === submittedBytes && submittedDoc ? submittedDoc : RmDocument.parse(bytes);
+    // An unmatched erase has no earlier materialized stroke to prove a redo.
+    // Ordinary native undo removes a known stroke and produces no such record.
+    if (unmatchedErases.length && hasLiveUnmatchedInk(nextDoc, unmatchedErases)) throw new SharedTabletInkConflict();
+    const { ops: rawOps, complete } = diffDocuments(headDoc, nextDoc);
     const { ops, rejectedAdd } = gateTabletInkByBase(rawOps, causalBase);
     // diffToOps can't represent a device UNDO (xochitl removes the block
     // outright, not as a tombstone), so a stroke deleted on the tablet lived
@@ -1473,7 +1994,8 @@ export class CloudStore {
     // loudly. Divergence is EXPECTED when the causal-base gate dropped a
     // tombstone (a web restore must win) or removals were inferred — the
     // merged pullback reconciles the device there, so those skip the check.
-    const replay = allOps.length > 0 ? this.reconstructDevicePage(user, doc, page).bytes : prev;
+    const replayed = allOps.length > 0 ? this.reconstructDevicePage(user, doc, page, true) : before;
+    const replay = replayed.bytes;
     let faithful = complete;
     if (currentNativeBase) {
       faithful = Buffer.compare(replay, bytes) === 0;
@@ -1495,9 +2017,10 @@ export class CloudStore {
     let after = replay;
     let savedLineage: RootTextLineage | undefined;
     if (!faithful) {
-      const textLineage = this.mergeTextLineage(user, doc, page, { bytes: prev, revision }, baseRevision, causalBase);
+      const textLineage = this.nativeTextConvergence
+        ? this.mergeTextLineage(user, doc, page, { bytes: prev, revision }, baseRevision, causalBase) : undefined;
       const merged = mergeForSnapshot(bytes, prev, causalBase ? { baseRm: causalBase } : "never", textLineage);
-      savedLineage = textLineage.result;
+      savedLineage = textLineage?.result;
       // Keep the original wire representation when the acknowledged page
       // matches the relay and the snapshot merge leaves its meaning intact.
       after = currentNativeBase && Buffer.compare(RmDocument.parse(bytes).serialize(), merged) === 0
@@ -1512,8 +2035,11 @@ export class CloudStore {
       const head = this.latestOpSeq(user, doc, page);
       // Fold the current overlay through the same head pinned by the snapshot.
       const { overlay } = this.stateAt(user, doc, page, head);
-      this.putSnapshot(user, doc, page, encodeSnapshot(after, overlay), false, head,
-        faithful ? this.checkpointTextLineage(user, doc, page, revision) : savedLineage);
+      this.putSnapshot(user, doc, page, encodeSnapshot(after, overlay), false, head, {
+        unmatchedErases: replayed.unmatchedErases,
+        textLineage: faithful && this.nativeTextConvergence
+          ? this.checkpointTextLineage(user, doc, page, revision) : savedLineage,
+      });
     }
     // an idempotent carry-through (xochitl re-saving the same content) yields
     // no ops and no snapshot — report unchanged so the caller emits nothing.
@@ -1601,6 +2127,210 @@ export class CloudStore {
     ]));
   }
 
+  /** An append receipt survives history truncation and suppresses a retry's
+   * effects before even checking storage quota. */
+  /** A receipt may outlive the HTTP connection. Before SQLite certifies it,
+   * sync any new checkpoint files plus the current dependency and its
+   * directory entries. Do not change the normal publication path. */
+  private publishGuardedPage<T extends { kind: string }>(
+    user: string, doc: string, page: string, write: () => T,
+  ): T {
+    if (this.db.inTransaction) throw new Error("Guarded receipt requires an outer durable transaction");
+    return withFullDurability(this.db, () => this.publishPage(user, doc, page, () => {
+      const result = write();
+      if (result.kind !== "accepted") return result;
+      const staged = new Set(this.stagedPageFiles);
+      const head = this.latestSnapshotRow(user, doc, page);
+      if (head) {
+        const path = this.existingSnapshotPath(head.path);
+        if (!path || statSync(path).size !== head.size) throw new SnapshotUnavailable();
+        staged.add(path);
+      }
+      if (staged.size) {
+        for (const path of staged) this.syncPath(path);
+        this.syncPath(join(this.filesDir, "snapshots"));
+        this.syncPath(this.filesDir);
+        this.syncPath(dirname(this.filesDir));
+      }
+      return result;
+    }));
+  }
+
+  publishOpsOnce(
+    user: string,
+    doc: string,
+    page: string,
+    batchId: string,
+    bytes: Uint8Array,
+    append: () => { firstSeq: number; lastSeq: number },
+    baseSeq?: number,
+    mayPublish = true,
+  ):
+    | { kind: "accepted"; range: { firstSeq: number; lastSeq: number }; duplicate: boolean }
+    | { kind: "reused" }
+    | { kind: "wrong-epoch" }
+    | { kind: "stale"; currentSeq: number } {
+    const hash = (baseSeq === undefined ? "" : `base:${baseSeq}:`) + sha256hex(bytes);
+    return this.publishGuardedPage(user, doc, page, () => {
+      const key: [string, string, string, string] = [user, doc, page, batchId];
+      const prior = this.db.query<
+        { request_hash: string; first_seq: number; last_seq: number },
+        typeof key
+      >(
+        `SELECT request_hash, first_seq, last_seq FROM page_op_batch_receipts
+         WHERE user_id=? AND doc=? AND page=? AND batch_id=?`,
+      ).get(...key);
+      if (prior) {
+        if (prior.request_hash !== hash) return { kind: "reused" };
+        this.latestSnapshotReference(user, doc, page, true);
+        return { kind: "accepted", range: { firstSeq: prior.first_seq, lastSeq: prior.last_seq }, duplicate: true };
+      }
+      if (!mayPublish) return { kind: "wrong-epoch" };
+      if (baseSeq !== undefined) {
+        const currentSeq = this.latestSnapshotReference(user, doc, page, true)?.seq ?? 0;
+        if (currentSeq !== baseSeq) return { kind: "stale", currentSeq };
+      }
+      const range = append();
+      this.db.run(
+        `INSERT INTO page_op_batch_receipts
+         (user_id, doc, page, batch_id, request_hash, first_seq, last_seq) VALUES (?,?,?,?,?,?,?)`,
+        [...key, hash, range.firstSeq, range.lastSeq],
+      );
+      return { kind: "accepted", range, duplicate: false };
+    });
+  }
+
+  private proveStaleRootText(
+    user: string, doc: string, page: string, baseSeq: number, currentSeq: number, batch: SnapshotBatch,
+  ): StaleRootText | null {
+    if (baseSeq <= 0 || baseSeq >= currentSeq || batch.deltas.length > 0) return null;
+    if (this.db.query(
+      "SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq>? AND seq<=? AND revert=1 LIMIT 1",
+    ).get(user, doc, page, baseSeq, currentSeq)) return null;
+    const retained = this.getSnapshotBytes(user, doc, page, baseSeq);
+    if (!retained) return null;
+    let ancestor: RmDocument, branch: RmDocument;
+    try {
+      const base = decodeSnapshot(retained);
+      const incoming = decodeSnapshot(batch.snapshot);
+      const withTombstones = (overlay: OverlayDocument) => ({ ...overlay, tombstones: overlay.tombstones ?? {} });
+      if (!isDeepStrictEqual(withTombstones(base.overlay), withTombstones(incoming.overlay))) return null;
+      ancestor = RmDocument.parse(base.rm);
+      branch = RmDocument.parse(incoming.rm);
+      if (Buffer.compare(ancestor.serialize(), base.rm) !== 0 ||
+          Buffer.compare(branch.serialize(), incoming.rm) !== 0) return null;
+    } catch {
+      return null;
+    }
+    const baseText = understoodRootText(ancestor), branchText = understoodRootText(branch);
+    if (!baseText || !branchText || Buffer.compare(writeBlocks([baseText]), writeBlocks([branchText])) === 0) return null;
+    const authors = branch.authorTable();
+    if ([...ancestor.authorTable()].some(([slot, uuid]) => authors.get(slot) !== uuid) ||
+        !sameNonTextWire(ancestor, branch)) return null;
+    // Do not copy even the old anchor registers: this edit only proved its
+    // root text. The receiver retains its authoritative scene and overlay.
+    const text = RmDocument.parse(writeBlocks(branch.blocks.filter(block =>
+      block.type === "rootText" || block.type === "authorIds")));
+    return { ancestor, text, lineage: this.readCheckpointTextLineage(user, doc, page, baseSeq) };
+  }
+
+  private putStaleRootText(user: string, doc: string, page: string, branch: StaleRootText):
+    { seq: number; merged: boolean } | null {
+    const current = this.reconstructDevicePage(user, doc, page);
+    const head = RmDocument.parse(current.bytes);
+    if (!understoodRootText(head) || Buffer.compare(head.serialize(), current.bytes) !== 0) return null;
+    const next = RmDocument.parse(current.bytes);
+    const lineage: RootTextMergeLineage = {
+      ancestor: branch.ancestor, publisher: this.checkpointTextLineage(user, doc, page, current.revision),
+      relay: branch.lineage,
+    };
+    mergeRootTextInto(next, branch.text, lineage);
+    if (!sameNonTextWire(head, next)) return null;
+    return {
+      seq: this.putSnapshot(user, doc, page, encodeSnapshot(next.serialize(), this.overlayAtHead(user, doc, page)),
+        false, undefined, { textLineage: lineage.result }),
+      merged: true,
+    };
+  }
+
+  /** Accept a client snapshot and its delivery marker in one publication.
+   * Receipt matching precedes the base check: a retry of an accepted request
+   * is an acknowledgement, even after another writer advanced the page. */
+  publishSnapshot<T>(
+    user: string,
+    doc: string,
+    page: string,
+    bytes: Uint8Array,
+    publication: SnapshotPublication | null,
+    checkStorage: () => T | null,
+    batch?: SnapshotBatch,
+    baseRevision = "",
+    checkCheckpointStorage?: (before: number, after: number) => void,
+  ): SnapshotPublicationResult<T> {
+    const requestHash = publication ? (batch ? "batch:" : "") + sha256hex(bytes) : null;
+    const write = (): SnapshotPublicationResult<T> => {
+      let guardedCheckpoint: ReturnType<CloudStore["latestSnapshotReference"]> = null;
+      let staleText: StaleRootText | null = null;
+      if (publication) {
+        const receipt = this.db.query<
+          { request_hash: string; base_seq: number; seq: number; merged: number },
+          [string, string, string, string]
+        >(`SELECT request_hash, base_seq, seq, merged FROM page_snapshot_receipts
+           WHERE user_id=? AND doc=? AND page=? AND publication_id=?`)
+          .get(user, doc, page, publication.id);
+        if (receipt) {
+          if (receipt.request_hash !== requestHash || receipt.base_seq !== publication.baseSeq) {
+            return { kind: "reused" };
+          }
+          // The receipt’s own checkpoint may have been pruned; the current
+          // head must still be readable to acknowledge the publication.
+          this.latestSnapshotReference(user, doc, page, true);
+          return { kind: "accepted", seq: receipt.seq, merged: receipt.merged === 1, duplicate: true };
+        }
+        if (publication.mayPublish === false) return { kind: "wrong-epoch" };
+        guardedCheckpoint = this.latestSnapshotReference(user, doc, page, true);
+        const currentSeq = guardedCheckpoint?.seq ?? 0;
+        if (publication.baseSeq !== currentSeq) {
+          staleText = this.nativeTextConvergence && batch
+            ? this.proveStaleRootText(user, doc, page, publication.baseSeq, currentSeq, batch) : null;
+          if (!staleText) return { kind: "stale", currentSeq };
+        }
+      }
+
+      const blocked = checkStorage();
+      if (blocked !== null) return { kind: "blocked", response: blocked };
+
+      return this.withCheckpointMetadataQuota(user, doc, page, (): SnapshotPublicationResult<T> => {
+        // The exact snapshot proves root-text ancestry. Its op tail can
+        // contain ink the sender has not seen, so it proves no ink ancestor.
+        const guardedTextBasis = this.nativeTextConvergence && !staleText && guardedCheckpoint ? {
+          ancestor: RmDocument.parse(decodeSnapshot(guardedCheckpoint.readBytes()).rm),
+          publisher: this.readCheckpointTextLineage(user, doc, page, guardedCheckpoint.seq),
+        } : undefined;
+        if (batch && !staleText) this.appendOps(user, doc, page, batch.deltas, batch.author);
+        // Guarded publications may pin past both existing and newly appended
+        // deltas. Do not acknowledge a checkpoint we could not safely merge.
+        const saved = staleText ? this.putStaleRootText(user, doc, page, staleText) : this.putSnapshotMerged(
+          user, doc, page, batch?.snapshot ?? bytes, publication ? "" : baseRevision,
+          { requireMerge: publication !== null, ...(guardedTextBasis && { guardedTextBasis }) },
+        );
+        if (!saved) return { kind: "stale", currentSeq: guardedCheckpoint?.seq ?? 0 };
+        const { seq, merged } = saved;
+        if (publication) {
+          this.db.run(
+            `INSERT INTO page_snapshot_receipts
+               (user_id, doc, page, publication_id, request_hash, base_seq, seq, merged)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [user, doc, page, publication.id, requestHash, publication.baseSeq, seq, merged ? 1 : 0],
+          );
+        }
+        this.recordOpChange(user, doc, page, "web");
+        return { kind: "accepted", seq, merged, duplicate: false };
+      }, checkCheckpointStorage);
+    };
+    return publication ? this.publishGuardedPage(user, doc, page, write) : this.publishPage(user, doc, page, write);
+  }
+
   /**
    * Snapshot publication from a CLIENT (the web's PUT /snapshot): union-merge
    * the incoming container with the current reconstruction before storing,
@@ -1614,30 +2344,45 @@ export class CloudStore {
     page: string,
     container: Uint8Array,
     baseRevision = "",
+    { requireMerge = false, guardedTextBasis }: { requireMerge?: boolean; guardedTextBasis?: GuardedTextBasis } = {},
   ): { seq: number; merged: boolean } {
     const hasBase =
       this.latestSnapshotRow(user, doc, page) !== null ||
       this.latestOpSeq(user, doc, page) > 0;
-    if (!hasBase)
+    if (!hasBase) {
+      if (requireMerge) {
+        const snapshot = decodeSnapshot(container);
+        RmDocument.parse(snapshot.rm);
+        if (!Array.isArray(snapshot.overlay?.shapes)) throw new Error("Invalid snapshot overlay");
+      }
       return { seq: this.putSnapshot(user, doc, page, container), merged: false };
+    }
     let bytes: Uint8Array;
     let merged: boolean;
+    let unmatchedErases: OpRef[] | undefined;
     let savedLineage: RootTextLineage | undefined;
-    let requiresLineage = false;
     try {
       // Validate the committed storage basis before attempting the optional
       // format merge: an opaque incoming container must not hide storage loss.
-      const { bytes: prev, revision } = this.reconstructDevicePage(user, doc, page);
+      const current = this.reconstructDevicePage(user, doc, page, true);
+      const { bytes: prev, revision } = current;
+      unmatchedErases = current.unmatchedErases;
+      const snap = decodeSnapshot(container);
+      if (requireMerge && (!prev || Buffer.compare(snap.rm, prev) === 0)) {
+        RmDocument.parse(snap.rm);
+      }
       // A legacy publisher may omit the base. Without proof, use the
       // original union behavior and rely on explicit tombstones.
-      const base = baseRevision === revision ? prev : baseRevision
+      const inkBase = baseRevision.startsWith("ops:") && baseRevision !== revision
         ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
-      const textLineage = this.mergeTextLineage(user, doc, page, { bytes: prev, revision }, baseRevision, base);
-      requiresLineage = textLineage.relay !== undefined;
-      const snap = decodeSnapshot(container);
-      const inkBase = baseRevision.startsWith("ops:") && baseRevision !== revision ? base : null;
+      const textLineage = this.nativeTextConvergence
+        ? this.mergeTextLineage(user, doc, page, { bytes: prev, revision }, baseRevision,
+          baseRevision === revision ? prev : inkBase ?? (baseRevision && !baseRevision.startsWith("ops:")
+            ? this.reconstructAtMarker(user, doc, page, baseRevision) : null))
+        : undefined;
+      if (textLineage && guardedTextBasis) Object.assign(textLineage, guardedTextBasis);
       const mergedRm = mergeForSnapshot(snap.rm, prev, inkBase ? { browserBaseRm: inkBase } : "never", textLineage);
-      savedLineage = textLineage.result;
+      savedLineage = textLineage?.result;
       // The OVERLAY needs the same protection as the ink above. Taking the
       // publisher's overlay VERBATIM let a client that published a stale/empty
       // overlay (a transient document-replaced, an open before objects loaded)
@@ -1654,21 +2399,32 @@ export class CloudStore {
         snap.overlay,
       );
       bytes = encodeSnapshot(mergedRm, mergedOverlay);
-      // A publisher that got merged=false skips its own checkpoint on pull.
-      // Include physical removals as well as edits the relay added.
-      merged = Buffer.compare(snap.rm, mergedRm) !== 0
-        && (contentBeyond(snap.rm, mergedRm) || (inkBase !== null && contentBeyond(mergedRm, snap.rm)));
+      // The publisher must pull any extra content, proven removal, or
+      // overlay change contributed by the relay.
+      const byId = (shapes: typeof snap.overlay.shapes) =>
+        new Map(shapes.map((shape) => [shape.shapeId, shape]));
+      merged =
+        (Buffer.compare(snap.rm, mergedRm) !== 0 &&
+          (contentBeyond(snap.rm, mergedRm) || (inkBase !== null && contentBeyond(mergedRm, snap.rm)))) ||
+        !isDeepStrictEqual(byId(snap.overlay.shapes), byId(mergedOverlay.shapes)) ||
+        !isDeepStrictEqual(snap.overlay.tombstones ?? {}, mergedOverlay.tombstones ?? {});
     } catch (error) {
-      if (error instanceof RootTextAuthorConflict || error instanceof RootTextWireConflict || error instanceof SceneEraseAuthorConflict
-          || error instanceof CheckpointUnavailableError) throw error;
-      if (requiresLineage) throw new RootTextIdentityConflict("Cannot replace a tracked root text checkpoint with an opaque snapshot");
+      if (requireMerge || error instanceof RootTextAuthorConflict || error instanceof RootTextIdentityConflict ||
+          error instanceof RootTextWireConflict || error instanceof SceneEraseAuthorConflict
+          || error instanceof InkIdentityConflict || error instanceof CheckpointUnavailableError) throw error;
+      if (this.nativeTextConvergence &&
+          this.checkpointTextLineage(user, doc, page, this.deviceRevision(user, doc, page))) {
+        throw new RootTextIdentityConflict("Cannot replace a tracked root text checkpoint with an opaque snapshot");
+      }
       // the snapshot channel is contractually OPAQUE: anything we cannot
       // parse (tests, future formats) stores verbatim, exactly as before —
       // the merge is best-effort protection for real .rm containers
       bytes = container;
       merged = false;
     }
-    return { seq: this.putSnapshot(user, doc, page, bytes, false, undefined, savedLineage), merged };
+    return { seq: this.putSnapshot(user, doc, page, bytes, false, undefined, {
+      unmatchedErases, textLineage: savedLineage,
+    }), merged };
   }
 
   /** Receipt lifetime is bounded by normal checkpoint retention. If a receipt
@@ -1698,6 +2454,11 @@ export class CloudStore {
       // Without an intervening pruned receipt, absence proves non-acceptance.
       if (floor > base || (current?.seq ?? 0) < base) return { refused: "unknown" };
       if ((current?.seq ?? 0) !== base) return { refused: "uncommitted" };
+      // A first tablet save may have arrived since a snapshot read returned
+      // 204. Its legacy blob has no snapshot sequence until the next read.
+      if (!current && this.latestOpSeq(user, doc, page) === 0 && this.hasLegacyPage(user, doc, page)) {
+        return { refused: "uncommitted" };
+      }
       const rejected = admit();
       if (rejected !== null) return { rejected };
       // This path is for real browser checkpoints, not the legacy opaque PUT.
@@ -1708,7 +2469,8 @@ export class CloudStore {
       if (item?.kind !== "image" || !item.filename) return { refused: "asset" };
       const asset = this.getAsset(user, doc, page, item.filename);
       if (!asset || sha256hex(asset) !== assetHash) return { refused: "asset" };
-      const result = this.putSnapshotMerged(user, doc, page, container, this.deviceRevision(user, doc, page));
+      const result = this.putSnapshotMerged(user, doc, page, container,
+        this.nativeTextConvergence ? this.deviceRevision(user, doc, page) : "");
       this.recordOpChange(user, doc, page, "web");
       this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged, assetHash]), result.seq]);
       return { ...result, duplicate: false };
@@ -1778,6 +2540,29 @@ export class CloudStore {
       "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)",
       [user, doc, page, file, bytes, sha256hex(bytes)],
     );
+  }
+
+  /** Device writes must prove the predecessor (or prove the filename is new). */
+  putAssetConditionally<T>(
+    user: string, doc: string, page: string, file: string, bytes: Uint8Array,
+    expected: string | null, admit: (growth: number) => T | null,
+  ): { kind: "accepted"; changed: boolean; digest: string } | { kind: "stale" } | { kind: "blocked"; response: T } {
+    const digest = sha256hex(bytes);
+    const write = this.db.transaction(() => {
+      const existing = this.getAsset(user, doc, page, file);
+      const current = existing ? sha256hex(existing) : null;
+      // A lost acknowledgment can retry the same bytes without spending quota.
+      if (current === digest) return { kind: "accepted", changed: false, digest } as const;
+      if (current !== expected) return { kind: "stale" } as const;
+      const response = admit(Math.max(0, bytes.length - (existing?.length ?? 0)));
+      if (response !== null) return { kind: "blocked", response } as const;
+      this.db.run(
+        "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)",
+        [user, doc, page, file, bytes, digest],
+      );
+      return { kind: "accepted", changed: true, digest } as const;
+    });
+    return withFullDurability(this.db, () => write.immediate(), "at-least-FULL");
   }
 
   /** Existing rows may lack a hash after upgrade. Their marker changes on
@@ -1888,7 +2673,9 @@ export class CloudStore {
       }
       const checkpoint = snapshot ? decodeSnapshot(this.readRequiredCheckpoint(snapshot)) : null;
       const ops = this.opsInRange(user, doc, page, snapshot?.op_seq ?? 0, opSeq);
-      const native = blob?.bytes ?? reconstructRm(checkpoint?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR);
+      const native = blob?.bytes ?? reconstructRm(
+        checkpoint?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR, storedUnmatchedErases(snapshot?.unmatched_ink_erases),
+      );
       const overlay: OverlayDocument = checkpoint?.overlay ?? (legacyOverlay ? JSON.parse(legacyOverlay) : { shapes: [] });
       foldOverlayOps(overlay, ops);
       const nativeSha256 = sha256hex(native);
@@ -1927,6 +2714,16 @@ export class CloudStore {
       )
       .all(user, doc, page)
       .map((r) => r.file);
+  }
+
+  assetCatalogue(user: string, doc: string, page: string) {
+    const rows = this.db.query<{ file: string; etag: string | null }, [string, string, string]>(
+      "SELECT file, etag FROM assets WHERE user_id=? AND doc=? AND page=? ORDER BY file",
+    ).all(user, doc, page);
+    return {
+      files: rows.map(({ file }) => file),
+      digests: Object.fromEntries(rows.flatMap(({ file, etag }) => etag ? [[file, etag]] : [])),
+    };
   }
 
   getAsset(
@@ -2111,6 +2908,23 @@ export class CloudStore {
       )
       .all(user)
       .map((r) => r.doc);
+  }
+
+  /** Source IDs with their full expected backing file at the time of the
+   * settings check. Unlike the daemon inventory, this checks the disk without
+   * reading file contents or changing the existing quota/eviction behavior. */
+  availableSources(user: string): string[] {
+    const rows = this.db
+      .query<{ doc: string; path: string; size: number }, [string]>(
+        "SELECT doc, path, size FROM files WHERE user_id=? ORDER BY doc",
+      )
+      .all(user);
+    return rows.filter(({ path, size }) => {
+      const resolved = this.storedBlobPath(path);
+      if (!resolved || size <= 0) return false;
+      const stat = statSync(resolved, { throwIfNoEntry: false });
+      return stat?.isFile() && stat.size === size;
+    }).map(({ doc }) => doc);
   }
 
   /** Delete a document's source file (row + bytes on disk). Returns the freed
@@ -2335,17 +3149,18 @@ export class CloudStore {
      *  (merge-only, no deletion authority). */
     deviceKey: string | null,
   ): string {
-    type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown } & {
+    return this.db.transaction(() => this.mergeDocumentsLocked(userId, incomingJson, deviceKey)).immediate();
+  }
+
+  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null): string {
+    type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseDocs = (json: string): Doc[] => {
-      try {
-        const v = JSON.parse(json) as { documents?: unknown };
-        return Array.isArray(v.documents) ? (v.documents as Doc[]) : [];
-      } catch {
-        return [];
-      }
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown } => {
+      try { return JSON.parse(json) ?? {}; }
+      catch { return {}; }
     };
+    const parseDocs = (documents: unknown): Doc[] => Array.isArray(documents) ? documents : [];
     const lm = (d: Doc): number => {
       const v = d.lastModified;
       const n = typeof v === "string" ? Number(v) : v;
@@ -2357,8 +3172,19 @@ export class CloudStore {
       d !== null &&
       typeof (d as Doc).id === "string" &&
       ((d as Doc).id as string).length > 0;
-    const incoming = parseDocs(incomingJson).filter(isDoc);
-    const stored = parseDocs(this.getDocuments(userId));
+    const report = parseManifest(incomingJson);
+    const incoming = parseDocs(report.documents).filter(isDoc);
+    const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents);
+    const deletedSidecar = deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
+      ? new Map(Object.entries(report.nativeDeletedPages)) : new Map<string, unknown>();
+    const retired = new Map(Object.entries(JSON.parse(
+      this.db.query<{ retired: string }, [string]>(
+        "SELECT retired_notebook_pages AS retired FROM documents WHERE user_id=?",
+      ).get(userId)?.retired ?? "{}",
+    ) as Record<string, string[]>));
+    let retiredChanged = false;
+    const priorCatalogues = deviceKey ? this.deviceCatalogues(userId, deviceKey) : new Map<string, string[]>();
+    const reportedCatalogues = new Map<string, string[]>();
 
     // #80: per-field LWW for name and parent, so a web MOVE can never clobber
     // a concurrent tablet RENAME (and vice versa). Each doc may carry
@@ -2368,9 +3194,9 @@ export class CloudStore {
     //    claim nothing, so carried-through values can't win;
     //  - a writer WITHOUT them (the daemon; legacy clients) claims both at
     //    its whole-doc lastModified, matching the device's single-stamp
-    //    model. Everything else (pages, template, cover…) still follows the
-    //    whole-doc lastModified winner, and the stored doc records the merged
-    //    stamps for the next round.
+    //    model. Unversioned metadata follows the whole-doc winner, while
+    //    notebook membership compares the device's own previous report. The
+    //    stored document records merged stamps for the next round.
     type Stamps = { name?: number; parent?: number };
     const stampsOf = (d: Doc): Stamps | null => {
       const fs = (d as { fieldStamps?: unknown }).fieldStamps;
@@ -2401,10 +3227,10 @@ export class CloudStore {
       const s = stampsOf(d);
       return s?.[f] ?? lm(d);
     };
-    const mergeDoc = (prev: Doc, next: Doc): Doc => {
+    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
-      const base = lm(next) >= lm(prev) ? { ...next } : { ...prev };
-      const out: Doc = base;
+      const nextWins = lm(next) >= lm(prev);
+      const out: Doc = nextWins ? { ...next } : { ...prev };
       const stamps: Stamps = {};
       for (const f of ["name", "parent"] as const) {
         const nextClaim = claim(next, f, prev[f]);
@@ -2440,6 +3266,35 @@ export class CloudStore {
       };
       const prevPages = pagesOf(prev);
       const nextPages = pagesOf(next);
+      const previouslyRetired = retired.get(id);
+      // A missing .content is reported as an empty notebook by old daemons.
+      // Let a later valid PDF/EPUB repair that placeholder; do not guess
+      // notebook membership without any positive notebook evidence.
+      const knownNotebook = (prev.type === "notebook" && next.type === "notebook") || !!previouslyRetired?.length;
+      const current = notebookPageIds(prev) ?? (knownNotebook ? [] : null);
+      if (current) {
+        const deleted = new Set(previouslyRetired);
+        // Session/API clients can still submit an explicit, newer catalogue
+        // for this supplied doc (legacy PUT contract). Unlike tablet reports,
+        // that is not a partial local observation, but it cannot retire or
+        // restore a natively retired page, or erase the last live page.
+        const requested = !deviceKey && nextWins
+          ? notebookPageIds(next)?.filter(pid => !deleted.has(pid)) : undefined;
+        const catalogue = requested?.length
+          ? requested
+          : mergeNotebookCatalogue(current, reported, priorCatalogues.get(id), deleted, nativeDeletes);
+        const preferred = nextWins ? nextPages : prevPages;
+        out.type = "notebook";
+        out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
+        const live = new Set(catalogue);
+        for (const field of ["coverPage", "lastOpenedPage"]) {
+          if (typeof out[field] === "string" && !live.has(out[field])) delete out[field];
+        }
+        if (deleted.size > (previouslyRetired?.length ?? 0)) {
+          retired.set(id, [...deleted]);
+          retiredChanged = true;
+        }
+      }
       const basePages = pagesOf(out);
       const allStamps = stamps as unknown as Record<string, number>;
       for (const [pid, basePage] of basePages) {
@@ -2475,7 +3330,35 @@ export class CloudStore {
     for (const d of incoming) {
       incomingIds.add(d.id);
       const prev = merged.get(d.id);
-      merged.set(d.id, prev ? mergeDoc(prev, d) : d);
+      const catalogue = deviceKey ? notebookPageIds(d) : null;
+      const deletedIds = deletedSidecar.get(d.id);
+      const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
+        ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
+        : []);
+      const prior = priorCatalogues.get(d.id);
+      if (prev) {
+        merged.set(d.id, mergeDoc(d.id, prev, d, catalogue, nativeDeletes));
+      } else {
+        // An excluded/unlisted notebook can reappear. Do not infer a
+        // restoration of retired pages just because a stale device has them.
+        const retiredPages = new Set(retired.get(d.id));
+        if (retiredPages.size) {
+          if (!notebookPageIds(d)) continue;
+          d.pages = (d.pages as { id: string }[]).filter(p => !retiredPages.has(p.id));
+          if (!(d.pages as unknown[]).length) continue;
+        }
+        merged.set(d.id, d);
+      }
+      if (catalogue) {
+        // Missing/unaccepted removals must not forget what this tablet saw.
+        // In particular, a safe-last-page refusal is retryable once the
+        // same tablet reports a valid replacement along with its tombstone.
+        const committed = new Set(retired.get(d.id));
+        const accepted = new Set([...nativeDeletes].filter(id => committed.has(id)));
+        reportedCatalogues.set(d.id, mergeNotebookCatalogue(prior ?? [], catalogue, prior, new Set(), accepted));
+      } else if (prior) {
+        reportedCatalogues.set(d.id, prior);
+      }
     }
     if (deviceKey && incoming.length > 0) {
       // MULTI-TABLET deletion authority: a device may only delete docs it
@@ -2527,6 +3410,7 @@ export class CloudStore {
         userId,
         deviceKey,
         [...incomingIds],
+        reportedCatalogues,
       );
     }
 
@@ -2555,7 +3439,18 @@ export class CloudStore {
 
     const json = JSON.stringify({ documents: [...merged.values()] });
     this.putDocuments(userId, json);
+    if (retiredChanged) {
+      this.db.run("UPDATE documents SET retired_notebook_pages=? WHERE user_id=?",
+        [JSON.stringify(Object.fromEntries(retired)), userId]);
+    }
     return json;
+  }
+
+  private deviceCatalogues(userId: string, deviceKey: string): Map<string, string[]> {
+    const rows = this.db.query<{ doc: string; page_catalogue: string }, [string, string]>(
+      "SELECT doc, page_catalogue FROM device_doc_manifests WHERE user_id=? AND device=? AND page_catalogue IS NOT NULL",
+    ).all(userId, deviceKey);
+    return new Map(rows.map(({ doc, page_catalogue }) => [doc, JSON.parse(page_catalogue) as string[]]));
   }
 
   /** True when ANY device's manifest contains this doc (device-backed). */
@@ -2582,6 +3477,7 @@ export class CloudStore {
     userId: string,
     deviceKey: string,
     docs: string[],
+    catalogues: Map<string, string[]>,
   ): void {
     this.db.transaction(() => {
       this.db.run(
@@ -2589,9 +3485,12 @@ export class CloudStore {
         [userId, deviceKey],
       );
       const ins = this.db.query(
-        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc) VALUES (?,?,?)",
+        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc, page_catalogue) VALUES (?,?,?,?)",
       );
-      for (const d of docs) ins.run(userId, deviceKey, d);
+      for (const d of docs) {
+        const catalogue = catalogues.get(d);
+        ins.run(userId, deviceKey, d, catalogue ? JSON.stringify(catalogue) : null);
+      }
     })();
   }
 
@@ -2605,8 +3504,58 @@ export class CloudStore {
   }
 
   // ----- op + snapshot channels (#45) -----
-  // The cloud relays opaque op/snapshot bytes; it never parses or merges them
-  // (merge is client-side, commutative). seq is a monotonic per-store cursor.
+  // Ordinary raw op/snapshot bytes remain opaque on the wire. Compaction
+  // and native reconstruction fold supported operations at pinned cursors.
+
+  /**
+   * An older browser understands a replacement checkpoint, but cannot read
+   * the relay's unmatched erase metadata. Fold a matching late add before
+   * publishing its original operation range.
+   */
+  appendBrowserOps(
+    user: string,
+    doc: string,
+    page: string,
+    ops: Uint8Array[],
+    author: string | null,
+    checkFoldStorage: () => void,
+    deferAutomaticCompactionOnQuota = true,
+  ): { firstSeq: number; lastSeq: number } {
+    if (!this.stagedPageFiles) {
+      return this.publishPage(user, doc, page, () =>
+        this.appendBrowserOps(user, doc, page, ops, author, checkFoldStorage, deferAutomaticCompactionOnQuota));
+    }
+    const checkpoint = this.db.query<
+      { op_seq: number; path: string; size: number; sha256: string | null; unmatched_ink_erases: string | null },
+      [string, string, string]
+    >(
+      `SELECT op_seq, path, size, sha256, unmatched_ink_erases FROM page_snapshots
+       WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 1`,
+    ).get(user, doc, page);
+    const erases = eraseKeys(storedUnmatchedErases(checkpoint?.unmatched_ink_erases));
+    const matches = erases.size > 0 && ops.some(wire => {
+      let op: Op;
+      try { op = decodeOp(wire); } catch { return false; } // Keep the ordinary opaque log contract.
+      return op?.op === "add" && isExplicitInkRef(op.id) &&
+        erases.has(`${op.id.author.toLowerCase()}:${op.id.clock}`);
+    });
+    if (checkpoint && matches) {
+      const tail = this.opRowsInRange(user, doc, page, checkpoint.op_seq, this.latestOpSeq(user, doc, page));
+      const base = checkpointInk(this.readRequiredCheckpoint(checkpoint));
+      if (!ops.every(canFoldOperation) || !tail.every(row => canFoldOperation(readStoredOp(row))) ||
+          !base || !canFoldOverlay(base.overlay)) throw new UnsupportedEraseFold();
+    }
+    const range = this.appendOps(user, doc, page, ops, author,
+      deferAutomaticCompactionOnQuota ? checkFoldStorage : undefined);
+    if (matches) {
+      if ((this.latestSnapshotRow(user, doc, page)?.op_seq ?? 0) < range.lastSeq) {
+        this.compact(user, doc, page, { keepAll: true, requireSupportedFold: true });
+      }
+      this.pruneSupersededSnapshots(user, doc, page);
+      checkFoldStorage();
+    }
+    return range;
+  }
 
   /** Append a batch of opaque op blobs for a page; returns the seq range. */
   appendOps(
@@ -2615,6 +3564,7 @@ export class CloudStore {
     page: string,
     ops: Uint8Array[],
     author: string | null,
+    checkCompactionStorage?: () => void,
   ): { firstSeq: number; lastSeq: number } {
     if (ops.length === 0) {
       const last = this.latestOpSeq(user, doc, page);
@@ -2640,7 +3590,7 @@ export class CloudStore {
     // Compaction trigger: fold the log into a checkpoint once THIS page has
     // COMPACT_EVERY_N_OPS un-compacted ops of its own. During page publication
     // this runs after the insert, inside the outer transaction.
-    this.maybeAutoCompact(user, doc, page);
+    this.maybeAutoCompact(user, doc, page, checkCompactionStorage);
     return { firstSeq, lastSeq };
   }
 
@@ -2735,10 +3685,10 @@ export class CloudStore {
     bytes: Uint8Array,
     revert = false,
     atSeq?: number,
-    textLineage?: RootTextLineage,
+    metadata: CheckpointMetadata = {},
   ): number {
     if (!this.stagedPageFiles) {
-      return this.publishPage(user, doc, page, () => this.putSnapshot(user, doc, page, bytes, revert, atSeq, textLineage));
+      return this.publishPage(user, doc, page, () => this.putSnapshot(user, doc, page, bytes, revert, atSeq, metadata));
     }
     // pin the op-log head this snapshot folds in: reconstruct replays only
     // ops with seq > op_seq. Captured BEFORE the INSERT so a concurrent
@@ -2765,7 +3715,30 @@ export class CloudStore {
       );
     }
     const opSeq = atSeq ?? currentHead;
-    return this.insertSnapshotRow(user, doc, page, bytes, opSeq, revert, textLineage);
+    const unmatchedErases = metadata.unmatchedErases ?? this.unmatchedErasesAtHead(user, doc, page, opSeq);
+    return this.insertSnapshotRow(user, doc, page, bytes, opSeq, revert, { ...metadata, unmatchedErases });
+  }
+
+  private unmatchedErasesAtHead(user: string, doc: string, page: string, head: number): OpRef[] {
+    const checkpoint = this.latestSnapshotRow(user, doc, page);
+    const checkpointErases = storedUnmatchedErases(checkpoint?.unmatched_ink_erases);
+    if (head === (checkpoint?.op_seq ?? 0)) return checkpointErases;
+    const ops: Op[] = [];
+    for (const row of this.opRowsInRange(user, doc, page, checkpoint?.op_seq ?? 0, head)) {
+      const bytes = readStoredOp(row);
+      try {
+        const op = decodeOp(bytes);
+        if (op?.op === "add" || op?.op === "tombstone") ops.push(op);
+      } catch (error) {
+        // Legacy publishers may fold arbitrary op bytes into their own
+        // opaque snapshot. Such bytes cannot express verified native ink.
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+    }
+    if (!checkpointErases.length && !ops.some(op => op.op === "tombstone")) return [];
+    const base = checkpoint ? checkpointInk(this.readRequiredCheckpoint(checkpoint)) : undefined;
+    if (checkpoint && !base) return checkpointErases;
+    return reconstructInkState(base?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR, checkpointErases).unmatchedErases;
   }
 
   private pruneSupersededSnapshots(user: string, doc: string, page: string): void {
@@ -2832,8 +3805,14 @@ export class CloudStore {
     bytes: Uint8Array,
     opSeq: number,
     revert: boolean,
-    textLineage?: RootTextLineage,
+    { unmatchedErases = [], textLineage }: CheckpointMetadata,
   ): number {
+    if (unmatchedErases.length) {
+      const candidate = checkpointInk(bytes);
+      if (candidate && hasLiveUnmatchedInk(candidate.document, unmatchedErases)) {
+        throw new InkIdentityConflict("checkpoint conflicts with an unmatched ink erase");
+      }
+    }
     return withAccountBlobWrite(this.db, user, () => {
       const dir = join(this.filesDir, "snapshots");
       mkdirSync(dir, { recursive: true });
@@ -2849,7 +3828,9 @@ export class CloudStore {
         writeFileSync(path, bytes);
         const seq = this.db
           .query(
-            "INSERT INTO page_snapshots (user_id, doc, page, path, size, ts, op_seq, revert, sha256, text_lineage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            `INSERT INTO page_snapshots
+             (user_id, doc, page, path, size, ts, op_seq, revert, sha256, unmatched_ink_erases, text_lineage)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             user,
@@ -2861,6 +3842,7 @@ export class CloudStore {
             opSeq,
             revert ? 1 : 0,
             sha256hex(bytes),
+            unmatchedErases.length ? JSON.stringify(unmatchedErases) : null,
             textLineage ? JSON.stringify(textLineage) : null,
           ).lastInsertRowid as number;
         this.stagedPageFiles?.push(path);
@@ -2902,8 +3884,17 @@ export class CloudStore {
     if (!row) return null;
     const path = this.existingSnapshotPath(row.path);
     if (!path) {
-      if (requireAvailable) throw new CheckpointUnavailableError();
+      if (requireAvailable) throw new SnapshotUnavailable();
       return null;
+    }
+    if (requireAvailable) {
+      try {
+        accessSync(path, fsConstants.R_OK);
+        const stat = statSync(path);
+        if (!stat.isFile() || stat.size !== row.size) throw new SnapshotUnavailable();
+      } catch {
+        throw new SnapshotUnavailable();
+      }
     }
     return {
       seq: row.seq,
@@ -2920,10 +3911,10 @@ export class CloudStore {
   private latestSnapshotRow(user: string, doc: string, page: string) {
     return this.db
       .query<
-        { seq: number; op_seq: number; revert: number; path: string; size: number; complete: number; sha256: string | null },
+        { seq: number; op_seq: number; revert: number; path: string; size: number; complete: number; sha256: string | null; unmatched_ink_erases: string | null },
         [string, string, string]
       >(
-        `SELECT s.seq, s.op_seq, s.revert, s.path, s.size, s.sha256,
+        `SELECT s.seq, s.op_seq, s.revert, s.path, s.size, s.sha256, s.unmatched_ink_erases,
            (s.op_seq >= COALESCE((SELECT floor_seq FROM page_floors
              WHERE user_id=?1 AND doc=?2 AND page=?3), 0)
             AND NOT EXISTS (SELECT 1 FROM page_ops
@@ -3019,38 +4010,34 @@ export class CloudStore {
     );
   }
 
-  /** The snapshot best-suited to reconstruct op seq `target`: the newest one
-   *  (by seq) whose folded-in op head (op_seq) is <= target. Null when none
-   *  qualifies (replay from an empty doc).
-   *
-   *  Revert snapshots are NOT skipped — they are authoritative checkpoints for
-   *  any target at/after the op head they pin (op_seq). This is the SAME
-   *  selection rule the live path uses (latestSnapshot = newest by seq, no
-   *  revert filter), so stateAt(head) == reconstructDevicePage(head) even after
-   *  a revert. A revert pins the past state at the current head H; for target
-   *  >= H the revert snapshot is the base and only ops in (H, target] replay,
-   *  reproducing the reverted state (plus any post-revert edits) exactly as the
-   *  device sees them. For target < H the revert (op_seq H) is excluded by the
-   *  op_seq<=target bound, so an older faithful checkpoint + raw replay yields
-   *  the truthful pre-revert state at that past op seq. */
+  /** Choose the latest covered op cursor within the target, breaking ties
+   *  by snapshot sequence (several tablet checkpoints can share a cursor).
+   *  Compaction writes a new row at an older floor. That row cannot replace
+   *  a retained revert checkpoint at a later cursor, since replaying the
+   *  revert marker alone cannot reproduce the restored state. */
   private snapshotForSeq(
     user: string,
     doc: string,
     page: string,
     target: number,
-  ): { opSeq: number; bytes: Uint8Array; textLineage?: RootTextLineage } | null {
+  ): ({ opSeq: number; bytes: Uint8Array } & CheckpointMetadata) | null {
     const row = this.db
       .query<
-        { op_seq: number; path: string; size: number; sha256: string | null; text_lineage: string | null },
+        { op_seq: number; path: string; size: number; sha256: string | null;
+          unmatched_ink_erases: string | null; text_lineage: string | null },
         [string, string, string, number]
       >(
-        `SELECT op_seq, path, size, sha256, text_lineage FROM page_snapshots
-                 WHERE user_id=? AND doc=? AND page=? AND op_seq<=? ORDER BY seq DESC LIMIT 1`,
+        `SELECT op_seq, path, size, sha256, unmatched_ink_erases, text_lineage FROM page_snapshots
+                 WHERE user_id=? AND doc=? AND page=? AND op_seq<=?
+                 ORDER BY op_seq DESC, seq DESC LIMIT 1`,
       )
       .get(user, doc, page, target);
     if (!row) return null;
-    const textLineage = parseTextLineage(row.text_lineage);
-    return { opSeq: row.op_seq, bytes: this.readRequiredCheckpoint(row), ...(textLineage && { textLineage }) };
+    return {
+      opSeq: row.op_seq, bytes: this.readRequiredCheckpoint(row),
+      unmatchedErases: storedUnmatchedErases(row.unmatched_ink_erases),
+      textLineage: parseTextLineage(row.text_lineage),
+    };
   }
 
   private readRequiredCheckpoint(row: { path: string; size: number; sha256: string | null }): Uint8Array {
@@ -3086,13 +4073,22 @@ export class CloudStore {
     after: number,
     target: number,
   ): Op[] {
+    return this.opRowsInRange(user, doc, page, after, target).map(row => decodeOp(readStoredOp(row)));
+  }
+
+  private opRowsInRange(
+    user: string,
+    doc: string,
+    page: string,
+    after: number,
+    target: number,
+  ): StoredOp[] {
     return this.db
       .query<StoredOp, [string, string, string, number, number]>(
         `SELECT ${storedOpSelect(this.opColumn)} FROM page_ops
                  WHERE user_id=? AND doc=? AND page=? AND seq>? AND seq<=? ORDER BY seq ASC`,
       )
-      .all(user, doc, page, after, target)
-      .map((r) => decodeOp(readStoredOp(r)));
+      .all(user, doc, page, after, target);
   }
 
   /**
@@ -3136,29 +4132,48 @@ export class CloudStore {
     doc: string,
     page: string,
     target: number,
-  ): { rm: Uint8Array; overlay: OverlayDocument; textLineage?: RootTextLineage } {
+  ): { rm: Uint8Array; overlay: OverlayDocument } {
+    const { rm, overlay } = this.stateWithErasesAt(user, doc, page, target);
+    return { rm, overlay };
+  }
+
+  private stateWithErasesAt(
+    user: string,
+    doc: string,
+    page: string,
+    target: number,
+    requireSupportedFold = false,
+  ): { rm: Uint8Array; overlay: OverlayDocument; metadata: CheckpointMetadata } {
     const floor = this.truncationFloor(user, doc, page);
     if (floor > 0 && target < floor) throw new BelowFloorError(floor, target);
     const snap = this.snapshotForSeq(user, doc, page, target);
     if (floor > 0 && (!snap || snap.opSeq < floor)) throw new CheckpointUnavailableError();
     const base = snap ? this.decodeHistoryCheckpoint(snap.bytes) : null;
     const ops = this.opsInRange(user, doc, page, snap?.opSeq ?? 0, target);
-    const rm = reconstructRm(base?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR);
-    // Rebuild overlay from the snapshot's overlay + the object ops only — the
-    // ink was already materialized above, so no throwaway doc / double apply.
     const overlay: OverlayDocument = base?.overlay
       ? JSON.parse(JSON.stringify(base.overlay))
       : { shapes: [] };
-    foldOverlayOps(overlay, ops);
-    return { rm, overlay, ...(snap?.textLineage && { textLineage: snap.textLineage }) };
+    try {
+      const ink = reconstructInkState(base?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR, snap?.unmatchedErases);
+      foldOverlayOps(overlay, ops);
+      return { rm: ink.rm, overlay, metadata: {
+        unmatchedErases: ink.unmatchedErases, textLineage: snap?.textLineage,
+      } };
+    } catch (cause) {
+      // A valid wire can still exceed native limits, such as author slots.
+      // Only pure reconstruction is in this boundary. Storage errors retain
+      // their failure category and roll back the caller's whole publication.
+      if (requireSupportedFold) throw new UnsupportedEraseFold("cannot materialize the required checkpoint", { cause });
+      throw cause;
+    }
   }
 
   /**
    * Revert the live head to a past op seq `target` WITHOUT losing history.
    *
    * Two coupled writes make the reverted state authoritative for BOTH the live
-   * device path and time-travel, using the ONE snapshot-selection rule
-   * (snapshotForSeq/latestSnapshot both pick the newest snapshot by seq):
+   * device path and time-travel, since both select the new snapshot at the
+   * post-revert head:
    *
    *  1) Append a no-op revert MARKER op, advancing the op head from H to H'.
    *     The marker carries no ink/overlay payload, so reconstruct ignores it —
@@ -3187,7 +4202,7 @@ export class CloudStore {
   ): { snapshotSeq: number; opHead: number; newHead: number } {
     return this.publishPage(user, doc, page, () => {
       const opHead = this.latestOpSeq(user, doc, page);
-      const past = this.stateAt(user, doc, page, target);
+      const past = this.stateWithErasesAt(user, doc, page, target);
       // (1) advance the head with the marker op, so the pre-revert ops are
       // strictly below the revert snapshot's op_seq (recoverable future) and
       // the revert is a distinct, non-deletable point in the op timeline.
@@ -3209,7 +4224,7 @@ export class CloudStore {
         encodeSnapshot(past.rm, past.overlay),
         true,
         newHead,
-        past.textLineage,
+        past.metadata,
       );
       return { snapshotSeq, opHead, newHead };
     });
@@ -3274,11 +4289,18 @@ export class CloudStore {
     return this.publishPage(user, doc, page, () => {
       const bytes = this.getSnapshotBytes(user, doc, page, snapSeq, true);
       if (!bytes) return null;
+      const evidence = this.db.query<
+        { unmatched_ink_erases: string | null; text_lineage: string | null }, [string, string, string, number]
+      >(
+        "SELECT unmatched_ink_erases, text_lineage FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
+      ).get(user, doc, page, snapSeq);
       const opHead = this.latestOpSeq(user, doc, page);
       this.appendOps(user, doc, page, [revertMarkerOp(opHead)], REVERT_AUTHOR);
       const newHead = this.latestOpSeq(user, doc, page);
-      const snapshotSeq = this.putSnapshot(user, doc, page, bytes, true, newHead,
-        this.checkpointTextLineage(user, doc, page, opMarker(0, snapSeq)));
+      const snapshotSeq = this.putSnapshot(user, doc, page, bytes, true, newHead, {
+        unmatchedErases: storedUnmatchedErases(evidence?.unmatched_ink_erases),
+        textLineage: parseTextLineage(evidence?.text_lineage),
+      });
       return { snapshotSeq, opHead, newHead };
     });
   }
@@ -3303,7 +4325,7 @@ export class CloudStore {
    * opsSince(op_seq)) is byte-identical before and after this call — the live
    * device path (reconstructDevicePage) and any time-travel target >= H.
    * Proof: the new checkpoint pins op_seq=H and its bytes == stateAt(H), and
-   * snapshotForSeq/latestSnapshot both pick the newest snapshot by seq; for any
+   * both live and historical replay select that head checkpoint; for any
    * target >= H the base becomes this checkpoint and only ops in (H, target]
    * replay — the same result as before, since replaying (0, H] then (H, target]
    * folds into the checkpoint.
@@ -3341,7 +4363,7 @@ export class CloudStore {
     user: string,
     doc: string,
     page: string,
-    opts: { keepAll?: boolean; keepRecentOps?: number } = {},
+    opts: { keepAll?: boolean; keepRecentOps?: number; requireSupportedFold?: boolean } = {},
   ): { snapshotSeq: number | null; head: number; opsTruncated: number } {
     if (!this.stagedPageFiles) {
       return this.publishPage(user, doc, page, () => this.compact(user, doc, page, opts));
@@ -3379,9 +4401,9 @@ export class CloudStore {
     }
     // Validate both required bases before writing anything. Inserting the
     // boundary first would also shadow the head's distinct, newer checkpoint.
-    const state = this.stateAt(user, doc, page, head);
+    const state = this.stateWithErasesAt(user, doc, page, head, opts.requireSupportedFold);
     if (floor !== null) {
-      const boundary = this.stateAt(user, doc, page, floor);
+      const boundary = this.stateWithErasesAt(user, doc, page, floor);
       // insertSnapshotRow, not putSnapshot: this checkpoint is deliberately
       // pinned at a PAST seq (the head assertion must not apply), and it is
       // written FIRST so the head checkpoint below stays the newest-by-seq
@@ -3393,7 +4415,7 @@ export class CloudStore {
         encodeSnapshot(boundary.rm, boundary.overlay),
         floor,
         false,
-        boundary.textLineage,
+        boundary.metadata,
       );
     }
     // Fold ops (0, head] into a fresh faithful checkpoint == stateAt(head).
@@ -3411,7 +4433,7 @@ export class CloudStore {
       encodeSnapshot(state.rm, state.overlay),
       false,
       head,
-      state.textLineage,
+      state.metadata,
     );
 
     if (floor === null) {
@@ -3453,7 +4475,7 @@ export class CloudStore {
    * batch is inserted. Failures are best effort unless SQLite also rolls back
    * the enclosing publication.
    */
-  private maybeAutoCompact(user: string, doc: string, page: string): void {
+  private maybeAutoCompact(user: string, doc: string, page: string, checkStorage?: () => void): void {
     if (COMPACT_EVERY_N_OPS <= 0) return;
     const snap = this.latestSnapshot(user, doc, page);
     const sinceSeq = snap ? snap.opSeq : 0;
@@ -3468,7 +4490,9 @@ export class CloudStore {
     if (uncompacted < COMPACT_EVERY_N_OPS) return;
     const inTransaction = this.db.inTransaction;
     try {
-      this.publishPage(user, doc, page, () => this.compact(user, doc, page));
+      const compact = () => this.compact(user, doc, page);
+      if (checkStorage) this.publishWithCheckpointMetadataQuota(user, doc, page, compact, checkStorage);
+      else this.publishPage(user, doc, page, compact);
     } catch (error) {
       // SQLite can roll back the whole transaction instead of the savepoint.
       // Abort publication before any later write can run in autocommit mode.
@@ -3532,6 +4556,14 @@ export class CloudStore {
   /** Existing relay enrollment, without reading raw device credentials. */
   hasPairedDevice(userId: string): boolean {
     return !!this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? LIMIT 1").get(userId);
+  }
+
+  /** Setup visibility without reading any device credentials. */
+  tabletSetupState(userId: string): "not-started" | "waiting" | "contacted" {
+    const row = this.db.query<{ count: number; usedAt: number | null }, [string]>(
+      "SELECT COUNT(*) AS count, MAX(last_used_at) AS usedAt FROM device_tokens WHERE user_id=?",
+    ).get(userId)!;
+    return row.count === 0 ? "not-started" : row.usedAt === null ? "waiting" : "contacted";
   }
 
   requiresSharedTabletMerge(user: string, doc: string, page: string): boolean {

@@ -3,11 +3,11 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-    ANCHOR_TEXT_END, BlockType, ParagraphStyle, RmDocument, RootTextIdentityConflict, crdtId,
+    ANCHOR_TEXT_END, BlockType, ParagraphStyle, Pen, PenColor, RmDocument, RootTextIdentityConflict, crdtId,
     createRootText, deleteText, insertText, linearizeRootText, lww, rootTextCharPositions,
     setParagraphStyle,
 } from '@weft/rm-format'
-import { encodeOp, encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession } from '@weft/sync-engine'
+import { decodeSnapshot, encodeOp, encodeSnapshot, encodeSnapshotBatch, HttpTransport, MemoryStorage, OfflineSession, SNAPSHOT_BATCH_CONTENT_TYPE } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 import { CloudStore } from '../src/store'
 
@@ -28,7 +28,7 @@ function fixture() {
     const dir = mkdtempSync(join(tmpdir(), 'weft-text-'))
     temporary.push(dir)
     const path = join(dir, 'store.db')
-    const store = new CloudStore(path)
+    const store = new CloudStore(path, { nativeTextConvergence: true })
     const doc = RmDocument.empty(tablet)
     createRootText(doc)
     const anchor = insertText(doc, null, 'A🪶Z', { authorUuid: tablet })
@@ -108,7 +108,7 @@ test.each(['web', 'tablet'])('a stale %s deletion follows only its own re-clocke
         op: 'delete-object', id: 'unrelated-shape', version: { ts: 1, actor: web },
     })], web)
     expect(store.compact(user, notebook, page).snapshotSeq).toBeNumber()
-    const restarted = new CloudStore(path)
+    const restarted = new CloudStore(path, { nativeTextConvergence: true })
     const merged = RmDocument.parse(head(restarted).bytes)
     expect(rendered(merged).match(/repeat🪶/g)).toHaveLength(2)
     const mergedPositions = positions(merged)
@@ -151,6 +151,23 @@ test.each(['web', 'tablet'])('a concurrently retargeted text anchor survives %s-
         item.itemId.part1 === anchor.anchorId.part1 && item.itemId.part2 === anchor.anchorId.part2,
     )?.value).toBe('[WEB]')
     expect(anchor.originX).toBe(200)
+})
+
+test.each(['web', 'tablet'])('an explicit %s deletion can edit a protected text value on the verified base', (writer) => {
+    const { store } = fixture()
+    const doc = RmDocument.empty(tablet)
+    createRootText(doc)
+    const initialId = insertText(doc, null, '\uFEFFNotebook', { authorUuid: tablet })
+    store.putSnapshot(user, notebook, page, encodeSnapshot(doc.serialize(), overlay))
+    const initial = head(store)
+    const branch = RmDocument.parse(initial.bytes)
+    expect(branch.rootTextBlock!.textItems[0]!.valueWire).toBeDefined()
+    deleteText(branch, [initialId])
+    const save = writer === 'web' ? publish : native
+    save(store, branch, initial.revision)
+    const stored = RmDocument.parse(head(store).bytes)
+    expect(rendered(stored)).toBe('otebook')
+    expect(stored.rootTextBlock!.textItems.some(item => item.valueWire)).toBe(false)
 })
 
 test('three independently authored equal inserts converge by identity and remain distinct', () => {
@@ -252,14 +269,489 @@ test('a page using relocated text IDs rejects uncertain changes without an exact
     expect(rendered(RmDocument.parse(head(store).bytes))).toContain('new')
 })
 
+test('a guarded snapshot proves tracked text ancestry without certifying its ink tail', async () => {
+    const { store, path, initial } = fixture()
+    publish(store, fork(initial.bytes, web, '[web]').doc, initial.revision)
+    native(store, fork(initial.bytes, tablet, '[tablet]').doc, initial.revision)
+    const lineageHead = head(store)
+    const inked = RmDocument.parse(lineageHead.bytes)
+    const item = inked.appendLine({
+        kind: 'line', tool: Pen.FINELINER_1, color: PenColor.BLACK, thicknessScale: 1,
+        startingLength: 0, timestamp: crdtId(0, 0), moveId: null,
+        points: [{ x: 10, y: 20, width: 8, speed: 0, direction: 0, pressure: 127 }],
+    }, { authorUuid: tablet })
+    native(store, inked, lineageHead.revision)
+    const baseSeq = store.compact(user, notebook, page).snapshotSeq
+    const base = head(store)
+    const incoming = fork(base.bytes, peer, '[guarded]').doc
+    const line = incoming.blocks.find(block => block.type === 'sceneLineItem')
+    if (line?.type !== 'sceneLineItem' || !line.line) throw new Error('Missing synthetic stroke')
+    line.line.points[0]!.x = 91
+    store.appendOps(user, notebook, page, [encodeOp({
+        op: 'tombstone', id: { author: tablet, clock: item.itemId.part2 },
+    })], web)
+    expect(store.latestSnapshotSeq(user, notebook, page)).toBe(baseSeq)
+    const erasedHead = head(store)
+    // The stored snapshot is a valid text ancestor, but falsely treating it
+    // as the observed ink base would reject this mixed snapshot publication.
+    expect(() => publish(store, incoming, base.revision)).toThrow('A removed stroke ID was reused for different ink')
+    expect(head(store)).toEqual(erasedHead)
+
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const epoch = '1c1692a8-5f30-4caf-8386-2b7ac53897ef'
+    const nextEpoch = 'ebd576a9-04b1-4f78-b305-eae6b6d924ac'
+    let relay = startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch: epoch })
+    try {
+        const packet = encodeSnapshotBatch({ snapshot: encodeSnapshot(incoming.serialize(), overlay), deltas: [], author: peer })
+        const headers = {
+            authorization: `Bearer dev:${user}`, 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
+            'x-weft-save-epoch': epoch, 'x-snapshot-publication-id': crypto.randomUUID(),
+            'x-snapshot-base-seq': String(baseSeq), connection: 'close',
+        }
+        const submit = () => fetch(`http://127.0.0.1:${relay.port}/api/documents/${notebook}/pages/${page}/snapshot-batch`, {
+            method: 'POST', headers, body: packet as unknown as BodyInit,
+        })
+        const saved = await submit()
+        expect(saved.status, await saved.clone().text()).toBe(200)
+        const receipt = await saved.json()
+        const landed = RmDocument.parse(head(store).bytes)
+        expect(rendered(landed).match(/\[guarded\]/g)).toHaveLength(1)
+        expect(rendered(landed)).toContain('[tablet]')
+        expect(rendered(landed)).toContain('[web]')
+        expect(landed.blocks.filter(block => block.type === 'sceneLineItem' && block.deletedLength === 0)).toEqual([])
+        store.compact(user, notebook, page)
+        const beforeRestart = head(store)
+        const feed = store.changesSince(user, 0)
+        relay.stop()
+        relay = startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch: nextEpoch })
+        const retried = await submit()
+        expect(retried.status).toBe(200)
+        expect(retried.headers.get('x-weft-snapshot-authority')).toBe(nextEpoch)
+        expect(await retried.json()).toEqual(receipt)
+        expect(head(relay.store)).toEqual(beforeRestart)
+        expect(relay.store.changesSince(user, 0)).toEqual(feed)
+        const history = relay.store.getSnapshotBytes(user, notebook, page, baseSeq, true)!
+        expect(rendered(RmDocument.parse(decodeSnapshot(history).rm))).toBe(rendered(RmDocument.parse(base.bytes)))
+        const continued = fork(beforeRestart.bytes, peer, '[after restart]')
+        expect(() => publish(relay.store, continued.doc, '')).toThrow(RootTextIdentityConflict)
+        publish(relay.store, continued.doc, beforeRestart.revision)
+        expect(rendered(RmDocument.parse(head(relay.store).bytes))).toContain('[after restart]')
+    } finally {
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test('an older guarded snapshot can merge only root text without replacing current ink or overlay', async () => {
+    const { store, path, initial } = fixture()
+    const inked = RmDocument.parse(initial.bytes)
+    const addLine = (doc: RmDocument, x: number) => doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_1, color: PenColor.BLACK, thicknessScale: 1,
+        startingLength: 0, timestamp: crdtId(0, 0), moveId: null,
+        points: [{ x, y: 20, width: 8, speed: 0, direction: 0, pressure: 127 }],
+    }, { authorUuid: tablet })
+    const removed = addLine(inked, 10)
+    native(store, inked, initial.revision)
+    const baseSeq = store.compact(user, notebook, page).snapshotSeq
+    const base = head(store)
+    const baseSnapshot = decodeSnapshot(store.getSnapshotBytes(user, notebook, page, baseSeq, true)!)
+    const browser = fork(base.bytes, web, '[guarded]').doc
+    const newer = fork(base.bytes, tablet, '[tablet]').doc
+    addLine(newer, 30)
+    native(store, newer, base.revision)
+    const newerSeq = store.latestSnapshotSeq(user, notebook, page)
+    const overlayEdit = encodeOp({ op: 'delete-object', id: 'shape:remote', version: { ts: 1, actor: tablet } })
+    store.appendOps(user, notebook, page, [
+        encodeOp({ op: 'tombstone', id: { author: tablet, clock: removed.itemId.part2 } }),
+        overlayEdit,
+    ], tablet)
+    const before = head(store)
+    const beforeOverlay = store.overlayAtHead(user, notebook, page)
+    const beforeFeed = store.changesSince(user, 0)
+    const visibleLinePoints = (doc: RmDocument) => doc.blocks.flatMap(block =>
+        block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line
+            ? block.line.points.map(point => point.x) : [])
+    expect(newerSeq).toBeGreaterThan(baseSeq)
+    expect(visibleLinePoints(browser)).toEqual([10])
+    expect(visibleLinePoints(RmDocument.parse(before.bytes))).toEqual([30])
+    expect(beforeOverlay).not.toEqual(baseSnapshot.overlay)
+
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const epoch = '6556869c-ae81-4074-86a2-d5b9db2d0443'
+    const relay = startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch: epoch })
+    try {
+        const submit = (packet: Uint8Array, id = crypto.randomUUID()) => fetch(
+            `http://127.0.0.1:${relay.port}/api/documents/${notebook}/pages/${page}/snapshot-batch`, {
+                method: 'POST', body: packet as unknown as BodyInit,
+                headers: {
+                    authorization: `Bearer dev:${user}`, 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
+                    'x-weft-save-epoch': epoch, 'x-snapshot-publication-id': id,
+                    'x-snapshot-base-seq': String(baseSeq), connection: 'close',
+                },
+            },
+        )
+        const packet = (rm = browser.serialize(), overlay = baseSnapshot.overlay, deltas: Uint8Array[] = []) =>
+            encodeSnapshotBatch({ snapshot: encodeSnapshot(rm, overlay), deltas, author: web })
+        const mixed = RmDocument.parse(browser.serialize())
+        addLine(mixed, 91)
+        const mixedOverlay = { ...baseSnapshot.overlay, tombstones: { 'shape:left': { ts: 2, actor: web } } }
+        for (const body of [packet(mixed.serialize()), packet(undefined, mixedOverlay), packet(undefined, undefined, [overlayEdit])]) {
+            const refused = await submit(body)
+            expect(refused.status, await refused.clone().text()).toBe(409)
+            expect(await refused.json()).toMatchObject({ reason: 'snapshot-base', currentSeq: newerSeq })
+        }
+        expect(head(store)).toEqual(before)
+        expect(store.overlayAtHead(user, notebook, page)).toEqual(beforeOverlay)
+        expect(store.changesSince(user, 0)).toEqual(beforeFeed)
+
+        const body = packet()
+        const id = crypto.randomUUID()
+        const saved = await submit(body, id)
+        expect(saved.status, await saved.clone().text()).toBe(200)
+        const receipt = await saved.json()
+        const landed = RmDocument.parse(head(store).bytes)
+        expect(rendered(landed)).toBe('A[tablet][guarded]🪶Z')
+        expect(visibleLinePoints(landed)).toEqual([30])
+        expect(store.overlayAtHead(user, notebook, page)).toEqual(beforeOverlay)
+
+        store.revertTo(user, notebook, page, 0)
+        const afterRevert = head(store)
+        const feedAfterRevert = store.changesSince(user, 0)
+        const refused = await submit(body)
+        expect(refused.status, await refused.clone().text()).toBe(409)
+        expect(await refused.json()).toMatchObject({ reason: 'snapshot-base' })
+        const retried = await submit(body, id)
+        expect(retried.status).toBe(200)
+        expect(await retried.json()).toEqual(receipt)
+        expect(head(store)).toEqual(afterRevert)
+        expect(store.changesSince(user, 0)).toEqual(feedAfterRevert)
+    } finally {
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test.each(['duplicate', 'opaque'] as const)('a stale text-only snapshot refuses an extra root text block (%s)', extra => {
+    const { store, initial } = fixture()
+    const old = RmDocument.parse(initial.bytes)
+    old.resolveAuthor(web)
+    old.blocks.push(extra === 'duplicate' ? old.rootTextBlock! : {
+        type: 'raw', blockType: BlockType.RootText, version: { min: 99, current: 99 },
+        data: Uint8Array.of(9, 7, 4), extraData: new Uint8Array(), parseError: null,
+    })
+    const oldBytes = old.serialize()
+    const baseSeq = store.putSnapshot(user, notebook, page, encodeSnapshot(oldBytes, overlay))
+    const branch = fork(oldBytes, web, '[guarded]').doc
+    const current = fork(initial.bytes, tablet, '[tablet]').doc
+    current.resolveAuthor(web)
+    const currentSeq = store.putSnapshot(user, notebook, page, encodeSnapshot(current.serialize(), overlay))
+    const before = head(store)
+    const batch = { snapshot: encodeSnapshot(branch.serialize(), overlay), deltas: [], author: web }
+    const refused = store.publishSnapshot(user, notebook, page, encodeSnapshotBatch(batch),
+        { id: crypto.randomUUID(), baseSeq }, () => null, batch)
+    expect(refused).toEqual({ kind: 'stale', currentSeq })
+    expect(head(store)).toEqual(before)
+})
+
+test('the native upload refusal identifies the unchanged relay head', async () => {
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const relay = startCloud({ port: 0, nativeTextConvergence: true, db: ':memory:' })
+    try {
+        const seed = RmDocument.empty(tablet)
+        createRootText(seed)
+        insertText(seed, null, 'AZ', { authorUuid: tablet })
+        relay.store.putSnapshot(user, notebook, page, encodeSnapshot(seed.serialize(), overlay))
+        const initial = head(relay.store)
+        const accepted = fork(initial.bytes, tablet, 'X')
+        const rival = fork(initial.bytes, tablet, 'Y')
+        deleteText(rival.doc, [rival.start])
+        publish(relay.store, accepted.doc, initial.revision)
+        const stored = head(relay.store)
+        const result = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${notebook}/pages/${page}/rm`, {
+            method: 'PUT', body: new Uint8Array(rival.doc.serialize()),
+            headers: { authorization: `Bearer dev:${user}`, 'x-base-revision': initial.revision, connection: 'close' },
+        })
+        expect(result.status).toBe(422)
+        expect(await result.json()).toEqual({
+            error: 'unresolved-text-identity', reason: 'unresolved-text-identity', currentRevision: stored.revision,
+        })
+        expect(head(relay.store)).toEqual(stored)
+    } finally {
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test.each(['browser', 'native'])('default %s writes keep the existing merge and receipt behavior', async writer => {
+    const oldDevUser = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const epoch = crypto.randomUUID()
+    const relay = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: epoch })
+    try {
+        const seed = RmDocument.empty(tablet)
+        createRootText(seed)
+        insertText(seed, null, 'AZ', { authorUuid: tablet })
+        const baseSeq = relay.store.putSnapshot(user, notebook, page, encodeSnapshot(seed.serialize(), overlay))
+        const initial = head(relay.store)
+        const accepted = fork(initial.bytes, tablet, 'X')
+        const rival = fork(initial.bytes, tablet, 'Y')
+        deleteText(rival.doc, [rival.start])
+        const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${notebook}/pages/${page}`
+        const auth = { authorization: `Bearer dev:${user}`, connection: 'close' }
+        const published = await fetch(endpoint + '/snapshot', {
+            method: 'PUT', headers: { ...auth, 'x-base-revision': initial.revision },
+            body: new Uint8Array(encodeSnapshot(accepted.doc.serialize(), overlay)),
+        })
+        expect(published.status).toBe(200)
+        await published.json()
+        const before = head(relay.store)
+        const stale = await fetch(endpoint + '/snapshot-batch', {
+            method: 'POST',
+            headers: { ...auth, 'x-weft-save-epoch': epoch, 'x-snapshot-publication-id': crypto.randomUUID(),
+                'x-snapshot-base-seq': String(baseSeq), 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE },
+            body: new Uint8Array(encodeSnapshotBatch({ snapshot: encodeSnapshot(rival.doc.serialize(), overlay), deltas: [], author: tablet })),
+        })
+        expect(stale.status).toBe(409)
+        expect(await stale.json()).toMatchObject({ reason: 'snapshot-base' })
+        expect(head(relay.store)).toEqual(before)
+        const result = await fetch(endpoint + (writer === 'native' ? '/rm' : '/snapshot'), {
+            method: 'PUT',
+            body: new Uint8Array(writer === 'native' ? rival.doc.serialize() : encodeSnapshot(rival.doc.serialize(), overlay)),
+            headers: { ...auth, ...(writer === 'native' ? {
+                'x-device-token': relay.store.mintDeviceToken(user, 'legacy tablet'),
+            } : {}), 'x-base-revision': initial.revision },
+        })
+        expect(result.status).toBe(200)
+        await result.json()
+        expect(rendered(RmDocument.parse(head(relay.store).bytes))).toBe('AZ')
+        const seq = relay.store.latestSnapshotSeq(user, notebook, page)
+        const transport = new HttpTransport({
+            baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${user}`,
+        })
+        try {
+            expect(await transport.guardedTextAliases(notebook, page, seq, epoch)).toBeUndefined()
+        } finally { transport.close() }
+    } finally {
+        relay.stop()
+        if (oldDevUser === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = oldDevUser
+    }
+})
+
+test('a store with projected text identity cannot reopen for legacy writes', () => {
+    const { store, path, initial } = fixture()
+    publish(store, fork(initial.bytes, web, 'one').doc, initial.revision)
+    native(store, fork(initial.bytes, tablet, 'two').doc, initial.revision)
+    expect(() => new CloudStore(path)).toThrow('requires the experimental native text option')
+    const reopened = new CloudStore(path, { nativeTextConvergence: true })
+    expect(head(reopened)).toEqual(head(store))
+})
+
+test('opaque snapshots retain the legacy fallback on untracked pages only', () => {
+    const opaque = Uint8Array.of(7, 0, 255)
+    const legacy = new CloudStore()
+    const seed = RmDocument.empty(tablet)
+    createRootText(seed)
+    insertText(seed, null, 'AZ', { authorUuid: tablet })
+    legacy.putSnapshot(user, notebook, page, encodeSnapshot(seed.serialize(), overlay))
+    const previous = head(legacy)
+    publish(legacy, fork(previous.bytes, web, 'before').doc, previous.revision)
+    const { seq } = legacy.putSnapshotMerged(user, notebook, page, opaque, previous.revision)
+    expect(legacy.getSnapshotBytes(user, notebook, page, seq)).toEqual(opaque)
+
+    const { store, initial } = fixture()
+    publish(store, fork(initial.bytes, web, 'one').doc, initial.revision)
+    native(store, fork(initial.bytes, tablet, 'two').doc, initial.revision)
+    const tracked = head(store)
+    expect(() => store.putSnapshotMerged(user, notebook, page, opaque, tracked.revision)).toThrow(RootTextIdentityConflict)
+    expect(head(store)).toEqual(tracked)
+})
+
+test.each(['native first', 'browser first'] as const)('guarded browser and native text survive %s delivery', async order => {
+    const { store, path, initial } = fixture()
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const relay = startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch: '1c1692a8-5f30-4caf-8386-2b7ac53897ef' })
+    const origin = `http://127.0.0.1:${relay.port}`
+    const transport = new HttpTransport({ baseUrl: origin, getAuthToken: () => `dev:${user}` })
+    transport.subscribe = () => () => {}
+    const original = transport.publishBrowserSave.bind(transport)
+    const cache = new MemoryStorage()
+    const attempts: { id: string; payload: string }[] = []
+    let nativeCommitted = false
+    let allowReply = order === 'native first'
+    let session: OfflineSession | undefined
+    const sendNative = async () => {
+        const response = await fetch(`${origin}/api/documents/${notebook}/pages/${page}/rm`, {
+            method: 'PUT', body: new Uint8Array(fork(initial.bytes, tablet, '[tablet]').doc.serialize()),
+            headers: {
+                'x-device-token': relay.store.mintDeviceToken(user, 'fixture tablet'),
+                'x-base-revision': initial.revision, connection: 'close',
+            },
+        })
+        expect(response.status, await response.clone().text()).toBe(200)
+        nativeCommitted = true
+    }
+    transport.publishBrowserSave = async (doc, pageId, packet) => {
+        attempts.push({ id: packet.id, payload: packet.payload })
+        if (!nativeCommitted && order === 'native first') await sendNative()
+        const receipt = await original(doc, pageId, packet)
+        if (!nativeCommitted) await sendNative()
+        if (!allowReply) throw new Error('Dropped the response after relay acceptance')
+        return receipt
+    }
+    try {
+        session = await OfflineSession.open(cache, transport, notebook, page, {
+            clientId: 'guarded-text-workspace', authorUuid: web, guardedSaves: true, onPatch() {},
+            retryIntervalMs: 120_000,
+        })
+        await session.reconcile()
+        const anchor = positions(session.document)[0]!.id
+        await session.apply([{
+            type: 'edit-root-text', inserts: [{ afterKey: `${anchor.part1}:${anchor.part2}`, text: '[guarded]' }],
+        }])
+        await session.reconcile()
+        if (order === 'browser first') {
+            expect(session.pendingCount).toBe(1)
+            expect(rendered(RmDocument.parse(head(store).bytes))).toContain('[guarded]')
+            allowReply = true
+        }
+        const settleBy = Date.now() + 4_000
+        while (session.pendingCount && Date.now() < settleBy) {
+            await session.reconcile()
+            if (session.pendingCount) await Bun.sleep(15)
+        }
+        expect(session.pendingCount).toBe(0)
+        const visible = rendered(session.document)
+        expect(visible).toBe(rendered(RmDocument.parse(head(store).bytes)))
+        expect(visible).toBe('A[tablet][guarded]🪶Z')
+        expect(attempts.length).toBeGreaterThanOrEqual(order === 'browser first' ? 2 : 1)
+        expect(attempts.every(attempt => attempt.id === attempts[0]!.id &&
+            attempt.payload === attempts[0]!.payload)).toBe(true)
+        expect(await cache.get(`page/${notebook}/${page}/pending/${web}`)).toBeNull()
+    } finally {
+        await session?.dispose()
+        transport.close()
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test('an exact guarded retry resolves a dependent delete of one of two equal inserts', async () => {
+    const { store, path, initial } = fixture()
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const relay = startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch: 'c91eb041-dd06-4b31-b1da-554c8181bd24' })
+    const origin = `http://127.0.0.1:${relay.port}`
+    const transport = new HttpTransport({ baseUrl: origin, getAuthToken: () => `dev:${user}` })
+    transport.subscribe = () => () => {}
+    const send = transport.publishBrowserSave.bind(transport)
+    const readAliases = transport.guardedTextAliases.bind(transport)
+    const cache = new MemoryStorage()
+    const same = '[same]'
+    const attempts: { id: string; payload: string }[] = []
+    let nativeCommitted = false
+    let deliverReceipt = false
+    let deliverAliases = false
+    let aliasReads = 0
+    let session: OfflineSession | undefined
+    transport.guardedTextAliases = async (doc, pageId, seq, authority) => {
+        aliasReads++
+        return readAliases(doc, pageId, seq, deliverAliases ? authority : '46b24472-72bb-4494-b710-1ac29014b633')
+    }
+    transport.publishBrowserSave = async (doc, pageId, packet) => {
+        attempts.push({ id: packet.id, payload: packet.payload })
+        const receipt = await send(doc, pageId, packet)
+        if (!nativeCommitted) {
+            const written = await fetch(`${origin}/api/documents/${notebook}/pages/${page}/rm`, {
+                method: 'PUT', body: new Uint8Array(fork(initial.bytes, tablet, same).doc.serialize()),
+                headers: {
+                    'x-device-token': relay.store.mintDeviceToken(user, 'fixture tablet'),
+                    'x-base-revision': initial.revision, connection: 'close',
+                },
+            })
+            expect(written.status, await written.clone().text()).toBe(200)
+            nativeCommitted = true
+        }
+        if (!deliverReceipt) throw new Error('Dropped an accepted text receipt')
+        return receipt
+    }
+    try {
+        session = await OfflineSession.open(cache, transport, notebook, page, {
+            clientId: 'dependent-text-receipt', authorUuid: web, guardedSaves: true, onPatch() {},
+            retryIntervalMs: 120_000,
+        })
+        await session.reconcile()
+        const anchor = positions(session.document)[0]!.id
+        await session.apply([{
+            type: 'edit-root-text', inserts: [{ afterKey: `${anchor.part1}:${anchor.part2}`, text: same }],
+        }])
+        await session.reconcile()
+        expect(session.pendingCount).toBe(1)
+        expect(rendered(RmDocument.parse(head(store).bytes))).toBe(`A${same}${same}🪶Z`)
+        const currentSeq = store.latestSnapshotSeq(user, notebook, page)
+        const aliases = store.guardedTextAliases(user, notebook, page, currentSeq)
+        expect(Object.entries(aliases ?? {}).some(([wire, logical]) => wire.startsWith(web) && wire !== logical)).toBe(true)
+
+        const optimistic = session.document
+        const start = rendered(optimistic).indexOf(same)
+        expect(start).toBeGreaterThanOrEqual(1)
+        const own = positions(optimistic).slice(start, start + same.length)
+        expect(own.every(({ id }) => optimistic.authorTable().get(id.part1) === web)).toBe(true)
+        await session.apply([{ type: 'edit-root-text', deleteKeys: own.map(({ id }) => `${id.part1}:${id.part2}`) }])
+
+        const pending = `page/${notebook}/${page}/pending/${web}`
+        const before = await cache.get(pending)
+        deliverReceipt = true
+        await session.reconcile()
+        expect(aliasReads).toBeGreaterThan(0)
+        expect(await cache.get(pending)).toEqual(before)
+        expect(session.pendingCount).toBe(2)
+        expect(rendered(RmDocument.parse(head(store).bytes))).toBe(`A${same}${same}🪶Z`)
+
+        deliverAliases = true
+        const settleBy = Date.now() + 4_000
+        while (session.pendingCount && Date.now() < settleBy) {
+            await session.reconcile()
+            if (session.pendingCount) await Bun.sleep(15)
+        }
+        expect(session.pendingCount).toBe(0)
+        expect(await cache.get(pending)).toBeNull()
+        const visible = session.document
+        expect(rendered(visible)).toBe(`A${same}🪶Z`)
+        const remaining = positions(visible).slice(1, 1 + same.length)
+        expect(remaining.every(({ id }) => visible.authorTable().get(id.part1) === tablet)).toBe(true)
+        expect(rendered(RmDocument.parse(head(store).bytes))).toBe(rendered(visible))
+        expect(attempts.filter(attempt => attempt.id === attempts[0]!.id).every(attempt =>
+            attempt.payload === attempts[0]!.payload)).toBe(true)
+        expect(attempts.at(-1)!.id).not.toBe(attempts[0]!.id)
+    } finally {
+        await session?.dispose()
+        transport.close()
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
 test('successive browser text edits verify the exact published checkpoint without repainting', async () => {
     const previous = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
-    const relay = startCloud({ port: 0, db: ':memory:' })
+    const relay = startCloud({ port: 0, nativeTextConvergence: true, db: ':memory:' })
     const store = relay.store
     const transport = new HttpTransport({
         baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${user}`,
     })
+    // Drive each HTTP reconciliation explicitly; this test is about the base
+    // used for consecutive writes, independent of websocket notification time.
+    transport.subscribe = () => () => {}
     let session: OfflineSession | undefined
     try {
         const seed = RmDocument.empty(tablet)
@@ -283,11 +775,15 @@ test('successive browser text edits verify the exact published checkpoint withou
         await session.reconcile()
         paints.length = 0
         const firstBase = head(store).revision
-        await session.apply([{ type: 'edit-root-text', inserts: [{ afterKey: null, text: 'first-' }] }])
+        await session.applyStableLocalBatch(stage =>
+            stage({ type: 'edit-root-text', inserts: [{ afterKey: null, text: 'first-' }] }),
+        )
         await session.reconcile()
         const secondBase = head(store).revision
         expect(secondBase).not.toBe(firstBase)
-        await session.apply([{ type: 'edit-root-text', inserts: [{ afterKey: null, text: 'second-' }] }])
+        await session.applyStableLocalBatch(stage =>
+            stage({ type: 'edit-root-text', inserts: [{ afterKey: null, text: 'second-' }] }),
+        )
         await session.reconcile()
         expect(bases).toEqual([firstBase, secondBase])
         expect(rendered(RmDocument.parse(head(store).bytes))).toBe('second-first-AtwooneZ')

@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -15,7 +15,7 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl',
         const cli = path('apps/cli/src/cli.ts')
         copyFileSync(join(import.meta.dir, '../src/cli.ts'), cli)
         writeFileSync(path('device/target/aarch64-unknown-linux-musl/release/rmsyncd'), '')
-        writeFileSync(path('usr/bin/rm-sync'), 'signal name="documentFinished"\n type="(ay)"\n type="a(ay)"\n type="a(ay)"')
+        writeFileSync(path('usr/bin/rm-sync'), 'stock binary fixture')
         writeFileSync(path('home/root/weft/cloud.json'), 'original config')
         writeFileSync(path('home/root/weft/rmsyncd'), 'original daemon')
         writeFileSync(path('usr/lib/systemd/system/weft.service'), 'original unit')
@@ -50,13 +50,29 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl',
         }
         mock('journalctl', 'exit 0')
         mock('sleep', 'exit 0')
-        mock('mount', 'exit 0')
-        mock('strings', 'cat "$1"')
+        mock('mount', 'printf "%s\\n" "$*" >> "$TABLET/mount.log"')
         mock('wget', 'case "$FAILURE" in *health) exit 1 ;; *) exit 0 ;; esac')
+        mock('dbus-send', `
+printf 'probe\\n' >> "$TABLET/dbus.log"
+case "$FAILURE" in
+    wrong-owner) echo '  uint32 222'; exit 0 ;;
+    auto-missing-owner) exit 1 ;;
+    delayed-owner) [ "$(cat "$TABLET/dbus.log")" != probe ] || exit 1 ;;
+esac
+echo '  uint32 111'
+`)
         mock('scp', `
 for arg do target=$arg; done
 target=$(printf '%s' "$target" | cut -d: -f2-)
-printf 'new daemon' > "$TABLET$target"
+cat > "$TABLET$target" <<'DAEMON'
+#!/bin/sh
+test "$1" = --check-dbus-profile || exit 2
+if [ -e "$TABLET/incompatible" ]; then
+    echo 'FIRMWARE MISMATCH: unrecognized stock sync D-Bus interface' >&2
+    exit 78
+fi
+echo weft-dbus-profile=current
+DAEMON
 `)
         mock('ssh', `
 case "$1" in -fNM|-O) exit 0 ;; esac
@@ -75,6 +91,7 @@ esac
         mock('systemctl', `
 printf '%s\\n' "$*" >> "$TABLET/systemctl.log"
 case "$*" in
+    "show --property=MainPID --value weft.service") echo 111 ;;
     "is-enabled rm-sync.service"|"is-enabled rm-sync")
         if [ -f "$TABLET/stock-mask" ]; then echo masked; exit 1; fi
         if [ -f "$TABLET/stock-mask-runtime" ]; then echo masked-runtime; exit 1; fi
@@ -91,15 +108,20 @@ case "$*" in
         touch "$TABLET/stock-mask"
         test "$FAILURE" != mask ;;
     "unmask rm-sync.service") rm -f "$TABLET/stock-mask" ;;
+    "unmask --runtime rm-sync.service") rm -f "$TABLET/stock-mask-runtime" ;;
     "stop rm-sync.service"|"stop rm-sync")
         rm -f "$TABLET/stock-active"
         test "$FAILURE" != stop ;;
-    "start rm-sync.service") touch "$TABLET/stock-active" ;;
+    "start rm-sync.service"|"start --no-block rm-sync.service") touch "$TABLET/stock-active" ;;
     "restart weft.service")
         { test -f "$TABLET/stock-mask" || test -f "$TABLET/stock-mask-runtime"; } && test ! -f "$TABLET/stock-active" || exit 1
         test "$FAILURE" != restart && test "$FAILURE" != upgrade || exit 1
+        guard() {
+            sed -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" "$TABLET/home/root/weft/boot-guard.sh" | /bin/sh -s -- "$@"
+        }
+        guard || exit 1
         case "$FAILURE" in
-            auto*) sed -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" "$TABLET/home/root/weft/boot-guard.sh" | /bin/sh ;;
+            auto*) guard --repair ;;
         esac ;;
     "restart xochitl") case "$FAILURE" in *xochitl) exit 1 ;; esac ;;
 esac
@@ -112,18 +134,28 @@ esac
             env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '' },
         })
         const calls = existsSync(path('systemctl.log')) ? readFileSync(path('systemctl.log'), 'utf8') : ''
-        if (failure === 'success' || failure === 'auto-success' || staleActivation) {
-            expect(run.exitCode).toBe(0)
+        if (failure === 'success' || failure === 'auto-success' || failure === 'delayed-owner' || staleActivation) {
+            expect(run.exitCode, run.stderr.toString()).toBe(0)
             expect(existsSync(path('stock-mask'))).toBe(true)
             expect(existsSync(path('stock-active'))).toBe(false)
             expect(calls).toContain('restart xochitl')
-            if (auto) {
-                expect(readFileSync(path('usr/lib/systemd/system/weft.service'), 'utf8')).toContain(`ExecStartPre=${path('home/root/weft/boot-guard.sh')}`)
-                expect(readFileSync(path('home/root/weft/boot-guard.sh'), 'utf8')).toContain('weft-guard')
-                expect(existsSync(path('usr/bin/rm-sync.original'))).toBe(true)
-            }
-            expect(readFileSync(path('home/root/weft/rmsyncd'), 'utf8')).toBe('new daemon')
+            const unit = readFileSync(path('usr/lib/systemd/system/weft.service'), 'utf8')
+            expect(unit).toContain(`ExecCondition=${path('home/root/weft/boot-guard.sh')}`)
+            expect(unit.includes(`ExecStartPre=${path('home/root/weft/boot-guard.sh')} --repair`)).toBe(auto)
+            expect(readFileSync(path('home/root/weft/boot-guard.sh'), 'utf8')).toContain('weft-guard')
+            expect(existsSync(path('usr/bin/rm-sync.original'))).toBe(auto)
+            expect(readFileSync(path('home/root/weft/rmsyncd'), 'utf8')).toContain('weft-dbus-profile=current')
             expect(JSON.parse(readFileSync(path('home/root/weft/cloud.json'), 'utf8')).token).toBe('sample')
+            const mountCalls = readFileSync(path('mount.log'), 'utf8')
+            writeFileSync(path('incompatible'), '')
+            const restart = Bun.spawnSync([path('systemctl'), 'restart', 'weft.service'], {
+                env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure },
+            })
+            expect(restart.exitCode).toBe(1)
+            expect(existsSync(path('stock-mask'))).toBe(false)
+            expect(existsSync(path('stock-active'))).toBe(true)
+            expect(readFileSync(path('mount.log'), 'utf8')).toBe(mountCalls)
+            expect(readFileSync(path('home/root/weft/firmware-mismatch'), 'utf8')).toContain('unrecognized stock sync D-Bus interface')
         } else {
             expect(run.exitCode).toBe(1)
             expect(existsSync(path('stock-mask'))).toBe(upgrade)
@@ -154,7 +186,12 @@ esac
         if (failure === 'auto-config-stage' || fallbackBusy || flockBusy) expect(calls).toBe('')
         if (fallbackBusy) expect(run.stderr.toString()).toContain('restart the tablet if setup was interrupted')
         if (flockBusy) expect(run.stderr.toString()).toContain('another setup may be in progress')
+        if (failure === 'delayed-owner') expect(readFileSync(path('dbus.log'), 'utf8')).toBe('probe\nprobe\n')
+        if (failure === 'wrong-owner' || failure === 'auto-missing-owner') {
+            expect(run.stderr.toString()).toContain('Weft did not claim the sync bus name')
+            expect(readFileSync(path('dbus.log'), 'utf8')).toBe('probe\n'.repeat(5))
+        }
     } finally {
         rmSync(dir, { recursive: true, force: true })
     }
-})
+}, 15000)

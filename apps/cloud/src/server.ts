@@ -8,9 +8,14 @@
 import {
   BelowFloorError,
   CheckpointUnavailableError,
+  UnsupportedEraseFold,
   SharedTabletBaseUnavailable,
   SharedTabletInkConflict,
   CloudStore,
+  NativeBranchConflict,
+  saveReceiptBytes,
+  SnapshotUnavailable,
+  type SnapshotPublication,
   type StorageClass,
   type StoredFailureReport,
 } from "./store";
@@ -20,9 +25,9 @@ import {
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { encodeSnapshot, SceneEraseAuthorConflict, SnapshotImageConflict } from "@weft/sync-engine";
+import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
-import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
+import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
 import { RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict } from "@weft/rm-format";
@@ -214,17 +219,29 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
   return new Response(null, { status: 406, headers });
 }
 
+function rootTextRefusalReason(error: unknown) {
+  if (error instanceof RootTextWireConflict) return "unsupported-native-text-value";
+  if (error instanceof RootTextIdentityConflict) return "unresolved-text-identity";
+  if (error instanceof RootTextAuthorConflict) return "unresolved-text-author";
+}
+
 export function startCloud(
   opts: {
-    port?: number; db?: string; staticDir?: string;
+    port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
     /** Constructor-only public key for a signed synthetic Clerk session. */
     testClerkJwtKey?: string;
+    experimentalNativeBranch?: boolean;
+    nativeTextConvergence?: boolean;
   } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
-  // Restore requires taking the relay offline. A replacement process (even
-  // an ordinary restart) cannot authorize replay under the retired authority.
-  const snapshotAuthority = crypto.randomUUID();
+  const experimentalNativeBranch = opts.experimentalNativeBranch ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_BRANCH === "1");
+  const nativeTextConvergence = opts.nativeTextConvergence ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_TEXT_CONVERGENCE === "1");
+  // Keep the same live relay authority as specialized placements. A restored
+  // database can reuse an old snapshot number, but never this process nonce.
+  const snapshotAuthority = opts.guardedSaveEpoch || crypto.randomUUID();
+  const guardedSaves = opts.guardedSaveEpoch === undefined
+    ? process.env.WEFT_ENABLE_GUARDED_SAVES === "1" : !!opts.guardedSaveEpoch;
   // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
   // never both, else the self-host branch silently shadows Clerk.
   if (process.env.WEFT_PASSWORD && process.env.CLERK_SECRET_KEY) {
@@ -242,7 +259,7 @@ export function startCloud(
   const accountExports = new Map<string, { userId: string; expires: number }>();
   const exportHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
   const dbPath = opts.db ?? ":memory:";
-  const store = new CloudStore(dbPath);
+  const store = new CloudStore(dbPath, { nativeTextConvergence });
   store.guardDeletionLedgerStartup(dbPath, process.env);
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
   // so a leaked token can't live forever.
@@ -352,14 +369,17 @@ export function startCloud(
       headers: { "content-type": "application/json", ...CORS, ...headers },
     });
 
+  const refusedAuthority = () => json({ error: "relay save generation changed", reason: "save-epoch" }, 409);
+  const isAuthority = (id: string | null): id is string => !!id && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
+
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-publication-status, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-publication-status, x-op-batch-id, x-snapshot-publication-id, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -538,24 +558,23 @@ export function startCloud(
   ): Response | null =>
     uploadGuard(uid, doc) ??
     (overQuota(uid, cls, incoming) ? quotaError(uid, cls) : null);
-  const checkCreatedUsage = (user: string) => (before: number, after: number) => {
-    const limit = quotaFor(user, "created");
-    if (limit > 0 && after > before && after > limit) throw quotaError(user, "created", before);
-  };
-  /** Check the retained result, including server-generated checkpoints and
-   * lineage, before committing it or announcing a change. */
-  const publishWithinCreatedQuota = <T>(user: string, doc: string, page: string, write: () => T): T | Response => {
-    try {
-      return store.publishPage(user, doc, page, () => {
-        const result = write();
-        if (result instanceof Response) throw result;
-        return result;
-      }, checkCreatedUsage(user));
-    } catch (error) {
+  const respondToAdmission = <T>(write: () => T): T | Response => {
+    try { return write(); }
+    catch (error) {
       if (error instanceof Response) return error;
       throw error;
     }
   };
+  const checkRetainedCheckpointQuota = (user: string) => (before: number, after: number) => {
+    const limit = quotaFor(user, "created");
+    if (limit > 0 && after > before && after > limit) throw quotaError(user, "created", before);
+  };
+  const withCheckpointMetadataQuota = <T>(user: string, doc: string, page: string, write: () => T): T | Response =>
+    respondToAdmission(() => store.publishWithCheckpointMetadataQuota(user, doc, page, () => {
+      const result = write();
+      if (nativeTextConvergence && result instanceof Response) throw result;
+      return result;
+    }, checkRetainedCheckpointQuota(user)));
   const overHeader = (req: Request, cap: number) =>
     Number(req.headers.get("content-length") ?? 0) > cap;
 
@@ -644,7 +663,8 @@ export function startCloud(
           model: "cloud",
           authMode,
           accountExport,
-        });
+          ...(guardedSaves ? { guardedSaveEpoch: snapshotAuthority } : {}),
+        }, 200, { "cache-control": "no-store" });
       }
 
 
@@ -808,6 +828,13 @@ export function startCloud(
           activeExports.delete(grant.userId);
           return json({ error: "export unavailable; please retry" }, 503, exportHeaders);
         }
+      }
+
+      const pageMatch =
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay|native-branch)$/.exec(path);
+      // Disabled staged imports must not touch tablet authentication timestamps.
+      if (pageMatch?.[3] === "native-branch" && !experimentalNativeBranch) {
+        return json({ error: "native-branch-disabled" }, 403);
       }
 
       let auth = await authenticate(req, store, opts.testClerkJwtKey);
@@ -1024,6 +1051,18 @@ export function startCloud(
         return json({ ok: revoked !== null }, revoked !== null ? 200 : 404);
       }
 
+      // Read-only account-level hint for an empty library. Neither a minted
+      // credential nor recent requests prove that any files have uploaded.
+      if (path === "/api/tablet-setup" && req.method === "GET") {
+        if (auth.via === "apikey" || auth.via === "device") {
+          return json({ error: "tablet setup requires sign-in" }, 403);
+        }
+        const state = store.tabletSetupState(user);
+        const active = state === "contacted" && [...(syncHeartbeats.get(user)?.values() ?? [])]
+          .some((last) => Date.now() - last < 60_000);
+        return json({ state, active }, 200, { "cache-control": "no-store" });
+      }
+
       // Paired devices (tablet pairing tokens): list + revoke. Like key
       // management, this requires a session — a device/api-key caller
       // cannot enumerate or revoke devices (containment). Lets a user
@@ -1178,6 +1217,45 @@ export function startCloud(
         }
         emit(user, { type: "doc.list.changed" });
         return json({ ok: true });
+      }
+
+      if (path === "/api/recovery/duplicate" && req.method === "POST") {
+        if (auth.via !== "apikey") return json({ error: "Duplicate recovery requires an account API key" }, 403);
+        const body = await readJson(req, 1024);
+        if ("error" in body) return body.error;
+        let data: ReturnType<typeof parseDuplicateRecovery>;
+        try {
+          data = parseDuplicateRecovery(JSON.parse(body.text));
+        } catch (error) {
+          return json({ error: error instanceof Error ? error.message : "Invalid duplicate recovery request" }, 400);
+        }
+        let result: ReturnType<typeof store.recoverDuplicate>;
+        try {
+          result = store.recoverDuplicate(user, data, stage => {
+            if (stage === "before") {
+              const guard = uploadGuard(user, data.target);
+              if (guard) throw guard;
+              return;
+            }
+            const limit = quotaFor(user, "created");
+            if (limit > 0 && store.usageBytes(user, "created") > limit) throw quotaError(user, "created");
+            const capacity = atCapacity(user);
+            if (capacity) throw capacity;
+          });
+        } catch (error) {
+          if (error instanceof Response) return error;
+          throw error;
+        }
+        if ("error" in result) return json(result, 409);
+        if (result.status === "applied") {
+          for (const { targetPage } of result.pages) {
+            emit(user, {
+              type: "page.changed", doc: data.target, page: targetPage,
+              revision: store.deviceRevision(user, data.target, targetPage), origin: "client", originClientId: null,
+            });
+          }
+        }
+        return json(result, result.status === "applied" && result.pages.length > 0 ? 201 : 200);
       }
 
       if (path === "/api/recovery/notebook" && req.method === "POST") {
@@ -1491,12 +1569,14 @@ export function startCloud(
       }
 
       // Per-doc storage breakdown (#55): which documents the bytes belong
-      // to (blob/ops/snapshots/source) — the "why is my storage full"
-      // answer, and (via sourceBytes) the residency signal for the settings
-      // tree's "tablet only" chip.
+      // to (blob/ops/snapshots/source) and which sources have backing files
+      // now. Neither reports whether a tablet has finished syncing.
       if (path === "/api/usage/breakdown" && req.method === "GET") {
         return json({
           docs: store.usageByDoc(user),
+          ...(url.searchParams.get("include") === "source-availability"
+            ? { availableSources: store.availableSources(user) }
+            : {}),
           created: {
             bytes: store.usageBytes(user, "created"),
             limit: quotaFor(user, "created"),
@@ -1570,7 +1650,7 @@ export function startCloud(
           string,
           string,
         ];
-        return json({ files: store.listAssets(user, doc, page) });
+        return json(store.assetCatalogue(user, doc, page));
       }
 
       // New browsers never upload to the legacy writable route. An old
@@ -1601,6 +1681,32 @@ export function startCloud(
           emit(user, { type: "page.asset.changed", doc, page, file });
         }
         return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+      }
+
+      const conditionalAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)\/replace$/.exec(path);
+      if (conditionalAsset && req.method === "PUT") {
+        const { doc, page } = pageParams(conditionalAsset);
+        const file = conditionalAsset[3]!;
+        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+          return json({ error: "bad asset filename" }, 400);
+        }
+        if (auth.via !== "device") return json({ error: "Device session required" }, 403);
+        const ifMatch = req.headers.get("if-match");
+        const ifNoneMatch = req.headers.get("if-none-match");
+        const predecessor = ifMatch === null ? undefined : /^"([a-f0-9]{64})"$/.exec(ifMatch)?.[1];
+        if (!(predecessor && ifNoneMatch === null) && !(ifMatch === null && ifNoneMatch === "*")) {
+          return json({ error: "invalid asset predecessor condition" }, 400);
+        }
+        const denied = excludedUpload(user, doc);
+        if (denied) return denied;
+        const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
+        if ("error" in body) return body.error;
+        const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, predecessor ?? null,
+          growth => storageGuard(user, growth, doc));
+        if (saved.kind === "blocked") return saved.response;
+        if (saved.kind === "stale") return json({ error: "asset predecessor changed", reason: "asset-predecessor" }, 412);
+        if (saved.changed) emit(user, { type: "page.asset.changed", doc, page, file });
+        return json({ ok: true }, 200, { etag: quoteEtag(saved.digest) });
       }
 
       const assetMatch =
@@ -1820,46 +1926,76 @@ export function startCloud(
         return json({ ok: true });
       }
 
-      const opsMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/ops$/.exec(
+      const opsMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(ops|ops-batch)$/.exec(
         path,
       );
       if (opsMatch) {
         const { doc, page } = pageParams(opsMatch);
+        const endpoint = opsMatch[3];
         if (req.method === "POST") {
-          const body = await readJson(req, MAX_RM, touchDevice);
-          if ("error" in body) return body.error;
-          const parsed = JSON.parse(body.text) as {
-            ops?: unknown;
-            author?: unknown;
-          };
-          if (!Array.isArray(parsed.ops))
-            return json({ error: "ops must be an array" }, 400);
-          if (parsed.ops.length > MAX_OPS_PER_POST)
-            return json(
-              {
-                error: `too many ops in one batch (max ${MAX_OPS_PER_POST})`,
-              },
-              400,
-            );
-          const ops: Uint8Array[] = [];
-          for (const b of parsed.ops) {
-            if (typeof b !== "string")
-              return json({ error: "op must be base64" }, 400);
-            ops.push(new Uint8Array(Buffer.from(b, "base64")));
+          const id = req.headers.get("x-op-batch-id");
+          const guarded = endpoint === "ops-batch";
+          const authority = guarded ? req.headers.get("x-weft-save-epoch") : null;
+          if (guarded && !guardedSaves) return json({ error: "guarded saves unavailable" }, 404);
+          if (guarded && !isAuthority(authority)) return refusedAuthority();
+          if (guarded && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id ?? "")) {
+            return json({ error: "invalid op batch ID" }, 400);
           }
-          const author =
-            typeof parsed.author === "string" ? parsed.author : null;
-          const range = publishWithinCreatedQuota(user, doc, page, () => {
+          const body = await readBytes(req, MAX_RM, touchDevice);
+          if ("error" in body) return body.error;
+          type OpBody = { ops?: unknown; author?: unknown };
+          let parsed: (OpBody & { baseSeq?: unknown; batch?: OpBody }) | null = null;
+          let invalidJson = false;
+          try {
+            parsed = JSON.parse(new TextDecoder().decode(body.bytes));
+          } catch {
+            invalidJson = true;
+          }
+          const baseSeq = guarded ? parsed?.baseSeq : undefined;
+          const validBase = typeof baseSeq === "number" && Number.isSafeInteger(baseSeq) && baseSeq >= 0;
+          const append = () => {
+            if (invalidJson) return json({ error: "invalid json" }, 400);
+            if (guarded && !validBase) return json({ error: "invalid op batch base" }, 400);
+            const payload = guarded ? parsed?.batch : parsed;
+            if (guarded && (!payload || (payload.author !== null && typeof payload.author !== "string"))) {
+              return json({ error: "invalid op batch author" }, 400);
+            }
+            if (!Array.isArray(payload!.ops))
+              return json({ error: "ops must be an array" }, 400);
+            if (guarded && payload!.ops.length === 0)
+              return json({ error: "empty op batch" }, 400);
+            if (payload!.ops.length > MAX_OPS_PER_POST)
+              return json(
+                {
+                  error: `too many ops in one batch (max ${MAX_OPS_PER_POST})`,
+                },
+                400,
+              );
+            const ops: Uint8Array[] = [];
+            for (const b of payload!.ops) {
+              if (typeof b !== "string")
+                return json({ error: "op must be base64" }, 400);
+              const bytes = Buffer.from(b, "base64");
+              if (guarded && (bytes.length === 0 || bytes.toString("base64") !== b))
+                return json({ error: "invalid base64 op" }, 400);
+              ops.push(new Uint8Array(bytes));
+            }
+            const author = typeof payload!.author === "string" ? payload!.author : null;
+            const receiptStorage = guarded ? saveReceiptBytes(user, doc, page) : 0;
             store.seedSnapshotFromBlob(user, doc, page);
             {
               const g = storageGuard(
                 user,
-                ops.reduce((n, o) => n + o.length, 0),
+                ops.reduce((n, o) => n + o.length, receiptStorage),
                 doc,
               );
               if (g) return g;
             }
-            const range = store.appendOps(user, doc, page, ops, author);
+            // The experimental ordinary path checks the whole publication below.
+            const range = store.appendBrowserOps(user, doc, page, ops, author, () => {
+              const guard = storageGuard(user, receiptStorage, doc);
+              if (guard) throw guard;
+            }, guarded || !nativeTextConvergence);
             if (ops.length > 0) {
               // record a change row so the codec-dumb daemon pulls these
               // ops down to the tablet (it GETs /rm = reconstructed).
@@ -1867,17 +2003,43 @@ export function startCloud(
               store.recordOpChange(user, doc, page, "web");
             }
             return range;
-          });
-          if (range instanceof Response) return range;
+          };
+          let range;
+          const receiptHeaders = guarded ? { "x-op-batch-id": id!, "x-weft-snapshot-authority": snapshotAuthority } : {};
+          if (guarded) {
+            try {
+              const result = store.publishOpsOnce(user, doc, page, `${authority}:${id!.toLowerCase()}`, body.bytes, () => {
+                const outcome = append();
+                // Roll back a lazy base seed if its append fails the quota check.
+                if (outcome instanceof Response) throw outcome;
+                return outcome;
+              }, validBase ? baseSeq : undefined, authority === snapshotAuthority);
+              if (result.kind === "wrong-epoch") return refusedAuthority();
+              if (result.kind === "stale") return json({
+                error: "snapshot base advanced", reason: "snapshot-base", currentSeq: result.currentSeq,
+              }, 409, receiptHeaders);
+              if (result.kind === "reused") return json({ error: "op batch ID already used", reason: "batch-id-reused" }, 409);
+              if (result.duplicate) return json(result.range, 200, receiptHeaders);
+              range = result.range;
+            } catch (error) {
+              if (error instanceof Response) return error;
+              throw error;
+            }
+          } else {
+            const result = nativeTextConvergence ? withCheckpointMetadataQuota(user, doc, page, append)
+              : respondToAdmission(() => store.publishPage(user, doc, page, append));
+            if (result instanceof Response) return result;
+            range = result;
+          }
           emit(user, {
             type: "ops.appended",
             doc,
             page,
             lastSeq: range.lastSeq,
           });
-          return json(range);
+          return json(range, 200, receiptHeaders);
         }
-        if (req.method === "GET") {
+        if (endpoint === "ops" && req.method === "GET") {
           store.seedSnapshotFromBlob(user, doc, page);
           const since = Number(url.searchParams.get("since") ?? 0);
           // Truncation-gap signal (#52): a cursor below the page's floor (the
@@ -1886,6 +2048,7 @@ export function startCloud(
           // silently diverge. 410 tells it to re-bootstrap from the latest
           // snapshot instead. Keep-all pages have floor 0 and never hit this.
           const range = store.readOpPage(user, doc, page, since);
+          const headers = { "x-weft-snapshot-authority": snapshotAuthority };
           if (range.truncated) {
             return json(
               {
@@ -1894,6 +2057,7 @@ export function startCloud(
                 floorSeq: range.floor,
               },
               410,
+              headers,
             );
           }
           return json({
@@ -1906,65 +2070,113 @@ export function startCloud(
             head: range.head,
             snapshotSeq: range.snapshotSeq,
             floor: range.floor,
-          });
+          }, 200, headers);
         }
       }
 
       // Snapshot channel (#45): whole-page compacted .rm at a version.
       const snapMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-once)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-batch|snapshot-once)$/.exec(path);
       if (snapMatch) {
         const { doc, page } = pageParams(snapMatch);
-        const guarded = snapMatch[3] === "snapshot-once";
-        if (req.method === "PUT") {
+        const endpoint = snapMatch[3];
+        const isBatch = endpoint === "snapshot-batch";
+        const isPlacement = endpoint === "snapshot-once";
+        if (isPlacement) {
+          if (req.method !== "PUT") return json({ error: "not found" }, 404);
           const publication = req.headers.get("x-weft-publication-id");
           const expectedAuthority = req.headers.get("x-weft-snapshot-authority");
           const predecessor = req.headers.get("x-weft-publication-base");
           const assetHash = req.headers.get("x-weft-publication-asset-sha256");
           const base = Number(predecessor);
-          if (guarded) {
-            if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
-            const excluded = excludedUpload(user, doc);
-            if (excluded) return excluded;
-            if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !expectedAuthority || !/^[a-f0-9-]{36}$/.test(expectedAuthority) ||
-                !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
-                !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
-              return json({ error: "Invalid snapshot publication identity" }, 400);
-            }
-          } else if (publication !== null || expectedAuthority !== null || predecessor !== null || assetHash !== null) {
-            return json({ error: "Use the exact-publication route" }, 400);
+          if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403);
+          const excluded = excludedUpload(user, doc);
+          if (excluded) return excluded;
+          if (!publication || !/^[a-f0-9-]{36}$/.test(publication) || !expectedAuthority || !/^[a-f0-9-]{36}$/.test(expectedAuthority) ||
+              !predecessor || !/^\d+$/.test(predecessor) || !Number.isSafeInteger(base) ||
+              !assetHash || !/^[a-f0-9]{64}$/.test(assetHash)) {
+            return json({ error: "Invalid snapshot publication identity" }, 400);
           }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
-          if (guarded) {
-            const saved = publishWithinCreatedQuota(user, doc, page, () =>
-              store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
-                expectedAuthority === snapshotAuthority,
-                () => storageGuard(user, body.bytes.length)));
-            if (saved instanceof Response || "rejected" in saved) {
-              // Admission can fail only after exact receipt and predecessor
-              // checks. A refusal of the merged size rolls back publication.
-              const rejected = saved instanceof Response ? saved : saved.rejected;
-              rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
-              return rejected;
-            }
-            if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
-            if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
-            return json({ seq: saved.seq, merged: saved.merged, authority: snapshotAuthority });
+          const saved = withCheckpointMetadataQuota(user, doc, page, () =>
+            store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+              expectedAuthority === snapshotAuthority, () => storageGuard(user, body.bytes.length)));
+          if (saved instanceof Response || "rejected" in saved) {
+            // This gate is only reachable after exact receipt lookup and
+            // the same-authority, unpruned predecessor checks.
+            const rejected = saved instanceof Response ? saved : saved.rejected;
+            rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
+            return rejected;
           }
-          { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
-          // merge-published: concurrent tablet edits (text/anchors) that this
-          // client has not seen union in instead of being clobbered
-          const saved = publishWithinCreatedQuota(user, doc, page, () => {
-            const result = store.putSnapshotMerged(
-              user, doc, page, body.bytes, req.headers.get("x-base-revision") ?? "",
-            );
-            store.recordOpChange(user, doc, page, "web");
-            return result;
-          });
-          if (saved instanceof Response) return saved;
-          const { seq, merged } = saved;
-          emit(user, {
+          if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
+          if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
+          return json({ seq: saved.seq, merged: saved.merged, authority: snapshotAuthority });
+        }
+          if (["x-weft-publication-id", "x-weft-snapshot-authority", "x-weft-publication-base", "x-weft-publication-asset-sha256"]
+            .some(header => req.headers.has(header))) return json({ error: "Use the exact-publication route" }, 400);
+        if (req.method === "POST" || (!isBatch && req.method === "PUT")) {
+          const publicationId = req.headers.get("x-snapshot-publication-id");
+          const base = req.headers.get("x-snapshot-base-seq");
+          let publication: SnapshotPublication | null = null;
+          // Older relays reject POST without writing, rather than silently
+          // accepting a guarded request as an ordinary snapshot replacement.
+          if (req.method === "POST") {
+            if (!guardedSaves) return json({ error: "guarded saves unavailable" }, 404);
+            const authority = req.headers.get("x-weft-save-epoch");
+            if (!isAuthority(authority)) return refusedAuthority();
+            const baseSeq = Number(base);
+            if (
+              publicationId === null ||
+              !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(publicationId) ||
+              base === null ||
+              !/^\d+$/.test(base) ||
+              !Number.isSafeInteger(baseSeq)
+            ) {
+              return json({ error: "invalid snapshot publication headers" }, 400);
+            }
+            publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq, mayPublish: authority === snapshotAuthority };
+          }
+          if (isBatch && req.headers.get("content-type") !== SNAPSHOT_BATCH_CONTENT_TYPE) {
+            return json({ error: "unsupported snapshot batch format" }, 415);
+          }
+          const body = await readBytes(req, isBatch ? 2 * MAX_RM : MAX_RM, touchDevice);
+          if ("error" in body) return body.error;
+          let batch: ReturnType<typeof decodeSnapshotBatch> | undefined;
+          if (isBatch) {
+            try {
+              batch = decodeSnapshotBatch(body.bytes);
+            } catch {
+              return json({ error: "invalid snapshot batch" }, 400);
+            }
+            if (
+              batch.snapshot.length > MAX_RM ||
+              batch.deltas.length > MAX_OPS_PER_POST ||
+              body.bytes.length - batch.snapshot.length > MAX_RM
+            ) return json({ error: "snapshot batch too large" }, 413);
+          }
+          const result = respondToAdmission(() => store.publishSnapshot(
+            user, doc, page, body.bytes, publication,
+            () => storageGuard(user, body.bytes.length + (publication ? saveReceiptBytes(user, doc, page) : 0), doc),
+            batch, req.method === "PUT" ? req.headers.get("x-base-revision") ?? "" : "",
+            checkRetainedCheckpointQuota(user),
+          ));
+          const receiptHeaders = publication ? {
+            "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
+          } : {};
+          if (result instanceof Response) return result;
+          if (result.kind === "blocked") return result.response;
+          if (result.kind === "wrong-epoch") return refusedAuthority();
+          if (result.kind === "reused") {
+            return json({ error: "snapshot publication ID already used", reason: "publication-id-reused" }, 409);
+          }
+          if (result.kind === "stale") {
+            return json({
+              error: "snapshot base advanced", reason: "snapshot-base", currentSeq: result.currentSeq,
+            }, 409, receiptHeaders);
+          }
+          const { seq, merged, duplicate } = result;
+          if (!duplicate) emit(user, {
             type: "page.changed",
             doc,
             page,
@@ -1972,11 +2184,23 @@ export function startCloud(
             origin: "client",
             originClientId: req.headers.get("x-client-id"),
           });
-          // When the relay kept a concurrent edit, the publisher must adopt
-          // the result even if that edit removed ink from its snapshot.
-          return json({ seq, merged });
+          // A publisher must adopt the merged result even when the relay removed ink.
+          return json({ seq, merged }, 200, receiptHeaders);
         }
-        if (req.method === "GET" && !guarded) {
+        if (!isBatch && req.method === "GET") {
+          const textAliasSeq = url.searchParams.get("guarded-text-aliases");
+          if (nativeTextConvergence && guardedSaves && textAliasSeq !== null) {
+            const seq = Number(textAliasSeq);
+            if (!/^\d+$/.test(textAliasSeq) || !Number.isSafeInteger(seq) || seq <= 0) {
+              return json({ error: "Invalid text checkpoint" }, 400);
+            }
+            const aliases = store.guardedTextAliases(user, doc, page, seq);
+            if (!aliases) return json({ error: "Text checkpoint is no longer retained" }, 404);
+            return json({ seq, aliases }, 200, {
+              "cache-control": "private, no-store", "x-weft-snapshot-authority": snapshotAuthority,
+              "x-weft-guarded-save": "1",
+            });
+          }
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
           // a legacy blob page must receive its content, not a 404-empty page.
           store.seedSnapshotFromBlob(user, doc, page);
@@ -1984,7 +2208,9 @@ export function startCloud(
           // 204, not 404: "no snapshot yet" is the NORMAL bootstrap answer
           // for ops-only and empty pages — a 404 makes the browser log a
           // console error on every page open (owner-reported noise)
-          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding", "x-weft-snapshot-authority": snapshotAuthority };
+          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding",
+            "x-weft-snapshot-authority": snapshotAuthority,
+            ...(guardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
           if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes
@@ -2094,10 +2320,9 @@ export function startCloud(
         );
       }
 
-      // Clear one page's edit history (#56): raises the truncation floor to
-      // just below the head and drops the unreachable ops + snapshots. Live
-      // bytes are untouched; storage frees immediately; lagging clients
-      // re-bootstrap via the #52 410/OpsTruncated path. Irreversible.
+      // Clear older history below the page's truncation floor. Live bytes
+      // are untouched; lagging clients re-bootstrap via 410. The response
+      // reports what was removed and whether older checkpoints remain.
       const clearMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/clear-history$/.exec(path);
       if (clearMatch && req.method === "POST") {
@@ -2117,7 +2342,7 @@ export function startCloud(
           toSeq?: unknown;
           toSnapshot?: unknown;
         };
-        const result = publishWithinCreatedQuota(user, doc, page, () => {
+        const result = withCheckpointMetadataQuota(user, doc, page, () => {
           store.seedSnapshotFromBlob(user, doc, page);
           // Restore to a stored CHECKPOINT by its snapshot seq. Op seqs cannot
           // address tablet-authored history (every daemon push folds a snapshot
@@ -2194,13 +2419,12 @@ export function startCloud(
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
       }
 
-      const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay)$/.exec(path);
       if (pageMatch?.[3]) {
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
-        if (kind === "rm") {
-          if (req.method === "GET") {
+        const uploadBranch = kind === "native-branch";
+        if (kind === "rm" || uploadBranch) {
+          if (req.method === "GET" && !uploadBranch) {
             if (req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
               const recovery = store.readRecoveryPage(user, doc, page,
                 req.headers.get("x-weft-native-sha256"), req.headers.get("if-none-match"));
@@ -2255,8 +2479,24 @@ export function startCloud(
           if (req.method === "PUT") {
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
+            const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
+            let proof: { head: string; baseSha256: string; deviceDigest: string } | undefined;
+            if (uploadBranch) {
+              if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
+              const head = /^"(ops:\d+\+\d+)"$/.exec(req.headers.get("if-match") ?? "")?.[1];
+              const baseSha256 = req.headers.get("x-weft-native-base-sha256") ?? "";
+              if (!head || !/^[0-9a-f]{64}$/.test(baseSha256) ||
+                  !/^(ops:\d+\+\d+|[0-9a-f]{64})$/.test(base)) {
+                return json({ error: "Invalid native branch proof" }, 400);
+              }
+              proof = { head, baseSha256, deviceDigest: new Bun.CryptoHasher("sha256").update(branchToken).digest("hex") };
+            }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
+            // A staged upload can spend time reading its body after authentication.
+            if (branchToken && store.userForDeviceToken(branchToken) !== user) {
+              return json({ error: "unauthorized" }, 401);
+            }
             const sharedTablet = auth.via === "device" &&
               (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
             // First upload (nothing to merge) is still a blob. The first
@@ -2265,19 +2505,27 @@ export function startCloud(
             // they were.
             if (store.isOpModePage(user, doc, page) ||
                 (sharedTablet && store.hasLegacyPage(user, doc, page))) {
-              const guard = uploadGuard(user, doc);
+              const guard = proof ? excludedUpload(user, doc) : uploadGuard(user, doc);
               if (guard) return guard;
               let result;
               try {
-                result = store.applyDevicePut(user, doc, page, body.bytes, base, client, checkCreatedUsage(user), sharedTablet);
+                const checkStorage = checkRetainedCheckpointQuota(user);
+                result = proof
+                  ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, () => {
+                      const capacity = atCapacity(user);
+                      if (capacity) throw capacity;
+                    }, checkStorage)
+                  : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
-                if (error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
+                const textRefusal = nativeTextConvergence ? rootTextRefusalReason(error) : undefined;
+                if (textRefusal || error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
                   // Older daemons treat 409 as permission to fetch a different
                   // page. A 422 keeps the tablet edit; the current revision
                   // binds a new daemon's deferred pull to this exact relay head.
                   const currentRevision = store.isOpModePage(user, doc, page)
                     ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
+                  if (textRefusal) return json({ error: textRefusal, reason: textRefusal, currentRevision }, 422);
                   const missing = error instanceof SharedTabletBaseUnavailable;
                   return json({
                     error: missing ? "Shared tablet edit needs its original revision"
@@ -2307,8 +2555,12 @@ export function startCloud(
               // merged: the stored state holds content the tablet's bytes
               // lack (server-side union of concurrent web edits) — the
               // daemon pulls right back so the tablet converges now.
+              if ("branchSha256" in result) {
+                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256 });
+              }
               return json({ revision: result.revision, merged: result.merged });
             }
+            if (uploadBranch) return json({ error: "native-base-unproven" }, 422);
             const guard = storageGuard(user, body.bytes.length, doc);
             if (guard) return guard;
             const result = store.putPage(
@@ -2369,25 +2621,29 @@ export function startCloud(
     // request lands here — report to GlitchTip (telemetry.ts) and answer a
     // clean 500 instead of Bun's default HTML error page.
     error(err) {
+      if (err instanceof SnapshotUnavailable) {
+        return json({ error: "Current page checkpoint is unavailable" }, 503);
+      }
       if (err instanceof CheckpointUnavailableError) {
         console.error("weft-cloud: checkpoint unavailable", err.cause);
         return json({ error: "required checkpoint is unavailable; try again after it is restored" }, 503);
       }
-      if (err instanceof RootTextWireConflict) {
-        return json({ error: "unsupported-native-text-value" }, 422);
+      if (err instanceof UnsupportedEraseFold) {
+        return json({ error: "unresolved-checkpoint-fold" }, 422);
       }
-      if (err instanceof RootTextIdentityConflict) {
-        return json({ error: "unresolved-text-identity" }, 422);
+      if (err instanceof NativeBranchConflict) {
+        return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);
       }
-      if (err instanceof RootTextAuthorConflict) {
-        // A legacy tablet treats 409 as permission to fetch a different page.
-        return json({ error: "unresolved-text-author" }, 422);
-      }
+      const textRefusal = rootTextRefusalReason(err);
+      if (textRefusal) return json({ error: textRefusal }, 422);
       if (err instanceof SnapshotImageConflict) {
         return json({ error: "unresolved-image-merge" }, 422);
       }
       if (err instanceof SceneEraseAuthorConflict) {
         return json({ error: "unresolved-scene-erase-author" }, 422);
+      }
+      if (err instanceof InkIdentityConflict) {
+        return json({ error: "ambiguous-tablet-ink" }, 422);
       }
       if (err instanceof Error && "code" in err &&
           (err.code === "ENOSPC" || err.code === "EDQUOT" || err.code === "SQLITE_FULL")) {

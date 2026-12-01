@@ -35,7 +35,7 @@ test('startup replaces old size-only triggers and charges UTF-8 lineage through 
     const path = join(dir, 'store.sqlite')
     const meter = new Database(path)
     try {
-        const old = new CloudStore(path)
+        const old = new CloudStore(path, { nativeTextConvergence: true })
         // Simulate a database written by the pre-fix draft.
         for (const event of ['ai', 'ad', 'au']) meter.run(`DROP TRIGGER page_snapshots_usage_${event}`)
         ensureUsageTriggers(meter, 'page_snapshots', 'created', 'OLD.size', 'NEW.size')
@@ -51,7 +51,7 @@ test('startup replaces old size-only triggers and charges UTF-8 lineage through 
         const source = new Uint8Array([1, 2, 3])
         old.putFile(user, doc, source, 'application/pdf')
 
-        const repaired = new CloudStore(path)
+        const repaired = new CloudStore(path, { nativeTextConvergence: true })
         const expectUsage = (bytes: number) => {
             expect(repaired.usageBytes(user, 'created')).toBe(bytes)
             expect(repaired.usageBytes(user, 'sources')).toBe(source.length)
@@ -88,10 +88,10 @@ for (const publisher of ['browser', 'tablet'] as const) {
         const oldDevUser = process.env.CLOUD_DEV_USER
         process.env.CLOUD_DEV_USER = '1'
         const dir = mkdtempSync(join(tmpdir(), 'weft-lineage-admission-'))
-        const server = startCloud({ port: 0, db: join(dir, 'store.sqlite') })
+        const server = startCloud({ port: 0, nativeTextConvergence: true, db: join(dir, 'store.sqlite') })
         try {
             const store = server.store
-            const preview = new CloudStore()
+            const preview = new CloudStore(undefined, { nativeTextConvergence: true })
             const predicted = textFork(preview)
             if (publisher === 'tablet') {
                 preview.applyDevicePut(user, doc, page, predicted.second.serialize(), predicted.base.revision)
@@ -159,7 +159,7 @@ for (const publisher of ['browser', 'tablet'] as const) {
 test('a guarded receipt and automatic compaction both check the retained lineage before commit', async () => {
     const oldDevUser = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
-    const server = startCloud({ port: 0 })
+    const server = startCloud({ port: 0, nativeTextConvergence: true })
     try {
         const store = server.store
         const { base, second } = textFork(store)

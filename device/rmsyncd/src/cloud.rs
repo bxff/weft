@@ -168,6 +168,8 @@ struct CloudState {
     /// recovery certificate; re-scan on startup if any files went missing.
     #[serde(skip)]
     live_asset_revisions: HashMap<String, String>,
+    #[serde(skip)]
+    live_assets_pending: bool,
     /// Durable recovery/asset generations observed this run; populated lazily.
     #[serde(skip)]
     protected: HashMap<String, (String, String)>,
@@ -193,6 +195,13 @@ struct CloudState {
     /// and the cloud stayed missing the image until the ink was re-edited.
     #[serde(default)]
     assets: HashMap<String, u64>,
+    /// Hashes for bytes this daemon confirmed upstream or installed locally.
+    /// Kept beside the old mtime map so older daemons can still read the state.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    asset_digests: HashMap<String, String>,
+    /// Verified local file generations. Recheck against the digest on startup.
+    #[serde(skip)]
+    asset_file_stamps: HashMap<String, AssetFileStamp>,
     /// doc -> mtime (ms) of the last source file (PDF) we pushed (dedup)
     #[serde(default)]
     files: HashMap<String, u64>,
@@ -219,6 +228,9 @@ struct CloudState {
 enum PageMergeRefusalReason {
     MissingTabletBase,
     AmbiguousTabletInk,
+    UnresolvedTextAuthor,
+    UnresolvedTextIdentity,
+    UnsupportedNativeTextValue,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -263,6 +275,10 @@ fn should_skip_push(base: &str, last_pushed: Option<&str>, local_rev: &str) -> b
 
 fn mtime_ms(path: &std::path::Path) -> Option<u64> {
     crate::store::modified_since_epoch(path).map(|d| d.as_millis() as u64)
+}
+
+fn mtime_value_ms(value: std::time::SystemTime) -> Option<u64> {
+    value.duration_since(std::time::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_millis() as u64)
 }
 
 pub fn load_config(path: &PathBuf) -> Option<CloudConfig> {
@@ -482,9 +498,8 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                                 0
                             };
                         }
-                    } else if cloud.recovery_after.is_some() {
-                        // Continue bounded recovery backfill only after the
-                        // ordinary sync work for this tick has completed.
+                    } else if cloud.live_assets_pending || cloud.recovery_after.is_some() {
+                        // Retry interrupted asset reads after ordinary sync.
                         reconcile_current_pulls(&state, &client, &config, &mut cloud, &mut sweep_etag).await;
                     }
                     save(&state_path, &cloud);
@@ -700,6 +715,164 @@ impl PageUploadAck {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeBranchManifest {
+    doc: String,
+    page: String,
+    head: String,
+    base_revision: String,
+    base_sha256: String,
+    branch_sha256: String,
+    base_file: PathBuf,
+    branch_file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeBranchAck {
+    #[serde(flatten)]
+    page: PageUploadAck,
+    branch_sha256: String,
+}
+
+/// Publish a sealed pair of .rm files from a separate native view. The caller
+/// owns the capture and keeps it on disk through an ambiguous or stale send.
+/// This command does not open the live library or claim any D-Bus names.
+pub async fn publish_native_branch(
+    manifest_path: &std::path::Path,
+    config_path: &PathBuf,
+    native_root: &std::path::Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Path};
+
+    let parent = manifest_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent)?;
+    if [
+        native_root,
+        Path::new("/home/root/.local/share/remarkable/xochitl"),
+    ]
+    .iter()
+    .any(|root| {
+        parent.starts_with(root)
+            || std::fs::canonicalize(root).is_ok_and(|root| parent.starts_with(root))
+    }) {
+        return Err("stage the native branch outside the live notebook store".into());
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&parent)?;
+    let read_staged = |name: &Path, max_bytes: u64| -> std::io::Result<Vec<u8>> {
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid staged file");
+        let mut components = name.components();
+        let Some(Component::Normal(name)) = components.next() else {
+            return Err(invalid());
+        };
+        if components.next().is_some() {
+            return Err(invalid());
+        }
+        let name = CString::new(name.as_bytes())?;
+        // Anchor the read to the already opened directory and reject symlinks.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // openat returned a new file descriptor owned by this call.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let info = file.metadata()?;
+        if !info.is_file() || info.nlink() != 1 || info.len() > max_bytes {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    };
+    let manifest_name = manifest_path
+        .file_name()
+        .ok_or("invalid manifest filename")?;
+    let manifest: NativeBranchManifest =
+        serde_json::from_slice(&read_staged(Path::new(manifest_name), 8 * 1024)?)?;
+    let config = load_config(config_path).ok_or("invalid relay configuration")?;
+    let path_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    if !path_id(&manifest.doc) || !path_id(&manifest.page) {
+        return Err("invalid document or page ID".into());
+    }
+    if manifest.base_file == manifest.branch_file {
+        return Err("stage the base and incoming revision in separate files".into());
+    }
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let base = read_staged(&manifest.base_file, MAX_BYTES)?;
+    let branch = read_staged(&manifest.branch_file, MAX_BYTES)?;
+    if crate::store::sha256_hex(&base) != manifest.base_sha256
+        || crate::store::sha256_hex(&branch) != manifest.branch_sha256
+    {
+        return Err("staged file digest changed".into());
+    }
+    let url = format!(
+        "{}/api/documents/{}/pages/{}/native-branch",
+        config.url.trim_end_matches('/'),
+        manifest.doc,
+        manifest.page
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = send_paced(
+        client
+            .put(url)
+            .header("x-device-token", config.token)
+            .header("x-base-revision", manifest.base_revision)
+            .header("x-weft-native-base-sha256", manifest.base_sha256)
+            .header("if-match", format!("\"{}\"", manifest.head))
+            .header("x-client-id", CLIENT_ID)
+            .body(branch),
+    )
+    .await?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("HTTP {}", response.status()).into());
+    }
+    let ack: NativeBranchAck = bounded_json(response, 4096)
+        .await
+        .ok_or("invalid publication acknowledgment")?;
+    if ack.branch_sha256 != manifest.branch_sha256
+        || !ack.page.revision.starts_with("ops:")
+        || !ack.page.is_valid_for(&manifest.branch_sha256)
+    {
+        return Err("invalid publication acknowledgment".into());
+    }
+    Ok(serde_json::json!({
+        "revision": ack.page.revision,
+        "merged": ack.page.merged,
+        "branchSha256": ack.branch_sha256,
+    }))
+}
+
 /// Returns true when the page is fully IN SYNC ON DISK after this call —
 /// not merely "the PUT landed". A merged push whose pull-back failed used to
 /// report success through the pushed-hash proxy, advancing the change-feed
@@ -846,39 +1019,106 @@ async fn push_assets(
         if !crate::store::valid_asset_filename(name) {
             continue;
         }
-        // mtime dedup: skip an asset whose bytes we already PUT successfully.
-        // A failed PUT does NOT record the mtime, so the next reconcile RETRIES
-        // it — the independent catch-up that closes the #75b gap.
+        // Skip confirmed bytes, even when a harmless metadata change means
+        // the local file generation needs rechecking. Failed uploads retry.
         let key = format!("{doc}/{page}/{name}");
-        let mtime = mtime_ms(&entry.path());
-        if let Some(m) = mtime {
-            if cloud.assets.get(&key) == Some(&m) {
-                continue;
-            }
-        }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+        let mut path = entry.path();
+        let Ok(mut metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if metadata.is_symlink() {
+            let Some((target, target_metadata)) = linked_live_asset(&path) else {
+                continue;
+            };
+            path = target;
+            metadata = target_metadata;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        let mtime = metadata.modified().ok().and_then(mtime_value_ms);
+        let stamp = AssetFileStamp::from_metadata(&metadata);
+        let confirmed = cloud.asset_digests.get(&key).cloned();
+        let known_to_legacy = cloud.assets.contains_key(&key);
+        let same_file = stamp.as_ref().is_some_and(|stamp| cloud.asset_file_stamps.get(&key) == Some(stamp));
+        let same_legacy_mtime = confirmed.is_none()
+            && mtime.is_some_and(|mtime| cloud.assets.get(&key) == Some(&mtime));
+        if same_file || same_legacy_mtime {
+            continue;
+        }
+        let Some(bytes) = read_live_asset(&path) else {
+            continue;
+        };
+        if !std::fs::symlink_metadata(&path).is_ok_and(|current| {
+            current.is_file() && AssetFileStamp::from_metadata(&current) == stamp
+        }) {
+            continue;
+        }
+        let digest = crate::store::sha256_hex(&bytes);
+        if confirmed.as_ref() == Some(&digest) {
+            if let Some(stamp) = stamp {
+                cloud.asset_file_stamps.insert(key, stamp);
+            }
+            continue;
+        }
         let url = format!(
             "{}/api/documents/{doc}/pages/{page}/assets/{name}",
             config.url
         );
-        match send_upload(
+        let legacy_body = (confirmed.is_none() && !known_to_legacy).then(|| bytes.clone());
+        let mut request = client.put(format!("{url}/replace")).header("x-device-token", &config.token);
+        request = match &confirmed {
+            Some(predecessor) => request.header("if-match", format!("\"{predecessor}\"")),
+            None => request.header("if-none-match", "*"),
+        };
+        let accepted = match (send_upload(cloud, request.body(bytes)).await, legacy_body) {
+            (Ok(response), _) => response.status() == reqwest::StatusCode::OK
+                && asset_response_digest(&response) == Some(digest.as_str()),
+            (Err(UploadError::Rejected { status: 404, .. }), Some(bytes)) => {
+                upload_new_legacy_asset(cloud, client, config, &url, bytes, &digest).await
+            }
+            (Err(error), _) => {
+                eprintln!("cloud: asset push {name} held: {error}");
+                false
+            }
+        };
+        if accepted {
+            if let Some(m) = mtime {
+                cloud.assets.insert(key.clone(), m);
+            }
+            if let Some(stamp) = stamp {
+                cloud.asset_file_stamps.insert(key.clone(), stamp);
+            }
+            cloud.asset_digests.insert(key, digest);
+        }
+    }
+}
+
+/// Relays without the conditional route retain first-upload compatibility.
+/// A known filename always stays on the conditional route.
+async fn upload_new_legacy_asset(
+    cloud: &mut CloudState,
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    url: &str,
+    bytes: Vec<u8>,
+    digest: &str,
+) -> bool {
+    let Ok(response) = client.get(url).header("x-device-token", &config.token).send().await else {
+        return false;
+    };
+    match response.status() {
+        reqwest::StatusCode::OK => asset_response_digest(&response) == Some(digest),
+        reqwest::StatusCode::NOT_FOUND => send_upload(
             cloud,
             client
-                .put(&url)
+                .put(url)
                 .header("x-device-token", &config.token)
                 .body(bytes),
         )
         .await
-        {
-            Ok(_) => {
-                if let Some(m) = mtime {
-                    cloud.assets.insert(key, m);
-                }
-            }
-            Err(error) => eprintln!("cloud: asset push {name} failed: {error}"),
-        }
+        .is_ok(),
+        _ => false,
     }
 }
 
@@ -1228,6 +1468,7 @@ async fn reconcile_pulls(
     };
     let asset_markers = body.get("assets").and_then(|v| v.as_object());
     let mut all_ok = true;
+    let mut live_assets_pending = false;
     let mut capture = Vec::new();
     for doc in docs {
         for page in &doc.pages {
@@ -1252,6 +1493,7 @@ async fn reconcile_pulls(
                         cloud.live_asset_revisions.insert(key.clone(), marker.to_owned());
                     } else {
                         all_ok = false;
+                        live_assets_pending = true;
                     }
                 }
             }
@@ -1265,6 +1507,9 @@ async fn reconcile_pulls(
                 ));
             }
         }
+    }
+    if sync_live_assets {
+        cloud.live_assets_pending = live_assets_pending;
     }
     capture.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let start = cloud.recovery_after.as_ref().map_or(0, |after| {
@@ -1502,12 +1747,76 @@ fn source_push_order(docs: &[crate::store::DocEntry]) -> Vec<&str> {
 /// referencing a missing resource.
 const MAX_ASSET_BYTES: usize = 20 * 1024 * 1024;
 
+#[derive(PartialEq, Eq)]
+struct AssetFileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl AssetFileStamp {
+    #[cfg(unix)]
+    fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(_: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
+struct AssetVersion {
+    mtime: u64,
+    sha256: String,
+}
+
+fn linked_live_asset(path: &std::path::Path) -> Option<(PathBuf, std::fs::Metadata)> {
+    let directory = path.parent()?.canonicalize().ok()?;
+    let target = path.canonicalize().ok()?;
+    if !target.starts_with(directory) {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(&target).ok()?;
+    metadata.is_file().then_some((target, metadata))
+}
+
+fn asset_response_digest(response: &reqwest::Response) -> Option<&str> {
+    response.headers().get("etag")?.to_str().ok()?
+        .strip_prefix('"')?.strip_suffix('"').filter(|digest| recovery::is_digest(digest))
+}
+
+fn read_live_asset(path: &std::path::Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_ASSET_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .ok()?;
+    (bytes.len() <= MAX_ASSET_BYTES).then_some(bytes)
+}
+
+enum AssetRefresh<'a> {
+    MissingOnly,
+    VerifyExisting {
+        confirmed: Option<&'a str>,
+        remote: Option<&'a str>,
+    },
+}
+
 fn recovery_dir(cloud: &CloudState, doc: &str, page: &str) -> Option<PathBuf> {
     recovery::page_dir(cloud.recovery_root.as_deref()?, doc, page)
 }
 
-/// Ordinary sync installs missing assets. Recovery verifies the manifest and
-/// writes only to its sidecar, never into the live notebook.
+/// Live sync installs missing assets and replaces previously confirmed bytes.
+/// Recovery verifies the manifest and writes to its sidecar.
 async fn pull_asset(
     store: &Store,
     client: &reqwest::Client,
@@ -1516,15 +1825,21 @@ async fn pull_asset(
     page: &str,
     name: &str,
     expected: Option<&str>,
+    refresh: AssetRefresh<'_>,
     sidecar: Option<(&std::path::Path, &mut Vec<String>)>,
     budget: Option<&mut recovery::Budget>,
     deadline: Option<tokio::time::Instant>,
-) -> Option<(bool, Option<u64>)> {
+) -> Option<(bool, Option<AssetVersion>)> {
     if !crate::store::valid_asset_filename(name) {
         return None;
     }
     let local = store.xochitl_dir.join(doc).join(page).join(name);
     let mut sidecar = sidecar;
+    let mut replace_if = None;
+    let remote_digest = match refresh {
+        AssetRefresh::VerifyExisting { remote, .. } => remote,
+        AssetRefresh::MissingOnly => None,
+    };
     if let Some(hash) = expected {
         let (dir, staged) = sidecar.as_mut()?;
         if recovery::has_asset(dir, hash) {
@@ -1532,24 +1847,39 @@ async fn pull_asset(
         }
         // Live bytes are mutable. Reuse them as a source, never as the only
         // retained copy. Commit the exact verified bytes, not a hard link.
-        let mut bytes = Vec::new();
-        if std::fs::File::open(&local)
-            .and_then(|file| {
-                file.take(MAX_ASSET_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-            })
-            .is_ok()
-            && bytes.len() <= MAX_ASSET_BYTES
-            && crate::store::sha256_hex(&bytes) == hash
-        {
+        if let Some(bytes) = read_live_asset(&local).filter(|bytes| crate::store::sha256_hex(bytes) == hash) {
             staged.push(hash.to_owned());
             recovery::save_asset(dir, hash, &bytes, budget).ok()?;
             return Some((false, None));
         }
     } else {
-        // Only a regular file satisfies the ordinary sync scan.
-        match std::fs::metadata(&local) {
-            Ok(meta) if meta.is_file() => return Some((false, None)),
+        // Links to existing resources within the page remain readable, but
+        // replacement is restricted to regular files at the exact path.
+        match std::fs::symlink_metadata(&local) {
+            Ok(meta) if meta.is_symlink() && linked_live_asset(&local).is_some() => return Some((false, None)),
+            Ok(meta) if meta.is_file() => {
+                let AssetRefresh::VerifyExisting { confirmed, remote: Some(remote) } = refresh else {
+                    return Some((false, None));
+                };
+                if confirmed == Some(remote) {
+                    return Some((false, None)); // no remote change to this filename
+                }
+                let mtime = meta.modified().ok().and_then(mtime_value_ms);
+                let bytes = read_live_asset(&local)?;
+                let sha256 = crate::store::sha256_hex(&bytes);
+                if remote == sha256 {
+                    return Some((false, mtime.map(|mtime| AssetVersion { mtime, sha256 })));
+                }
+                let Some(confirmed) = confirmed else {
+                    // Older state files only know the timestamp. A differing
+                    // asset must stay local until there is a confirmed base.
+                    return Some((false, None));
+                };
+                if confirmed != sha256 {
+                    return None; // keep the catalogue pending while a local edit still needs to upload
+                }
+                replace_if = Some(confirmed);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return None,
         }
@@ -1563,25 +1893,20 @@ async fn pull_asset(
         request = request.timeout(deadline.checked_duration_since(tokio::time::Instant::now())?);
     }
     let response = request.send().await.ok()?;
-    if expected.is_none() && response.status() == reqwest::StatusCode::NOT_FOUND {
+    if expected.is_none()
+        && remote_digest.is_none()
+        && response.status() == reqwest::StatusCode::NOT_FOUND
+    {
         // An ordinary pull has no digest contract, and a listed asset can
         // disappear before we fetch it. Keep legacy pages readable.
         return Some((false, None));
     }
-    if response.status().as_u16() != 200
-        || response
-            .content_length()
-            .is_some_and(|n| n > MAX_ASSET_BYTES as u64)
+    let advertised = asset_response_digest(&response).map(String::from);
+    if response.status() != reqwest::StatusCode::OK
+        || response.content_length().is_some_and(|n| n > MAX_ASSET_BYTES as u64)
     {
         return None;
     }
-    let advertised = response
-        .headers()
-        .get("etag")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix('"')?.strip_suffix('"'))
-        .filter(|digest| recovery::is_digest(digest))
-        .map(String::from);
     let mut body = response;
     let mut bytes = Vec::new();
     while let Some(chunk) = body.chunk().await.ok()? {
@@ -1592,6 +1917,7 @@ async fn pull_asset(
     }
     let digest = crate::store::sha256_hex(&bytes);
     if expected.is_some_and(|hash| hash != digest)
+        || remote_digest.is_some_and(|hash| hash != digest)
         || advertised.as_deref().is_some_and(|hash| hash != digest)
     {
         return None;
@@ -1603,11 +1929,17 @@ async fn pull_asset(
         // Never acknowledge a sidecar fetch as a local device asset upload.
         return Some((false, None));
     }
-    if local.try_exists().ok()? {
-        return None;
-    }
-    store.write_asset(doc, page, name, &bytes).ok()?;
-    Some((true, mtime_ms(&local)))
+    let mtime = if let Some(before) = replace_if {
+        store.write_asset_if(doc, page, name, &bytes, || {
+            std::fs::symlink_metadata(&local).is_ok_and(|metadata| metadata.is_file()) &&
+                read_live_asset(&local).is_some_and(|current| crate::store::sha256_hex(&current) == before)
+        }).ok()?
+    } else {
+        store.write_asset_if(doc, page, name, &bytes, || {
+            matches!(std::fs::symlink_metadata(&local), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        }).ok()?
+    };
+    Some((true, mtime.map(|mtime| AssetVersion { mtime, sha256: digest })))
 }
 
 async fn pull_assets(
@@ -1621,14 +1953,18 @@ async fn pull_assets(
     mut sidecar: Option<(&std::path::Path, &mut Vec<String>)>,
     changed: &mut Vec<String>,
     deadline: Option<tokio::time::Instant>,
+    refresh_confirmed: bool,
 ) -> Option<()> {
     let legacy;
+    let mut catalog_digests = HashMap::new();
     let entries = match manifest {
         Some(assets) => assets,
         None => {
             #[derive(Deserialize)]
             struct Names {
                 files: Vec<String>,
+                #[serde(default)]
+                digests: HashMap<String, String>,
             }
             let response = client
                 .get(format!(
@@ -1643,13 +1979,14 @@ async fn pull_assets(
                 // Very old relay with no assets route.
                 return Some(());
             }
-            legacy = response
+            let catalog = response
                 .error_for_status()
                 .ok()?
                 .json::<Names>()
                 .await
-                .ok()?
-                .files
+                .ok()?;
+            catalog_digests = catalog.digests;
+            legacy = catalog.files
                 .into_iter()
                 .filter(|name| crate::store::valid_asset_filename(name))
                 .map(|name| AssetDigest {
@@ -1667,7 +2004,15 @@ async fn pull_assets(
         }
         let digest = (!asset.sha256.is_empty()).then_some(asset.sha256.as_str());
         let key = format!("{doc}/{page}/{}", asset.name);
-        let Some((replaced, mtime)) = pull_asset(
+        let refresh = if refresh_confirmed {
+            AssetRefresh::VerifyExisting {
+                confirmed: cloud.asset_digests.get(&key).map(String::as_str),
+                remote: catalog_digests.get(&asset.name).map(String::as_str).filter(|digest| recovery::is_digest(digest)),
+            }
+        } else {
+            AssetRefresh::MissingOnly
+        };
+        let Some((replaced, stamp)) = pull_asset(
             &state.store,
             client,
             config,
@@ -1675,6 +2020,7 @@ async fn pull_assets(
             page,
             &asset.name,
             digest,
+            refresh,
             sidecar.as_mut().map(|(dir, staged)| (*dir, &mut **staged)),
             cloud.recovery_budget.as_mut(),
             deadline,
@@ -1684,9 +2030,11 @@ async fn pull_assets(
             complete = false;
             continue;
         };
-        if let Some(mtime) = mtime.filter(|_| replaced) {
+        if let Some(stamp) = stamp {
             // Do not echo newly installed ordinary sync assets upstream.
-            cloud.assets.insert(key, mtime);
+            cloud.assets.insert(key.clone(), stamp.mtime);
+            cloud.asset_file_stamps.remove(&key);
+            cloud.asset_digests.insert(key, stamp.sha256);
         }
         if replaced {
             changed.push(format!("{doc}/{page}/{}", asset.name));
@@ -1710,7 +2058,7 @@ async fn reconcile_live_assets(
         return false;
     }
     let mut changed = Vec::new();
-    let complete = pull_assets(state, client, config, cloud, doc, page, None, None, &mut changed, None)
+    let complete = pull_assets(state, client, config, cloud, doc, page, None, None, &mut changed, None, true)
         .await
         .is_some();
     if let Some(conn) = &state.dbus {
@@ -1731,13 +2079,10 @@ fn has_unpushed_local(local_rev: &str, last_pushed: Option<&str>) -> bool {
     !local_rev.is_empty() && last_pushed != Some(local_rev)
 }
 
-/// Pull one page from the cloud onto the tablet. Returns `true` if the change
-/// was durably applied OR intentionally skipped (already have the revision, or
-/// a concurrent local edit is newer) — i.e. the caller may safely advance its
-/// `since` cursor past it. Returns `false` on a transient failure (network,
-/// non-200, body read, or local write IO error): the caller must NOT advance
-/// the cursor, so the change is re-fetched next tick instead of being silently
-/// lost (#73 — web->tablet data loss).
+/// Pull one page from the cloud onto the tablet. Returns `true` if the
+/// revision is applied or already acknowledged. Returns `false` if it
+/// still needs reconciliation, including when a local edit interrupts the
+/// write. The caller must keep the change pending in that case.
 async fn pull_page(
     state: &AppState,
     client: &reqwest::Client,
@@ -1959,6 +2304,7 @@ async fn pull_page_inner(
             Some((dir, &mut staged)),
             &mut Vec::new(),
             deadline,
+            false,
         )
         .await
         .is_some();
@@ -2031,6 +2377,7 @@ async fn pull_page_inner(
         None,
         &mut changed,
         None,
+        false,
     )
     .await
     .is_none()
@@ -2045,7 +2392,7 @@ async fn pull_page_inner(
                 "cloud: {doc}/{page} changed locally mid-pull (on-disk {}); will resync",
                 &current[..current.len().min(12)]
             );
-            return true;
+            return false;
         }
         Err(WriteError::Io(e)) => {
             eprintln!("cloud: local write of {doc}/{page} failed: {e}");
@@ -2202,7 +2549,15 @@ async fn push_documents(
             docs.retain(|d| !excluded.contains(&d.id));
         }
     }
-    let body = serde_json::json!({ "documents": docs, "excludedInfo": excluded_info });
+    // Outside the catalogue so pre-upgrade relays ignore the evidence.
+    let native_deleted_pages: std::collections::BTreeMap<_, _> = docs
+        .iter()
+        .filter(|doc| !doc.native_deleted_pages.is_empty())
+        .map(|doc| (&doc.id, &doc.native_deleted_pages))
+        .collect();
+    let body = serde_json::json!({
+        "documents": docs, "excludedInfo": excluded_info, "nativeDeletedPages": native_deleted_pages,
+    });
     // Dedup like every sibling pusher: the list only changes on metadata
     // edits, but this ran on EVERY 15s tick — a full doc-tree PUT each time.
     // Hash the serialized body and skip when nothing moved. In-memory only:
@@ -2809,13 +3164,13 @@ mod tests {
                             0 | 4 | 5 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                             1 => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
-                                    "reason": "unresolved-text-author", "currentRevision": "ops:2+1"
+                                    "reason": "unrecognized-future-reason", "currentRevision": "ops:2+1"
                                 }))).into_response(),
                             2 => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({ "reason": "ambiguous-tablet-ink" }))).into_response(),
                             _ => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
-                                    "reason": "ambiguous-tablet-ink", "currentRevision": "ops:2+1"
+                                    "reason": "unresolved-text-identity", "currentRevision": "ops:2+1"
                                 }))).into_response(),
                         }
                     }
@@ -2989,6 +3344,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_pull_keeps_feed_cursor_until_the_merged_page_is_on_disk() {
+        stale_pull_retries(false).await;
+    }
+
+    #[tokio::test]
+    async fn stale_pull_keeps_sweep_validator_until_the_merged_page_is_on_disk() {
+        stale_pull_retries(true).await;
+    }
+
+    async fn stale_pull_retries(sweep: bool) {
+        use axum::{
+            body::Bytes,
+            extract::Query,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        const BASE: &[u8] = b"original drawing";
+        const LOCAL: &[u8] = b"original drawing and tablet stroke";
+        const REMOTE: &[u8] = b"original drawing and browser stroke";
+        const MERGED: &[u8] = b"original drawing and tablet stroke and browser stroke";
+        const OLD_REV: &str = "ops:1+1";
+        const REMOTE_REV: &str = "ops:2+1";
+        const MERGED_REV: &str = "ops:3+1";
+        const OLD_ETAG: &str = "\"previous-inventory\"";
+        const ETAG: &str = "\"drawing-inventory\"";
+
+        let (_dir, store) = stamped_store();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let page_path = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir_all(page_path.parent().unwrap()).unwrap();
+        std::fs::write(&page_path, BASE).unwrap();
+        let inventory = serde_json::json!({ "pages": { (key.clone()): REMOTE_REV } });
+        let local_write_pending = Arc::new(AtomicBool::new(true));
+        let merged = Arc::new(AtomicBool::new(false));
+        let merged_on_get = merged.clone();
+        let merged_on_put = merged.clone();
+        let relay = Router::new()
+            .route(
+                "/api/changes",
+                get(|Query(query): Query<HashMap<String, u64>>| async move {
+                    let changes = if query["since"] == 0 {
+                        vec![serde_json::json!({
+                            "seq": 1, "doc": STAMP_DOC, "page": STAMP_PAGE, "revision": REMOTE_REV,
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    Json(serde_json::json!({ "changes": changes }))
+                }),
+            )
+            .route(
+                "/api/revisions",
+                get(move |headers: HeaderMap| {
+                    let inventory = inventory.clone();
+                    async move {
+                        if headers.get("if-none-match").is_some_and(|tag| tag == ETAG) {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        ([("etag", ETAG)], Json(inventory)).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/documents/{doc}/pages/{page}/rm",
+                get(move || {
+                    // The pull reads and hashes the page before requesting it.
+                    // Flush a local stroke before releasing the relay response.
+                    if local_write_pending.swap(false, Ordering::SeqCst) {
+                        std::fs::write(&page_path, LOCAL).unwrap();
+                    }
+                    let (revision, bytes) = if merged_on_get.load(Ordering::SeqCst) {
+                        (MERGED_REV, MERGED)
+                    } else {
+                        (REMOTE_REV, REMOTE)
+                    };
+                    async move { ([("x-rm-revision", revision)], bytes) }
+                })
+                .put(move |headers: HeaderMap, body: Bytes| {
+                    assert_eq!(headers["x-base-revision"], OLD_REV);
+                    assert_eq!(body.as_ref(), LOCAL);
+                    merged_on_put.store(true, Ordering::SeqCst);
+                    async {
+                        Json(serde_json::json!({ "revision": MERGED_REV, "merged": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: String::new(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let docs = store.list_documents();
+        assert_eq!(docs[0].pages[0].id, STAMP_PAGE);
+        let state_path = store.xochitl_dir.join("cloud-state.json");
+        let state = AppState {
+            templates_dir: store.xochitl_dir.clone(),
+            store,
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+        };
+        let client = reqwest::Client::new();
+        let mut cloud = CloudState::default();
+        let mut etag = sweep.then(|| OLD_ETAG.to_owned());
+        let original_hash = crate::store::sha256_hex(BASE);
+        cloud.revisions.insert(key.clone(), OLD_REV.into());
+        cloud.pushed.insert(key.clone(), original_hash.clone());
+
+        for expected_bytes in [LOCAL, MERGED] {
+            if sweep {
+                reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
+            } else {
+                pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
+                assert!(save(&state_path, &cloud));
+                cloud = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            }
+            let (bytes, hash) = state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap();
+            assert_eq!(bytes, expected_bytes);
+            if expected_bytes == LOCAL {
+                assert_eq!(cloud.revisions[&key], OLD_REV);
+                assert_eq!(cloud.pushed[&key], original_hash);
+                assert_eq!(cloud.since, 0, "feed must keep the unwritten revision pending");
+                assert_eq!(
+                    etag.as_deref(),
+                    sweep.then_some(OLD_ETAG),
+                    "sweep must keep the unwritten revision pending"
+                );
+                assert!(!merged.load(Ordering::SeqCst));
+            } else {
+                assert_eq!(cloud.revisions[&key], MERGED_REV);
+                assert_eq!(cloud.pushed[&key], hash);
+                assert_eq!(cloud.since, u64::from(!sweep));
+                assert_eq!(etag.as_deref(), sweep.then_some(ETAG));
+                assert!(merged.load(Ordering::SeqCst));
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn ordinary_pull_retries_an_unavailable_photo_before_acknowledging_page() {
         use axum::{http::StatusCode, response::IntoResponse, routing::get, Router};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -3053,6 +3557,126 @@ mod tests {
         );
         assert!(!asset_dir.join("obsolete.png").exists());
         assert_eq!(cloud.revisions[&key], "ops:1+1");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn asset_replacement_requires_a_confirmed_base_and_matching_catalogue() {
+        use axum::{routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let disk = tempfile::tempdir().unwrap();
+        let store = Store::new(disk.path().to_path_buf());
+        let name = "photo.png";
+        let local = disk.path().join(STAMP_DOC).join(STAMP_PAGE).join(name);
+        store.write_asset(STAMP_DOC, STAMP_PAGE, name, b"original").unwrap();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let relay = Router::new().route(
+            &format!("/api/documents/{STAMP_DOC}/pages/{STAMP_PAGE}/assets/{name}"),
+            get({
+                let local = local.clone();
+                let downloads = downloads.clone();
+                move || async move {
+                    if downloads.fetch_add(1, Ordering::Relaxed) == 1 {
+                        std::fs::write(local, b"local edit during fetch").unwrap();
+                    }
+                    "replacement"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let client = reqwest::Client::new();
+        let old = crate::store::sha256_hex(b"original");
+        let current = crate::store::sha256_hex(b"replacement");
+        let stale = crate::store::sha256_hex(b"different catalogue bytes");
+        for (confirmed, remote, success, expected) in [
+            (None, current.as_str(), true, b"original".as_slice()),
+            (Some(old.as_str()), stale.as_str(), false, b"original".as_slice()),
+            (Some(old.as_str()), current.as_str(), false, b"local edit during fetch".as_slice()),
+        ] {
+            let result = pull_asset(
+                &store, &client, &config, STAMP_DOC, STAMP_PAGE, name, None,
+                AssetRefresh::VerifyExisting { confirmed, remote: Some(remote) }, None, None, None,
+            ).await;
+            assert_eq!(result.is_some(), success);
+            assert_eq!(std::fs::read(&local).unwrap(), expected);
+        }
+        assert_eq!(downloads.load(Ordering::Relaxed), 2);
+        assert!(!local.with_file_name(".weft-tmp-photo.png").exists());
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_legacy_relay_receives_a_new_asset_but_cannot_replace_an_existing_one() {
+        use axum::{body::Bytes, extract::Path, http::StatusCode, routing::get, Router};
+        use std::sync::Mutex;
+
+        let disk = tempfile::tempdir().unwrap();
+        let store = Store::new(disk.path().to_path_buf());
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "confirmed.png", b"updated file").unwrap();
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "old-state.png", b"no verified predecessor").unwrap();
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "remote.png", b"local conflict").unwrap();
+        let dir = disk.path().join(STAMP_DOC).join(STAMP_PAGE);
+        std::fs::write(dir.join(".resource"), b"new file").unwrap();
+        std::os::unix::fs::symlink(".resource", dir.join("new.png")).unwrap();
+        let state = AppState {
+            templates_dir: disk.path().to_path_buf(),
+            store,
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+        };
+
+        let gets = Arc::new(Mutex::new(Vec::new()));
+        let puts = Arc::new(Mutex::new(Vec::new()));
+        let relay = Router::new().route(
+            "/api/documents/{doc}/pages/{page}/assets/{file}",
+            get({
+                let gets = gets.clone();
+                move |Path((_, _, file)): Path<(String, String, String)>| async move {
+                    let exists = file == "remote.png";
+                    gets.lock().unwrap().push(file);
+                    if exists { StatusCode::OK } else { StatusCode::NOT_FOUND }
+                }
+            }).put({
+                let puts = puts.clone();
+                move |Path((_, _, file)): Path<(String, String, String)>, bytes: Bytes| async move {
+                    puts.lock().unwrap().push((file, bytes.to_vec()));
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mut cloud = CloudState::default();
+        let key = |file| format!("{STAMP_DOC}/{STAMP_PAGE}/{file}");
+        let old = crate::store::sha256_hex(b"confirmed file");
+        cloud.asset_digests.insert(key("confirmed.png"), old.clone());
+        cloud.assets.insert(key("old-state.png"), 1);
+
+        push_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await;
+        let mut read_names = gets.lock().unwrap().clone();
+        read_names.sort();
+        assert_eq!(read_names, ["new.png", "remote.png"]);
+        assert_eq!(*puts.lock().unwrap(), [("new.png".to_owned(), b"new file".to_vec())]);
+        assert_eq!(cloud.asset_digests[&key("confirmed.png")], old);
+        assert!(!cloud.asset_digests.contains_key(&key("remote.png")));
+
+        let remote = crate::store::sha256_hex(b"remote replacement");
+        let linked = pull_asset(
+            &state.store, &client, &config, STAMP_DOC, STAMP_PAGE, "new.png", None,
+            AssetRefresh::VerifyExisting { confirmed: Some(&old), remote: Some(&remote) },
+            None, None, None,
+        ).await;
+        assert!(matches!(linked, Some((false, None))));
+        assert!(std::fs::symlink_metadata(dir.join("new.png")).unwrap().is_symlink());
+        assert_eq!(std::fs::read(dir.join("new.png")).unwrap(), b"new file");
         server.abort();
     }
 
@@ -3343,6 +3967,7 @@ mod tests {
             None,
             &mut changed,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -3365,6 +3990,7 @@ mod tests {
             None,
             &mut changed,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -3598,6 +4224,7 @@ mod exclusion_tests {
             parent: parent.into(),
             kind: kind.into(),
             pages: vec![],
+            native_deleted_pages: vec![],
             last_modified: None,
             created_time: None,
             last_opened: None,

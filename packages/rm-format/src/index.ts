@@ -99,8 +99,10 @@ export {
     setParagraphStyle,
     planFormatEdits,
     mergeRootTextInto,
+    mergeLegacyRootTextInto,
     RootTextAuthorConflict,
     RootTextIdentityConflict,
+    RootTextWireConflict,
     rootTextUnresolvedMergeSlots,
     rootTextStateKey,
     diffCodePoints,
@@ -109,4 +111,3 @@ export {
     type RootTextLineage,
     type RootTextMergeLineage,
 } from './text-edit'
-export { RootTextWireConflict } from './blocks'

@@ -10,12 +10,14 @@ import {
     Pen,
     crdtId,
     crdtIdKey,
+    isEndMarker,
     lww,
     uuidToBytesLE,
     createRootText,
     insertText,
     insertFormatCode,
     deleteText,
+    rootTextCharPositions,
     setParagraphStyle,
     type CrdtId,
     type Point,
@@ -23,6 +25,7 @@ import {
     type SceneLineItemBlock,
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
+import { Hash } from 'fast-sha256'
 import { RefResolver } from './refs'
 import { compareVersion, currentObjectVersion, idToOpRef, lineBlockToAddOp, mergeBrowserOrder, mergeShapeOpacity, type Op } from './ops'
 import type { ItemRef, OpVersion, OverlayDocument, OverlayShape, RenderedPart } from './types'
@@ -111,6 +114,10 @@ export type LocalOp =
            *  form — snapshot fallback, like layer ops. Char ids travel as
            *  "part1:part2" keys. */
           type: 'edit-root-text'
+          /** Portable, journal-scoped identity of IDs minted by this edit. */
+          textIntentId?: string
+          /** Rich plans are only valid against the complete text they were composed on. */
+          expectedTextBasis?: string
           /** Create the column first (pages with no text; device defaults). */
           create?: { posX?: number; posY?: number; width?: number }
           /** Either a text run or a chain of inline format codes (1/2 bold
@@ -122,6 +129,161 @@ export type LocalOp =
            * A persisted boolean uses the legacy clear-indent flag. */
           styles?: [anchor: string, style: number, extra?: number[], indent?: number | null | boolean][]
       }
+
+export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
+
+export class NativeTextReferenceConflict extends Error {}
+
+export type RootTextEdit = Extract<LocalOp, { type: 'edit-root-text' }>
+
+export function nativeTextPlanBasis(doc: RmDocument): string {
+    const digest = new Hash()
+    const encoder = new TextEncoder()
+    // Each versioned record is unambiguously framed: JSON escapes newlines
+    // in text or IDs. Feed one record at a time rather than holding a
+    // duplicate of the whole pre-edit document in memory or in the journal.
+    const add = (record: unknown) => digest.update(encoder.encode(JSON.stringify(record) + '\n'))
+    add(['weft-native-text-plan-basis', 1])
+    const block = doc.rootTextBlock
+    if (block) {
+        const authors = doc.authorTable()
+        const ref = (id: CrdtId) => [
+            id.part1 === 0 ? 'system' : (authors.get(id.part1)?.toLowerCase() ?? `unmapped:${id.part1}`),
+            id.part2,
+        ] as const
+        const text = block.text
+        add(['layout', text.posX, text.posY, text.width])
+        for (const item of block.textItems) {
+            add(['item', ref(item.itemId), ref(item.leftId), ref(item.rightId), item.deletedLength, item.value])
+        }
+        const styles = [...text.styles].map(([key, style]) => {
+            const [slot, clock] = key.split(':').map(Number)
+            return [ref(crdtId(slot!, clock!)), ref(style.timestamp), style.value,
+                style.extra ? Array.from(style.extra) : null] as const
+        }).sort(([a], [b]) => (a[0] === b[0] ? a[1] - b[1] : a[0] < b[0] ? -1 : 1))
+        for (const style of styles) add(['style', ...style])
+    }
+    return 'sha256-v1:' + Array.from(digest.digest(), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export function mapRootTextReferences(
+    edit: RootTextEdit,
+    convert: (key: string) => string,
+): RootTextEdit {
+    return {
+        ...edit,
+        ...(edit.inserts && { inserts: edit.inserts.map(ins => ({
+            ...ins, afterKey: ins.afterKey === null ? null : convert(ins.afterKey),
+        })) }),
+        ...(edit.deleteKeys && { deleteKeys: edit.deleteKeys.map(convert) }),
+        ...(edit.styles && { styles: edit.styles.map(([key, ...style]): NonNullable<RootTextEdit['styles']>[number] =>
+            [convert(key), ...style]) }),
+    }
+}
+
+function portableTextId(authors: ReadonlyMap<number, string>, id: CrdtId): string {
+    if (id.part1 === 0) return `0@${id.part2}`
+    const uuid = authors.get(id.part1)
+    if (!uuid) throw new Error('Unknown native text author')
+    return `${uuid.toLowerCase()}@${id.part2}`
+}
+
+export function captureTextReferences(
+    doc: RmDocument, edit: RootTextEdit, intent: string, minted: ReadonlyMap<string, CrdtId>,
+): RootTextEdit {
+    const authors = doc.authorTable()
+    const fromView = new Map([...minted].map(([key, id]) => [crdtIdKey(id), key]))
+    return { ...mapRootTextReferences(edit, key => {
+        const [slot, clock] = key.split(':').map(Number)
+        if (!Number.isSafeInteger(slot) || !Number.isSafeInteger(clock)) throw new Error('Invalid native text reference')
+        return fromView.get(key) ?? portableTextId(authors, crdtId(slot!, clock!))
+    }), textIntentId: intent }
+}
+
+function indexTextReferences(
+    doc: RmDocument, minted: ReadonlyMap<string, CrdtId>,
+): (key: string, style?: boolean) => CrdtId {
+    const slots = new Map<string, number[]>()
+    for (const [slot, uuid] of doc.authorTable()) {
+        if (slot === 0) continue
+        const key = uuid.toLowerCase()
+        const assigned = slots.get(key)
+        if (assigned) assigned.push(slot)
+        else slots.set(key, [slot])
+    }
+    const current = doc.rootTextBlock
+    const ranges = new Map<number, { start: number; end: number }[]>()
+    for (const item of current?.textItems ?? []) {
+        const count = item.deletedLength || (typeof item.value === 'string' ? [...item.value].length : 1)
+        const { part1: slot, part2: start } = item.itemId
+        let spans = ranges.get(slot)
+        if (!spans) ranges.set(slot, spans = [])
+        spans.push({ start, end: start + count })
+    }
+    for (const spans of ranges.values()) {
+        spans.sort((a, b) => a.start - b.start)
+        for (let i = 1; i < spans.length; i++) spans[i]!.end = Math.max(spans[i]!.end, spans[i - 1]!.end)
+    }
+    const exists = (id: CrdtId, style: boolean) => {
+        const spans = ranges.get(id.part1)
+        let lo = 0, hi = spans?.length ?? 0
+        while (lo < hi) {
+            const middle = (lo + hi) >>> 1
+            if (spans![middle]!.start <= id.part2) lo = middle + 1
+            else hi = middle
+        }
+        return (lo > 0 && id.part2 < spans![lo - 1]!.end) ||
+            (style && (isEndMarker(id) || current?.text.styles.has(crdtIdKey(id)) === true))
+    }
+    return (key, style = false) => {
+        const provisional = minted.get(key)
+        if (provisional && exists(provisional, style)) return provisional
+        const [author, rawClock] = key.split('@')
+        const clock = Number(rawClock)
+        if (Number.isSafeInteger(clock) && clock >= 0) {
+            const matching = author === '0' ? [0] : (slots.get(author!) ?? [])
+            const candidates = matching.map(slot => crdtId(slot, clock)).filter(id => exists(id, style))
+            if (candidates.length === 1) return candidates[0]!
+            if (candidates.length > 1) throw new NativeTextReferenceConflict('Ambiguous native text identity')
+        }
+        throw new NativeTextReferenceConflict('Target native text identity is missing from the current checkpoint')
+    }
+}
+
+export function publicationTextReferences(doc: RmDocument, minted: ReadonlyMap<string, CrdtId>): Record<string, string> {
+    const authors = doc.authorTable()
+    return Object.fromEntries([...minted].map(([key, id]) => [key, portableTextId(authors, id)]))
+}
+
+export function resolveAcceptedTextIds(
+    doc: RmDocument, aliases: Readonly<Record<string, string>>,
+): (logical: string) => string {
+    const authors = doc.authorTable()
+    const text = doc.rootTextBlock?.text
+    const current = new Map<string, string | null>()
+    for (const entry of text ? rootTextCharPositions(text) : []) {
+        const wire = portableTextId(authors, entry.id)
+        const logical = Object.hasOwn(aliases, wire) ? aliases[wire]! : wire
+        const previous = current.get(logical)
+        current.set(logical, previous !== undefined && previous !== wire ? null : wire)
+    }
+    return logical => {
+        const wire = current.get(logical)
+        if (!wire) throw new NativeTextReferenceConflict('The accepted text ID cannot be verified in the current checkpoint')
+        return wire
+    }
+}
+
+export function acceptedTextEdit(
+    edit: LocalOp, accepted: Readonly<Record<string, string>>, resolve?: (logical: string) => string,
+): LocalOp {
+    if (edit.type !== 'edit-root-text' || !edit.textIntentId) return edit
+    return mapRootTextReferences(edit, key => {
+        if (!Object.hasOwn(accepted, key)) return key
+        const logical = accepted[key]!
+        return resolve ? resolve(logical) : logical
+    })
+}
 
 export interface ApplyOptions {
     authorUuid: string
@@ -144,6 +306,7 @@ export interface ApplyOptions {
 export interface ApplyResult {
     deltas: Op[]
     complete: boolean
+    imageMoves?: Map<ImageMoveOp, ItemRef>
 }
 
 export function applyOps(
@@ -151,6 +314,7 @@ export function applyOps(
     overlay: OverlayDocument,
     ops: LocalOp[],
     opts: ApplyOptions,
+    mintedText = new Map<string, CrdtId>(),
 ): ApplyResult {
     if (ops.length > 1) {
         const existing = new Set(overlay.shapes.map((shape) => shape.shapeId))
@@ -162,10 +326,10 @@ export function applyOps(
         const parent = freshShapes ? doc.defaultLayerId() : null
         if (parent) {
             return doc.withLineAppender(opts.authorUuid, (_append, appendBatch) =>
-                applyLocalOps(doc, overlay, ops, opts, (lines) => appendBatch(lines, parent)))
+                applyLocalOps(doc, overlay, ops, opts, mintedText, (lines) => appendBatch(lines, parent)))
         }
     }
-    return applyLocalOps(doc, overlay, ops, opts)
+    return applyLocalOps(doc, overlay, ops, opts, mintedText)
 }
 
 function applyLocalOps(
@@ -173,9 +337,11 @@ function applyLocalOps(
     overlay: OverlayDocument,
     ops: LocalOp[],
     opts: ApplyOptions,
+    mintedText: Map<string, CrdtId>,
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
     const deltas: Op[] = []
+    let imageMoves: Map<ImageMoveOp, ItemRef> | undefined
     const upsert = (shape: OverlayShape, existing: OverlayShape | undefined) => {
         if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
         else overlay.shapes.push(shape)
@@ -493,48 +659,67 @@ function applyLocalOps(
             case 'move-image': {
                 complete = false // tombstone+re-add of an image: not op-replayable yet
                 const resolver = new RefResolver(doc)
-                const id = resolver.toId(op.item)
-                if (!id) break
-                const block = doc.blocks.find(
-                    (b) =>
-                        b.type === 'sceneImageItem' &&
-                        b.itemId.part1 === id.part1 &&
-                        b.itemId.part2 === id.part2,
+                const authorUuid = op.item.authorUuid.toLowerCase()
+                const matches = doc.blocks.filter(block =>
+                    'itemId' in block && block.itemId?.part2 === op.item.clock &&
+                    resolver.toRef(block.itemId)?.authorUuid === authorUuid,
                 )
-                if (!block || block.type !== 'sceneImageItem' || !block.image) break
+                const [block] = matches
+                if (matches.length !== 1 || block?.type !== 'sceneImageItem' || block.deletedLength || !block.image) break
                 const image = block.image
-                doc.tombstone(id)
-                doc.appendImage(
+                doc.tombstone(block.itemId)
+                const moved = doc.appendImage(
                     { ...image, vertices: [...op.vertices] },
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
+                imageMoves ??= new Map()
+                imageMoves.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
                 break
             }
             case 'edit-root-text': {
                 complete = false // text ops have no op form yet (snapshot fallback)
-                if (op.create && !doc.tree().rootText) createRootText(doc, op.create)
-                const parseKey = (k: string) => {
-                    const [a, b] = k.split(':').map(Number)
-                    return crdtId(a!, b!)
+                if (op.expectedTextBasis !== undefined && nativeTextPlanBasis(doc) !== op.expectedTextBasis) {
+                    throw new NativeTextReferenceConflict('Native text changed before the complete formatting plan could publish')
                 }
-                for (const ins of op.inserts ?? []) {
-                    let after = ins.afterKey ? parseKey(ins.afterKey) : null
+                const parseKey = op.textIntentId
+                    ? indexTextReferences(doc, mintedText)
+                    : (key: string): CrdtId => {
+                        const [a, b] = key.split(':').map(Number)
+                        return crdtId(a!, b!)
+                    }
+                // Resolve every input against the starting view, before any
+                // writes. Internally chained format codes mint their own ids.
+                const anchors = op.inserts?.map(ins => ins.afterKey ? parseKey(ins.afterKey) : null)
+                const deleted = op.deleteKeys?.map(key => parseKey(key))
+                const styles = op.styles?.map(([key, ...style]) => [parseKey(key, true), ...style] as const)
+                if (op.create && !doc.rootTextBlock) createRootText(doc, op.create)
+                let ordinal = 0
+                const record = (id: CrdtId, count: number) => {
+                    if (!op.textIntentId) return
+                    for (let i = 0; i < count; i++) {
+                        mintedText.set(`${op.textIntentId}:${ordinal++}`, crdtId(id.part1, id.part2 + i))
+                    }
+                }
+                for (const [i, ins] of (op.inserts ?? []).entries()) {
+                    let after = anchors![i]!
                     if (ins.text !== undefined) {
-                        insertText(doc, after, ins.text, { authorUuid: opts.authorUuid })
+                        const id = insertText(doc, after, ins.text, { authorUuid: opts.authorUuid })
+                        record(id, [...ins.text].length)
                     }
                     for (const code of ins.codes ?? []) {
                         // chain: each code lands right after the previous one
                         after = insertFormatCode(doc, after, code, {
                             authorUuid: opts.authorUuid,
                         })
+                        record(after, 1)
                     }
                 }
-                if (op.deleteKeys?.length) deleteText(doc, op.deleteKeys.map(parseKey))
-                for (const [key, style, extra, storedIndent] of op.styles ?? []) {
+                if (deleted?.length) deleteText(doc, deleted)
+                for (const [key, style, extra, storedIndent] of styles ?? []) {
                     const indent = typeof storedIndent === 'boolean'
                         ? storedIndent ? null : undefined
                         : storedIndent
-                    setParagraphStyle(doc, parseKey(key), style, {
+                    setParagraphStyle(doc, key, style, {
                         authorUuid: opts.authorUuid,
                         ...(extra?.length ? { extra: new Uint8Array(extra) } : {}),
                         ...(indent !== undefined ? { indent } : {}),
@@ -613,7 +798,7 @@ function applyLocalOps(
             }
         }
     }
-    return { deltas, complete }
+    return { deltas, complete, ...(imageMoves && { imageMoves }) }
 }
 
 export function hashStrokes(strokes: InkStroke[]): string {

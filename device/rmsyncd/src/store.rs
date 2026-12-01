@@ -48,6 +48,10 @@ pub struct DocEntry {
     #[serde(rename = "type")]
     pub kind: String, // "notebook" | "pdf" | "epub" | "folder"
     pub pages: Vec<PageEntry>,
+    /// Positive evidence of native page removal; missing entries alone cannot
+    /// stand for deletion (older clients skipped unreadable .content entries).
+    #[serde(skip)]
+    pub native_deleted_pages: Vec<String>,
     #[serde(rename = "lastModified", skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<u64>,
     /// .metadata createdTime (epoch ms).
@@ -204,6 +208,7 @@ impl Store {
                     parent,
                     kind: "folder".into(),
                     pages: vec![],
+                    native_deleted_pages: vec![],
                     last_modified,
                     created_time,
                     last_opened: None,
@@ -265,12 +270,18 @@ impl Store {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(1872.0),
             });
+            let native_deleted_pages = if kind == "notebook" {
+                deleted_notebook_pages(&content)
+            } else {
+                Vec::new()
+            };
             out.push(DocEntry {
                 id,
                 name,
                 parent,
                 kind,
                 pages,
+                native_deleted_pages,
                 last_modified,
                 created_time,
                 last_opened,
@@ -336,7 +347,7 @@ impl Store {
         Ok(hex::encode(new_hash))
     }
 
-    /// Write an image asset into the page's resource dir.
+    #[cfg(test)]
     pub fn write_asset(
         &self,
         doc: &str,
@@ -344,6 +355,18 @@ impl Store {
         file: &str,
         bytes: &[u8],
     ) -> std::io::Result<()> {
+        self.write_asset_if(doc, page, file, bytes, || true).map(|_| ())
+    }
+
+    /// Install an image only while the expected resource remains unchanged.
+    pub fn write_asset_if(
+        &self,
+        doc: &str,
+        page: &str,
+        file: &str,
+        bytes: &[u8],
+        still_current: impl FnOnce() -> bool,
+    ) -> std::io::Result<Option<u64>> {
         // Traversal guard: doc/page/file come from cloud JSON and are joined
         // into a root-owned path, so `..` ids could write outside the store as root.
         if !safe_id(doc) || !safe_id(page) || file.contains('/') || file.contains("..") {
@@ -354,7 +377,14 @@ impl Store {
         }
         let dir = self.xochitl_dir.join(doc).join(page);
         std::fs::create_dir_all(&dir)?;
-        atomic_write(&dir.join(file), bytes)
+        atomic_write_checked(&dir.join(file), bytes, |staged| {
+            if !still_current() {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "asset changed during download"));
+            }
+            Ok(staged.metadata()?.modified().ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|time| time.as_millis() as u64))
+        })
     }
 
     /// Materialize a complete notebook catalogue before making it visible.
@@ -932,6 +962,33 @@ impl Store {
     }
 }
 
+/// Old and malformed content has no positive removal authority.
+fn deleted_notebook_pages(content: &serde_json::Value) -> Vec<String> {
+    let Some(pages) = content.pointer("/cPages/pages").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut deleted = Vec::new();
+    for page in pages {
+        let Some(id) = page
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| safe_id(id))
+        else {
+            return Vec::new();
+        };
+        if !seen.insert(id) {
+            return Vec::new();
+        }
+        if let Some(value) = page.pointer("/deleted/value") {
+            if value.as_u64() == Some(1) {
+                deleted.push(id.to_string());
+            }
+        }
+    }
+    deleted
+}
+
 fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<PageEntry> {
     let mut pages = Vec::new();
     let is_notebook = content.get("fileType").and_then(|v| v.as_str()) == Some("notebook");
@@ -1029,6 +1086,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Write via temp file + fsync + atomic rename in the target directory.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_checked(path, bytes, |_| Ok(()))
+}
+
+fn atomic_write_checked<T>(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce(&std::fs::File) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
@@ -1036,21 +1101,41 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         ".weft-tmp-{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("x")
     ));
-    {
+    let checked = {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-    }
+        check(&f)
+    };
+    let result = checked.inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })?;
     std::fs::rename(&tmp, path)?;
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
     }
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_deleted_pages_need_explicit_registers_in_a_complete_v2_catalogue() {
+        let content = |pages| serde_json::json!({"cPages": {"pages": pages}});
+        assert_eq!(deleted_notebook_pages(&content(serde_json::json!([
+            {"id":"confirmed","deleted":{"value":1}},
+            {"id":"false","deleted":{"value":0}},
+            {"id":"bool","deleted":{"value":true}},
+            {"id":"live"}
+        ]))), vec!["confirmed"]);
+        for invalid in [
+            serde_json::json!([{"id":"confirmed","deleted":{"value":1}}, {}]),
+            serde_json::json!([{"id":"confirmed","deleted":{"value":1}}, {"id":"confirmed"}]),
+        ] {
+            assert!(deleted_notebook_pages(&content(invalid)).is_empty());
+        }
+        assert!(deleted_notebook_pages(&serde_json::json!({"pages":["legacy"]})).is_empty());
+    }
 
     #[test]
     fn touch_metadata_advances_recency_even_when_the_clock_does_not() {

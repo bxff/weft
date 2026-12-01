@@ -2,10 +2,12 @@
 /**
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
+ *   weft backup --output NEW_FOLDER | --dry-run
  *   weft setup     --host root@10.11.99.1 [--cloud URL --token chd_...] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
  *   weft restore-notebook --cloud URL --notebook UUID --recovery-dir DIR --native-dir DIR
+ *   weft restore-duplicate --cloud URL --source UUID --target UUID (--dry-run | --checkpoint SHA256)
  *   weft link      --cloud URL --token chd_... [--host root@10.11.99.1]
  *
  * Everything installs into /home/root/weft (survives firmware updates);
@@ -21,6 +23,55 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const command = process.argv[2]
+// Stock USB backup takes neither a relay nor SSH options.
+const backupUsage = 'weft backup --output NEW_FOLDER | --dry-run'
+if (command === 'backup') {
+    try {
+        const { values } = parseArgs({
+            args: process.argv.slice(3),
+            options: { output: { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+        })
+        if (values.help) {
+            console.log(backupUsage)
+            console.log('  --output NEW_FOLDER  Save native .rmdoc archives and a manifest. A terminal asks before writing.')
+            console.log('  --dry-run            List documents and reported sizes without saving files. Add --output to see available space.')
+            process.exit(0)
+        }
+        const { backupLibrary } = await import('./backup')
+        const result = await backupLibrary({
+            output: values.output,
+            dryRun: values['dry-run'],
+            confirm: process.stdin.isTTY && process.stdout.isTTY ? confirmBackup : undefined,
+        })
+        if (result === 'incomplete') process.exitCode = 1
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : 'USB backup failed')
+        process.exitCode = 1
+    }
+    process.exit()
+}
+async function confirmBackup(): Promise<boolean> {
+    const { createInterface } = await import('node:readline')
+    const prompt = createInterface({ input: process.stdin, output: process.stdout })
+    prompt.on('SIGINT', () => prompt.close())
+    prompt.setPrompt('Back up before enabling Developer Mode? (Recommended) [Y/n] ')
+    try {
+        const lines = prompt[Symbol.asyncIterator]()
+        while (true) {
+            prompt.prompt()
+            const { value, done } = await lines.next()
+            if (done) return false
+            switch (value.trim().toLowerCase()) {
+                case '': case 'y': case 'yes': return true
+                case 'n': case 'no': return false
+                default: console.log('Enter Y or N. Enter alone chooses Yes.')
+            }
+        }
+    } finally {
+        prompt.close()
+    }
+}
+
 const flags = (() => {
     try {
         return parseArgs({
@@ -31,6 +82,9 @@ const flags = (() => {
                 cloud: { type: 'string' },
                 token: { type: 'string' },
                 notebook: { type: 'string' },
+                source: { type: 'string' },
+                target: { type: 'string' },
+                checkpoint: { type: 'string' },
                 'recovery-dir': { type: 'string' },
                 'native-dir': { type: 'string' },
                 'store-timeout': { type: 'string' },
@@ -184,21 +238,40 @@ const AUTO_REINSTALL = !flags['no-auto-reinstall']
 const CLOUD = flags.cloud?.replace(/\/+$/, '')
 const TOKEN = flags.token
 
-// Check the running firmware's stock binary; the preserved copy may predate an OTA.
-const firmwareSignature = `SIG=$(strings /usr/bin/rm-sync 2>/dev/null | grep -A3 'signal name="documentFinished"' | grep -o 'type="[^"]*"' | tr '\\n' ' ')
-EXPECTED='type="(ay)" type="a(ay)" type="a(ay)" '`
-const firmwareMismatch = '[ -n "$SIG" ] && [ "$SIG" != "$EXPECTED" ]'
-const firmwarePreflight = `${firmwareSignature}
-if ${firmwareMismatch}; then
-  echo "FIRMWARE MISMATCH: documentFinished signature changed: $SIG" >&2
-  exit 1
-fi`
+// An older daemon ignores the check flag and would start its normal service.
+// Verify the staged binary implements the check before asking it to run.
+const firmwarePreflight = (binary: string): string => `check_sync_profile() {
+    if ! LC_ALL=C grep -qF -- '--check-dbus-profile' ${binary}; then
+        echo 'FIRMWARE MISMATCH: this Weft daemon lacks the D-Bus profile check' >&2
+        return 1
+    fi
+    profile=$(${binary} --check-dbus-profile) || return 1
+    case "$profile" in
+        weft-dbus-profile=current|weft-dbus-profile=legacy) ;;
+        *) echo 'FIRMWARE MISMATCH: no supported D-Bus profile reported' >&2; return 1 ;;
+    esac
+}`
 
-/** Boot guard (ExecStartPre): re-creates what a firmware update wipes and
- *  restores stock sync if the firmware looks incompatible. */
+/** Validate compatibility at every boot. With auto-reinstall, also restore
+ *  Weft's service configuration after a firmware update. */
 const bootGuard = (storeTimeout: number): string => `#!/bin/sh
 set -e
 log() { echo "weft-guard: $1"; }
+${firmwarePreflight(`${INSTALL_DIR}/rmsyncd`)}
+
+if [ "${'$'}{1:-}" != --repair ]; then
+  if ! result=$(check_sync_profile 2>&1); then
+    log "$result"
+    log "refusing to take over sync; restoring stock"
+    systemctl unmask rm-sync.service || true
+    systemctl unmask --runtime rm-sync.service || true
+    systemctl start --no-block rm-sync.service || true
+    printf '%s\\n' "$result" > ${INSTALL_DIR}/firmware-mismatch
+    exit 1
+  fi
+  rm -f ${INSTALL_DIR}/firmware-mismatch
+  exit 0
+fi
 
 mount -o remount,rw / 2>/dev/null || true
 
@@ -207,17 +280,6 @@ if [ ! -f /usr/bin/rm-sync.original ] && [ -f /usr/bin/rm-sync ]; then
   cp /usr/bin/rm-sync /usr/bin/rm-sync.original
   log "preserved rm-sync.original"
 fi
-
-# firmware compat check: refuse takeover if the D-Bus signature changed
-${firmwareSignature}
-if ${firmwareMismatch}; then
-  log "FIRMWARE MISMATCH: documentFinished signature changed: $SIG"
-  log "refusing to take over sync; restoring stock"
-  systemctl unmask rm-sync 2>/dev/null || true
-  echo "$SIG" > ${INSTALL_DIR}/firmware-mismatch
-  exit 1
-fi
-rm -f ${INSTALL_DIR}/firmware-mismatch
 
 # store-timeout drop-in lives in /usr/lib (persistent), not /etc (tmpfs)
 mkdir -p /usr/lib/systemd/system/xochitl.service.d
@@ -253,8 +315,10 @@ After=dbus.service home.mount
 
 [Service]
 Type=simple
-${autoReinstall ? `ExecStartPre=${INSTALL_DIR}/boot-guard.sh\n` : ''}ExecStart=${INSTALL_DIR}/rmsyncd --cloud-config ${INSTALL_DIR}/cloud.json${autoReinstall ? ' --ota-survival' : ''}
+ExecCondition=${INSTALL_DIR}/boot-guard.sh
+${autoReinstall ? `ExecStartPre=${INSTALL_DIR}/boot-guard.sh --repair\n` : ''}ExecStart=${INSTALL_DIR}/rmsyncd --cloud-config ${INSTALL_DIR}/cloud.json${autoReinstall ? ' --ota-survival' : ''}
 Restart=always
+RestartPreventExitStatus=78
 RestartSec=3
 
 [Install]
@@ -282,6 +346,9 @@ trap unlock_setup 0`
 function activateSetup(configured: boolean, autoReinstall: boolean, stageDir: string): void {
     const activate = `set -e
 ${setupActivationLock}
+chmod +x ${stageDir}/rmsyncd.new
+${firmwarePreflight(`${stageDir}/rmsyncd.new`)}
+check_sync_profile
 stock_mask=$(systemctl is-enabled rm-sync.service 2>/dev/null) || :
 stock_active=$(systemctl is-active rm-sync.service 2>/dev/null) || :
 weft_active=$(systemctl is-active weft.service 2>/dev/null) || :
@@ -304,9 +371,9 @@ esac
 
 mount -o remount,rw / 2>/dev/null || true
 backup=$(mktemp -d "${INSTALL_DIR}/setup-rollback.XXXXXX")
-paths="${INSTALL_DIR}/rmsyncd${autoReinstall ? `
+paths="${INSTALL_DIR}/rmsyncd
 ${INSTALL_DIR}/boot-guard.sh
-${INSTALL_DIR}/firmware-mismatch
+${INSTALL_DIR}/firmware-mismatch${autoReinstall ? `
 ${INSTALL_DIR}/install-service.sh
 /usr/bin/rm-sync.original` : ''}${configured ? `
 ${INSTALL_DIR}/cloud.json` : ''}
@@ -383,10 +450,10 @@ files_changed=1
 rm -f ${INSTALL_DIR}/rmsyncd
 mv ${stageDir}/rmsyncd.new ${INSTALL_DIR}/rmsyncd
 chmod +x ${INSTALL_DIR}/rmsyncd
-${autoReinstall ? `rm -f ${INSTALL_DIR}/boot-guard.sh
+rm -f ${INSTALL_DIR}/boot-guard.sh
 mv ${stageDir}/boot-guard.sh.new ${INSTALL_DIR}/boot-guard.sh
 chmod +x ${INSTALL_DIR}/boot-guard.sh
-` : ''}${configured ? `rm -f ${INSTALL_DIR}/cloud.json
+${configured ? `rm -f ${INSTALL_DIR}/cloud.json
 mv ${stageDir}/cloud.json.new ${INSTALL_DIR}/cloud.json
 ` : ''}mkdir -p /usr/lib/systemd/system/multi-user.target.wants /usr/lib/systemd/system/xochitl.service.d
 rm -f /usr/lib/systemd/system/weft.service /usr/lib/systemd/system/xochitl.service.d/weft.conf
@@ -407,6 +474,15 @@ systemctl restart weft.service
 sleep 3
 systemctl is-active --quiet weft.service
 wget -q -O- http://127.0.0.1:9000/api/health
+# A loopback health response alone does not identify the editor's sync service.
+for attempt in 1 2 3 4 5; do
+    if ${ownsSyncName('weft')} 2>/dev/null; then break; fi
+    if [ "$attempt" = 5 ]; then
+        echo 'Weft did not claim the sync bus name. Check the weft.service journal.' >&2
+        exit 1
+    fi
+    sleep 1
+done
 xochitl_attempted=1
 systemctl restart xochitl
 `
@@ -430,11 +506,11 @@ async function setup(): Promise<void> {
     // which build to install, and an unsupported device must be a clean no —
     // the boot guard would otherwise run (it's a shell script) and mask the
     // official sync around a binary that can't even exec.
-    const probe = ssh('uname -m && cat /etc/version')
+    const probe = ssh('uname -m')
     step('reachable', probe)
-    const isArm32 = /\barmv7/.test(probe.out)
-    if (!DRY && !probe.out.includes('aarch64') && !isArm32) {
-        const arch = probe.out.trim().split('\n')[0] ?? 'unknown'
+    const arch = probe.out.trim().split('\n')[0] || 'unknown'
+    const isArm32 = arch.startsWith('armv7')
+    if (!DRY && arch !== 'aarch64' && !isArm32) {
         console.error(
             `\nThis tablet reports "${arch}". weft supports the reMarkable Paper Pro (aarch64)\n` +
                 `and, experimentally, reMarkable 1/2 (armv7). Nothing was installed or changed.`,
@@ -451,7 +527,6 @@ async function setup(): Promise<void> {
         )
         process.exit(1)
     }
-    step('check firmware compatibility', ssh(firmwarePreflight))
     const daemonBin = DRY ? DAEMON_BIN : await daemonBinary(isArm32 ? 'armv7' : 'aarch64')
     const stageDir = `${INSTALL_DIR}/setup-stage-${crypto.randomUUID()}`
     try {
@@ -461,11 +536,9 @@ async function setup(): Promise<void> {
             `  config: store-timeout=${STORE_TIMEOUT}ms, auto-reinstall=${AUTO_REINSTALL ? 'on' : 'off'}, ` +
                 `cloud=${CLOUD ? CLOUD : 'unchanged (keeping existing config if present)'}`,
         )
-        if (AUTO_REINSTALL) {
-            setupStep('stage boot guard', run(
-                [...sshBase(), `umask 077; cat > ${stageDir}/boot-guard.sh.new`], bootGuard(STORE_TIMEOUT),
-            ))
-        }
+        setupStep('stage boot guard', run(
+            [...sshBase(), `umask 077; cat > ${stageDir}/boot-guard.sh.new`], bootGuard(STORE_TIMEOUT),
+        ))
         if (CLOUD && TOKEN) {
             setupStep('stage cloud config', run(
                 [...sshBase(), `umask 077; cat > ${stageDir}/cloud.json.new`], JSON.stringify({ url: CLOUD, token: TOKEN }),
@@ -490,9 +563,9 @@ async function setup(): Promise<void> {
           })()
     console.log(
         CLOUD
-            ? `\nDone. Your tablet now mirrors to ${CLOUD}. Open your notes on the web app you paired from.`
+            ? `\nWeft installed and started. The tablet will try to sync to ${CLOUD}.\nKeep it awake and connected to Wi-Fi, and open Library in the web app to check.\nNotebook names can appear before their pages and files finish uploading.`
             : keptUrl
-              ? `\nDone. Redeployed and kept your existing settings (still syncing to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
+              ? `\nDone. Redeployed and kept your existing settings (configured to sync to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
               : `\nDone, but no cloud is configured yet: the tablet won't sync anywhere.\nRun 'weft setup --cloud <url> --token <chd_...>' (or use the web setup page).`,
     )
 }
@@ -678,6 +751,27 @@ async function restoreNotebook(): Promise<void> {
     console.log(`Restored ${restore.pages.length} page(s) to the new relay. The tablet is unchanged.`)
 }
 
+async function restoreDuplicate(): Promise<void> {
+    if (!flags.source || !flags.target || !CLOUD || Boolean(DRY) === Boolean(flags.checkpoint)) {
+        throw Error('Usage: weft restore-duplicate --cloud URL --source UUID --target UUID (--dry-run | --checkpoint SHA256)')
+    }
+    const key = process.env.WEFT_RESTORE_API_KEY
+    if (!key) throw Error('Set WEFT_RESTORE_API_KEY to an API key for the relay account with both notebooks')
+    const { requestDuplicateRecovery } = await import('./recovery')
+    const preview = await requestDuplicateRecovery({
+        cloud: CLOUD, apiKey: key, source: flags.source, target: flags.target, checkpoint: flags.checkpoint,
+    })
+    if (!preview) {
+        console.log('The relay confirmed editable overlay recovery for the duplicate.')
+        return
+    }
+    console.log('Confirm you want these current source revisions. Matching tablet bytes do not identify the overlay at the time of duplication.')
+    for (const page of preview.pages) {
+        console.log(`${page.sourcePage} (${page.sourceRevision}) → ${page.targetPage}`)
+    }
+    console.log(`Checkpoint ${preview.checkpoint}. To apply, replace --dry-run with --checkpoint followed by this digest.`)
+}
+
 switch (command) {
     case 'setup':
         try { await setup() }
@@ -697,7 +791,12 @@ switch (command) {
         try { await restoreNotebook() }
         catch (e) { console.error(e instanceof Error ? e.message : 'Restore failed'); process.exitCode = 1 }
         break
+    case 'restore-duplicate':
+        try { await restoreDuplicate() }
+        catch (e) { console.error(e instanceof Error ? e.message : 'Duplicate recovery failed'); process.exitCode = 1 }
+        break
     default:
-        console.log('usage: weft <setup [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('usage: weft <setup [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }

@@ -24,6 +24,11 @@ export function isSelfHosted(): boolean {
     return (localStorage.getItem(URL_KEY) ?? '').trim().length > 0
 }
 
+/** True for the managed frontend using its configured relay. */
+export function isManagedHosted(): boolean {
+    return !isSelfHosted() && window.location.origin === import.meta.env.PUBLIC_WEFT_PAGES_ORIGIN
+}
+
 /** Set '' to fall back to the configured relay or same origin. Callers reload after. */
 export function setCloudUrl(url: string): void {
     const before = connection().cloudUrl
