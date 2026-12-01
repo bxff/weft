@@ -78,6 +78,7 @@
             <p class="my-4">
                 The hosted beta is free and doesn&rsquo;t require reMarkable Connect.
                 The code is open source if you&rsquo;d rather run it yourself.
+                <a href="/pricing" class="wf-link">See pricing &rarr;</a>
             </p>
         </div>
     </main>
