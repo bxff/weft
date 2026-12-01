@@ -457,7 +457,7 @@ itDaemon('a second tablet save reaches the first tablet through the change feed'
     expect(delivered).toBe(true)
 }, 20_000)
 
-itDaemon('tablet recovery follows a folder move but never a different notebook ID', async () => {
+itDaemon('tablet recovery survives a folder move and restart without guessing a duplicate’s overlay', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-recovery-identity-'))
     const nativeDirectory = join(root, 'xochitl')
     const config = join(root, 'cloud.json')
@@ -473,6 +473,11 @@ itDaemon('tablet recovery follows a folder move but never a different notebook I
         props: { geo: 'rectangle' }, rendered: [], renderRevision: '', state: 'live',
         version: { actor: 'f73f497f-0000-4000-a000-000000000000', ts: 1 },
     }] }
+    const editedOverlay: OverlayDocument = {
+        shapes: overlay.shapes.map(shape => ({
+            ...shape, x: 30, props: { geo: 'ellipse' }, version: { ...shape.version, ts: 2 },
+        })),
+    }
     const relay = startCloud({ port: 0, db: join(root, 'relay.db') })
     const origin = `http://localhost:${relay.port}`
     const token = relay.store.mintDeviceToken(user, 'synthetic tablet')
@@ -500,6 +505,12 @@ itDaemon('tablet recovery follows a folder move but never a different notebook I
         stderr: 'ignore', stdout: 'ignore',
     })
     let child: Subprocess | undefined
+    const stop = async () => {
+        if (!child) return
+        child.kill('SIGKILL')
+        await child.exited
+        child = undefined
+    }
     try {
         mkdirSync(join(root, 'templates'))
         writeFileSync(config, JSON.stringify({ url: origin, token }))
@@ -513,23 +524,34 @@ itDaemon('tablet recovery follows a folder move but never a different notebook I
             const state = JSON.parse(readFileSync(join(root, 'cloud-state.json'), 'utf8'))
             return state.revisions?.[`${original}/${page}`] ? true : null
         })
-        child.kill()
-        await child.exited
-        child = undefined
+        await stop()
         const before = prepareNotebookRestore({ ...options, notebookId: original })
         expect(before.pages[0]?.overlay).toEqual(overlay)
-        const originalManifest = readFileSync(manifest(original, page))
 
-        // Move changes folder metadata, not document/page identity. Model
-        // native Duplicate with fresh notebook/page IDs but identical bytes.
+        // While the daemon is down, move the whole notebook and model stock
+        // Duplicate with fresh notebook/page IDs but identical native bytes.
         writeMetadata(folder, 'Target folder', '', 'CollectionType')
         writeMetadata(original, 'Recovery source', folder)
         writeNotebook(duplicate, 'Recovery source copy', copiedPage)
         expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(before)
         expect(() => prepareNotebookRestore({ ...options, notebookId: duplicate })).toThrow()
 
+        // A browser edit after Duplicate changes the overlay, not the native
+        // page. The bytes of the stock copy also match this newer state.
+        const edit = await fetch(`${origin}/api/documents/${original}/pages/${page}/snapshot`, {
+            method: 'PUT',
+            headers: { authorization: `Bearer dev:${user}` },
+            body: Buffer.from(encodeSnapshot(native, editedOverlay)),
+        })
+        expect(edit.status).toBe(200)
         child = start()
         await until(async () => existsSync(manifest(duplicate, copiedPage)) || null)
+        const after = await until(async () => {
+            const candidate = prepareNotebookRestore({ ...options, notebookId: original })
+            return JSON.stringify(candidate.pages[0]?.overlay) !== JSON.stringify(before.pages[0]?.overlay)
+                ? candidate : null
+        })
+        expect(after.pages[0]?.overlay).toMatchObject(editedOverlay)
         const { documents } = JSON.parse(relay.store.getDocuments(user))
         expect(documents).toHaveLength(3) // original, native copy, destination folder
         expect(documents.filter((d: { id: string }) => d.id === original || d.id === duplicate))
@@ -537,16 +559,25 @@ itDaemon('tablet recovery follows a folder move but never a different notebook I
                 expect.objectContaining({ id: original, parent: folder, pages: [expect.objectContaining({ id: page })] }),
                 expect.objectContaining({ id: duplicate, parent: '', pages: [expect.objectContaining({ id: copiedPage })] }),
             ]))
-        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(before)
-        expect(readFileSync(manifest(original, page))).toEqual(originalManifest)
         const copy = prepareNotebookRestore({ ...options, notebookId: duplicate })
         expect(copy.pages[0]?.nativeBase64).toBe(before.pages[0]?.nativeBase64)
+        expect(copy.pages[0]?.nativeBase64).toBe(after.pages[0]?.nativeBase64)
         expect(copy.pages[0]?.overlay).toMatchObject({ shapes: [] })
+
+        await stop()
+        writeMetadata(duplicate, 'Recovery source copy', folder)
+        child = start()
+        // Wait for restart reconciliation rather than reading only stale
+        // recovery files before the new process has seen the notebook.
+        await until(async () => {
+            const { documents: latest } = JSON.parse(relay.store.getDocuments(user))
+            return latest.some((d: { id: string; parent: string }) => d.id === duplicate && d.parent === folder)
+                ? true : null
+        })
+        expect(prepareNotebookRestore({ ...options, notebookId: original })).toEqual(after)
+        expect(prepareNotebookRestore({ ...options, notebookId: duplicate })).toEqual(copy)
     } finally {
-        if (child) {
-            child.kill()
-            await child.exited
-        }
+        await stop()
         relay.stop()
         rmSync(root, { recursive: true, force: true })
     }

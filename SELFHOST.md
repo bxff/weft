@@ -328,10 +328,11 @@ separate. Recovery is supplementary, not a replacement for a separate backup.
 
 Moving a notebook to another folder on the tablet keeps its notebook ID and
 the recovery copy stays attached to it. The tablet's **Duplicate** command
-creates a new notebook and copies only native content, not the editable Weft
-overlay or its recovery checkpoint. Edits already saved as tablet ink remain
-ink in the copy, not editable browser shapes. Weft does not attach another
-notebook's overlay based on a matching title or identical strokes.
+copies the native notebook under a new ID. It does not copy Weft's editable
+overlay or its recovery checkpoint. Weft cannot infer the right overlay from
+a matching title or identical strokes: browser objects can change without
+changing the tablet page. Moving individual pages between notebooks is a
+different operation and is not covered here.
 
 To recover the original notebook's editable state into an empty relay
 account, keep the original notebook and its recovery files and use
