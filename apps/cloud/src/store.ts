@@ -2395,13 +2395,6 @@ export class CloudStore {
         ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
         : []);
       const prior = priorCatalogues.get(d.id);
-      if (catalogue) {
-        // A partial legacy report must not make the device forget pages it
-        // already read. A later explicit native tombstone can still retire them.
-        reportedCatalogues.set(d.id, mergeNotebookCatalogue(prior ?? [], catalogue, prior, new Set(), nativeDeletes));
-      } else if (prior) {
-        reportedCatalogues.set(d.id, prior);
-      }
       if (prev) {
         merged.set(d.id, mergeDoc(d.id, prev, d, catalogue, nativeDeletes));
       } else {
@@ -2414,6 +2407,16 @@ export class CloudStore {
           if (!(d.pages as unknown[]).length) continue;
         }
         merged.set(d.id, d);
+      }
+      if (catalogue) {
+        // Missing/unaccepted removals must not forget what this tablet saw.
+        // In particular, a safe-last-page refusal is retryable once the
+        // same tablet reports a valid replacement along with its tombstone.
+        const committed = new Set(retired.get(d.id));
+        const accepted = new Set([...nativeDeletes].filter(id => committed.has(id)));
+        reportedCatalogues.set(d.id, mergeNotebookCatalogue(prior ?? [], catalogue, prior, new Set(), accepted));
+      } else if (prior) {
+        reportedCatalogues.set(d.id, prior);
       }
     }
     if (deviceKey && incoming.length > 0) {

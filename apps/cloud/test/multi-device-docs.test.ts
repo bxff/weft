@@ -362,3 +362,19 @@ test('a complete PDF or EPUB can repair its earlier untyped empty catalogue', ()
         expect(stored(s).get('shared')).toMatchObject({ type, pages: [{ id: 'source', fileIndex: 0 }] })
     }
 })
+
+test('last-page refusal keeps observations so a later replacement can retire the original', () => {
+    const s = freshStore()
+    push(s, KEY_A, [notebook(['first', 'old'], 100)])
+    push(s, KEY_B, [notebook(['first', 'old'], 100)])
+    push(s, KEY_B, [notebook(['first'], 200)], ['old'])
+    expect(pageOrder(s)).toEqual(['first'])
+    // A's surviving page is already retired in the relay. Keep its
+    // observation of first until the relay can commit a real replacement.
+    push(s, KEY_A, [notebook(['old'], 300)], ['first'])
+    expect(pageOrder(s)).toEqual(['first'])
+    push(s, KEY_A, [notebook(['old', 'replacement'], 400)], ['first'])
+    expect(pageOrder(s)).toEqual(['replacement'])
+    push(s, KEY_B, [notebook(['first'], 500)])
+    expect(pageOrder(s)).toEqual(['replacement'])
+})

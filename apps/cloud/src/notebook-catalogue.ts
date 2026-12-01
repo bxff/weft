@@ -12,8 +12,8 @@ export function notebookPageIds(doc: { type?: unknown; pages?: unknown }): strin
 }
 
 /** Apply only changes from a tablet's own view. A stale view may delete pages
- * it actually saw and now reports explicitly deleted, not everything it lacks. Keep unseen sibling pages
- * in their current slots if the tablet reordered only its own known pages.
+ * it actually saw and now reports explicitly deleted, not everything it lacks.
+ * Keep unseen sibling pages in their current slots during a known-page reorder.
  * A first report can add, but has no evidence for deletion or reorder.
  * Retain deletion evidence across tablet replacement or re-pairing. */
 export function mergeNotebookCatalogue(
