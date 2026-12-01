@@ -292,42 +292,53 @@ test('legacy uploads replace legacy images until a modern writer claims the file
     }
 })
 
-test('upgrading an older relay preserves an existing image even without the write marker', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'weft-asset-migration-'))
-    const db = join(root, 'relay.db')
-    const asset = `/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
-    const origin = () => `http://127.0.0.1:${relay.port}${asset}`
-    const request = (path: string, headers: Record<string, string>, body: string) =>
-        fetch(origin() + path, { method: 'PUT', headers: { ...headers, connection: 'close' }, body })
-    let relay = startCloud({ port: 0, db })
-    try {
-        const token = relay.store.mintDeviceToken('asset-migration', 'tablet')
-        const headers = { 'x-device-token': token }
-        const created = await request('/replace', { ...headers, 'if-none-match': '*' }, 'previously guarded')
-        const etag = created.headers.get('etag')!
-        expect(created.status).toBe(200)
-        await created.text()
-        relay.stop()
+test.each(['before guarded publishing', 'unknown upload route'] as const)(
+    'image migration preserves compatible writes and bytes (%s)', async (historical) => {
+        const root = mkdtempSync(join(tmpdir(), 'weft-asset-migration-'))
+        const db = join(root, 'relay.db')
+        const asset = `/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
+        const origin = () => `http://127.0.0.1:${relay.port}${asset}`
+        const oldSchema = historical === 'before guarded publishing'
+        const request = (path: string, headers: Record<string, string>, body: string) =>
+            fetch(origin() + path, { method: 'PUT', headers: { ...headers, connection: 'close' }, body })
+        let relay = startCloud({ port: 0, db })
+        try {
+            const token = relay.store.mintDeviceToken('asset-migration', 'tablet')
+            const headers = { 'x-device-token': token, connection: 'close' }
+            const created = oldSchema ? await request('', headers, 'initial image')
+                : await request('/replace', { ...headers, 'if-none-match': '*' }, 'initial image')
+            expect(created.status).toBe(200)
+            await created.text()
+            relay.stop()
 
-        const previousSchema = new Database(db)
-        previousSchema.run('ALTER TABLE assets DROP COLUMN guarded_write')
-        previousSchema.close()
-        relay = startCloud({ port: 0, db })
+            const previousSchema = new Database(db)
+            previousSchema.run('ALTER TABLE assets DROP COLUMN guarded_write')
+            if (oldSchema) {
+                previousSchema.run('ALTER TABLE page_snapshots DROP COLUMN publication')
+                previousSchema.run('ALTER TABLE page_floors DROP COLUMN publication_floor')
+            }
+            previousSchema.close()
+            relay = startCloud({ port: 0, db })
 
-        const refused = await request('', headers, 'stale legacy bytes')
-        expect(refused.status).toBe(409)
-        await refused.text()
-        expect(await (await fetch(origin(), { headers })).text()).toBe('previously guarded')
+            const raw = await request('', headers, 'legacy edited image')
+            expect(raw.status).toBe(oldSchema ? 200 : 409)
+            await raw.text()
+            const current = await fetch(origin(), { headers })
+            const etag = current.headers.get('etag')!
+            const live = oldSchema ? 'legacy edited image' : 'initial image'
+            expect(await current.text()).toBe(live)
 
-        const identical = await request('', headers, 'previously guarded')
-        expect(identical.status).toBe(200)
-        await identical.text()
-        const replacement = await request('/replace', { ...headers, 'if-match': etag }, 'updated safely')
-        expect(replacement.status).toBe(200)
-        await replacement.text()
-        expect(await (await fetch(origin(), { headers })).text()).toBe('updated safely')
-    } finally {
-        relay.stop()
-        rmSync(root, { force: true, recursive: true })
-    }
-})
+            const identical = await request('', headers, live)
+            expect(identical.status).toBe(200)
+            await identical.text()
+            const replacement = await request('/replace', { ...headers, 'if-match': etag }, 'updated safely')
+            expect(replacement.status).toBe(200)
+            await replacement.text()
+            expect(await (await fetch(origin(), { headers })).text()).toBe('updated safely')
+            expect((await request('', headers, live)).status).toBe(409)
+        } finally {
+            relay.stop()
+            rmSync(root, { force: true, recursive: true })
+        }
+    },
+)
