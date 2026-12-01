@@ -180,6 +180,11 @@ export interface PageMeta {
     } | null
 }
 
+/** An inserted note belongs to the document but has no source PDF page. */
+export function pdfSourcePageIndex({ docType, fileIndex }: PageMeta): number | null {
+    return docType === 'pdf' || docType === 'epub' ? fileIndex : null
+}
+
 /** EVIDENCE E17: ink units per PDF point (exact on Quran customZoom axes). */
 export const PDF_INK_PER_PT = 227 / 72
 
@@ -822,7 +827,7 @@ export class StudioController {
         } catch {
             // no DOM (tests) or layout failure: ink/image extents stand alone
         }
-        if (this.pageMeta.docType === 'pdf' || this.pageMeta.docType === 'epub') {
+        if (pdfSourcePageIndex(this.pageMeta) !== null) {
             // PDF page rect in ink units is MediaBox * 227/72, horizontally
             // centered, top at y=0. (customZoom* fields are viewport state,
             // placeholder defaults on bestFit docs.)

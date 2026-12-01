@@ -88,7 +88,8 @@ export async function migrationPushes(): Promise<{ first: Uint8Array; second: Ui
 /**
  * PUT `.rm` as a device (tablet). On a fresh page this is a legacy blob write;
  * on an op-mode page the store diffs it into ops or a folded snapshot.
- * `x-base-revision` is advisory on the op path.
+ * Pass the revision acknowledged for the bytes the synthetic tablet edited.
+ * The empty default represents a tablet with no known copy, not "latest".
  */
 export async function devicePut(
     token: string,
@@ -96,7 +97,7 @@ export async function devicePut(
     page: string,
     bytes: Uint8Array,
     baseRevision = '',
-): Promise<void> {
+): Promise<string> {
     const r = await fetch(`${CLOUD_ORIGIN}/api/documents/${doc}/pages/${page}/rm`, {
         method: 'PUT',
         headers: {
@@ -106,7 +107,10 @@ export async function devicePut(
         },
         body: bytes as unknown as BodyInit,
     })
-    if (!r.ok) throw new Error(`device PUT failed: ${r.status}`)
+    if (!r.ok) throw new Error(`device PUT failed: ${r.status} ${await r.text()}`)
+    const { revision } = (await r.json()) as { revision?: string }
+    if (!revision) throw new Error('device PUT missing acknowledged revision')
+    return revision
 }
 
 /**

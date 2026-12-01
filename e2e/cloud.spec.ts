@@ -94,6 +94,126 @@ test('settings: self-host server override points the app at a cloud and lists do
     await expect(page.getByText('Cloud Notebook')).toBeVisible()
 })
 
+test('settings: an empty sync list finishes loading', async ({ page }) => {
+    await enterCloudMode(page, 'empty-sync-settings')
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByText('No notebooks or folders to manage yet.')).toBeVisible()
+    await expect(storage.getByText('Loading notebooks…')).toHaveCount(0)
+})
+
+test('settings: retry restores sync controls after the relay comes back', async ({ page }) => {
+    await enterCloudMode(page, USER)
+    const notebooks = relay.origin + '/api/documents'
+    // Simulate an unreachable relay without blocking the web app itself.
+    await page.route(notebooks, route => route.abort())
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByRole('alert')).toHaveText('Could not load your sync settings. Check your connection and try again.')
+    await expect(storage.getByRole('checkbox')).toHaveCount(0)
+
+    await page.unroute(notebooks)
+    await storage.getByRole('button', { name: 'Retry' }).click()
+    await expect(storage.getByRole('alert')).toHaveCount(0)
+    await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
+})
+
+test('settings: a missing exclusions list must be retried', async ({ page }) => {
+    await enterCloudMode(page, USER)
+    await page.route(relay.origin + '/api/sync-exclusions', route => route.fulfill({ json: { info: [] } }), { times: 1 })
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByRole('alert')).toBeVisible()
+    await expect(storage.getByRole('checkbox')).toHaveCount(0)
+    await storage.getByRole('button', { name: 'Retry' }).click()
+    await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
+})
+
+test('settings: unreachable sync reports do not block sync controls', async ({ page }) => {
+    await enterCloudMode(page, USER)
+    await page.route(relay.origin + '/api/telemetry/failures', route => route.abort())
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
+    await expect(storage.getByTestId('storage-meters')).toBeVisible()
+})
+
+test('settings: unavailable storage usage does not block toggles or mislabel PDFs', async ({ page }) => {
+    const user = 'e2e-settings-pdf'
+    const id = 'settings-test-pdf'
+    const seed = await fetch(relay.origin + '/api/documents', {
+        method: 'PUT',
+        headers: { authorization: `Bearer dev:${user}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ documents: [{ id, name: 'Cloud PDF', type: 'pdf', lastModified: 1, pages: [] }] }),
+    })
+    expect(seed.ok).toBeTruthy()
+    await enterCloudMode(page, user)
+    await page.route(relay.origin + '/api/usage/breakdown', route => route.fulfill({ status: 404 }))
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    await expect(storage.getByRole('checkbox', { name: 'Cloud PDF' })).toBeChecked()
+    await expect(storage.getByTestId('storage-meters')).toHaveCount(0)
+    await expect(storage.getByTestId(`residency-chip-${id}`)).toHaveCount(0)
+})
+
+test('settings: a failed sync toggle stays unchanged and can be retried', async ({ page }) => {
+    await enterCloudMode(page, USER)
+    const url = relay.origin + '/api/sync-exclusions'
+    let failure: 'server' | 'network' | 'receipt' | null = 'server'
+    await page.route(url, route => {
+        if (route.request().method() !== 'PUT' || !failure) return route.continue()
+        if (failure === 'network') return route.abort()
+        if (failure === 'receipt') return route.fulfill({ json: { ok: false } })
+        return route.fulfill({ status: 500 })
+    })
+    await page.goto('/settings')
+    const storage = page.getByTestId('storage-section')
+    const checkbox = storage.getByRole('checkbox', { name: 'Cloud Notebook' })
+    const exclusions = async () => {
+        const r = await fetch(url, { headers: AUTH })
+        return (await r.json()).docs
+    }
+    await expect(checkbox).toBeChecked()
+
+    for (const error of ['server', 'network', 'receipt'] as const) {
+        failure = error
+        await checkbox.press('Space')
+        await expect(storage.getByRole('alert')).toHaveText('Could not confirm the sync change. Try again.')
+        await expect(checkbox).toBeChecked()
+        expect(await exclusions()).toEqual([])
+    }
+
+    failure = null
+    await checkbox.click()
+    await expect(checkbox).not.toBeChecked()
+    await expect(storage.getByRole('alert')).toHaveCount(0)
+    expect(await exclusions()).toEqual([DOC])
+
+    await checkbox.click()
+    await expect(checkbox).toBeChecked()
+    expect(await exclusions()).toEqual([])
+})
+
+test('settings: replace old sync controls after another tab changes relay', async ({ page, context }) => {
+    const alternate = await startTestRelay()
+    try {
+        await enterCloudMode(page, USER)
+        await page.goto('/settings')
+        const storage = page.getByTestId('storage-section')
+        await expect(storage.getByRole('checkbox', { name: 'Cloud Notebook' })).toBeChecked()
+
+        const other = await context.newPage()
+        await other.goto('/settings')
+        await other.getByTestId('cloud-url').fill(alternate.origin)
+        await other.getByTestId('save-connection').click()
+        await expect(storage.getByText('No notebooks or folders to manage yet.')).toBeVisible()
+        await expect(storage.getByRole('checkbox')).toHaveCount(0)
+        await other.close()
+    } finally {
+        alternate.stop()
+    }
+})
+
 test('drawing in cloud mode advances the CLOUD revision', async ({ page }) => {
     const revOf = async () =>
         (

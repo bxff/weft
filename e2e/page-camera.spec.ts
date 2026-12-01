@@ -63,7 +63,7 @@ test('restores camera across reload and same-notebook page switches', async ({ p
 test('a background tablet update leaves the open camera in place', async ({ page }) => {
     const pageId = crypto.randomUUID()
     const token = await deviceToken()
-    await devicePut(token, doc, pageId, await inkRm(1))
+    const base = await devicePut(token, doc, pageId, await inkRm(1))
     await page.goto(`/app/${doc}/${pageId}`)
     await expect.poll(async () => (await view(page))?.z).toBeCloseTo(0.6)
     const shapeCount = () => page.evaluate(() =>
@@ -72,7 +72,7 @@ test('a background tablet update leaves the open camera in place', async ({ page
     await expect.poll(shapeCount).toBe(1)
     await moveCamera(page)
 
-    await devicePut(token, doc, pageId, await inkRm(2))
+    await devicePut(token, doc, pageId, await inkRm(2), base)
     await expect.poll(shapeCount).toBe(2)
     expect(await view(page)).toEqual(savedView)
 })

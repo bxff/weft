@@ -263,7 +263,7 @@ test("device text growth reflows anchored ink DOWN on the web (no reload)", asyn
   // must shift when the device text grows above it, without a reload.
   const { first, second } = await anchoredReflowPushes();
   const token = await deviceToken();
-  await devicePut(token, NOTEBOOK, REFLOW_PAGE, first);
+  const base = await devicePut(token, NOTEBOOK, REFLOW_PAGE, first);
   await page.goto(`/app/${NOTEBOOK}/${REFLOW_PAGE}`);
   await waitForSynced(page);
 
@@ -284,7 +284,7 @@ test("device text growth reflows anchored ink DOWN on the web (no reload)", asyn
 
   // text grows by three lines: the stroke anchored to the text-end must
   // move down on the live canvas
-  await devicePut(token, NOTEBOOK, REFLOW_PAGE, second);
+  await devicePut(token, NOTEBOOK, REFLOW_PAGE, second, base);
   await expect.poll(inkY, { timeout: 30_000 }).toBeGreaterThan(y0 + 10);
 });
 
@@ -570,7 +570,7 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   // carries it through) while the new root text folds a fresh checkpoint.
   const { first, second } = await migrationPushes();
 
-  await devicePut(token, NOTEBOOK, TABLET_PAGE, first);
+  const base = await devicePut(token, NOTEBOOK, TABLET_PAGE, first);
 
   const seeded = await fetch(
     `${CLOUD_ORIGIN}/api/documents/${NOTEBOOK}/pages/${TABLET_PAGE}/history`,
@@ -578,7 +578,7 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   );
   expect(seeded.ok).toBe(true);
 
-  await devicePut(token, NOTEBOOK, TABLET_PAGE, second);
+  await devicePut(token, NOTEBOOK, TABLET_PAGE, second, base);
   await expect
     .poll(
       async () => {
