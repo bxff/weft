@@ -8,6 +8,8 @@
 import {
   BelowFloorError,
   CheckpointUnavailableError,
+  SharedTabletBaseUnavailable,
+  SharedTabletInkConflict,
   CloudStore,
   type StorageClass,
   type StoredFailureReport,
@@ -18,7 +20,7 @@ import {
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { encodeSnapshot } from "@weft/sync-engine";
+import { SnapshotImageConflict, encodeSnapshot } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
@@ -2234,7 +2236,14 @@ export function startCloud(
             const client = req.headers.get("x-client-id") ?? "unknown";
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
-            if (store.isOpModePage(user, doc, page)) {
+            const sharedTablet = auth.via === "device" &&
+              (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
+            // First upload (nothing to merge) is still a blob. The first
+            // shared, changed write pins that exact common base before it
+            // can be replaced. Single-tablet and opaque client paths stay as
+            // they were.
+            if (store.isOpModePage(user, doc, page) ||
+                (sharedTablet && store.hasLegacyPage(user, doc, page))) {
               const guard = uploadGuard(user, doc);
               if (guard) return guard;
               const limit = quotaFor(user, "created");
@@ -2244,9 +2253,17 @@ export function startCloud(
                   if (limit > 0 && after > before && after > limit) {
                     throw quotaError(user, "created", before);
                   }
-                });
+                }, sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
+                if (error instanceof SharedTabletBaseUnavailable) {
+                  // Older daemons treated 409 as permission to overwrite
+                  // from the relay. Keep the local edit for reconciliation.
+                  return json({ error: "Shared tablet edit needs its original revision", reason: "missing-tablet-base" }, 422);
+                }
+                if (error instanceof SharedTabletInkConflict) {
+                  return json({ error: "A tablet reused an ink ID for a different stroke", reason: "ambiguous-tablet-ink" }, 422);
+                }
                 throw error;
               }
               if (result.changed) {
@@ -2337,6 +2354,9 @@ export function startCloud(
       if (err instanceof RootTextAuthorConflict) {
         // A legacy tablet treats 409 as permission to fetch a different page.
         return json({ error: "unresolved-text-author" }, 422);
+      }
+      if (err instanceof SnapshotImageConflict) {
+        return json({ error: "unresolved-image-merge" }, 422);
       }
       if (err instanceof Error && "code" in err &&
           (err.code === "ENOSPC" || err.code === "EDQUOT" || err.code === "SQLITE_FULL")) {

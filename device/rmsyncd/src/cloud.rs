@@ -149,6 +149,9 @@ struct CloudState {
     /// In-memory install path, derived from the configured relay identity.
     #[serde(skip)]
     recovery_root: Option<PathBuf>,
+    /// Set only as a retry hint, not an acknowledgment or a completion marker.
+    #[serde(skip)]
+    transient_upload_failure: bool,
     #[serde(skip)]
     recovery_budget: Option<recovery::Budget>,
     #[serde(skip)]
@@ -331,17 +334,25 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
         // cloud is missing. Existing notebooks emit no change event, so without
         // this they never reach the hosted store.
         let exclusions = refresh_exclusions(&state, &client, &config, &mut cloud).await;
-        push_documents(&state, &client, &config, exclusions.as_ref()).await;
         let mut sweep_etag: Option<String> = None;
-        reconcile_all(
-            &state,
-            &client,
-            &config,
-            &mut cloud,
-            exclusions.as_ref(),
-            &mut sweep_etag,
-        )
-        .await;
+        // Start only once the relay has the inventory. If the tablet booted
+        // offline, the normal tick retries the inventory; do not walk every
+        // page offline and then leave old pages waiting for the periodic sweep.
+        // Allow one early follow-up for transient upload failures, not a new
+        // permanent/battery-consuming retry loop (successful uploads dedup).
+        let mut startup_sweeps_left = 2u8;
+        if push_documents(&state, &client, &config, exclusions.as_ref()).await {
+            reconcile_all(
+                &state,
+                &client,
+                &config,
+                &mut cloud,
+                exclusions.as_ref(),
+                &mut sweep_etag,
+            )
+            .await;
+            startup_sweeps_left = u8::from(cloud.transient_upload_failure);
+        }
         save(&state_path, &cloud);
 
         let mut ticks: u64 = 0;
@@ -414,11 +425,21 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                     // Exclusions fetch filters the doc-list push and detects
                     // re-included docs (pushed with top priority).
                     let exclusions = refresh_exclusions(&state, &client, &config, &mut cloud).await;
-                    push_documents(&state, &client, &config, exclusions.as_ref()).await;
+                    let list_ready = push_documents(&state, &client, &config, exclusions.as_ref()).await;
                     // Periodic full reconcile catches anything a missed change
                     // event left behind. Cheap when in sync.
-                    if ticks % 40 == 0 {
+                    let early_sweep = startup_sweeps_left > 0 && list_ready;
+                    // Do not starve an existing library's periodic repair
+                    // just because a new inventory is rejected.
+                    if early_sweep || ticks % 40 == 0 {
                         reconcile_all(&state, &client, &config, &mut cloud, exclusions.as_ref(), &mut sweep_etag).await;
+                        if early_sweep {
+                            startup_sweeps_left = if cloud.transient_upload_failure {
+                                startup_sweeps_left - 1
+                            } else {
+                                0
+                            };
+                        }
                     } else if cloud.recovery_after.is_some() {
                         // Continue bounded recovery backfill only after the
                         // ordinary sync work for this tick has completed.
@@ -555,6 +576,55 @@ async fn send_paced(req: reqwest::RequestBuilder) -> Result<reqwest::Response, r
     retry_req.send().await
 }
 
+#[derive(Debug)]
+enum UploadError {
+    Rejected { status: u16, sources_quota: bool },
+    Unreachable(reqwest::Error),
+}
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected { status, .. } => write!(f, "HTTP {status}"),
+            Self::Unreachable(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// Use the same pacing and classify a failed first-sweep upload once here,
+/// regardless of whether it was ink, an image, a thumbnail, a template or PDF.
+async fn send_upload(
+    cloud: &mut CloudState,
+    req: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, UploadError> {
+    match send_paced(req).await {
+        Ok(r) if r.status().is_success() => Ok(r),
+        Ok(r) => {
+            let status = r.status().as_u16();
+            // The relay distinguishes an admission/capacity 503 from a
+            // transient reverse-proxy 503 by its JSON reason.
+            let body: serde_json::Value = if matches!(status, 503 | 507) {
+                bounded_json(r, 16 * 1024).await.unwrap_or_default()
+            } else {
+                serde_json::Value::Null
+            };
+            // Include reverse-proxy connection and timeout failures.
+            if matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=524)
+                && body.get("reason").and_then(|v| v.as_str()) != Some("capacity")
+            {
+                cloud.transient_upload_failure = true;
+            }
+            Err(UploadError::Rejected {
+                status,
+                sources_quota: is_sources_quota_full(status, &body),
+            })
+        }
+        Err(error) => {
+            cloud.transient_upload_failure = true;
+            Err(UploadError::Unreachable(error))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct PageUploadAck {
     revision: String,
@@ -601,7 +671,8 @@ async fn push_page(
         return true; // already in sync (see should_skip_push for the two regimes)
     }
     let url = format!("{}/api/documents/{doc}/pages/{page}/rm", config.url);
-    let response = send_paced(
+    let response = send_upload(
+        cloud,
         client
             .put(&url)
             .header("x-device-token", &config.token)
@@ -614,7 +685,12 @@ async fn push_page(
         Ok(r) if r.status().as_u16() == 200 => {
             let ack = match r.json::<PageUploadAck>().await {
                 Ok(ack) if ack.is_valid_for(&local_rev) => ack,
-                _ => {
+                result => {
+                    // A successful PUT with a lost/truncated response is
+                    // replayable, but must not update the local dedup state.
+                    if result.is_err() {
+                        cloud.transient_upload_failure = true;
+                    }
                     eprintln!("cloud: invalid acknowledgment for {doc}/{page}; retrying");
                     return false;
                 }
@@ -656,7 +732,7 @@ async fn push_page(
             }
             true
         }
-        Ok(r) if r.status().as_u16() == 409 => {
+        Err(UploadError::Rejected { status: 409, .. }) => {
             // The legacy relay cannot merge a stale CAS. We may adopt an
             // identical remote revision, but cannot replace an unpushed page
             // or recurse into another PUT using the same stale base.
@@ -675,8 +751,8 @@ async fn push_page(
             eprintln!("cloud: push {doc}/{page} failed: HTTP {}", r.status());
             false
         }
-        Err(e) => {
-            eprintln!("cloud: unreachable ({e})");
+        Err(error) => {
+            eprintln!("cloud: push {doc}/{page} failed: {error}");
             false
         }
     }
@@ -719,7 +795,8 @@ async fn push_assets(
             "{}/api/documents/{doc}/pages/{page}/assets/{name}",
             config.url
         );
-        match send_paced(
+        match send_upload(
+            cloud,
             client
                 .put(&url)
                 .header("x-device-token", &config.token)
@@ -727,13 +804,12 @@ async fn push_assets(
         )
         .await
         {
-            Ok(r) if r.status().is_success() => {
+            Ok(_) => {
                 if let Some(m) = mtime {
                     cloud.assets.insert(key, m);
                 }
             }
-            Ok(r) => eprintln!("cloud: asset push {name} failed: HTTP {}", r.status()),
-            Err(e) => eprintln!("cloud: asset push {name} unreachable ({e})"),
+            Err(error) => eprintln!("cloud: asset push {name} failed: {error}"),
         }
     }
 }
@@ -773,7 +849,8 @@ async fn push_thumbnail(
         return;
     };
     let url = format!("{}/api/documents/{doc}/pages/{page}/thumbnail", config.url);
-    match send_paced(
+    match send_upload(
+        cloud,
         client
             .put(&url)
             .header("x-device-token", &config.token)
@@ -781,14 +858,10 @@ async fn push_thumbnail(
     )
     .await
     {
-        Ok(r) if r.status().is_success() => {
+        Ok(_) => {
             cloud.thumbnails.insert(key, mtime);
         }
-        Ok(r) => eprintln!(
-            "cloud: thumbnail push {doc}/{page} failed: HTTP {}",
-            r.status()
-        ),
-        Err(e) => eprintln!("cloud: thumbnail push {doc}/{page} unreachable ({e})"),
+        Err(error) => eprintln!("cloud: thumbnail push {doc}/{page} failed: {error}"),
     }
 }
 
@@ -935,7 +1008,8 @@ async fn push_file(
         return PushFileOutcome::Done;
     };
     let url = format!("{}/api/documents/{doc}/file", config.url);
-    match send_paced(
+    match send_upload(
+        cloud,
         client
             .put(&url)
             .header("x-device-token", &config.token)
@@ -944,7 +1018,7 @@ async fn push_file(
     )
     .await
     {
-        Ok(r) if r.status().is_success() => {
+        Ok(_) => {
             cloud.files.insert(doc.to_string(), mtime);
             // debit the local estimate so the next file in this pass is judged
             // against the remaining room (server usage lags our own writes)
@@ -953,22 +1027,14 @@ async fn push_file(
             }
             PushFileOutcome::Done
         }
-        Ok(r) => {
-            let status = r.status().as_u16();
-            let body = r.json::<serde_json::Value>().await.unwrap_or_default();
-            if is_sources_quota_full(status, &body) {
-                // our estimate was stale (another client filled the budget):
-                // stop the source phase and re-estimate next reconcile.
-                eprintln!("cloud: source budget full — {doc} stays tablet-only");
-                *budget = Some(0);
-                PushFileOutcome::QuotaFull
-            } else {
-                eprintln!("cloud: file push {doc} failed: HTTP {status}");
-                PushFileOutcome::Done
-            }
+        Err(UploadError::Rejected { sources_quota: true, .. }) => {
+            // Our estimate was stale; stop and re-estimate next reconcile.
+            eprintln!("cloud: source budget full — {doc} stays tablet-only");
+            *budget = Some(0);
+            PushFileOutcome::QuotaFull
         }
-        Err(e) => {
-            eprintln!("cloud: file push {doc} unreachable ({e})");
+        Err(error) => {
+            eprintln!("cloud: file push {doc} failed: {error}");
             PushFileOutcome::Done
         }
     }
@@ -1020,7 +1086,8 @@ async fn push_templates(
             continue;
         };
         let url = format!("{}/api/templates/{}", config.url, pct(&name));
-        match send_paced(
+        match send_upload(
+            cloud,
             client
                 .put(&url)
                 .header("x-device-token", &config.token)
@@ -1029,11 +1096,10 @@ async fn push_templates(
         )
         .await
         {
-            Ok(r) if r.status().is_success() => {
+            Ok(_) => {
                 cloud.templates.insert(name, mtime);
             }
-            Ok(r) => eprintln!("cloud: template push {name} failed: HTTP {}", r.status()),
-            Err(e) => eprintln!("cloud: template push {name} unreachable ({e})"),
+            Err(error) => eprintln!("cloud: template push {name} failed: {error}"),
         }
     }
 }
@@ -1253,6 +1319,7 @@ async fn reconcile_all(
     exclusions: Option<&std::collections::HashSet<String>>,
     sweep_etag: &mut Option<String>,
 ) {
+    cloud.transient_upload_failure = false;
     push_templates(state, client, config, cloud).await;
     let mut docs = state.store.list_documents();
     if let Some(raw) = exclusions {
@@ -1961,6 +2028,7 @@ async fn pull_changes(
 }
 
 /// Mirror the document list (names, pages, templates) for the hosted browser.
+/// Returns whether the relay has acknowledged this exact inventory.
 ///
 /// This is a whole-list replace (the cloud PUT swaps the stored blob), so it is
 /// coarse LWW: a concurrent web edit the daemon hasn't pulled yet within the
@@ -1974,7 +2042,7 @@ async fn push_documents(
     client: &reqwest::Client,
     config: &CloudConfig,
     exclusions: Option<&std::collections::HashSet<String>>,
-) {
+) -> bool {
     let mut docs = state.store.list_documents();
     // Selective sync (#54 phase 1): drop excluded docs (and everything under
     // an excluded folder) from the authoritative list push — they vanish
@@ -2012,7 +2080,7 @@ async fn push_documents(
         .as_deref()
         == Some(digest.as_str())
     {
-        return;
+        return true;
     }
     let ok = matches!(
         client
@@ -2028,6 +2096,7 @@ async fn push_documents(
     if ok {
         *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = Some(digest);
     }
+    ok
 }
 
 /// Digest of the last doc-list body the server ACCEPTED (see push_documents).
@@ -2250,18 +2319,20 @@ async fn pull_documents(
             // doc "type" is the daemon's own kind field (serde-renamed): the web
             // create endpoint sets it to "folder" or "notebook".
             let kind = d.get("type").and_then(|v| v.as_str()).unwrap_or("notebook");
-            let created = if kind == "folder" {
-                state.store.create_folder(id, name, parent)
-            } else {
-                let page = d
-                    .pointer("/pages/0/id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let tpl = d
-                    .pointer("/pages/0/template")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                !page.is_empty() && state.store.create_notebook(id, name, parent, page, tpl)
+            let created = match kind {
+                "folder" => state.store.create_folder(id, name, parent),
+                "notebook" => {
+                    // Decode as one catalogue; never make a partial list by
+                    // dropping invalid entries or selecting only the first.
+                    match d.get("pages").cloned().and_then(|pages| {
+                        serde_json::from_value::<Vec<crate::store::PageEntry>>(pages).ok()
+                    }) {
+                        Some(pages) => state.store.create_notebook(id, name, parent, lm, &pages),
+                        None => false,
+                    }
+                }
+                // A source-less PDF/EPUB shell is not a usable document.
+                _ => false,
             };
             if created {
                 eprintln!("cloud: created {kind} {id} ({name})");
@@ -2814,9 +2885,8 @@ mod tests {
             model: String::new(),
             templates_dir: disk.path().to_path_buf(),
         };
-        assert!(state
-            .store
-            .create_notebook(STAMP_DOC, "Recovery", "", STAMP_PAGE, ""));
+        let page = serde_json::from_value(serde_json::json!({"id": STAMP_PAGE})).unwrap();
+        assert!(state.store.create_notebook(STAMP_DOC, "Recovery", "", 1234, &[page]));
         state
             .store
             .write_page(STAMP_DOC, STAMP_PAGE, "", native)
