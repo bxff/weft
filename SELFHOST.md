@@ -412,7 +412,14 @@ that digest. Neither notebook's native bytes are replaced. If the relay
 connection drops during apply, repeat the command with the same digest for
 confirmation.
 
-#### Append ink from an isolated native page
+#### Experimental append from an isolated native page
+
+Staged native publication is disabled by default. Enable it only on an
+isolated test relay with disposable notebooks by setting
+`WEFT_EXPERIMENTAL_NATIVE_BRANCH=1` in the relay process environment and
+restarting it. With Compose, pass the setting in a `cloud.environment`
+deployment override. A disabled relay refuses the upload with HTTP 403
+and `native-branch-disabled`. Ordinary tablet sync is unaffected.
 
 Use `rmsyncd --publish-native-branch capture.json --cloud-config cloud.json`
 to append new strokes from a separately edited copy of one page. Use the
@@ -440,6 +447,7 @@ The manifest uses these fields.
 Edits to existing strokes, layers, text, or images require a different
 workflow. The relay refuses an unsupported capture and a changed head.
 The command prints the accepted revision and capture digest on success.
-If the connection drops, keep both files and inspect the relay page before
-trying again. This command leaves the capture files and live notebook store
-unchanged.
+If the reply is lost or the head changes, keep both files and inspect the
+relay page. Updating the head and retrying an old capture can restore a
+stroke erased after the first attempt. The command leaves the capture
+files and live notebook store intact.
