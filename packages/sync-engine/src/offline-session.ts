@@ -71,6 +71,8 @@ interface PersistedState {
     /** Highest snapshot seq applied (triggers re-bootstrap). */
     lastSnapshotSeq?: number
     relayAuthority?: string | null
+    /** Snapshot seq adopted from a relay read, rather than a PUT receipt. */
+    observedSnapshotSeq?: number
 }
 
 export type SyncStatus =
@@ -151,6 +153,7 @@ export class OfflineSession {
      *  snapshot.seq means re-bootstrap: covers compaction and ops with no
      *  replayable delta (image/layer), whose state lives only in the snapshot. */
     private lastSnapshotSeq = 0
+    private observedSnapshotSeq: number | undefined
     private bootstrapped = false
     private inflight: Promise<void> | null = null
     private localEdit: Promise<unknown> | null = null
@@ -237,6 +240,9 @@ export class OfflineSession {
             this.opCursor = state.opCursor ?? 0
             this.lastSnapshotSeq = state.lastSnapshotSeq ?? 0
             this.checkpointRelayAuthority = state.relayAuthority ?? null
+            if (state.observedSnapshotSeq === this.lastSnapshotSeq) {
+                this.observedSnapshotSeq = state.observedSnapshotSeq
+            }
             // LEGACY migration: pending ops used to live in the state blob.
             // Only the cache primary adopts them (a second tab adopting too
             // would double-flush; each applyOps run mints fresh ids, so the
@@ -269,6 +275,8 @@ export class OfflineSession {
             overlay: this.overlay,
             opCursor: this.opCursor,
             lastSnapshotSeq: this.lastSnapshotSeq,
+            ...(!this.opts.guardedSaves && !this.publication && this.observedSnapshotSeq !== undefined
+                ? { observedSnapshotSeq: this.observedSnapshotSeq } : {}),
             ...(this.tracksRelayAuthority && { relayAuthority: this.checkpointRelayAuthority }),
         }
         const stateBytes = new TextEncoder().encode(JSON.stringify(state))
@@ -1026,6 +1034,10 @@ export class OfflineSession {
      *  op with a lower seq is never skipped). */
     private async pushPendingOps(gen: number): Promise<void> {
         if (this.pendingOps.length === 0) return
+        const baseRevision = this.observedSnapshotSeq === this.lastSnapshotSeq
+            && (this.opCursor > 0 || this.lastSnapshotSeq > 0)
+            ? `ops:${this.opCursor}+${this.lastSnapshotSeq}`
+            : undefined
         const ops = [...this.pendingOps]
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
@@ -1073,6 +1085,7 @@ export class OfflineSession {
                 this.docId,
                 this.pageId,
                 encodeSnapshot(doc.serialize(), overlay),
+                baseRevision,
             )
             if (!merged && gen === this.generation && !this.disposed) {
                 this.lastSnapshotSeq = Math.max(this.lastSnapshotSeq, seq)
@@ -1260,6 +1273,7 @@ export class OfflineSession {
             }
             throw error
         }
+        if (snap || this.lastSnapshotSeq === 0) this.observedSnapshotSeq = this.lastSnapshotSeq
         receiptFold?.complete?.()
         let repaintNeeded = false
         const observeConfirmed = (callback: () => void) => {

@@ -110,5 +110,5 @@ export interface Transport {
     readonly usesRelayIncarnation?: boolean
     publishBrowserSave?(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt>
     /** Store a whole-page snapshot; returns its seq. */
-    putSnapshot?(doc: string, page: string, bytes: Uint8Array): Promise<{ seq: number; merged?: boolean }>
+    putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string): Promise<{ seq: number; merged?: boolean }>
 }
