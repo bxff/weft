@@ -763,10 +763,8 @@ export interface TldrawAppProps {
 
 export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
-    // The tablet's SYNC-LOOP heartbeat, not its WebSocket: 'synced' means the
-    // cloud has your edits; this chip says whether the tablet is consuming
-    // them (owner incident: 53 min of a reassuring pill while the device
-    // synced nothing). null heartbeat = unknown (fresh server), not offline.
+    // This heartbeat reports tablet contact, not per-page delivery.
+    // A null heartbeat means unknown, not disconnected.
     const [tabletStale, setTabletStale] = useState<'' | 'tablet offline' | 'a tablet offline'>('')
     useEffect(() => {
         let dead = false
@@ -1105,7 +1103,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 (desktop bottom-right, phones top-right — see .wf-dock) */}
             <div className="wf-dock" inert={pageUnavailable}>
             <LayersPanel controller={controller} />
-            <HistoryPanel docId={docId} pageId={pageId} />
+            <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
             {meta && (
                 <TemplatePanel
                     docId={docId}
@@ -1120,7 +1118,6 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 />
             )}
             <button
-                data-testid="sync-status"
                 className="wf-dock-item"
                 data-active={syncOpen}
                 style={{ cursor: 'pointer' }}
@@ -1144,13 +1141,14 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                   : 'var(--gray-7)',
                     }}
                 />
-                {status}
+                {status === 'synced' && 'Cloud '}
+                <span data-testid="sync-status">{status}</span>
             </button>
             {tabletStale !== '' && (
                 <span
                     data-testid="tablet-status"
                     className="wf-dock-item"
-                    title="A tablet's sync loop has not checked in for over a minute. 'synced' means your edits are safe in the cloud; they reach the tablet when it reconnects."
+                    title="A tablet has not checked in for over a minute. Cloud sync does not confirm what is saved on a tablet."
                     style={{ color: 'var(--yellow)', cursor: 'default' }}
                 >
                     {tabletStale}
@@ -1162,9 +1160,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                     <div className="wf-panel-body" style={panelProse}>
                         {syncDetail.state === 'synced' && (
                             <>
-                                Every change on this page is saved to your account. Your
-                                tablet picks it up the next time it syncs (within seconds
-                                while it is awake).
+                                This browser has no edits waiting to upload. This does
+                                not confirm which edits are saved on a tablet.
                             </>
                         )}
                         {syncDetail.state === 'saving-locally' && (

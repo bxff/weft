@@ -6,6 +6,7 @@
 import { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
+import { mergeNotebookCatalogue, notebookPageIds } from "./notebook-catalogue";
 import { opStorageColumn, opUsageSize, packOp, readStoredOp, storedOpSelect, type OpStorageColumn, type StoredOp } from "./op-storage";
 import { ensureUsageTriggers } from "./usage-triggers";
 import { guardDeletionLedgerStartup } from "./offline-restore-ledger";
@@ -258,7 +259,8 @@ export class CloudStore {
             CREATE TABLE IF NOT EXISTS documents (
                 user_id TEXT NOT NULL PRIMARY KEY,
                 json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                retired_notebook_pages TEXT NOT NULL DEFAULT '{}'
             );
             CREATE TABLE IF NOT EXISTS device_tokens (
                 token TEXT PRIMARY KEY,
@@ -321,7 +323,7 @@ export class CloudStore {
                 -- 1 = a revert head-rewrite: pinned at the current head, its bytes
                 -- are a past state superseding intervening ops without deleting
                 -- them. Live and time-travel treat it as authoritative for targets
-                -- at/after its op_seq (newest-snapshot rule), so stateAt(head)==live
+                -- at/after its op_seq, so stateAt(head)==live
                 -- after a revert; targets before op_seq exclude it and raw-replay.
                 -- Also exempts revert markers from SNAPSHOT_KEEP pruning.
                 revert INTEGER NOT NULL DEFAULT 0,
@@ -343,6 +345,7 @@ export class CloudStore {
             -- that never had the doc means "not synced to me yet", never "deleted".
             CREATE TABLE IF NOT EXISTS device_doc_manifests (
                 user_id TEXT NOT NULL, device TEXT NOT NULL, doc TEXT NOT NULL,
+                page_catalogue TEXT,
                 PRIMARY KEY (user_id, device, doc)
             );
             -- Per-user per-class quota overrides (bytes; 0 = explicitly
@@ -378,6 +381,13 @@ export class CloudStore {
                 PRIMARY KEY (user_id, device, doc)
             );
         `);
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='page_catalogue'").get()) {
+      this.db.run("ALTER TABLE device_doc_manifests ADD COLUMN page_catalogue TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('documents') WHERE name='retired_notebook_pages'").get()) {
+      this.db.run("ALTER TABLE documents ADD COLUMN retired_notebook_pages TEXT NOT NULL DEFAULT '{}'");
+    }
+
     // Retain each excluded doc's display info: excluding drops it from
     // GET /api/documents (the list the exclusion tree is built from), so without
     // a remembered name/type/parent the doc could never be re-included from the
@@ -573,14 +583,15 @@ export class CloudStore {
    * bytes stay identical; lagging clients re-bootstrap via 410), then every
    * snapshot pinned below the floor (unreachable by stateAt, revert markers
    * included) is retired in that transaction. Files are removed after commit
-   * and usage triggers refund the bytes. No-op for blob pages and pages with no
-   * history before the current operation.
+   * and usage triggers refund the bytes. Checkpoints at/above the floor can
+   * share an op seq (notably tablet text edits at seq 0). Keep them: offline
+   * tablets can still name an older checkpoint as the base of their edits.
    */
   clearPageHistory(
     user: string,
     doc: string,
     page: string,
-  ): { opsDeleted: number; snapshotsDeleted: number; floor: number } {
+  ): { opsDeleted: number; snapshotsDeleted: number; floor: number; olderCheckpointsRetained: boolean } {
     return this.publishPage(user, doc, page, () => {
       // After a successful clear only the head operation remains. Do not
       // create another checkpoint (and revision) when there is nothing to clear.
@@ -597,7 +608,14 @@ export class CloudStore {
       ).all(user, doc, page, floor);
       this.notePrunedPublications(user, doc, page, retired);
       for (const row of retired) this.retiredPageFiles!.push(row.path);
-      return { opsDeleted, snapshotsDeleted: retired.length, floor };
+      const latest = this.db.query<{ op_seq: number }, [string, string, string]>(
+        `SELECT op_seq FROM page_snapshots
+         WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 2`,
+      ).all(user, doc, page);
+      // A sole checkpoint is also restorable if newer ops follow it.
+      const olderCheckpointsRetained = latest.length > 1 ||
+        (latest[0] !== undefined && latest[0].op_seq < this.latestOpSeq(user, doc, page));
+      return { opsDeleted, snapshotsDeleted: retired.length, floor, olderCheckpointsRetained };
     });
   }
 
@@ -2366,17 +2384,18 @@ export class CloudStore {
      *  (merge-only, no deletion authority). */
     deviceKey: string | null,
   ): string {
-    type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown } & {
+    return this.db.transaction(() => this.mergeDocumentsLocked(userId, incomingJson, deviceKey)).immediate();
+  }
+
+  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null): string {
+    type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseDocs = (json: string): Doc[] => {
-      try {
-        const v = JSON.parse(json) as { documents?: unknown };
-        return Array.isArray(v.documents) ? (v.documents as Doc[]) : [];
-      } catch {
-        return [];
-      }
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown } => {
+      try { return JSON.parse(json) ?? {}; }
+      catch { return {}; }
     };
+    const parseDocs = (documents: unknown): Doc[] => Array.isArray(documents) ? documents : [];
     const lm = (d: Doc): number => {
       const v = d.lastModified;
       const n = typeof v === "string" ? Number(v) : v;
@@ -2388,8 +2407,19 @@ export class CloudStore {
       d !== null &&
       typeof (d as Doc).id === "string" &&
       ((d as Doc).id as string).length > 0;
-    const incoming = parseDocs(incomingJson).filter(isDoc);
-    const stored = parseDocs(this.getDocuments(userId));
+    const report = parseManifest(incomingJson);
+    const incoming = parseDocs(report.documents).filter(isDoc);
+    const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents);
+    const deletedSidecar = deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
+      ? new Map(Object.entries(report.nativeDeletedPages)) : new Map<string, unknown>();
+    const retired = new Map(Object.entries(JSON.parse(
+      this.db.query<{ retired: string }, [string]>(
+        "SELECT retired_notebook_pages AS retired FROM documents WHERE user_id=?",
+      ).get(userId)?.retired ?? "{}",
+    ) as Record<string, string[]>));
+    let retiredChanged = false;
+    const priorCatalogues = deviceKey ? this.deviceCatalogues(userId, deviceKey) : new Map<string, string[]>();
+    const reportedCatalogues = new Map<string, string[]>();
 
     // #80: per-field LWW for name and parent, so a web MOVE can never clobber
     // a concurrent tablet RENAME (and vice versa). Each doc may carry
@@ -2399,9 +2429,9 @@ export class CloudStore {
     //    claim nothing, so carried-through values can't win;
     //  - a writer WITHOUT them (the daemon; legacy clients) claims both at
     //    its whole-doc lastModified, matching the device's single-stamp
-    //    model. Everything else (pages, template, cover…) still follows the
-    //    whole-doc lastModified winner, and the stored doc records the merged
-    //    stamps for the next round.
+    //    model. Unversioned metadata follows the whole-doc winner, while
+    //    notebook membership compares the device's own previous report. The
+    //    stored document records merged stamps for the next round.
     type Stamps = { name?: number; parent?: number };
     const stampsOf = (d: Doc): Stamps | null => {
       const fs = (d as { fieldStamps?: unknown }).fieldStamps;
@@ -2432,10 +2462,10 @@ export class CloudStore {
       const s = stampsOf(d);
       return s?.[f] ?? lm(d);
     };
-    const mergeDoc = (prev: Doc, next: Doc): Doc => {
+    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
-      const base = lm(next) >= lm(prev) ? { ...next } : { ...prev };
-      const out: Doc = base;
+      const nextWins = lm(next) >= lm(prev);
+      const out: Doc = nextWins ? { ...next } : { ...prev };
       const stamps: Stamps = {};
       for (const f of ["name", "parent"] as const) {
         const nextClaim = claim(next, f, prev[f]);
@@ -2471,6 +2501,35 @@ export class CloudStore {
       };
       const prevPages = pagesOf(prev);
       const nextPages = pagesOf(next);
+      const previouslyRetired = retired.get(id);
+      // A missing .content is reported as an empty notebook by old daemons.
+      // Let a later valid PDF/EPUB repair that placeholder; do not guess
+      // notebook membership without any positive notebook evidence.
+      const knownNotebook = (prev.type === "notebook" && next.type === "notebook") || !!previouslyRetired?.length;
+      const current = notebookPageIds(prev) ?? (knownNotebook ? [] : null);
+      if (current) {
+        const deleted = new Set(previouslyRetired);
+        // Session/API clients can still submit an explicit, newer catalogue
+        // for this supplied doc (legacy PUT contract). Unlike tablet reports,
+        // that is not a partial local observation, but it cannot retire or
+        // restore a natively retired page, or erase the last live page.
+        const requested = !deviceKey && nextWins
+          ? notebookPageIds(next)?.filter(pid => !deleted.has(pid)) : undefined;
+        const catalogue = requested?.length
+          ? requested
+          : mergeNotebookCatalogue(current, reported, priorCatalogues.get(id), deleted, nativeDeletes);
+        const preferred = nextWins ? nextPages : prevPages;
+        out.type = "notebook";
+        out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
+        const live = new Set(catalogue);
+        for (const field of ["coverPage", "lastOpenedPage"]) {
+          if (typeof out[field] === "string" && !live.has(out[field])) delete out[field];
+        }
+        if (deleted.size > (previouslyRetired?.length ?? 0)) {
+          retired.set(id, [...deleted]);
+          retiredChanged = true;
+        }
+      }
       const basePages = pagesOf(out);
       const allStamps = stamps as unknown as Record<string, number>;
       for (const [pid, basePage] of basePages) {
@@ -2506,7 +2565,35 @@ export class CloudStore {
     for (const d of incoming) {
       incomingIds.add(d.id);
       const prev = merged.get(d.id);
-      merged.set(d.id, prev ? mergeDoc(prev, d) : d);
+      const catalogue = deviceKey ? notebookPageIds(d) : null;
+      const deletedIds = deletedSidecar.get(d.id);
+      const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
+        ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
+        : []);
+      const prior = priorCatalogues.get(d.id);
+      if (prev) {
+        merged.set(d.id, mergeDoc(d.id, prev, d, catalogue, nativeDeletes));
+      } else {
+        // An excluded/unlisted notebook can reappear. Do not infer a
+        // restoration of retired pages just because a stale device has them.
+        const retiredPages = new Set(retired.get(d.id));
+        if (retiredPages.size) {
+          if (!notebookPageIds(d)) continue;
+          d.pages = (d.pages as { id: string }[]).filter(p => !retiredPages.has(p.id));
+          if (!(d.pages as unknown[]).length) continue;
+        }
+        merged.set(d.id, d);
+      }
+      if (catalogue) {
+        // Missing/unaccepted removals must not forget what this tablet saw.
+        // In particular, a safe-last-page refusal is retryable once the
+        // same tablet reports a valid replacement along with its tombstone.
+        const committed = new Set(retired.get(d.id));
+        const accepted = new Set([...nativeDeletes].filter(id => committed.has(id)));
+        reportedCatalogues.set(d.id, mergeNotebookCatalogue(prior ?? [], catalogue, prior, new Set(), accepted));
+      } else if (prior) {
+        reportedCatalogues.set(d.id, prior);
+      }
     }
     if (deviceKey && incoming.length > 0) {
       // MULTI-TABLET deletion authority: a device may only delete docs it
@@ -2558,6 +2645,7 @@ export class CloudStore {
         userId,
         deviceKey,
         [...incomingIds],
+        reportedCatalogues,
       );
     }
 
@@ -2586,7 +2674,18 @@ export class CloudStore {
 
     const json = JSON.stringify({ documents: [...merged.values()] });
     this.putDocuments(userId, json);
+    if (retiredChanged) {
+      this.db.run("UPDATE documents SET retired_notebook_pages=? WHERE user_id=?",
+        [JSON.stringify(Object.fromEntries(retired)), userId]);
+    }
     return json;
+  }
+
+  private deviceCatalogues(userId: string, deviceKey: string): Map<string, string[]> {
+    const rows = this.db.query<{ doc: string; page_catalogue: string }, [string, string]>(
+      "SELECT doc, page_catalogue FROM device_doc_manifests WHERE user_id=? AND device=? AND page_catalogue IS NOT NULL",
+    ).all(userId, deviceKey);
+    return new Map(rows.map(({ doc, page_catalogue }) => [doc, JSON.parse(page_catalogue) as string[]]));
   }
 
   /** True when ANY device's manifest contains this doc (device-backed). */
@@ -2613,6 +2712,7 @@ export class CloudStore {
     userId: string,
     deviceKey: string,
     docs: string[],
+    catalogues: Map<string, string[]>,
   ): void {
     this.db.transaction(() => {
       this.db.run(
@@ -2620,9 +2720,12 @@ export class CloudStore {
         [userId, deviceKey],
       );
       const ins = this.db.query(
-        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc) VALUES (?,?,?)",
+        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc, page_catalogue) VALUES (?,?,?,?)",
       );
-      for (const d of docs) ins.run(userId, deviceKey, d);
+      for (const d of docs) {
+        const catalogue = catalogues.get(d);
+        ins.run(userId, deviceKey, d, catalogue ? JSON.stringify(catalogue) : null);
+      }
     })();
   }
 
@@ -3047,20 +3150,11 @@ export class CloudStore {
     );
   }
 
-  /** The snapshot best-suited to reconstruct op seq `target`: the newest one
-   *  (by seq) whose folded-in op head (op_seq) is <= target. Null when none
-   *  qualifies (replay from an empty doc).
-   *
-   *  Revert snapshots are NOT skipped — they are authoritative checkpoints for
-   *  any target at/after the op head they pin (op_seq). This is the SAME
-   *  selection rule the live path uses (latestSnapshot = newest by seq, no
-   *  revert filter), so stateAt(head) == reconstructDevicePage(head) even after
-   *  a revert. A revert pins the past state at the current head H; for target
-   *  >= H the revert snapshot is the base and only ops in (H, target] replay,
-   *  reproducing the reverted state (plus any post-revert edits) exactly as the
-   *  device sees them. For target < H the revert (op_seq H) is excluded by the
-   *  op_seq<=target bound, so an older faithful checkpoint + raw replay yields
-   *  the truthful pre-revert state at that past op seq. */
+  /** Choose the latest covered op cursor within the target, breaking ties
+   *  by snapshot sequence (several tablet checkpoints can share a cursor).
+   *  Compaction writes a new row at an older floor. That row cannot replace
+   *  a retained revert checkpoint at a later cursor, since replaying the
+   *  revert marker alone cannot reproduce the restored state. */
   private snapshotForSeq(
     user: string,
     doc: string,
@@ -3073,7 +3167,8 @@ export class CloudStore {
         [string, string, string, number]
       >(
         `SELECT op_seq, path, size, sha256 FROM page_snapshots
-                 WHERE user_id=? AND doc=? AND page=? AND op_seq<=? ORDER BY seq DESC LIMIT 1`,
+                 WHERE user_id=? AND doc=? AND page=? AND op_seq<=?
+                 ORDER BY op_seq DESC, seq DESC LIMIT 1`,
       )
       .get(user, doc, page, target);
     if (!row) return null;
@@ -3184,8 +3279,8 @@ export class CloudStore {
    * Revert the live head to a past op seq `target` WITHOUT losing history.
    *
    * Two coupled writes make the reverted state authoritative for BOTH the live
-   * device path and time-travel, using the ONE snapshot-selection rule
-   * (snapshotForSeq/latestSnapshot both pick the newest snapshot by seq):
+   * device path and time-travel, since both select the new snapshot at the
+   * post-revert head:
    *
    *  1) Append a no-op revert MARKER op, advancing the op head from H to H'.
    *     The marker carries no ink/overlay payload, so reconstruct ignores it —
@@ -3328,7 +3423,7 @@ export class CloudStore {
    * opsSince(op_seq)) is byte-identical before and after this call — the live
    * device path (reconstructDevicePage) and any time-travel target >= H.
    * Proof: the new checkpoint pins op_seq=H and its bytes == stateAt(H), and
-   * snapshotForSeq/latestSnapshot both pick the newest snapshot by seq; for any
+   * both live and historical replay select that head checkpoint; for any
    * target >= H the base becomes this checkpoint and only ops in (H, target]
    * replay — the same result as before, since replaying (0, H] then (H, target]
    * folds into the checkpoint.

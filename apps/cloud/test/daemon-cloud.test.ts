@@ -541,6 +541,115 @@ itDaemon('solo tablet Undo and Redo do not replace the local drawing after brows
     }
 }, 30_000)
 
+itDaemon('an already paired sibling cannot erase an offline-unseen page by editing ink', async () => {
+    const disk = mkdtempSync(join(tmpdir(), 'weft-catalogue-offline-'))
+    const notebook = crypto.randomUUID()
+    const [first, second, third, fourth] = Array.from({ length: 4 }, () => crypto.randomUUID())
+    const headers = { authorization: 'Bearer dev:catalogue-partition-test' }
+    const documents = async (withAuth: Record<string, string> = headers) =>
+        (await (await fetch(`${cloudUrl}/api/documents`, { headers: withAuth })).json() as {
+            documents: { id: string; create?: boolean; lastModified?: number; pages: { id: string }[] }[]
+        }).documents.find(d => d.id === notebook)
+    const order = async () => (await documents())?.pages.map(p => p.id)
+    const endpoint = (page: string) => `${cloudUrl}/api/documents/${notebook}/pages/${page}/rm`
+    const device = async (name: string) => {
+        const dir = join(disk, name), home = join(dir, 'xochitl'), templates = join(dir, 'templates')
+        mkdirSync(join(home, notebook), { recursive: true })
+        mkdirSync(templates)
+        const paired = await fetch(`${cloudUrl}/api/pair`, { headers, method: 'POST', body: '{}' })
+        expect(paired.ok).toBe(true)
+        const { token } = await paired.json() as { token: string }
+        const config = join(dir, 'cloud.json')
+        writeFileSync(config, JSON.stringify({ url: cloudUrl, token }))
+        let child: Subprocess | undefined
+        return {
+            headers: { 'x-device-token': token },
+            meta(stamp: number) {
+                writeFileSync(join(home, `${notebook}.metadata`), JSON.stringify({
+                    type: 'DocumentType', parent: '', visibleName: 'Causality fixture', lastModified: String(stamp),
+                }))
+            },
+            catalogue(pages: string[], deleted?: string) {
+                writeFileSync(join(home, `${notebook}.content`), JSON.stringify({
+                    fileType: 'notebook', formatVersion: 2, cPages: {
+                        pages: pages.map(id => id === deleted ? { id, deleted: { value: 1 } } : { id }),
+                    },
+                }))
+            },
+            ink(page: string, bytes: Uint8Array) { writeFileSync(join(home, notebook, `${page}.rm`), bytes) },
+            start() {
+                child = spawn([DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', home,
+                    '--templates-dir', templates, '--cloud-config', config],
+                { env: { ...process.env, CLOUD_PULL_SECS: '1' }, stdout: 'ignore', stderr: 'ignore' })
+            },
+            async stop() {
+                if (child) { child.kill(); await child.exited; child = undefined }
+            },
+        }
+    }
+    const a = await device('a'), b = await device('b'), newlyPaired = await device('new-pairing')
+    const stamp = Date.now() + 60_000 // deliberately newer than the competing catalogue
+    const initial = pageWith([[0, 0, 40, 1]])
+    const updated = pageWith([[0, 0, 40, 1], [300, 300, 350, 350]])
+    const publishedInk = async (id: string, bytes: Uint8Array) => {
+        const r = await fetch(endpoint(id), { headers })
+        return r.ok && bytesEqual(new Uint8Array(await r.arrayBuffer()), bytes)
+    }
+    try {
+        for (const tablet of [a, b]) {
+            tablet.catalogue([first, second])
+            tablet.ink(second, initial)
+            tablet.meta(stamp)
+        }
+        a.start()
+        await until(async () => await publishedInk(second, initial) ? true : null)
+        b.start()
+        await until(async () => {
+            const replicaDoc = await documents(b.headers)
+            return replicaDoc && !replicaDoc.create ? true : null
+        })
+        await Promise.all([a.stop(), b.stop()])
+
+        // A adds a page before B comes back. B only edited the ink on an existing page.
+        a.catalogue([first, second, third]); a.meta(stamp + 1)
+        a.ink(third, initial)
+        a.start()
+        await until(async () => (await order())?.includes(third) && await publishedInk(third, initial) ? true : null)
+        b.ink(second, updated); b.meta(stamp + 2)
+        b.start()
+        await until(async () => await publishedInk(second, updated) ? true : null)
+        expect(await order()).toEqual([first, second, third])
+        expect(await publishedInk(third, initial)).toBe(true)
+
+        // An explicit removal of an observed page, unlike mere absence, survives B.
+        await Promise.all([a.stop(), b.stop()])
+        a.catalogue([first, second, third], first); a.meta(stamp + 3)
+        a.start()
+        await until(async () => (await order())?.join(',') === [second, third].join(',') ? true : null)
+        b.meta(stamp + 4); b.start()
+        await until(async () => (await documents())?.lastModified === stamp + 4 ? true : null)
+        expect(await order()).toEqual([second, third])
+
+        // First report through a new pairing: a pre-existing offline page
+        // must become visible, not get remembered as already published. Keep
+        // the canonical order, the unseen third page, and first's deletion.
+        newlyPaired.catalogue([fourth, first, second])
+        newlyPaired.ink(fourth, updated); newlyPaired.meta(stamp + 5)
+        newlyPaired.start()
+        await until(async () => await publishedInk(fourth, updated) ? true : null)
+        expect(await order()).toEqual([second, third, fourth])
+        await newlyPaired.stop()
+        const restartStamp = stamp + 40_000
+        newlyPaired.meta(restartStamp)
+        newlyPaired.start()
+        await until(async () => ((await documents())?.lastModified ?? 0) >= restartStamp ? true : null)
+        expect(await order()).toEqual([second, third, fourth])
+    } finally {
+        await Promise.all([a.stop(), b.stop(), newlyPaired.stop()])
+        rmSync(disk, { recursive: true, force: true })
+    }
+}, 40_000)
+
 itDaemon('a tablet-token save reaches the local daemon through the change feed', async () => {
     const before = await until(async () => {
         const response = await cloudPage()
