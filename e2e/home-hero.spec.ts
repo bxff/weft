@@ -38,7 +38,7 @@ for (const [width, height, dpr] of [
             await expect(page.getByRole('link', { name: 'Read the docs' })).toBeVisible()
             const demo = page.getByRole('link', { name: 'Demo →', exact: true })
             await expect(demo).toBeVisible()
-            await expect(demo).toHaveAttribute('href', 'https://youtu.be/uYMFoHzWZNQ')
+            await expect(demo).toHaveAttribute('href', 'https://youtu.be/hZe5F_M9wms')
             await expect(demo.and(page.locator('a[href="/docs"] + a.wf-link'))).toHaveCount(1)
             await expect(page.locator('footer')).not.toContainText('©')
             await expect(page.getByRole('link', { name: 'bxff/weft', exact: true })).toHaveAttribute('href', 'https://github.com/bxff/weft')

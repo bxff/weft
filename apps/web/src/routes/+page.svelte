@@ -53,7 +53,7 @@
                     {#if ready}<a href="/library" class="wf-cta">Open your notes</a>{/if}
                     <a href={docsUrl()} class="wf-link" style:margin-left={ready ? '1rem' : undefined} style="display: inline-block; white-space: nowrap">Read the docs &rarr;</a>
                 {/if}
-                <a href="https://youtu.be/uYMFoHzWZNQ" class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Demo &rarr;</a>
+                <a href="https://youtu.be/hZe5F_M9wms" class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Demo &rarr;</a>
             </p>
 
             {#if heroImage}
