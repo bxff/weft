@@ -26,7 +26,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
-import type { RecoveryImport } from "./recovery-import";
+import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
 import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
 import {
   reconstructRm,
@@ -235,6 +235,10 @@ export class CloudStore {
             );
             CREATE TABLE IF NOT EXISTS recovery_imports (
                 user_id TEXT PRIMARY KEY, digest TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS duplicate_recoveries (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, source_doc TEXT NOT NULL,
+                digest TEXT NOT NULL, PRIMARY KEY (user_id, doc)
             );
             CREATE TABLE IF NOT EXISTS thumbnails (
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
@@ -1052,6 +1056,109 @@ export class CloudStore {
       storageCheck("after");
       return "created";
     });
+  }
+
+  recoverDuplicate(
+    user: string, { source, target, checkpoint }: DuplicateRecovery,
+    storageCheck: (stage: "before" | "after") => void,
+  ) {
+    type Notebook = {
+      id: string; type: string; deleted?: boolean; parent?: string; lastModified?: number;
+      pages?: { id: string; template?: string; deleted?: boolean }[];
+    };
+    const conflict = (error: string) => ({ error });
+    const plan = () => {
+      const receipt = this.db.query<{ source_doc: string; digest: string }, [string, string]>(
+        "SELECT source_doc, digest FROM duplicate_recoveries WHERE user_id=? AND doc=?",
+      ).get(user, target);
+      if (receipt) {
+        return receipt.source_doc === source && receipt.digest === checkpoint
+          ? { status: "applied" as const, pages: [] }
+          : conflict("This duplicate already has a recovery receipt");
+      }
+      const { documents } = JSON.parse(this.getDocuments(user)) as { documents: Notebook[] };
+      const sourceBook = documents.find(d => d.id === source);
+      const targetBook = documents.find(d => d.id === target);
+      const livePages = (doc: Notebook | undefined) => {
+        if (doc?.type !== "notebook" || doc.deleted || doc.parent === "trash" || !Array.isArray(doc.pages)) return null;
+        const pages = doc.pages.filter(p => !p?.deleted);
+        if (pages.some(p => typeof p?.id !== "string" || !p.id || (p.template && p.template !== "Blank")) ||
+            new Set(pages.map(p => p.id)).size !== pages.length) return null;
+        return pages;
+      };
+      const sourcePages = livePages(sourceBook);
+      const targetPages = livePages(targetBook);
+      if (!sourcePages?.length || sourcePages.length > 32 || sourcePages.length !== targetPages?.length) {
+        return conflict("Choose two live, synced blank-template notebooks with the same 1–32 pages");
+      }
+      if (this.isDocExcluded(user, source) || this.isDocExcluded(user, target)) {
+        return conflict("Both notebooks must be included in sync");
+      }
+      const byNative = new Map<string, { page: string; bytes: Uint8Array; seq: number }>();
+      let bytes = 0;
+      const maxBytes = 16 * 1024 * 1024;
+      for (const { id } of targetPages) {
+        const current = this.getPage(user, target, id);
+        if (!current || this.isOpModePage(user, target, id) || this.getOverlay(user, target, id) !== null ||
+            this.listAssets(user, target, id).length) {
+          return conflict("Duplicate pages must be synced as untouched native pages with no assets");
+        }
+        bytes += current.bytes.byteLength;
+        if (bytes > maxBytes) return conflict("Duplicate recovery is limited to 16 MiB of native pages");
+        if (sha256hex(current.bytes) !== current.revision || byNative.has(current.revision)) {
+          return conflict("Duplicate pages cannot be matched uniquely by their native bytes");
+        }
+        const seq = this.db.query<{ seq: number | null }, [string, string, string]>(
+          "SELECT MAX(seq) AS seq FROM changes WHERE user_id=? AND doc=? AND page=?",
+        ).get(user, target, id)?.seq ?? 0;
+        byNative.set(current.revision, { page: id, bytes: current.bytes, seq });
+      }
+      let checkpointBytes = 0;
+      let hasOverlay = false;
+      const entries = [];
+      for (const { id } of sourcePages) {
+        const row = this.latestSnapshotRow(user, source, id);
+        checkpointBytes += row?.size ?? 0;
+        if (!row?.sha256 || checkpointBytes > maxBytes || row.op_seq !== this.latestOpSeq(user, source, id) ||
+            this.listAssets(user, source, id).length) {
+          return conflict("Source pages need complete checksummed checkpoints without images or pending operations");
+        }
+        const state = this.readRecoveryPage(user, source, id, null, null, { assetPresenceOnly: true });
+        if (!state?.body || state.body.missingAssets.length ||
+            state.body.overlay.shapes.some(s => !["text", "geo", "arrow", "line", "draw-native"].includes(s.kind))) {
+          return conflict("Source checkpoints must contain supported editable shapes and no images");
+        }
+        const match = byNative.get(state.body.nativeSha256);
+        if (!match) return conflict("Every duplicate page must match one source checkpoint byte for byte");
+        byNative.delete(state.body.nativeSha256);
+        const overlay = state.body.overlay;
+        hasOverlay ||= overlay.shapes.length > 0;
+        entries.push({ sourcePage: id, targetPage: match.page, sourceRevision: state.body.revision,
+          nativeSha256: state.body.nativeSha256, targetSeq: match.seq, overlay, native: match.bytes });
+      }
+      if (!hasOverlay) return conflict("The selected source has no editable shapes to recover");
+      const pages = entries.map(({ sourcePage, targetPage, sourceRevision }) =>
+        ({ sourcePage, targetPage, sourceRevision }));
+      const generations = entries.map(({ nativeSha256, targetSeq, overlay }) =>
+        [nativeSha256, targetSeq, sha256hex(Buffer.from(JSON.stringify(overlay)))]);
+      const digest = sha256hex(Buffer.from(JSON.stringify([
+        "duplicate-recovery-v1", user, source, target, targetBook, pages, generations,
+      ])));
+      if (checkpoint === undefined) return { status: "preview" as const, checkpoint: digest, pages };
+      if (digest !== checkpoint) return conflict("The source checkpoint or duplicate changed; preview again");
+      storageCheck("before");
+      for (const { targetPage, native, overlay } of entries) {
+        this.putSnapshot(user, target, targetPage, encodeSnapshot(native, overlay), false, 0);
+        this.recordOpChange(user, target, targetPage, "recovery");
+      }
+      this.db.run("INSERT INTO duplicate_recoveries VALUES (?,?,?,?)", [user, target, source, digest]);
+      storageCheck("after");
+      return { status: "applied" as const, pages };
+    };
+    // Preview reads one consistent version. Apply validates the entire notebook
+    // again in the same durable publisher that writes every destination page.
+    return checkpoint === undefined ? this.db.transaction(plan)()
+      : this.publishPage(user, target, "", plan);
   }
 
   /** Snapshot filenames and both relay-created directories must survive
