@@ -700,6 +700,164 @@ impl PageUploadAck {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeBranchManifest {
+    doc: String,
+    page: String,
+    head: String,
+    base_revision: String,
+    base_sha256: String,
+    branch_sha256: String,
+    base_file: PathBuf,
+    branch_file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeBranchAck {
+    #[serde(flatten)]
+    page: PageUploadAck,
+    branch_sha256: String,
+}
+
+/// Publish a sealed pair of .rm files from a separate native view. The caller
+/// owns the capture and keeps it on disk through an ambiguous or stale send.
+/// This command does not open the live library or claim any D-Bus names.
+pub async fn publish_native_branch(
+    manifest_path: &std::path::Path,
+    config_path: &PathBuf,
+    native_root: &std::path::Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Path};
+
+    let parent = manifest_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent)?;
+    if [
+        native_root,
+        Path::new("/home/root/.local/share/remarkable/xochitl"),
+    ]
+    .iter()
+    .any(|root| {
+        parent.starts_with(root)
+            || std::fs::canonicalize(root).is_ok_and(|root| parent.starts_with(root))
+    }) {
+        return Err("stage the native branch outside the live notebook store".into());
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&parent)?;
+    let read_staged = |name: &Path, max_bytes: u64| -> std::io::Result<Vec<u8>> {
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid staged file");
+        let mut components = name.components();
+        let Some(Component::Normal(name)) = components.next() else {
+            return Err(invalid());
+        };
+        if components.next().is_some() {
+            return Err(invalid());
+        }
+        let name = CString::new(name.as_bytes())?;
+        // Anchor the read to the already opened directory and reject symlinks.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // openat returned a new file descriptor owned by this call.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let info = file.metadata()?;
+        if !info.is_file() || info.nlink() != 1 || info.len() > max_bytes {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    };
+    let manifest_name = manifest_path
+        .file_name()
+        .ok_or("invalid manifest filename")?;
+    let manifest: NativeBranchManifest =
+        serde_json::from_slice(&read_staged(Path::new(manifest_name), 8 * 1024)?)?;
+    let config = load_config(config_path).ok_or("invalid relay configuration")?;
+    let path_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    if !path_id(&manifest.doc) || !path_id(&manifest.page) {
+        return Err("invalid document or page ID".into());
+    }
+    if manifest.base_file == manifest.branch_file {
+        return Err("stage the base and incoming revision in separate files".into());
+    }
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let base = read_staged(&manifest.base_file, MAX_BYTES)?;
+    let branch = read_staged(&manifest.branch_file, MAX_BYTES)?;
+    if crate::store::sha256_hex(&base) != manifest.base_sha256
+        || crate::store::sha256_hex(&branch) != manifest.branch_sha256
+    {
+        return Err("staged file digest changed".into());
+    }
+    let url = format!(
+        "{}/api/documents/{}/pages/{}/native-branch",
+        config.url.trim_end_matches('/'),
+        manifest.doc,
+        manifest.page
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = send_paced(
+        client
+            .put(url)
+            .header("x-device-token", config.token)
+            .header("x-base-revision", manifest.base_revision)
+            .header("x-weft-native-base-sha256", manifest.base_sha256)
+            .header("if-match", format!("\"{}\"", manifest.head))
+            .header("x-client-id", CLIENT_ID)
+            .body(branch),
+    )
+    .await?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("HTTP {}", response.status()).into());
+    }
+    let ack: NativeBranchAck = bounded_json(response, 4096)
+        .await
+        .ok_or("invalid publication acknowledgment")?;
+    if ack.branch_sha256 != manifest.branch_sha256
+        || !ack.page.revision.starts_with("ops:")
+        || !ack.page.is_valid_for(&manifest.branch_sha256)
+    {
+        return Err("invalid publication acknowledgment".into());
+    }
+    Ok(serde_json::json!({
+        "revision": ack.page.revision,
+        "merged": ack.page.merged,
+        "branchSha256": ack.branch_sha256,
+    }))
+}
+
 /// Returns true when the page is fully IN SYNC ON DISK after this call —
 /// not merely "the PUT landed". A merged push whose pull-back failed used to
 /// report success through the pushed-hash proxy, advancing the change-feed

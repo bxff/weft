@@ -41,6 +41,23 @@ async fn main() {
     let xochitl_dir = PathBuf::from(arg("--xochitl-dir").unwrap_or_else(|| {
         "/home/root/.local/share/remarkable/xochitl".to_string()
     }));
+    if flag("--publish-native-branch") {
+        let (Some(manifest), Some(config)) =
+            (arg("--publish-native-branch"), arg("--cloud-config"))
+        else {
+            eprintln!("Usage: rmsyncd --publish-native-branch MANIFEST --cloud-config CONFIG");
+            std::process::exit(2);
+        };
+        let manifest = std::path::Path::new(&manifest);
+        match cloud::publish_native_branch(manifest, &config.into(), &xochitl_dir).await {
+            Ok(receipt) => println!("{receipt}"),
+            Err(error) => {
+                eprintln!("cloud: native branch was not confirmed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let port: u16 = arg("--port").and_then(|p| p.parse().ok()).unwrap_or(9000);
     let no_dbus = flag("--no-dbus");
 

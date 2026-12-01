@@ -27,6 +27,7 @@ import { basename, dirname, join, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
 import type { RecoveryImport } from "./recovery-import";
 import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
+import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import {
   reconstructRm,
   contentBeyond,
@@ -135,6 +136,14 @@ export class CheckpointUnavailableError extends Error {
     super("required checkpoint is unavailable", { cause });
   }
 }
+
+export class NativeBranchConflict extends Error {
+  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch") {
+    super(reason);
+  }
+}
+
+type NativeBranchProof = { head: string; baseSha256: string };
 
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
@@ -1257,6 +1266,71 @@ export class CloudStore {
     }
     const ops = this.opsInRange(user, doc, page, snapOpSeq, opHead);
     return reconstructRm(snapRm, ops, DEVICE_BRIDGE_AUTHOR);
+  }
+
+  /** A reconstructable state isn't always a state ever published for this page. */
+  private hasPublishedNativeBase(user: string, doc: string, page: string, marker: string): boolean {
+    if (/^[0-9a-f]{64}$/.test(marker)) {
+      return this.getPage(user, doc, page)?.revision === marker;
+    }
+    const snapshot = /^ops:(\d+)\+(\d+)$/.exec(marker);
+    if (!snapshot) return false;
+    const opHead = Number(snapshot[1]);
+    const snapSeq = Number(snapshot[2]);
+    if (!Number.isSafeInteger(opHead) || !Number.isSafeInteger(snapSeq) || opHead + snapSeq <= 0) {
+      return false;
+    }
+    return this.db.query(
+      "SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=? AND op_seq=?",
+    ).get(user, doc, page, snapSeq, opHead) !== null
+      || this.db.query(
+        "SELECT 1 FROM changes WHERE user_id=? AND doc=? AND page=? AND revision=? LIMIT 1",
+      ).get(user, doc, page, marker) !== null;
+  }
+
+  applyNativeBranch(
+    user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
+    originClient: string, proof: NativeBranchProof, checkStorage: (before: number, after: number) => void,
+  ): { revision: string; changed: boolean; merged: boolean } {
+    return this.publishPage(user, doc, page, () => {
+      if (!this.isOpModePage(user, doc, page)) {
+        throw new NativeBranchConflict("native-base-unproven");
+      }
+      const current = this.reconstructDevicePage(user, doc, page);
+      if (proof.head !== current.revision) {
+        throw new NativeBranchConflict("native-head-changed");
+      }
+      const base = baseRevision === current.revision ? current.bytes
+        : this.hasPublishedNativeBase(user, doc, page, baseRevision)
+          ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
+      if (!base || sha256hex(base) !== proof.baseSha256) {
+        throw new NativeBranchConflict("native-base-unproven");
+      }
+      const head = RmDocument.parse(current.bytes);
+      const staged = stagedInkAdditions(base, bytes, head);
+      if (!staged) {
+        throw new NativeBranchConflict("unsupported-native-branch");
+      }
+      const { operations, newInk } = staged;
+      if (operations.length) {
+        const usage = this.usageBytes(user, "created");
+        const stagedCount = this.stagedPageFiles!.length;
+        this.appendOps(user, doc, page, operations.map(encodeOp), DEVICE_BRIDGE_AUTHOR);
+        if (!preservesStagedInk(head, this.reconstructDevicePage(user, doc, page).bytes, operations, newInk)) {
+          throw new NativeBranchConflict("unsupported-native-branch");
+        }
+        if (this.stagedPageFiles!.length > stagedCount) {
+          this.pruneSupersededSnapshots(user, doc, page);
+        }
+        checkStorage(usage, this.usageBytes(user, "created"));
+        this.recordOpChange(user, doc, page, originClient);
+      }
+      return {
+        revision: this.deviceRevision(user, doc, page),
+        changed: operations.length > 0,
+        merged: Buffer.compare(current.bytes, base) !== 0,
+      };
+    });
   }
 
   /**

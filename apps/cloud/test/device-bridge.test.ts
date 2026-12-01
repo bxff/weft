@@ -151,6 +151,88 @@ test('full round-trip converges a second web peer (store level)', () => {
     expect(liveLines(peerRm)).toBe(2)
 })
 
+test('a separately staged ink branch merges from its pinned base, never the live head', async () => {
+    const relay = startCloud({ port: 0 })
+    const store = relay.store
+    const token = store.mintDeviceToken(U, 'test tablet')
+    const url = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`
+    const hash = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
+    try {
+        const empty = RmDocument.empty(TABLET_AUTHOR).serialize()
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(tabletDraw(empty, draw(10))))
+        const base = store.reconstructDevicePage(U, D, P)
+        const browser = RmDocument.parse(tabletDraw(base.bytes, draw(20), WEB_AUTHOR))
+        const concurrentLayer = browser.createLayer('Concurrent layer', { authorUuid: WEB_AUTHOR })
+        const browserLine = browser.blocks.filter(block => block.type === 'sceneLineItem').at(-1)!
+        browserLine.parentId = concurrentLayer
+        browserLine.leftId = crdtId(0, 0)
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(browser.serialize()))
+        const current = store.reconstructDevicePage(U, D, P)
+        const native = tabletDraw(base.bytes, draw(30))
+        const headers = {
+            'x-device-token': token,
+            'x-base-revision': base.revision,
+            'x-weft-native-base-sha256': hash(base.bytes),
+            'if-match': `"${current.revision}"`,
+        }
+        const publish = (options = {}, bytes = native) => fetch(url, {
+            method: 'PUT',
+            headers: { ...headers, ...options },
+            body: bytes as unknown as BodyInit,
+        })
+        const changes = store.changesSince(U, 0)
+        const wrongBase = await publish({ 'x-base-revision': current.revision })
+        expect(wrongBase.status).toBe(422)
+        expect(await wrongBase.json()).toEqual({ error: 'native-base-unproven' })
+        expect((await publish({ 'x-base-revision': 'ops:999999+0' }, current.bytes)).status).toBe(422)
+        const syntheticEmpty = RmDocument.empty('c10d0000-0000-4000-a000-000000000001').serialize()
+        const fabricated = await publish({ 'x-base-revision': 'ops:0+0',
+            'x-weft-native-base-sha256': hash(syntheticEmpty) }, tabletDraw(syntheticEmpty, draw(40)))
+        expect(fabricated.status).toBe(422)
+        expect(await fabricated.json()).toEqual({ error: 'native-base-unproven' })
+        expect((await publish({ 'if-match': `"${base.revision}"` })).status).toBe(412)
+        const text = RmDocument.parse(native)
+        createRootText(text)
+        insertText(text, null, 'edited away from relay', { authorUuid: TABLET_AUTHOR })
+        const unsupported = await publish({}, text.serialize())
+        expect(unsupported.status).toBe(422)
+        expect(await unsupported.json()).toEqual({ error: 'unsupported-native-branch' })
+        const unrelated = await publish({}, tabletDraw(empty, draw(30)))
+        expect(unrelated.status).toBe(422)
+        expect(await unrelated.json()).toEqual({ error: 'unsupported-native-branch' })
+        const unsafeInk = RmDocument.parse(native)
+        const [originalInk, addedInk] = unsafeInk.blocks.filter(block => block.type === 'sceneLineItem')
+        addedInk!.line!.moveId = originalInk!.itemId
+        expect((await publish({}, unsafeInk.serialize())).status).toBe(422)
+        addedInk!.line!.moveId = null
+        addedInk!.rightId = originalInk!.itemId
+        expect((await publish({}, unsafeInk.serialize())).status).toBe(422)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(current)
+        expect(store.changesSince(U, 0)).toEqual(changes)
+
+        const accepted = await publish()
+        expect(accepted.status).toBe(200)
+        const merged = store.reconstructDevicePage(U, D, P)
+        expect(await accepted.json()).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(native) })
+        const after = RmDocument.parse(merged.bytes)
+        const starts = after.blocks.flatMap(block =>
+            block.type === 'sceneLineItem' && block.line && block.deletedLength === 0
+                ? [block.line.points[0]?.x]
+                : [],
+        )
+        expect(starts.sort()).toEqual([10, 20, 30])
+        expect(after.layers().find(layer => layer.label === 'Concurrent layer')?.nodeId).toEqual(concurrentLayer)
+        expect(after.blocks.find(block => block.type === 'sceneLineItem'
+            && block.line?.points[0]?.x === 20)).toMatchObject({ parentId: concurrentLayer })
+        // The same immutable request is safe after an ambiguous reply.
+        expect((await publish()).status).toBe(412)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(merged)
+    } finally {
+        relay.stop()
+    }
+})
+
 test('a tablet glyph PUT is incomplete -> publishes a snapshot', () => {
     const s = freshStore()
     const doc = RmDocument.empty(WEB_AUTHOR)
