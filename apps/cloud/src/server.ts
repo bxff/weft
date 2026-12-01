@@ -538,6 +538,24 @@ export function startCloud(
   ): Response | null =>
     uploadGuard(uid, doc) ??
     (overQuota(uid, cls, incoming) ? quotaError(uid, cls) : null);
+  const checkCreatedUsage = (user: string) => (before: number, after: number) => {
+    const limit = quotaFor(user, "created");
+    if (limit > 0 && after > before && after > limit) throw quotaError(user, "created", before);
+  };
+  /** Check the retained result, including server-generated checkpoints and
+   * lineage, before committing it or announcing a change. */
+  const publishWithinCreatedQuota = <T>(user: string, doc: string, page: string, write: () => T): T | Response => {
+    try {
+      return store.publishPage(user, doc, page, () => {
+        const result = write();
+        if (result instanceof Response) throw result;
+        return result;
+      }, checkCreatedUsage(user));
+    } catch (error) {
+      if (error instanceof Response) return error;
+      throw error;
+    }
+  };
   const overHeader = (req: Request, cap: number) =>
     Number(req.headers.get("content-length") ?? 0) > cap;
 
@@ -1831,7 +1849,7 @@ export function startCloud(
           }
           const author =
             typeof parsed.author === "string" ? parsed.author : null;
-          const range = store.publishPage(user, doc, page, () => {
+          const range = publishWithinCreatedQuota(user, doc, page, () => {
             store.seedSnapshotFromBlob(user, doc, page);
             {
               const g = storageGuard(
@@ -1919,14 +1937,16 @@ export function startCloud(
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
           if (guarded) {
-            const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
-              expectedAuthority === snapshotAuthority,
-              () => storageGuard(user, body.bytes.length));
-            if ("rejected" in saved) {
-              // This gate is only reachable after exact receipt lookup and
-              // the same-authority, unpruned predecessor checks.
-              saved.rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
-              return saved.rejected;
+            const saved = publishWithinCreatedQuota(user, doc, page, () =>
+              store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+                expectedAuthority === snapshotAuthority,
+                () => storageGuard(user, body.bytes.length)));
+            if (saved instanceof Response || "rejected" in saved) {
+              // Admission can fail only after exact receipt and predecessor
+              // checks. A refusal of the merged size rolls back publication.
+              const rejected = saved instanceof Response ? saved : saved.rejected;
+              rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
+              return rejected;
             }
             if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
             if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
@@ -1935,13 +1955,15 @@ export function startCloud(
           { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
           // merge-published: concurrent tablet edits (text/anchors) that this
           // client has not seen union in instead of being clobbered
-          const { seq, merged } = store.publishPage(user, doc, page, () => {
+          const saved = publishWithinCreatedQuota(user, doc, page, () => {
             const result = store.putSnapshotMerged(
               user, doc, page, body.bytes, req.headers.get("x-base-revision") ?? "",
             );
             store.recordOpChange(user, doc, page, "web");
             return result;
           });
+          if (saved instanceof Response) return saved;
+          const { seq, merged } = saved;
           emit(user, {
             type: "page.changed",
             doc,
@@ -2095,7 +2117,7 @@ export function startCloud(
           toSeq?: unknown;
           toSnapshot?: unknown;
         };
-        const result = store.publishPage(user, doc, page, () => {
+        const result = publishWithinCreatedQuota(user, doc, page, () => {
           store.seedSnapshotFromBlob(user, doc, page);
           // Restore to a stored CHECKPOINT by its snapshot seq. Op seqs cannot
           // address tablet-authored history (every daemon push folds a snapshot
@@ -2245,14 +2267,9 @@ export function startCloud(
                 (sharedTablet && store.hasLegacyPage(user, doc, page))) {
               const guard = uploadGuard(user, doc);
               if (guard) return guard;
-              const limit = quotaFor(user, "created");
               let result;
               try {
-                result = store.applyDevicePut(user, doc, page, body.bytes, base, client, (before, after) => {
-                  if (limit > 0 && after > before && after > limit) {
-                    throw quotaError(user, "created", before);
-                  }
-                }, sharedTablet);
+                result = store.applyDevicePut(user, doc, page, body.bytes, base, client, checkCreatedUsage(user), sharedTablet);
               } catch (error) {
                 if (error instanceof Response) return error;
                 if (error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {

@@ -173,6 +173,11 @@ function sha256hex(bytes: Uint8Array): string {
  */
 export type StorageClass = "created" | "sources";
 
+// Keep the checkpoint file length separate from its SQLite text lineage.
+function snapshotUsageSize(prefix: "" | "OLD." | "NEW." = ""): string {
+  return `(${prefix}size + COALESCE(length(CAST(${prefix}text_lineage AS BLOB)), 0))`;
+}
+
 /** [table, size column, storage class] for the usage triggers + backfill.
  *  `size` means the table stores a byte count; anything else is measured with
  *  length(). Every blob-bearing table must be listed or its bytes are free. */
@@ -470,31 +475,42 @@ export class CloudStore {
    * DELETE+INSERT, so the AFTER triggers stay exact across overwrites.
    */
   private initUsageTracking(): void {
-    this.db.run(
-      `CREATE TABLE IF NOT EXISTS user_usage (
+    this.db.transaction(() => {
+      this.db.run(
+        `CREATE TABLE IF NOT EXISTS user_usage (
                 user_id TEXT NOT NULL, class TEXT NOT NULL,
                 bytes INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, class)
             )`,
-    );
-    for (const [t, col, cls] of USAGE_TABLES) {
-      const ins = t === "page_ops" ? opUsageSize(this.opColumn, "NEW.") : col === "size" ? "NEW.size" : `length(NEW.${col})`;
-      const del = t === "page_ops" ? opUsageSize(this.opColumn, "OLD.") : col === "size" ? "OLD.size" : `length(OLD.${col})`;
-      ensureUsageTriggers(this.db, t, cls, del, ins);
-    }
-    this.recomputeUsage();
+      );
+      // Existing relays have size-only snapshot triggers. Replace them and
+      // reconcile their counters in the same transaction.
+      for (const event of ["ai", "ad", "au"]) {
+        this.db.run(`DROP TRIGGER IF EXISTS page_snapshots_usage_${event}`);
+      }
+      for (const [table, column, cls] of USAGE_TABLES) {
+        ensureUsageTriggers(this.db, table, cls,
+          this.usageSize(table, column, "OLD."), this.usageSize(table, column, "NEW."));
+      }
+      this.recomputeUsage();
+    }).immediate();
   }
 
-  /** Rebuild every user_usage counter from the actual table sums, healing any
-   *  historical drift. Runs once at startup; SUMs are index-backed and cheap. */
+  private usageSize(table: string, column: string, prefix: "" | "OLD." | "NEW." = ""): string {
+    if (table === "page_ops") return opUsageSize(this.opColumn, prefix);
+    if (table === "page_snapshots") return snapshotUsageSize(prefix);
+    return column === "size" ? `${prefix}size` : `length(${prefix}${column})`;
+  }
+
+  /** Rebuild every user_usage counter from the actual table sums. */
   private recomputeUsage(): void {
     this.db.transaction(() => {
       this.db.run("DELETE FROM user_usage");
-      for (const [t, col, cls] of USAGE_TABLES) {
-        const size = t === "page_ops" ? opUsageSize(this.opColumn) : col === "size" ? "size" : `length(${col})`;
+      for (const [table, column, cls] of USAGE_TABLES) {
         this.db.run(
           `INSERT INTO user_usage(user_id, class, bytes)
-             SELECT user_id, '${cls}', COALESCE(SUM(${size}), 0) FROM ${t} GROUP BY user_id
+             SELECT user_id, '${cls}', COALESCE(SUM(${this.usageSize(table, column)}), 0)
+             FROM ${table} GROUP BY user_id
            ON CONFLICT(user_id, class) DO UPDATE SET bytes = bytes + excluded.bytes`,
         );
       }
@@ -562,7 +578,7 @@ export class CloudStore {
             UNION ALL
             SELECT doc, 'ops', COALESCE(SUM(${opUsageSize(this.opColumn)}),0) FROM page_ops WHERE user_id=? GROUP BY doc
             UNION ALL
-            SELECT doc, 'snaps', COALESCE(SUM(size),0) FROM page_snapshots WHERE user_id=? GROUP BY doc
+            SELECT doc, 'snaps', COALESCE(SUM(${snapshotUsageSize()}),0) FROM page_snapshots WHERE user_id=? GROUP BY doc
          )
          GROUP BY doc ORDER BY (blob + ops + snaps + src) DESC`,
       )
@@ -1092,12 +1108,18 @@ export class CloudStore {
   /** Use a durable commit for acknowledged page writes: synchronize new checkpoint
    * files before the outer durable SQLite commit. Unlink old files only
    * after a durable transaction has removed their rows. */
-  publishPage<T>(user: string, doc: string, page: string, write: () => T): T {
-    if (this.stagedPageFiles) return this.publishPageTransaction(user, doc, page, write);
-    return withFullDurability(this.db, () => this.publishPageTransaction(user, doc, page, write), "at-least-FULL");
+  publishPage<T>(
+    user: string, doc: string, page: string, write: () => T,
+    checkStorage?: (before: number, after: number) => void,
+  ): T {
+    const transaction = () => this.publishPageTransaction(user, doc, page, write, checkStorage);
+    return this.stagedPageFiles ? transaction() : withFullDurability(this.db, transaction, "at-least-FULL");
   }
 
-  private publishPageTransaction<T>(user: string, doc: string, page: string, write: () => T): T {
+  private publishPageTransaction<T>(
+    user: string, doc: string, page: string, write: () => T,
+    checkStorage?: (before: number, after: number) => void,
+  ): T {
     const outer = this.stagedPageFiles;
     const files = outer ?? [];
     const outerRetired = this.retiredPageFiles;
@@ -1109,7 +1131,12 @@ export class CloudStore {
     let result: T;
     try {
       result = this.db.transaction(() => {
+        const before = checkStorage ? this.usageBytes(user, "created") : 0;
         const value = write();
+        if (checkStorage) {
+          if (files.length > start) this.pruneSupersededSnapshots(user, doc, page);
+          checkStorage(before, this.usageBytes(user, "created"));
+        }
         if (!outer && files.length) {
           for (const path of files) this.syncPath(path);
           this.syncSnapshotDirectories();
@@ -1125,7 +1152,7 @@ export class CloudStore {
       this.retiredPageFiles = outerRetired;
     }
     if (!outer) for (const path of retired) this.removeSnapshotFile(path);
-    if (!outer && files.length) {
+    if (!outer && files.length && !checkStorage) {
       try {
         this.pruneSupersededSnapshots(user, doc, page);
       } catch (error) {
