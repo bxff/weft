@@ -17,7 +17,11 @@
  * NEW tablet items (and tombstones xochitl made).
  */
 
-import { RmDocument, mergeRootTextInto, rootTextUnresolvedMergeSlots, type CrdtId, type SceneLineItemBlock, type TreeNodeBlock } from '@weft/rm-format'
+import {
+    BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, isEndMarker, mergeRootTextInto,
+    rootTextUnresolvedMergeSlots, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
+    type SceneImageInfoBlock, type SceneImageItemBlock, type SceneLineItemBlock, type TreeNodeBlock,
+} from '@weft/rm-format'
 import {
     applyInkDeltas,
     idToOpRef,
@@ -328,6 +332,66 @@ function liveLineKeys(rm: Uint8Array): Set<string> {
     )
 }
 
+/** Compare decoded line values with portable author references across files. */
+function lineValue(d: RmDocument, b: SceneLineItemBlock): string {
+    return JSON.stringify({
+        dead: b.deletedLength,
+        parent: idToOpRef(d, b.parentId),
+        left: idToOpRef(d, b.leftId),
+        right: idToOpRef(d, b.rightId),
+        line: b.line
+            ? {
+                  tool: b.line.tool,
+                  color: b.line.color,
+                  thicknessScale: b.line.thicknessScale,
+                  startingLength: b.line.startingLength,
+                  timestamp: idToOpRef(d, b.line.timestamp),
+                  moveId: b.line.moveId ? idToOpRef(d, b.line.moveId) : null,
+                  points: b.line.points,
+              }
+            : null,
+    })
+}
+
+function sameLineExtension(a: Uint8Array, b: Uint8Array): boolean {
+    return a.length === b.length && a.every((byte, index) => byte === b[index])
+}
+
+/** A tablet may still carry a live stroke it observed before a sibling
+ * removed it. Native undo can leave no dead block at the relay's head, so
+ * diffing directly against that head would misread the old stroke as new.
+ * Carry the deletion forward as a tombstone, keeping any anchors that point
+ * at it. A stroke not live in the exact base is never changed here.
+ * Return null if a restored/undone allocation reused the ID for a different
+ * stroke: acknowledging it as deleted would overwrite a real local edit. */
+export function preserveSharedInkDeletes(
+    baseRm: Uint8Array, headRm: Uint8Array, deviceRm: Uint8Array,
+): Uint8Array | null {
+    const base = RmDocument.parse(baseRm)
+    const current = liveLineKeys(headRm)
+    const removed = new Map([...lineItems(base)].filter(([key, state]) =>
+        !state.dead && !current.has(key.toLowerCase()),
+    ).map(([key, state]) => [key.toLowerCase(), state.block]))
+    if (!removed.size) return deviceRm
+    const device = RmDocument.parse(deviceRm)
+    let changed = false
+    for (const [key, state] of lineItems(device)) {
+        if (state.dead) continue
+        const previouslyObserved = removed.get(key.toLowerCase())
+        if (!previouslyObserved) continue
+        // An unknown extension may also carry a real ink edit. Do not
+        // silently normalize away bytes this codec cannot compare semantically.
+        if (lineValue(base, previouslyObserved) !== lineValue(device, state.block) ||
+            !sameLineExtension(previouslyObserved.extraData, state.block.extraData) ||
+            !sameLineExtension(previouslyObserved.extraValueData, state.block.extraValueData)) return null
+        state.block.deletedLength = 1
+        state.block.line = null
+        state.block.extraValueData = new Uint8Array()
+        changed = true
+    }
+    return changed ? device.serialize() : deviceRm
+}
+
 /**
  * Does `cloudRm` hold content that `pusherRm` lacks? Backs the `merged` flag:
  * a pusher whose file misses any of the stored state must pull it back or its
@@ -365,24 +429,6 @@ export function contentBeyond(pusherRm: Uint8Array, cloudRm: Uint8Array): boolea
 export function deviceLinesReproduced(deviceRm: Uint8Array, reconRm: Uint8Array): boolean {
     const dev = RmDocument.parse(deviceRm)
     const rec = RmDocument.parse(reconRm)
-    const proj = (d: RmDocument, b: SceneLineItemBlock) =>
-        JSON.stringify({
-            dead: b.deletedLength,
-            parent: idToOpRef(d, b.parentId),
-            left: idToOpRef(d, b.leftId),
-            right: idToOpRef(d, b.rightId),
-            line: b.line
-                ? {
-                      tool: b.line.tool,
-                      color: b.line.color,
-                      thicknessScale: b.line.thicknessScale,
-                      startingLength: b.line.startingLength,
-                      timestamp: idToOpRef(d, b.line.timestamp),
-                      moveId: b.line.moveId ? idToOpRef(d, b.line.moveId) : null,
-                      points: b.line.points,
-                  }
-                : null,
-        })
     const keyOf = (d: RmDocument, id: CrdtId) => {
         const r = idToOpRef(d, id)
         return `${r.author ?? 'sys'}:${r.clock}`
@@ -391,12 +437,12 @@ export function deviceLinesReproduced(deviceRm: Uint8Array, reconRm: Uint8Array)
     for (const b of rec.blocks) {
         if (b.type !== 'sceneLineItem') continue
         const blk = b as SceneLineItemBlock
-        got.set(keyOf(rec, blk.itemId), proj(rec, blk))
+        got.set(keyOf(rec, blk.itemId), lineValue(rec, blk))
     }
     for (const b of dev.blocks) {
         if (b.type !== 'sceneLineItem') continue
         const blk = b as SceneLineItemBlock
-        if (got.get(keyOf(dev, blk.itemId)) !== proj(dev, blk)) return false
+        if (got.get(keyOf(dev, blk.itemId)) !== lineValue(dev, blk)) return false
     }
     return true
 }
@@ -434,7 +480,7 @@ export function gateTombstonesByBase(ops: Op[], causalBaseRm: Uint8Array | null)
 }
 
 /** The native author number is only meaningful in its own file. */
-function portableLayerId(id: CrdtId, authors: ReadonlyMap<number, string>): string | undefined {
+function portableId(id: CrdtId, authors: ReadonlyMap<number, string>): string | undefined {
     if (id.part1 === 0) return `system:${id.part2}`
     const uuid = authors.get(id.part1)
     return uuid ? `${uuid.toLowerCase()}:${id.part2}` : undefined
@@ -445,14 +491,14 @@ function layerVisibilityRecords(doc: RmDocument, authors: ReadonlyMap<number, st
     const records = new Map<string, TreeNodeBlock | null>()
     for (const block of doc.blocks) {
         if (block.type !== 'treeNode' || !layers.has(`${block.nodeId.part1}:${block.nodeId.part2}`)) continue
-        const key = portableLayerId(block.nodeId, authors)
+        const key = portableId(block.nodeId, authors)
         if (key) records.set(key, records.has(key) ? null : block)
     }
     return records
 }
 
 function visibilityRegister(block: TreeNodeBlock, authors: ReadonlyMap<number, string>) {
-    const timestamp = portableLayerId(block.visible.timestamp, authors)
+    const timestamp = portableId(block.visible.timestamp, authors)
     return timestamp === undefined ? undefined : `${timestamp}:${block.visible.value}`
 }
 
@@ -487,7 +533,14 @@ function reservedAuthorSlots(doc: RmDocument, authors: ReadonlyMap<number, strin
             for (const item of Object.values(value)) visit(item)
         }
     }
-    for (const block of doc.blocks) visit(block)
+    for (const block of doc.blocks) {
+        visit(block)
+        if (block.type !== 'rootText') continue
+        for (const key of block.text.styles.keys()) {
+            const slot = Number(key.split(':')[0])
+            if (slot > 0 && !authors.has(slot)) slots.add(slot)
+        }
+    }
     return slots
 }
 
@@ -517,6 +570,300 @@ function keepUnchangedLayerVisibility(incoming: RmDocument, cloud: RmDocument, a
     }
 }
 
+function sceneItemRecords(doc: RmDocument, authors: ReadonlyMap<number, string>) {
+    const records = new Map<string, Extract<RmBlock, { itemId: CrdtId }> | null>()
+    for (const block of doc.blocks) {
+        if (!('itemId' in block)) continue
+        const key = portableId(block.itemId, authors)
+        if (key) records.set(key, records.has(key) ? null : block)
+    }
+    return records
+}
+
+function placementAsset(block: RmBlock): string | undefined {
+    if (block.type === 'sceneImageItem' && block.image?.uuid.value.length === 16) {
+        return bytesToUuidLE(block.image.uuid.value).toLowerCase()
+    }
+}
+
+type ImageRegistration = { block: SceneImageInfoBlock; entry: ImageInfoEntry }
+
+function imageRegistrations(doc: RmDocument): Map<string, ImageRegistration | null> {
+    const registrations = new Map<string, ImageRegistration | null>()
+    for (const block of doc.blocks) {
+        if (block.type !== 'sceneImageInfo') continue
+        for (const entry of block.images) {
+            const uuid = entry.uuid.toLowerCase()
+            registrations.set(uuid, registrations.has(uuid) ? null : { block, entry })
+        }
+    }
+    return registrations
+}
+
+function countImagePlacements(doc: RmDocument): Map<string, number> {
+    const counts = new Map<string, number>()
+    for (const block of doc.blocks) {
+        const uuid = placementAsset(block)
+        if (uuid) counts.set(uuid, (counts.get(uuid) ?? 0) + 1)
+    }
+    return counts
+}
+
+function sameImageRef(a: CrdtId, aa: ReadonlyMap<number, string>, b: CrdtId, ba: ReadonlyMap<number, string>): boolean {
+    const key = portableId(a, aa)
+    return key !== undefined && key === portableId(b, ba)
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+    return a.length === b.length && a.every((byte, index) => byte === b[index])
+}
+
+function sameImagePlacement(
+    a: SceneImageItemBlock, aa: ReadonlyMap<number, string>,
+    b: SceneImageItemBlock, ba: ReadonlyMap<number, string>,
+): boolean {
+    if (!a.image || !b.image || a.extraData.length || b.extraData.length ||
+        a.extraValueData.length || b.extraValueData.length) return false
+    const refs: [CrdtId, CrdtId][] = [[a.itemId, b.itemId], [a.parentId, b.parentId],
+        [a.leftId, b.leftId], [a.rightId, b.rightId], [a.image.timestamp, b.image.timestamp],
+        [a.image.uuid.timestamp, b.image.uuid.timestamp]]
+    if (!refs.every(([x, y]) => sameImageRef(x, aa, y, ba))) return false
+    return sameBytes(writeBlocks([a]), writeBlocks([{
+        ...b, itemId: a.itemId, parentId: a.parentId, leftId: a.leftId, rightId: a.rightId,
+        image: {
+            ...b.image, timestamp: a.image.timestamp,
+            uuid: { ...b.image.uuid, timestamp: a.image.uuid.timestamp },
+        },
+    }]))
+}
+
+function sameImageRegistration(
+    a: ImageRegistration, aa: ReadonlyMap<number, string>,
+    b: ImageRegistration, ba: ReadonlyMap<number, string>,
+): boolean {
+    return !a.block.extraData.length && !b.block.extraData.length &&
+        a.block.version.min === b.block.version.min && a.block.version.current === b.block.version.current &&
+        a.entry.filename.value === b.entry.filename.value && sameBytes(a.entry.flags.value, b.entry.flags.value) &&
+        sameImageRef(a.entry.filename.timestamp, aa, b.entry.filename.timestamp, ba) &&
+        sameImageRef(a.entry.flags.timestamp, aa, b.entry.flags.timestamp, ba)
+}
+
+function sameLineOrigin(
+    a: SceneLineItemBlock, aa: ReadonlyMap<number, string>,
+    b: SceneLineItemBlock, ba: ReadonlyMap<number, string>,
+): boolean {
+    if (!a.line || !b.line || a.deletedLength || b.deletedLength ||
+        a.extraData.length || b.extraData.length || a.extraValueData.length || b.extraValueData.length) return false
+    const refs: [CrdtId, CrdtId][] = [[a.itemId, b.itemId], [a.parentId, b.parentId],
+        [a.leftId, b.leftId], [a.rightId, b.rightId], [a.line.timestamp, b.line.timestamp]]
+    if (a.line.moveId && b.line.moveId) refs.push([a.line.moveId, b.line.moveId])
+    else if (a.line.moveId || b.line.moveId) return false
+    if (!refs.every(([x, y]) => sameImageRef(x, aa, y, ba))) return false
+    return sameBytes(writeBlocks([a]), writeBlocks([{
+        ...b, itemId: a.itemId, parentId: a.parentId, leftId: a.leftId, rightId: a.rightId,
+        line: { ...b.line, timestamp: a.line.timestamp, moveId: a.line.moveId },
+    }]))
+}
+
+export class SnapshotImageConflict extends Error {}
+
+/** Preserve a fresh relay image and its registration on a shared layer.
+ * Exact ancestry distinguishes a concurrent addition from a native removal.
+ * A known addition that cannot be carried holds both versions in place. */
+function keepConcurrentImageAdditions(
+    incoming: RmDocument, cloud: RmDocument, ancestor: RmDocument,
+    originalAuthors: ReadonlyMap<number, string>, replayedLines: ReadonlySet<string>,
+): void {
+    const relayImages = cloud.blocks.flatMap((block) => {
+        if (block.type !== 'sceneImageItem' || !block.image || block.deletedLength) return []
+        const asset = placementAsset(block)
+        return asset ? [{ block, asset, image: block.image }] : []
+    })
+    if (relayImages.length === 0) return
+    const baseRegistrations = imageRegistrations(ancestor)
+    const basePlacements = countImagePlacements(ancestor)
+    const images = relayImages.filter(({ asset }) => !baseRegistrations.has(asset) && !basePlacements.has(asset))
+    if (images.length === 0) return
+    const structuralTypes = new Set<number>([
+        BlockType.AuthorIds, BlockType.TreeNode, BlockType.SceneTree, BlockType.SceneGroupItem,
+        BlockType.SceneGlyphItem, BlockType.SceneLineItem, BlockType.SceneTextItem, BlockType.SceneTombstoneItem,
+        BlockType.SceneImageInfo, BlockType.SceneImageItem, BlockType.RootText, BlockType.SceneInfo,
+    ])
+    if ([incoming, cloud, ancestor].some((doc) => doc.blocks.some((block) =>
+        block.type === 'raw' && structuralTypes.has(block.blockType)))) {
+        throw new SnapshotImageConflict('An opaque scene record prevents merging the image')
+    }
+
+    const inputAuthors = incoming.authorTable()
+    const cloudAuthors = cloud.authorTable()
+    const ancestorAuthors = ancestor.authorTable()
+    // Appends use clocks beyond their left origins. This lets a newly
+    // imported image also serve as an origin even if block order differs.
+    images.sort(({ block: a }, { block: b }) => {
+        const byClock = a.itemId.part2 - b.itemId.part2
+        if (byClock) return byClock
+        const left = portableId(a.itemId, cloudAuthors) ?? ''
+        const right = portableId(b.itemId, cloudAuthors) ?? ''
+        return left < right ? -1 : left > right ? 1 : 0
+    })
+    const inputLayers = layerVisibilityRecords(incoming, inputAuthors)
+    const cloudLayers = layerVisibilityRecords(cloud, cloudAuthors)
+    const ancestorLayers = layerVisibilityRecords(ancestor, ancestorAuthors)
+    const inputItems = sceneItemRecords(incoming, inputAuthors)
+    const cloudItems = sceneItemRecords(cloud, cloudAuthors)
+    const ancestorItems = sceneItemRecords(ancestor, ancestorAuthors)
+    const deletedRanges = incoming.blocks.flatMap((block) =>
+        'itemId' in block && block.deletedLength > 1 ? [block] : [])
+    const inputRegistrations = imageRegistrations(incoming)
+    const inputPlacements = countImagePlacements(incoming)
+    const cloudRegistrations = imageRegistrations(cloud)
+    const cloudPlacements = countImagePlacements(cloud)
+    const opaqueAuthorRefs = incoming.blocks.some((block) => block.type === 'raw' || block.extraData.length > 0 ||
+        ('extraValueData' in block && block.extraValueData.length > 0))
+    if (opaqueAuthorRefs && [...inputAuthors].some(([slot, uuid]) => originalAuthors.get(slot) !== uuid)) {
+        throw new SnapshotImageConflict('The merged page introduced an author slot beside opaque records')
+    }
+    const retained = new Set<string>()
+    const ancestorClock = ancestor.maxClock()
+    const reserved = reservedAuthorSlots(incoming, inputAuthors)
+    const authorSlots = new Map<string, number>()
+    for (const [slot, author] of inputAuthors) {
+        const uuid = author.toLowerCase()
+        if (slot > 0 && !authorSlots.has(uuid)) authorSlots.set(uuid, slot)
+    }
+    let freeSlots = 0
+    for (let slot = 1; slot <= 255; slot++) {
+        if (!inputAuthors.has(slot) && !reserved.has(slot)) freeSlots++
+    }
+
+    for (const { block, image, asset } of images) {
+        const registration = cloudRegistrations.get(asset)
+        const id = portableId(block.itemId, cloudAuthors)
+        if (!registration || registration.block.extraData.length || !id || cloudItems.get(id) !== block ||
+            cloudPlacements.get(asset) !== 1) {
+            throw new SnapshotImageConflict('The relay image placement or registry is ambiguous')
+        }
+        const current = inputItems.get(id)
+        const registered = inputRegistrations.get(asset)
+        if (current?.type === 'sceneImageItem' && registered && inputPlacements.get(asset) === 1 &&
+            sameImagePlacement(current, inputAuthors, block, cloudAuthors) &&
+            sameImageRegistration(registered, inputAuthors, registration, cloudAuthors)) {
+            retained.add(id)
+            continue
+        }
+        if (inputItems.has(id) || inputRegistrations.has(asset) || inputPlacements.has(asset) ||
+            block.extraData.length || block.extraValueData.length || block.itemId.part1 === 0 ||
+            !isEndMarker(block.rightId) || block.itemId.part2 <= ancestorClock) {
+            throw new SnapshotImageConflict('An incompatible image placement or registration must be retained separately')
+        }
+        const clock = block.itemId.part2
+        if (deletedRanges.some(({ itemId, deletedLength }) => clock >= itemId.part2 &&
+            clock < itemId.part2 + deletedLength && portableId(crdtId(itemId.part1, clock), inputAuthors) === id)) {
+            throw new SnapshotImageConflict('The image identity overlaps a removed item range')
+        }
+        const layer = portableId(block.parentId, cloudAuthors)
+        const sourceLayer = layer && cloudLayers.get(layer)
+        const targetLayer = layer && inputLayers.get(layer)
+        const baseLayer = layer && ancestorLayers.get(layer)
+        if (!sourceLayer || !targetLayer || !baseLayer || !crdtIdEquals(block.parentId, sourceLayer.nodeId)) {
+            throw new SnapshotImageConflict('The image layer is not shared by both versions')
+        }
+
+        let leftId = block.leftId
+        if (!isEndMarker(leftId)) {
+            const key = portableId(leftId, cloudAuthors)
+            if (!key || leftId.part2 >= block.itemId.part2) throw new SnapshotImageConflict('The image origin is not resolvable')
+            const old = ancestorItems.get(key)
+            const current = inputItems.get(key)
+            const source = cloudItems.get(key)
+            const commonOrigin = old && crdtIdEquals(old.parentId, baseLayer.nodeId)
+            const replayedOrigin = replayedLines.has(key) && current?.type === 'sceneLineItem' &&
+                source?.type === 'sceneLineItem' && sameLineOrigin(current, inputAuthors, source, cloudAuthors)
+            if (!current || !source || !crdtIdEquals(leftId, source.itemId) ||
+                !crdtIdEquals(source.parentId, sourceLayer.nodeId) ||
+                !crdtIdEquals(current.parentId, targetLayer.nodeId) ||
+                (!commonOrigin && !retained.has(key) && !replayedOrigin)) {
+                throw new SnapshotImageConflict('The image origin is not shared')
+            }
+            leftId = current.itemId
+        }
+
+        const { entry, block: sourceRegistry } = registration
+        const references = [block.itemId, image.timestamp, image.uuid.timestamp, entry.filename.timestamp, entry.flags.timestamp]
+        if (references.some((ref) => ref.part1 > 0 && !cloudAuthors.has(ref.part1))) {
+            throw new SnapshotImageConflict('The image refers to an unresolved author')
+        }
+        const newAuthors = new Set(references.filter((ref) => ref.part1 > 0)
+            .map((ref) => cloudAuthors.get(ref.part1)!.toLowerCase()).filter((uuid) => !authorSlots.has(uuid)))
+        if (newAuthors.size > freeSlots || (newAuthors.size > 0 && opaqueAuthorRefs)) {
+            throw new SnapshotImageConflict('The image requires an author slot whose use is not safe')
+        }
+        const remap = (ref: CrdtId): CrdtId => {
+            if (ref.part1 === 0) return ref
+            const uuid = cloudAuthors.get(ref.part1)!
+            const key = uuid.toLowerCase()
+            let slot = authorSlots.get(key)
+            if (slot === undefined) {
+                slot = incoming.resolveAuthor(uuid, reserved)
+                authorSlots.set(key, slot)
+                freeSlots--
+            }
+            return crdtId(slot, ref.part2)
+        }
+        const importedEntry = {
+            ...entry,
+            filename: { ...entry.filename, timestamp: remap(entry.filename.timestamp) },
+            flags: { ...entry.flags, timestamp: remap(entry.flags.timestamp) },
+        }
+        const registry = incoming.blocks.find((candidate) => candidate.type === 'sceneImageInfo' &&
+            candidate.extraData.length === 0 && candidate.version.min === sourceRegistry.version.min &&
+            candidate.version.current === sourceRegistry.version.current)
+        if (registry?.type === 'sceneImageInfo') registry.images.push(importedEntry)
+        else incoming.blocks.push({ ...sourceRegistry, images: [importedEntry] })
+
+        const placement = {
+            ...block, itemId: remap(block.itemId), parentId: targetLayer.nodeId, leftId,
+            image: { ...image, timestamp: remap(image.timestamp),
+                uuid: { ...image.uuid, timestamp: remap(image.uuid.timestamp) } },
+        }
+        incoming.blocks.push(placement)
+        inputItems.set(id, placement)
+        retained.add(id)
+    }
+
+    // Preserve a relay erase accompanying an addition only when the tablet
+    // kept the exact ancestral image. A move or competing edit is ambiguous.
+    for (const tombstone of cloud.blocks) {
+        if (tombstone.type !== 'sceneImageItem' || tombstone.deletedLength !== 1 || tombstone.image) continue
+        const id = portableId(tombstone.itemId, cloudAuthors)
+        if (!id || cloudItems.get(id) !== tombstone) {
+            throw new SnapshotImageConflict('The erased image has an unresolved identity')
+        }
+        const original = ancestorItems.get(id)
+        if (!original || original.type !== 'sceneImageItem' || original.deletedLength) continue
+        const asset = placementAsset(original)
+        if (!asset || cloudPlacements.has(asset)) {
+            throw new SnapshotImageConflict('A replacement placement cannot be merged as an image erase')
+        }
+        const current = inputItems.get(id)
+        if (!inputItems.has(id) && !inputPlacements.has(asset)) continue
+        if (current?.deletedLength && !inputPlacements.has(asset)) continue
+        const priorRegistration = baseRegistrations.get(asset)
+        const currentRegistration = inputRegistrations.get(asset)
+        if (
+            !current || current.type !== 'sceneImageItem' || !priorRegistration || !currentRegistration ||
+            tombstone.extraData.length || tombstone.extraValueData.length ||
+            inputPlacements.get(asset) !== 1 || basePlacements.get(asset) !== 1 ||
+            !sameImageRef(original.parentId, ancestorAuthors, tombstone.parentId, cloudAuthors) ||
+            !sameImageRef(original.leftId, ancestorAuthors, tombstone.leftId, cloudAuthors) ||
+            !sameImageRef(original.rightId, ancestorAuthors, tombstone.rightId, cloudAuthors) ||
+            !sameImagePlacement(original, ancestorAuthors, current, inputAuthors) ||
+            !sameImageRegistration(priorRegistration, ancestorAuthors, currentRegistration, inputAuthors)
+        ) throw new SnapshotImageConflict('The image was erased and changed on separate versions')
+        incoming.tombstone(current.itemId)
+    }
+}
+
 /**
  * CRDT-merge for snapshot publication: union `other` (the server's current
  * reconstruction — edits the publisher may not have seen) INTO `base` (the
@@ -540,6 +887,11 @@ export function mergeForSnapshot(
     if (!otherRm || (baseRm.length === otherRm.length && baseRm.every((byte, i) => byte === otherRm[i]))) return baseRm
     const baseDoc = RmDocument.parse(baseRm)
     const otherDoc = RmDocument.parse(otherRm)
+    const originalAuthors = typeof absence === 'object' && absence.baseRm !== otherRm &&
+        otherDoc.blocks.some((block) => block.type === 'sceneImageItem' && block.image && !block.deletedLength)
+        ? baseDoc.authorTable()
+        : undefined
+    const replayedLines = originalAuthors ? new Set<string>() : undefined
     rootTextUnresolvedMergeSlots(baseDoc, otherDoc)
     const { ops } = diffDocuments(baseDoc, otherDoc)
     if (ops.length > 0) {
@@ -563,6 +915,13 @@ export function mergeForSnapshot(
                 return max === undefined || o.id.clock > max
             })
         applyInkDeltas(baseDoc, inkOps)
+        if (replayedLines) {
+            for (const op of inkOps) {
+                if (op.op === 'add' && op.payload.kind === 'line') {
+                    replayedLines.add(`${op.id.author ?? 'system'}:${op.id.clock}`)
+                }
+            }
+        }
         // reparent lines whose group does not exist here
         const validParents = new Set<string>()
         for (const b of baseDoc.blocks) {
@@ -582,7 +941,11 @@ export function mergeForSnapshot(
     }
     mergeRootTextInto(baseDoc, otherDoc)
     if (typeof absence === 'object') {
-        keepUnchangedLayerVisibility(baseDoc, otherDoc, RmDocument.parse(absence.baseRm))
+        const ancestor = RmDocument.parse(absence.baseRm)
+        keepUnchangedLayerVisibility(baseDoc, otherDoc, ancestor)
+        if (originalAuthors && replayedLines) {
+            keepConcurrentImageAdditions(baseDoc, otherDoc, ancestor, originalAuthors, replayedLines)
+        }
     }
     return baseDoc.serialize()
 }

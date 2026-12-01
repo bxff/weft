@@ -900,6 +900,176 @@ test("#89 snapshot path: late low-clock web ink survives a device TEXT push", ()
   });
 });
 
+test.each([
+    ['browser first', false], ['tablet first', false],
+    ['browser first', true], ['tablet first', true],
+] as const)('fresh browser images and native edits coexist (%s, browser ink: %s)', (order, withBrowserInk) => {
+    const store = freshStore()
+    const nativeWriter = 'cccccccc-0000-4000-8000-000000000001'
+    const initial = tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), [
+        { x: 0, y: 0 }, { x: 30, y: 30 },
+    ])
+    store.putDocuments(U, JSON.stringify({ documents: [{ id: D, name: 'Image merge', type: 'notebook', pages: [{ id: P }] }] }))
+    const firstSnapshot = store.putSnapshot(U, D, P, encodeSnapshotFixture(initial))
+    const ancestor = store.reconstructDevicePage(U, D, P)
+
+    const browser = RmDocument.parse(withBrowserInk
+        ? tabletDraw(ancestor.bytes, [{ x: 100, y: 200 }, { x: 300, y: 400 }], WEB_AUTHOR)
+        : ancestor.bytes)
+    const browserStroke = withBrowserInk ? browser.blocks.filter((block) => block.type === 'sceneLineItem').at(-1) : undefined
+    const publications = [1, 2].map((number) => {
+        const assetId = `bbbbbbbb-0000-4000-8000-00000000000${number}`
+        const filename = `${assetId}.png`
+        const asset = Uint8Array.of(number, 2, 3)
+        const assetHash = new Bun.CryptoHasher('sha256').update(asset).digest('hex')
+        applyOps(browser, { shapes: [] }, [{
+            type: 'insert-image', assetUuid: assetId, filename,
+            vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+        }], { authorUuid: WEB_AUTHOR })
+        const records = browser.blocks.filter((block) => block.type === 'sceneImageItem')
+        const placement = records.at(-1)!
+        if (records.length === 1 && browserStroke) expect(placement.leftId).toEqual(browserStroke.itemId)
+        if (records.length === 2) {
+            expect(placement.leftId).toEqual(records[0]!.itemId)
+            const first = browser.blocks.indexOf(records[0]!)
+            const second = browser.blocks.indexOf(placement)
+            // Reverse physical order without changing the portable placement chain.
+            ;[browser.blocks[first], browser.blocks[second]] = [placement, records[0]!]
+        }
+        const packet = encodeSnapshotFixture(browser.serialize())
+        store.putAsset(U, D, P, filename, asset)
+        const publish = (base: number) =>
+            store.putSnapshotOnce(U, D, P, packet, assetId, base, assetHash, true, () => null)
+        return { asset, assetId, filename, placement, publish }
+    })
+
+    const tablet = RmDocument.parse(tabletDraw(ancestor.bytes, [{ x: 1, y: 2 }, { x: 3, y: 4 }], nativeWriter))
+    createRootText(tablet)
+    insertText(tablet, null, 'native edit', { authorUuid: nativeWriter })
+    const nativeSave = tablet.serialize()
+    const applyNative = () => store.applyDevicePut(U, D, P, nativeSave, ancestor.revision)
+
+    let browserBase = firstSnapshot
+    if (order === 'tablet first') {
+        expect(applyNative()).toMatchObject({ changed: true, merged: false })
+        browserBase = store.latestSnapshotSeq(U, D, P)
+    }
+    const receipts = publications.map(({ publish }) => {
+        const base = browserBase
+        const accepted = publish(base)
+        expect(accepted).toMatchObject({ duplicate: false })
+        if (!('seq' in accepted)) throw new Error('image publication was not accepted')
+        browserBase = accepted.seq
+        return { publish, base, accepted }
+    })
+    if (order === 'browser first') {
+        expect(applyNative()).toMatchObject({ changed: true, merged: true })
+    }
+    const firstReceipt = store.reconstructDevicePage(U, D, P)
+    for (const { publish, base, accepted } of receipts) {
+        expect(publish(base)).toEqual({ ...accepted, duplicate: true })
+    }
+    const nativeRetry = applyNative()
+    expect(nativeRetry.merged).toBe(true)
+    if (order === 'browser first') {
+        expect(nativeRetry).toEqual({ revision: firstReceipt.revision, changed: false, merged: true })
+    }
+    // In the reverse order, the first native retry can serialize the same
+    // portable content with the tablet's local author slots.
+    const result = store.reconstructDevicePage(U, D, P)
+    const page = RmDocument.parse(result.bytes)
+    const placements = page.blocks.filter((block) => block.type === 'sceneImageItem')
+    expect(placements).toHaveLength(2)
+    const registry = page.blocks.flatMap((block) => block.type === 'sceneImageInfo' ? block.images : [])
+    expect(registry).toHaveLength(2)
+    const visibleImages = [...page.tree().walk()].flatMap(([, item]) => item.kind === 'image' ? [item.filename] : [])
+    expect(visibleImages).toEqual(publications.map(({ filename }) => filename))
+    for (const { asset, assetId, filename, placement } of publications) {
+        const mergedPlacement = placements.find(({ itemId }) => itemId.part2 === placement.itemId.part2)
+        expect(page.authorTable().get(mergedPlacement!.itemId.part1)).toBe(WEB_AUTHOR)
+        expect(registry.find(({ uuid }) => uuid === assetId)).toMatchObject({ filename: { value: filename } })
+        expect(store.getAsset(U, D, P, filename)).toEqual(asset)
+    }
+    expect(liveLines(result.bytes)).toBe(withBrowserInk ? 3 : 2)
+    expect(pageText(result.bytes)).toBe('native edit')
+    expect(applyNative()).toEqual({ revision: result.revision, changed: false, merged: true })
+    expect(store.reconstructDevicePage(U, D, P).bytes).toEqual(result.bytes)
+})
+
+test.each(['unchanged image', 'changed placement', 'relay replacement', 'opaque scene',
+    'opaque author references', 'opaque references after ink replay'])(
+    'a concurrent image addition and erase retain both branches safely (%s)',
+    async (tabletEdit) => {
+        const relay = startCloud({ port: 0 })
+        const store = relay.store
+        const token = store.mintDeviceToken(U, 'test tablet')
+        const oldAsset = 'bbbbbbbb-0000-4000-8000-000000000001'
+        const newAsset = 'bbbbbbbb-0000-4000-8000-000000000002'
+        const place = (doc: RmDocument, assetUuid: string, authorUuid: string) => {
+            applyOps(doc, { shapes: [] }, [{
+                type: 'insert-image', assetUuid, filename: `${assetUuid}.png`,
+                vertices: [0, 0, 0, 0, 40, 0, 1, 0, 40, 40, 1, 1, 0, 40, 0, 1],
+            }], { authorUuid })
+        }
+        try {
+            const base = RmDocument.empty(TABLET_AUTHOR)
+            place(base, oldAsset, TABLET_AUTHOR)
+            store.putSnapshot(U, D, P, encodeSnapshotFixture(base.serialize()))
+            store.putAsset(U, D, P, `${oldAsset}.png`, Uint8Array.of(1))
+            const ancestor = store.reconstructDevicePage(U, D, P)
+            let browser = RmDocument.parse(ancestor.bytes)
+            browser.tombstone(browser.blocks.find((block) => block.type === 'sceneImageItem')!.itemId)
+            place(browser, newAsset, WEB_AUTHOR)
+            if (tabletEdit === 'relay replacement') place(browser, oldAsset, WEB_AUTHOR)
+            if (tabletEdit === 'opaque references after ink replay') {
+                browser = RmDocument.parse(tabletDraw(browser.serialize(), [{ x: 8, y: 10 }, { x: 11, y: 13 }], WEB_AUTHOR))
+            }
+            store.putAsset(U, D, P, `${newAsset}.png`, Uint8Array.of(2))
+            const published = store.putSnapshotMerged(U, D, P, encodeSnapshotFixture(browser.serialize()))
+            const prior = store.reconstructDevicePage(U, D, P)
+            const changes = store.changesSince(U, 0)
+
+            const tablet = RmDocument.parse(tabletDraw(ancestor.bytes, [{ x: 4, y: 5 }, { x: 9, y: 10 }]))
+            createRootText(tablet)
+            insertText(tablet, null, 'native edit', { authorUuid: TABLET_AUTHOR })
+            const placement = tablet.blocks.find((block) => block.type === 'sceneImageItem')!
+            if (tabletEdit === 'changed placement') placement.image!.vertices[0] = 8
+            if (tabletEdit.startsWith('opaque')) {
+                tablet.blocks.push({
+                    type: 'raw', blockType: tabletEdit === 'opaque scene' ? BlockType.RootText : 0xff,
+                    version: { min: 0, current: 0 }, extraData: new Uint8Array(), data: Uint8Array.of(1), parseError: null,
+                })
+            }
+            const upload = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/rm`, {
+                method: 'PUT', headers: { 'x-device-token': token, 'x-base-revision': ancestor.revision },
+                body: tablet.serialize() as unknown as BodyInit,
+            })
+            if (tabletEdit !== 'unchanged image') {
+                expect(upload.status).toBe(422)
+                expect(await upload.json()).toEqual({ error: 'unresolved-image-merge' })
+                expect(store.latestSnapshotSeq(U, D, P)).toBe(published.seq)
+                expect(store.reconstructDevicePage(U, D, P)).toEqual(prior)
+                expect(store.changesSince(U, 0)).toEqual(changes)
+                return
+            }
+            expect(upload.status).toBe(200)
+            expect(await upload.json()).toMatchObject({ merged: true })
+            const merged = RmDocument.parse(store.reconstructDevicePage(U, D, P).bytes)
+            const images = [...merged.tree().walk()].flatMap(([, item]) => item.kind === 'image' ? [item.filename] : [])
+            expect(images).toEqual([`${newAsset}.png`])
+            const removed = merged.blocks.find((block) => block.type === 'sceneImageItem' && block.deletedLength > 0)
+            expect(removed).toMatchObject({ itemId: placement.itemId, image: null, deletedLength: 1 })
+            const registrations = merged.blocks.flatMap((block) => block.type === 'sceneImageInfo' ? block.images : [])
+            expect(registrations.map(({ uuid }) => uuid)).toEqual([oldAsset, newAsset])
+            expect(store.getAsset(U, D, P, `${oldAsset}.png`)).toEqual(Uint8Array.of(1))
+            expect(liveLines(merged.serialize())).toBe(1)
+            expect(pageText(merged.serialize())).toBe('native edit')
+        } finally {
+            relay.stop()
+        }
+    },
+)
+
 test("H1: a stroke drawn AND erased in one push interval stays dead (no resurrection)", () => {
   const s = freshStore();
   const U = "h1";
