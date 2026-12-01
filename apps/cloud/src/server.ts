@@ -8,6 +8,7 @@
 import {
   BelowFloorError,
   CheckpointUnavailableError,
+  UnsupportedEraseFold,
   SharedTabletBaseUnavailable,
   SharedTabletInkConflict,
   CloudStore,
@@ -549,6 +550,19 @@ export function startCloud(
   ): Response | null =>
     uploadGuard(uid, doc) ??
     (overQuota(uid, cls, incoming) ? quotaError(uid, cls) : null);
+  const respondToAdmission = <T>(write: () => T): T | Response => {
+    try { return write(); }
+    catch (error) {
+      if (error instanceof Response) return error;
+      throw error;
+    }
+  };
+  const checkRetainedCheckpointQuota = (user: string) => (before: number, after: number) => {
+    const limit = quotaFor(user, "created");
+    if (limit > 0 && after > before && after > limit) throw quotaError(user, "created", before);
+  };
+  const withCheckpointEraseQuota = <T>(user: string, doc: string, page: string, write: () => T): T | Response =>
+    respondToAdmission(() => store.publishWithCheckpointEraseQuota(user, doc, page, write, checkRetainedCheckpointQuota(user)));
   const overHeader = (req: Request, cap: number) =>
     Number(req.headers.get("content-length") ?? 0) > cap;
 
@@ -1929,16 +1943,20 @@ export function startCloud(
               ops.push(new Uint8Array(bytes));
             }
             const author = typeof payload!.author === "string" ? payload!.author : null;
+            const receiptStorage = guarded ? saveReceiptBytes(user, doc, page) : 0;
             store.seedSnapshotFromBlob(user, doc, page);
             {
               const g = storageGuard(
                 user,
-                ops.reduce((n, o) => n + o.length, guarded ? saveReceiptBytes(user, doc, page) : 0),
+                ops.reduce((n, o) => n + o.length, receiptStorage),
                 doc,
               );
               if (g) return g;
             }
-            const range = store.appendOps(user, doc, page, ops, author);
+            const range = store.appendBrowserOps(user, doc, page, ops, author, () => {
+              const guard = storageGuard(user, receiptStorage, doc);
+              if (guard) throw guard;
+            });
             if (ops.length > 0) {
               // record a change row so the codec-dumb daemon pulls these
               // ops down to the tablet (it GETs /rm = reconstructed).
@@ -1969,7 +1987,7 @@ export function startCloud(
               throw error;
             }
           } else {
-            const result = store.publishPage(user, doc, page, append);
+            const result = respondToAdmission(() => store.publishPage(user, doc, page, append));
             if (result instanceof Response) return result;
             range = result;
           }
@@ -2041,14 +2059,15 @@ export function startCloud(
           }
           const body = await readBytes(req, MAX_RM, touchDevice);
           if ("error" in body) return body.error;
-          const saved = store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
-            expectedAuthority === snapshotAuthority,
-            () => storageGuard(user, body.bytes.length));
-          if ("rejected" in saved) {
+          const saved = withCheckpointEraseQuota(user, doc, page, () =>
+            store.putSnapshotOnce(user, doc, page, body.bytes, publication!, base, assetHash!,
+              expectedAuthority === snapshotAuthority, () => storageGuard(user, body.bytes.length)));
+          if (saved instanceof Response || "rejected" in saved) {
             // This gate is only reachable after exact receipt lookup and
             // the same-authority, unpruned predecessor checks.
-            saved.rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
-            return saved.rejected;
+            const rejected = saved instanceof Response ? saved : saved.rejected;
+            rejected.headers.set("x-weft-publication-status", "uncommitted-admission");
+            return rejected;
           }
           if ("refused" in saved) return json({ code: saved.refused, error: "Cannot confirm this exact snapshot publication" }, 409);
           if (!saved.duplicate) emit(user, { type: "page.changed", doc, page, revision: `snap:${saved.seq}`, origin: "client", originClientId: req.headers.get("x-client-id") });
@@ -2083,7 +2102,7 @@ export function startCloud(
           }
           const body = await readBytes(req, isBatch ? 2 * MAX_RM : MAX_RM, touchDevice);
           if ("error" in body) return body.error;
-          let batch;
+          let batch: ReturnType<typeof decodeSnapshotBatch> | undefined;
           if (isBatch) {
             try {
               batch = decodeSnapshotBatch(body.bytes);
@@ -2096,14 +2115,16 @@ export function startCloud(
               body.bytes.length - batch.snapshot.length > MAX_RM
             ) return json({ error: "snapshot batch too large" }, 413);
           }
-          const result = store.publishSnapshot(
+          const result = respondToAdmission(() => store.publishSnapshot(
             user, doc, page, body.bytes, publication,
             () => storageGuard(user, body.bytes.length + (publication ? saveReceiptBytes(user, doc, page) : 0), doc),
             batch, req.method === "PUT" ? req.headers.get("x-base-revision") ?? "" : "",
-          );
+            checkRetainedCheckpointQuota(user),
+          ));
           const receiptHeaders = publication ? {
             "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
           } : {};
+          if (result instanceof Response) return result;
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
@@ -2268,7 +2289,7 @@ export function startCloud(
           toSeq?: unknown;
           toSnapshot?: unknown;
         };
-        const result = store.publishPage(user, doc, page, () => {
+        const result = withCheckpointEraseQuota(user, doc, page, () => {
           store.seedSnapshotFromBlob(user, doc, page);
           // Restore to a stored CHECKPOINT by its snapshot seq. Op seqs cannot
           // address tablet-authored history (every daemon push folds a snapshot
@@ -2549,6 +2570,9 @@ export function startCloud(
       if (err instanceof CheckpointUnavailableError) {
         console.error("weft-cloud: checkpoint unavailable", err.cause);
         return json({ error: "required checkpoint is unavailable; try again after it is restored" }, 503);
+      }
+      if (err instanceof UnsupportedEraseFold) {
+        return json({ error: "unresolved-checkpoint-fold" }, 422);
       }
       if (err instanceof NativeBranchConflict) {
         return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);

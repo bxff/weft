@@ -34,6 +34,8 @@ import { RmDocument, RootTextAuthorConflict } from "@weft/rm-format";
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import {
   reconstructRm,
+  reconstructInkState,
+  isExplicitInkRef,
   contentBeyond,
   deviceLinesReproduced,
   rekeyCloneCollisions,
@@ -54,7 +56,10 @@ import {
   encodeOp,
   foldOverlayOps,
   type Op,
+  type OpRef,
+  type OpVersion,
   type OverlayDocument,
+  type RenderedPart,
   type SnapshotBatch,
 } from "@weft/sync-engine";
 
@@ -147,6 +152,9 @@ export class CheckpointUnavailableError extends Error {
   }
 }
 
+/** A forced ink fold cannot claim to have materialized opaque data. */
+export class UnsupportedEraseFold extends Error {}
+
 export class NativeBranchConflict extends Error {
   constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch") {
     super(reason);
@@ -229,6 +237,92 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["page_op_batch_receipts", null, "created"],
   ["page_snapshot_receipts", null, "created"],
 ];
+
+function snapshotUsageSize(prefix = ""): string {
+  return `(${prefix}size + COALESCE(LENGTH(CAST(${prefix}unmatched_ink_erases AS BLOB)), 0))`;
+}
+
+function storedUnmatchedErases(raw: string | null | undefined): OpRef[] {
+  if (raw === null || raw === undefined) return [];
+  try {
+    const refs: unknown = JSON.parse(raw);
+    if (Array.isArray(refs) && refs.every(isExplicitInkRef)) return refs;
+    throw new Error("invalid unmatched ink erase metadata");
+  } catch (cause) {
+    throw new CheckpointUnavailableError(cause);
+  }
+}
+
+function eraseKeys(refs: readonly OpRef[]): Set<string> {
+  return new Set(refs.filter(isExplicitInkRef).map(ref => `${ref.author.toLowerCase()}:${ref.clock}`));
+}
+
+function checkpointInk(bytes: Uint8Array): { rm: Uint8Array; document: RmDocument; overlay: OverlayDocument } | undefined {
+  try {
+    const { rm, overlay } = decodeSnapshot(bytes);
+    if (!Array.isArray(overlay?.shapes)) return undefined;
+    return { rm, document: RmDocument.parse(rm), overlay };
+  } catch {
+    // Legacy raw snapshot bytes remain valid relay payloads. They cannot
+    // supply native ink evidence, but any prior verified evidence survives.
+    return undefined;
+  }
+}
+
+function canFoldVersion(version: OpVersion): boolean {
+  return !!version && Number.isFinite(version.ts) && typeof version.actor === "string";
+}
+
+function canFoldRenderedParts(parts: RenderedPart[]): boolean {
+  return Array.isArray(parts) && parts.every(part => part && typeof part.partKey === "string"
+    && typeof part.contentHash === "string" && Array.isArray(part.items) && part.items.every(item =>
+      item && typeof item.authorUuid === "string" && Number.isSafeInteger(item.clock) && item.clock >= 0));
+}
+
+function canFoldOverlay(overlay: OverlayDocument): boolean {
+  const { shapes, tombstones } = overlay;
+  return shapes.every(shape => shape && typeof shape.shapeId === "string" && typeof shape.kind === "string"
+    && [shape.x, shape.y, shape.rotation].every(Number.isFinite) && canFoldRenderedParts(shape.rendered)
+    && [shape.version, shape.opacityVersion, shape.browserIndexVersion].every(version => version === undefined || canFoldVersion(version)))
+    && (tombstones === undefined || (!!tombstones && typeof tombstones === "object" && !Array.isArray(tombstones)
+      && Object.values(tombstones).every(canFoldVersion)));
+}
+
+function canFoldOperation(bytes: Uint8Array): boolean {
+  const isReference = (ref: OpRef) => isExplicitInkRef(ref) ||
+    (ref?.author === null && Number.isSafeInteger(ref.clock) && ref.clock >= 0);
+  try {
+    const op = decodeOp(bytes) as Op | { op: "revert-marker"; toSeq: number };
+    switch (op?.op) {
+      case "add": return op.payload?.kind === "line" && Array.isArray(op.payload.points)
+        && isReference(op.id) && isReference(op.parent) && isReference(op.left) && isReference(op.right)
+        && (!op.payload.moveId || isReference(op.payload.moveId))
+        && [op.payload.tool, op.payload.color, op.payload.thicknessScale, op.payload.startingLength].every(Number.isFinite)
+        && op.payload.points.every(point => point
+          && [point.x, point.y, point.speed, point.direction, point.width, point.pressure].every(Number.isFinite));
+      case "tombstone": return isReference(op.id);
+      case "upsert-object": return typeof op.id === "string" && typeof op.objType === "string"
+        && !!op.transform && [op.transform.x, op.transform.y, op.transform.rotation].every(Number.isFinite)
+        && canFoldRenderedParts(op.rendered)
+        && [op.version, op.opacityVersion, op.browserIndexVersion].every(version => version === undefined || canFoldVersion(version));
+      case "delete-object": return typeof op.id === "string" && canFoldVersion(op.version);
+      case "revert-marker": return Number.isSafeInteger(op.toSeq) && op.toSeq >= 0;
+      default: return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
+function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
+  const unresolved = eraseKeys(refs);
+  const authors = doc.authorTable();
+  return doc.blocks.some(block => {
+    if (!("itemId" in block) || !block.itemId || !("deletedLength" in block) || block.deletedLength !== 0) return false;
+    const author = authors.get(block.itemId.part1)?.toLowerCase();
+    return !!author && unresolved.has(`${author}:${block.itemId.part2}`);
+  });
+}
 
 export class CloudStore {
   private db: Database;
@@ -507,6 +601,12 @@ export class CloudStore {
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='publication'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN publication TEXT");
     }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='unmatched_ink_erases'").get()) {
+      this.db.transaction(() => {
+        this.db.run("ALTER TABLE page_snapshots ADD COLUMN unmatched_ink_erases TEXT");
+        for (const event of ["ai", "ad", "au"]) this.db.run(`DROP TRIGGER IF EXISTS page_snapshots_usage_${event}`);
+      })();
+    }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_floors') WHERE name='publication_floor'").get()) {
       this.db.run("ALTER TABLE page_floors ADD COLUMN publication_floor INTEGER NOT NULL DEFAULT 0");
     }
@@ -573,8 +673,10 @@ export class CloudStore {
             )`,
     );
     for (const [t, col, cls] of USAGE_TABLES) {
-      const ins = t === "page_ops" ? opUsageSize(this.opColumn, "NEW.") : storageBytes(col, "NEW.");
-      const del = t === "page_ops" ? opUsageSize(this.opColumn, "OLD.") : storageBytes(col, "OLD.");
+      const ins = t === "page_ops" ? opUsageSize(this.opColumn, "NEW.") :
+        t === "page_snapshots" ? snapshotUsageSize("NEW.") : storageBytes(col, "NEW.");
+      const del = t === "page_ops" ? opUsageSize(this.opColumn, "OLD.") :
+        t === "page_snapshots" ? snapshotUsageSize("OLD.") : storageBytes(col, "OLD.");
       ensureUsageTriggers(this.db, t, cls, del, ins);
     }
     this.recomputeUsage();
@@ -586,7 +688,8 @@ export class CloudStore {
     this.db.transaction(() => {
       this.db.run("DELETE FROM user_usage");
       for (const [t, col, cls] of USAGE_TABLES) {
-        const size = t === "page_ops" ? opUsageSize(this.opColumn) : storageBytes(col);
+        const size = t === "page_ops" ? opUsageSize(this.opColumn) :
+          t === "page_snapshots" ? snapshotUsageSize() : storageBytes(col);
         this.db.run(
           `INSERT INTO user_usage(user_id, class, bytes)
              SELECT user_id, '${cls}', COALESCE(SUM(${size}), 0) FROM ${t} GROUP BY user_id
@@ -657,7 +760,7 @@ export class CloudStore {
             UNION ALL
             SELECT doc, 'ops', COALESCE(SUM(${opUsageSize(this.opColumn)}),0) FROM page_ops WHERE user_id=? GROUP BY doc
             UNION ALL
-            SELECT doc, 'snaps', COALESCE(SUM(size),0) FROM page_snapshots WHERE user_id=? GROUP BY doc
+            SELECT doc, 'snaps', COALESCE(SUM(${snapshotUsageSize()}),0) FROM page_snapshots WHERE user_id=? GROUP BY doc
          )
          GROUP BY doc ORDER BY (blob + ops + snaps + src) DESC`,
       )
@@ -1280,7 +1383,7 @@ export class CloudStore {
       if (sha256hex(bytes) !== snapshot.sha256) return false;
       const base = decodeSnapshot(bytes);
       const ops = this.opsInRange(user, doc, page, snapshot.op_seq, this.latestOpSeq(user, doc, page));
-      const current = reconstructRm(base.rm, ops, DEVICE_BRIDGE_AUTHOR);
+      const current = reconstructRm(base.rm, ops, DEVICE_BRIDGE_AUTHOR, storedUnmatchedErases(snapshot.unmatched_ink_erases));
       for (const [, item] of RmDocument.parse(current).tree().walk()) {
         if (item.kind !== "image") continue;
         if (!item.filename) return false;
@@ -1301,6 +1404,37 @@ export class CloudStore {
   publishPage<T>(user: string, doc: string, page: string, write: () => T): T {
     if (this.stagedPageFiles) return this.publishPageTransaction(user, doc, page, write);
     return withFullDurability(this.db, () => this.publishPageTransaction(user, doc, page, write), "at-least-FULL");
+  }
+
+  /** Charge the retained generated erase metadata before committing its checkpoint.
+   * Publications without new erase-bearing rows keep their existing admission rules. */
+  publishWithCheckpointEraseQuota<T>(
+    user: string,
+    doc: string,
+    page: string,
+    write: () => T,
+    checkStorage: (before: number, after: number) => void,
+  ): T {
+    return this.publishPage(user, doc, page, () => this.withCheckpointEraseQuota(user, doc, page, write, checkStorage));
+  }
+
+  private withCheckpointEraseQuota<T>(
+    user: string, doc: string, page: string,
+    write: () => T, checkStorage?: (before: number, after: number) => void,
+  ): T {
+    if (!checkStorage) return write();
+    const before = this.usageBytes(user, "created");
+    const previous = this.latestSnapshotSeq(user, doc, page);
+    const result = write();
+    const addedEraseCheckpoint = this.db.query(
+      `SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq>?
+       AND unmatched_ink_erases IS NOT NULL LIMIT 1`,
+    ).get(user, doc, page, previous);
+    if (addedEraseCheckpoint) {
+      this.pruneSupersededSnapshots(user, doc, page);
+      checkStorage(before, this.usageBytes(user, "created"));
+    }
+    return result;
   }
 
   private publishPageTransaction<T>(user: string, doc: string, page: string, write: () => T): T {
@@ -1376,7 +1510,11 @@ export class CloudStore {
   /** Materialize the current .rm for the daemon's GET /rm from the latest
    *  snapshot + the ops after it. Revision is an op-head marker (ops commute,
    *  so the daemon's CAS base is advisory, not enforced — see applyDevicePut). */
-  reconstructDevicePage(user: string, doc: string, page: string): CloudPage {
+  reconstructDevicePage(user: string, doc: string, page: string): CloudPage;
+  reconstructDevicePage(user: string, doc: string, page: string, includeEraseEvidence: true): CloudPage & { unmatchedErases: OpRef[] };
+  reconstructDevicePage(
+    user: string, doc: string, page: string, includeEraseEvidence = false,
+  ): CloudPage | (CloudPage & { unmatchedErases: OpRef[] }) {
     let missingCheckpoint = 0;
     const replaced = (seq: number): boolean => {
       const firstRetained = this.db.query<{ seq: number }, [string, string, string, number]>(
@@ -1402,7 +1540,10 @@ export class CloudStore {
         }
       }
       const ops = this.opsInRange(user, doc, page, snap?.op_seq ?? 0, head);
-      return { checkpoint, ops, revision: opMarker(head, snap?.seq ?? 0) };
+      return {
+        checkpoint, ops, revision: opMarker(head, snap?.seq ?? 0),
+        checkpointErases: storedUnmatchedErases(snap?.unmatched_ink_erases),
+      };
     });
 
     let result: ReturnType<typeof read>;
@@ -1417,8 +1558,9 @@ export class CloudStore {
       result = read.immediate({ seq: missingCheckpoint, error });
     }
     const snapRm = result.checkpoint ? decodeSnapshot(result.checkpoint).rm : null;
-    const bytes = reconstructRm(snapRm, result.ops, DEVICE_BRIDGE_AUTHOR);
-    return { bytes, revision: result.revision };
+    const ink = reconstructInkState(snapRm, result.ops, DEVICE_BRIDGE_AUTHOR, result.checkpointErases);
+    const pageState = { bytes: ink.rm, revision: result.revision };
+    return includeEraseEvidence ? { ...pageState, unmatchedErases: ink.unmatchedErases } : pageState;
   }
 
   /**
@@ -1451,14 +1593,16 @@ export class CloudStore {
     const snapSeq = Number(m[2]);
     if (!Number.isSafeInteger(opHead) || !Number.isSafeInteger(snapSeq)) return null;
     let snapOpSeq = 0;
+    let checkpointErases: OpRef[] = [];
     if (snapSeq > 0) {
       const row = this.db
-        .query<{ op_seq: number }, [string, string, string, number]>(
-          "SELECT op_seq FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
+        .query<{ op_seq: number; unmatched_ink_erases: string | null }, [string, string, string, number]>(
+          "SELECT op_seq, unmatched_ink_erases FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
         )
         .get(user, doc, page, snapSeq);
       if (!row) return null;
       snapOpSeq = row.op_seq;
+      checkpointErases = storedUnmatchedErases(row.unmatched_ink_erases);
     }
     // the replay range (snapOpSeq, opHead] must be fully retained
     if (opHead < snapOpSeq || this.truncationFloor(user, doc, page) > snapOpSeq) return null;
@@ -1476,7 +1620,7 @@ export class CloudStore {
       snapRm = decodeSnapshot(bytes).rm;
     }
     const ops = this.opsInRange(user, doc, page, snapOpSeq, opHead);
-    return reconstructRm(snapRm, ops, DEVICE_BRIDGE_AUTHOR);
+    return reconstructRm(snapRm, ops, DEVICE_BRIDGE_AUTHOR, checkpointErases);
   }
 
   /** A reconstructable state isn't always a state ever published for this page. */
@@ -1623,7 +1767,8 @@ export class CloudStore {
     user: string, doc: string, page: string, bytes: Uint8Array,
     baseRevision: string, originClient: string, requireExactBase: boolean,
   ): { revision: string; changed: boolean; merged: boolean } {
-    const { bytes: prev, revision } = this.reconstructDevicePage(user, doc, page);
+    const before = this.reconstructDevicePage(user, doc, page, true);
+    const { bytes: prev, revision, unmatchedErases } = before;
     if (Buffer.compare(prev, bytes) === 0) {
       return { revision, changed: false, merged: false };
     }
@@ -1668,6 +1813,9 @@ export class CloudStore {
     // Carry-through ink from an older native base cannot undo a later
     // removal or restoration.
     const nextDoc = bytes === submittedBytes && submittedDoc ? submittedDoc : RmDocument.parse(bytes);
+    // An unmatched erase has no earlier materialized stroke to prove a redo.
+    // Ordinary native undo removes a known stroke and produces no such record.
+    if (unmatchedErases.length && hasLiveUnmatchedInk(nextDoc, unmatchedErases)) throw new SharedTabletInkConflict();
     const { ops: rawOps, complete } = diffDocuments(headDoc, nextDoc);
     const { ops, rejectedAdd } = gateTabletInkByBase(rawOps, causalBase);
     // diffToOps can't represent a device UNDO (xochitl removes the block
@@ -1711,7 +1859,8 @@ export class CloudStore {
     // loudly. Divergence is EXPECTED when the causal-base gate dropped a
     // tombstone (a web restore must win) or removals were inferred — the
     // merged pullback reconciles the device there, so those skip the check.
-    const replay = allOps.length > 0 ? this.reconstructDevicePage(user, doc, page).bytes : prev;
+    const replayed = allOps.length > 0 ? this.reconstructDevicePage(user, doc, page, true) : before;
+    const replay = replayed.bytes;
     let faithful = complete;
     if (currentNativeBase) {
       faithful = Buffer.compare(replay, bytes) === 0;
@@ -1747,7 +1896,7 @@ export class CloudStore {
       const head = this.latestOpSeq(user, doc, page);
       // Fold the current overlay through the same head pinned by the snapshot.
       const { overlay } = this.stateAt(user, doc, page, head);
-      this.putSnapshot(user, doc, page, encodeSnapshot(after, overlay), false, head);
+      this.putSnapshot(user, doc, page, encodeSnapshot(after, overlay), false, head, replayed.unmatchedErases);
     }
     // an idempotent carry-through (xochitl re-saving the same content) yields
     // no ops and no snapshot — report unchanged so the caller emits nothing.
@@ -1920,6 +2069,7 @@ export class CloudStore {
     checkStorage: () => T | null,
     batch?: SnapshotBatch,
     baseRevision = "",
+    checkCheckpointStorage?: (before: number, after: number) => void,
   ): SnapshotPublicationResult<T> {
     const requestHash = publication ? (batch ? "batch:" : "") + sha256hex(bytes) : null;
     const publish = publication ? this.publishGuardedPage.bind(this) : this.publishPage.bind(this);
@@ -1948,22 +2098,24 @@ export class CloudStore {
       const blocked = checkStorage();
       if (blocked !== null) return { kind: "blocked", response: blocked };
 
-      if (batch) this.appendOps(user, doc, page, batch.deltas, batch.author);
-      // Guarded publications may pin past both existing and newly appended
-      // deltas. Do not acknowledge a checkpoint we could not safely merge.
-      const { seq, merged } = this.putSnapshotMerged(
-        user, doc, page, batch?.snapshot ?? bytes, publication ? "" : baseRevision, { requireMerge: publication !== null },
-      );
-      if (publication) {
-        this.db.run(
-          `INSERT INTO page_snapshot_receipts
-             (user_id, doc, page, publication_id, request_hash, base_seq, seq, merged)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [user, doc, page, publication.id, requestHash, publication.baseSeq, seq, merged ? 1 : 0],
+      return this.withCheckpointEraseQuota(user, doc, page, () => {
+        if (batch) this.appendOps(user, doc, page, batch.deltas, batch.author);
+        // Guarded publications may pin past both existing and newly appended
+        // deltas. Do not acknowledge a checkpoint we could not safely merge.
+        const { seq, merged } = this.putSnapshotMerged(
+          user, doc, page, batch?.snapshot ?? bytes, publication ? "" : baseRevision, { requireMerge: publication !== null },
         );
-      }
-      this.recordOpChange(user, doc, page, "web");
-      return { kind: "accepted", seq, merged, duplicate: false };
+        if (publication) {
+          this.db.run(
+            `INSERT INTO page_snapshot_receipts
+               (user_id, doc, page, publication_id, request_hash, base_seq, seq, merged)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [user, doc, page, publication.id, requestHash, publication.baseSeq, seq, merged ? 1 : 0],
+          );
+        }
+        this.recordOpChange(user, doc, page, "web");
+        return { kind: "accepted" as const, seq, merged, duplicate: false };
+      }, checkCheckpointStorage);
     });
   }
 
@@ -1995,10 +2147,13 @@ export class CloudStore {
     }
     let bytes: Uint8Array;
     let merged: boolean;
+    let unmatchedErases: OpRef[] | undefined;
     try {
       // Validate the committed storage basis before attempting the optional
       // format merge: an opaque incoming container must not hide storage loss.
-      const { bytes: prev, revision } = this.reconstructDevicePage(user, doc, page);
+      const current = this.reconstructDevicePage(user, doc, page, true);
+      const { bytes: prev, revision } = current;
+      unmatchedErases = current.unmatchedErases;
       const snap = decodeSnapshot(container);
       if (requireMerge && (!prev || Buffer.compare(snap.rm, prev) === 0)) {
         // The merge fast path otherwise returns these bytes without parsing.
@@ -2044,7 +2199,7 @@ export class CloudStore {
       bytes = container;
       merged = false;
     }
-    return { seq: this.putSnapshot(user, doc, page, bytes), merged };
+    return { seq: this.putSnapshot(user, doc, page, bytes, false, undefined, unmatchedErases), merged };
   }
 
   /** Receipt lifetime is bounded by normal checkpoint retention. If a receipt
@@ -2269,7 +2424,9 @@ export class CloudStore {
       }
       const checkpoint = snapshot ? decodeSnapshot(this.readRequiredCheckpoint(snapshot)) : null;
       const ops = this.opsInRange(user, doc, page, snapshot?.op_seq ?? 0, opSeq);
-      const native = blob?.bytes ?? reconstructRm(checkpoint?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR);
+      const native = blob?.bytes ?? reconstructRm(
+        checkpoint?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR, storedUnmatchedErases(snapshot?.unmatched_ink_erases),
+      );
       const overlay: OverlayDocument = checkpoint?.overlay ?? (legacyOverlay ? JSON.parse(legacyOverlay) : { shapes: [] });
       foldOverlayOps(overlay, ops);
       const nativeSha256 = sha256hex(native);
@@ -3088,8 +3245,56 @@ export class CloudStore {
   }
 
   // ----- op + snapshot channels (#45) -----
-  // The cloud relays opaque op/snapshot bytes; it never parses or merges them
-  // (merge is client-side, commutative). seq is a monotonic per-store cursor.
+  // Ordinary raw op/snapshot bytes remain opaque on the wire. Compaction
+  // and native reconstruction fold supported operations at pinned cursors.
+
+  /**
+   * An older browser understands a replacement checkpoint, but cannot read
+   * the relay's unmatched erase metadata. Fold a matching late add before
+   * publishing its original operation range.
+   */
+  appendBrowserOps(
+    user: string,
+    doc: string,
+    page: string,
+    ops: Uint8Array[],
+    author: string | null,
+    checkFoldStorage: () => void,
+  ): { firstSeq: number; lastSeq: number } {
+    if (!this.stagedPageFiles) {
+      return this.publishPage(user, doc, page, () =>
+        this.appendBrowserOps(user, doc, page, ops, author, checkFoldStorage));
+    }
+    const checkpoint = this.db.query<
+      { op_seq: number; path: string; size: number; sha256: string | null; unmatched_ink_erases: string | null },
+      [string, string, string]
+    >(
+      `SELECT op_seq, path, size, sha256, unmatched_ink_erases FROM page_snapshots
+       WHERE user_id=? AND doc=? AND page=? ORDER BY seq DESC LIMIT 1`,
+    ).get(user, doc, page);
+    const erases = eraseKeys(storedUnmatchedErases(checkpoint?.unmatched_ink_erases));
+    const matches = erases.size > 0 && ops.some(wire => {
+      let op: Op;
+      try { op = decodeOp(wire); } catch { return false; } // Keep the ordinary opaque log contract.
+      return op?.op === "add" && isExplicitInkRef(op.id) &&
+        erases.has(`${op.id.author.toLowerCase()}:${op.id.clock}`);
+    });
+    if (checkpoint && matches) {
+      const tail = this.opRowsInRange(user, doc, page, checkpoint.op_seq, this.latestOpSeq(user, doc, page));
+      const base = checkpointInk(this.readRequiredCheckpoint(checkpoint));
+      if (!ops.every(canFoldOperation) || !tail.every(row => canFoldOperation(readStoredOp(row))) ||
+          !base || !canFoldOverlay(base.overlay)) throw new UnsupportedEraseFold();
+    }
+    const range = this.appendOps(user, doc, page, ops, author, checkFoldStorage);
+    if (matches) {
+      if ((this.latestSnapshotRow(user, doc, page)?.op_seq ?? 0) < range.lastSeq) {
+        this.compact(user, doc, page, { keepAll: true, requireSupportedFold: true });
+      }
+      this.pruneSupersededSnapshots(user, doc, page);
+      checkFoldStorage();
+    }
+    return range;
+  }
 
   /** Append a batch of opaque op blobs for a page; returns the seq range. */
   appendOps(
@@ -3098,6 +3303,7 @@ export class CloudStore {
     page: string,
     ops: Uint8Array[],
     author: string | null,
+    checkCompactionStorage?: () => void,
   ): { firstSeq: number; lastSeq: number } {
     if (ops.length === 0) {
       const last = this.latestOpSeq(user, doc, page);
@@ -3123,7 +3329,7 @@ export class CloudStore {
     // Compaction trigger: fold the log into a checkpoint once THIS page has
     // COMPACT_EVERY_N_OPS un-compacted ops of its own. During page publication
     // this runs after the insert, inside the outer transaction.
-    this.maybeAutoCompact(user, doc, page);
+    this.maybeAutoCompact(user, doc, page, checkCompactionStorage);
     return { firstSeq, lastSeq };
   }
 
@@ -3218,9 +3424,10 @@ export class CloudStore {
     bytes: Uint8Array,
     revert = false,
     atSeq?: number,
+    unmatchedErases?: readonly OpRef[],
   ): number {
     if (!this.stagedPageFiles) {
-      return this.publishPage(user, doc, page, () => this.putSnapshot(user, doc, page, bytes, revert, atSeq));
+      return this.publishPage(user, doc, page, () => this.putSnapshot(user, doc, page, bytes, revert, atSeq, unmatchedErases));
     }
     // pin the op-log head this snapshot folds in: reconstruct replays only
     // ops with seq > op_seq. Captured BEFORE the INSERT so a concurrent
@@ -3247,7 +3454,30 @@ export class CloudStore {
       );
     }
     const opSeq = atSeq ?? currentHead;
-    return this.insertSnapshotRow(user, doc, page, bytes, opSeq, revert);
+    const erases = unmatchedErases ?? this.unmatchedErasesAtHead(user, doc, page, opSeq);
+    return this.insertSnapshotRow(user, doc, page, bytes, opSeq, revert, erases);
+  }
+
+  private unmatchedErasesAtHead(user: string, doc: string, page: string, head: number): OpRef[] {
+    const checkpoint = this.latestSnapshotRow(user, doc, page);
+    const checkpointErases = storedUnmatchedErases(checkpoint?.unmatched_ink_erases);
+    if (head === (checkpoint?.op_seq ?? 0)) return checkpointErases;
+    const ops: Op[] = [];
+    for (const row of this.opRowsInRange(user, doc, page, checkpoint?.op_seq ?? 0, head)) {
+      const bytes = readStoredOp(row);
+      try {
+        const op = decodeOp(bytes);
+        if (op?.op === "add" || op?.op === "tombstone") ops.push(op);
+      } catch (error) {
+        // Legacy publishers may fold arbitrary op bytes into their own
+        // opaque snapshot. Such bytes cannot express verified native ink.
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+    }
+    if (!checkpointErases.length && !ops.some(op => op.op === "tombstone")) return [];
+    const base = checkpoint ? checkpointInk(this.readRequiredCheckpoint(checkpoint)) : undefined;
+    if (checkpoint && !base) return checkpointErases;
+    return reconstructInkState(base?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR, checkpointErases).unmatchedErases;
   }
 
   private pruneSupersededSnapshots(user: string, doc: string, page: string): void {
@@ -3314,7 +3544,14 @@ export class CloudStore {
     bytes: Uint8Array,
     opSeq: number,
     revert: boolean,
+    unmatchedErases: readonly OpRef[],
   ): number {
+    if (unmatchedErases.length) {
+      const candidate = checkpointInk(bytes);
+      if (candidate && hasLiveUnmatchedInk(candidate.document, unmatchedErases)) {
+        throw new InkIdentityConflict("checkpoint conflicts with an unmatched ink erase");
+      }
+    }
     return withAccountBlobWrite(this.db, user, () => {
       const dir = join(this.filesDir, "snapshots");
       mkdirSync(dir, { recursive: true });
@@ -3330,7 +3567,7 @@ export class CloudStore {
         writeFileSync(path, bytes);
         const seq = this.db
           .query(
-            "INSERT INTO page_snapshots (user_id, doc, page, path, size, ts, op_seq, revert, sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO page_snapshots (user_id, doc, page, path, size, ts, op_seq, revert, sha256, unmatched_ink_erases) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           )
           .run(
             user,
@@ -3342,6 +3579,7 @@ export class CloudStore {
             opSeq,
             revert ? 1 : 0,
             sha256hex(bytes),
+            unmatchedErases.length ? JSON.stringify(unmatchedErases) : null,
           ).lastInsertRowid as number;
         this.stagedPageFiles?.push(path);
         return seq;
@@ -3409,10 +3647,10 @@ export class CloudStore {
   private latestSnapshotRow(user: string, doc: string, page: string) {
     return this.db
       .query<
-        { seq: number; op_seq: number; revert: number; path: string; size: number; complete: number; sha256: string | null },
+        { seq: number; op_seq: number; revert: number; path: string; size: number; complete: number; sha256: string | null; unmatched_ink_erases: string | null },
         [string, string, string]
       >(
-        `SELECT s.seq, s.op_seq, s.revert, s.path, s.size, s.sha256,
+        `SELECT s.seq, s.op_seq, s.revert, s.path, s.size, s.sha256, s.unmatched_ink_erases,
            (s.op_seq >= COALESCE((SELECT floor_seq FROM page_floors
              WHERE user_id=?1 AND doc=?2 AND page=?3), 0)
             AND NOT EXISTS (SELECT 1 FROM page_ops
@@ -3518,19 +3756,22 @@ export class CloudStore {
     doc: string,
     page: string,
     target: number,
-  ): { opSeq: number; bytes: Uint8Array } | null {
+  ): { opSeq: number; bytes: Uint8Array; unmatchedErases: OpRef[] } | null {
     const row = this.db
       .query<
-        { op_seq: number; path: string; size: number; sha256: string | null },
+        { op_seq: number; path: string; size: number; sha256: string | null; unmatched_ink_erases: string | null },
         [string, string, string, number]
       >(
-        `SELECT op_seq, path, size, sha256 FROM page_snapshots
+        `SELECT op_seq, path, size, sha256, unmatched_ink_erases FROM page_snapshots
                  WHERE user_id=? AND doc=? AND page=? AND op_seq<=?
                  ORDER BY op_seq DESC, seq DESC LIMIT 1`,
       )
       .get(user, doc, page, target);
     if (!row) return null;
-    return { opSeq: row.op_seq, bytes: this.readRequiredCheckpoint(row) };
+    return {
+      opSeq: row.op_seq, bytes: this.readRequiredCheckpoint(row),
+      unmatchedErases: storedUnmatchedErases(row.unmatched_ink_erases),
+    };
   }
 
   private readRequiredCheckpoint(row: { path: string; size: number; sha256: string | null }): Uint8Array {
@@ -3566,13 +3807,22 @@ export class CloudStore {
     after: number,
     target: number,
   ): Op[] {
+    return this.opRowsInRange(user, doc, page, after, target).map(row => decodeOp(readStoredOp(row)));
+  }
+
+  private opRowsInRange(
+    user: string,
+    doc: string,
+    page: string,
+    after: number,
+    target: number,
+  ): StoredOp[] {
     return this.db
       .query<StoredOp, [string, string, string, number, number]>(
         `SELECT ${storedOpSelect(this.opColumn)} FROM page_ops
                  WHERE user_id=? AND doc=? AND page=? AND seq>? AND seq<=? ORDER BY seq ASC`,
       )
-      .all(user, doc, page, after, target)
-      .map((r) => decodeOp(readStoredOp(r)));
+      .all(user, doc, page, after, target);
   }
 
   /**
@@ -3617,20 +3867,37 @@ export class CloudStore {
     page: string,
     target: number,
   ): { rm: Uint8Array; overlay: OverlayDocument } {
+    const { rm, overlay } = this.stateWithErasesAt(user, doc, page, target);
+    return { rm, overlay };
+  }
+
+  private stateWithErasesAt(
+    user: string,
+    doc: string,
+    page: string,
+    target: number,
+    requireSupportedFold = false,
+  ): { rm: Uint8Array; overlay: OverlayDocument; unmatchedErases: OpRef[] } {
     const floor = this.truncationFloor(user, doc, page);
     if (floor > 0 && target < floor) throw new BelowFloorError(floor, target);
     const snap = this.snapshotForSeq(user, doc, page, target);
     if (floor > 0 && (!snap || snap.opSeq < floor)) throw new CheckpointUnavailableError();
     const base = snap ? this.decodeHistoryCheckpoint(snap.bytes) : null;
     const ops = this.opsInRange(user, doc, page, snap?.opSeq ?? 0, target);
-    const rm = reconstructRm(base?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR);
-    // Rebuild overlay from the snapshot's overlay + the object ops only — the
-    // ink was already materialized above, so no throwaway doc / double apply.
     const overlay: OverlayDocument = base?.overlay
       ? JSON.parse(JSON.stringify(base.overlay))
       : { shapes: [] };
-    foldOverlayOps(overlay, ops);
-    return { rm, overlay };
+    try {
+      const ink = reconstructInkState(base?.rm ?? null, ops, DEVICE_BRIDGE_AUTHOR, snap?.unmatchedErases);
+      foldOverlayOps(overlay, ops);
+      return { ...ink, overlay };
+    } catch (cause) {
+      // A valid wire can still exceed native limits, such as author slots.
+      // Only pure reconstruction is in this boundary. Storage errors retain
+      // their failure category and roll back the caller's whole publication.
+      if (requireSupportedFold) throw new UnsupportedEraseFold("cannot materialize the required checkpoint", { cause });
+      throw cause;
+    }
   }
 
   /**
@@ -3667,7 +3934,7 @@ export class CloudStore {
   ): { snapshotSeq: number; opHead: number; newHead: number } {
     return this.publishPage(user, doc, page, () => {
       const opHead = this.latestOpSeq(user, doc, page);
-      const past = this.stateAt(user, doc, page, target);
+      const past = this.stateWithErasesAt(user, doc, page, target);
       // (1) advance the head with the marker op, so the pre-revert ops are
       // strictly below the revert snapshot's op_seq (recoverable future) and
       // the revert is a distinct, non-deletable point in the op timeline.
@@ -3689,6 +3956,7 @@ export class CloudStore {
         encodeSnapshot(past.rm, past.overlay),
         true,
         newHead,
+        past.unmatchedErases,
       );
       return { snapshotSeq, opHead, newHead };
     });
@@ -3753,10 +4021,14 @@ export class CloudStore {
     return this.publishPage(user, doc, page, () => {
       const bytes = this.getSnapshotBytes(user, doc, page, snapSeq, true);
       if (!bytes) return null;
+      const evidence = this.db.query<{ unmatched_ink_erases: string | null }, [string, string, string, number]>(
+        "SELECT unmatched_ink_erases FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
+      ).get(user, doc, page, snapSeq);
       const opHead = this.latestOpSeq(user, doc, page);
       this.appendOps(user, doc, page, [revertMarkerOp(opHead)], REVERT_AUTHOR);
       const newHead = this.latestOpSeq(user, doc, page);
-      const snapshotSeq = this.putSnapshot(user, doc, page, bytes, true, newHead);
+      const snapshotSeq = this.putSnapshot(user, doc, page, bytes, true, newHead,
+        storedUnmatchedErases(evidence?.unmatched_ink_erases));
       return { snapshotSeq, opHead, newHead };
     });
   }
@@ -3819,7 +4091,7 @@ export class CloudStore {
     user: string,
     doc: string,
     page: string,
-    opts: { keepAll?: boolean; keepRecentOps?: number } = {},
+    opts: { keepAll?: boolean; keepRecentOps?: number; requireSupportedFold?: boolean } = {},
   ): { snapshotSeq: number | null; head: number; opsTruncated: number } {
     if (!this.stagedPageFiles) {
       return this.publishPage(user, doc, page, () => this.compact(user, doc, page, opts));
@@ -3857,9 +4129,9 @@ export class CloudStore {
     }
     // Validate both required bases before writing anything. Inserting the
     // boundary first would also shadow the head's distinct, newer checkpoint.
-    const state = this.stateAt(user, doc, page, head);
+    const state = this.stateWithErasesAt(user, doc, page, head, opts.requireSupportedFold);
     if (floor !== null) {
-      const boundary = this.stateAt(user, doc, page, floor);
+      const boundary = this.stateWithErasesAt(user, doc, page, floor);
       // insertSnapshotRow, not putSnapshot: this checkpoint is deliberately
       // pinned at a PAST seq (the head assertion must not apply), and it is
       // written FIRST so the head checkpoint below stays the newest-by-seq
@@ -3871,6 +4143,7 @@ export class CloudStore {
         encodeSnapshot(boundary.rm, boundary.overlay),
         floor,
         false,
+        boundary.unmatchedErases,
       );
     }
     // Fold ops (0, head] into a fresh faithful checkpoint == stateAt(head).
@@ -3888,6 +4161,7 @@ export class CloudStore {
       encodeSnapshot(state.rm, state.overlay),
       false,
       head,
+      state.unmatchedErases,
     );
 
     if (floor === null) {
@@ -3929,7 +4203,7 @@ export class CloudStore {
    * batch is inserted. Failures are best effort unless SQLite also rolls back
    * the enclosing publication.
    */
-  private maybeAutoCompact(user: string, doc: string, page: string): void {
+  private maybeAutoCompact(user: string, doc: string, page: string, checkStorage?: () => void): void {
     if (COMPACT_EVERY_N_OPS <= 0) return;
     const snap = this.latestSnapshot(user, doc, page);
     const sinceSeq = snap ? snap.opSeq : 0;
@@ -3944,7 +4218,9 @@ export class CloudStore {
     if (uncompacted < COMPACT_EVERY_N_OPS) return;
     const inTransaction = this.db.inTransaction;
     try {
-      this.publishPage(user, doc, page, () => this.compact(user, doc, page));
+      const compact = () => this.compact(user, doc, page);
+      if (checkStorage) this.publishWithCheckpointEraseQuota(user, doc, page, compact, checkStorage);
+      else this.publishPage(user, doc, page, compact);
     } catch (error) {
       // SQLite can roll back the whole transaction instead of the savepoint.
       // Abort publication before any later write can run in autocommit mode.
