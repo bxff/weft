@@ -81,6 +81,7 @@ const flags = (() => {
                 password: { type: 'string' },
                 cloud: { type: 'string' },
                 token: { type: 'string' },
+                release: { type: 'string' },
                 notebook: { type: 'string' },
                 source: { type: 'string' },
                 target: { type: 'string' },
@@ -343,9 +344,34 @@ unlock_setup() {
 trap unlock_setup 0`
 
 /** Activate either setup mode in one remote operation; a failure restores the old install. */
-function activateSetup(configured: boolean, autoReinstall: boolean, stageDir: string): void {
+function activateSetup(
+    configured: boolean, autoReinstall: boolean, stageDir: string,
+    release?: { tag: string; commit: string; sha256: string },
+): void {
+    const receipt = `${INSTALL_DIR}/verified-release`
     const activate = `set -e
 ${setupActivationLock}
+${release ? `printf '%s  %s\n' '${release.sha256}' '${stageDir}/rmsyncd.new' | sha256sum -c - >/dev/null
+if [ -e ${receipt} ] || [ -L ${receipt} ]; then
+    if ! awk -v incoming='${release.tag}' -v commit='${release.commit}' -v digest='${release.sha256}' '
+        NR == 1 && NF == 3 && $1 ~ /^tablet-v[0-9]+[.][0-9]+[.][0-9]+$/ &&
+            $2 ~ /^[0-9a-f]+$/ && length($2) == 40 && $3 ~ /^[0-9a-f]+$/ && length($3) == 64 {
+            split(substr($1, 9), old, ".")
+            split(substr(incoming, 9), next_version, ".")
+            valid = 1
+            for (i = 1; i <= 3; i++) {
+                if (length(old[i]) > 9 || old[i] ~ /^0[0-9]/) valid = 0
+                if (!cmp && (old[i]+0) != (next_version[i]+0))
+                    cmp = (old[i]+0) > (next_version[i]+0) ? 1 : -1
+            }
+            permitted = cmp < 0 || (cmp == 0 && ("sha:" $2) == ("sha:" commit) && ("sha:" $3) == ("sha:" digest))
+        }
+        END { exit !(NR == 1 && valid && permitted) }
+    ' ${receipt}; then
+        echo 'Verified release is older, replaced, or the installed release receipt is invalid.' >&2
+        exit 1
+    fi
+fi` : ''}
 chmod +x ${stageDir}/rmsyncd.new
 ${firmwarePreflight(`${stageDir}/rmsyncd.new`)}
 check_sync_profile
@@ -371,7 +397,8 @@ esac
 
 mount -o remount,rw / 2>/dev/null || true
 backup=$(mktemp -d "${INSTALL_DIR}/setup-rollback.XXXXXX")
-paths="${INSTALL_DIR}/rmsyncd
+paths="${INSTALL_DIR}/rmsyncd${release ? `
+${receipt}` : ''}
 ${INSTALL_DIR}/boot-guard.sh
 ${INSTALL_DIR}/firmware-mismatch${autoReinstall ? `
 ${INSTALL_DIR}/install-service.sh
@@ -485,6 +512,9 @@ for attempt in 1 2 3 4 5; do
 done
 xochitl_attempted=1
 systemctl restart xochitl
+${release ? `printf '%s %s %s\n' '${release.tag}' '${release.commit}' '${release.sha256}' > ${stageDir}/receipt.new
+mv ${stageDir}/receipt.new ${receipt}
+` : ''}
 `
     setupStep('activate setup', run([...sshBase(), 'sh -s'], activate))
 }
@@ -497,6 +527,9 @@ function setupStep(label: string, result: { ok: boolean; out: string }): void {
 // ----- commands -----
 
 async function setup(): Promise<void> {
+    if (flags.release !== undefined && AUTO_REINSTALL) {
+        throw Error('Verified GitHub releases require --no-auto-reinstall for rollback-safe installation.')
+    }
     if ((flags.cloud !== undefined || flags.token !== undefined) && (!CLOUD?.trim() || !TOKEN?.trim())) {
         throw Error('Use --cloud URL and --token TOKEN together, or omit both to keep the existing configuration.')
     }
@@ -527,7 +560,12 @@ async function setup(): Promise<void> {
         )
         process.exit(1)
     }
-    const daemonBin = DRY ? DAEMON_BIN : await daemonBinary(isArm32 ? 'armv7' : 'aarch64')
+    const targetArch = isArm32 ? 'armv7' : 'aarch64'
+    const release = !DRY && flags.release !== undefined
+        ? (await import('./tablet-release')).stageTabletDaemon(targetArch, flags.release)
+        : undefined
+    const daemonBin = release?.path ?? (DRY ? DAEMON_BIN : await daemonBinary(targetArch))
+    if (release) console.log(`  verified GitHub release ${release.tag}`)
     const stageDir = `${INSTALL_DIR}/setup-stage-${crypto.randomUUID()}`
     try {
         setupStep('create private staging dir', ssh(`mkdir -p ${INSTALL_DIR} && mkdir -m 700 ${stageDir}`))
@@ -544,8 +582,9 @@ async function setup(): Promise<void> {
                 [...sshBase(), `umask 077; cat > ${stageDir}/cloud.json.new`], JSON.stringify({ url: CLOUD, token: TOKEN }),
             ))
         }
-        activateSetup(Boolean(CLOUD && TOKEN), AUTO_REINSTALL, stageDir)
+        activateSetup(Boolean(CLOUD && TOKEN), AUTO_REINSTALL, stageDir, release)
     } finally {
+        release?.remove()
         const cleanup = ssh(`rm -rf ${stageDir}`)
         if (!cleanup.ok) console.error(`Could not clean up temporary setup files at ${stageDir}.`)
     }
@@ -796,7 +835,7 @@ switch (command) {
         catch (e) { console.error(e instanceof Error ? e.message : 'Duplicate recovery failed'); process.exitCode = 1 }
         break
     default:
-        console.log('usage: weft <setup [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('usage: weft <setup [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }

@@ -228,6 +228,9 @@ struct CloudState {
 enum PageMergeRefusalReason {
     MissingTabletBase,
     AmbiguousTabletInk,
+    UnresolvedTextAuthor,
+    UnresolvedTextIdentity,
+    UnsupportedNativeTextValue,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1172,8 +1175,8 @@ fn pct(s: &str) -> String {
 /// Outcome of a source push. TooBig means THIS file doesn't fit the free
 /// budget (skip it, keep trying smaller/colder ones — an oversized hottest
 /// source must never starve everything behind it); QuotaFull means the
-/// server itself refused (our budget estimate was stale) — stop the source
-/// phase gracefully and re-estimate next reconcile. Never an error loop.
+/// server refused this upload under the source quota. Callers defer new
+/// sources until the next reconcile and can still try resident replacements.
 #[derive(PartialEq, Debug)]
 enum PushFileOutcome {
     /// Uploaded (or nothing to upload / already deduped / transient failure —
@@ -1696,30 +1699,29 @@ async fn reconcile_all(
     // phase 2: sources, hottest first (lastOpened now includes web opens).
     let order = source_push_order(&docs);
     let mut budget = fetch_sources_budget(client, config).await;
+    let mut new_sources_full = false;
     for id in order {
+        let was_resident = resident.as_ref().is_some_and(|docs| docs.contains(id));
+        if new_sources_full && !was_resident {
+            continue;
+        }
         let lo = docs
             .iter()
             .find(|d| d.id == id)
             .and_then(|d| d.last_opened)
             .unwrap_or(0);
-        // #81 daemon half: if this source is HOTTER than the coldest resident,
-        // attempt it even when the free budget is ~0 — hand push_file an
-        // unlimited budget so its local fit-gate passes and the SERVER decides
-        // (evict a colder resident to make room, or 507 it back to tablet-only).
-        // Without this the daemon judged every re-opened source TooBig once the
-        // space was full and never sent the PUT that triggers eviction, so the
-        // server-side LRU was dead code. A source colder than every resident
-        // takes the real `budget` path -> TooBig skip, no wasted upload.
         let hotter_than_coldest = coldest_resident_lo.is_some_and(|c| lo > c);
-        let outcome = if hotter_than_coldest {
+        // A hot source can displace a colder one. A resident replacement is
+        // charged only for its size change. Let the relay admit both cases.
+        let outcome = if was_resident || hotter_than_coldest {
             let mut unlimited: Option<u64> = None;
             push_file(state, client, config, cloud, id, &mut unlimited).await
         } else {
             push_file(state, client, config, cloud, id, &mut budget).await
         };
-        if outcome == PushFileOutcome::QuotaFull {
-            eprintln!("cloud: source budget full — remaining sources stay tablet-only this pass");
-            break;
+        if outcome == PushFileOutcome::QuotaFull && !was_resident {
+            eprintln!("cloud: source budget full — skipping new sources this pass");
+            new_sources_full = true;
         }
     }
 }
@@ -3159,13 +3161,13 @@ mod tests {
                             0 | 4 | 5 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                             1 => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
-                                    "reason": "unresolved-text-author", "currentRevision": "ops:2+1"
+                                    "reason": "unrecognized-future-reason", "currentRevision": "ops:2+1"
                                 }))).into_response(),
                             2 => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({ "reason": "ambiguous-tablet-ink" }))).into_response(),
                             _ => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
-                                    "reason": "ambiguous-tablet-ink", "currentRevision": "ops:2+1"
+                                    "reason": "unresolved-text-identity", "currentRevision": "ops:2+1"
                                 }))).into_response(),
                         }
                     }

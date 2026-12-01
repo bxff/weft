@@ -96,16 +96,15 @@ async function documentState(store: CloudStore, user: string, doc: Document, sou
     const body = store.readRecoveryPage(user, doc.id, page.id, null, null)?.body;
     if (!body || body.missingAssets.length) return null;
     const required = new Map(body.assets.map(asset => [asset.name, asset.sha256]));
-    const assets = store.listAssets(user, doc.id, page.id).map(name => {
-      const bytes = store.getAsset(user, doc.id, page.id, name);
-      if (!bytes) throw new Error("Missing page asset");
-      const sha = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-      if (required.has(name) && sha !== required.get(name)) throw new Error("Page asset integrity mismatch");
-      return [name, sha];
-    });
+    const assets = [], assetMetadata = [];
+    for (const asset of store.retainedAssets(user, doc.id, page.id)) {
+      if (required.has(asset.name) && asset.sha256 !== required.get(asset.name)) throw new Error("Page asset integrity mismatch");
+      assets.push([asset.name, asset.sha256]);
+      assetMetadata.push(asset.metadata);
+    }
     pages.push({
       page: page.id, native: body.nativeSha256, assets,
-      editable: [body.revision, body.overlay],
+      editable: [body.revision, body.overlay, assetMetadata],
     });
   }
   // Tablet receipt binds exactly the native bytes and all captured assets.
