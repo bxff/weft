@@ -513,16 +513,13 @@ function PageChrome({
                 the page grows. */}
             <div
                 data-testid="editor-page-border"
+                className="wf-editor-paper"
                 style={{
                     position: 'absolute',
                     left: geo.x,
                     top: geo.y,
                     width: geo.w,
                     height: geo.h,
-                    background: 'white',
-                    border: '1.5px solid #c9c9c9',
-                    borderRadius: '2px',
-                    boxShadow: '0 2px 16px rgba(0,0,0,0.07)',
                     pointerEvents: 'none',
                 }}
             />
@@ -1066,7 +1063,9 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
             />
             </div>
             {pageBlocked && (openProblem === null ? (
-                <p role="status" className="wf-editor-opening wf-editor-surface z-[10000]">Opening this page</p>
+                <div role="status" className="wf-editor-opening wf-editor-surface z-[10000]">
+                    <span className="sr-only">Opening this page</span>
+                </div>
             ) : (
                 <div
                     role="alert"
