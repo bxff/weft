@@ -250,7 +250,10 @@ test('a canvas asset replaced under the same filename has a different validator'
     expect(old).toMatch(/^"[0-9a-f]{64}"$/)
     expect((await fetch(url, { headers: { ...auth, 'if-none-match': old } })).status).toBe(304)
 
-    expect((await put(Uint8Array.of(34))).ok).toBe(true)
+    const device = server.store.mintDeviceToken('filetester', 'image replacement fixture')
+    expect((await fetch(url + '/replace', {
+        method: 'PUT', headers: { 'x-device-token': device, 'if-match': old }, body: Uint8Array.of(34),
+    })).ok).toBe(true)
     const after = await fetch(url, { headers: { ...auth, 'if-none-match': old } })
     expect(after.status).toBe(200)
     expect(after.headers.get('etag')).not.toBe(old)
