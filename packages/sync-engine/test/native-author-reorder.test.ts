@@ -278,6 +278,59 @@ test('a failed rich plan journal write leaves no partial local or remote changes
     }
 })
 
+test('a rejected rich plan write leaves the prior queue bound to its original relay', async () => {
+    class RestartableRelay extends GuardedDaemon {
+        readonly usesRelayIncarnation = true
+        authority = 'first'
+
+        override getSnapshot(doc: string, page: string, since?: number,
+            observe?: (authority: string | null, guardedSave: boolean) => void) {
+            observe?.(this.authority, true)
+            return super.getSnapshot(doc, page, since)
+        }
+
+        override async publishBrowserSave(doc: string, page: string, request: BrowserPublication): Promise<BrowserReceipt> {
+            return { ...await super.publishBrowserSave(doc, page, request), authority: this.authority }
+        }
+    }
+
+    const relay = new RestartableRelay()
+    const storage = new MemoryStorage()
+    await seed(relay, native(A, 'A'))
+    const session = await open(relay, storage)
+    try {
+        await session.reconcile()
+        const oldPlan = richPlan(session)
+        relay.authority = 'replacement'
+        await session.reconcile()
+
+        await session.apply([{ type: 'edit-root-text', inserts: [{ afterKey: firstKey(session.document), text: 'B' }] }],
+            undefined, 100_000)
+        const key = `page/d/p/pending/${C}`
+        const queued = await storage.get(key)
+        expect(queued).not.toBeNull()
+        expect(session.pendingCount).toBe(1)
+
+        const set = storage.set.bind(storage)
+        storage.set = async (name, bytes) => {
+            if (name === key) throw new Error('injected write failure')
+            await set(name, bytes)
+        }
+        await expect(session.apply(oldPlan)).rejects.toThrow('injected write failure')
+        storage.set = set
+
+        expect(await storage.get(key)).toEqual(queued)
+        expect(session.pendingCount).toBe(1)
+        await session.reconcile()
+        expect(await relayText(relay)).toBe('AB')
+        expect(relay.requests).toHaveLength(1)
+        expect(relay.requests[0]!.relayEpoch).toBe('replacement')
+        expect(await storage.get(key)).toBeNull()
+    } finally {
+        session.dispose()
+    }
+})
+
 test('a same-text replacement with different native identity fences the whole formatted plan after persistence', async () => {
     const daemon = new GuardedDaemon()
     const storage = new MemoryStorage()

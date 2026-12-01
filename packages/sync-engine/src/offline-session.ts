@@ -661,9 +661,10 @@ export class OfflineSession {
         try {
             await this.writePending(async () => {
                 beforeEnqueue?.()
+                let pendingAuthority = this.pendingRelayAuthority
                 if (this.tracksRelayAuthority) {
-                    if (!this.pendingOps.length) this.pendingRelayAuthority = authority
-                    else if (this.pendingRelayAuthority !== authority) this.pendingRelayAuthority = null
+                    if (!this.pendingOps.length) pendingAuthority = authority
+                    else if (pendingAuthority !== authority) pendingAuthority = null
                 }
                 const next = captured.map(op => op.type === 'edit-root-text' && op.textIntentId
                     ? this.capturedRootText.get(op.textIntentId) ?? op : op)
@@ -671,11 +672,13 @@ export class OfflineSession {
                     // A failed write must not leave a partially enqueued rich
                     // plan in memory for the next commit to enqueue again.
                     const pending = [...this.pendingOps, ...next]
-                    await this.storage.set(this.pendingKey(), encodePending(pending, this.publication, this.pendingRelayAuthority))
+                    await this.storage.set(this.pendingKey(), encodePending(pending, this.publication, pendingAuthority))
+                    this.pendingRelayAuthority = pendingAuthority
                     this.pendingOps = pending
                     this.pendingLocallyCommitted = true
                     this.pendingVersion++
                 } else {
+                    this.pendingRelayAuthority = pendingAuthority
                     this.pendingOps.push(...next)
                     this.pendingVersion++
                     await this.commitPendingEdits()
