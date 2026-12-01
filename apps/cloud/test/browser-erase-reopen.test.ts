@@ -231,11 +231,11 @@ test.each(['missing operation head', 'split read authority'])('unproven HTTP ran
     }
 })
 
-test('an erase from the old checkpoint cannot suppress an add in a replacement checkpoint tail', async () => {
+test('explicit rewind resets an erase after the target checkpoint', async () => {
     const f = fixture()
     try {
         const checkpoint = await f.rememberErase()
-        const replacement = f.relay.store.putSnapshot(USER, DOC, PAGE, encodeSnapshot(f.ink.blank, { shapes: [] }))
+        const { snapshotSeq: replacement } = f.relay.store.revertToSnapshot(USER, DOC, PAGE, checkpoint)
         expect(replacement).toBeGreaterThan(checkpoint)
         await f.append(f.ink.add)
         expect(liveInk((await f.open()).document)).toBe(1)
@@ -248,21 +248,38 @@ test('an erase from the old checkpoint cannot suppress an add in a replacement c
 test('reopening adopts a newer checkpoint and displays a legitimate native same-ID Redo', async () => {
     const f = fixture()
     try {
-        const checkpoint = await f.rememberErase()
+        const checkpoint = f.relay.store.putSnapshot(USER, DOC, PAGE, encodeSnapshot(f.ink.blank, { shapes: [] }))
         const token = f.relay.store.mintDeviceToken(USER, 'loopback tablet')
-        const erased = f.relay.store.reconstructDevicePage(USER, DOC, PAGE)
-        expect(liveInk(RmDocument.parse(erased.bytes))).toBe(0)
-        const response = await fetch(`${f.address}/api/documents/${DOC}/pages/${PAGE}/rm`, {
-            method: 'PUT',
-            headers: { connection: 'close', 'x-device-token': token, 'x-base-revision': erased.revision },
-            body: f.ink.drawn as unknown as BodyInit,
-        })
-        expect(response.status).toBe(200)
-        await response.json()
+        function tabletPage() {
+            return f.relay.store.reconstructDevicePage(USER, DOC, PAGE)
+        }
+        async function putNative(bytes: Uint8Array) {
+            const response = await fetch(`${f.address}/api/documents/${DOC}/pages/${PAGE}/rm`, {
+                method: 'PUT',
+                headers: { connection: 'close', 'x-device-token': token, 'x-base-revision': tabletPage().revision },
+                body: bytes as Uint8Array<ArrayBuffer>,
+            })
+            expect(response.status).toBe(200)
+            await response.json()
+        }
+        await putNative(f.ink.drawn)
+        const editor = await f.open({ socket: true })
+        expect(liveInk(editor.document)).toBe(1)
+        const beforeUndo = RmDocument.parse(tabletPage().bytes)
+        const lineIndex = beforeUndo.blocks.findIndex(block => block.type === 'sceneLineItem' && block.line)
+        expect(lineIndex).toBeGreaterThanOrEqual(0)
+        const [line] = beforeUndo.blocks.splice(lineIndex, 1)
+        await putNative(beforeUndo.serialize())
+        await editor.reconcile()
+        expect(liveInk(editor.document)).toBe(0)
+        const redo = RmDocument.parse(tabletPage().bytes)
+        expect(liveInk(redo)).toBe(0)
+        redo.blocks.push(line)
+        await putNative(redo.serialize())
         expect(f.relay.store.latestSnapshotSeq(USER, DOC, PAGE)).toBeGreaterThan(checkpoint)
         const reopened = await f.open()
         expect(liveInk(reopened.document)).toBe(1)
-        expect(liveInk(RmDocument.parse(f.relay.store.reconstructDevicePage(USER, DOC, PAGE).bytes))).toBe(1)
+        expect(liveInk(RmDocument.parse(tabletPage().bytes))).toBe(1)
     } finally {
         f.stop()
     }

@@ -25,11 +25,13 @@ import {
 } from '@weft/rm-format'
 import {
     applyInkDeltas,
+    InkDeltaApplier,
     idToOpRef,
     deadLineBlockToAddOp,
     lineBlockToAddOp,
     type AddItemOp,
     type Op,
+    type OpRef,
     type TombstoneOp,
 } from './ops'
 
@@ -41,12 +43,26 @@ export function reconstructRm(
     snapshotRm: Uint8Array | null,
     ops: Op[],
     authorUuid: string,
+    checkpointErases?: readonly OpRef[],
 ): Uint8Array {
+    return reconstructInkState(snapshotRm, ops, authorUuid, checkpointErases).rm
+}
+
+/** Fold native ink and return unmatched erases that the native bytes cannot store. */
+export function reconstructInkState(
+    snapshotRm: Uint8Array | null,
+    ops: Op[],
+    authorUuid: string,
+    checkpointErases: readonly OpRef[] = [],
+): { rm: Uint8Array; unmatchedErases: OpRef[] } {
     const doc = snapshotRm ? RmDocument.parse(snapshotRm) : RmDocument.empty(authorUuid)
     const inkOps = ops.filter((o): o is AddItemOp | TombstoneOp => o.op === 'add' || o.op === 'tombstone')
-    if (snapshotRm && inkOps.length === 0) return snapshotRm.slice()
-    applyInkDeltas(doc, inkOps)
-    return doc.serialize()
+    if (snapshotRm && inkOps.length === 0) {
+        return { rm: snapshotRm.slice(), unmatchedErases: [...checkpointErases] }
+    }
+    const applier = new InkDeltaApplier(doc, undefined, checkpointErases)
+    for (const op of inkOps) applier.apply(op)
+    return { rm: doc.serialize(), unmatchedErases: applier.unmatchedErases() }
 }
 
 interface LineState {
