@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
 import type { Editor, TLShapeId } from 'tldraw'
 import { eraseItemsInRm, type OverlayShapeJson } from './tablet-erase'
@@ -181,4 +182,79 @@ test('a transient layout failure holds the whole labelled shape until it can ret
     expect(await find()).toBeUndefined()
     await page.evaluate(() => (window as unknown as { restoreProjectionContext: () => void }).restoreProjectionContext())
     await expect.poll(async () => (await find())?.rendered.map((item) => item.partKey)).toContain('label:glyph:0')
+})
+
+test('a blocked label survives hard reload as an exact downloadable draft while ordinary shapes still sync', async ({ page, request }) => {
+    const api = await open(page)
+    const path = '**/fonts/projection/WeftOverlayMonoBoldItalic.woff'
+    let pending = false
+    await page.route(path, () => { pending = true })
+    const id = 'shape:waiting-label'
+    const richText = { type: 'doc', content: [paragraph([word('Held label', 'bold', 'italic')])] }
+    await create(page, { id, type: 'geo', props: { geo: 'rectangle', w: 200, h: 100, font: 'mono', richText } })
+    await expect.poll(() => pending).toBe(true)
+    await expect(page.getByTestId('sync-status')).toHaveText('label draft saved')
+    await create(page, { id: 'shape:other', type: 'geo', props: { geo: 'rectangle', w: 130, h: 60 } })
+    await expect.poll(async () => (await shapes(request, api)).some(s => s.shapeId === 'shape:other')).toBe(true)
+    await page.reload()
+    await page.unroute(path)
+    await expect(page.getByTestId('sync-status')).toHaveText('label draft saved')
+    await page.getByTestId('sync-status').click()
+    const download = page.waitForEvent('download')
+    await page.getByRole('button', { name: 'Download label drafts' }).click()
+    const saved = JSON.parse(await readFile((await (await download).path())!, 'utf8'))
+    expect(saved.storageReadFailed).toBe(false)
+    expect(saved.drafts).toEqual([expect.objectContaining({ shape: expect.objectContaining({ id, props: expect.objectContaining({ richText }) }) })])
+    expect((await shapes(request, api)).some(s => s.shapeId === id)).toBe(false)
+    const other = await page.context().newPage()
+    await other.addInitScript(() => {
+        localStorage.setItem('weft-server-url', location.origin)
+        localStorage.setItem('weft-clerk-pk', '')
+        localStorage.setItem('weft-dev-user', 'other-account')
+    })
+    await other.goto(page.url())
+    await expect(other.getByTestId('sync-status')).toHaveText('synced')
+    await expect(page.getByRole('button', { name: 'Download label drafts' })).toHaveCount(0)
+    await other.getByTestId('sync-status').click()
+    await expect(other.getByRole('button', { name: 'Download label drafts' })).toHaveCount(0)
+})
+
+test('a peer edit received while a label font is unavailable keeps the original label available for recovery', async ({ page, browser, request }) => {
+    const api = await open(page)
+    let release!: () => void
+    const pause = new Promise<void>(resolve => { release = resolve })
+    const font = '**/fonts/projection/WeftOverlayMonoBoldItalic.woff'
+    await page.route(font, async route => { await pause; await route.continue() })
+    const label = (text: string, marks: string[] = []) => ({
+        id: 'shape:label-conflict', type: 'geo', props: {
+            geo: 'rectangle', w: 200, h: 100, font: 'mono',
+            richText: { type: 'doc', content: [paragraph([word(text, ...marks)])] },
+        },
+    })
+    await create(page, label('first draft', ['bold', 'italic']))
+    await expect(page.getByTestId('sync-status')).toHaveText('label draft saved')
+    const peer = await browser.newPage({ serviceWorkers: 'block' })
+    try {
+        await peer.addInitScript(() => {
+            localStorage.setItem('weft-server-url', location.origin)
+            localStorage.setItem('weft-clerk-pk', '')
+            localStorage.setItem('weft-dev-user', 'e2e')
+        })
+        await peer.goto(page.url())
+        await expect(peer.getByTestId('sync-status')).toHaveText('synced')
+        await create(peer, label('peer edit'))
+        const stored = async () => (await shapes(request, api)).find(shape => shape.shapeId === 'shape:label-conflict')
+        await expect.poll(async () => JSON.stringify((await stored())?.props)).toContain('peer edit')
+        await create(peer, { ...label('peer marker'), id: 'shape:peer-marker' })
+        await expect(page.getByTestId('canvas').getByText('peer marker', { exact: true })).toBeVisible()
+        const confirmed = await stored()
+        release()
+        await create(page, { ...label('writer resumed'), id: 'shape:writer-marker' })
+        await expect.poll(async () => (await shapes(request, api)).some(s => s.shapeId === 'shape:writer-marker')).toBe(true)
+        expect(await stored()).toEqual(confirmed)
+        await page.reload()
+        await expect(page.getByTestId('sync-status')).toHaveText('label draft saved')
+        await expect(page.getByTestId('canvas').getByText('peer edit', { exact: true })).toBeVisible()
+        expect(await stored()).toEqual(confirmed)
+    } finally { release(); await peer.close() }
 })
