@@ -215,6 +215,26 @@ describe('producer capture + consumer replay roundtrip', () => {
         expect(r.overlay.shapes[0]!.renderRevision).toBe('rev-shape:rr-0')
     })
 
+    test('a legacy pose upgrades to page space through replay without reminting ink', () => {
+        const legacy = shapeOp('shape:nested')
+        if (legacy.type !== 'upsert-shape') throw new Error('Expected a shape fixture')
+        const updated: LocalOp = { ...legacy, shape: {
+            ...legacy.shape, x: 601.5, y: 302.5, rotation: 0.35, coordinateSpace: 'page',
+            version: { ...legacy.shape.version, ts: legacy.shape.version.ts + 1 },
+        } }
+        const initial = produce([legacy])
+        expect(initial.overlay.shapes[0]?.coordinateSpace).toBeUndefined()
+        const deltas = applyOps(initial.doc, initial.overlay, [updated], { authorUuid: AUTHOR }).deltas
+        expect(deltas.map(op => op.op)).toEqual(['upsert-object'])
+        const result = replay(decodeOps(encodeOps([...initial.deltas, ...deltas])))
+        expect(result.overlay.shapes[0]).toMatchObject({
+            x: 601.5, y: 302.5, rotation: 0.35, coordinateSpace: 'page',
+            renderRevision: legacy.shape.renderRevision,
+        })
+        expect(result.overlay).toEqual(initial.overlay)
+        expect(crdtState(result.doc)).toEqual(crdtState(initial.doc))
+    })
+
     test('replay converges under any delivery order (commutative)', () => {
         // two shapes' worth of deltas, shuffled
         const p1 = produce([shapeOp('shape:x', 1, 2)])

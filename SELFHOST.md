@@ -95,6 +95,57 @@ locales. The public Noto fonts are the default; the optional
 deployment-specific native font profile is not a dependency. Weft's own
 error reporting stays off unless you configure it.
 
+## Upgrade a same-origin Compose installation
+
+Self-hosted Weft does not check for or install updates by default. Check the
+[releases](https://github.com/bxff/weft/releases), read the notes for your
+starting version, and use the listed stable `selfhost-vMAJOR.MINOR.PATCH` tag
+and **full commit SHA**. For the setup above, run this from the same checkout
+and Docker context you used to start `cloud`. Before your first managed upgrade, make sure your
+checkout matches the code currently serving traffic:
+
+```sh
+bash scripts/selfhost-upgrade.sh <release-tag> <full-commit-sha>
+```
+
+If your checkout predates the helper, obtain `scripts/selfhost-upgrade.sh`
+from the exact release you intend to deploy. Run it with `bash /path/to/selfhost-upgrade.sh …`
+**from your existing deployment checkout**; don't change that checkout to a
+new release before running it. A full Git clone, Bash, Bun, Docker Compose v2,
+and `jq` are required. The helper keeps Git detached at the verified release
+after it switches. Use the same `COMPOSE_PROJECT_NAME` and environment on
+subsequent runs. Set `WEFT_COMPOSE_OVERRIDES` to any additional Compose files
+used for `cloud` (absolute paths separated by colons, in the same order).
+`WEFT_HEALTH_URL` optionally adds a health check through your own proxy. The
+helper does not update Caddy, the other services, or tablet binaries.
+
+The helper builds the editor and relay from that commit before taking the
+current relay offline. It keeps your root `.env` and existing browser env
+files, including your own tldraw and Clerk settings. Keep the same public URL
+and login mode so browsers and tablets continue talking to the same relay.
+Tell other users before restarting and let tabs finish syncing for upgrades
+whose notes call for it; a server backup cannot recover unsent browser edits.
+
+The relay stays offline while the helper copies its entire `/data` volume,
+including SQLite and notebook files, and checks the copied database. Keep
+space for that copy and the new build on the host. The previous image tag,
+web build, and data are recorded under `.weft-upgrade/backups/`. Backups and
+retained images accumulate: monitor usage and remove older verified copies
+and their local image tags deliberately. A failure before
+activation restarts the previous container. A failure during activation
+leaves a marker and the backup for operator review. The helper never restores
+over data automatically: a new version may already have migrated the database
+or accepted writes. Keep independent backups and do not remove an upgrade lock
+or pending marker until you have checked the running version and its data.
+
+This path targets the standard same-origin source build using a named
+`/data` volume. Upgrade other layouts, externally managed deletion ledgers,
+and standalone web/relay deployments separately with the release notes.
+
+If you want unattended updates, see [the opt-in update channel](SELFHOST_UPDATE_CHANNEL.md).
+It can install only publisher-approved exact transitions. First run one
+manual upgrade so the running image has a verifiable revision label.
+
 ## 1. Run the relay
 
 The relay needs persistent SQLite storage and a process that can keep
@@ -326,6 +377,41 @@ not delete local backups. To remove them, stop the daemon and delete the
 recovery directory deliberately; ordinary notebook and sync state are
 separate. Recovery is supplementary, not a replacement for a separate backup.
 
+#### Recover editable shapes on an existing tablet duplicate
+
+Tablet Duplicate creates a separate notebook and does not automatically copy
+its editable Weft state. A folder move retains the original notebook identity
+and its overlay. This process covers whole notebook duplicates.
+
+The `restore-duplicate` command can attach the editable overlay from a selected
+source notebook on this relay to an already synced duplicate. Wait for both
+notebooks to finish syncing and keep the duplicate closed in the browser and
+idle on the tablet until recovery completes. The relay can check only edits
+and assets it has received. Tablet edits that arrive later still use regular
+sync. Both notebooks must have
+1–32 blank-template pages, with an unambiguous byte-for-byte match for every
+page. This command supports up to 16 MiB per notebook and requires complete
+source checkpoints. Pages with images, assets, or existing destination
+browser state already on the relay are outside this command. The preview uses
+the source's current relay checkpoints. Identical native bytes can represent
+several different browser overlays, so confirm these are the source revisions
+you want. To restore the original notebook from saved tablet checkpoints into
+an empty account, use `weft restore-notebook` with the original notebook ID.
+
+Set `WEFT_RESTORE_API_KEY` to an API key for the account containing both
+notebooks. Pass their IDs explicitly and preview which pages and source
+revisions the relay will use.
+
+```sh
+weft restore-duplicate --cloud "$CLOUD" --source "$SOURCE_UUID" --target "$DUPLICATE_UUID" --dry-run
+```
+
+Review the mapping, then repeat the command with `--checkpoint DIGEST` in place
+of `--dry-run`. The relay applies the whole mapping only if it still matches
+that digest. Neither notebook's native bytes are replaced. If the relay
+connection drops during apply, repeat the command with the same digest for
+confirmation.
+
 ### Explicit GitHub release install
 
 Once a stable tablet release is published, opt in from a computer with a
@@ -337,7 +423,7 @@ bunx @bxff/weft setup --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
 
 This checks the exact binary's GitHub provenance, architecture, release tag
 and source commit before uploading it. Verified installs use the manual
-rollback path and reject older verified releases or a moved tag previously
-installed at the same version. The first verified install establishes the
+rollback path and reject older releases or changes to a previously installed
+version's source or binary. The first verified install establishes the
 version floor; legacy deployments have no verified version receipt. Plain
 `setup` still uses the existing source/relay install path.

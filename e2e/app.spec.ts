@@ -6,6 +6,7 @@
 
 import { test, expect, type Page } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
+import { RM_SCALE } from '../packages/rm-ink/src/index'
 
 useCloudMode()
 
@@ -81,14 +82,14 @@ test('TEMPLATE PICKER (#60/C): choosing Blank clears the underlay and persists v
 test('GEOMETRY PIN: centered-coordinate ink lies inside the page border', async ({ page }) => {
     await page.goto(`/app/${CENTERED}/${CENTERED_PAGE}`)
     await waitForSynced(page)
-    const shapes = page.locator('.tl-shape')
-    await expect.poll(async () => shapes.count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(3)
-
-    const border = page.getByTestId('editor-page-border')
-    await expect(border).toBeVisible({ timeout: 30_000 })
-    const geometry = await border.evaluate((sheet) => {
+    // PageChrome is remounted when metadata/geometry arrives. Measure the
+    // live border and ink in the same paint sample, not from a stale handle.
+    const sample = await page.waitForFunction(() => {
+        const root = document.querySelector('[data-testid="editor-root"]')
+        const sheet = root?.querySelector('[data-testid="editor-page-border"]')
+        const ink = Array.from(root?.querySelectorAll('.tl-shape') ?? [])
+        if (!sheet || getComputedStyle(sheet).visibility !== 'visible' || ink.length < 3) return null
         const rect = sheet.getBoundingClientRect()
-        const ink = Array.from(sheet.closest('[data-testid="editor-root"]')!.querySelectorAll('.tl-shape'))
         return {
             left: rect.left, right: rect.right, width: rect.width, height: rect.height,
             ink: ink.map((shape) => {
@@ -96,7 +97,8 @@ test('GEOMETRY PIN: centered-coordinate ink lies inside the page border', async 
                 return { left: box.left, right: box.right, width: box.width, height: box.height }
             }),
         }
-    })
+    }, undefined, { timeout: 30_000 })
+    const geometry = (await sample.jsonValue())!
     expect(geometry.width).toBeGreaterThan(0)
     expect(geometry.height).toBeGreaterThan(0)
     expect(geometry.ink.length).toBeGreaterThanOrEqual(3)
@@ -142,6 +144,55 @@ test('PDF page opens, shows underlay, and accepts ink (creates the .rm)', async 
         )
         .toBe(200)
     await page.screenshot({ path: 'e2e/artifacts/pdf.png' })
+})
+
+test('an inserted PDF note uses the native notebook border between source pages', async ({ page }) => {
+    const root = page.getByTestId('editor-root')
+    const border = root.getByTestId('editor-page-border')
+    const pdf = root.locator('img[src^="data:image/jpeg"]')
+    const template = root.getByTestId('template-underlay')
+    const strip = page.getByTestId('page-strip')
+    const pdfPointToInk = 227 / 72
+
+    const expectSource = async (width: number, height: number) => {
+        await expect(template).toHaveCount(0)
+        await expect(pdf).toBeVisible()
+        await expect.poll(() => pdf.evaluate((image: HTMLImageElement) => [
+            image.naturalWidth, image.naturalHeight,
+        ])).toEqual([width * 2, height * 2])
+        const borderWidth = width * pdfPointToInk * RM_SCALE
+        const rect = await border.evaluate(el => ({ x: el.style.left, w: el.style.width }))
+        // The editor suppresses page rect updates smaller than one CSS pixel.
+        expect(Math.abs(parseFloat(rect.w) - borderWidth)).toBeLessThan(1)
+        expect(await pdf.evaluate(el => ({ x: el.style.left, w: el.style.width }))).toEqual(rect)
+    }
+
+    await page.goto(`/app/${PDF}/${PDF_PAGE}`)
+    await expectSource(445, 594) // redir 0 must still select the first source page
+
+    await strip.getByRole('link', { name: '›' }).click()
+    await expect(strip).toContainText('2 / 3')
+    await waitForSynced(page)
+    await expect(pdf).toHaveCount(0)
+    await expect(template).toBeVisible()
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(2216 * RM_SCALE)
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.height))).toBeCloseTo(3600 * RM_SCALE)
+
+    const ink = root.locator('.tl-shape[data-shape-type="draw"]:visible').first()
+    await expect(ink).toBeVisible()
+    const [pageBox, inkBox] = await Promise.all([border.boundingBox(), ink.boundingBox()])
+    expect(inkBox!.x).toBeGreaterThan(pageBox!.x)
+    expect(inkBox!.x + inkBox!.width).toBeLessThan(pageBox!.x + pageBox!.width)
+
+    await strip.getByRole('link', { name: '›' }).click()
+    await expect(strip).toContainText('3 / 3')
+    await expectSource(560, 400) // the second source page is rotated 90 degrees
+
+    await strip.getByRole('link', { name: '‹' }).click()
+    await expect(strip).toContainText('2 / 3')
+    await expect(template).toBeVisible()
+    await expect(pdf).toHaveCount(0)
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(2216 * RM_SCALE)
 })
 
 test('IMAGE page renders the embedded photo as a tldraw image shape (E26)', async ({ page }) => {
@@ -258,14 +309,20 @@ test('IMAGE MOVE in tldraw lands on the daemon (tombstone + re-append)', async (
         timeout: 30_000,
     })
     const img = page.locator('.tl-image').first()
-    await expect(img).toBeVisible({ timeout: 30_000 })
-
+    const canvas = page.locator('.tl-canvas')
     await page.keyboard.press('Escape')
-    const box = (await img.boundingBox())!
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-    await page.mouse.down()
-    await page.mouse.move(box.x + box.width / 2 + 120, box.y + box.height / 2 + 60, { steps: 10 })
-    await page.mouse.up()
+    const target = await page.waitForFunction(() => {
+        const canvas = document.querySelector('.tl-canvas')
+        const image = canvas?.querySelector('.tl-image')
+        if (!canvas || !image) return null
+        const area = canvas.getBoundingClientRect()
+        const box = image.getBoundingClientRect()
+        if (box.width === 0 || box.height === 0) return null
+        return { x: box.left - area.left + box.width / 2 + 120, y: box.top - area.top + box.height / 2 + 60 }
+    }, undefined, { timeout: 30_000 })
+    // Let Playwright acquire the current actionable image at pointer-down;
+    // a visibility assertion followed by boundingBox could miss a remount.
+    await img.dragTo(canvas, { targetPosition: (await target.jsonValue())! })
     await page.keyboard.press('Escape')
 
     await expect

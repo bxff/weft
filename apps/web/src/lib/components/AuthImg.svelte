@@ -13,6 +13,7 @@
         style = '',
         placeholder = '',
         refreshKey = 0,
+        beforeRevalidate,
     }: {
         paths: string[]
         alt?: string
@@ -20,6 +21,7 @@
         style?: string
         placeholder?: string
         refreshKey?: number
+        beforeRevalidate?: Promise<void>
     } = $props()
 
     let url = $state<string | null>(null)
@@ -42,7 +44,7 @@
         void (async () => {
             for (const p of candidates) {
                 if (isThumbnail(p)) {
-                    const result = await fetchThumbnail(p)
+                    const result = await fetchThumbnail(p, beforeRevalidate)
                     if (cancelled) return
                     if (result.url) {
                         url = result.url

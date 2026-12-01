@@ -9,7 +9,7 @@
  * page's log and sharing one would cross streams between tests.
  */
 
-import { test, expect, type Page, type BrowserContext } from "@playwright/test";
+import { test, expect, type Page, type BrowserContext, type Locator } from "@playwright/test";
 import { useCloudMode, CLOUD_ORIGIN, E2E_USER } from "./cloud-mode";
 import {
   deviceToken,
@@ -36,6 +36,19 @@ async function waitForSynced(page: Page): Promise<void> {
   await expect(page.getByTestId("sync-status")).toHaveText("synced", {
     timeout: 30_000,
   });
+}
+
+async function clickAfterSelectionChange(button: Locator, change: "account" | "relay") {
+  // A selection changed inside this document does not fire its own storage
+  // event; the panel must check separately before sending a mutation.
+  await button.evaluate((element, target) => {
+    const key = target === "account" ? "weft-dev-user" : "weft-server-url";
+    const old = localStorage.getItem(key)!;
+    const next = target === "account" ? "second-history-account" : location.origin + "/another-relay";
+    localStorage.setItem(key, next);
+    element.click();
+    localStorage.setItem(key, old);
+  }, change);
 }
 
 async function opsCount(page: Page, pageId: string): Promise<number> {
@@ -263,7 +276,7 @@ test("device text growth reflows anchored ink DOWN on the web (no reload)", asyn
   // must shift when the device text grows above it, without a reload.
   const { first, second } = await anchoredReflowPushes();
   const token = await deviceToken();
-  await devicePut(token, NOTEBOOK, REFLOW_PAGE, first);
+  const base = await devicePut(token, NOTEBOOK, REFLOW_PAGE, first);
   await page.goto(`/app/${NOTEBOOK}/${REFLOW_PAGE}`);
   await waitForSynced(page);
 
@@ -284,7 +297,7 @@ test("device text growth reflows anchored ink DOWN on the web (no reload)", asyn
 
   // text grows by three lines: the stroke anchored to the text-end must
   // move down on the live canvas
-  await devicePut(token, NOTEBOOK, REFLOW_PAGE, second);
+  await devicePut(token, NOTEBOOK, REFLOW_PAGE, second, base);
   await expect.poll(inkY, { timeout: 30_000 }).toBeGreaterThan(y0 + 10);
 });
 
@@ -490,6 +503,14 @@ test("HISTORY UI: timeline lists edits; panel restore reverts and un-reverts", a
   await expect
     .poll(async () => page.locator(".tl-shape").count(), { timeout: 30_000 })
     .toBe(shapesTwo);
+  const historyPanel = page.getByTestId("history-panel");
+  const clear = historyPanel.getByTestId("history-clear");
+  await clear.click();
+  await expect(clear).toHaveText("remove older history? this cannot be undone");
+  await clear.click();
+  await expect(historyPanel.getByRole("status")).toHaveText(
+    "Older history was removed. Older checkpoints were kept for sync.",
+  );
 });
 
 test("HISTORY UI: CHECKPOINT rows are restorable (migrated page = checkpoints-only timeline)", async ({
@@ -570,7 +591,7 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   // carries it through) while the new root text folds a fresh checkpoint.
   const { first, second } = await migrationPushes();
 
-  await devicePut(token, NOTEBOOK, TABLET_PAGE, first);
+  const base = await devicePut(token, NOTEBOOK, TABLET_PAGE, first);
 
   const seeded = await fetch(
     `${CLOUD_ORIGIN}/api/documents/${NOTEBOOK}/pages/${TABLET_PAGE}/history`,
@@ -578,7 +599,7 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   );
   expect(seeded.ok).toBe(true);
 
-  await devicePut(token, NOTEBOOK, TABLET_PAGE, second);
+  await devicePut(token, NOTEBOOK, TABLET_PAGE, second, base);
   await expect
     .poll(
       async () => {
@@ -617,7 +638,44 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   const rowCount = await page.getByTestId("history-row").count();
   expect(await restoreButtons.count()).toBe(rowCount - 1);
 
-  // restore the oldest push (last row): back to one stroke's shapes
+  const historyPanel = page.getByTestId("history-panel");
+  const clear = historyPanel.getByTestId("history-clear");
+  await clear.click();
+  await clear.click();
+  const result = historyPanel.getByRole("status");
+  await expect(result).toHaveText(
+    "No history was removed. Older checkpoints were kept for sync.",
+  );
+  await expect(restoreButtons).toHaveCount(rowCount - 1);
+
+  // An older relay doesn't know about retained checkpoints, but its counts
+  // still let the browser report that this action did not remove any history.
+  await page.route("**/clear-history", async (route) => {
+    const response = await route.fetch();
+    const { opsDeleted, snapshotsDeleted, floor } = await response.json();
+    await route.fulfill({ response, json: { opsDeleted, snapshotsDeleted, floor } });
+  });
+  await clear.click();
+  await clear.click();
+  await expect(result).toHaveText("No history was removed.");
+  await expect(restoreButtons).toHaveCount(rowCount - 1);
+
+  // An older restore handle belongs to the account which loaded the timeline.
+  let reverts = 0;
+  const revertPath = `**/pages/${TABLET_PAGE}/revert`;
+  await page.route(revertPath, route => {
+    reverts++;
+    return route.abort();
+  });
+  await clickAfterSelectionChange(restoreButtons.last(), "account");
+  await expect(historyPanel).toContainText("The account or relay changed. Reopen history before trying again.");
+  await expect(historyPanel.getByTestId("history-row")).toHaveCount(0);
+  expect(reverts).toBe(0);
+  await page.unroute(revertPath);
+  await page.getByTestId("history-toggle").click();
+  await page.getByTestId("history-toggle").click();
+
+  // A fresh timeline can still restore the oldest push (one stroke).
   await restoreButtons.last().click();
   await expect
     .poll(async () => page.locator(".tl-shape").count(), { timeout: 30_000 })
@@ -627,6 +685,231 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   });
   await ctx.close();
 });
+
+async function placeCaretAtTextEnd(editor: Locator): Promise<void> {
+  await editor.evaluate((element) => {
+    (element as HTMLElement).focus();
+    const range = document.createRange();
+    range.selectNodeContents(element.lastElementChild ?? element);
+    range.collapse(false);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+}
+
+test("DEVICE TEXT: preserve the draft when another tab changes the column during editing", async ({
+  page,
+  browser,
+}) => {
+  const textPage = "a0b1c2d3-0000-4000-a000-00000000ab22";
+  const url = `/app/${NOTEBOOK}/${textPage}`;
+  const column = '.tl-shape[data-shape-type="device-text"]';
+  const editRootText = (p: Page, edit: object) =>
+    p.evaluate((change) => (
+      window as unknown as {
+        __weftController: { editRootText(e: object): Promise<void> };
+      }
+    ).__weftController.editRootText(change), edit);
+  const focusDraft = (p: Page) => p.evaluate(() => {
+    (window as unknown as {
+      __weftEditor: { setEditingShape(id: string): void };
+    }).__weftEditor.setEditingShape("shape:device-text");
+  });
+
+  await page.goto(url);
+  await waitForSynced(page);
+  await editRootText(page, { create: {}, inserts: [{ afterKey: null, text: "Original" }] });
+  await expect(page.locator(column)).toContainText("Original");
+  await waitForSynced(page);
+  const peer = await freshOpsClient(browser);
+  const clean = await freshOpsClient(browser);
+  try {
+    const b = await peer.newPage();
+    await b.goto(url);
+    await expect(b.locator(column)).toContainText("Original");
+    let draft = page.locator(`${column} .ProseMirror`);
+    await focusDraft(page);
+    await placeCaretAtTextEnd(draft);
+    await page.keyboard.type(" draft");
+    await expect(draft).toHaveText("Original draft");
+
+    const context = page.context();
+    const sibling = await context.newPage();
+    await sibling.goto(url);
+    await expect(sibling.locator(column)).toContainText("Original");
+    await focusDraft(sibling);
+    const siblingDraft = sibling.locator(`${column} .ProseMirror`);
+    await placeCaretAtTextEnd(siblingDraft);
+    await sibling.keyboard.type(" sibling");
+    await expect(siblingDraft).toHaveText("Original sibling");
+
+    await editRootText(b, { inserts: [{ afterKey: null, text: "Peer " }] });
+    await waitForSynced(b);
+    // Wait until the native CRDT has the peer edit; TipTap must still show
+    // exactly what was under the user's caret.
+    await expect.poll(() => page.evaluate(() => (
+      window as unknown as {
+        __weftController: { rootTextPositions(): unknown[] };
+      }
+    ).__weftController.rootTextPositions().length)).toBe("Peer Original".length);
+    await expect(draft).toHaveText("Original draft");
+    await expect.poll(() => sibling.evaluate(() => Reflect.get(window, "__weftController").rootTextPositions().length))
+      .toBe("Peer Original".length);
+    await sibling.keyboard.press("Escape");
+    await expect(sibling.getByTestId("device-text-conflict").getByRole("textbox"))
+      .toHaveValue("Original sibling");
+    await page.keyboard.press("Escape");
+    let conflict = page.getByTestId("device-text-conflict");
+    await expect(conflict).toBeVisible();
+    await expect(page.getByTestId("sync-status")).toHaveText("text needs review");
+    await expect(conflict.getByRole("textbox")).toHaveValue("Original draft");
+    await expect(page.locator(column)).toContainText("Peer Original");
+
+    const c = await clean.newPage();
+    await c.goto(url);
+    await expect(c.locator(column)).toContainText("Peer Original");
+    await expect(c.locator(column)).not.toContainText("draft");
+
+    // Recover both drafts, even if neither renderer performs another save.
+    await sibling.close({ runBeforeUnload: false });
+    await page.close({ runBeforeUnload: false });
+    page = await context.newPage();
+    await page.goto(url);
+    conflict = page.getByTestId("device-text-conflict");
+    draft = page.locator(`${column} .ProseMirror`);
+    await expect(conflict.getByRole("textbox")).toBeVisible();
+    await expect(page.locator(column)).toContainText("Peer Original");
+    const first = await conflict.getByRole("textbox").inputValue();
+    expect(["Original draft", "Original sibling"]).toContain(first);
+    await conflict.getByRole("button", { name: "Discard my draft" }).click();
+    await expect(conflict.getByRole("textbox")).toHaveValue(
+      first === "Original draft" ? "Original sibling" : "Original draft",
+    );
+    await conflict.getByRole("button", { name: "Discard my draft" }).click();
+    await expect(conflict).toHaveCount(0);
+    await focusDraft(page);
+    await expect(draft).toHaveText("Peer Original");
+
+    // An unchanged draft is not a conflict, even when a peer edits again.
+    await editRootText(b, { inserts: [{ afterKey: null, text: "Another " }] });
+    await waitForSynced(b);
+    await expect.poll(() => page.evaluate(() => (
+      window as unknown as {
+        __weftController: { rootTextPositions(): unknown[] };
+      }
+    ).__weftController.rootTextPositions().length)).toBe("Another Peer Original".length);
+    await page.keyboard.press("Escape");
+    await expect(page.locator(column)).toContainText("Another Peer Original");
+    await expect(conflict).toHaveCount(0);
+  } finally {
+    await peer.close();
+    await clean.close();
+  }
+});
+
+test("DEVICE TEXT: retry a rejected local draft without syncing a partial edit", async ({ page, browser }) => {
+  const id = crypto.randomUUID();
+  const url = `/app/${NOTEBOOK}/${id}`;
+  const column = '.tl-shape[data-shape-type="device-text"]';
+  await page.goto(url);
+  await waitForSynced(page);
+  await page.evaluate(() => Reflect.get(window, "__weftController").editRootText({
+    create: {}, inserts: [{ afterKey: null, text: "Original" }],
+  }));
+  await expect(page.locator(column)).toContainText("Original");
+  await waitForSynced(page);
+
+  await page.evaluate(() => {
+    const session = Reflect.get(window, "__weftController").session;
+    const storage = session.storage;
+    const write = storage.set.bind(storage);
+    let reject = true;
+    storage.set = (key: string, bytes: Uint8Array) => {
+      if (reject && key.includes('/pending/')) {
+        reject = false;
+        return Promise.reject(new DOMException('Synthetic text quota error', 'QuotaExceededError'));
+      }
+      return write(key, bytes);
+    };
+    Reflect.get(window, "__weftEditor").setEditingShape("shape:device-text");
+  });
+  const draft = page.locator(`${column} .ProseMirror`);
+  await placeCaretAtTextEnd(draft);
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ControlOrMeta+b");
+  await page.keyboard.type("Bold draft");
+  await expect(draft.locator("strong")).toHaveText("Bold draft");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+
+  const queue = await page.evaluate(async () => {
+    const session = Reflect.get(window, "__weftController").session;
+    await session.reconcile();
+    return { count: session.pendingCount, stored: !!await session.storage.get(session.pendingKey()) };
+  });
+  expect(queue).toEqual({ count: 0, stored: false });
+
+  const independent = await freshOpsClient(browser);
+  try {
+    const b = await independent.newPage();
+    await b.goto(url);
+    await expect(b.locator(column)).toHaveText("Original");
+    await page.getByTestId("sync-status").click();
+    await page.getByRole("button", { name: "Retry local save" }).click();
+    await waitForSynced(page);
+    await expect(page.getByTestId("device-text-conflict")).toHaveCount(0);
+    await expect(b.locator(column)).toContainText("Bold draft");
+    await b.reload();
+    await waitForSynced(b);
+    await expect(b.locator(column)).toContainText("Bold draft");
+
+    const { RmDocument, linearizeRootText } = await import("../packages/rm-format/src/index");
+    const response = await b.request.get(`/api/documents/${NOTEBOOK}/pages/${id}/rm`);
+    expect(response.ok()).toBe(true);
+    const native = RmDocument.parse(new Uint8Array(await response.body())).tree().rootText!;
+    expect(linearizeRootText(native).map(p => p.spans.map(s => s.text).join(""))).toEqual(["Original", "Bold draft"]);
+    expect(linearizeRootText(native)[1]!.spans).toEqual([{ text: "Bold draft", bold: true, italic: false }]);
+  } finally {
+    await independent.close();
+  }
+});
+
+for (const change of ["account", "relay"] as const) {
+  test(`HISTORY UI: clearing requires a new confirmation when the ${change} changes`, async ({ page }) => {
+    const sheet = crypto.randomUUID();
+    await devicePut(await deviceToken(), NOTEBOOK, sheet, await inkRm(1));
+    await page.goto(`/app/${NOTEBOOK}/${sheet}`);
+    await waitForSynced(page);
+
+    const panel = page.getByTestId("history-panel");
+    await page.getByTestId("history-toggle").click();
+    const button = panel.getByTestId("history-clear");
+    await button.click();
+    await expect(button).toHaveText("remove older history? this cannot be undone");
+
+    let clearPosts = 0;
+    await page.route("**/clear-history", route => {
+      clearPosts++;
+      return route.abort();
+    });
+
+    await clickAfterSelectionChange(button, change);
+    await expect(panel).toContainText("The account or relay changed. Reopen history before trying again.");
+    await expect(panel.getByTestId("history-row")).toHaveCount(0);
+    expect(clearPosts).toBe(0);
+
+    // Reselecting the original connection does not turn the failed click
+    // into permission to clear. Reopen and give a fresh two-click confirmation.
+    await page.unroute("**/clear-history");
+    await page.getByTestId("history-toggle").click();
+    await page.getByTestId("history-toggle").click();
+    await button.click();
+    await expect(button).toHaveText("remove older history? this cannot be undone");
+    await button.click();
+    await expect(panel.getByRole("status")).toHaveText("No history was removed.");
+  });
+}
 
 test("DEVICE TEXT: native shape editing creates and edits the text column", async ({
   page,
@@ -749,9 +1032,8 @@ test("DEVICE TEXT: native shape editing creates and edits the text column", asyn
   // still catches a real regression (past shifts were 5-20px)
   expect(Math.abs(editPen.y - staticPen.y)).toBeLessThan(3);
 
-  // edit entry selects all; collapse to the end before appending
-  await page.keyboard.press("Meta+ArrowDown");
-  await page.keyboard.press("Control+End");
+  // Set the caret without relying on platform-specific Home/End behavior.
+  await placeCaretAtTextEnd(col2.locator(".ProseMirror"));
   await page.keyboard.type(" EDITED");
   await page.mouse.click(staticBox.x + 700, staticBox.y + 500);
   await expect(col2).toContainText("Second line EDITED", { timeout: 15_000 });
@@ -835,4 +1117,258 @@ test("DEVICE TEXT: toolbar is limited to rm features and bold persists to the de
     { text: "make this ", bold: false },
     { text: "heavy", bold: true },
   ]);
+});
+
+async function drawState(page: Page) {
+  return page.evaluate(() => {
+    const w = window as unknown as {
+      __weftEditor: { getCurrentPageShapes(): { type: string; props: { isComplete?: boolean } }[] };
+      __weftController: { session: { pendingCount: number } }
+    };
+    if (!w.__weftEditor || !w.__weftController?.session) return {complete: -1, incomplete: -1, ops: -1};
+    const draws = w.__weftEditor.getCurrentPageShapes().filter(s => s.type === "draw");
+    return {
+      complete: draws.filter(s => s.props.isComplete).length,
+      incomplete: draws.filter(s => !s.props.isComplete).length,
+      ops: w.__weftController.session.pendingCount,
+    };
+  });
+}
+
+test("a finished offline stroke is staged before the relay debounce and survives immediate reload", async ({ page }) => {
+  const id = crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await drawStroke(page, 150, 150);
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  // Keep the old 180 ms editor debounce (and the new relay-only debounce)
+  // from running. Read the committed queue, not just the editor's memory.
+  await page.evaluate(() => {
+    const schedule = window.setTimeout;
+    window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) =>
+      schedule(fn, delay === 180 ? 60_000 : delay, ...args)) as typeof window.setTimeout;
+  });
+  await drawStroke(page, 260, 150);
+  await expect.poll(() => page.evaluate(async () => {
+    const session = Reflect.get(window, "__weftController").session;
+    const raw = await session.storage.get(session.pendingKey());
+    return raw ? JSON.parse(new TextDecoder().decode(raw)).length : 0;
+  })).toBe(2);
+  const url = page.url();
+  // Closing without beforeunload simulates the renderer disappearing without
+  // giving the page another opportunity to save the stroke.
+  await page.close({ runBeforeUnload: false });
+  page = await page.context().newPage();
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.goto(url);
+  await expect.poll(async () => (await drawState(page)).complete).toBe(2);
+  await page.reload();
+  await expect.poll(async () => (await drawState(page)).complete).toBe(2);
+  expect(await opsCount(page, id)).toBe(0);
+  await page.unroute("**/api/**");
+  await waitForSynced(page);
+  // Each stroke produces one native add and one semantic overlay upsert.
+  await expect.poll(() => opsCount(page,id)).toBe(4);
+  const { RmDocument } = await import('../packages/rm-format/src/index');
+  const bytes = await (await page.request.get(`/api/documents/${NOTEBOOK}/pages/${id}/rm`)).body();
+  const doc = RmDocument.parse(new Uint8Array(bytes));
+  expect([...doc.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(2);
+  await page.reload();
+  await waitForSynced(page);
+  expect(await drawState(page)).toMatchObject({complete:2, ops:0});
+});
+
+for (const reject of [false, true]) {
+  test(`local storage gate controls completed stroke status (reject=${reject})`, async ({page}) => {
+    const id = crypto.randomUUID();
+    await page.goto(`/app/${NOTEBOOK}/${id}`);
+    await waitForSynced(page);
+    await page.route("**/api/**", route => route.abort("connectionfailed"));
+    await page.evaluate((reject) => {
+      type State = Window & { finishPenWrite: () => void; penWriteEntered: boolean; __weftController: { session: { storage: { set(key: string, bytes: Uint8Array): Promise<void> }; savePending(): Promise<void> } } };
+      const w = window as unknown as State;
+      const storage = w.__weftController.session.storage;
+      const set = storage.set.bind(storage);
+      const gate = new Promise<void>(resolve => { w.finishPenWrite = resolve });
+      storage.set = async (key, bytes) => {
+        if (key.includes('/pending/') && !w.penWriteEntered) {
+          w.penWriteEntered = true;
+          await gate;
+          if (reject) throw new DOMException('Synthetic write rejected', 'QuotaExceededError');
+        }
+        await set(key, bytes);
+      };
+    }, reject);
+    await drawStroke(page, 145, 140);
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, "penWriteEntered"))).toBe(true);
+    await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
+    await page.evaluate(() => Reflect.get(window, "finishPenWrite")());
+    if (reject) {
+      await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+      await page.evaluate(() => Reflect.get(window, "__weftController").session.reconcile());
+      await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+      // Another stroke commits the whole pending queue, including the first.
+      // Staying in the editor must then show offline (not a permanent error).
+      await drawStroke(page, 280, 140);
+    }
+    await expect(page.getByTestId("sync-status")).toHaveText("offline");
+    await page.reload();
+    await expect.poll(async () => (await drawState(page)).complete).toBe(reject ? 2 : 1);
+  });
+}
+
+
+test("an interrupted in-progress pen mark is not journaled", async ({page}) => {
+  const id=crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.keyboard.press("d");
+  const box=(await page.locator(".tl-canvas").boundingBox())!;
+  await page.mouse.move(box.x+150,box.y+150);
+  await page.mouse.down();
+  await page.mouse.move(box.x+260,box.y+170,{steps:6});
+  await expect.poll(async () => (await drawState(page)).incomplete).toBe(1);
+  expect((await drawState(page)).ops).toBe(0);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await page.reload();
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  expect(await drawState(page)).toEqual({ complete:0,incomplete:0,ops:0 });
+});
+
+test("split pen gestures finish as one undoable gesture", async ({page}) => {
+  const id=crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.evaluate(() => {
+    const ed=Reflect.get(window,'__weftEditor');
+    ed.getShapeUtil('draw').options.maxPointsPerShape = 8;
+  });
+  await page.keyboard.press("d");
+  const box=(await page.locator(".tl-canvas").boundingBox())!;
+  await page.mouse.move(box.x+145,box.y+176);
+  await page.mouse.down();
+  await page.mouse.move(box.x+465,box.y+198,{steps:25});
+  const middle=await drawState(page);
+  expect(middle.complete).toBeGreaterThan(0);
+  expect(middle.incomplete).toBe(1);
+  await page.mouse.up();
+  await expect.poll(async () => (await drawState(page)).incomplete).toBe(0);
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  const beforeUndo=await drawState(page);
+  expect(beforeUndo.complete).toBe(middle.complete+1);
+  expect(beforeUndo.ops).toBe(beforeUndo.complete);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(async () => (await drawState(page)).complete).toBe(0);
+  await expect.poll(async () => (await drawState(page)).ops).toBe(beforeUndo.ops*2);
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  await page.reload();
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  expect((await drawState(page)).complete).toBe(0);
+});
+
+
+test("an older write must not report a completed stroke saved while mixed work is still queued", async ({page}) => {
+  const id=crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.route("**/api/**", route => route.abort("connectionfailed"));
+  await page.evaluate(() => {
+    const w = window as Window & {setPenGate?: () => void; penGateEntered?: boolean};
+    const storage = Reflect.get(window, "__weftController").session.storage;
+    const set = storage.set.bind(storage);
+    const gate = new Promise<void>(resolve => {w.setPenGate = resolve;});
+    storage.set = async (key: string, bytes: Uint8Array) => {
+      if (key.includes('/pending/') && !w.penGateEntered) {
+        w.penGateEntered = true;
+        await gate;
+      }
+      return set(key, bytes);
+    };
+  });
+  await drawStroke(page, 145, 140);
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "penGateEntered"))).toBe(true);
+  // Block the controller's publication schedule before generating the next
+  // stroke or geometry, so no timer can already be running on a slow host.
+  await page.evaluate(() => {
+    const c = Reflect.get(window, "__weftController");
+    const schedule = c.schedule;
+    let afterFirstWrite = false;
+    c.schedule = () => {
+      if (afterFirstWrite) Reflect.set(window, "mixedWorkDeferred", true);
+    };
+    Reflect.set(window, "releaseFirstWrite", () => {
+      afterFirstWrite = true;
+      Reflect.get(window, "setPenGate")();
+    });
+    Reflect.set(window, "resumePenDebounce", () => {
+      c.schedule = schedule;
+      c.schedule();
+    });
+  });
+  await drawStroke(page, 225, 245);
+  await page.evaluate(() => {
+    const editor = Reflect.get(window, "__weftEditor");
+    editor.createShape({ type: "geo", x: 70, y: 45, props: { geo: "rectangle", w: 60, h: 80 } });
+    editor.store._flushHistory();
+  });
+  await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
+  await page.evaluate(() => Reflect.get(window, "releaseFirstWrite")());
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "mixedWorkDeferred"))).toBe(true);
+  expect((await drawState(page)).ops).toBe(1);
+  expect((await drawState(page)).complete).toBe(2);
+  await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
+  await page.evaluate(() => Reflect.get(window, "resumePenDebounce")());
+  await expect(page.getByTestId("sync-status")).toHaveText("offline");
+  await page.reload();
+  await expect.poll(async () => (await drawState(page)).complete).toBe(2);
+  await expect(page.locator('.tl-shape[data-shape-type="geo"]')).toHaveCount(1);
+});
+
+test("a rejected local pen save cannot publish before a successful retry", async ({ page }) => {
+  const id = crypto.randomUUID();
+  await page.goto(`/app/${NOTEBOOK}/${id}`);
+  await waitForSynced(page);
+  await page.evaluate(() => {
+    const storage = Reflect.get(window, "__weftController").session.storage;
+    const set = storage.set.bind(storage);
+    let injected = false;
+    storage.set = (key: string, bytes: Uint8Array) => {
+      if (key.includes('/pending/') && !injected) {
+        injected = true;
+        return Promise.reject(new DOMException("Synthetic one-shot quota error", "QuotaExceededError"));
+      }
+      return set(key, bytes);
+    };
+  });
+  await drawStroke(page);
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+
+  // Reconnection or a peer event can reconcile even after apply() throws.
+  const custody = await page.evaluate(async () => {
+    const session = Reflect.get(window, "__weftController").session;
+    await session.reconcile();
+    return {
+      inMemory: session.pendingCount,
+      onDisk: !!await session.storage.get(session.pendingKey()),
+    };
+  });
+  expect(await opsCount(page, id)).toBe(0);
+  expect(custody).toEqual({ inMemory: 1, onDisk: false });
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+
+  // Retry the exact queue through the normal editor UI without drawing
+  // anything else or relying on a second navigation to commit it.
+  await page.getByTestId("sync-status").click();
+  await page.getByRole("button", { name: "Retry local save" }).click();
+  await waitForSynced(page);
+  await expect.poll(() => opsCount(page, id)).toBe(2);
+  expect(await drawState(page)).toMatchObject({ complete: 1, ops: 0 });
+  await page.reload();
+  await waitForSynced(page);
+  expect(await drawState(page)).toMatchObject({ complete: 1, ops: 0 });
+  expect(await opsCount(page, id)).toBe(2);
 });

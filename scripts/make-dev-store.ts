@@ -6,7 +6,7 @@
  * Produces:
  *  - "Dev Notebook"  : one page with real Paper Pro ink (ferrari fixture)
  *  - "Centered Notes": synthetic page with CENTERED x coords (geometry pin)
- *  - "Tiny PDF"      : 1-page PDF with NO .rm page file (missing-rm + underlay)
+ *  - "Tiny PDF"      : two source PDF pages (one rotated) around an inserted ink page
  *  - templates/      : a test "P Lines small" SVG for the template endpoint
  */
 
@@ -156,26 +156,50 @@ function contentV2(pages: { id: string; template?: string; redir?: number }[], f
     writeFileSync(join(STORE, docId, `${pageId}.rm`), doc.serialize())
 }
 
-// 3. Tiny PDF — no .rm page file (un-annotated)
+// 3. Tiny PDF — source pages have no .rm; the inserted note has no source page.
 {
     const docId = '33333333-3333-4333-a333-333333333333'
     const pageId = 'cccccccc-cccc-4ccc-accc-cccccccccccc'
+    const noteId = 'cccc0001-0000-4000-a000-0000000000cc'
+    const rotatedId = 'cccc0002-0000-4000-a000-0000000000cc'
+    mkdirSync(join(STORE, docId), { recursive: true })
     writeFileSync(join(STORE, `${docId}.metadata`), metadata('Tiny PDF'))
     writeFileSync(
         join(STORE, `${docId}.content`),
-        contentV2([{ id: pageId, redir: 0 }], 'pdf'),
+        contentV2([
+            { id: pageId, redir: 0 },
+            { id: noteId, redir: -1, template: 'P Lines small' },
+            { id: rotatedId, redir: 1 },
+        ], 'pdf'),
     )
     const pdf = `%PDF-1.4
 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >> endobj
 3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 445 594] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
 4 0 obj << /Length 60 >> stream
 BT /F1 24 Tf 60 520 Td (Weft PDF underlay) Tj ET
 endstream endobj
 5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
-trailer << /Root 1 0 R /Size 6 >>
+6 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 400 560] /Rotate 90 /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
+trailer << /Root 1 0 R /Size 7 >>
 %%EOF`
     writeFileSync(join(STORE, `${docId}.pdf`), pdf)
+
+    const authorUuid = 'f73f497f-0000-4000-a000-000000000000'
+    const note = RmDocument.empty(authorUuid)
+    for (const y of [200, 3200]) {
+        note.appendLine({
+            kind: 'line',
+            tool: Pen.MARKER_2,
+            color: PenColor.BLACK,
+            thicknessScale: 2,
+            startingLength: 0,
+            timestamp: crdtId(0, 1),
+            moveId: null,
+            points: polylineToPoints([{ x: -900, y }, { x: 900, y }], { width: 60 }),
+        }, { authorUuid })
+    }
+    writeFileSync(join(STORE, docId, `${noteId}.rm`), note.serialize())
 }
 
 // 2c. Image Notes — embedded photo (blocks 0x0E/0x0F + per-page asset dir)
