@@ -1337,6 +1337,7 @@ dependencies = [
  "base64",
  "futures-util",
  "hex",
+ "libc",
  "notify",
  "reqwest",
  "roxmltree",

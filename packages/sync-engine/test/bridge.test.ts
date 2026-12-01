@@ -9,7 +9,7 @@ import { describe, expect, test } from 'bun:test'
 import { RmDocument, Pen, PenColor, type CrdtId } from '@weft/rm-format'
 import { polylineToPoints, type Xy } from '@weft/rm-ink/pure'
 import { applyOps } from '../src/apply-ops'
-import { SnapshotImageConflict, reconstructRm, diffToOps, mergeForSnapshot, deviceRemovedTombstones, gateTombstonesByBase, rekeyCloneCollisions } from '../src/bridge'
+import { SnapshotImageConflict, reconstructRm, diffToOps, mergeForSnapshot, deviceRemovedTombstones, gateTabletInkByBase, rekeyCloneCollisions } from '../src/bridge'
 import { idToOpRef, type Op, applyInkDeltas, type AddItemOp, type TombstoneOp } from '../src/ops'
 import type { OverlayDocument } from '../src/types'
 
@@ -574,12 +574,12 @@ test('BYTE EQUALITY: a stroke drawn AND erased between pushes survives, incl. th
     // ungated (no causal base)
     expect(Bun.hash(reconstructRm(prev, ops, TABLET_AUTHOR))).toBe(want)
     // production path: gated by the device's own previous push as causal base
-    const gated = gateTombstonesByBase(ops, prev)
+    const gated = gateTabletInkByBase(ops, prev).ops
     expect(Bun.hash(reconstructRm(prev, gated, TABLET_AUTHOR))).toBe(want)
     // restore protection intact: a lone tombstone for an id NOT live at the
     // base (old news carried through) is still dropped
     const lone: Op[] = [{ op: 'tombstone', id: idToOpRef(d, fresh.itemId) }]
-    expect(gateTombstonesByBase(lone, prev)).toHaveLength(0)
+    expect(gateTabletInkByBase(lone, prev).ops).toHaveLength(0)
 })
 
 function crdtKey(id: CrdtId): string {
