@@ -1,11 +1,10 @@
 import type { DocumentInfo } from '@weft/sync-engine'
-import { libraryViewScope, localPreferenceOwner } from './auth'
-import { connection } from './settings'
+import { libraryViewScope } from './auth'
 
-export function libraryCacheScope(): string | null {
+/** The same relay, provider, issuer and account own the library's assets. */
+export function libraryCacheScope(bearer?: string): string | null {
     try {
-        const owner = localPreferenceOwner()
-        return owner ? encodeURIComponent(JSON.stringify([connection().cloudUrl, owner])) : null
+        return libraryViewScope(bearer)
     } catch {
         return null
     }

@@ -250,7 +250,7 @@ export class StudioController {
             // A cold Clerk session can finish loading after the offline editor
             // opens. Use its exact bearer to verify ownership before pinning it.
             const account = await hostedAccountRequest()
-            if (!account || !active() || !account.stillCurrent() || scope !== libraryCacheScope()) return
+            if (!account || !active() || !account.stillCurrent() || scope !== libraryCacheScope(account.token)) return
             const response = await fetch(`${account.relay}/api/documents`, {
                 cache: 'no-store',
                 headers: { authorization: `Bearer ${account.token}` },
@@ -566,7 +566,10 @@ export class StudioController {
                 ...(this.interruptedImageRecovery === 'enabled' && {
                     imageStorage: storage,
                     imagePublicationScope: () => this.currentImageScope(),
-                    imagePublicationBearerAllowed: bearer => !!bearer && libraryViewScope(bearer) !== null,
+                    imagePublicationBearerAllowed: bearer => {
+                        const scope = this.currentImageScope()
+                        return !!bearer && scope !== null && scope === libraryCacheScope(bearer)
+                    },
                     onHeldImages: (jobs: HeldImage[], legacy: boolean) => {
                         if (this.disposed || !this.replicaScopeCurrent()) return
                         const current = this.imageOwner === null || this.currentImageScope() !== null
