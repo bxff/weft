@@ -1,7 +1,7 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { createTerminalReserve } from './device-wrap-reserve'
 import { fallbackGlyphReserve } from './native-glyph-bearings'
-import { metricsFor } from './text-metrics'
+import { layoutText, metricsFor, penPositions } from './text-metrics'
 import { loadWrapShaping, wrapItemGlyphs } from './device-wrap-shaping'
 
 beforeAll(async () => {
@@ -27,9 +27,23 @@ test('an emoji modifier after a text letter uses the terminal font item for wrap
     const metrics = metricsFor(0)
     for (const [index, modifier] of Array.from('🏻🏼🏽🏾🏿').entries()) {
         const source = 'NNN Q' + modifier
-        const reserve = createTerminalReserve([{ text: source, italic: true }], metrics)
+        const reserve = createTerminalReserve([{ text: source, bold: false, italic: true }], metrics)
         // Exact public Noto Emoji 2.001 cmap IDs for the five separate
         // modifier glyphs. The Emoji face has no glyph for the preceding Q.
         expect(reserve(0, source.length)).toBe(fallbackGlyphReserve('Emoji', 32, false, true, 492 + index))
+    }
+})
+
+test('line fit separates a modifier from an ordinary letter while keeping a joined emoji whole', () => {
+    const measure = Object.assign(() => 0, { nativeSize: true, emojiFontReady: () => true })
+    const metrics = metricsFor(1)
+    for (const [prefix, word, split] of [['HH ', 'A🏻', 4], ['HH ', '👍🏽', 3]] as const) {
+        const line = prefix + word
+        const span = { text: line + ' Z', italic: true }
+        const available = 8 + penPositions(line, metrics, span, measure).end +
+            createTerminalReserve([span], metrics)(0, line.length)
+        const wraps = (width: number) => layoutText([{ style: 1, spans: [span] }], width, measure).paras[0]!.lineStarts
+        expect(wraps(available)).toEqual([0, line.length + 1])
+        expect(wraps(available - 1 / 64)).toEqual([0, split])
     }
 })

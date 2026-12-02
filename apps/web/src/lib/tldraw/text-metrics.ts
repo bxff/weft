@@ -714,7 +714,22 @@ function* wrapUnits(text: string): Iterable<{ index: number; segment: string }> 
         return
     }
     graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-    yield* graphemes.segment(text)
+    for (const { index, segment } of graphemes.segment(text)) {
+        // A modifier following ordinary text forms an extended grapheme
+        // (UAX #29) but still permits a line break (UAX #14). Keep joined
+        // modifier-base emoji intact and expose only legal internal breaks.
+        if (segment.length > 2 && /\p{Emoji_Modifier}/u.test(segment)) {
+            let from = 0
+            for (const { position } of unicodeLineBreaks.breaks(segment)) {
+                if (!/^\p{Emoji_Modifier}/u.test(segment.slice(position))) continue
+                yield { index: index + from, segment: segment.slice(from, position) }
+                from = position
+            }
+            yield { index: index + from, segment: segment.slice(from) }
+        } else {
+            yield { index, segment }
+        }
+    }
 }
 
 /** Shape a grapheme as one unit while preserving its source UTF-16 range.
@@ -940,7 +955,7 @@ export function* scriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetri
 
 // Keep the established word breaks for Latin text. Use the Unicode
 // boundaries for unspaced East Asian text, emoji and discretionary hyphens.
-const UNICODE_WRAP_UNIT = /[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Ideographic}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}]/u
+const UNICODE_WRAP_UNIT = /[\p{Emoji_Modifier}\p{Extended_Pictographic}\p{Regional_Indicator}\p{Ideographic}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}]/u
 const unicodeLineBreaks = new LineBreakRules()
 
 const bidi = bidiFactory()
