@@ -198,6 +198,41 @@ test('an operation range crossing relay authorities provides no continuity recei
     })
 })
 
+test('a paginated operation read must contain the head pinned by the first response', async () => {
+    const authority = '01234567-89ab-cdef-0123-456789abcdef'
+    const response = (head: number, ...sequences: number[]) => Response.json({
+        head, snapshotSeq: 1, ops: sequences.map(seq => ({ seq, op: 'AA==', author: null, ts: 1 })),
+    }, { headers: { 'x-weft-snapshot-authority': authority } })
+    await withReplies('GET', 'ops', [
+        response(5, 2), response(8, 8),
+        response(5, 2), response(8, 5, 8),
+        response(5),
+    ], async (client) => {
+        const authorities: Array<string | undefined> = []
+        const read = (since: number) => client.opsSince(doc, page, since, 1,
+            stamp => authorities.push(stamp), authority)
+        await expect(read(0)).rejects.toMatchObject(invalid)
+        expect(authorities).toEqual([])
+        expect((await read(0)).map(op => op.seq)).toEqual([2, 5])
+        expect(await read(5)).toEqual([])
+        expect(authorities).toEqual([authority, authority])
+    })
+})
+
+test('a legacy operation response without a head can load but cannot prove a complete range', async () => {
+    await withReplies('GET', 'ops', [
+        Response.json({ snapshotSeq: 1, ops: [{ seq: 3, op: 'AA==', author: null, ts: 1 }] },
+            { headers: { 'x-weft-snapshot-authority': 'relay' } }),
+    ], async (client) => {
+        const authorities: [string | undefined, boolean | undefined][] = []
+        const records = await client.opsSince(doc, page, 0, 1, (stamp, _scope, legacy) => {
+            authorities.push([stamp, legacy])
+        })
+        expect(records.map(op => op.seq)).toEqual([3])
+        expect(authorities).toEqual([[undefined, false]])
+    })
+})
+
 test('image publications require a snapshot sequence and relay authority together', async () => {
     await withReplies('PUT', 'snapshot-once', [
         Response.json({ seq: 4 }),

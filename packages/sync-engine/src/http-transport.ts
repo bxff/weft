@@ -416,7 +416,13 @@ export class HttpTransport implements Transport {
                     records.push({ seq: op.seq, op: b64ToBytes(op.op), author: op.author, ts: op.ts })
                 }
             }
-            if (head === undefined || last >= head) break
+            if (head === undefined) break
+            if (last >= head) {
+                // Sequence gaps can belong to other pages. The first
+                // response's head is one row we know belongs to this page.
+                if ((records.at(-1)?.seq ?? sinceSeq) !== head) throw invalidReply('GET ops')
+                break
+            }
             if (last === cursor) {
                 throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Operation tail did not reach the advertised head' })
             }
@@ -430,8 +436,9 @@ export class HttpTransport implements Transport {
                 throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: latest.seq })
             }
         }
-        observeAuthority?.(unstamped ? undefined : authority ?? undefined,
-            unstamped ? undefined : scope ?? undefined, !unstamped && completeHead && !sawAuthority)
+        const stampedRange = !unstamped && completeHead
+        observeAuthority?.(stampedRange ? authority ?? undefined : undefined,
+            stampedRange ? scope ?? undefined : undefined, stampedRange && !sawAuthority)
         return records
     }
 
