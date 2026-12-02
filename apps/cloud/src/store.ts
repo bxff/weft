@@ -239,7 +239,7 @@ function referencedImageFiles(document: RmDocument) {
 export interface SnapshotPublication {
   /** Old process authorities can confirm an exact receipt, never publish. */
   mayPublish?: boolean;
-  /** Part of the receipt identity for a save that requires strict text merge. */
+  /** Text protocol discriminator persisted in the receipt identity. */
   nativeTextRequired?: boolean;
   /** Full native ancestor of a recoverable ordinary browser batch. */
   ordinaryBase?: string;
@@ -1765,8 +1765,7 @@ export class CloudStore {
     return this.stagedPageFiles ? transaction() : withFullDurability(this.db, transaction, "at-least-FULL");
   }
 
-  /** Check retained checkpoint metadata before publishing. The text experiment
-   * also checks the complete retained size of its publication. */
+  /** Check retained checkpoint metadata and optionally the whole publication. */
   publishWithCheckpointMetadataQuota<T>(
     user: string,
     doc: string,
@@ -1780,6 +1779,7 @@ export class CloudStore {
   private withCheckpointMetadataQuota<T>(
     user: string, doc: string, page: string,
     write: () => T, checkStorage?: (before: number, after: number) => void,
+    checkRetainedBytes = false,
   ): T {
     if (!checkStorage) return write();
     const before = this.usageBytes(user, "created");
@@ -1789,7 +1789,7 @@ export class CloudStore {
       `SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq>?
        AND (unmatched_ink_erases IS NOT NULL OR text_lineage IS NOT NULL) LIMIT 1`,
     ).get(user, doc, page, previous);
-    if (addedMetadataCheckpoint || this.nativeTextConvergence) {
+    if (addedMetadataCheckpoint || this.nativeTextConvergence || checkRetainedBytes) {
       if (this.latestSnapshotSeq(user, doc, page) > previous) this.pruneSupersededSnapshots(user, doc, page);
       checkStorage(before, this.usageBytes(user, "created"));
     }
@@ -2632,7 +2632,8 @@ export class CloudStore {
   }
 
   private proveStaleRootText(
-    user: string, doc: string, page: string, baseSeq: number, currentSeq: number, batch: SnapshotBatch,
+    user: string, doc: string, page: string, baseSeq: number, currentSeq: number,
+    batch: Pick<SnapshotBatch, "snapshot" | "deltas">,
   ): StaleRootText | null {
     if (baseSeq <= 0 || baseSeq > currentSeq || batch.deltas.length > 0) return null;
     if (this.db.query(
@@ -2663,6 +2664,19 @@ export class CloudStore {
     const text = RmDocument.parse(writeBlocks(branch.blocks.filter(block =>
       block.type === "rootText" || block.type === "authorIds")));
     return { ancestor, text, lineage: this.readCheckpointTextLineage(user, doc, page, baseSeq) };
+  }
+
+  private provePinnedRootText(
+    user: string, doc: string, page: string, baseRevision: string, currentSeq: number,
+    batch: Pick<SnapshotBatch, "snapshot" | "deltas">,
+  ): StaleRootText | null {
+    const marker = parseOpMarker(baseRevision);
+    if (!marker?.snapSeq) return null;
+    const retained = this.db.query<{ op_seq: number }, [string, string, string, number]>(
+      "SELECT op_seq FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
+    ).get(user, doc, page, marker.snapSeq);
+    if (retained?.op_seq !== marker.opSeq) return null;
+    return this.proveStaleRootText(user, doc, page, marker.snapSeq, currentSeq, batch);
   }
 
   private putStaleRootText(user: string, doc: string, page: string, branch: StaleRootText):
@@ -2800,19 +2814,15 @@ export class CloudStore {
         const currentSeq = guardedCheckpoint?.seq ?? 0;
         if (ordinaryBase !== undefined) {
           const marker = parseOpMarker(ordinaryBase);
-          if (!batch || !this.nativeTextConvergence || marker?.snapSeq !== publication.baseSeq) {
+          if (!batch || marker?.snapSeq !== publication.baseSeq) {
             return { kind: "unproven-basis" };
           }
           if (ordinaryBase !== this.deviceRevision(user, doc, page)) {
+            if (!this.nativeTextConvergence) return { kind: "unproven-basis" };
             // A stale whole-page batch could replace native layers or images
             // even when it safely merges the text. The only stale snapshot we
             // can apply is a proved text-only branch of a retained checkpoint.
-            const retained = this.db.query<{ op_seq: number }, [string, string, string, number]>(
-              "SELECT op_seq FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
-            ).get(user, doc, page, publication.baseSeq);
-            if (retained?.op_seq === marker.opSeq) {
-              staleText = this.proveStaleRootText(user, doc, page, publication.baseSeq, currentSeq, batch);
-            }
+            staleText = this.provePinnedRootText(user, doc, page, ordinaryBase, currentSeq, batch);
             if (!staleText) return { kind: "unproven-basis" };
           } else if (publication.baseSeq === 0 && this.hasLegacyPage(user, doc, page)) {
             return { kind: "unproven-basis" };
@@ -2859,7 +2869,7 @@ export class CloudStore {
         }
         this.recordOpChange(user, doc, page, "web");
         return { kind: "accepted", seq, merged, duplicate: false };
-      }, checkCheckpointStorage);
+      }, checkCheckpointStorage, ordinaryBase !== undefined);
     };
     return publication ? this.publishGuardedPage(user, doc, page, write) : this.publishPage(user, doc, page, write);
   }
@@ -2902,6 +2912,20 @@ export class CloudStore {
       // format merge: an opaque incoming container must not hide storage loss.
       const current = this.reconstructDevicePage(user, doc, page, true);
       const { bytes: prev, revision } = current;
+      if (this.nativeTextConvergence && !requireMerge && baseRevision && baseRevision !== revision) {
+        const baseSeq = parseOpMarker(baseRevision)?.snapSeq;
+        const currentSeq = parseOpMarker(revision)?.snapSeq ?? 0;
+        const stale = baseSeq && baseSeq < currentSeq
+          ? this.provePinnedRootText(user, doc, page, baseRevision, currentSeq, { snapshot: container, deltas: [] })
+          : null;
+        if (stale && !sameNonTextWire(stale.ancestor, RmDocument.parse(prev))) {
+          // A proved text-only legacy write carries no scene changes.
+          // Apply its text atop the current native page.
+          const saved = this.putStaleRootText(user, doc, page, stale);
+          if (!saved) throw new RootTextIdentityConflict("Current checkpoint cannot adopt the stale text edit");
+          return saved;
+        }
+      }
       unmatchedErases = current.unmatchedErases;
       const snap = decodeSnapshot(container);
       if (requireMerge && (!prev || Buffer.compare(snap.rm, prev) === 0)) {

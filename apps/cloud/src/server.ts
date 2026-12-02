@@ -2283,7 +2283,7 @@ export function startCloud(
           }
           if (recoverable && !accountSession) return json({ error: "Account session required" }, 403);
           const nativeTextRequired = textRequirement !== null;
-          const admitPublication = (recoverable || admitGuardedSaves) && (!nativeTextRequired || nativeTextConvergence);
+          const admitPublication = recoverable || (admitGuardedSaves && (!nativeTextRequired || nativeTextConvergence));
           let publication: SnapshotPublication | null = null;
           // A pause blocks new admission but leaves exact receipts readable.
           if (req.method === "POST") {
@@ -2394,11 +2394,11 @@ export function startCloud(
             // Previously retained drafts remain browsable when capture is paused.
             ...(accountSession && { "x-weft-snapshot-recovery": "1" }),
             ...(admitGuardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
-          const nativeTextHeaders = nativeTextConvergence ? {
-            ...(admitGuardedSaves && { "x-weft-native-text-convergence": "1" }),
+          const snapshotCapabilities = {
+            ...(admitGuardedSaves && nativeTextConvergence && { "x-weft-native-text-convergence": "1" }),
             ...(accountSession && { "x-weft-recoverable-snapshot": "1" }),
-          } : {};
-          if (!snap) return new Response(null, { status: 204, headers: { ...privateHeaders, ...nativeTextHeaders } });
+          };
+          if (!snap) return new Response(null, { status: 204, headers: { ...privateHeaders, ...snapshotCapabilities } });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes
           // of snapshot the client already held on EVERY tick/echo (a real
@@ -2412,12 +2412,12 @@ export function startCloud(
           };
           const ifSeqGt = Number(req.headers.get("x-if-snapshot-seq-gt"));
           if (Number.isFinite(ifSeqGt) && snap.seq <= ifSeqGt) {
-            return new Response(null, { status: 304, headers: { ...headers, ...nativeTextHeaders } });
+            return new Response(null, { status: 304, headers: { ...headers, ...snapshotCapabilities } });
           }
           const [encoding] = acceptedEncodings(req, ["br", "gzip", "identity"], ["br", "gzip"]);
           if (!encoding) return new Response(null, { status: 406, headers });
           const bytes = snap.readBytes();
-          const responseHeaders = { "content-type": "application/octet-stream", ...headers, ...nativeTextHeaders };
+          const responseHeaders = { "content-type": "application/octet-stream", ...headers, ...snapshotCapabilities };
           if (encoding === "identity") return new Response(bytes as unknown as BodyInit, { headers: responseHeaders });
           // Compress off the event loop; avoid buffering a second full snapshot.
           // Keep the faster Brotli setting for larger snapshots to bound compression work.
