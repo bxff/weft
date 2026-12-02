@@ -9,6 +9,8 @@ type Subscription = {
   id: string; user_id: string; customer: string; period: Period; updated: number;
   status: string; paid_until: number;
 };
+type StoredSubscription = Subscription & { invoice_id: string | null; invoice_period_start: number | null };
+type Invoice = { id: string; periodStart: number; reversed: boolean };
 type Provider = (path: string, body?: Json) => Promise<unknown>;
 export type CreemProvider = Provider;
 
@@ -42,7 +44,7 @@ function urlAt(v: unknown, allowed: Set<string>): string {
 // URLs, payment instrument data, raw events, or credentials are persisted.
 export function creemLedger(db: Database) {
   return {
-    initialize() {
+    initialize: () => db.transaction(() => {
       db.run(`
         CREATE TABLE IF NOT EXISTS creem_checkouts (
           id TEXT PRIMARY KEY NOT NULL, user_id TEXT UNIQUE NOT NULL,
@@ -50,12 +52,20 @@ export function creemLedger(db: Database) {
         );
         CREATE TABLE IF NOT EXISTS creem_subscriptions (
           id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, customer TEXT NOT NULL,
-          period TEXT NOT NULL, updated INTEGER NOT NULL, status TEXT NOT NULL, paid_until INTEGER NOT NULL
+          period TEXT NOT NULL, updated INTEGER NOT NULL, status TEXT NOT NULL, paid_until INTEGER NOT NULL,
+          invoice_id TEXT, invoice_period_start INTEGER
         );
+        CREATE TABLE IF NOT EXISTS creem_invoice_reversals (
+          user_id TEXT NOT NULL, subscription_id TEXT NOT NULL, invoice_id TEXT NOT NULL,
+          PRIMARY KEY (user_id, subscription_id, invoice_id)
+        ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS creem_subscriptions_user ON creem_subscriptions(user_id);
         CREATE INDEX IF NOT EXISTS creem_customer ON creem_subscriptions(customer);
       `);
-    },
+      const columns = db.query<{ name: string }, []>("PRAGMA table_info(creem_subscriptions)").all();
+      if (!columns.some(({ name }) => name === "invoice_id")) db.run("ALTER TABLE creem_subscriptions ADD COLUMN invoice_id TEXT");
+      if (!columns.some(({ name }) => name === "invoice_period_start")) db.run("ALTER TABLE creem_subscriptions ADD COLUMN invoice_period_start INTEGER");
+    }).immediate(),
     bind(mode: string, issuer: string, monthly: string, annual: string) {
       const key = JSON.stringify([mode, issuer, monthly, annual]);
       withFullDurability(db, () => db.transaction(() => {
@@ -80,18 +90,35 @@ export function creemLedger(db: Database) {
     subscription: (id: string) => db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE id=?").get(id),
     forUser: (userId: string) => db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE user_id=? ORDER BY paid_until DESC, updated DESC").all(userId),
     hasSubscription: (userId: string) => !!db.query("SELECT 1 FROM creem_subscriptions WHERE user_id=? LIMIT 1").get(userId),
-    publish: (row: Subscription, checkoutId: string | undefined, canWrite: (id: string) => boolean) => withFullDurability(db, () => db.transaction(() => {
+    publish: (row: Subscription, checkoutId: string | undefined, canWrite: (id: string) => boolean, invoice?: Invoice) => withFullDurability(db, () => db.transaction(() => {
       if (!canWrite(row.user_id)) return;
       if (db.query("SELECT 1 FROM creem_subscriptions WHERE customer=? AND user_id<>?").get(row.customer, row.user_id)) {
         throw new Error("Customer account binding mismatch");
       }
-      const existing = db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE id=?").get(row.id);
+      const existing = db.query<StoredSubscription, [string]>("SELECT * FROM creem_subscriptions WHERE id=?").get(row.id);
       if (existing && (existing.user_id !== row.user_id || existing.customer !== row.customer)) throw new Error("Subscription binding mismatch");
-      db.run(`INSERT INTO creem_subscriptions VALUES (?,?,?,?,?,?,?)
+      const invoiceKey = invoice ? [row.user_id, row.id, invoice.id] : null;
+      if (invoice?.reversed && invoiceKey) {
+        db.run("INSERT OR IGNORE INTO creem_invoice_reversals VALUES (?,?,?)", invoiceKey);
+        // The provider may update an invoice without updating the subscription.
+        db.run("UPDATE creem_subscriptions SET paid_until=0 WHERE user_id=? AND id=? AND invoice_id=?", invoiceKey);
+      }
+      if (invoice && existing?.invoice_period_start != null) {
+        const older = invoice.periodStart < existing.invoice_period_start;
+        const unordered = invoice.periodStart === existing.invoice_period_start &&
+          row.updated === existing.updated && invoice.id !== existing.invoice_id;
+        if (older || unordered) return;
+      }
+      const wasReversed = invoiceKey && db.query("SELECT 1 FROM creem_invoice_reversals WHERE user_id=? AND subscription_id=? AND invoice_id=?").get(...invoiceKey);
+      db.run(`INSERT INTO creem_subscriptions
+        (id,user_id,customer,period,updated,status,paid_until,invoice_id,invoice_period_start) VALUES (?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET period=excluded.period, updated=excluded.updated,
-        status=excluded.status, paid_until=excluded.paid_until
+        status=excluded.status, paid_until=excluded.paid_until,
+        invoice_id=COALESCE(excluded.invoice_id,creem_subscriptions.invoice_id),
+        invoice_period_start=COALESCE(excluded.invoice_period_start,creem_subscriptions.invoice_period_start)
         WHERE excluded.updated >= creem_subscriptions.updated`,
-      [row.id, row.user_id, row.customer, row.period, row.updated, row.status, row.paid_until]);
+      [row.id, row.user_id, row.customer, row.period, row.updated, row.status, wasReversed ? 0 : row.paid_until,
+        invoice?.id ?? null, invoice?.periodStart ?? null]);
       if (checkoutId) db.run("DELETE FROM creem_checkouts WHERE id=? AND user_id=?", [checkoutId, row.user_id]);
     }).immediate(), "at-least-FULL"),
   };
@@ -157,6 +184,7 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
       const status = typeof sub.status === "string" ? sub.status : "";
       if (!updated || !subscriptionStates.has(status)) throw new Error("Invalid Creem subscription state");
       let paidUntil = 0;
+      let invoice: Invoice | undefined;
       const transactionId = entityId(sub.last_transaction_id, "tran");
       if (transactionId && ["active", "scheduled_cancel", "past_due", "unpaid"].includes(status)) {
         const tx = object(await provider("transactions?transaction_id=" + encodeURIComponent(transactionId)));
@@ -169,12 +197,13 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
             !acceptedInvoiceStates.has(paymentState)) {
           throw new Error("Invalid Creem subscription payment state");
         }
-        if (paidInvoiceStates.has(paymentState) && from <= Date.now()) {
+        invoice = { id: transactionId, periodStart: from, reversed: !paidInvoiceStates.has(paymentState) };
+        if (!invoice.reversed && from <= Date.now()) {
           paidUntil = Math.min(through, time(sub.current_period_end_date) || through);
         }
       }
       ledger.publish({ id, user_id: owner, customer, period, updated, status, paid_until: paidUntil },
-        bound?.id ?? pending?.id, isOpen);
+        bound?.id ?? pending?.id, isOpen, invoice);
     });
   }
 

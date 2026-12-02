@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Pen, PenColor, RmDocument, crdtId } from "@weft/rm-format";
 import { startCloud } from "../src/server";
-import type { CreemProvider } from "../src/creem-billing";
+import { creemLedger, type CreemProvider } from "../src/creem-billing";
 
 const origin = "https://weft-fixture.example";
 const issuer = "https://clerk-fixture.example";
@@ -297,6 +298,72 @@ test("duplicate and old invoices cannot revoke a newer period, while a current c
     expect(await (await f.request("status")).json()).toMatchObject({ plan: "free" });
     expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit: 15 } });
   } finally { f.close(); }
+});
+
+test.each(["refunded", "chargedBack"] as const)(
+  "a stale provider read cannot restore the %s invoice, even after restarting", async reversal => {
+    const f = fixture({
+      WEFT_QUOTA_SOURCES_BYTES: "15", WEFT_CREEM_PLUS_CREATED_BYTES: "200", WEFT_CREEM_PLUS_SOURCES_BYTES: "60",
+    });
+    try {
+      expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+      expect((await f.event("checkout.completed", f.complete())).status).toBe(204);
+      const subscription = { ...f.sub };
+      const invoice = { ...f.tx };
+      const usage = async () => (await f.raw("/api/usage")).json();
+      expect(await usage()).toMatchObject({ sources: { limit: 60 } });
+
+      f.tx.status = reversal;
+      if (reversal === "chargedBack") f.sub.updated_at = Date.parse(String(subscription.updated_at)) - 1000;
+      const eventType = reversal === "refunded" ? "refund.created" : "dispute.created";
+      expect((await f.event(eventType, { transaction: f.tx })).status).toBe(204);
+      expect(await usage()).toMatchObject({ sources: { limit: 15 } });
+
+      f.restart();
+      Object.assign(f.sub, subscription);
+      Object.assign(f.tx, invoice);
+      expect((await f.event("subscription.paid", subscription)).status).toBe(204);
+      expect(await usage()).toMatchObject({ sources: { limit: 15 } });
+      expect(await (await f.request("status")).json()).toMatchObject({ plan: "free" });
+
+      const nextEnd = f.end + 86400_000;
+      f.sub.last_transaction_id = f.tx.id = "tran_new_invoice";
+      f.sub.current_period_end_date = new Date(nextEnd).toISOString();
+      f.tx.period_start = Date.now() - 30_000;
+      f.tx.period_end = nextEnd;
+      expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+      expect(await usage()).toMatchObject({ sources: { limit: 60 } });
+
+      Object.assign(f.sub, subscription);
+      Object.assign(f.tx, invoice);
+      expect((await f.event("subscription.paid", subscription)).status).toBe(204);
+      expect(await usage()).toMatchObject({ sources: { limit: 60 } });
+      expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", paidThrough: nextEnd });
+    } finally { f.close(); }
+  },
+);
+
+test("upgrading the ledger preserves paid access and can record an invoice reversal", () => {
+  const db = new Database(":memory:");
+  try {
+    const subscription = {
+      id: "sub_old", user_id: owner, customer: "cust_old", period: "month" as const,
+      updated: Date.now(), status: "active", paid_until: Date.now() + 60_000,
+    };
+    db.run(`CREATE TABLE creem_subscriptions (
+      id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, customer TEXT NOT NULL, period TEXT NOT NULL,
+      updated INTEGER NOT NULL, status TEXT NOT NULL, paid_until INTEGER NOT NULL
+    )`);
+    db.run("INSERT INTO creem_subscriptions VALUES (?,?,?,?,?,?,?)", Object.values(subscription));
+    const ledger = creemLedger(db);
+    ledger.initialize();
+    ledger.initialize();
+    expect(ledger.forUser(owner)).toEqual([expect.objectContaining(subscription)]);
+    const invoice = { id: "tran_old", periodStart: Date.now() - 60_000, reversed: true };
+    ledger.publish({ ...subscription, paid_until: 0 }, undefined, () => true, invoice);
+    ledger.publish(subscription, undefined, () => true, { ...invoice, reversed: false });
+    expect(ledger.forUser(owner)).toEqual([expect.objectContaining({ paid_until: 0 })]);
+  } finally { db.close(); }
 });
 
 test("checkout enable switch and provider link allowlist block unsafe browser redirects", async () => {
