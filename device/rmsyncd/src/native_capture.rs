@@ -2,7 +2,7 @@
 
 use crate::recovery::is_digest;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
@@ -23,7 +23,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Capture {
     version: u8,
@@ -34,21 +34,21 @@ struct Capture {
     incoming: Branch,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Branch {
     page: Page,
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
     file: String,
     sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Asset {
     name: String,
@@ -176,18 +176,13 @@ fn manifest_bytes(dir: &File, name: &OsStr, certify: bool) -> io::Result<Vec<u8>
 }
 
 /// Hash in chunks to bound memory even when several images accompany a page.
-fn check_payload(
-    source: &File,
-    payload: &Payload<'_>,
-    destination: Option<&File>,
-    certify: bool,
-) -> io::Result<()> {
-    let name = OsStr::new(payload.file);
-    let input = regular_file(source, name, payload.limit)?;
-    let mut reader = (&input).take(payload.limit + 1);
-    let mut output = destination
-        .map(|dir| open_at(dir, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL))
-        .transpose()?;
+fn hash_payload(
+    input: &File,
+    limit: u64,
+    allow_empty: bool,
+    mut output: Option<&mut File>,
+) -> io::Result<String> {
+    let mut reader = input.take(limit + 1);
     let mut hasher = Sha256::new();
     let mut size = 0;
     let mut buffer = [0; 64 * 1024];
@@ -197,7 +192,7 @@ fn check_payload(
             break;
         }
         size += count as u64;
-        if size > payload.limit {
+        if size > limit {
             return Err(invalid("oversized capture payload"));
         }
         let bytes = &buffer[..count];
@@ -206,7 +201,23 @@ fn check_payload(
             file.write_all(bytes)?;
         }
     }
-    if (size == 0 && !payload.allow_empty) || hex::encode(hasher.finalize()) != payload.sha256 {
+    if size == 0 && !allow_empty {
+        return Err(invalid("empty capture page"));
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn check_payload(
+    source: &File,
+    payload: &Payload<'_>,
+    destination: Option<&File>,
+    certify: bool,
+) -> io::Result<()> {
+    let name = OsStr::new(payload.file);
+    let input = regular_file(source, name, payload.limit)?;
+    let mut output = destination.map(|dir| create_file(dir, name)).transpose()?;
+    let digest = hash_payload(&input, payload.limit, payload.allow_empty, output.as_mut())?;
+    if digest != payload.sha256 {
         return Err(invalid("capture payload does not match its digest"));
     }
     match output {
@@ -214,6 +225,17 @@ fn check_payload(
         None if certify => input.sync_all(),
         None => Ok(()),
     }
+}
+
+fn create_file(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_at(dir, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+}
+
+fn write_manifest(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut copy = create_file(dir, OsStr::new(name))?;
+    copy.write_all(bytes)?;
+    copy.sync_all()?;
+    dir.sync_all()
 }
 
 fn directory(path: &Path) -> io::Result<File> {
@@ -278,29 +300,46 @@ fn check_directory_path(dir: &File, path: &Path) -> io::Result<()> {
     check_directory_identity(dir, &directory(path)?)
 }
 
-fn verify_existing(
-    spool: &File,
-    capture_name: &OsStr,
+fn optional_directory(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+    match open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY) {
+        Ok(entry) => {
+            #[cfg(target_os = "linux")]
+            mounts::require_same_mount(dir, &entry)?;
+            Ok(Some(entry))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_frozen(
+    capture: &File,
+    manifest_name: &str,
     manifest: &[u8],
     payloads: &[Payload<'_>],
-) -> io::Result<bool> {
-    let capture = match open_at(spool, capture_name, libc::O_RDONLY | libc::O_DIRECTORY) {
-        Ok(capture) => capture,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    #[cfg(target_os = "linux")]
-    mounts::require_same_mount(spool, &capture)?;
-    if manifest_bytes(&capture, OsStr::new(MANIFEST_NAME), true)? != manifest {
+) -> io::Result<()> {
+    if manifest_bytes(capture, OsStr::new(manifest_name), true)? != manifest {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "capture ID has a different manifest",
         ));
     }
     for payload in payloads {
-        check_payload(&capture, payload, None, true)?;
+        check_payload(capture, payload, None, true)?;
     }
-    capture.sync_all()?;
+    capture.sync_all()
+}
+
+fn verify_existing(
+    spool: &File,
+    capture_name: &OsStr,
+    manifest: &[u8],
+    payloads: &[Payload<'_>],
+) -> io::Result<bool> {
+    let Some(capture) = optional_directory(spool, capture_name)? else {
+        return Ok(false);
+    };
+    verify_frozen(&capture, MANIFEST_NAME, manifest, payloads)?;
     spool.sync_all()?;
     Ok(true)
 }
@@ -336,12 +375,18 @@ fn create_draft(spool: &File) -> io::Result<(String, File)> {
     }
 }
 
-fn discard_draft(spool: &File, name: &OsStr, draft: &File, payloads: &[Payload<'_>]) {
-    for payload in payloads {
-        remove_at(draft, OsStr::new(payload.file), 0);
+fn discard_draft<'a>(
+    parent: &File,
+    name: &OsStr,
+    draft: &File,
+    files: impl Iterator<Item = &'a str>,
+    manifest_name: &str,
+) {
+    for file in files {
+        remove_at(draft, OsStr::new(file), 0);
     }
-    remove_at(draft, OsStr::new(MANIFEST_NAME), 0);
-    remove_at(spool, name, libc::AT_REMOVEDIR);
+    remove_at(draft, OsStr::new(manifest_name), 0);
+    remove_at(parent, name, libc::AT_REMOVEDIR);
 }
 
 fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
@@ -396,66 +441,98 @@ fn require_private(dir: &File, error: &'static str) -> io::Result<()> {
     Ok(())
 }
 
-fn open_roots(input: &Path, spool: &Path, native_root: &Path) -> io::Result<CaptureRoots> {
-    let input_root = fs::canonicalize(input)?;
-    let spool_root = fs::canonicalize(spool)?;
-    let source = directory(&input_root)?;
-    let spool = directory(&spool_root)?;
-    if overlaps(&input_root, &spool_root)? {
-        return Err(invalid("capture input and spool must be separate"));
+struct CaptureDirectory {
+    path: PathBuf,
+    file: File,
+}
+
+impl CaptureDirectory {
+    fn open(path: &Path) -> io::Result<Self> {
+        let path = fs::canonicalize(path)?;
+        let file = directory(&path)?;
+        Ok(Self { path, file })
     }
+
+    fn check_path(&self) -> io::Result<()> {
+        check_directory_path(&self.file, &self.path)
+    }
+}
+
+fn check_roots(directories: &[&CaptureDirectory], native_root: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let mounts = mounts::Table::open()?;
     #[cfg(target_os = "linux")]
-    let (source_mount, spool_mount) = (
-        mounts.origins(&input_root, &source)?,
-        mounts.origins(&spool_root, &spool)?,
-    );
-    #[cfg(target_os = "linux")]
-    if mounts::overlap(&source_mount, &spool_mount) {
-        return Err(invalid("capture input and spool share a mount origin"));
+    let origins = directories
+        .iter()
+        .map(|dir| mounts.origins(&dir.path, &dir.file))
+        .collect::<io::Result<Vec<_>>>()?;
+
+    for (index, dir) in directories.iter().enumerate() {
+        for (other_index, other) in directories[..index].iter().enumerate() {
+            if overlaps(&dir.path, &other.path)? {
+                return Err(invalid("capture directories must be separate"));
+            }
+            #[cfg(target_os = "linux")]
+            if mounts::overlap(&origins[index], &origins[other_index]) {
+                return Err(invalid("capture directories share a mount origin"));
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = other_index;
+        }
     }
 
     for live in [native_root, Path::new(LIVE_ROOT)] {
-        let (live, dir) = match fs::canonicalize(live) {
-            Ok(live) => {
-                let dir = directory(&live)?;
-                (live, Some(dir))
-            }
+        let (live, pinned) = match CaptureDirectory::open(live) {
+            Ok(opened) => (opened.path, Some(opened.file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 (std::path::absolute(live)?, None)
             }
             Err(error) => return Err(error),
         };
-        if overlaps(&input_root, &live)? || overlaps(&spool_root, &live)? {
-            return Err(invalid(
-                "capture input and spool must be outside the live store",
-            ));
+        for dir in directories {
+            if overlaps(&dir.path, &live)? {
+                return Err(invalid(
+                    "capture directories must be outside the live store",
+                ));
+            }
         }
-        if let Some(dir) = dir {
+        if let Some(pinned) = pinned {
             #[cfg(target_os = "linux")]
             {
-                let live_mount = mounts.origins(&live, &dir)?;
-                if mounts::overlap(&source_mount, &live_mount)
-                    || mounts::overlap(&spool_mount, &live_mount)
+                let live_origins = mounts.origins(&live, &pinned)?;
+                if origins
+                    .iter()
+                    .any(|origin| mounts::overlap(origin, &live_origins))
                 {
                     return Err(invalid(
                         "capture directories share a live store mount origin",
                     ));
                 }
             }
-            check_directory_path(&dir, &live)?;
+            check_directory_path(&pinned, &live)?;
         }
     }
-    check_directory_path(&source, &input_root)?;
-    check_directory_path(&spool, &spool_root)?;
-    let spool_parent = open_at(&spool, OsStr::new(".."), libc::O_RDONLY | libc::O_DIRECTORY)?;
-    require_private(&spool, "capture spool must be private to the receiver")?;
+    for dir in directories {
+        dir.check_path()?;
+    }
+    Ok(())
+}
+
+fn open_roots(input: &Path, spool: &Path, native_root: &Path) -> io::Result<CaptureRoots> {
+    let source = CaptureDirectory::open(input)?;
+    let spool = CaptureDirectory::open(spool)?;
+    check_roots(&[&source, &spool], native_root)?;
+    require_private(&spool.file, "capture spool must be private to the receiver")?;
+    let spool_parent = open_at(
+        &spool.file,
+        OsStr::new(".."),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )?;
     Ok(CaptureRoots {
-        input_path: input_root,
-        input: source,
-        spool_path: spool_root,
-        spool,
+        input_path: source.path,
+        input: source.file,
+        spool_path: spool.path,
+        spool: spool.file,
         spool_parent,
     })
 }
@@ -494,24 +571,29 @@ fn receive_from(
         for payload in &payloads {
             check_payload(source, payload, Some(&draft), true)?;
         }
-        let mut copy = open_at(
-            &draft,
-            OsStr::new(MANIFEST_NAME),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        )?;
-        copy.write_all(&manifest)?;
-        copy.sync_all()?;
-        draft.sync_all()
+        write_manifest(&draft, MANIFEST_NAME, &manifest)
     };
     if let Err(error) = prepare() {
-        discard_draft(spool, temp_name, &draft, &payloads);
+        discard_draft(
+            spool,
+            temp_name,
+            &draft,
+            payloads.iter().map(|item| item.file),
+            MANIFEST_NAME,
+        );
         return Err(error);
     }
 
     match rename_new(spool, temp_name, capture_name) {
         Ok(()) => spool.sync_all()?,
         Err(error) => {
-            discard_draft(spool, temp_name, &draft, &payloads);
+            discard_draft(
+                spool,
+                temp_name,
+                &draft,
+                payloads.iter().map(|item| item.file),
+                MANIFEST_NAME,
+            );
             if error.kind() != io::ErrorKind::AlreadyExists
                 || !verify_existing(spool, capture_name, &manifest, &payloads)?
             {
@@ -539,6 +621,379 @@ pub(crate) fn receive(
         .ok_or_else(|| invalid("missing capture manifest filename"))?;
     let roots = open_roots(parent, spool, native_root)?;
     receive_from(&roots.input, input_name, None, &roots)
+}
+
+struct InboxLock<'a>(&'a File);
+
+impl<'a> InboxLock<'a> {
+    fn take(inbox: &'a File) -> io::Result<Self> {
+        loop {
+            // SAFETY: the File keeps its directory descriptor open.
+            if unsafe { libc::flock(inbox.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(Self(inbox));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+impl Drop for InboxLock<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard borrows the open directory descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+struct FrozenPage {
+    document: CaptureDirectory,
+    page_name: String,
+    asset_directory: Option<CaptureDirectory>,
+}
+
+impl FrozenPage {
+    fn open(root: &CaptureDirectory, doc: &str, page: &str) -> io::Result<Self> {
+        let document = CaptureDirectory {
+            path: root.path.join(doc),
+            file: optional_directory(&root.file, OsStr::new(doc))?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "capture document is absent")
+            })?,
+        };
+        let asset_directory =
+            optional_directory(&document.file, OsStr::new(page))?.map(|file| CaptureDirectory {
+                path: document.path.join(page),
+                file,
+            });
+        Ok(Self {
+            document,
+            page_name: format!("{page}.rm"),
+            asset_directory,
+        })
+    }
+
+    fn asset_names(&self) -> io::Result<Vec<String>> {
+        let Some(assets) = &self.asset_directory else {
+            return Ok(Vec::new());
+        };
+        assets.check_path()?;
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&assets.path)? {
+            let name = entry?
+                .file_name()
+                .into_string()
+                .map_err(|_| invalid("invalid native asset name"))?;
+            // Each asset needs at least its 64-byte digest in the manifest.
+            if names.len() >= MAX_MANIFEST_BYTES as usize / 64 || !safe_basename(&name) {
+                return Err(invalid("oversized inventory or invalid native asset name"));
+            }
+            names.push(name);
+        }
+        assets.check_path()?;
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    fn inventory(&self, side: &str) -> io::Result<Branch> {
+        let assets = self
+            .asset_names()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| Asset {
+                name,
+                file: format!("{side}-asset-{index}"),
+                sha256: "0".repeat(64),
+            })
+            .collect();
+        Ok(Branch {
+            page: Page {
+                file: format!("{side}.rm"),
+                sha256: "0".repeat(64),
+            },
+            assets,
+        })
+    }
+
+    fn resolve_payloads<'a>(
+        &'a self,
+        branch: &'a Branch,
+    ) -> impl Iterator<Item = (&'a File, &'a str, Payload<'a>)> {
+        std::iter::once((
+            &self.document.file,
+            self.page_name.as_str(),
+            Payload {
+                file: &branch.page.file,
+                sha256: &branch.page.sha256,
+                limit: MAX_PAGE_BYTES,
+                allow_empty: false,
+            },
+        ))
+        .chain(self.asset_directory.iter().flat_map(|assets| {
+            branch.assets.iter().map(|asset| {
+                (
+                    &assets.file,
+                    asset.name.as_str(),
+                    Payload {
+                        file: &asset.file,
+                        sha256: &asset.sha256,
+                        limit: MAX_ASSET_BYTES,
+                        allow_empty: true,
+                    },
+                )
+            })
+        }))
+    }
+
+    fn hash(&self, branch: &mut Branch) -> io::Result<()> {
+        let digests = self
+            .resolve_payloads(branch)
+            .map(|(dir, name, payload)| {
+                let file = regular_file(dir, OsStr::new(name), payload.limit)?;
+                hash_payload(&file, payload.limit, payload.allow_empty, None)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut digests = digests.into_iter();
+        branch.page.sha256 = digests
+            .next()
+            .ok_or_else(|| invalid("missing staged page digest"))?;
+        for (asset, digest) in branch.assets.iter_mut().zip(digests) {
+            asset.sha256 = digest;
+        }
+        Ok(())
+    }
+
+    fn copy(&self, draft: &File, branch: &Branch) -> io::Result<()> {
+        for (dir, name, payload) in self.resolve_payloads(branch) {
+            let input = regular_file(dir, OsStr::new(name), payload.limit)?;
+            let mut output = create_file(draft, OsStr::new(payload.file))?;
+            let digest = hash_payload(
+                &input,
+                payload.limit,
+                payload.allow_empty,
+                Some(&mut output),
+            )?;
+            if digest != payload.sha256 {
+                return Err(invalid("native payload changed while staging"));
+            }
+            output.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn verify_inventory(&self, page: &str, branch: &Branch) -> io::Result<()> {
+        self.document.check_path()?;
+        let current = optional_directory(&self.document.file, OsStr::new(page))?;
+        if self.asset_directory.is_some() != current.is_some() {
+            return Err(invalid("native asset directory changed while staging"));
+        }
+        if let (Some(assets), Some(current)) = (&self.asset_directory, current) {
+            check_directory_identity(&assets.file, &current)?;
+            let names = self.asset_names()?;
+            if !names
+                .iter()
+                .map(String::as_str)
+                .eq(branch.assets.iter().map(|asset| asset.name.as_str()))
+            {
+                return Err(invalid("native asset inventory changed while staging"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn serialize_stage_manifest(capture: &Capture) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(capture)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid("oversized capture manifest"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) struct StageReceipt {
+    pub(crate) status: &'static str,
+    pub(crate) directory: PathBuf,
+}
+
+fn sync_inbox(inbox: &File) -> io::Result<()> {
+    inbox.sync_all()?;
+    // The inbox itself may have been created just before staging began.
+    open_at(inbox, OsStr::new(".."), libc::O_RDONLY | libc::O_DIRECTORY)?.sync_all()
+}
+
+struct ExistingStage {
+    receipt: StageReceipt,
+    directory: File,
+}
+
+// Inspect ready before retained. The lock coordinates the stager and current
+// watcher, including concurrent staging commands for the same capture ID.
+fn find_stage(inbox: &CaptureDirectory, id: &str) -> io::Result<Option<ExistingStage>> {
+    inbox.check_path()?;
+    let ready = format!("ready-{id}");
+    let retained = format!("retained-{id}");
+    let ready_directory = optional_directory(&inbox.file, OsStr::new(&ready))?;
+    let retained_directory = optional_directory(&inbox.file, OsStr::new(&retained))?;
+    let (status, name, directory) = match (ready_directory, retained_directory) {
+        (Some(_), Some(_)) => {
+            return Err(invalid("both ready and retained captures already exist"))
+        }
+        (Some(job), None) => ("ready", ready, job),
+        (None, Some(job)) => ("retained", retained, job),
+        (None, None) => return Ok(None),
+    };
+    // A case-insensitive filesystem may open a spelling the receiver would
+    // skip. A successful retry must refer to the exact published name.
+    let mut found = false;
+    for entry in fs::read_dir(&inbox.path)? {
+        if entry?.file_name() == OsStr::new(&name) {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err(invalid(
+            "existing capture directory has a different spelling",
+        ));
+    }
+    Ok(Some(ExistingStage {
+        receipt: StageReceipt {
+            status,
+            directory: inbox.path.join(name),
+        },
+        directory,
+    }))
+}
+
+fn reuse_stage(
+    inbox: &CaptureDirectory,
+    id: &str,
+    original: &File,
+    manifest: &[u8],
+    payloads: &[Payload<'_>],
+) -> io::Result<StageReceipt> {
+    // Hash without locking the whole inbox. A ready job may move to retained,
+    // but a cooperating adapter leaves all of its contents unchanged.
+    verify_frozen(original, READY_MANIFEST, manifest, payloads)?;
+    let _lock = InboxLock::take(&inbox.file)?;
+    let existing =
+        find_stage(inbox, id)?.ok_or_else(|| invalid("staged capture was removed during retry"))?;
+    check_directory_identity(original, &existing.directory)?;
+    sync_inbox(&inbox.file)?;
+    Ok(existing.receipt)
+}
+
+fn publish_stage(
+    inbox: &CaptureDirectory,
+    draft_name: &OsStr,
+    draft: &File,
+    id: &str,
+    manifest: &[u8],
+    payloads: &[Payload<'_>],
+    published: &mut bool,
+) -> io::Result<StageReceipt> {
+    let existing = {
+        let _lock = InboxLock::take(&inbox.file)?;
+        if let Some(job) = find_stage(inbox, id)? {
+            job
+        } else {
+            let ready = format!("ready-{id}");
+            check_inbox_entry(&inbox.file, draft_name, draft)?;
+            rename_new(&inbox.file, draft_name, OsStr::new(&ready))?;
+            *published = true;
+            check_inbox_entry(&inbox.file, OsStr::new(&ready), draft)?;
+            sync_inbox(&inbox.file)?;
+            return Ok(StageReceipt {
+                status: "ready",
+                directory: inbox.path.join(ready),
+            });
+        }
+    };
+    reuse_stage(inbox, id, &existing.directory, manifest, payloads)
+}
+
+/// Stage two isolated, already quiescent views without opening the live store
+/// for content or assigning either view a common ancestor.
+pub(crate) fn stage(
+    inbox: &Path,
+    local: &Path,
+    incoming: &Path,
+    native_root: &Path,
+    capture_id: &str,
+    doc: &str,
+    page: &str,
+) -> io::Result<StageReceipt> {
+    if !uuid(capture_id) || !uuid(doc) || !uuid(page) {
+        return Err(invalid("invalid capture UUID"));
+    }
+    let inbox = CaptureDirectory::open(inbox)?;
+    let local = CaptureDirectory::open(local)?;
+    let incoming = CaptureDirectory::open(incoming)?;
+    check_roots(&[&inbox, &local, &incoming], native_root)?;
+    require_private(&inbox.file, "capture inbox must be private to the receiver")?;
+    let local = FrozenPage::open(&local, doc, page)?;
+    let incoming = FrozenPage::open(&incoming, doc, page)?;
+    let mut capture = Capture {
+        version: 1,
+        capture_id: capture_id.to_ascii_lowercase(),
+        doc: doc.to_owned(),
+        page: page.to_owned(),
+        local: local.inventory("local")?,
+        incoming: incoming.inventory("incoming")?,
+    };
+    capture.payloads(OsStr::new(READY_MANIFEST))?;
+    // Digest strings have fixed lengths. Refuse a large inventory before
+    // reading payloads or allocating a new draft in the inbox.
+    serialize_stage_manifest(&capture)?;
+    local.hash(&mut capture.local)?;
+    incoming.hash(&mut capture.incoming)?;
+    local.verify_inventory(page, &capture.local)?;
+    incoming.verify_inventory(page, &capture.incoming)?;
+    let manifest = serialize_stage_manifest(&capture)?;
+    let payloads = capture.payloads(OsStr::new(READY_MANIFEST))?;
+    let existing = {
+        let _lock = InboxLock::take(&inbox.file)?;
+        find_stage(&inbox, &capture.capture_id)?
+    };
+    if let Some(existing) = existing {
+        return reuse_stage(
+            &inbox,
+            &capture.capture_id,
+            &existing.directory,
+            &manifest,
+            &payloads,
+        );
+    }
+
+    let (draft_name, draft) = create_draft(&inbox.file)?;
+    let draft_name = OsStr::new(&draft_name);
+    let mut published = false;
+    let result = (|| {
+        local.copy(&draft, &capture.local)?;
+        incoming.copy(&draft, &capture.incoming)?;
+        local.verify_inventory(page, &capture.local)?;
+        incoming.verify_inventory(page, &capture.incoming)?;
+        write_manifest(&draft, READY_MANIFEST, &manifest)?;
+        publish_stage(
+            &inbox,
+            draft_name,
+            &draft,
+            &capture.capture_id,
+            &manifest,
+            &payloads,
+            &mut published,
+        )
+    })();
+    if !published {
+        discard_draft(
+            &inbox.file,
+            draft_name,
+            &draft,
+            payloads.iter().map(|item| item.file),
+            READY_MANIFEST,
+        );
+    }
+    result
 }
 
 fn check_inbox_entry(inbox: &File, name: &OsStr, expected: &File) -> io::Result<()> {
@@ -575,6 +1030,7 @@ fn retain_ready(
     }
 
     receive_from(&source, OsStr::new(READY_MANIFEST), Some(id), roots)?;
+    let _lock = InboxLock::take(inbox)?;
     check_directory_path(inbox, &roots.input_path)?;
     check_directory_path(&roots.spool, &roots.spool_path)?;
     check_inbox_entry(inbox, name, &source)?;
@@ -621,7 +1077,7 @@ pub(crate) fn watch_inbox(inbox: &Path, spool: &Path, native_root: &Path) -> io:
     )?;
     // Certify an acknowledgment a previous process might have renamed before
     // it stopped. An acknowledgment is written only after the durable archive.
-    roots.input.sync_all()?;
+    sync_inbox(&roots.input)?;
 
     let (wake, hints) = mpsc::sync_channel(1);
     let notify_wake = wake.clone();
