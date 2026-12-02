@@ -5,8 +5,11 @@ import { RmDocument, linearizeRootText } from '../packages/rm-format/src/index'
 declare global {
     interface Window {
         __weftEditor: Editor
+        releaseInitialLabelCommit?: () => void
     }
 }
+
+test.use({ serviceWorkers: 'block' })
 
 const textId = 'shape:stock-marks' as TLShapeId
 
@@ -36,6 +39,28 @@ test('stock text renders SDK marks and reopens with the edited marks', async ({
     const doc = crypto.randomUUID()
     const sheet = crypto.randomUUID()
     await openNotebook(context, page, baseURL!, doc, sheet)
+    await page.evaluate((id) => {
+        const { session } = (window as unknown as { __weftController: { session: {
+            pendingOps: { shape?: { shapeId: string } }[]
+            commitPendingEdits(): Promise<void>
+        } } }).__weftController
+        const commit = session.commitPendingEdits
+        session.commitPendingEdits = async function () {
+            if (this.pendingOps.some(op => op.shape?.shapeId === id)) {
+                // The first projection is visible in the pending overlay. Hold
+                // its local commit while the user finishes editing the same label.
+                this.commitPendingEdits = commit
+                await new Promise<void>(resolve => { window.releaseInitialLabelCommit = resolve })
+            }
+            return commit.call(this)
+        }
+    }, textId)
+    let releaseFont!: () => void
+    const font = new Promise<void>(resolve => { releaseFont = resolve })
+    await page.route('**/fonts/projection/WeftOverlayDrawBoldItalic.woff', async route => {
+        await font
+        await route.continue()
+    })
     const richText = {
         type: 'doc',
         content: [
@@ -62,19 +87,25 @@ test('stock text renders SDK marks and reopens with the edited marks', async ({
             },
         ],
     }
-    await page.evaluate(
-        ({ id, value }) => {
-            const editor = window.__weftEditor
-            editor.createShape({
-                id,
-                type: 'text',
-                x: 100,
-                y: 150,
-                props: { richText: value },
-            })
-        },
-        { id: textId, value: richText },
-    )
+    try {
+        await page.evaluate(
+            ({ id, value }) => {
+                const editor = window.__weftEditor
+                editor.createShape({
+                    id,
+                    type: 'text',
+                    x: 100,
+                    y: 150,
+                    props: { richText: value },
+                })
+            },
+            { id: textId, value: richText },
+        )
+        await expect(page.getByTestId('sync-status')).toHaveText('label draft saved')
+    } finally {
+        releaseFont()
+    }
+    await expect.poll(() => page.evaluate(() => !!window.releaseInitialLabelCommit)).toBe(true)
     const text = page.locator('[data-shape-type="text"]')
     await expect(text.locator('code').first()).toHaveText('Code')
     await expect(text.locator('s u, u s').first()).toHaveText('formatted')
@@ -101,6 +132,10 @@ test('stock text renders SDK marks and reopens with the edited marks', async ({
     await expect(editable.locator('mark')).toHaveText('both')
     await page.keyboard.press('Escape')
     await expect(editable).toHaveCount(0)
+    await page.evaluate(() => {
+        window.__weftEditor.store._flushHistory()
+        window.releaseInitialLabelCommit!()
+    })
     const edited = await page.evaluate((id) => {
         const shape = window.__weftEditor.getShape(id)
         return shape?.type === 'text' && shape.props.richText
@@ -116,6 +151,7 @@ test('stock text renders SDK marks and reopens with the edited marks', async ({
             )?.props.richText
         })
         .toEqual(edited)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
 
     const peer = await browser.newContext()
     try {

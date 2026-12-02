@@ -57,3 +57,29 @@ test('a draft update stays pending until the last write commits', async () => {
     expect(await drafts.download()).toBeNull()
     expect(states.at(-1)).toBe('none')
 })
+
+test('the exact confirmed predecessor advances a newer draft without losing its bytes', async () => {
+    const storage = new MemoryStorage()
+    const drafts = new LabelDrafts(storage, 'page/', 'writer', () => true, () => {})
+    drafts.capture(shape('x', 'initial'), 'unprojected')
+    const predecessor = drafts.active('x')!
+    const latest = shape('x', 'newer')
+    drafts.capture(shape('x', 'intermediate'), 'unprojected')
+    drafts.capture(latest, 'own projection')
+    expect(drafts.rebaseAfterConfirmed('x', predecessor, 'own projection')).toBe(true)
+    drafts.confirmed('x', predecessor)
+    expect(decode(await drafts.download()).drafts).toEqual([{ shape: latest, baseline: 'own projection' }])
+    drafts.confirmed('x', drafts.active('x'))
+    expect(await drafts.download()).toBeNull()
+})
+
+test('an intervening peer baseline keeps the newer draft on its original guard', async () => {
+    const drafts = new LabelDrafts(new MemoryStorage(), 'page/', 'writer', () => true, () => {})
+    drafts.capture(shape('x', 'initial'), 'unprojected')
+    const predecessor = drafts.active('x')!
+    drafts.capture(shape('x', 'while applying'), 'peer projection')
+    const latest = shape('x', 'newer')
+    drafts.capture(latest, 'own projection')
+    expect(drafts.rebaseAfterConfirmed('x', predecessor, 'own projection')).toBe(false)
+    expect(decode(await drafts.download()).drafts).toEqual([{ shape: latest, baseline: 'unprojected' }])
+})

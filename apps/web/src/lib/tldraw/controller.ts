@@ -2278,6 +2278,7 @@ export class StudioController {
         // Recheck inside the engine's serialized write, after any competing pull.
         for (const { id, op, draft } of readyDrafts) {
             if (op.type !== 'upsert-shape') continue
+            const authority = this.session.relayViewAuthority
             const stale = new Error('Label draft changed before enqueue')
             try {
                 await this.session.apply([op], () => {
@@ -2292,6 +2293,14 @@ export class StudioController {
             const winner = this.session.currentOverlay.shapes.find(shape => shape.shapeId === id)
             if (winner?.version.ts === op.shape.version.ts && winner.version.actor === op.shape.version.actor &&
                 winner.renderRevision === op.shape.renderRevision) {
+                // A newer edit can arrive while this tab's first projection is committing.
+                // Advance its guard only from that exact predecessor on this relay.
+                const latest = this.labelDrafts?.active(id)
+                if (authority === this.session.relayViewAuthority && winner.state === 'live' &&
+                    latest?.shape === this.editor.getShape(id as TLShapeId) &&
+                    this.labelDrafts?.rebaseAfterConfirmed(id, draft, this.labelBaseline(id))) {
+                    this.schedule()
+                }
                 this.labelDrafts?.confirmed(id, draft)
                 this.projectedShapeIds.add(id)
             }
