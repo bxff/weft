@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, tru
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRootText, crdtId, insertText, Pen, PenColor, RmDocument } from '@weft/rm-format'
-import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
+import { encodeOp, encodeSnapshot, encodeSnapshotBatch, SNAPSHOT_BATCH_CONTENT_TYPE } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 import { CheckpointUnavailableError, CloudStore, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
 
@@ -647,8 +647,124 @@ test('a restarted relay confirms a lost native-text reply but a same-sequence ar
     }
 })
 
+test('snapshot reads advertise strict native text only to an admitted authenticated account', async () => {
+    const env = { CLOUD_DEV_USER: '1', WEFT_GUARDED_SAVES_ACCOUNT: USER }
+    const prior = Object.keys(env).map(key => [key, process.env[key]] as const)
+    Object.assign(process.env, env)
+    const started: ReturnType<typeof startCloud>[] = []
+    const createRelay = (nativeTextConvergence: boolean, epoch = guardedSaveEpoch) => {
+        const relay = startCloud({ port: 0, db: ':memory:', nativeTextConvergence, guardedSaveEpoch: epoch })
+        started.push(relay)
+        return relay
+    }
+    const endpoint = `/api/documents/${DOC}/pages/${PAGE}/snapshot`
+    const capability = 'x-weft-native-text-convergence'
+    const read = async (relay: ReturnType<typeof startCloud>, token?: string, after?: number) => {
+        const headers = new Headers({ origin: 'https://browser.example' })
+        if (token) headers.set('authorization', `Bearer ${token}`)
+        if (after !== undefined) headers.set('x-if-snapshot-seq-gt', String(after))
+        return await relay.fetch(new Request(`http://localhost${endpoint}`, { headers }))
+    }
+    try {
+        const admitted = createRelay(true)
+        const empty = await read(admitted, TOKEN)
+        expect(empty.status).toBe(204)
+        expect(empty.headers.get(capability)).toBe('1')
+        const seq = admitted.store.putSnapshot(...PAGE_KEY, encodeSnapshot(blank, overlay))
+        const current = await read(admitted, TOKEN)
+        const unchanged = await read(admitted, TOKEN, seq)
+        expect(current.status).toBe(200)
+        expect(unchanged.status).toBe(304)
+        for (const reply of [empty, current, unchanged]) {
+            expect(reply.headers.get(capability)).toBe('1')
+            expect(reply.headers.get('x-weft-guarded-save')).toBe('1')
+            expect(reply.headers.get('x-weft-snapshot-authority')).toBe(guardedSaveEpoch)
+            expect(reply.headers.get('access-control-expose-headers')?.split(', ')).toContain(capability)
+        }
+        const unauthenticated = await read(admitted)
+        expect(unauthenticated.status).toBe(401)
+        expect(unauthenticated.headers.get(capability)).toBeNull()
+        const excluded = await read(admitted, 'dev:outside-pilot')
+        expect(excluded.status).toBe(204)
+        expect(excluded.headers.get(capability)).toBeNull()
+        const older = await read(createRelay(false), TOKEN)
+        expect(older.headers.get('x-weft-guarded-save')).toBe('1')
+        expect(older.headers.get(capability)).toBeNull()
+        const paused = await read(createRelay(true, ''), TOKEN)
+        expect(paused.headers.get('x-weft-guarded-save')).toBeNull()
+        expect(paused.headers.get(capability)).toBeNull()
+    } finally {
+        for (const relay of started) relay.stop()
+        for (const [key, value] of prior) {
+            if (value === undefined) delete process.env[key]
+            else process.env[key] = value
+        }
+    }
+})
+
+test('native text publications require the strict merger but keep their exact receipts after admission pauses', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-native-text-admission-'))
+    const db = join(dir, 'relay.sqlite')
+    const priorDev = process.env.CLOUD_DEV_USER
+    const priorAccount = process.env.WEFT_GUARDED_SAVES_ACCOUNT
+    process.env.CLOUD_DEV_USER = '1'
+    process.env.WEFT_GUARDED_SAVES_ACCOUNT = USER
+    const native = RmDocument.parse(blank)
+    createRootText(native)
+    const base = encodeSnapshot(native.serialize(), overlay)
+    insertText(native, null, 'Native text with an exact receipt', { authorUuid: AUTHOR })
+    const body = encodeSnapshotBatch({ snapshot: encodeSnapshot(native.serialize(), overlay), deltas: [], author: 'web' })
+    const id = crypto.randomUUID()
+    const capability = 'x-weft-native-text-convergence'
+    let relay = startCloud({ port: 0, db, guardedSaveEpoch, nativeTextConvergence: false })
+    const endpoint = `http://localhost/api/documents/${DOC}/pages/${PAGE}/snapshot-batch`
+    const baseSeq = relay.store.putSnapshot(...PAGE_KEY, base)
+    const send = async (publication = id, strict = '1', base = baseSeq) => {
+        const headers = new Headers({
+            authorization: `Bearer ${TOKEN}`, 'x-weft-save-epoch': guardedSaveEpoch,
+            'x-snapshot-publication-id': publication, 'x-snapshot-base-seq': String(base),
+            'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
+        })
+        if (strict) headers.set(capability, strict)
+        return await relay.fetch(new Request(endpoint, { method: 'POST', headers, body }))
+    }
+    try {
+        const rejected = await send()
+        expect(rejected.status).toBe(404)
+        expect(relay.store.latestSnapshotSeq(...PAGE_KEY)).toBe(baseSeq)
+        expect(relay.store.changesSince(USER, 0)).toEqual([])
+
+        relay.stop()
+        relay = startCloud({ port: 0, db, guardedSaveEpoch, nativeTextConvergence: true })
+        expect((await send(id, 'unsupported')).status).toBe(400)
+        const written = await send()
+        expect(written.status).toBe(200)
+        const receipt = await written.json() as { seq: number }
+        const feed = relay.store.changesSince(USER, 0)
+        expect(feed).toHaveLength(1)
+        const mismatched = await send(id, '')
+        expect(mismatched.status).toBe(409)
+        expect(await mismatched.json()).toMatchObject({ reason: 'publication-id-reused' })
+
+        relay.stop()
+        relay = startCloud({ port: 0, db, guardedSaveEpoch: '', nativeTextConvergence: true })
+        const exact = await send()
+        expect(exact.status).toBe(200)
+        expect(await exact.json()).toEqual(receipt)
+        expect((await send(crypto.randomUUID(), '1', receipt.seq)).status).toBe(404)
+        expect(relay.store.latestSnapshotSeq(...PAGE_KEY)).toBe(receipt.seq)
+        expect(relay.store.changesSince(USER, 0)).toEqual(feed)
+    } finally {
+        relay.stop()
+        if (priorDev === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = priorDev
+        if (priorAccount === undefined) delete process.env.WEFT_GUARDED_SAVES_ACCOUNT
+        else process.env.WEFT_GUARDED_SAVES_ACCOUNT = priorAccount
+        rmSync(dir, { recursive: true, force: true })
+    }
+})
+
 test('guarded save admission is limited to the selected account while its exact receipts remain readable', async () => {
-    const { encodeSnapshotBatch, SNAPSHOT_BATCH_CONTENT_TYPE } = await import('@weft/sync-engine')
     const dir = mkdtempSync(join(tmpdir(), 'weft-guarded-account-'))
     const db = join(dir, 'relay.sqlite')
     const env = {

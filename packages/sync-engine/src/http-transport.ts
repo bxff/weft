@@ -467,7 +467,9 @@ export class HttpTransport implements Transport {
                     ? { kind: r.status === 304 ? 'unchanged' as const : 'snapshot' as const, seq: Number(seq), opSeq: Number(opSeq) }
                     : undefined
             observeAuthority(r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined,
-                r.headers.get('x-weft-guarded-save') === '1', checkpoint)
+                r.headers.get('x-weft-guarded-save') === '1', checkpoint && { ...checkpoint,
+                    ...(r.headers.get('x-weft-native-text-convergence') === '1' && { nativeTextConvergence: true }),
+                })
         }
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
@@ -527,7 +529,8 @@ export class HttpTransport implements Transport {
         return proof.aliases as Readonly<Record<string, string>>
     }
 
-    async publishBrowserSave(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt> {
+    async publishBrowserSave(doc: string, page: string, save: BrowserPublication,
+        canSend?: (scope: string | null) => boolean): Promise<BrowserReceipt> {
         if (!save.relayEpoch) {
             throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Saved publication has no relay generation' })
         }
@@ -539,13 +542,14 @@ export class HttpTransport implements Transport {
                 'x-snapshot-publication-id': save.id,
                 'x-weft-save-epoch': save.relayEpoch,
                 'x-snapshot-base-seq': String(save.baseSeq),
+                ...(save.scopedText && { 'x-weft-native-text-convergence': '1' }),
             } : {
                 'content-type': 'application/json',
                 'x-op-batch-id': save.id,
                 'x-weft-save-epoch': save.relayEpoch,
             },
             body: isSnapshot ? decodePublicationBytes(save.payload) as BodyInit : save.payload,
-        })
+        }, this.base, canSend && (bearer => canSend(bearer ? this.opts.scopeForBearer?.(bearer) ?? null : null)))
         const operation = isSnapshot ? 'POST snapshot batch' : 'POST op batch'
         const receiptId = r.headers.get(isSnapshot ? 'x-snapshot-publication-id' : 'x-op-batch-id')
         const authority = r.headers.get('x-weft-snapshot-authority')

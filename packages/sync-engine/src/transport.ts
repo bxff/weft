@@ -79,6 +79,7 @@ export interface ObservedCheckpoint {
     kind: 'snapshot' | 'empty' | 'unchanged'
     seq: number
     opSeq: number
+    nativeTextConvergence?: true
 }
 
 /** Authority and optional account scope of the bearer used for a page read. */
@@ -147,7 +148,7 @@ export interface Transport {
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Send a previously staged publication, with no legacy fallback. */
     readonly usesRelayIncarnation?: boolean
-    publishBrowserSave?(doc: string, page: string, save: BrowserPublication): Promise<BrowserReceipt>
+    publishBrowserSave?(doc: string, page: string, save: BrowserPublication, canSend?: (scope: string | null) => boolean): Promise<BrowserReceipt>
     guardedTextAliases?(doc: string, page: string, seq: number, authority: string):
         Promise<Readonly<Record<string, string>> | undefined>
     /** Store a whole-page snapshot; returns its seq. */
