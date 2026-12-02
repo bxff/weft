@@ -19,7 +19,7 @@
         "yauzl": "3.4.0",
       },
       "bin": {
-        "weft": "./src/cli.ts",
+        "weft": "./dist/cli.js",
       },
     },
     "apps/cloud": {
