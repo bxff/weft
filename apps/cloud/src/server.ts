@@ -249,6 +249,7 @@ export function startCloud(
   const snapshotAuthority = opts.guardedSaveEpoch || crypto.randomUUID();
   const guardedSaves = opts.guardedSaveEpoch === undefined
     ? process.env.WEFT_ENABLE_GUARDED_SAVES === "1" : !!opts.guardedSaveEpoch;
+  const guardedSavesAccount = process.env.WEFT_GUARDED_SAVES_ACCOUNT;
   // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
   // never both, else the self-host branch silently shadows Clerk.
   if (process.env.WEFT_PASSWORD && process.env.CLERK_SECRET_KEY) {
@@ -677,7 +678,7 @@ export function startCloud(
           authMode,
           accountExport,
           accountDeletion: !!deletion?.ready,
-          ...(guardedSaves ? { guardedSaveEpoch: snapshotAuthority } : {}),
+          ...(guardedSaves && guardedSavesAccount === undefined ? { guardedSaveEpoch: snapshotAuthority } : {}),
         }, 200, { "cache-control": "no-store" });
       }
 
@@ -881,6 +882,8 @@ export function startCloud(
       }
       if (!auth) return json({ error: "unauthorized" }, 401);
       const user = auth.userId;
+      const admitGuardedSaves = guardedSaves && (guardedSavesAccount === undefined ||
+        (!!guardedSavesAccount && guardedSavesAccount === user));
       if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
         return json({ error: "account-closed" }, 410, deletionHeaders);
       }
@@ -2101,8 +2104,8 @@ export function startCloud(
                 // Roll back a lazy base seed if its append fails the quota check.
                 if (outcome instanceof Response) throw outcome;
                 return outcome;
-              }, validBase ? baseSeq : undefined, guardedSaves && authority === snapshotAuthority);
-              if (!guardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
+              }, validBase ? baseSeq : undefined, admitGuardedSaves && authority === snapshotAuthority);
+              if (!admitGuardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
               if (result.kind === "wrong-epoch") return refusedAuthority();
               if (result.kind === "stale") return json({
                 error: "snapshot base advanced", reason: "snapshot-base", currentSeq: result.currentSeq,
@@ -2223,7 +2226,7 @@ export function startCloud(
               return json({ error: "invalid snapshot publication headers" }, 400);
             }
             publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq,
-              mayPublish: guardedSaves && authority === snapshotAuthority };
+              mayPublish: admitGuardedSaves && authority === snapshotAuthority };
           }
           if (isBatch && req.headers.get("content-type") !== SNAPSHOT_BATCH_CONTENT_TYPE) {
             return json({ error: "unsupported snapshot batch format" }, 415);
@@ -2253,7 +2256,7 @@ export function startCloud(
             "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
           } : {};
           if (result instanceof Response) return result;
-          if (publication && !guardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
+          if (publication && !admitGuardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
@@ -2287,7 +2290,7 @@ export function startCloud(
             if (!aliases) return json({ error: "Text checkpoint is no longer retained" }, 404);
             return json({ seq, aliases }, 200, {
               "cache-control": "private, no-store", "x-weft-snapshot-authority": snapshotAuthority,
-              ...(guardedSaves ? { "x-weft-guarded-save": "1" } : {}),
+              ...(admitGuardedSaves ? { "x-weft-guarded-save": "1" } : {}),
             });
           }
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
@@ -2299,7 +2302,7 @@ export function startCloud(
           // console error on every page open (owner-reported noise)
           const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding",
             "x-weft-snapshot-authority": snapshotAuthority,
-            ...(guardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
+            ...(admitGuardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
           if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes
