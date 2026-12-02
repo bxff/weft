@@ -42,7 +42,9 @@
             if (response.status === 202) deletionMessage = 'Deletion is in progress. You can close this page.'
             else if (response.status === 204) deletionMessage = 'Your hosted account has been deleted.'
             else if (response.status === 403) deletionMessage = 'Sign out and sign in again before confirming deletion.'
-            else deletionMessage = 'Deletion could not be confirmed. Please try again.'
+            else if (response.status === 409 && (await response.json().catch(() => ({}))).error === 'resolve-billing-before-deletion') {
+                if (current()) deletionMessage = 'Resolve your Weft+ checkout or subscription in Billing before deleting. Contact support if it no longer appears.'
+            } else deletionMessage = 'Deletion could not be confirmed. Please try again.'
         } catch {
             if (current()) deletionMessage = 'Deletion could not be confirmed. Please try again.'
         } finally {

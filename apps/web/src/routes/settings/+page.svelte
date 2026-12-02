@@ -6,12 +6,15 @@
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import AccountDataControls from '$lib/components/AccountDataControls.svelte'
-    import WeftPlusBilling from '$lib/components/WeftPlusBilling.svelte'
+    import CreemBilling from '$lib/components/CreemBilling.svelte'
 
     let selfHost = $state(false)
     let serverUrl = $state('')
     let userLabel = $state<string | null>(null)
     let saved = $state(false)
+    const loadBillingPreview = import.meta.env.DEV && import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1'
+        ? () => import('$lib/components/WeftPlusBilling.svelte')
+        : undefined
 
     let seenLabel: string | null = null
 
@@ -311,8 +314,12 @@
                     Sign out →
                 </button>
                 <AccountDataControls />
-                {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
-                    <WeftPlusBilling />
+                {#if loadBillingPreview && clerkPublishableKey().startsWith('pk_test_')}
+                    {#await loadBillingPreview() then { default: BillingPreview }}
+                        <BillingPreview />
+                    {/await}
+                {:else}
+                    <CreemBilling onPlanChange={() => { syncLoadAttempt++ }} />
                 {/if}
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
