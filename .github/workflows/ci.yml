@@ -209,12 +209,15 @@ jobs:
           PUBLIC_SCOPED_EXACT_SAVES: "1"
         run: |
           bun run --cwd apps/web build
+          export WEFT_SCOPED_NOTEBOOK_OLD_RELAY="$RUNNER_TEMP/scoped-notebook-old-relay"
+          git worktree add --detach "$WEFT_SCOPED_NOTEBOOK_OLD_RELAY" 95d20f630c896905b5cba5017426f532693dd725
+          bun install --cwd "$WEFT_SCOPED_NOTEBOOK_OLD_RELAY" --frozen-lockfile
           export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/scoped-notebook-e2e.json"
           node node_modules/@playwright/test/cli.js test e2e/scoped-ordinary-notebook.spec.ts \
             --workers=1 --reporter=line,json --output="$RUNNER_TEMP/scoped-notebook-test-results"
           node --input-type=commonjs - "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'JS'
           const { stats } = require(process.argv[2])
-          if (stats.expected < 11 || stats.skipped || stats.unexpected || stats.flaky) {
+          if (stats.expected < 13 || stats.skipped || stats.unexpected || stats.flaky) {
             console.error('Scoped ordinary notebook cases must run without skips:', stats)
             process.exit(1)
           }
