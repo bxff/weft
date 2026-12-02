@@ -1968,7 +1968,13 @@ export class CloudStore {
         // The ink op log cannot represent nested groups or the captured line
         // timestamps. Pin the lossless checkpoint to the same tail as its overlay.
         const opSeq = this.latestOpSeq(user, doc, page);
-        const overlay = this.overlayAtHead(user, doc, page, true);
+        let overlay: OverlayDocument;
+        try {
+          overlay = this.overlayAtHead(user, doc, page, true);
+        } catch (error) {
+          if (error instanceof UnsupportedEraseFold) throw new NativeBranchConflict("unsupported-native-branch");
+          throw error;
+        }
         this.putSnapshot(user, doc, page, encodeSnapshot(checkpoint, overlay), false, opSeq, {
           unmatchedErases: current.unmatchedErases,
           textLineage: this.checkpointTextLineage(user, doc, page, current.revision),
@@ -2459,6 +2465,7 @@ export class CloudStore {
 
   private putStaleRootText(user: string, doc: string, page: string, branch: StaleRootText):
     { seq: number; merged: boolean } | null {
+    const overlay = this.overlayAtHead(user, doc, page, true);
     const current = this.reconstructDevicePage(user, doc, page);
     const head = RmDocument.parse(current.bytes);
     if (!understoodRootText(head) || Buffer.compare(head.serialize(), current.bytes) !== 0) return null;
@@ -2470,7 +2477,7 @@ export class CloudStore {
     mergeRootTextInto(next, branch.text, lineage);
     if (!sameNonTextWire(head, next)) return null;
     return {
-      seq: this.putSnapshot(user, doc, page, encodeSnapshot(next.serialize(), this.overlayAtHead(user, doc, page)),
+      seq: this.putSnapshot(user, doc, page, encodeSnapshot(next.serialize(), overlay),
         false, undefined, { textLineage: lineage.result }),
       merged: true,
     };
@@ -2585,6 +2592,9 @@ export class CloudStore {
     let unmatchedErases: OpRef[] | undefined;
     let savedLineage: RootTextLineage | undefined;
     try {
+      // A guarded snapshot advances past the current tail, including ops
+      // that arrived after the client read its basis.
+      const guardedOverlay = requireMerge ? this.overlayAtHead(user, doc, page, true) : undefined;
       // Validate the committed storage basis before attempting the optional
       // format merge: an opaque incoming container must not hide storage loss.
       const current = this.reconstructDevicePage(user, doc, page, true);
@@ -2618,7 +2628,7 @@ export class CloudStore {
       // publisher merely lacks (no tombstone) survives; a real deletion (a
       // newer tombstone) still wins — the same rule the client uses on adoption.
       const mergedOverlay = mergeOverlayDocuments(
-        this.overlayAtHead(user, doc, page),
+        guardedOverlay ?? this.overlayAtHead(user, doc, page),
         snap.overlay,
       );
       bytes = encodeSnapshot(mergedRm, mergedOverlay);
@@ -2692,8 +2702,15 @@ export class CloudStore {
       if (item?.kind !== "image" || !item.filename) return { refused: "asset" };
       const asset = this.getAsset(user, doc, page, item.filename);
       if (!asset || sha256hex(asset) !== assetHash) return { refused: "asset" };
-      const result = this.putSnapshotMerged(user, doc, page, container,
-        this.nativeTextConvergence ? this.deviceRevision(user, doc, page) : "");
+      let result: { seq: number; merged: boolean };
+      try {
+        result = this.putSnapshotMerged(user, doc, page, container,
+          this.nativeTextConvergence ? this.deviceRevision(user, doc, page) : "", { requireMerge: true });
+      } catch (error) {
+        // Rebuilding the photo cannot make an unsupported relay tail safe to fold.
+        if (error instanceof UnsupportedEraseFold) return { refused: "unknown" };
+        throw error;
+      }
       this.recordOpChange(user, doc, page, "web");
       this.db.run("UPDATE page_snapshots SET publication=? WHERE seq=?", [JSON.stringify([id, base, digest, result.merged, assetHash]), result.seq]);
       return { ...result, duplicate: false };
@@ -4399,15 +4416,9 @@ export class CloudStore {
       ? (JSON.parse(JSON.stringify(base.overlay)) as OverlayDocument)
       : { shapes: [] };
     if (requireSupportedFold && base && (!Array.isArray(base.overlay?.shapes) || !canFoldOverlay(base.overlay))) {
-      throw new NativeBranchConflict("unsupported-native-branch");
+      throw new UnsupportedEraseFold("cannot fold checkpoint overlay");
     }
-    let ops: Op[];
-    try {
-      ops = this.opsInRange(user, doc, page, snap?.opSeq ?? 0, this.latestOpSeq(user, doc, page), requireSupportedFold);
-    } catch (error) {
-      if (error instanceof UnsupportedEraseFold) throw new NativeBranchConflict("unsupported-native-branch");
-      throw error;
-    }
+    const ops = this.opsInRange(user, doc, page, snap?.opSeq ?? 0, this.latestOpSeq(user, doc, page), requireSupportedFold);
     foldOverlayOps(overlay, ops);
     return overlay;
   }
