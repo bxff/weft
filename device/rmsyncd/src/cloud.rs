@@ -729,11 +729,41 @@ struct NativeBranchManifest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeBranchDestination {
+    url: String,
+    device_sha256: String,
+    authority: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedNativeBranchManifest {
+    version: u8,
+    destination: NativeBranchDestination,
+    capture: NativeBranchManifest,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeBranchAck {
     #[serde(flatten)]
     page: PageUploadAck,
     branch_sha256: String,
+    authority: Option<String>,
+}
+
+fn native_branch_relay(url: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let url = reqwest::Url::parse(url)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("invalid native branch relay URL".into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Publish a sealed pair of .rm files from a separate native view. The caller
@@ -808,9 +838,39 @@ pub async fn publish_native_branch(
     let manifest_name = manifest_path
         .file_name()
         .ok_or("invalid manifest filename")?;
-    let manifest: NativeBranchManifest =
-        serde_json::from_slice(&read_staged(Path::new(manifest_name), 8 * 1024)?)?;
+    let manifest_bytes = read_staged(Path::new(manifest_name), 8 * 1024)?;
+    let fields: HashMap<String, serde::de::IgnoredAny> = serde_json::from_slice(&manifest_bytes)?;
+    // Any reserved v2 field, even null, selects the strict v2 schema only.
+    let scoped = ["version", "destination", "capture"]
+        .iter()
+        .any(|field| fields.contains_key(*field));
     let config = load_config(config_path).ok_or("invalid relay configuration")?;
+    let (manifest, relay, route, authority) = if scoped {
+        let scoped: ScopedNativeBranchManifest = serde_json::from_slice(&manifest_bytes)?;
+        if scoped.version != 2 {
+            return Err("unsupported native branch manifest version".into());
+        }
+        let relay = native_branch_relay(&config.url)?;
+        if relay != native_branch_relay(&scoped.destination.url)?
+            || config.token.is_empty()
+            || crate::store::sha256_hex(config.token.as_bytes()) != scoped.destination.device_sha256
+        {
+            return Err("staged native branch relay link changed".into());
+        }
+        (
+            scoped.capture,
+            relay,
+            "native-branch-v2",
+            Some(scoped.destination.authority),
+        )
+    } else {
+        (
+            serde_json::from_slice(&manifest_bytes)?,
+            config.url.trim_end_matches('/').to_owned(),
+            "native-branch",
+            None,
+        )
+    };
     let path_id = |id: &str| {
         !id.is_empty()
             && id.len() <= 128
@@ -833,27 +893,25 @@ pub async fn publish_native_branch(
         return Err("staged file digest changed".into());
     }
     let url = format!(
-        "{}/api/documents/{}/pages/{}/native-branch",
-        config.url.trim_end_matches('/'),
-        manifest.doc,
-        manifest.page
+        "{relay}/api/documents/{}/pages/{}/{route}",
+        manifest.doc, manifest.page
     );
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let response = send_paced(
-        client
-            .put(url)
-            .header("x-device-token", config.token)
-            .header("x-base-revision", manifest.base_revision)
-            .header("x-weft-native-base-sha256", manifest.base_sha256)
-            .header("if-match", format!("\"{}\"", manifest.head))
-            .header("x-client-id", CLIENT_ID)
-            .body(branch),
-    )
-    .await?;
+    let mut request = client
+        .put(url)
+        .header("x-device-token", config.token)
+        .header("x-base-revision", manifest.base_revision)
+        .header("x-weft-native-base-sha256", manifest.base_sha256)
+        .header("if-match", format!("\"{}\"", manifest.head))
+        .header("x-client-id", CLIENT_ID);
+    if let Some(expected) = &authority {
+        request = request.header("x-weft-snapshot-authority", expected);
+    }
+    let response = send_paced(request.body(branch)).await?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(format!("HTTP {}", response.status()).into());
     }
@@ -863,14 +921,21 @@ pub async fn publish_native_branch(
     if ack.branch_sha256 != manifest.branch_sha256
         || !ack.page.revision.starts_with("ops:")
         || !ack.page.is_valid_for(&manifest.branch_sha256)
+        || authority
+            .as_ref()
+            .is_some_and(|expected| ack.authority.as_ref() != Some(expected))
     {
         return Err("invalid publication acknowledgment".into());
     }
-    Ok(serde_json::json!({
+    let mut result = serde_json::json!({
         "revision": ack.page.revision,
         "merged": ack.page.merged,
         "branchSha256": ack.branch_sha256,
-    }))
+    });
+    if let Some(expected) = authority {
+        result["authority"] = expected.into();
+    }
+    Ok(result)
 }
 
 /// Returns true when the page is fully IN SYNC ON DISK after this call —

@@ -157,12 +157,15 @@ export class CheckpointUnavailableError extends Error {
 export class UnsupportedEraseFold extends Error {}
 
 export class NativeBranchConflict extends Error {
-  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch") {
+  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch" | "native-authority-changed") {
     super(reason);
   }
 }
 
-type NativeBranchProof = { head: string; baseSha256: string; deviceDigest: string };
+export type NativeBranchProof = {
+  head: string; baseSha256: string; deviceDigest: string;
+  authority?: { expected: string; current: string };
+};
 
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
@@ -1768,19 +1771,26 @@ export class CloudStore {
     checkAdmission: () => void, checkStorage: (before: number, after: number) => void,
   ): { revision: string; changed: boolean; merged: boolean; branchSha256: string } {
     const branchSha256 = sha256hex(bytes);
-    const captureId = sha256hex(Buffer.from(JSON.stringify([
+    const capture = [
       proof.deviceDigest, baseRevision, proof.baseSha256, proof.head, branchSha256,
-    ])));
+    ];
+    // Keep legacy receipts under their original key. A v2 retry must prove
+    // the exact authority from the original request, including after restart.
+    const captureId = sha256hex(Buffer.from(JSON.stringify(proof.authority
+      ? ["native-branch-v2", proof.authority.expected, ...capture] : capture)));
     return this.publishGuardedPage(user, doc, page, () => {
       if (!this.isOpModePage(user, doc, page)) {
         throw new NativeBranchConflict("native-base-unproven");
       }
-      const current = this.reconstructDevicePage(user, doc, page);
       const prior = this.db.query<
         { op_seq: number; snapshot_seq: number; merged: number }, [string, string, string, string, string]
       >(`SELECT op_seq, snapshot_seq, merged FROM page_native_branch_receipts
           WHERE user_id=? AND doc=? AND page=? AND capture_id=? AND request_hash=?`)
         .get(user, doc, page, captureId, branchSha256);
+      if (!prior && proof.authority && proof.authority.expected !== proof.authority.current) {
+        throw new NativeBranchConflict("native-authority-changed");
+      }
+      const current = this.reconstructDevicePage(user, doc, page);
       if (prior) {
         return {
           kind: "accepted", revision: opMarker(prior.op_seq, prior.snapshot_seq),
