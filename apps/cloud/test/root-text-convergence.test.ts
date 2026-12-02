@@ -212,7 +212,7 @@ test('equal runs by the same author remain separate when the operation clocks di
     expect(rendered(RmDocument.parse(head(store).bytes))).toBe('Asamesame🪶Z')
 })
 
-test('an unprovable legacy deletion leaves the current and previous copies recoverable', () => {
+test.each(['legacy', 'guarded', 'recoverable'] as const)('an unprovable deletion leaves both copies recoverable (%s)', mode => {
     const { store, initial } = fixture()
     const original = fork(initial.bytes, web, 'same')
     publish(store, original.doc, initial.revision)
@@ -226,7 +226,15 @@ test('an unprovable legacy deletion leaves the current and previous copies recov
     const oldIds = positions(original.doc).filter(position => position.id.part1 === original.start.part1)
         .map(position => position.id)
     deleteText(original.doc, oldIds)
-    expect(() => publish(store, original.doc, originalRevision)).toThrow(RootTextIdentityConflict)
+    const submit = () => {
+        if (mode === 'legacy') return publish(store, original.doc, originalRevision)
+        const batch = { snapshot: encodeSnapshot(original.doc.serialize(), overlay), deltas: [], author: web }
+        return store.publishSnapshot(user, notebook, page, encodeSnapshotBatch(batch), {
+            id: crypto.randomUUID(), baseSeq: Number(originalRevision.split('+')[1]),
+            nativeTextRequired: true, ...(mode === 'recoverable' && { ordinaryBase: originalRevision }),
+        }, () => null, batch)
+    }
+    expect(submit).toThrow(RootTextIdentityConflict)
     expect(head(store)).toEqual(stored)
     expect(rendered(RmDocument.parse(stored.bytes))).toBe('Asame🪶Z')
     expect(rendered(original.doc)).toBe('A🪶Z')
@@ -878,4 +886,88 @@ test('an opaque competing root text block refuses the write without changing the
     const stale = fork(initial.bytes, web, 'independent edit').doc
     expect(() => native(store, stale, initial.revision)).toThrow(RootTextIdentityConflict)
     expect(head(store)).toEqual(stored)
+})
+
+test.each(['mixed', 'native-layer', 'native-ink'] as const)('recoverable ordinary snapshot batches survive a relay restart (%s)', async mode => {
+    const mixed = mode === 'mixed'
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const { path, initial } = fixture()
+    const startRelay = () => startCloud({ port: 0, db: path, nativeTextConvergence: true, guardedSaveEpoch: '' })
+    let relay = startRelay()
+    try {
+        const endpoint = (suffix: string) => `http://127.0.0.1:${relay.port}/api/documents/${notebook}/pages/${page}/${suffix}`
+        const authorization = `Bearer dev:${user}`
+        const available = await fetch(endpoint('snapshot'), { headers: { authorization, connection: 'close' } })
+        const authority = available.headers.get('x-weft-snapshot-authority')!
+        expect(available.headers.get('x-weft-guarded-save')).toBeNull()
+        expect(available.headers.get('x-weft-recoverable-snapshot')).toBe('1')
+        await available.arrayBuffer()
+        const baseSeq = relay.store.latestSnapshotSeq(user, notebook, page)
+        const authored = fork(initial.bytes, web, '[WEB]').doc
+        const delta = encodeOp({ op: 'delete-object', id: 'browser-erase', version: { ts: 1, actor: web } })
+        const snapshot = encodeSnapshot(authored.serialize(), overlay)
+        const body = (deltas: Uint8Array[]) => encodeSnapshotBatch({ snapshot, deltas, author: web })
+        const packet = body(mixed ? [delta] : [])
+        const id = crypto.randomUUID()
+        const submit = (bytes = packet, publication = id, revision = initial.revision, epoch = authority) =>
+            fetch(endpoint('snapshot-batch'), {
+                method: 'POST', body: bytes as unknown as BodyInit,
+                headers: {
+                    authorization, connection: 'close', 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
+                    'x-weft-native-text-convergence': 'recoverable', 'x-weft-save-epoch': epoch,
+                    'x-snapshot-publication-id': publication, 'x-snapshot-base-seq': String(baseSeq),
+                    'x-base-revision': revision,
+                },
+            })
+        if (!mixed) {
+            const device = mode === 'native-layer' ? fork(initial.bytes, tablet, '[NATIVE]').doc : RmDocument.parse(initial.bytes)
+            if (mode === 'native-layer') device.createLayer('Native layer', { authorUuid: tablet })
+            else device.appendLine({
+                kind: 'line', tool: Pen.FINELINER_1, color: PenColor.BLACK, thicknessScale: 1,
+                startingLength: 0, timestamp: crdtId(0, 0), moveId: null,
+                points: [{ x: 10, y: 20, width: 8, speed: 0, direction: 0, pressure: 127 }],
+            }, { authorUuid: tablet })
+            native(relay.store, device, initial.revision)
+            if (mode === 'native-ink') expect(relay.store.latestSnapshotSeq(user, notebook, page)).toBe(baseSeq)
+            const before = head(relay.store)
+            const refused = await submit(body([delta]), crypto.randomUUID())
+            expect(refused.status).toBe(409)
+            expect(await refused.json()).toMatchObject({ reason: 'snapshot-basis' })
+            expect(head(relay.store)).toEqual(before)
+            expect(relay.store.opsSince(user, notebook, page, 0).map(row => row.op)).not.toContainEqual(delta)
+        }
+        const accepted = await submit()
+        expect(accepted.status, await accepted.clone().text()).toBe(200)
+        const receipt = await accepted.json()
+        const landed = RmDocument.parse(head(relay.store).bytes)
+        expect(rendered(landed)).toBe(mode === 'native-layer' ? 'A[NATIVE][WEB]🪶Z' : 'A[WEB]🪶Z')
+        expect(landed.layers().some(layer => layer.label === 'Native layer')).toBe(mode === 'native-layer')
+        expect(landed.blocks.filter(block => block.type === 'sceneLineItem' && block.deletedLength === 0))
+            .toHaveLength(mode === 'native-ink' ? 1 : 0)
+        const ops = relay.store.opsSince(user, notebook, page, 0)
+        expect(ops.filter(row => Buffer.compare(row.op, delta) === 0)).toHaveLength(Number(mixed))
+        const beforeRestart = head(relay.store)
+        const changes = relay.store.changesSince(user, 0)
+        relay.stop()
+        relay = startRelay()
+        const retried = await submit()
+        expect(retried.status).toBe(200)
+        expect(retried.headers.get('x-weft-snapshot-authority')).not.toBe(authority)
+        expect(await retried.json()).toEqual(receipt)
+        expect(relay.store.opsSince(user, notebook, page, 0)).toEqual(ops)
+        expect(relay.store.changesSince(user, 0)).toEqual(changes)
+        expect(head(relay.store)).toEqual(beforeRestart)
+        const differentBasis = await submit(packet, id, `ops:999+${baseSeq}`)
+        expect(differentBasis.status).toBe(409)
+        expect(await differentBasis.json()).toMatchObject({ reason: 'publication-id-reused' })
+        const unknown = await submit(packet, crypto.randomUUID())
+        expect(unknown.status).toBe(409)
+        expect(await unknown.json()).toMatchObject({ reason: 'save-epoch' })
+        expect(head(relay.store)).toEqual(beforeRestart)
+    } finally {
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
 })
