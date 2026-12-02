@@ -10,6 +10,7 @@ test('reads the website command and puts only the selected options in the instal
     expect(result.args).toEqual(['setup', '--host', 'root@10.11.99.1', '--cloud', 'https://api.weft.page', '--token', token,
         '--store-timeout', '750', '--no-auto-reinstall'])
     expect(setupCommand(sample.replace('bunx', 'npx'))?.reinstall).toBe(true)
+    expect(setupCommand(sample.replace('bunx', 'bunx --bun'))?.args).toEqual(setupCommand(sample)?.args)
 })
 
 test.each([
