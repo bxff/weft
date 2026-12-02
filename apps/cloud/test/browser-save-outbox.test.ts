@@ -1,6 +1,10 @@
 import { expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { crdtId, linearizeRootText, Pen, PenColor, RmDocument } from '@weft/rm-format'
-import { diffToOps, encodeOp, encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession, type ImageIntent, type LocalOp, type StorageEntry } from '@weft/sync-engine'
+import { diffToOps, encodeOp, encodeSnapshot, EngineFailure, HttpTransport, MemoryStorage, OfflineSession, type ImageIntent, type LocalOp, type StorageEntry } from '@weft/sync-engine'
+import { encodeSnapshotBatch, SNAPSHOT_BATCH_CONTENT_TYPE } from '../../../packages/sync-engine/src/snapshot'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { startCloud } from '../src/server'
 
@@ -15,6 +19,215 @@ function visible(session: OfflineSession) {
     const root = session.document.tree().rootText
     return root ? linearizeRootText(root).flatMap(paragraph => paragraph.spans.map(span => span.text)).join('') : ''
 }
+
+test('a fresh exact snapshot cannot cover an unknown operation that arrived after preparation', async () => {
+    const oldDevAuth = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const epoch = crypto.randomUUID()
+    const relay = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: epoch })
+    const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${DOC}/pages/${PAGE}/snapshot-batch`
+    const native = RmDocument.empty(AUTHOR)
+    const packet = (deltas: Uint8Array[] = []) => Buffer.from(encodeSnapshotBatch({
+        snapshot: encodeSnapshot(native.serialize(), { shapes: [] }), deltas, author: AUTHOR,
+    }))
+    const send = (id: string, base: number, body: Buffer) => fetch(endpoint, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer dev:${USER}`,
+            connection: 'close',
+            'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
+            'x-weft-save-epoch': epoch,
+            'x-snapshot-publication-id': id,
+            'x-snapshot-base-seq': String(base),
+        },
+        body,
+    })
+    try {
+        const initial = relay.store.putSnapshot(USER, DOC, PAGE, encodeSnapshot(native.serialize(), { shapes: [] }))
+        const acceptedId = crypto.randomUUID()
+        const acceptedBytes = packet()
+        const accepted = await send(acceptedId, initial, acceptedBytes)
+        expect(accepted.status).toBe(200)
+        const saved = await accepted.json() as { seq: number; merged: boolean }
+        const editId = crypto.randomUUID()
+        native.createLayer('Pending layer', { authorUuid: AUTHOR })
+        const prepared = packet([encodeOp({ op: 'tombstone', id: { author: AUTHOR, clock: 42 } })])
+
+        const opaque = new TextEncoder().encode(JSON.stringify({ op: 'future-stroke-change', revision: 2 }))
+        const { lastSeq } = relay.store.appendOps(USER, DOC, PAGE, [opaque], PEER)
+        const checkpoint = relay.store.latestSnapshot(USER, DOC, PAGE)
+        const changes = relay.store.changesSince(USER, 0)
+        const rejected = await send(editId, saved.seq, prepared)
+        expect(rejected.status).toBe(422)
+        expect(await rejected.json()).toEqual({ error: 'unresolved-checkpoint-fold' })
+        expect(relay.store.latestSnapshot(USER, DOC, PAGE)).toEqual(checkpoint)
+        expect(relay.store.latestOpSeq(USER, DOC, PAGE)).toBe(lastSeq)
+        expect(relay.store.opsSince(USER, DOC, PAGE, 0).map(row => row.op)).toEqual([opaque])
+        expect(relay.store.changesSince(USER, 0)).toEqual(changes)
+
+        const retry = await send(acceptedId, initial, acceptedBytes)
+        expect(retry.status).toBe(200)
+        expect(await retry.json()).toEqual(saved)
+        expect(relay.store.latestSnapshot(USER, DOC, PAGE)).toEqual(checkpoint)
+    } finally {
+        relay.stop()
+        if (oldDevAuth === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = oldDevAuth
+    }
+})
+
+test('a browser retires an accepted native snapshot after the relay pauses new guarded saves', async () => {
+    const oldDevAuth = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const dir = mkdtempSync(join(tmpdir(), 'weft-paused-snapshot-'))
+    const db = join(dir, 'relay.sqlite')
+    const epoch = crypto.randomUUID()
+    let relay = startCloud({ port: 0, db, guardedSaveEpoch: epoch })
+    const port = relay.port
+    const baseUrl = `http://127.0.0.1:${port}`
+    const pageUrl = `${baseUrl}/api/documents/${DOC}/pages/${PAGE}`
+    const pendingKey = `page/${DOC}/${PAGE}/pending/${AUTHOR}`
+    const storage = new MemoryStorage()
+    const transport = () => {
+        const source = new HttpTransport({ baseUrl, getAuthToken: () => `dev:${USER}` })
+        source.subscribe = () => () => {}
+        return source
+    }
+    let source = transport()
+    let editor: OfflineSession | undefined
+    const open = () => OfflineSession.open(storage, source, DOC, PAGE, {
+        authorUuid: AUTHOR, clientId: AUTHOR, guardedSaves: true, onPatch() {}, retryIntervalMs: 100_000,
+    })
+    const authorization = `Bearer dev:${USER}`
+    try {
+        relay.store.putSnapshot(USER, DOC, PAGE, encodeSnapshot(RmDocument.empty(AUTHOR).serialize(), { shapes: [] }))
+        const send = source.publishBrowserSave.bind(source)
+        const attempts: Parameters<HttpTransport['publishBrowserSave']>[2][] = []
+        source.publishBrowserSave = async (...args) => {
+            const receipt = await send(...args)
+            attempts.push(args[2])
+            expect(receipt.kind).toBe('snapshot')
+            throw new Error('Accepted snapshot reply lost')
+        }
+        editor = await open()
+        await editor.reconcile()
+        await editor.apply([{ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text }] }])
+        await editor.reconcile()
+        const first = attempts[0]!
+        expect(first).toBeDefined()
+        expect(await storage.get(pendingKey)).not.toBeNull()
+        const revision = relay.store.reconstructDevicePage(USER, DOC, PAGE)
+        const changes = relay.store.changesSince(USER, 0)
+
+        editor.dispose()
+        editor = undefined
+        source.close()
+        relay.stop()
+        relay = startCloud({ port, db, guardedSaveEpoch: '' })
+        source = transport()
+        const health = await fetch(baseUrl + '/api/health')
+        expect(await health.json()).not.toHaveProperty('guardedSaveEpoch')
+        const snapshot = await fetch(pageUrl + '/snapshot', { headers: { authorization } })
+        expect(snapshot.headers.get('x-weft-guarded-save')).toBeNull()
+        const pausedAuthority = snapshot.headers.get('x-weft-snapshot-authority')!
+        expect(pausedAuthority).not.toBe(epoch)
+        await snapshot.arrayBuffer()
+
+        expect(await source.publishBrowserSave(DOC, PAGE, first)).toMatchObject({
+            kind: 'snapshot', authority: pausedAuthority,
+        })
+        const frozen = Buffer.from(first.payload, 'base64')
+        const changed = Buffer.concat([frozen, Buffer.from(' ')])
+        const rawRequest = (headers: Record<string, string>, body = frozen) => fetch(pageUrl + '/snapshot-batch', {
+            method: 'POST',
+            headers: {
+                authorization, 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE, 'x-weft-save-epoch': epoch,
+                'x-snapshot-base-seq': String(first.baseSeq), 'x-snapshot-publication-id': first.id, ...headers,
+            },
+            body,
+        })
+        expect((await rawRequest({}, changed)).status).toBe(404)
+        expect((await rawRequest({ authorization: 'Bearer dev:unrelated' })).status).toBe(404)
+        expect((await rawRequest({ authorization: '' })).status).toBe(401)
+        expect((await rawRequest({
+            'x-weft-save-epoch': pausedAuthority, 'x-snapshot-publication-id': crypto.randomUUID(),
+            'x-snapshot-base-seq': String(relay.store.latestSnapshotSeq(USER, DOC, PAGE)),
+        })).status).toBe(404)
+
+        const reopen = source.publishBrowserSave.bind(source)
+        const resumed: typeof attempts = []
+        source.publishBrowserSave = (...args) => {
+            resumed.push(args[2])
+            return reopen(...args)
+        }
+        const read = source.getSnapshot.bind(source)
+        source.getSnapshot = (doc, page, since, observe) => read(doc, page, since, (_authority, scope, guarded) => {
+            observe?.(epoch, scope, guarded)
+        })
+        storage.setStrict = async () => { throw new Error('New exact save storage is unavailable') }
+        editor = await open()
+        await editor.reconcile()
+        const mismatchedAttempts = resumed.length
+        expect(mismatchedAttempts).toBeGreaterThan(0)
+        expect(resumed).toEqual(Array(mismatchedAttempts).fill(first))
+        expect(await storage.get(pendingKey)).not.toBeNull()
+        expect(editor.pendingCount).toBe(1)
+        source.getSnapshot = read
+        await editor.reconcile()
+        expect(resumed).toEqual(Array(mismatchedAttempts + 1).fill(first))
+        expect(await storage.get(pendingKey)).toBeNull()
+        expect(editor.pendingCount).toBe(0)
+        expect(visible(editor)).toBe(text)
+        expect(relay.store.reconstructDevicePage(USER, DOC, PAGE)).toEqual(revision)
+        expect(relay.store.changesSince(USER, 0)).toEqual(changes)
+
+        const legacy = RmDocument.parse(revision.bytes)
+        legacy.createLayer('Legacy writer while paused', { authorUuid: AUTHOR })
+        expect(await source.putSnapshot(DOC, PAGE, encodeSnapshot(legacy.serialize(), { shapes: [] })))
+            .toMatchObject({ seq: expect.any(Number) })
+        const later = relay.store.reconstructDevicePage(USER, DOC, PAGE)
+        const ordinaryLayer = expect.objectContaining({
+            type: 'treeNode', label: expect.objectContaining({ value: 'Legacy writer while paused' }),
+        })
+        expect(RmDocument.parse(later.bytes).blocks).toContainEqual(ordinaryLayer)
+        await editor.reconcile()
+        expect(editor.document.blocks).toContainEqual(ordinaryLayer)
+        expect(editor.pendingCount).toBe(0)
+
+        const startedTail = Promise.withResolvers<void>()
+        const resumeTail = Promise.withResolvers<void>()
+        const readTail = source.opsSince.bind(source)
+        source.opsSince = async (...args) => {
+            startedTail.resolve()
+            await resumeTail.promise
+            return readTail(...args)
+        }
+        const refreshing = editor.reconcile()
+        try {
+            await startedTail.promise
+            // A clean read can start before a new local edit reaches the queue.
+            await editor.apply([{ type: 'create-layer', label: 'Held while paused' }])
+        } finally {
+            resumeTail.resolve()
+            source.opsSince = readTail
+        }
+        await refreshing
+        await editor.reconcile()
+        expect(resumed).toHaveLength(mismatchedAttempts + 1)
+        expect(editor.pendingCount).toBe(1)
+        const held = await storage.get(pendingKey)
+        expect(held).not.toBeNull()
+        expect(JSON.parse(new TextDecoder().decode(held!))).not.toHaveProperty('publication')
+        expect(relay.store.reconstructDevicePage(USER, DOC, PAGE)).toEqual(later)
+    } finally {
+        editor?.dispose()
+        source.close()
+        relay.stop()
+        rmSync(dir, { recursive: true, force: true })
+        if (oldDevAuth === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = oldDevAuth
+    }
+})
 
 test.each(['lost general receipt', 'general edit staged while a photo upload was waiting'] as const)(
     'general and photo publications retain independent receipts (%s)', async fault => {
@@ -354,6 +567,165 @@ function storedPublication(storage: MemoryStorage) {
     return storage.get(`page/${DOC}/${PAGE}/pending/${AUTHOR}`).then(bytes => bytes &&
         JSON.parse(new TextDecoder().decode(bytes)).publication)
 }
+
+test.each(['original tab', 'closed tab', 'closed tab with ordinary work', 'closed tab during a pull'])('reopening %s in ordinary mode preserves an unstaged guarded draft', async (openMode) => {
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const authority = crypto.randomUUID()
+    const relay = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: authority })
+    const source = new HttpTransport({ baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${USER}` })
+    source.subscribe = () => () => {}
+    const readSnapshot = source.getSnapshot.bind(source)
+    const storage = new MemoryStorage()
+    const key = [USER, DOC, PAGE] as const
+    const pendingKey = (author: string) => `page/${DOC}/${PAGE}/pending/${author}`
+    const authorUuid = openMode === 'original tab' ? AUTHOR : PEER
+    const mixed = openMode === 'closed tab with ordinary work'
+    const promote = openMode === 'closed tab during a pull'
+    const readStarted = Promise.withResolvers<void>()
+    const releaseRead = Promise.withResolvers<void>()
+    const guardedLayer = 'Layer saved for guarded publication'
+    const ordinaryLayer = 'Ordinary layer'
+    const layers = () => RmDocument.parse(relay.store.reconstructDevicePage(...key).bytes).layers().map(layer => layer.label)
+    let status: string | undefined
+    const resume = { ...saveOptions, authorUuid, adoptOrphanAuthor: async (_author: string, adopt: () => Promise<void>) => {
+        await adopt()
+        return true
+    } }
+    let editor: OfflineSession | undefined
+    try {
+        const before = relay.store.putSnapshot(...key, encodeSnapshot(RmDocument.empty(AUTHOR).serialize(), { shapes: [] }))
+        editor = await OfflineSession.open(storage, source, DOC, PAGE, saveOptions)
+        await editor.reconcile()
+        source.getSnapshot = async () => { throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Before preparing save' }) }
+        await editor.apply([{ type: 'create-layer', label: guardedLayer }])
+        await editor.reconcile()
+        const draft = (await storage.get(pendingKey(AUTHOR)))!
+        expect(JSON.parse(new TextDecoder().decode(draft))).toEqual({
+            version: 1, authority, ops: [{ type: 'create-layer', label: guardedLayer }],
+        })
+        expect(relay.store.latestSnapshotSeq(...key)).toBe(before)
+        await editor.disposeAndDrainLocalWrites()
+
+        if (mixed) await storage.set(pendingKey(PEER), new TextEncoder().encode(JSON.stringify([
+            { type: 'create-layer', label: ordinaryLayer },
+        ])))
+        source.getSnapshot = promote ? async (...args) => {
+            readStarted.resolve()
+            await releaseRead.promise
+            return readSnapshot(...args)
+        } : readSnapshot
+        editor = await OfflineSession.open(storage, source, DOC, PAGE, {
+            ...resume, guardedSaves: false, cachePrimary: !promote, onStatus: state => { status = state.state },
+        })
+        if (promote) {
+            await readStarted.promise
+            await editor.promoteToCachePrimary()
+            releaseRead.resolve()
+        }
+        await editor.reconcile()
+        if (mixed) await editor.reconcile()
+        expect(status).toBe('held')
+        expect(layers()).not.toContain(guardedLayer)
+        expect(layers().includes(ordinaryLayer)).toBe(mixed)
+        expect(relay.store.latestSnapshotSeq(...key)).toBe(before + Number(mixed))
+        expect(await storage.get(pendingKey(authorUuid))).toEqual(draft)
+        await editor.disposeAndDrainLocalWrites()
+
+        editor = await OfflineSession.open(storage, source, DOC, PAGE, resume)
+        await editor.reconcile()
+        expect(editor.pendingCount).toBe(0)
+        expect(layers().filter(layer => layer === guardedLayer)).toHaveLength(1)
+        expect(relay.store.latestSnapshotSeq(...key)).toBe(before + Number(mixed) + 1)
+    } finally {
+        releaseRead.resolve()
+        await editor?.disposeAndDrainLocalWrites()
+        source.close()
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test.each([true, false])('an ordinary write can drain before resolving an adopted guarded request (accepted: %s)', async (accepted) => {
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const authority = crypto.randomUUID()
+    const relay = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: authority })
+    const source = new HttpTransport({ baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${USER}` })
+    source.subscribe = () => () => {}
+    const send = source.publishBrowserSave.bind(source)
+    const storage = new MemoryStorage()
+    const key = [USER, DOC, PAGE] as const
+    const pendingKey = (author: string) => `page/${DOC}/${PAGE}/pending/${author}`
+    const guardedLayer = 'Guarded layer with an unknown result'
+    const ordinaryLayer = 'New ordinary layer'
+    const ids: string[] = []
+    let status: unknown
+    let editor: OfflineSession | undefined
+    try {
+        const before = relay.store.putSnapshot(...key, encodeSnapshot(RmDocument.empty(AUTHOR).serialize(), { shapes: [] }))
+        editor = await OfflineSession.open(storage, source, DOC, PAGE, saveOptions)
+        await editor.reconcile()
+        source.publishBrowserSave = async (...args) => {
+            if (accepted) await send(...args)
+            ids.push(args[2].id)
+            throw new Error('Save result unavailable')
+        }
+        await editor.apply([{ type: 'create-layer', label: guardedLayer }])
+        await editor.reconcile()
+        expect(relay.store.latestSnapshotSeq(...key)).toBe(before + Number(accepted))
+        expect(await storage.get(pendingKey(AUTHOR))).not.toBeNull()
+        await editor.disposeAndDrainLocalWrites()
+        const firstAttempts = ids.length
+
+        await storage.set(pendingKey(PEER), new TextEncoder().encode(JSON.stringify([
+            { type: 'create-layer', label: ordinaryLayer },
+        ])))
+        source.publishBrowserSave = (...args) => {
+            ids.push(args[2].id)
+            return send(...args)
+        }
+        const peerOptions = { ...saveOptions, authorUuid: PEER,
+            adoptOrphanAuthor: async (_author, adopt) => { await adopt(); return true },
+            imagePublicationScope: () => 'rollback-fixture-account',
+        } satisfies Parameters<typeof OfflineSession.open>[4]
+        editor = await OfflineSession.open(storage, source, DOC, PAGE, {
+            ...peerOptions, guardedSaves: false, onStatus: update => { status = update },
+        })
+        await editor.reconcile()
+        await editor.reconcile()
+        expect(await storage.get(pendingKey(AUTHOR))).toBeNull()
+        expect(ids.slice(firstAttempts)).toEqual([ids[0]!])
+        expect(new Set(ids).size).toBe(1)
+        if (!accepted) {
+            expect({ pending: editor.pendingCount, status }).toEqual({ pending: 1, status: { state: 'held', ops: 1 } })
+            const raw = (await storage.get(pendingKey(PEER)))!
+            expect(JSON.parse(new TextDecoder().decode(raw))).toEqual({
+                version: 1, authority, ops: [{ type: 'create-layer', label: guardedLayer }],
+            })
+            expect(relay.store.latestSnapshotSeq(...key)).toBe(before + 1)
+            await editor.disposeAndDrainLocalWrites()
+            editor = await OfflineSession.open(storage, source, DOC, PAGE, peerOptions)
+            await editor.reconcile()
+            expect(new Set(ids).size).toBe(2)
+        } else {
+            expect(status).toEqual({ state: 'synced' })
+        }
+        expect(editor.pendingCount).toBe(0)
+        expect(await storage.get(pendingKey(PEER))).toBeNull()
+        expect(relay.store.latestSnapshotSeq(...key)).toBe(before + 2)
+        const layers = RmDocument.parse(relay.store.reconstructDevicePage(...key).bytes).layers().map(layer => layer.label)
+        expect(layers.filter(layer => layer === guardedLayer)).toHaveLength(1)
+        expect(layers.filter(layer => layer === ordinaryLayer)).toHaveLength(1)
+    } finally {
+        await editor?.disposeAndDrainLocalWrites()
+        source.close()
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
 
 test('an ordinary guarded pull cannot mix a snapshot and tail from different relays', async () => {
     const previous = process.env.CLOUD_DEV_USER

@@ -1,0 +1,456 @@
+//! Write-ahead proofs for incoming pages and first-page images. The ordinary
+//! cloud state remains the settled digest index; these small files bridge the
+//! crash window before that state is saved.
+
+use super::read_live_asset;
+use crate::recovery::is_digest;
+use crate::store::{self, Store};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+const MAX_INTENTS: usize = 512;
+const MAX_RECORD_BYTES: usize = 4096;
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    scope: String,
+    key: String,
+    // The ordinary index may still be one or more writes behind the proof.
+    base: Option<String>,
+    before: Option<String>,
+    after: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ordinary_page: bool,
+}
+
+impl Record {
+    fn valid(&self, kind: InstallKind) -> bool {
+        kind.valid_key(&self.key)
+            && (!self.ordinary_page || matches!(kind, InstallKind::Page))
+            && is_digest(&self.after)
+            && self.before.as_deref().is_none_or(is_digest)
+            && self.base.as_deref().is_none_or(is_digest)
+    }
+
+    fn covers(&self, known: Option<&str>) -> bool {
+        known.is_none() || self.base.as_deref() == known || self.before.as_deref() == known
+    }
+
+    fn matches(&self, digest: &str) -> bool {
+        self.after == digest || self.before.as_deref() == Some(digest)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InstallKind {
+    Asset,
+    Page,
+}
+
+impl InstallKind {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Asset => "initial-asset-installs-v1",
+            Self::Page => "initial-page-installs-v1",
+        }
+    }
+
+    fn valid_key(self, key: &str) -> bool {
+        match self {
+            Self::Asset => asset_path(key).is_some(),
+            Self::Page => key.split_once('/').is_some_and(|(doc, page)| {
+                store::safe_id(doc) && store::safe_id(page)
+            }),
+        }
+    }
+}
+
+fn asset_path(key: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = key.splitn(3, '/');
+    let (doc, page, file) = (parts.next()?, parts.next()?, parts.next()?);
+    (store::safe_id(doc) && store::safe_id(page) && store::valid_asset_filename(file))
+        .then_some((doc, page, file))
+}
+
+struct Pending {
+    record: Record,
+    settled: bool,
+}
+
+pub(super) struct Intents {
+    kind: InstallKind,
+    directory: PathBuf,
+    directory_certified: bool,
+    scope: String,
+    pending: HashMap<String, Pending>,
+}
+
+impl Intents {
+    pub(super) fn open(state_path: &Path, scope: &str) -> io::Result<Self> {
+        Self::open_kind(state_path, scope, InstallKind::Asset)
+    }
+
+    pub(super) fn open_pages(state_path: &Path, scope: &str) -> io::Result<Self> {
+        Self::open_kind(state_path, scope, InstallKind::Page)
+    }
+
+    fn open_kind(state_path: &Path, scope: &str, kind: InstallKind) -> io::Result<Self> {
+        let root = state_path.with_file_name(kind.directory());
+        let directory = root.join(store::sha256_hex(scope.as_bytes()));
+        let mut intents = Self {
+            kind,
+            directory,
+            directory_certified: false,
+            scope: scope.to_owned(),
+            pending: HashMap::new(),
+        };
+        match fs::symlink_metadata(&root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("invalid initial asset intent root")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(intents),
+            Err(error) => return Err(error),
+        }
+        let entries = match fs::symlink_metadata(&intents.directory) {
+            Ok(meta) if meta.is_dir() => fs::read_dir(&intents.directory)?,
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "initial asset intent directory is not a directory",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(intents),
+            Err(error) => return Err(error),
+        };
+        for (index, entry) in entries.enumerate() {
+            if index >= MAX_INTENTS * 2 {
+                return Err(io::Error::other(
+                    "initial asset intent directory exceeds its entry limit",
+                ));
+            }
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let is_file = entry.file_type()?.is_file();
+            if is_file && name.starts_with(store::DURABLE_TEMP_PREFIX) {
+                fs::remove_file(path)?;
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if !is_digest(stem) {
+                continue;
+            }
+            if !is_file {
+                return Err(io::Error::other("invalid first-page asset proof file"));
+            }
+            let mut bytes = Vec::new();
+            File::open(&path)?
+                .take((MAX_RECORD_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            let record = (bytes.len() <= MAX_RECORD_BYTES)
+                .then(|| serde_json::from_slice::<Record>(&bytes).ok())
+                .flatten();
+            let record = record.filter(|record| {
+                record.scope == scope && record.valid(kind) && intents.intent_path(&record.key) == path
+            });
+            if let Some(record) = record {
+                intents.pending.insert(
+                    record.key.clone(),
+                    Pending {
+                        record,
+                        settled: false,
+                    },
+                );
+            } else {
+                return Err(io::Error::other("invalid first-page asset proof"));
+            }
+        }
+        Ok(intents)
+    }
+
+    fn intent_path(&self, key: &str) -> PathBuf {
+        self.directory
+            .join(format!("{}.json", store::sha256_hex(key.as_bytes())))
+    }
+
+    pub(super) fn recover(&mut self, store: &Store, digests: &mut HashMap<String, String>) {
+        for (key, pending) in &mut self.pending {
+            let record = &pending.record;
+            let known = digests.get(key).map(String::as_str);
+            if known == Some(&record.after) || !record.covers(known) {
+                // A durable state save already settled or superseded this proof.
+                pending.settled = true;
+                continue;
+            }
+            let Some((doc, page, file)) = asset_path(key) else {
+                continue;
+            };
+            let path = store.xochitl_dir.join(doc).join(page).join(file);
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => pending.settled = true,
+                Ok(meta) if meta.is_file() => {
+                    if let Some(digest) =
+                        read_live_asset(&path).map(|bytes| store::sha256_hex(&bytes))
+                    {
+                        if record.matches(&digest) && store.certify_initial_asset(doc, page, &path).is_ok() {
+                            digests.insert(key.clone(), digest);
+                            pending.settled = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn proves(&self, key: &str, digest: &str, known: Option<&str>) -> bool {
+        self.pending.get(key).is_some_and(|pending| {
+            let record = &pending.record;
+            let already_known = matches!(self.kind, InstallKind::Page) && known == Some(&record.after);
+            !pending.settled && (already_known || record.covers(known)) && record.matches(digest)
+        })
+    }
+
+    pub(super) fn is_pending(&self, key: &str) -> bool {
+        self.pending.get(key).is_some_and(|pending| !pending.settled)
+    }
+
+    pub(super) fn is_ordinary_page(&self, key: &str) -> bool {
+        self.pending.get(key).is_some_and(|pending| pending.record.ordinary_page)
+    }
+
+    pub(super) fn recover_pages(&mut self, store: &Store, pushed: &HashMap<String, String>) {
+        for (key, pending) in &mut self.pending {
+            let Some((doc, page)) = key.split_once('/') else { continue };
+            let known = pushed.get(key).map(String::as_str);
+            // The ordinary index can match an earlier copy at the same
+            // path, even when the most recent rename failed to sync.
+            if (known != Some(&pending.record.after) && !pending.record.covers(known))
+                || store.page_path(doc, page).try_exists().is_ok_and(|present| !present)
+            {
+                pending.settled = true;
+            }
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        key: &str,
+        base: Option<&str>,
+        before: Option<&str>,
+        after: &str,
+        ordinary_page: bool,
+    ) -> io::Result<()> {
+        let previous = self.pending.get(key);
+        if previous.is_none() && self.pending.len() >= MAX_INTENTS {
+            return Err(io::Error::other("initial asset intent limit reached"));
+        }
+        let base = previous.map_or_else(
+            || base.map(str::to_owned),
+            |previous| previous.record.base.clone(),
+        );
+        let record = Record {
+            scope: self.scope.clone(),
+            key: key.to_owned(),
+            base,
+            before: before.map(str::to_owned),
+            after: after.to_owned(),
+            ordinary_page,
+        };
+        let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        if !record.valid(self.kind) || bytes.len() > MAX_RECORD_BYTES {
+            return Err(io::Error::other("invalid initial asset intent"));
+        }
+        if !self.directory_certified {
+            let root = self.directory.parent().unwrap();
+            create_intent_directory(root)?;
+            create_intent_directory(&self.directory)?;
+            self.directory_certified = true;
+        }
+        if let Err(error) = store::atomic_write_durable(&self.intent_path(key), &bytes) {
+            if previous.is_none() {
+                // Rename or its directory sync may have failed after a file
+                // was created. Count this slot until housekeeping removes it.
+                self.pending.insert(
+                    key.to_owned(),
+                    Pending {
+                        record,
+                        settled: true,
+                    },
+                );
+            }
+            return Err(error);
+        }
+        self.pending.insert(
+            key.to_owned(),
+            Pending {
+                record,
+                settled: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn settle(&mut self, key: &str) {
+        if let Some(pending) = self.pending.get_mut(key) {
+            pending.settled = true;
+        }
+    }
+
+    pub(super) fn needs_retirement(&self) -> bool {
+        self.pending.values().any(|pending| pending.settled)
+    }
+
+    pub(super) fn retire_saved(&mut self) {
+        let directory = &self.directory;
+        self.pending.retain(|key, pending| {
+            if !pending.settled {
+                return true;
+            }
+            let name = format!("{}.json", store::sha256_hex(key.as_bytes()));
+            fs::remove_file(directory.join(name))
+                .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+        });
+    }
+}
+
+fn create_intent_directory(directory: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists
+            && fs::symlink_metadata(directory)?.is_dir() => {}
+        Err(error) => return Err(error),
+    }
+    store::sync_directory(directory.parent().unwrap_or(Path::new(".")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::{save, CloudState};
+
+    const KEY: &str = "document/page/photo.png";
+
+    fn asset_store(dir: &Path) -> Store {
+        Store::new(dir.join("xochitl"))
+    }
+
+    #[test]
+    fn crash_recovery_respects_scope_exact_bytes_and_newer_durable_state() {
+        let previous = store::sha256_hex(b"previous verified bytes");
+        let next = store::sha256_hex(b"new verified bytes");
+        let later = store::sha256_hex(b"later durable bytes");
+        for (local, known, scope, wanted) in [
+            (
+                b"previous verified bytes".as_slice(),
+                None,
+                "same",
+                Some(&previous),
+            ),
+            (b"new verified bytes".as_slice(), None, "same", Some(&next)),
+            (b"independent edit".as_slice(), None, "same", None),
+            (b"new verified bytes".as_slice(), None, "different", None),
+            (
+                b"new verified bytes".as_slice(),
+                Some(&later),
+                "same",
+                Some(&later),
+            ),
+            (
+                b"previous verified bytes".as_slice(),
+                Some(&next),
+                "same",
+                Some(&next),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("cloud-state.json");
+            let assets = asset_store(dir.path());
+            let mut journal = Intents::open(&state, "same").unwrap();
+            journal
+                .record(KEY, Some(&previous), Some(&previous), &next, false)
+                .unwrap();
+            let path = journal.intent_path(KEY);
+            assets
+                .write_asset("document", "page", "photo.png", local)
+                .unwrap();
+            drop(journal);
+
+            let mut journal = Intents::open(&state, scope).unwrap();
+            let mut digests = HashMap::new();
+            if let Some(known) = known {
+                digests.insert(KEY.to_owned(), known.clone());
+            }
+            journal.recover(&assets, &mut digests);
+            assert_eq!(digests.get(KEY), wanted);
+            assert_eq!(fs::read(assets.xochitl_dir.join(KEY)).unwrap(), local);
+            if scope != "same" {
+                assert!(
+                    path.exists(),
+                    "a different pairing must retain the original proof"
+                );
+                let mut original = Intents::open(&state, "same").unwrap();
+                original.recover(&assets, &mut digests);
+                assert_eq!(digests.get(KEY), Some(&next));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_state_save_keeps_the_only_replacement_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud-state.json");
+        let after = store::sha256_hex(b"new image");
+        let mut intents = Intents::open(&path, "scope").unwrap();
+        intents.record(KEY, None, None, &after, false).unwrap();
+        let proof = intents.intent_path(KEY);
+        intents.settle(KEY);
+        let mut state = CloudState {
+            asset_digests: HashMap::from([(KEY.to_owned(), after.clone())]),
+            asset_install_intents: Some(intents),
+            ..CloudState::default()
+        };
+        fs::create_dir(&path).unwrap();
+        assert!(!save(&path, &mut state));
+        assert!(proof.is_file());
+        fs::remove_dir(&path).unwrap();
+        assert!(save(&path, &mut state));
+        assert!(!proof.exists());
+        let written: CloudState = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(written.asset_digests[KEY], after);
+    }
+
+    #[test]
+    fn an_intent_directory_at_capacity_preserves_existing_proofs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("cloud-state.json");
+        let digest = store::sha256_hex(b"new image");
+        let mut intents = Intents::open(&state, "scope").unwrap();
+        // Scope matches but none of these receipts has a settled state save.
+        for index in 0..MAX_INTENTS {
+            let key = format!("document/page/{index}.png");
+            intents.pending.insert(
+                key.clone(),
+                Pending {
+                    record: Record {
+                        scope: "scope".into(),
+                        key,
+                        base: None,
+                        before: None,
+                        after: digest.clone(),
+                        ordinary_page: false,
+                    },
+                    settled: false,
+                },
+            );
+        }
+        assert!(intents.record(KEY, None, None, &digest, false).is_err());
+        assert_eq!(intents.pending.len(), MAX_INTENTS);
+        assert!(!intents.directory.exists());
+    }
+}

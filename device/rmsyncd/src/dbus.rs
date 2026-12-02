@@ -330,14 +330,16 @@ async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
 
 /// Trigger a document reload (called by the cloud loop after it writes
 /// pulled pages / metadata so an open doc repaints).
-pub async fn trigger_reload(bus: &Bus, doc_id: &str, changed_paths: &[String]) {
+pub async fn trigger_reload(bus: &Bus, doc_id: &str, changed_paths: &[String]) -> bool {
     let result = match bus.profile {
         Profile::Legacy => emit_full_sync_sequence(bus.connection(), doc_id, changed_paths).await,
         Profile::Current => current::emit_reload(bus.connection(), doc_id, changed_paths).await,
     };
     if let Err(e) = result {
         eprintln!("dbus x reload emit error: {e}");
+        return false;
     }
+    true
 }
 
 /// Reload sequence used by older editor versions.

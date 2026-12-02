@@ -35,7 +35,8 @@ export interface KeyValueStorage {
     /** Atomically retire a confirmed request and save its authoritative checkpoint. */
     commitSave?(commit: SaveCommit): Promise<SaveResult>
     setStrict?(key: string, value: Uint8Array): Promise<void>
-    setPairStrict?(first: StorageEntry, second: StorageEntry): Promise<void>
+    /** Strictly commit a new record together with its companion update or deletion. */
+    setPairStrict?(first: StorageEntry, second: readonly [string, Uint8Array | null], mayWrite?: () => boolean): Promise<void>
     delete(key: string, ...others: string[]): Promise<void>
     /** Delete a cache pair only after inspecting it and its pending keys atomically. */
     discardReplica?(pagePrefix: string, mayDiscard: (pair: StoragePair) => boolean): Promise<boolean>
@@ -53,6 +54,9 @@ export class MemoryStorage implements KeyValueStorage {
     }
     async set(key: string, value: Uint8Array): Promise<void> {
         this.map.set(key, value.slice())
+    }
+    setStrict(key: string, value: Uint8Array): Promise<void> {
+        return this.set(key, value)
     }
     async getPair(first: string, second: string): Promise<StoragePair> {
         return [this.map.get(first)?.slice() ?? null, this.map.get(second)?.slice() ?? null]
@@ -136,7 +140,7 @@ export class IdbStorage implements KeyValueStorage {
             const transaction = strict ? db.transaction(STORE, mode, { durability: 'strict' }) : db.transaction(STORE, mode)
             if (strict && transaction.durability !== 'strict') {
                 transaction.abort()
-                reject(new Error('This browser cannot confirm strict local image storage'))
+                reject(new Error('This browser cannot confirm strict local storage'))
                 return
             }
             transaction.onabort = () => reject(transaction.error ?? new DOMException('Storage transaction aborted', 'AbortError'))
@@ -240,10 +244,12 @@ export class IdbStorage implements KeyValueStorage {
             return () => {}
         }, true)
     }
-    async setPairStrict(first: StorageEntry, second: StorageEntry): Promise<void> {
+    async setPairStrict(first: StorageEntry, second: readonly [string, Uint8Array | null], mayWrite?: () => boolean): Promise<void> {
         await this.transaction('readwrite', store => {
+            if (mayWrite && !mayWrite()) return () => {}
             store.put(first[1], first[0])
-            store.put(second[1], second[0])
+            if (second[1] === null) store.delete(second[0])
+            else store.put(second[1], second[0])
             return () => {}
         }, true)
     }

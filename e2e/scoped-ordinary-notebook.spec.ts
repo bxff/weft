@@ -1,0 +1,474 @@
+import { expect, test, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
+import { startTestRelay } from './test-relay'
+
+test.skip(process.env.PUBLIC_CLERK_SCOPED_NOTEBOOKS !== '1' || process.env.PUBLIC_GUARDED_SAVES === '1',
+    'Requires the Clerk scoped notebook build with ordinary saves')
+
+const provider = 'pk_test_scoped_notebook'
+const issuer = 'https://scoped-notebook.example.invalid'
+const original = 'scoped-notebook-original'
+const replacement = 'scoped-notebook-replacement'
+const nativeText = (page: Page) => page.locator('.tl-shape[data-shape-type="device-text"]')
+
+async function mockClerk(page: Page, relay: string, initialOwner: string | null) {
+    await page.addInitScript(({ relay, provider, issuer, initialOwner }) => {
+        const w = window as any
+        localStorage.setItem('weft-server-url', relay)
+        localStorage.setItem('weft-clerk-pk', provider)
+        let owner = localStorage.getItem('scoped-notebook-fixture-owner') ?? initialOwner
+        let release!: () => void
+        const tokenReady = new Promise<void>(resolve => { release = resolve })
+        w.releaseNotebookToken = release
+        const listeners = new Set<() => void>()
+        w.selectNotebookOwner = (next: string, nextProvider = provider) => {
+            owner = next
+            localStorage.setItem('scoped-notebook-fixture-owner', next)
+            localStorage.setItem('weft-clerk-pk', nextProvider)
+            localStorage.setItem(`weft-clerk-active/${encodeURIComponent(relay)}/${encodeURIComponent(nextProvider)}`,
+                JSON.stringify(['clerk', issuer, next]))
+            if (nextProvider !== provider) {
+                window.dispatchEvent(new StorageEvent('storage', { key: 'weft-clerk-pk', newValue: nextProvider }))
+            }
+            listeners.forEach(listener => listener())
+        }
+        w.__WEFT_CLERK_MOCK__ = {
+            get user() { return owner ? { id: owner } : null },
+            get session() {
+                if (!owner) return null
+                const sub = owner
+                return { id: 'session_' + sub, async getToken() {
+                    w.notebookTokenRequested = true
+                    if (location.search !== '?reopen') await tokenReady
+                    w.notebookTokenReturned = true
+                    const claims = { iss: issuer, sub, exp: Date.now() / 1000 + 3600 }
+                    return 'fixture.' + btoa(JSON.stringify(claims)) + '.signature'
+                } }
+            },
+            openSignIn() {},
+            addListener(listener: () => void) {
+                listeners.add(listener)
+                return () => listeners.delete(listener)
+            },
+        }
+    }, { relay, provider, issuer, initialOwner })
+}
+
+async function legacyDraft(page: Page, key: string, value?: string) {
+    return page.evaluate(({ key, value }) => new Promise<string | null>((resolve, reject) => {
+        const open = indexedDB.open('weft', 1)
+        open.onupgradeneeded = () => open.result.createObjectStore('pages')
+        open.onerror = () => reject(open.error)
+        open.onsuccess = () => {
+            const db = open.result
+            const tx = db.transaction('pages', value === undefined ? 'readonly' : 'readwrite')
+            const store = tx.objectStore('pages')
+            const result = value === undefined ? store.get(key) : store.put(new TextEncoder().encode(value), key)
+            tx.onabort = () => { db.close(); reject(tx.error) }
+            tx.oncomplete = () => {
+                db.close()
+                resolve(value === undefined && result.result ? new TextDecoder().decode(result.result) : null)
+            }
+        }
+    }), { key, value })
+}
+
+test('an ordinary Clerk notebook keeps its journal and requests in the selected account', async ({ page, context, baseURL }) => {
+    const relay = await startTestRelay({}, { sourceRoot: process.env.WEFT_SCOPED_NOTEBOOK_OLD_RELAY })
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const path = `/app/${doc}/${sheet}`
+    const endpoint = `/api/documents/${doc}/pages/${sheet}`
+    const legacyKey = `page/${doc}/${sheet}/pending/${crypto.randomUUID()}`
+    const legacy = JSON.stringify([{ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'Old unassigned draft' }] }])
+    const writes: string[][] = []
+    await context.route(relay.origin + '/api/**', route => {
+        const request = route.request()
+        const headers = request.headers()
+        if (!headers.authorization?.startsWith('Bearer fixture.')) return route.continue()
+        const { sub } = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64url').toString())
+        const pathname = new URL(request.url()).pathname
+        if (pathname.startsWith(endpoint) && request.method() !== 'GET') {
+            writes.push([sub, request.method(), pathname.slice(endpoint.length)])
+        }
+        return route.continue({ headers: { ...headers, authorization: 'Bearer dev:' + sub } })
+    })
+    await mockClerk(page, relay.origin, original)
+    const select = (owner: string) => page.evaluate(owner => (window as any).selectNotebookOwner(owner), owner)
+    try {
+        await page.goto('/api/health')
+        await legacyDraft(page, legacyKey, legacy)
+        await page.goto(path)
+        await page.waitForFunction(() => (window as any).notebookTokenRequested)
+        await expect(page.getByRole('status').filter({ hasText: 'Checking notebook account' })).toBeVisible()
+        await expect(page.locator('.tl-canvas')).toHaveCount(0)
+        await page.evaluate(() => (window as any).releaseNotebookToken())
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await expect(nativeText(page)).toHaveCount(0)
+
+        const sent = page.waitForResponse(response => response.url() === relay.origin + endpoint + '/snapshot' &&
+            response.request().method() === 'PUT')
+        await page.evaluate(async () => {
+            const w = window as any
+            w.originalNotebookTransport = w.__weftController.opts.transport
+            await w.__weftController.editRootText({ create: {}, inserts: [{ afterKey: null, text: 'Scoped ordinary edit' }] })
+        })
+        expect((await sent).ok()).toBe(true)
+        await expect(nativeText(page)).toHaveText('Scoped ordinary edit')
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        expect(writes).toEqual([[original, 'PUT', '/snapshot']])
+        expect(await legacyDraft(page, legacyKey)).toBe(legacy)
+
+        await select(replacement)
+        await expect(page.getByRole('button', { name: 'Reload to reopen' })).toBeVisible()
+        await expect(nativeText(page)).toBeHidden()
+        await select(original)
+        expect(await page.evaluate(({ doc, sheet }) => (window as any).originalNotebookTransport.getSnapshot(doc, sheet)
+            .then(() => 'sent', () => 'revoked'), { doc, sheet })).toBe('revoked')
+        await select(replacement)
+        await page.goto(path + '?reopen')
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await expect(nativeText(page)).toHaveCount(0)
+        expect(await legacyDraft(page, legacyKey)).toBe(legacy)
+        expect(writes).toEqual([[original, 'PUT', '/snapshot']])
+
+        await page.evaluate(relay => {
+            localStorage.setItem('weft-server-url', relay)
+            window.dispatchEvent(new Event('weft-relay-changed'))
+        }, baseURL!)
+        await expect(page.getByRole('button', { name: 'Reload to reopen' })).toBeVisible()
+    } finally {
+        await relay.stopAndWait()
+    }
+})
+
+test('a verified scoped layer save reuses its exact receipt after a lost response', async ({ page, context }) => {
+    test.skip(process.env.PUBLIC_SCOPED_EXACT_SAVES !== '1', 'Requires the scoped exact-save build')
+    const relay = await startTestRelay({ WEFT_ENABLE_GUARDED_SAVES: '1', WEFT_GUARDED_SAVES_ACCOUNT: original })
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const path = `/app/${doc}/${sheet}`
+    const endpoint = `/api/documents/${doc}/pages/${sheet}`
+    const legacyKey = `page/${doc}/${sheet}/pending/${crypto.randomUUID()}`
+    const legacy = JSON.stringify([{ type: 'create-layer', label: 'Old unassigned layer' }])
+    const reads: string[] = []
+    const writes: string[] = []
+    const attempts: Array<{ id: string | undefined, authority: string | undefined, body: string | undefined }> = []
+    let committed = false
+    let firstSnapshot: number | undefined
+    let replay: number | undefined
+    try {
+        await context.route(relay.origin + '/api/**', async route => {
+            const request = route.request()
+            const headers = request.headers()
+            if (!headers.authorization?.startsWith('Bearer fixture.')) return route.continue()
+            const { sub } = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64url').toString())
+            const pathname = new URL(request.url()).pathname
+            const authorized = { ...headers, authorization: 'Bearer dev:' + sub }
+            if (pathname === '/api/ws-ticket') return route.abort()
+            if (!pathname.startsWith(endpoint + '/')) return route.continue({ headers: authorized })
+            const resource = pathname.slice(endpoint.length)
+            if (request.method() === 'GET') {
+                reads.push(resource)
+                return route.continue({ headers: authorized })
+            }
+            writes.push(request.method() + ' ' + resource)
+            if (resource !== '/snapshot-batch') return route.continue({ headers: authorized })
+            attempts.push({
+                id: headers['x-snapshot-publication-id'],
+                authority: headers['x-weft-save-epoch'],
+                body: request.postDataBuffer()?.toString('base64'),
+            })
+            if (committed && new URL(request.frame().url()).search !== '?reopen') return route.abort()
+            const response = await route.fetch({ headers: authorized })
+            const { seq } = await response.json() as { seq?: number }
+            if (!committed) {
+                committed = response.ok()
+                firstSnapshot = seq
+                return route.abort()
+            }
+            replay = seq
+            return route.fulfill({ response })
+        })
+        await mockClerk(page, relay.origin, original)
+        await page.goto('/api/health')
+        await legacyDraft(page, legacyKey, legacy)
+        await page.goto(path)
+        await page.waitForFunction(() => (window as any).notebookTokenRequested)
+        await page.evaluate(() => (window as any).releaseNotebookToken())
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await page.waitForFunction(() => (window as any).__weftController?.session.canStageExactLayer)
+        expect(reads).toEqual(['/snapshot', '/ops'])
+
+        await page.evaluate(() => (window as any).__weftController.createLayer('Exact layer'))
+        await expect.poll(() => committed).toBe(true)
+        expect(firstSnapshot).toBeGreaterThan(0)
+        expect(attempts[0]?.id).toBeTruthy()
+        expect(attempts[0]?.authority).toBeTruthy()
+        expect(attempts[0]?.body).toBeTruthy()
+
+        await page.goto(path + '?reopen')
+        await expect.poll(() => replay).toBe(firstSnapshot)
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        expect(attempts.length).toBeGreaterThanOrEqual(2)
+        expect(attempts).toEqual(Array(attempts.length).fill(attempts[0]))
+        expect(writes).toEqual(Array(attempts.length).fill('POST /snapshot-batch'))
+        expect(await page.evaluate(() => (window as any).__weftController.listLayers()
+            .filter((layer: { label: string }) => layer.label === 'Exact layer').length)).toBe(1)
+        expect(await legacyDraft(page, legacyKey)).toBe(legacy)
+    } finally {
+        await relay.stopAndWait()
+    }
+})
+
+for (const change of ['owner', 'provider'] as const) {
+    test(`changing the Clerk ${change} before the initial token returns fences the notebook`, async ({ page, baseURL }) => {
+        const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+        const requests: string[] = []
+        page.on('request', request => {
+            const path = new URL(request.url()).pathname
+            if (path.startsWith(`/api/documents/${doc}/`)) requests.push(path)
+        })
+        await mockClerk(page, baseURL!, original)
+        await page.goto(`/app/${doc}/${sheet}`)
+        await page.waitForFunction(() => (window as any).notebookTokenRequested)
+        await page.evaluate(({ change, original, replacement, provider }) => {
+            const w = window as any
+            if (change === 'owner') w.selectNotebookOwner(replacement)
+            else w.selectNotebookOwner(original, provider + '_replacement')
+            w.releaseNotebookToken()
+        }, { change, original, replacement, provider })
+        await page.waitForFunction(() => (window as any).notebookTokenReturned)
+        await expect(page.getByRole('button', { name: 'Reload to reopen' })).toBeVisible()
+        await expect(page.locator('.tl-canvas')).toHaveCount(0)
+        expect(requests).toEqual([])
+    })
+}
+
+test('a cold notebook opens when its first Clerk account is confirmed later', async ({ page, baseURL }) => {
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const name = 'Confirmed notebook'
+    const metadataReady = Promise.withResolvers<void>()
+    const socketReady = Promise.withResolvers<void>()
+    let metadataReads = 0
+    await page.route(`${baseURL}/api/**`, async route => {
+        const headers = route.request().headers()
+        if (!headers.authorization?.startsWith('Bearer fixture.')) return route.continue()
+        const { sub } = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64url').toString())
+        const path = new URL(route.request().url()).pathname
+        if (path === '/api/ws-ticket') {
+            // Opening the socket checks for events missed while it was connecting.
+            await socketReady.promise
+        }
+        if (path === '/api/documents') {
+            metadataReads++
+            await metadataReady.promise
+            return route.fulfill({ json: { documents: [{ id: doc, name, parent: '', type: 'notebook',
+                lastModified: 1, pages: [{ id: sheet, template: 'P Lines small' }] }] } })
+        }
+        return route.continue({ headers: { ...headers, authorization: 'Bearer dev:' + sub } })
+    })
+    await mockClerk(page, baseURL!, null)
+    try {
+        await page.goto(`/app/${doc}/${sheet}`)
+        await expect(page.getByText('Sign in to open this notebook.')).toBeVisible()
+        await expect(page.locator('.tl-canvas')).toHaveCount(0)
+        expect(metadataReads).toBe(0)
+        await page.evaluate(owner => {
+            const w = window as any
+            w.selectNotebookOwner(owner)
+            w.releaseNotebookToken()
+        }, replacement)
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await expect(page.getByText('Sign in to open this notebook.')).toHaveCount(0)
+        expect(await page.evaluate(() => (window as any).__weftController.opts.replica.account.owner)).toBe('clerk:' + replacement)
+        metadataReady.resolve()
+        await expect(page.getByText(name, { exact: true })).toBeVisible()
+        await page.waitForFunction(() => (window as any).__weftController?.pageMeta.template === 'P Lines small')
+        expect(metadataReads).toBe(1)
+    } finally {
+        metadataReady.resolve()
+        socketReady.resolve()
+    }
+})
+
+test('an interrupted ordinary snapshot remains downloadable after a rewind and reopen', async ({ page, context, request }) => {
+    const relay = await startTestRelay()
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const path = `/app/${doc}/${sheet}`
+    const api = `${relay.origin}/api/documents/${doc}/pages/${sheet}`
+    let writes = 0
+    const remap = (headers: Record<string, string>) => {
+        if (!headers.authorization?.startsWith('Bearer fixture.')) return headers
+        const { sub } = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64url').toString())
+        return { ...headers, authorization: `Bearer dev:${sub}` }
+    }
+    await context.route(relay.origin + '/api/**', route =>
+        route.continue({ headers: remap(route.request().headers()) }))
+    await mockClerk(page, relay.origin, original)
+    try {
+        await page.goto(path)
+        await page.waitForFunction(() => (window as any).notebookTokenRequested)
+        await page.evaluate(() => (window as any).releaseNotebookToken())
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+
+        const first = page.waitForResponse(response => response.url() === api + '/snapshot' && response.request().method() === 'PUT')
+        await page.evaluate(() => (window as any).__weftController.editRootText({
+            create: {}, inserts: [{ afterKey: null, text: 'Original checkpoint' }],
+        }))
+        const accepted = await first
+        expect(accepted.ok()).toBe(true)
+        const { seq } = await accepted.json()
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        const recovery = page.getByRole('button', { name: 'Download snapshot draft' })
+        await page.getByTestId('sync-status').click()
+        await expect(page.getByTestId('sync-panel')).toBeVisible()
+        await expect(recovery).toHaveCount(0)
+        await page.getByTestId('sync-status').click()
+
+        const lostReply = Promise.withResolvers<Buffer>()
+        await page.route(api + '/snapshot', async route => {
+            if (route.request().method() !== 'PUT') return route.fallback()
+            writes++
+            const payload = route.request().postDataBuffer()!
+            const response = await route.fetch({ headers: remap(route.request().headers()) })
+            expect(response.ok()).toBe(true)
+            await response.dispose()
+            await route.abort('connectionreset')
+            lostReply.resolve(payload)
+        })
+        await page.evaluate(() => (window as any).__weftController.session.apply([
+            { type: 'create-layer', label: 'Layer from interrupted save' },
+        ]))
+        const saved = await lostReply.promise
+        const rewind = await request.post(api + '/revert', {
+            headers: { authorization: `Bearer dev:${original}` },
+            data: { toSnapshot: seq },
+        })
+        expect(rewind.ok()).toBe(true)
+
+        await page.goto(path + '?reopen')
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await expect(page.getByText('Snapshot draft saved locally', { exact: true })).toBeVisible()
+        await page.getByTestId('sync-status').click()
+        await expect(recovery).toBeVisible()
+        const downloaded = page.waitForEvent('download')
+        await recovery.click()
+        const file = await downloaded
+        expect(await readFile((await file.path())!)).toEqual(saved)
+        expect(await page.evaluate(() => (window as any).__weftController.session.document.layers()
+            .map((layer: { label: string }) => layer.label))).not.toContain('Layer from interrupted save')
+        expect(writes).toBe(1)
+
+        const id = file.suggestedFilename().slice(sheet.length + 1, -'.weft-snapshot'.length)
+        await page.evaluate(id => {
+            const w = window as any
+            const controller = w.__weftController
+            const storage = controller.session.storage
+            const get = storage.get.bind(storage)
+            storage.get = async (key: string) => {
+                const bytes = await get(key)
+                if (!key.endsWith('/' + id)) return bytes
+                storage.get = get
+                await new Promise<void>(resolve => { w.finishSnapshotDraftRead = resolve })
+                return bytes
+            }
+            w.snapshotDraftRead = controller.exportLocalSnapshotDraft(id)
+        }, id)
+        await page.waitForFunction(() => !!(window as any).finishSnapshotDraftRead)
+        await page.evaluate(owner => (window as any).selectNotebookOwner(owner), replacement)
+        expect(await page.evaluate(async () => {
+            const w = window as any
+            w.finishSnapshotDraftRead()
+            return await w.snapshotDraftRead === null
+        })).toBe(true)
+        await page.goto(path + '?reopen')
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await page.getByTestId('sync-status').click()
+        await expect(page.getByTestId('sync-panel')).toBeVisible()
+        await expect(recovery).toHaveCount(0)
+        expect(writes).toBe(1)
+    } finally {
+        await relay.stopAndWait()
+    }
+})
+
+test('the strict local snapshot transaction keeps the pending edit if retirement aborts', async ({ page, baseURL }) => {
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const snapshot = `/api/documents/${doc}/pages/${sheet}/snapshot`
+    let writes = 0
+    page.on('request', request => {
+        if (new URL(request.url()).pathname === snapshot && request.method() === 'PUT') writes++
+    })
+    await page.route(`${baseURL}/api/**`, route => {
+        const headers = route.request().headers()
+        if (headers.authorization?.startsWith('Bearer fixture.')) headers.authorization = `Bearer dev:${original}`
+        return route.continue({ headers })
+    })
+    await mockClerk(page, baseURL!, original)
+    await page.goto(`/app/${doc}/${sheet}`)
+    await page.waitForFunction(() => (window as any).notebookTokenRequested)
+    await page.evaluate(() => (window as any).releaseNotebookToken())
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    await page.evaluate(async () => {
+        const w = window as any
+        const session = w.__weftController.session
+        const key = session.pendingKey()
+        const { put, delete: remove } = IDBObjectStore.prototype
+        IDBObjectStore.prototype.put = function (value, id) {
+            if (typeof id === 'string' && id.startsWith('snapshot-draft-v1/')) w.snapshotDraftPut = true
+            return put.call(this, value, id)
+        }
+        IDBObjectStore.prototype.delete = function (id) {
+            if (id === key && this.transaction.durability === 'strict' && w.snapshotDraftPut) {
+                w.snapshotSealFailed = true
+                throw new Error('Fixture aborts retirement inside a strict transaction')
+            }
+            return remove.call(this, id)
+        }
+        w.resumeSnapshotSeal = () => {
+            IDBObjectStore.prototype.put = put
+            IDBObjectStore.prototype.delete = remove
+        }
+        await session.apply([{ type: 'create-layer', label: 'Keep pending until sealed' }])
+    })
+    await page.waitForFunction(() => (window as any).snapshotSealFailed)
+    expect(await page.evaluate(async () => {
+        const session = (window as any).__weftController.session
+        return { raw: !!await session.storage.get(session.pendingKey()), drafts: await session.localSnapshotDraftIds() }
+    })).toEqual({ raw: true, drafts: [] })
+    expect(writes).toBe(0)
+    await page.evaluate(async () => {
+        const w = window as any
+        w.resumeSnapshotSeal()
+        await w.__weftController.session.reconcile()
+    })
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    expect(writes).toBe(1)
+})
+
+for (const mode of ['development', 'self-host password']) {
+    test(`the Clerk notebook pilot leaves ${mode} sessions on the legacy journal`, async ({ page, baseURL, request }) => {
+        const password = 'scoped-notebook-fixture-password'
+        const host = mode === 'self-host password' ? await startTestRelay({ WEFT_PASSWORD: password }) : undefined
+        const relay = host?.origin ?? baseURL!
+        try {
+            let token: string | undefined
+            if (host) {
+                const login = await request.post(relay + '/api/login', { data: { password } })
+                expect(login.ok()).toBe(true)
+                token = (await login.json()).token
+                expect(token).toBeTruthy()
+            }
+            await page.addInitScript(({ relay, token }) => {
+                localStorage.setItem('weft-server-url', relay)
+                localStorage.setItem('weft-clerk-pk', '')
+                if (token) localStorage.setItem(`weft-selfhost-jwt/${encodeURIComponent(relay)}`, token)
+                else localStorage.setItem('weft-dev-user', 'scoped-notebook-dev-control')
+            }, { relay, token })
+            await page.goto(`/app/${crypto.randomUUID()}/${crypto.randomUUID()}`)
+            await expect(page.getByTestId('sync-status')).toHaveText('synced')
+            expect(await page.evaluate(async () => (await indexedDB.databases()).some(db => db.name?.startsWith('weft-guarded-v1/')))).toBe(false)
+        } finally {
+            await host?.stopAndWait()
+        }
+    })
+}

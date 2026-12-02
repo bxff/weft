@@ -5,7 +5,7 @@ import * as fs from 'node:fs'
 import * as files from 'node:fs/promises'
 import * as http from 'node:http'
 import { basename } from 'node:path'
-import { Writable } from 'node:stream'
+import { Readable, Writable } from 'node:stream'
 
 const directGet = http.get
 mock.module('node:http', () => ({
@@ -38,8 +38,18 @@ mock.module('node:fs/promises', () => ({
 }))
 
 const realCreateWriteStream = fs.createWriteStream
+const realCreateReadStream = fs.createReadStream
 mock.module('node:fs', () => ({
     ...fs,
+    createReadStream(path: string, options: Parameters<typeof fs.createReadStream>[1]) {
+        const stream = realCreateReadStream(path, options)
+        const replacement = process.env.WEFT_TEST_REPLACE_SAVED_ARCHIVE
+        if (!replacement || !path.endsWith('.rmdoc')) return stream
+        return Readable.from((async function* () {
+            yield* stream
+            await files.rename(replacement, path)
+        })())
+    },
     createWriteStream(path: string, options: Parameters<typeof fs.createWriteStream>[1]) {
         const id = process.env.WEFT_TEST_USB_DISK_FULL_FOR
         if (id && basename(path) === `.${id}.partial`) {

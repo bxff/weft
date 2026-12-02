@@ -453,8 +453,11 @@ test('a failed browser photo transaction is not presented as a saved draft and n
     } finally { await relay.stopAndWait() }
 })
 
-test('a cold Clerk editor pins photo saves to its first verified account', async ({ context, page }) => {
+for (const switchDuringBinding of [false, true]) test(switchDuringBinding
+    ? 'a cold Clerk editor fences a photo when its account changes during binding'
+    : 'a cold Clerk editor pins photo saves to its first verified account', async ({ context, page }) => {
     const relay = await startTestRelay({}, { staticDir: 'apps/web/build' })
+    const releaseOwnerPull = Promise.withResolvers<void>()
     try {
         const n = await notebook(context, relay.origin, false)
         await page.addInitScript(() => {
@@ -491,8 +494,13 @@ test('a cold Clerk editor pins photo saves to its first verified account', async
         })
         // Exercise the app's Clerk owner timing against the isolated fixture
         // relay. The standalone hosted fixture covers signed token verification.
-        await page.route(`${relay.origin}/api/**`, route => {
-            const headers = route.request().headers()
+        const snapshotPath = new URL(`${n.api}/snapshot`).pathname
+        let snapshotReads = 0
+        await page.route(`${relay.origin}/api/**`, async route => {
+            const request = route.request()
+            const headers = request.headers()
+            if (request.method() === 'GET' && new URL(request.url()).pathname === snapshotPath &&
+                ++snapshotReads > 1) await releaseOwnerPull.promise
             if (!headers.authorization?.startsWith('Bearer fixture.')) return route.continue()
             const claims = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64').toString())
             return route.continue({ headers: { ...headers, authorization: 'Bearer dev:' + claims.sub } })
@@ -509,7 +517,36 @@ test('a cold Clerk editor pins photo saves to its first verified account', async
             w.releasePhotoClerk()
         })
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        // The first read began before the editor had an owner. Hold its
+        // owner-scoped successor while the user starts the first photo save.
+        await page.waitForFunction(() => {
+            const w = window as any
+            return !!w.coldPhotoController?.imageOwner && !w.coldPhotoController.session.imagePlacementAuthority
+        })
+        await page.evaluate(() => {
+            const w = window as any
+            const controller = w.coldPhotoController
+            const track = controller.trackCommand
+            controller.trackCommand = (command: Promise<unknown>) => {
+                controller.trackCommand = track
+                w.firstPhotoCommand = command.then(() => {}, () => {})
+                return track.call(controller, command)
+            }
+        })
         await drop(page)
+        await page.waitForFunction(() => !!(window as any).firstPhotoCommand)
+        if (switchDuringBinding) {
+            await page.evaluate(() => (window as any).switchPhotoAccount())
+            await expect(page.getByText(/Notebook paused because the connection changed/)).toBeVisible()
+            releaseOwnerPull.resolve()
+            await page.evaluate(() => (window as any).firstPhotoCommand)
+            expect(await page.evaluate(async () => (await (window as any).coldPhotoController.session.storage
+                .keys('image-photo-v1/')).length)).toBe(0)
+            expect(writes).toEqual([])
+            expect(await n.read()).toEqual({ images: 0, lines: 0 })
+            return
+        }
+        releaseOwnerPull.resolve()
         await expect.poll(n.read).toEqual({ images: 1, lines: 0 })
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
 
@@ -546,7 +583,10 @@ test('a cold Clerk editor pins photo saves to its first verified account', async
         })
         expect(writes).toHaveLength(writeCount)
         expect(await n.read()).toEqual({ images: 1, lines: 0 })
-    } finally { await relay.stopAndWait() }
+    } finally {
+        releaseOwnerPull.resolve()
+        await relay.stopAndWait()
+    }
 })
 
 function startPhotoTestRelay(options: { db?: string; port?: string } = {}) {
@@ -691,6 +731,7 @@ for (const delayed of ['snapshot', 'tail'] as const) test(`an old cached placeme
 
 test('remote plaintext still uploads an image and explains how to enable interrupted recovery', async () => {
     const browser = await chromium.launch({
+        channel: process.env.WEFT_E2E_FULL_CHROMIUM === '1' ? 'chromium' : undefined,
         args: ['--host-resolver-rules=MAP weft-plain.test 127.0.0.1', '--no-proxy-server'],
     })
     const server = await startPhotoTestRelay()

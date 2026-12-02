@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { HttpTransport } from '../src/http-transport'
+import type { ObservedCheckpoint } from '../src/transport'
 
 const doc = 'doc'
 const page = 'page'
@@ -37,6 +38,26 @@ async function withReplies(
 
 const invalid = { error: { _tag: 'StoreCorrupt' } }
 const unexpectedStatus = { error: { _tag: 'DeviceUnreachable' } }
+
+test('an exact snapshot blocked by the operation tail is held until the same request is acknowledged', async () => {
+    const id = '90befa80-1bb0-494f-a5be-95fa6bb95ab4'
+    const relayEpoch = 'cba2cb04-5824-490c-8d76-f1d56e182782'
+    await withReplies('POST', 'snapshot-batch', [
+        Response.json({ error: 'unresolved-checkpoint-fold' }, { status: 422 }),
+        Response.json({ error: 'unrelated failure' }, { status: 422 }),
+        Response.json({ seq: 3, merged: false }, {
+            headers: { 'x-snapshot-publication-id': id, 'x-weft-snapshot-authority': relayEpoch },
+        }),
+    ], async (client, sent) => {
+        const write = () => client.publishBrowserSave(doc, page, {
+            id, relayEpoch, kind: 'snapshot', baseSeq: 2, count: 1, payload: 'AQID',
+        })
+        await expect(write()).rejects.toMatchObject({ error: { _tag: 'GuardedSaveHeld' } })
+        await expect(write()).rejects.toMatchObject(unexpectedStatus)
+        expect(await write()).toEqual({ kind: 'snapshot', seq: 3, authority: relayEpoch })
+        expect(sent.map(headers => headers.get('x-snapshot-publication-id'))).toEqual([id, id, id])
+    })
+})
 
 test('page reads require a revision and distinguish a missing page from a failed read', async () => {
     await withReplies('GET', 'rm', [
@@ -140,6 +161,31 @@ test('snapshot writes acknowledge only a positive safe sequence and optional mer
     })
 })
 
+test('snapshot observations distinguish actual bodies, 304 frontier proof, and empty history', async () => {
+    const headers = { 'x-snapshot-seq': '4', 'x-snapshot-op-seq': '3', 'x-weft-guarded-save': '1' }
+    await withReplies('GET', 'snapshot', [
+        new Response(bytes, { headers }),
+        new Response(null, { status: 304, headers }),
+        new Response(null, { status: 304, headers: { 'x-snapshot-seq': '4' } }),
+        new Response(null, { status: 204 }),
+        new Response(null, { status: 204, headers }),
+    ], async client => {
+        const observed: (ObservedCheckpoint | undefined)[] = []
+        const observe = (_stamp?: string, _scope?: string, _admitted?: boolean, checkpoint?: ObservedCheckpoint) => {
+            observed.push(checkpoint)
+        }
+        await client.getSnapshot(doc, page, undefined, observe)
+        for (let i = 0; i < 4; i++) expect(await client.getSnapshot(doc, page, 4, observe)).toBeNull()
+        expect(observed).toEqual([
+            { kind: 'snapshot', seq: 4, opSeq: 3 },
+            { kind: 'unchanged', seq: 4, opSeq: 3 },
+            undefined,
+            { kind: 'empty', seq: 0, opSeq: 0 },
+            undefined,
+        ])
+    })
+})
+
 test('snapshot authority belongs to each response across interleaved page reads', async () => {
     const oldRequest = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
@@ -198,6 +244,41 @@ test('an operation range crossing relay authorities provides no continuity recei
     })
 })
 
+test('a paginated operation read must contain the head pinned by the first response', async () => {
+    const authority = '01234567-89ab-cdef-0123-456789abcdef'
+    const response = (head: number, ...sequences: number[]) => Response.json({
+        head, snapshotSeq: 1, ops: sequences.map(seq => ({ seq, op: 'AA==', author: null, ts: 1 })),
+    }, { headers: { 'x-weft-snapshot-authority': authority } })
+    await withReplies('GET', 'ops', [
+        response(5, 2), response(8, 8),
+        response(5, 2), response(8, 5, 8),
+        response(5),
+    ], async (client) => {
+        const authorities: Array<string | undefined> = []
+        const read = (since: number) => client.opsSince(doc, page, since, 1,
+            stamp => authorities.push(stamp), authority)
+        await expect(read(0)).rejects.toMatchObject(invalid)
+        expect(authorities).toEqual([])
+        expect((await read(0)).map(op => op.seq)).toEqual([2, 5])
+        expect(await read(5)).toEqual([])
+        expect(authorities).toEqual([authority, authority])
+    })
+})
+
+test('a legacy operation response without a head can load but cannot prove a complete range', async () => {
+    await withReplies('GET', 'ops', [
+        Response.json({ snapshotSeq: 1, ops: [{ seq: 3, op: 'AA==', author: null, ts: 1 }] },
+            { headers: { 'x-weft-snapshot-authority': 'relay' } }),
+    ], async (client) => {
+        const authorities: [string | undefined, boolean | undefined][] = []
+        const records = await client.opsSince(doc, page, 0, 1, (stamp, _scope, legacy) => {
+            authorities.push([stamp, legacy])
+        })
+        expect(records.map(op => op.seq)).toEqual([3])
+        expect(authorities).toEqual([[undefined, false]])
+    })
+})
+
 test('image publications require a snapshot sequence and relay authority together', async () => {
     await withReplies('PUT', 'snapshot-once', [
         Response.json({ seq: 4 }),
@@ -222,13 +303,16 @@ test('native text aliases belong to the verified snapshot sequence and authority
     const authority = 'aaf4b381-4137-4e1e-bd81-a8ee74634d19'
     const other = 'ded85967-98de-4e87-9551-0cb0869df9de'
     const aliases = { [`${authority}@11`]: `${authority}@7` }
-    const headers = { 'x-weft-snapshot-authority': authority, 'x-weft-guarded-save': '1', connection: 'close' }
+    const paused = { 'x-weft-snapshot-authority': authority, connection: 'close' }
+    const headers = { ...paused, 'x-weft-guarded-save': '1' }
     await withReplies('GET', 'snapshot', [
         Response.json({ seq: 20, aliases }, { headers }),
         Response.json({ seq: 19, aliases }, { headers }),
         Response.json({ seq: 20, aliases: { [`${authority}@11`]: `${other}@7` } }, { headers }),
         Response.json({ seq: 20, aliases }, { headers: { ...headers, 'x-weft-snapshot-authority': other } }),
         new Response(bytes, { headers: { ...headers, 'content-type': 'application/octet-stream', 'x-snapshot-seq': '20' } }),
+        Response.json({ seq: 20, aliases }, { headers: paused }),
+        new Response(bytes, { headers: { ...paused, 'content-type': 'application/octet-stream', 'x-snapshot-seq': '20' } }),
     ], async (client) => {
         const read = () => client.guardedTextAliases(doc, page, 20, authority)
         expect(await read()).toEqual(aliases)
@@ -236,5 +320,7 @@ test('native text aliases belong to the verified snapshot sequence and authority
         await expect(read()).rejects.toMatchObject(invalid)
         await expect(read()).rejects.toMatchObject({ error: { _tag: 'GuardedSaveHeld' } })
         expect(await read()).toBeUndefined()
+        expect(await read()).toEqual(aliases)
+        await expect(read()).rejects.toMatchObject({ error: { _tag: 'GuardedSaveHeld' } })
     })
 })

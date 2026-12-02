@@ -15,6 +15,8 @@ import {
   NativeBranchConflict,
   saveReceiptBytes,
   SnapshotUnavailable,
+  type NativeBranchProof,
+  validAssetFilename,
   type SnapshotPublication,
   type StorageClass,
   type StoredFailureReport,
@@ -110,6 +112,8 @@ const envInt = (name: string, dflt: number): number => {
 
 export interface CloudServer {
   port: number;
+  /** In-process request dispatch for exercising the same HTTP routes in tests. */
+  fetch(request: Request): Response | Promise<Response>;
   /** Backing store, exposed so tests can drive compaction/retention against
    *  the same store the routes read. */
   store: CloudStore;
@@ -247,6 +251,7 @@ export function startCloud(
   const snapshotAuthority = opts.guardedSaveEpoch || crypto.randomUUID();
   const guardedSaves = opts.guardedSaveEpoch === undefined
     ? process.env.WEFT_ENABLE_GUARDED_SAVES === "1" : !!opts.guardedSaveEpoch;
+  const guardedSavesAccount = process.env.WEFT_GUARDED_SAVES_ACCOUNT;
   // One auth mode only: self-host (WEFT_PASSWORD) or hosted (CLERK_SECRET_KEY),
   // never both, else the self-host branch silently shadows Clerk.
   if (process.env.WEFT_PASSWORD && process.env.CLERK_SECRET_KEY) {
@@ -380,6 +385,7 @@ export function startCloud(
     });
 
   const refusedAuthority = () => json({ error: "relay save generation changed", reason: "save-epoch" }, 409);
+  const guardedSaveUnavailable = () => json({ error: "guarded saves unavailable" }, 404);
   const isAuthority = (id: string | null): id is string => !!id && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
   const CORS = {
@@ -673,8 +679,8 @@ export function startCloud(
           model: "cloud",
           authMode,
           accountExport,
-          accountDeletion: !!deletionConfig,
-          ...(guardedSaves ? { guardedSaveEpoch: snapshotAuthority } : {}),
+          accountDeletion: !!deletion?.ready,
+          ...(guardedSaves && guardedSavesAccount === undefined ? { guardedSaveEpoch: snapshotAuthority } : {}),
         }, 200, { "cache-control": "no-store" });
       }
 
@@ -854,9 +860,10 @@ export function startCloud(
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay|native-branch)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay|native-branch|native-branch-v2)$/.exec(path);
+      const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
-      if (pageMatch?.[3] === "native-branch" && !experimentalNativeBranch) {
+      if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
         return json({ error: "native-branch-disabled" }, 403);
       }
 
@@ -877,6 +884,8 @@ export function startCloud(
       }
       if (!auth) return json({ error: "unauthorized" }, 401);
       const user = auth.userId;
+      const admitGuardedSaves = guardedSaves && (guardedSavesAccount === undefined ||
+        (!!guardedSavesAccount && guardedSavesAccount === user));
       if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
         return json({ error: "account-closed" }, 410, deletionHeaders);
       }
@@ -920,6 +929,7 @@ export function startCloud(
         catch { return json({ error: "invalid confirmation" }, 400, deletionHeaders); }
         if (confirmation !== "DELETE") return json({ error: "confirmation-required" }, 400, deletionHeaders);
         if (!isRecentClerkSession(auth)) return json({ error: "recent-sign-in-required" }, 403, deletionHeaders);
+        if (!deletion.ready) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
         req.signal.throwIfAborted();
         if (!store.isAccountFenced(user)) {
           try {
@@ -1729,6 +1739,13 @@ export function startCloud(
           string,
           string,
         ];
+        const revision = url.searchParams.get("for-rm-revision");
+        if (revision && auth.via === "device") {
+          const headers = { "x-weft-initial-assets": "1", "cache-control": "private, no-store" };
+          const manifest = store.readInitialAssetManifest(user, doc, page, revision);
+          return manifest ? json(manifest, 200, headers)
+            : json({ reason: "initial-page-revision-changed" }, 412, headers);
+        }
         return json(store.assetCatalogue(user, doc, page));
       }
 
@@ -1747,26 +1764,19 @@ export function startCloud(
         if (!store.canPlaceBrowserImage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
         const digest = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
         if (digest !== req.headers.get("x-weft-publication-asset-sha256")) return json({ error: "Image bytes do not match" }, 409);
-        // Only the exact same asset may retry under a placement name. Check
-        // before admission: a retry cannot consume a second copy of quota.
-        const existing = store.getAsset(user, doc, page, file);
-        if (existing) {
-          const prior = new Bun.CryptoHasher("sha256").update(existing).digest("hex");
-          if (prior !== digest) return json({ error: "Image bytes do not match existing placement" }, 409);
-        } else {
-          const guard = storageGuard(user, body.bytes.length, doc);
-          if (guard) return guard;
-          store.putAsset(user, doc, page, file, body.bytes);
-          emit(user, { type: "page.asset.changed", doc, page, file });
-        }
-        return json({ ok: true }, 200, { etag: quoteEtag(digest) });
+        const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, null,
+          growth => storageGuard(user, growth, doc));
+        if (saved.kind === "blocked") return saved.response;
+        if (saved.kind === "stale") return json({ error: "Image bytes do not match existing placement" }, 409);
+        if (saved.changed) emit(user, { type: "page.asset.changed", doc, page, file });
+        return json({ ok: true }, 200, { etag: quoteEtag(saved.digest) });
       }
 
       const conditionalAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)\/replace$/.exec(path);
       if (conditionalAsset && req.method === "PUT") {
         const { doc, page } = pageParams(conditionalAsset);
         const file = conditionalAsset[3]!;
-        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+        if (!validAssetFilename(file)) {
           return json({ error: "bad asset filename" }, 400);
         }
         if (auth.via !== "device") return json({ error: "Device session required" }, 403);
@@ -1795,14 +1805,19 @@ export function startCloud(
       if (assetMatch?.[3]) {
         const { doc, page } = pageParams(assetMatch);
         const file = assetMatch[3];
-        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+        if (!validAssetFilename(file)) {
           return json({ error: "bad asset filename" }, 400);
         }
         if (req.method === "PUT") {
           const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
           if ("error" in body) return body.error;
-          { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
-          store.putAsset(user, doc, page, file, body.bytes);
+          const excluded = excludedUpload(user, doc);
+          if (excluded) return excluded;
+          // Legacy writers can replace their assets until a guarded writer claims the name.
+          const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, undefined,
+            growth => storageGuard(user, growth, doc));
+          if (saved.kind === "blocked") return saved.response;
+          if (saved.kind === "stale") return json({ error: "asset already exists", reason: "asset-exists" }, 409);
           emit(user, { type: "page.asset.changed", doc, page, file });
           return json({ ok: true });
         }
@@ -2015,7 +2030,6 @@ export function startCloud(
           const id = req.headers.get("x-op-batch-id");
           const guarded = endpoint === "ops-batch";
           const authority = guarded ? req.headers.get("x-weft-save-epoch") : null;
-          if (guarded && !guardedSaves) return json({ error: "guarded saves unavailable" }, 404);
           if (guarded && !isAuthority(authority)) return refusedAuthority();
           if (guarded && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id ?? "")) {
             return json({ error: "invalid op batch ID" }, 400);
@@ -2092,7 +2106,8 @@ export function startCloud(
                 // Roll back a lazy base seed if its append fails the quota check.
                 if (outcome instanceof Response) throw outcome;
                 return outcome;
-              }, validBase ? baseSeq : undefined, authority === snapshotAuthority);
+              }, validBase ? baseSeq : undefined, admitGuardedSaves && authority === snapshotAuthority);
+              if (!admitGuardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
               if (result.kind === "wrong-epoch") return refusedAuthority();
               if (result.kind === "stale") return json({
                 error: "snapshot base advanced", reason: "snapshot-base", currentSeq: result.currentSeq,
@@ -2198,10 +2213,8 @@ export function startCloud(
           const publicationId = req.headers.get("x-snapshot-publication-id");
           const base = req.headers.get("x-snapshot-base-seq");
           let publication: SnapshotPublication | null = null;
-          // Older relays reject POST without writing, rather than silently
-          // accepting a guarded request as an ordinary snapshot replacement.
+          // A pause blocks new admission but leaves exact receipts readable.
           if (req.method === "POST") {
-            if (!guardedSaves) return json({ error: "guarded saves unavailable" }, 404);
             const authority = req.headers.get("x-weft-save-epoch");
             if (!isAuthority(authority)) return refusedAuthority();
             const baseSeq = Number(base);
@@ -2214,7 +2227,8 @@ export function startCloud(
             ) {
               return json({ error: "invalid snapshot publication headers" }, 400);
             }
-            publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq, mayPublish: authority === snapshotAuthority };
+            publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq,
+              mayPublish: admitGuardedSaves && authority === snapshotAuthority };
           }
           if (isBatch && req.headers.get("content-type") !== SNAPSHOT_BATCH_CONTENT_TYPE) {
             return json({ error: "unsupported snapshot batch format" }, 415);
@@ -2244,6 +2258,7 @@ export function startCloud(
             "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
           } : {};
           if (result instanceof Response) return result;
+          if (publication && !admitGuardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
@@ -2268,7 +2283,7 @@ export function startCloud(
         }
         if (!isBatch && req.method === "GET") {
           const textAliasSeq = url.searchParams.get("guarded-text-aliases");
-          if (nativeTextConvergence && guardedSaves && textAliasSeq !== null) {
+          if (nativeTextConvergence && textAliasSeq !== null) {
             const seq = Number(textAliasSeq);
             if (!/^\d+$/.test(textAliasSeq) || !Number.isSafeInteger(seq) || seq <= 0) {
               return json({ error: "Invalid text checkpoint" }, 400);
@@ -2277,7 +2292,7 @@ export function startCloud(
             if (!aliases) return json({ error: "Text checkpoint is no longer retained" }, 404);
             return json({ seq, aliases }, 200, {
               "cache-control": "private, no-store", "x-weft-snapshot-authority": snapshotAuthority,
-              "x-weft-guarded-save": "1",
+              ...(admitGuardedSaves ? { "x-weft-guarded-save": "1" } : {}),
             });
           }
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
@@ -2289,7 +2304,7 @@ export function startCloud(
           // console error on every page open (owner-reported noise)
           const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding",
             "x-weft-snapshot-authority": snapshotAuthority,
-            ...(guardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
+            ...(admitGuardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
           if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes
@@ -2501,10 +2516,15 @@ export function startCloud(
       if (pageMatch?.[3]) {
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
-        const uploadBranch = kind === "native-branch";
+        const uploadBranch = kind === "native-branch" || scopedNative;
         if (kind === "rm" || uploadBranch) {
-          if (req.method === "GET" && !uploadBranch) {
-            if (req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
+          if (req.method === "GET" && (!uploadBranch || scopedNative)) {
+            if (scopedNative) {
+              if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
+              const excluded = excludedUpload(user, doc);
+              if (excluded) return excluded;
+            }
+            if (!scopedNative && req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
               const recovery = store.readRecoveryPage(user, doc, page,
                 req.headers.get("x-weft-native-sha256"), req.headers.get("if-none-match"));
               if (!recovery) return json({ error: "page not found" }, 404);
@@ -2534,12 +2554,16 @@ export function startCloud(
             }
             // op-mode page (#45): materialize .rm from the op log for
             // the codec-dumb daemon; legacy pages serve the blob.
+            const observation = scopedNative ? {
+              "x-weft-snapshot-authority": snapshotAuthority, "cache-control": "private, no-store",
+            } : {};
             if (store.isOpModePage(user, doc, page)) {
               const recon = store.reconstructDevicePage(user, doc, page);
               return new Response(recon.bytes as unknown as BodyInit, {
                 headers: {
                   "content-type": "application/octet-stream",
                   "x-rm-revision": recon.revision,
+                  ...observation,
                   ...CORS,
                 },
               });
@@ -2551,6 +2575,7 @@ export function startCloud(
               headers: {
                 "content-type": "application/octet-stream",
                 "x-rm-revision": stored.revision,
+                ...observation,
                 ...CORS,
               },
             });
@@ -2559,7 +2584,7 @@ export function startCloud(
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
             const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
-            let proof: { head: string; baseSha256: string; deviceDigest: string } | undefined;
+            let proof: NativeBranchProof | undefined;
             if (uploadBranch) {
               if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
               const head = /^"(ops:\d+\+\d+)"$/.exec(req.headers.get("if-match") ?? "")?.[1];
@@ -2569,6 +2594,11 @@ export function startCloud(
                 return json({ error: "Invalid native branch proof" }, 400);
               }
               proof = { head, baseSha256, deviceDigest: new Bun.CryptoHasher("sha256").update(branchToken).digest("hex") };
+              if (scopedNative) {
+                const expected = req.headers.get("x-weft-snapshot-authority");
+                if (!isAuthority(expected)) return json({ error: "Invalid native branch authority" }, 400);
+                proof.authority = { expected, current: snapshotAuthority };
+              }
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
@@ -2635,7 +2665,9 @@ export function startCloud(
               // lack (server-side union of concurrent web edits) — the
               // daemon pulls right back so the tablet converges now.
               if ("branchSha256" in result) {
-                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256 });
+                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256,
+                  ...(proof?.authority ? { authority: proof.authority.expected } : {}),
+                });
               }
               return json({ revision: result.revision, merged: result.merged });
             }
@@ -2711,6 +2743,7 @@ export function startCloud(
         return json({ error: "unresolved-checkpoint-fold" }, 422);
       }
       if (err instanceof NativeBranchConflict) {
+        if (err.reason === "native-authority-changed") return json({ error: err.reason }, 409);
         return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);
       }
       const textRefusal = rootTextRefusalReason(err);
@@ -2813,7 +2846,7 @@ export function startCloud(
     server.stop(true);
   };
   if (deletionConfig) deletion = startAccountDeletion(store, deletionConfig, opts.testAccountDeletionRetryMs);
-  return { port, store, stop };
+  return { port, store, stop, fetch: (request) => server.fetch(request) };
 }
 
 if (import.meta.main) {

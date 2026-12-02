@@ -12,6 +12,7 @@ export default defineConfig({
     timeout: 60_000,
     retries: 0,
     use: {
+        channel: process.env.WEFT_E2E_FULL_CHROMIUM === '1' ? 'chromium' : undefined,
         baseURL: 'http://localhost:9100',
         screenshot: 'only-on-failure',
         trace: 'retain-on-failure',

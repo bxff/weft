@@ -73,6 +73,19 @@ test('guarded saves are opt-in and an old authority can only confirm an exact re
         const current = await request(guarded(body.replace('Web editor', 'Recovered editor')), nextEpoch)
         expect(current.status).toBe(200)
         expect(await current.json()).toEqual({ firstSeq: 3, lastSeq: 4 })
+
+        cloud.restart('')
+        const paused = await request(guarded(), guardedSaveEpoch)
+        expect(paused.status).toBe(200)
+        expect(await paused.json()).toEqual({ firstSeq: 1, lastSeq: 2 })
+        const pausedAuthority = paused.headers.get('x-weft-snapshot-authority')!
+        expect(pausedAuthority).not.toBe(guardedSaveEpoch)
+        expect((await request(guarded() + ' ', guardedSaveEpoch)).status).toBe(404)
+        expect((await cloud.request('ops-batch', guarded(), id, ['other-user', DOC, PAGE], guardedSaveEpoch)).status).toBe(404)
+        expect((await cloud.request('ops-batch', guarded(), crypto.randomUUID(), KEY, pausedAuthority)).status).toBe(404)
+        expect(cloud.store.latestOpSeq(...KEY)).toBe(4)
+        expect((await cloud.request('ops', body)).status).toBe(200)
+        expect(cloud.store.latestOpSeq(...KEY)).toBe(6)
     } finally {
         cloud.close()
     }

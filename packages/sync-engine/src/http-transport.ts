@@ -416,7 +416,13 @@ export class HttpTransport implements Transport {
                     records.push({ seq: op.seq, op: b64ToBytes(op.op), author: op.author, ts: op.ts })
                 }
             }
-            if (head === undefined || last >= head) break
+            if (head === undefined) break
+            if (last >= head) {
+                // Sequence gaps can belong to other pages. The first
+                // response's head is one row we know belongs to this page.
+                if ((records.at(-1)?.seq ?? sinceSeq) !== head) throw invalidReply('GET ops')
+                break
+            }
             if (last === cursor) {
                 throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Operation tail did not reach the advertised head' })
             }
@@ -430,8 +436,9 @@ export class HttpTransport implements Transport {
                 throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: latest.seq })
             }
         }
-        observeAuthority?.(unstamped ? undefined : authority ?? undefined,
-            unstamped ? undefined : scope ?? undefined, !unstamped && completeHead && !sawAuthority)
+        const stampedRange = !unstamped && completeHead
+        observeAuthority?.(stampedRange ? authority ?? undefined : undefined,
+            stampedRange ? scope ?? undefined : undefined, stampedRange && !sawAuthority)
         return records
     }
 
@@ -449,10 +456,19 @@ export class HttpTransport implements Transport {
                 : {},
             this.base, undefined, observeAuthority ? (actual) => { scope = actual } : undefined,
         )
-        if (r.ok || r.status === 304) observeAuthority?.(
-            r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined,
-            r.headers.get('x-weft-guarded-save') === '1',
-        )
+        if (observeAuthority && (r.ok || r.status === 304)) {
+            const seq = r.headers.get('x-snapshot-seq')
+            const opSeq = r.headers.get('x-snapshot-op-seq')
+            const validHeader = (raw: string | null, min: number) => raw !== null && /^\d+$/.test(raw) &&
+                isSequence(Number(raw), min)
+            const checkpoint = r.status === 204 && (seq === null && opSeq === null || seq === '0' && opSeq === '0')
+                ? { kind: 'empty' as const, seq: 0, opSeq: 0 }
+                : (r.status === 200 || r.status === 304) && validHeader(seq, 1) && validHeader(opSeq, 0)
+                    ? { kind: r.status === 304 ? 'unchanged' as const : 'snapshot' as const, seq: Number(seq), opSeq: Number(opSeq) }
+                    : undefined
+            observeAuthority(r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined,
+                r.headers.get('x-weft-guarded-save') === '1', checkpoint)
+        }
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET snapshot ${r.status}` })
@@ -477,16 +493,21 @@ export class HttpTransport implements Transport {
     async guardedTextAliases(doc: string, page: string, seq: number, authority: string):
         Promise<Readonly<Record<string, string>> | undefined> {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot?guarded-text-aliases=${seq}`)
-        if (r.headers.get('x-weft-snapshot-authority') !== authority || r.headers.get('x-weft-guarded-save') !== '1') {
+        // An already-accepted publication can need this exact checkpoint even
+        // when the relay has paused fresh guarded writes.
+        if (r.headers.get('x-weft-snapshot-authority') !== authority) {
             throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay authority changed while checking native text IDs' })
         }
         const operation = 'GET verified native text IDs'
         expectOkReply(r, operation)
         const contentType = r.headers.get('content-type')?.split(';')[0]
-        // The previous guarded relay responds to this query with its ordinary
-        // native checkpoint. It has no relocated logical identities.
+        // The older guarded relay may answer with its ordinary checkpoint. In
+        // paused mode that reply alone cannot prove the absence of aliases.
         if (contentType === 'application/octet-stream' && r.headers.get('x-snapshot-seq') === String(seq)) {
             await r.body?.cancel()
+            if (r.headers.get('x-weft-guarded-save') !== '1') {
+                throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'The paused relay did not verify native text IDs' })
+            }
             return
         }
         if (contentType !== 'application/json') throw invalidReply(operation)
@@ -532,6 +553,12 @@ export class HttpTransport implements Transport {
         // committed or that its exact bytes may safely be discarded.
         if (r.status === 404) {
             throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay does not confirm guarded saves' })
+        }
+        if (isSnapshot && r.status === 422) {
+            const reply = await readReplyObject(r, operation).catch(() => null)
+            if (reply?.error === 'unresolved-checkpoint-fold') {
+                throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'The relay cannot apply all operations to this snapshot' })
+            }
         }
         if (r.status === 409) {
             const matches = receiptId === save.id && authority === save.relayEpoch
