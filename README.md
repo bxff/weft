@@ -17,5 +17,6 @@ Weft source is under the [MIT License](./LICENSE). The tldraw SDK uses its
 [own license](https://tldraw.dev/community/license); a public web deployment
 needs a valid key for its domain.
 
-The browser uses the bundled open Noto fonts for tablet text; line wrapping
-can differ from the tablet. Font notices are in [the bundled licenses](./apps/web/static/licenses).
+The browser lays out tablet text with bundled open fonts and native spacing data.
+Once offline setup finishes, editing works without a font server. See the
+[bundled font licenses](./apps/web/static/licenses).

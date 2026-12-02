@@ -33,10 +33,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Reject deployment-local font data in Git
         run: |
-          test "$(cat apps/web/src/lib/tldraw/native-font-profile.generated.json)" = null
-          test "$(cat apps/web/src/native-font-profile.generated.css)" = '/* Deployment font profile not staged. */'
-          test -z "$(git ls-files 'apps/web/static/fonts/native-profile/**')"
-      - run: bun test scripts/pages-library-proxy.test.mjs scripts/stage-native-font-profile.test.mjs scripts/home-hero.test.mjs
+          test -z "$(git ls-files 'apps/web/static/fonts/native-profile/**' 'apps/web/static/fonts/rm-device/**' ':(glob)apps/web/src/**/native-font-profile*')"
+      - run: bun test scripts/pages-library-proxy.test.mjs scripts/home-hero.test.mjs
       - run: bunx tsc -b --force
       - run: bun run check
         working-directory: apps/web

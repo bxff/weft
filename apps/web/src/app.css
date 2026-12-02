@@ -1,6 +1,19 @@
+@import './lib/tldraw/device-missing-faces.css';
+@import './lib/tldraw/device-font-faces.css';
+@import './lib/tldraw/open-fallback-faces.css';
+@import './lib/tldraw/open-devanagari-faces.css';
+@import './lib/tldraw/open-inherited-faces.css';
+@import './lib/tldraw/open-arabic-faces.css';
+@import './lib/tldraw/open-hebrew-faces.css';
+@import './lib/tldraw/open-thailooped-faces.css';
+@import './lib/tldraw/open-laolooped-faces.css';
+@import './lib/tldraw/open-mono-faces.css';
+@import './lib/tldraw/open-cjk-faces.css';
+@import './lib/tldraw/open-cjk-symbol-faces.css';
+@import './lib/tldraw/japanese-localized-faces.css';
+@import './lib/tldraw/open-garamond-faces.css';
 @import 'tailwindcss';
 @import 'tldraw/tldraw.css';
-@import './native-font-profile.generated.css';
 @import "tw-animate-css";
 @import "shadcn-svelte/tailwind.css";
 
@@ -65,6 +78,56 @@
     font-weight: 700;
     font-display: block;
     src: url('/fonts/rm/NotoSerif-Bold.ttf') format('truetype');
+}
+@font-face {
+    font-family: 'RM Noto Japanese';
+    font-style: normal;
+    font-weight: 100 900;
+    font-display: block;
+    src: url('/fonts/rm/NotoSansJP.woff2') format('woff2');
+}
+@font-face {
+    font-family: 'RM Noto Emoji';
+    font-style: normal;
+    font-weight: 400;
+    font-display: block;
+    src: url('/fonts/rm/NotoEmoji.woff2') format('woff2');
+}
+@font-face {
+    font-family: 'RM Noto Japanese Symbols';
+    font-style: normal;
+    font-weight: 100 900;
+    font-display: block;
+    src: url('/fonts/rm/NotoSansJP-Symbols.woff2') format('woff2');
+}
+.tl-shape[data-shape-type='device-text'] .ProseMirror .weft-emoji-components {
+    display: inline-block;
+    position: relative;
+    width: var(--weft-emoji-width);
+    white-space: nowrap;
+    -webkit-text-fill-color: transparent;
+}
+.tl-shape[data-shape-type='device-text'] .ProseMirror .weft-emoji-components::before,
+.tl-shape[data-shape-type='device-text'] .ProseMirror .weft-emoji-components::after {
+    position: absolute;
+    top: 0;
+    white-space: pre;
+    -webkit-text-fill-color: currentColor;
+}
+.tl-shape[data-shape-type='device-text'] .ProseMirror .weft-emoji-components::before {
+    content: attr(data-weft-emoji-first);
+    left: 0;
+    font-family: var(--weft-emoji-first-font, inherit);
+    font-style: var(--weft-emoji-first-style);
+    font-weight: var(--weft-emoji-first-weight);
+}
+.tl-shape[data-shape-type='device-text'] .ProseMirror .weft-emoji-components::after {
+    content: attr(data-weft-emoji-second);
+    left: var(--weft-emoji-second-x);
+    letter-spacing: var(--weft-emoji-tail-spacing);
+    font-family: 'RM Noto Emoji';
+    font-style: normal;
+    font-weight: 400;
 }
 /*
  ---break---

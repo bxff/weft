@@ -1,0 +1,1439 @@
+{
+  "sansRegular32": {
+    "name": "WeftText-sansRegular-32",
+    "size": 32,
+    "weight": 400,
+    "style": "normal",
+    "draw": "NotoSans",
+    "draw_sha256": "86079857f046e713aa2fdf4a3d20aaebcb210c70f70b5f358c700f0fe6b5b810",
+    "drawing_source": {
+      "family": "NotoSans",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+      "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+      "axes": {
+        "wdth": 75,
+        "wght": 400
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notosans/OFL.txt",
+      "spacing_accents": {
+        "U+0060": "U+0300",
+        "U+00A8": "U+0308",
+        "U+00AF": "U+0304",
+        "U+00B4": "U+0301",
+        "U+00B8": "U+0327",
+        "U+02C6": "U+0302",
+        "U+02C7": "U+030C",
+        "U+02D8": "U+0306",
+        "U+02D9": "U+0307",
+        "U+02DA": "U+030A",
+        "U+02DB": "U+0328",
+        "U+02DC": "U+0303",
+        "U+02DD": "U+030B"
+      },
+      "native_missing_symbols": [],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5899182561307901,
+        "vertical_shift_em": 0.279
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSans-Regular",
+        "sha256": "a52fdd375fb885e6ac21471b34e26e5cb6e58f1fa944519bff08d4400605bfed",
+        "unicode": [
+          "U+2202",
+          "U+220F",
+          "U+2211",
+          "U+221A",
+          "U+221E",
+          "U+222B",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      },
+      "spacing_reference_overrides": {
+        "U+E001": "SerifSmall-Regular"
+      }
+    },
+    "ref": "Sans-Regular",
+    "sha256": "4d2634aecd8419d654fb240dcd6ccc31ec82f11b9f83b7044f8687b358818028"
+  },
+  "sansBold32": {
+    "name": "WeftText-sansBold-32",
+    "size": 32,
+    "weight": 700,
+    "style": "normal",
+    "draw": "NotoSans",
+    "draw_sha256": "757b642717518ca9235762eae633a76bb578da4feecca98c4666853cfabd3c9b",
+    "drawing_source": {
+      "family": "NotoSans",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+      "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+      "axes": {
+        "wdth": 75,
+        "wght": 700
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notosans/OFL.txt",
+      "spacing_accents": {
+        "U+0060": "U+0300",
+        "U+00A8": "U+0308",
+        "U+00AF": "U+0304",
+        "U+00B4": "U+0301",
+        "U+00B8": "U+0327",
+        "U+02C6": "U+0302",
+        "U+02C7": "U+030C",
+        "U+02D8": "U+0306",
+        "U+02D9": "U+0307",
+        "U+02DA": "U+030A",
+        "U+02DB": "U+0328",
+        "U+02DC": "U+0303",
+        "U+02DD": "U+030B"
+      },
+      "native_missing_symbols": [],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5899182561307901,
+        "vertical_shift_em": 0.28
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSans-Bold",
+        "sha256": "6c9841ae63e266b77ee79820d62095a244d2e76d638b8a45ba3cb2c23f3e1932",
+        "unicode": [
+          "U+2202",
+          "U+220F",
+          "U+2211",
+          "U+221A",
+          "U+221E",
+          "U+222B",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      },
+      "spacing_reference_overrides": {
+        "U+E001": "SerifSmall-Bold"
+      }
+    },
+    "ref": "Sans-Bold",
+    "sha256": "526b8f41edcd987881b88919abef7828fb4dfa9cca96e313b2a419b40cce3cd5",
+    "alternate_drawings": {
+      "U+013D": {
+        "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+        "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+        "axes": {
+          "wdth": 62.5,
+          "wght": 700
+        },
+        "license": "ofl/notosans/OFL.txt"
+      },
+      "U+0165": {
+        "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+        "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+        "axes": {
+          "wdth": 68.75,
+          "wght": 700
+        },
+        "license": "ofl/notosans/OFL.txt"
+      },
+      "U+2211": {
+        "path": "ofl/robotoserif/RobotoSerif[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "351ced75f3851806aa6d846b669361521eb1925cfc530396df9c1a1b77061ddb",
+        "axes": {
+          "wdth": 100,
+          "opsz": 8,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      }
+    }
+  },
+  "sansItalic32": {
+    "name": "WeftText-sansItalic-32",
+    "size": 32,
+    "weight": 400,
+    "style": "italic",
+    "draw": "NotoSans",
+    "draw_sha256": "d8c08720ace2c8c1e2c551ad63eb51d4fa270a08a5cd7a3de75d8bc2c73dbff1",
+    "drawing_source": {
+      "family": "NotoSans",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notosans/NotoSans-Italic[wdth,wght].ttf",
+      "sha256": "58e6e0ebd1931b29a365aa2d3e2ee9a9e831a3af7cf3ad1462d4e72154f0b291",
+      "axes": {
+        "wdth": 75,
+        "wght": 400
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notosans/OFL.txt",
+      "spacing_accents": {
+        "U+0060": "U+0300",
+        "U+00A8": "U+0308",
+        "U+00AF": "U+0304",
+        "U+00B4": "U+0301",
+        "U+00B8": "U+0327",
+        "U+02C6": "U+0302",
+        "U+02C7": "U+030C",
+        "U+02D8": "U+0306",
+        "U+02D9": "U+0307",
+        "U+02DA": "U+030A",
+        "U+02DB": "U+0328",
+        "U+02DC": "U+0303",
+        "U+02DD": "U+030B"
+      },
+      "native_missing_symbols": [],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5899182561307901,
+        "vertical_shift_em": 0.279
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSans-Italic",
+        "sha256": "a71a2a5e70e1e4cdf8371e7997f90ee8c1b34abef3923afcac0379ec24dd4cd6",
+        "unicode": [
+          "U+2202",
+          "U+220F",
+          "U+2211",
+          "U+221A",
+          "U+221E",
+          "U+222B",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      },
+      "spacing_reference_overrides": {
+        "U+E001": "SerifSmall-RegularItalic"
+      }
+    },
+    "ref": "Sans-RegularItalic",
+    "sha256": "a3fca1e104b94c5402c38d57539886b5bdbf75e5956c732fcb9ebc646b02a468"
+  },
+  "sansBoldItalic32": {
+    "name": "WeftText-sansBoldItalic-32",
+    "size": 32,
+    "weight": 700,
+    "style": "italic",
+    "draw": "NotoSans",
+    "draw_sha256": "c9b7443f111e2f85191e5bb87a86a62f57bc1f84918861472d3d8fa737bb105f",
+    "drawing_source": {
+      "family": "NotoSans",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notosans/NotoSans-Italic[wdth,wght].ttf",
+      "sha256": "58e6e0ebd1931b29a365aa2d3e2ee9a9e831a3af7cf3ad1462d4e72154f0b291",
+      "axes": {
+        "wdth": 75,
+        "wght": 700
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notosans/OFL.txt",
+      "spacing_accents": {
+        "U+0060": "U+0300",
+        "U+00A8": "U+0308",
+        "U+00AF": "U+0304",
+        "U+00B4": "U+0301",
+        "U+00B8": "U+0327",
+        "U+02C6": "U+0302",
+        "U+02C7": "U+030C",
+        "U+02D8": "U+0306",
+        "U+02D9": "U+0307",
+        "U+02DA": "U+030A",
+        "U+02DB": "U+0328",
+        "U+02DC": "U+0303",
+        "U+02DD": "U+030B"
+      },
+      "native_missing_symbols": [],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5899182561307901,
+        "vertical_shift_em": 0.28
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSans-BoldItalic",
+        "sha256": "601c371d2c55b545b6fd4686d6921603175620f613331efb777016a0c61caf7d",
+        "unicode": [
+          "U+2202",
+          "U+220F",
+          "U+2211",
+          "U+221A",
+          "U+221E",
+          "U+222B",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      },
+      "spacing_reference_overrides": {
+        "U+E001": "SerifSmall-BoldItalic"
+      }
+    },
+    "ref": "Sans-BoldItalic",
+    "sha256": "efbb5df003498bf2887b54a9e0f2212fb4dfc4982c0e13654ce4ee50240cdcef",
+    "alternate_drawings": {
+      "U+2211": {
+        "path": "ofl/zillaslab/ZillaSlab-BoldItalic.ttf",
+        "sha256": "7951036c92de71e3c88ea01abe031d5bdaddf4639022a3e1cb92322f2e88d2cf",
+        "axes": {},
+        "license": "ofl/zillaslab/OFL.txt"
+      }
+    }
+  },
+  "sansMedium36": {
+    "name": "WeftText-sansMedium-36",
+    "size": 36,
+    "weight": 500,
+    "style": "normal",
+    "draw": "NotoSans",
+    "draw_sha256": "081385bf96dd96c12b1e28d688535d4c9ebee6218e86f23ee27708c65cd4c26a",
+    "drawing_source": {
+      "family": "NotoSans",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+      "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+      "axes": {
+        "wdth": 75,
+        "wght": 500
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notosans/OFL.txt",
+      "spacing_accents": {
+        "U+0060": "U+0300",
+        "U+00A8": "U+0308",
+        "U+00AF": "U+0304",
+        "U+00B4": "U+0301",
+        "U+00B8": "U+0327",
+        "U+02C6": "U+0302",
+        "U+02C7": "U+030C",
+        "U+02D8": "U+0306",
+        "U+02D9": "U+0307",
+        "U+02DA": "U+030A",
+        "U+02DB": "U+0328",
+        "U+02DC": "U+0303",
+        "U+02DD": "U+030B"
+      },
+      "native_missing_symbols": [],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5899182561307901,
+        "vertical_shift_em": 0.279
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSans-Regular",
+        "sha256": "a52fdd375fb885e6ac21471b34e26e5cb6e58f1fa944519bff08d4400605bfed",
+        "unicode": [
+          "U+2202",
+          "U+220F",
+          "U+2211",
+          "U+221A",
+          "U+221E",
+          "U+222B",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      },
+      "spacing_reference_overrides": {
+        "U+E001": "SerifSmall-Regular"
+      }
+    },
+    "ref": "Sans-Medium",
+    "sha256": "fee5c904d8d4c091e048b32bd55311f3fda167b6d427fdf8f1ac107231f132b3"
+  },
+  "sansExtraBold36": {
+    "name": "WeftText-sansExtraBold-36",
+    "size": 36,
+    "weight": 800,
+    "style": "normal",
+    "draw": "NotoSans",
+    "draw_sha256": "2de09c669af24d20a56e0d8a3ee7a47481a340bee71e28f14d75fc544c44885a",
+    "drawing_source": {
+      "family": "NotoSans",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+      "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+      "axes": {
+        "wdth": 75,
+        "wght": 800
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notosans/OFL.txt",
+      "spacing_accents": {
+        "U+0060": "U+0300",
+        "U+00A8": "U+0308",
+        "U+00AF": "U+0304",
+        "U+00B4": "U+0301",
+        "U+00B8": "U+0327",
+        "U+02C6": "U+0302",
+        "U+02C7": "U+030C",
+        "U+02D8": "U+0306",
+        "U+02D9": "U+0307",
+        "U+02DA": "U+030A",
+        "U+02DB": "U+0328",
+        "U+02DC": "U+0303",
+        "U+02DD": "U+030B"
+      },
+      "native_missing_symbols": [],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5899182561307901,
+        "vertical_shift_em": 0.28
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSans-Bold",
+        "sha256": "6c9841ae63e266b77ee79820d62095a244d2e76d638b8a45ba3cb2c23f3e1932",
+        "unicode": [
+          "U+2202",
+          "U+220F",
+          "U+2211",
+          "U+221A",
+          "U+221E",
+          "U+222B",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      },
+      "spacing_reference_overrides": {
+        "U+E001": "SerifSmall-Bold"
+      }
+    },
+    "ref": "Sans-ExtraBold",
+    "sha256": "c7a10c055bd9ed954a511e50b6e6dd1d6bc48869b4e8f4a26411355a6beb0c27",
+    "alternate_drawings": {
+      "U+013E": {
+        "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+        "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+        "axes": {
+          "wdth": 68.75,
+          "wght": 800
+        },
+        "license": "ofl/notosans/OFL.txt"
+      },
+      "U+013D": {
+        "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+        "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+        "axes": {
+          "wdth": 68.75,
+          "wght": 800
+        },
+        "license": "ofl/notosans/OFL.txt"
+      },
+      "U+0165": {
+        "path": "ofl/notosans/NotoSans[wdth,wght].ttf",
+        "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+        "axes": {
+          "wdth": 62.5,
+          "wght": 800
+        },
+        "license": "ofl/notosans/OFL.txt"
+      },
+      "U+2211": {
+        "path": "ofl/robotoserif/RobotoSerif[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "351ced75f3851806aa6d846b669361521eb1925cfc530396df9c1a1b77061ddb",
+        "axes": {
+          "wdth": 75,
+          "opsz": 8,
+          "wght": 800
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      }
+    }
+  },
+  "sansItalic36": {
+    "name": "WeftText-sansItalic-36",
+    "size": 36,
+    "weight": 400,
+    "style": "italic",
+    "draw": "NotoSans",
+    "draw_sha256": "d8c08720ace2c8c1e2c551ad63eb51d4fa270a08a5cd7a3de75d8bc2c73dbff1",
+    "drawing_source": {
+      "family": "NotoSans",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notosans/NotoSans-Italic[wdth,wght].ttf",
+      "sha256": "58e6e0ebd1931b29a365aa2d3e2ee9a9e831a3af7cf3ad1462d4e72154f0b291",
+      "axes": {
+        "wdth": 75,
+        "wght": 400
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notosans/OFL.txt",
+      "spacing_accents": {
+        "U+0060": "U+0300",
+        "U+00A8": "U+0308",
+        "U+00AF": "U+0304",
+        "U+00B4": "U+0301",
+        "U+00B8": "U+0327",
+        "U+02C6": "U+0302",
+        "U+02C7": "U+030C",
+        "U+02D8": "U+0306",
+        "U+02D9": "U+0307",
+        "U+02DA": "U+030A",
+        "U+02DB": "U+0328",
+        "U+02DC": "U+0303",
+        "U+02DD": "U+030B"
+      },
+      "native_missing_symbols": [],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5899182561307901,
+        "vertical_shift_em": 0.279
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSans-Italic",
+        "sha256": "a71a2a5e70e1e4cdf8371e7997f90ee8c1b34abef3923afcac0379ec24dd4cd6",
+        "unicode": [
+          "U+2202",
+          "U+220F",
+          "U+2211",
+          "U+221A",
+          "U+221E",
+          "U+222B",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      },
+      "spacing_reference_overrides": {
+        "U+E001": "SerifSmall-RegularItalic"
+      }
+    },
+    "ref": "Sans-RegularItalic",
+    "sha256": "80a43237ef28f6f415e04fc4afcc2962123fba5c4dbfc7b7317c4a432a9c3457"
+  },
+  "sansExtraBoldItalic36": {
+    "name": "WeftText-sansExtraBoldItalic-36",
+    "size": 36,
+    "weight": 800,
+    "style": "italic",
+    "draw": "NotoSans",
+    "draw_sha256": "c1bbcc561f6f2c219e7981c280cf637a43f74aedcb70e740ebd3c7581b0d9151",
+    "drawing_source": {
+      "family": "NotoSans",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notosans/NotoSans-Italic[wdth,wght].ttf",
+      "sha256": "58e6e0ebd1931b29a365aa2d3e2ee9a9e831a3af7cf3ad1462d4e72154f0b291",
+      "axes": {
+        "wdth": 75,
+        "wght": 800
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notosans/OFL.txt",
+      "spacing_accents": {
+        "U+0060": "U+0300",
+        "U+00A8": "U+0308",
+        "U+00AF": "U+0304",
+        "U+00B4": "U+0301",
+        "U+00B8": "U+0327",
+        "U+02C6": "U+0302",
+        "U+02C7": "U+030C",
+        "U+02D8": "U+0306",
+        "U+02D9": "U+0307",
+        "U+02DA": "U+030A",
+        "U+02DB": "U+0328",
+        "U+02DC": "U+0303",
+        "U+02DD": "U+030B"
+      },
+      "native_missing_symbols": [],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5899182561307901,
+        "vertical_shift_em": 0.28
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSans-BoldItalic",
+        "sha256": "601c371d2c55b545b6fd4686d6921603175620f613331efb777016a0c61caf7d",
+        "unicode": [
+          "U+2202",
+          "U+220F",
+          "U+2211",
+          "U+221A",
+          "U+221E",
+          "U+222B",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      },
+      "spacing_reference_overrides": {
+        "U+E001": "SerifSmall-BoldItalic"
+      }
+    },
+    "ref": "Sans-ExtraBoldItalic",
+    "sha256": "bd1b9e96a8da2a53ce0f4e4ebb527c476a955a02f8b653d266dccee5ccb9674e",
+    "alternate_drawings": {
+      "U+2211": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 50,
+          "opsz": 8,
+          "wght": 800
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      }
+    }
+  },
+  "serifSmall46": {
+    "name": "WeftText-serifSmall-46",
+    "size": 46,
+    "weight": 400,
+    "style": "normal",
+    "draw": "NotoSerifDisplay",
+    "draw_sha256": "c0c6f5803716ed3d68d4b4ccf8c5c7db52676d1f64aa3ee7bb09fa6309355ece",
+    "drawing_source": {
+      "family": "NotoSerifDisplay",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notoserifdisplay/NotoSerifDisplay[wdth,wght].ttf",
+      "sha256": "4b661adcf6a5d38bf5befdc4d976e8a7238a4aeb57e62c1c1a67775380a09df9",
+      "axes": {
+        "wdth": 75,
+        "wght": 400
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notoserifdisplay/OFL.txt",
+      "spacing_accents": {},
+      "native_missing_symbols": [
+        "U+00AC",
+        "U+0192",
+        "U+2202",
+        "U+220F",
+        "U+2211",
+        "U+221A",
+        "U+222B"
+      ],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5591836734693878,
+        "vertical_shift_em": 0.302
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSerif-Regular",
+        "sha256": "93fab3bee835819c78da53dbc3863fe3b937c6d91909fab4428f3c8eb549eecf",
+        "unicode": [
+          "U+2212",
+          "U+221E",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      }
+    },
+    "ref": "SerifSmall-Regular",
+    "sha256": "5d2e71bf66375a45bd7c3762f2cc761d5f2d5a015ce9a2c0bce9f991df4e500d",
+    "alternate_drawings": {
+      "U+2014": {
+        "path": "ofl/robotoserif/RobotoSerif[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "351ced75f3851806aa6d846b669361521eb1925cfc530396df9c1a1b77061ddb",
+        "axes": {
+          "wdth": 100,
+          "opsz": 144,
+          "wght": 400
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      }
+    }
+  },
+  "serifSmallBold46": {
+    "name": "WeftText-serifSmallBold-46",
+    "size": 46,
+    "weight": 700,
+    "style": "normal",
+    "draw": "NotoSerifDisplay",
+    "draw_sha256": "cee5dfe7385628e67615c971518bdb11c4cddc607535afa9f3654ba1fb18898e",
+    "drawing_source": {
+      "family": "NotoSerifDisplay",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notoserifdisplay/NotoSerifDisplay[wdth,wght].ttf",
+      "sha256": "4b661adcf6a5d38bf5befdc4d976e8a7238a4aeb57e62c1c1a67775380a09df9",
+      "axes": {
+        "wdth": 75,
+        "wght": 700
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notoserifdisplay/OFL.txt",
+      "spacing_accents": {},
+      "native_missing_symbols": [
+        "U+00AC",
+        "U+0192",
+        "U+2202",
+        "U+220F",
+        "U+2211",
+        "U+221A",
+        "U+222B"
+      ],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5591836734693878,
+        "vertical_shift_em": 0.303
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSerif-Bold",
+        "sha256": "91762c7e5693b31e3dbf7156c74a8c693d6637272784bef2fceb57c5a8f0ca31",
+        "unicode": [
+          "U+2212",
+          "U+221E",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      }
+    },
+    "ref": "SerifSmall-Bold",
+    "sha256": "6caef92ea89cc1cfbdeaa1708343ae629688b949fbe0c10b5fafaefee86e01c3",
+    "alternate_drawings": {
+      "U+2014": {
+        "path": "ofl/robotoserif/RobotoSerif[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "351ced75f3851806aa6d846b669361521eb1925cfc530396df9c1a1b77061ddb",
+        "axes": {
+          "wdth": 100,
+          "opsz": 144,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+013E": {
+        "path": "ofl/oldstandardtt/OldStandard-Bold.ttf",
+        "sha256": "7d831e9d799ad23ee98e889381a9db2a283b2dac7f228dd5c06071decb9c54db",
+        "axes": {},
+        "license": "ofl/oldstandardtt/OFL.txt"
+      }
+    }
+  },
+  "serifSmallItalic46": {
+    "name": "WeftText-serifSmallItalic-46",
+    "size": 46,
+    "weight": 400,
+    "style": "italic",
+    "draw": "NotoSerifDisplay",
+    "draw_sha256": "2fb10e9a5eb59cfb895e43e274d097ac52db6d074f692fb3c683e3ee500f7417",
+    "drawing_source": {
+      "family": "NotoSerifDisplay",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notoserifdisplay/NotoSerifDisplay-Italic[wdth,wght].ttf",
+      "sha256": "daad4d314708839a5c343f26e75467edf6c05a3a726502c98974dd3e240e6516",
+      "axes": {
+        "wdth": 75,
+        "wght": 400
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notoserifdisplay/OFL.txt",
+      "spacing_accents": {},
+      "native_missing_symbols": [
+        "U+00AC",
+        "U+0192",
+        "U+2202",
+        "U+220F",
+        "U+2211",
+        "U+221A",
+        "U+222B"
+      ],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5591836734693878,
+        "vertical_shift_em": 0.302
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSerif-Regular",
+        "sha256": "93fab3bee835819c78da53dbc3863fe3b937c6d91909fab4428f3c8eb549eecf",
+        "unicode": [
+          "U+2212",
+          "U+221E",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      }
+    },
+    "ref": "SerifSmall-RegularItalic",
+    "sha256": "96c04a4c71c9774f17317cb7d39d8be5f7edd4dbd803ddad42264901f7e1c038",
+    "alternate_drawings": {
+      "U+0066": {
+        "path": "ofl/bitter/Bitter-Italic[wght].ttf",
+        "sha256": "5e6e0af503171c9d7b4be7a22c16f474d7a638cf83a80051d825bcc58d664bc3",
+        "axes": {
+          "wght": 400
+        },
+        "license": "ofl/bitter/OFL.txt"
+      },
+      "U+00B6": {
+        "path": "ofl/fraunces/Fraunces-Italic[SOFT,WONK,opsz,wght].ttf",
+        "sha256": "b24448c43702fac4ee856781d461a0dfba8d8e594b6e8e190234b75fed2c0e01",
+        "axes": {
+          "opsz": 144,
+          "wght": 400
+        },
+        "license": "ofl/fraunces/OFL.txt"
+      },
+      "U+2014": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 100,
+          "opsz": 144,
+          "wght": 400
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+013E": {
+        "path": "ofl/andadapro/AndadaPro-Italic[wght].ttf",
+        "sha256": "8544abeadeeda80d70201f444621678ede1aeb140a96d26cd7113bda771ef831",
+        "axes": {
+          "wght": 400
+        },
+        "license": "ofl/andadapro/OFL.txt"
+      },
+      "U+013D": {
+        "path": "ofl/ibmplexserif/IBMPlexSerif-Italic.ttf",
+        "sha256": "4b75b38be4673527231f49c48818d090c913d5042dd5c747b525bf6185d29ecb",
+        "axes": {},
+        "license": "ofl/ibmplexserif/OFL.txt"
+      },
+      "U+0165": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 75,
+          "opsz": 144,
+          "wght": 400
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      }
+    }
+  },
+  "serifSmallBoldItalic46": {
+    "name": "WeftText-serifSmallBoldItalic-46",
+    "size": 46,
+    "weight": 700,
+    "style": "italic",
+    "draw": "NotoSerifDisplay",
+    "draw_sha256": "83e4e2cf1a0a0b48607fbd3daa342b7abbd186174898fe38dfc862af07434ebb",
+    "drawing_source": {
+      "family": "NotoSerifDisplay",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notoserifdisplay/NotoSerifDisplay-Italic[wdth,wght].ttf",
+      "sha256": "daad4d314708839a5c343f26e75467edf6c05a3a726502c98974dd3e240e6516",
+      "axes": {
+        "wdth": 75,
+        "wght": 700
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notoserifdisplay/OFL.txt",
+      "spacing_accents": {},
+      "native_missing_symbols": [
+        "U+00AC",
+        "U+0192",
+        "U+2202",
+        "U+220F",
+        "U+2211",
+        "U+221A",
+        "U+222B"
+      ],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5591836734693878,
+        "vertical_shift_em": 0.303
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSerif-Bold",
+        "sha256": "91762c7e5693b31e3dbf7156c74a8c693d6637272784bef2fceb57c5a8f0ca31",
+        "unicode": [
+          "U+2212",
+          "U+221E",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      }
+    },
+    "ref": "SerifSmall-BoldItalic",
+    "sha256": "eb3fa3aba0850300ead2ef352c23850e4cc6748cd674a22e7e9244ae1c177914",
+    "alternate_drawings": {
+      "U+0066": {
+        "path": "ofl/andadapro/AndadaPro-Italic[wght].ttf",
+        "sha256": "8544abeadeeda80d70201f444621678ede1aeb140a96d26cd7113bda771ef831",
+        "axes": {
+          "wght": 700
+        },
+        "license": "ofl/andadapro/OFL.txt"
+      },
+      "U+007C": {
+        "path": "ofl/fraunces/Fraunces-Italic[SOFT,WONK,opsz,wght].ttf",
+        "sha256": "b24448c43702fac4ee856781d461a0dfba8d8e594b6e8e190234b75fed2c0e01",
+        "axes": {
+          "opsz": 29.31,
+          "wght": 700
+        },
+        "license": "ofl/fraunces/OFL.txt"
+      },
+      "U+00B6": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 50,
+          "opsz": 29.31,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+2014": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 100,
+          "opsz": 144,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+013E": {
+        "path": "ofl/bitter/Bitter-Italic[wght].ttf",
+        "sha256": "5e6e0af503171c9d7b4be7a22c16f474d7a638cf83a80051d825bcc58d664bc3",
+        "axes": {
+          "wght": 700
+        },
+        "license": "ofl/bitter/OFL.txt"
+      },
+      "U+013D": {
+        "path": "ofl/ibmplexserif/IBMPlexSerif-SemiBoldItalic.ttf",
+        "sha256": "15f4e3974b83b2459a6a1b252caa356a9a11316deeba45adbc89b46fb4aab820",
+        "axes": {},
+        "license": "ofl/ibmplexserif/OFL.txt"
+      },
+      "U+0165": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 50,
+          "opsz": 144,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+2248": {
+        "path": "ofl/playfair/Playfair-Italic[opsz,wdth,wght].ttf",
+        "sha256": "ae0d7a72a93804925040c277b4cd7e0607f48bb68dbbce70e3da6b5949f911ca",
+        "axes": {
+          "wdth": 87.5,
+          "opsz": 5,
+          "wght": 700
+        },
+        "license": "ofl/playfair/OFL.txt"
+      }
+    }
+  },
+  "serifSmall64": {
+    "name": "WeftText-serifSmall-64",
+    "size": 64,
+    "weight": 400,
+    "style": "normal",
+    "draw": "NotoSerifDisplay",
+    "draw_sha256": "c0c6f5803716ed3d68d4b4ccf8c5c7db52676d1f64aa3ee7bb09fa6309355ece",
+    "drawing_source": {
+      "family": "NotoSerifDisplay",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notoserifdisplay/NotoSerifDisplay[wdth,wght].ttf",
+      "sha256": "4b661adcf6a5d38bf5befdc4d976e8a7238a4aeb57e62c1c1a67775380a09df9",
+      "axes": {
+        "wdth": 75,
+        "wght": 400
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notoserifdisplay/OFL.txt",
+      "spacing_accents": {},
+      "native_missing_symbols": [
+        "U+00AC",
+        "U+0192",
+        "U+2202",
+        "U+220F",
+        "U+2211",
+        "U+221A",
+        "U+222B"
+      ],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5591836734693878,
+        "vertical_shift_em": 0.302
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSerif-Regular",
+        "sha256": "93fab3bee835819c78da53dbc3863fe3b937c6d91909fab4428f3c8eb549eecf",
+        "unicode": [
+          "U+2212",
+          "U+221E",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      }
+    },
+    "ref": "SerifSmall-Regular",
+    "sha256": "8131152d7b83c5206c1c499e9dc5b5248c2f2a1af06174ba95ce1a08fa2bf9a1",
+    "alternate_drawings": {
+      "U+2014": {
+        "path": "ofl/robotoserif/RobotoSerif[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "351ced75f3851806aa6d846b669361521eb1925cfc530396df9c1a1b77061ddb",
+        "axes": {
+          "wdth": 100,
+          "opsz": 144,
+          "wght": 400
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+013E": {
+        "path": "ofl/robotoserif/RobotoSerif[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "351ced75f3851806aa6d846b669361521eb1925cfc530396df9c1a1b77061ddb",
+        "axes": {
+          "wdth": 50,
+          "opsz": 144,
+          "wght": 400
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      }
+    }
+  },
+  "serifSmallBold64": {
+    "name": "WeftText-serifSmallBold-64",
+    "size": 64,
+    "weight": 700,
+    "style": "normal",
+    "draw": "NotoSerifDisplay",
+    "draw_sha256": "cee5dfe7385628e67615c971518bdb11c4cddc607535afa9f3654ba1fb18898e",
+    "drawing_source": {
+      "family": "NotoSerifDisplay",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notoserifdisplay/NotoSerifDisplay[wdth,wght].ttf",
+      "sha256": "4b661adcf6a5d38bf5befdc4d976e8a7238a4aeb57e62c1c1a67775380a09df9",
+      "axes": {
+        "wdth": 75,
+        "wght": 700
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notoserifdisplay/OFL.txt",
+      "spacing_accents": {},
+      "native_missing_symbols": [
+        "U+00AC",
+        "U+0192",
+        "U+2202",
+        "U+220F",
+        "U+2211",
+        "U+221A",
+        "U+222B"
+      ],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5591836734693878,
+        "vertical_shift_em": 0.303
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSerif-Bold",
+        "sha256": "91762c7e5693b31e3dbf7156c74a8c693d6637272784bef2fceb57c5a8f0ca31",
+        "unicode": [
+          "U+2212",
+          "U+221E",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      }
+    },
+    "ref": "SerifSmall-Bold",
+    "sha256": "729095314cd26f0807232b4d1c68b6316aa693edfbafe4edc4f9e4bef66895f5",
+    "alternate_drawings": {
+      "U+2014": {
+        "path": "ofl/robotoserif/RobotoSerif[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "351ced75f3851806aa6d846b669361521eb1925cfc530396df9c1a1b77061ddb",
+        "axes": {
+          "wdth": 100,
+          "opsz": 144,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+013E": {
+        "path": "ofl/oldstandardtt/OldStandard-Bold.ttf",
+        "sha256": "7d831e9d799ad23ee98e889381a9db2a283b2dac7f228dd5c06071decb9c54db",
+        "axes": {},
+        "license": "ofl/oldstandardtt/OFL.txt"
+      },
+      "U+0165": {
+        "path": "ofl/robotoserif/RobotoSerif[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "351ced75f3851806aa6d846b669361521eb1925cfc530396df9c1a1b77061ddb",
+        "axes": {
+          "wdth": 50,
+          "opsz": 144,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      }
+    }
+  },
+  "serifSmallItalic64": {
+    "name": "WeftText-serifSmallItalic-64",
+    "size": 64,
+    "weight": 400,
+    "style": "italic",
+    "draw": "NotoSerifDisplay",
+    "draw_sha256": "2fb10e9a5eb59cfb895e43e274d097ac52db6d074f692fb3c683e3ee500f7417",
+    "drawing_source": {
+      "family": "NotoSerifDisplay",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notoserifdisplay/NotoSerifDisplay-Italic[wdth,wght].ttf",
+      "sha256": "daad4d314708839a5c343f26e75467edf6c05a3a726502c98974dd3e240e6516",
+      "axes": {
+        "wdth": 75,
+        "wght": 400
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notoserifdisplay/OFL.txt",
+      "spacing_accents": {},
+      "native_missing_symbols": [
+        "U+00AC",
+        "U+0192",
+        "U+2202",
+        "U+220F",
+        "U+2211",
+        "U+221A",
+        "U+222B"
+      ],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5591836734693878,
+        "vertical_shift_em": 0.302
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSerif-Regular",
+        "sha256": "93fab3bee835819c78da53dbc3863fe3b937c6d91909fab4428f3c8eb549eecf",
+        "unicode": [
+          "U+2212",
+          "U+221E",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      }
+    },
+    "ref": "SerifSmall-RegularItalic",
+    "sha256": "ed647e980b7cb0c3c2edff68b42929d13ee96f589574a08fd50e3b6ca640ebbf",
+    "alternate_drawings": {
+      "U+0066": {
+        "path": "ofl/bitter/Bitter-Italic[wght].ttf",
+        "sha256": "5e6e0af503171c9d7b4be7a22c16f474d7a638cf83a80051d825bcc58d664bc3",
+        "axes": {
+          "wght": 400
+        },
+        "license": "ofl/bitter/OFL.txt"
+      },
+      "U+00B6": {
+        "path": "ofl/fraunces/Fraunces-Italic[SOFT,WONK,opsz,wght].ttf",
+        "sha256": "b24448c43702fac4ee856781d461a0dfba8d8e594b6e8e190234b75fed2c0e01",
+        "axes": {
+          "opsz": 144,
+          "wght": 400
+        },
+        "license": "ofl/fraunces/OFL.txt"
+      },
+      "U+2014": {
+        "path": "ofl/ibmplexserif/IBMPlexSerif-Italic.ttf",
+        "sha256": "4b75b38be4673527231f49c48818d090c913d5042dd5c747b525bf6185d29ecb",
+        "axes": {},
+        "license": "ofl/ibmplexserif/OFL.txt"
+      },
+      "U+013E": {
+        "path": "ofl/bitter/Bitter-Italic[wght].ttf",
+        "sha256": "5e6e0af503171c9d7b4be7a22c16f474d7a638cf83a80051d825bcc58d664bc3",
+        "axes": {
+          "wght": 400
+        },
+        "license": "ofl/bitter/OFL.txt"
+      },
+      "U+013D": {
+        "path": "ofl/ibmplexserif/IBMPlexSerif-Italic.ttf",
+        "sha256": "4b75b38be4673527231f49c48818d090c913d5042dd5c747b525bf6185d29ecb",
+        "axes": {},
+        "license": "ofl/ibmplexserif/OFL.txt"
+      },
+      "U+0165": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 75,
+          "opsz": 144,
+          "wght": 400
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      }
+    }
+  },
+  "serifSmallBoldItalic64": {
+    "name": "WeftText-serifSmallBoldItalic-64",
+    "size": 64,
+    "weight": 700,
+    "style": "italic",
+    "draw": "NotoSerifDisplay",
+    "draw_sha256": "83e4e2cf1a0a0b48607fbd3daa342b7abbd186174898fe38dfc862af07434ebb",
+    "drawing_source": {
+      "family": "NotoSerifDisplay",
+      "repository": "https://github.com/google/fonts",
+      "revision": "5026800714d07231937d92eb4cceabf06e05d74e",
+      "path": "ofl/notoserifdisplay/NotoSerifDisplay-Italic[wdth,wght].ttf",
+      "sha256": "daad4d314708839a5c343f26e75467edf6c05a3a726502c98974dd3e240e6516",
+      "axes": {
+        "wdth": 75,
+        "wght": 700
+      },
+      "width_name": "Condensed",
+      "license": "ofl/notoserifdisplay/OFL.txt",
+      "spacing_accents": {},
+      "native_missing_symbols": [
+        "U+00AC",
+        "U+0192",
+        "U+2202",
+        "U+220F",
+        "U+2211",
+        "U+221A",
+        "U+222B"
+      ],
+      "superior": {
+        "unicode": "U+00AE",
+        "uniform_scale": 0.5591836734693878,
+        "vertical_shift_em": 0.303
+      },
+      "private_use_replacements": {
+        "U+E001": "U+FFFD",
+        "U+E002": "U+FFFD"
+      },
+      "supplement": {
+        "name": "NotoSerif-Bold",
+        "sha256": "91762c7e5693b31e3dbf7156c74a8c693d6637272784bef2fceb57c5a8f0ca31",
+        "unicode": [
+          "U+2212",
+          "U+221E",
+          "U+2248",
+          "U+2260",
+          "U+2264",
+          "U+2265",
+          "U+25AA",
+          "U+25AB",
+          "U+25E6"
+        ]
+      }
+    },
+    "ref": "SerifSmall-BoldItalic",
+    "sha256": "7e11211f26f8c288bb7b185982435dba19d6a1d571bc8bcf552fdf2e4cfa7ce1",
+    "alternate_drawings": {
+      "U+0066": {
+        "path": "ofl/andadapro/AndadaPro-Italic[wght].ttf",
+        "sha256": "8544abeadeeda80d70201f444621678ede1aeb140a96d26cd7113bda771ef831",
+        "axes": {
+          "wght": 700
+        },
+        "license": "ofl/andadapro/OFL.txt"
+      },
+      "U+007C": {
+        "path": "ofl/fraunces/Fraunces-Italic[SOFT,WONK,opsz,wght].ttf",
+        "sha256": "b24448c43702fac4ee856781d461a0dfba8d8e594b6e8e190234b75fed2c0e01",
+        "axes": {
+          "opsz": 40.78,
+          "wght": 700
+        },
+        "license": "ofl/fraunces/OFL.txt"
+      },
+      "U+00B6": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 50,
+          "opsz": 40.78,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+2014": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 100,
+          "opsz": 144,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+013E": {
+        "path": "ofl/bitter/Bitter-Italic[wght].ttf",
+        "sha256": "5e6e0af503171c9d7b4be7a22c16f474d7a638cf83a80051d825bcc58d664bc3",
+        "axes": {
+          "wght": 700
+        },
+        "license": "ofl/bitter/OFL.txt"
+      },
+      "U+013D": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 75,
+          "opsz": 144,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+0165": {
+        "path": "ofl/robotoserif/RobotoSerif-Italic[GRAD,opsz,wdth,wght].ttf",
+        "sha256": "695ffbe6bfd0893a8de90b1ea13632e7e838bc7427b818584e1daf82b36b99de",
+        "axes": {
+          "wdth": 50,
+          "opsz": 144,
+          "wght": 700
+        },
+        "license": "ofl/robotoserif/OFL.txt"
+      },
+      "U+2248": {
+        "path": "ofl/playfair/Playfair-Italic[opsz,wdth,wght].ttf",
+        "sha256": "ae0d7a72a93804925040c277b4cd7e0607f48bb68dbbce70e3da6b5949f911ca",
+        "axes": {
+          "wdth": 87.5,
+          "opsz": 5,
+          "wght": 700
+        },
+        "license": "ofl/playfair/OFL.txt"
+      }
+    }
+  }
+}

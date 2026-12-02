@@ -1,0 +1,22 @@
+Weft's Korean, Simplified Chinese, Thai Looped, Lao Looped and Mono fallback assets derive from Google Fonts revision 5026800714d07231937d92eb4cceabf06e05d74e. Each family uses the SIL Open Font License 1.1. The original copyright notice and license accompany each source.
+
+Noto Sans KR — notosanskr.txt
+https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl/notosanskr
+
+Noto Sans SC — notosanssc.txt
+https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl/notosanssc
+
+Noto Sans Thai Looped — notosansthailooped.txt
+https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl/notosansthailooped
+
+Noto Sans Lao Looped — notosanslaolooped.txt
+https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl/notosanslaolooped
+
+Noto Sans Mono — notosansmono.txt
+https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl/notosansmono
+
+scripts/generate-open-fallback.py preserves the Thai and Lao shaping and mark features, selects their script repertoires, and selects symbols in Noto Sans Mono absent from generic Noto Sans. It builds upright, native-size font instances with FreeType-compatible advance rounding.
+
+scripts/generate-cjk-fallback.py subsets Noto Sans KR to Hangul and Han outside the Japanese coverage and Noto Sans SC to Han outside both earlier faces. The subsets retain the original variable weight axis. Their calibrated advances use the same native-size rounding. Chinese glyphs at sizes 32, 36 and 46 share one asset. Its 8192-unit em preserves one-em advances exactly in browser layout. All artwork, shaping and metrics for these families come from the listed open sources.
+
+The WeftJapaneseSymbols, WeftKoreanSymbols and WeftChineseSymbols subsets use the exact public Noto Sans JP v56, KR v39 and SC v40 releases identified by URL and SHA-256 in weft-shaping-provenance.txt. scripts/generate-cjk-symbol-faces.py retains their indexed regional outlines, substitutions, and named-instance advances for covered symbols in the paragraph’s resolved script.

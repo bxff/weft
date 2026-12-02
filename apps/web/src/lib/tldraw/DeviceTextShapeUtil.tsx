@@ -25,7 +25,7 @@ import {
 import { RM_SCALE } from '@weft/rm-ink'
 import { ensureDeviceTextStyles } from './device-text-style'
 import { buildSvgLines, DeviceTextSvgContent, svgContentBounds } from './device-text-svg'
-import { BODY_FAMILY, BODY_PX } from './text-metrics'
+import { BODY_EM_INK, BODY_FAMILY, BODY_LINE_STRIDE_INK, BODY_PX } from './text-metrics'
 import { useInteracting } from './use-interacting'
 
 export interface DeviceTextLine {
@@ -51,7 +51,7 @@ export type DeviceTextShape = TLBaseShape<
  *  visible text and anchors agree. Headings/lists from the stylesheet. */
 export const DEVICE_TEXT_FONT = BODY_FAMILY
 export const DEVICE_TEXT_SIZE = BODY_PX
-export const DEVICE_TEXT_LINE_HEIGHT = (45.546875 * RM_SCALE) / DEVICE_TEXT_SIZE
+export const DEVICE_TEXT_LINE_HEIGHT = BODY_LINE_STRIDE_INK / BODY_EM_INK
 
 const editHandlers = new WeakMap<Editor, {
     canEdit: () => boolean
@@ -64,6 +64,14 @@ export function setDeviceTextCommit(
     handlers: { canEdit: () => boolean; commit: (richText: TLRichText) => void },
 ): void {
     editHandlers.set(editor, handlers)
+}
+
+/** Reuse the frame width used by anchor and hit geometry. Converting from
+ * page pixels can turn an exact native fit into an overflow by one ULP. */
+function nativeTextWidth(shape: DeviceTextShape): number {
+    return typeof shape.meta.nativeTextWidth === 'number'
+        ? shape.meta.nativeTextWidth
+        : Math.fround(shape.props.w / RM_SCALE)
 }
 
 /** Empty column geometry: full bounds for culling/indicator/outline but
@@ -180,7 +188,7 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
                     <g transform={`scale(${RM_SCALE})`}>
                         <DeviceTextSvgContent
                             richText={shape.props.richText}
-                            widthInk={shape.props.w / RM_SCALE}
+                            widthInk={nativeTextWidth(shape)}
                             layoutGen={typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0}
                         />
                     </g>
@@ -189,6 +197,7 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
         }
         return (
             <HTMLContainer
+                data-native-text-width={nativeTextWidth(shape)}
                 style={{
                     width: shape.props.w,
                     height: h,
@@ -216,7 +225,15 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
                         wrap
                         isSelected={false}
                         labelColor="#1a1a18"
-                        textWidth={shape.props.w}
+                        // Resolve line boxes on the native ink grid before painting
+                        // them at page scale. This preserves fractional baselines
+                        // over long paragraphs and keeps the caret in the same DOM.
+                        style={{
+                            width: shape.props.w,
+                            zoom: 1 / RM_SCALE,
+                            transform: `scale(${RM_SCALE})`,
+                            transformOrigin: 'top left',
+                        }}
                         padding={0}
                     />
                 )}
@@ -233,7 +250,7 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
     ): { x: number; y: number; w: number; h: number } | null {
         if (this.editor.getEditingShapeId() === shape.id) return null
         const PAD = 8 // ink; a little air so glyphs don't touch the line
-        const b = svgContentBounds(buildSvgLines(shape.props.richText, shape.props.w / RM_SCALE))
+        const b = svgContentBounds(buildSvgLines(shape.props.richText, nativeTextWidth(shape)))
         if (!b) return { x: 0, y: 0, w: shape.props.w, h: Math.max(shape.props.h, 24) }
         return {
             x: (b.x0 - PAD) * RM_SCALE,

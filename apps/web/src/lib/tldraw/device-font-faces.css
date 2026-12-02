@@ -1,0 +1,129 @@
+/* Native-size device text faces. See static/licenses/weft-text-provenance.txt. */
+
+@font-face {
+    font-family: 'Weft Text 32';
+    font-style: normal;
+    font-weight: 400;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-sansRegular-32.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 32';
+    font-style: normal;
+    font-weight: 700;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-sansBold-32.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 32';
+    font-style: italic;
+    font-weight: 400;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-sansItalic-32.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 32';
+    font-style: italic;
+    font-weight: 700;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-sansBoldItalic-32.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 36';
+    font-style: normal;
+    font-weight: 500;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-sansMedium-36.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 36';
+    font-style: normal;
+    font-weight: 800;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-sansExtraBold-36.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 36';
+    font-style: italic;
+    font-weight: 400;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-sansItalic-36.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 36';
+    font-style: italic;
+    font-weight: 800;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-sansExtraBoldItalic-36.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 46';
+    font-style: normal;
+    font-weight: 400;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-serifSmall-46.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 46';
+    font-style: normal;
+    font-weight: 700;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-serifSmallBold-46.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 46';
+    font-style: italic;
+    font-weight: 400;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-serifSmallItalic-46.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 46';
+    font-style: italic;
+    font-weight: 700;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-serifSmallBoldItalic-46.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 64';
+    font-style: normal;
+    font-weight: 400;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-serifSmall-64.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 64';
+    font-style: normal;
+    font-weight: 700;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-serifSmallBold-64.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 64';
+    font-style: italic;
+    font-weight: 400;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-serifSmallItalic-64.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Weft Text 64';
+    font-style: italic;
+    font-weight: 700;
+    font-display: block;
+    src: url('/fonts/weft-text/WeftText-serifSmallBoldItalic-64.woff2') format('woff2');
+}

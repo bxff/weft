@@ -151,3 +151,19 @@ test('a full page still admits photos that fit and retries skipped imports when 
     expect((await nativeStack(page))[1]).toEqual(firstPhoto)
     await expect.poll(() => skippedPhotoRequests).toBe(1)
 })
+
+test('root text stays below intersecting native ink on open and reload', async ({ page, request }) => {
+    const { RmDocument, createRootText, insertText } = await import('../packages/rm-format/src/index')
+    const sheet = crypto.randomUUID()
+    const seed = RmDocument.parse(await inkRm(1) as never)
+    createRootText(seed, { posX: 0, posY: 0, width: 936 })
+    insertText(seed, null, 'Written after the pen stroke', { authorUuid: AUTHOR })
+    await devicePut(await deviceToken(), DOC, sheet, seed.serialize())
+    await page.goto(`/app/${DOC}/${sheet}`)
+    const nativeOrder = () => page.evaluate(() =>
+        (window as unknown as { __weftEditor?: Editor }).__weftEditor?.getCurrentPageShapesSorted()
+            .filter(shape => shape.type === 'device-text' || shape.meta.rmBrush).map(shape => shape.type) ?? [])
+    await expect.poll(nativeOrder).toEqual(['device-text', 'draw'])
+    await page.reload()
+    await expect.poll(nativeOrder).toEqual(['device-text', 'draw'])
+})

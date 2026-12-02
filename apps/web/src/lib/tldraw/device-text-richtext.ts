@@ -23,11 +23,11 @@
  * don't change the paragraph's kind.
  */
 
-import type { TextParagraph } from '@weft/rm-format'
+import type { TextParagraph, TextSpan } from '@weft/rm-format'
 import { encodeStyleExtra } from '@weft/rm-format'
 import type { TLRichText } from 'tldraw'
 
-type Mark = { type: string }
+type Mark = { type: string; attrs?: { hiddenInStock?: true } }
 type TextNode = { type: 'text'; text: string; marks?: Mark[] }
 type Node = {
     type: string
@@ -123,8 +123,8 @@ function spanNodes(p: TextParagraph): TextNode[] {
     for (const s of p.spans) {
         if (!s.text) continue
         const marks: Mark[] = []
-        if (s.bold) marks.push({ type: 'bold' })
-        if (s.italic) marks.push({ type: 'italic' })
+        if (s.bold && !s.hideBold) marks.push({ type: 'bold' })
+        if (s.italic && !s.hideItalic) marks.push({ type: 'italic' })
         out.push({ type: 'text', text: s.text, ...(marks.length ? { marks } : {}) })
     }
     return out
@@ -196,11 +196,7 @@ export function paragraphsToRichText(paragraphs: TextParagraph[]): TLRichText {
     return { type: 'doc', content } as unknown as TLRichText
 }
 
-export interface RichSegment {
-    text: string
-    bold: boolean
-    italic: boolean
-}
+export type RichSegment = TextSpan
 
 export interface RichLine {
     text: string
@@ -219,8 +215,10 @@ function segmentsOf(node: Node): RichSegment[] {
     const walk = (n: Node | TextNode) => {
         if (n.type === 'text') {
             const t = n as TextNode
-            const bold = !!t.marks?.some((m) => m.type === 'bold')
-            const italic = !!t.marks?.some((m) => m.type === 'italic')
+            const boldMark = t.marks?.find(mark => mark.type === 'bold')
+            const italicMark = t.marks?.find(mark => mark.type === 'italic')
+            const bold = Boolean(boldMark && !boldMark.attrs?.hiddenInStock)
+            const italic = Boolean(italicMark && !italicMark.attrs?.hiddenInStock)
             const last = out[out.length - 1]
             if (last && last.bold === bold && last.italic === italic) last.text += t.text
             else out.push({ text: t.text, bold, italic })
@@ -301,4 +299,30 @@ export function richTextToLines(rt: TLRichText): RichLine[] {
         }
     }
     return lines
+}
+
+/** Resolve the effective style code (paragraph kinds carry it in deviceStyle). */
+function effectiveStyle(line: RichLine): number {
+    if (line.deviceStyle !== null && (line.kind === 'paragraph' ||
+        (line.kind === 'bullet2' && isNativeIndentedPlain(line.deviceStyle, line.indentLevel)))) {
+        return line.deviceStyle
+    }
+    return styleForNodeKind(line.kind, line.deviceStyle).value
+}
+
+/** Heading size codes: h2 = 3 (large serif), h3 = 2 (medium bold sans);
+ *  h1 = legacy HEADING style, no size code. */
+function effectiveSizeCode(line: RichLine): number | undefined {
+    if (line.kind === 'heading2') return 3
+    if (line.kind === 'heading3') return 2
+    return undefined
+}
+
+export function richLineToParagraph(line: RichLine): Omit<TextParagraph, 'startId'> {
+    return {
+        style: effectiveStyle(line),
+        sizeCode: effectiveSizeCode(line),
+        indentLevel: line.indentLevel,
+        spans: line.segments,
+    }
 }

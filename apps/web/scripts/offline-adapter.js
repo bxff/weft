@@ -9,6 +9,12 @@ export function withNotebookOfflineManifest(adapter) {
         ...adapter,
         /** @param {import('@sveltejs/kit').Builder} builder */
         async adapt(builder) {
+            // Bundle the font and shaping notices in one precompressed offline asset.
+            const notices = []
+            for (const name of (await readdir('static/licenses')).filter(name => name.endsWith('.txt')).sort()) {
+                notices.push(name + '\n\n' + await readFile(join('static/licenses', name), 'utf8'))
+            }
+            await writeFile(join(builder.getClientDirectory(), 'licenses/notebook.txt'), notices.join('\n\n'))
             await adapter.adapt(builder)
             const { outDir, version, paths } = builder.config.kit
             const manifest = JSON.parse(await readFile(join(outDir, 'output/client/.vite/manifest.json'), 'utf8'))
@@ -39,16 +45,18 @@ export function withNotebookOfflineManifest(adapter) {
             }
             for (const child of node.dynamicImports) add(child)
 
-            // These are the other notebook renderers: native text/shape
-            // projection fonts and PDF inside the same editor route.
-            for (const child of manifest[editor].dynamicImports ?? []) {
-                if (/\/pdf(?:\.worker\.min)?\.mjs(?:\?url)?$/.test(child)) add(child)
-            }
+            // A notebook first opened with Latin text can acquire a different
+            // script while offline. Include the editor's deferred renderers
+            // (including the HarfBuzz JS and WASM chunks) in the same release.
+            for (const child of manifest[editor].dynamicImports ?? []) add(child)
             assets.add(`${fontPath}ShantellSans.ttf`)
-            for (const font of await readdir('static/fonts/rm')) {
-                if (font.endsWith('.ttf')) assets.add(`${fontPath}rm/${font}`)
+            for (const directory of ['rm', 'weft-text', 'weft-fallback', 'weft-missing', 'weft-shaping']) {
+                for (const font of await readdir(join('static/fonts', directory))) {
+                    if (/\.(?:[ot]tf|ttc|woff2?)$/.test(font)) assets.add(`${fontPath}${directory}/${font}`)
+                }
             }
-            const stablePaths = [`${paths.base}/_app/env.js`, ...[...assets].filter(path => path.startsWith(fontPath))]
+            assets.add(`${paths.base}/licenses/notebook.txt`)
+            const stablePaths = [`${paths.base}/_app/env.js`, ...[...assets].filter(path => !path.startsWith(immutable))]
             const stableHashes = Object.fromEntries(await Promise.all(stablePaths.map(async path => [
                 path,
                 createHash('sha256').update(await readFile(join('build', path.slice(paths.base.length)))).digest('hex'),

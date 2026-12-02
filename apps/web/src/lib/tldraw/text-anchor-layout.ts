@@ -26,24 +26,17 @@ import {
 
 export type { MeasureFn }
 
-/** line top (ink, relative to text top) for a char at (paragraph, offset). */
-export function lineTopOf(
-    paras: ParagraphLayout[],
-    pIdx: number,
-    offset: number,
-    fallback: number,
-): number {
-    const l = paras[pIdx]
-    if (!l) return fallback
-    if (offset < 0) return l.topInk // '\n' opener anchors at the paragraph top
-    let line = 0
-    for (let i = l.lineStarts.length - 1; i >= 0; i--) {
-        if (offset >= l.lineStarts[i]!) {
-            line = i
-            break
-        }
+function lineBoxAt(paragraph: ParagraphLayout | undefined, offset: number) {
+    if (!paragraph) return undefined
+    for (let i = paragraph.lineStarts.length - 1; i > 0; i--) {
+        if (offset >= paragraph.lineStarts[i]!) return paragraph.lineBoxes[i]
     }
-    return l.topInk + line * l.lineStrideInk
+    return paragraph.lineBoxes[0]
+}
+
+/** Line-box top for an anchor or paragraph opener. */
+export function lineTopOf(paras: ParagraphLayout[], pIdx: number, offset: number, fallback: number): number {
+    return lineBoxAt(paras[pIdx], offset)?.top ?? fallback
 }
 
 /**
@@ -59,7 +52,7 @@ export function computeAnchorOffsets(
     if (groups.length === 0) return out
     const text = doc.tree().rootText
     if (!text) return out
-    const paragraphs = linearizeRootText(text)
+    const paragraphs = linearizeRootText(text, { stockPaint: true })
     const chars = rootTextCharPositions(text)
     const { paras, lastLineTopInk } = layoutText(paragraphs, text.width, measure)
     const posY = text.posY
@@ -73,8 +66,8 @@ export function computeAnchorOffsets(
         p0 === undefined
             ? PARA_STRIDE_INK
             : p1 === undefined
-              ? p0.firstBaselineInk + PARA_STRIDE_INK
-              : p1.topInk
+              ? p0.lineBoxes[0]!.baseline + PARA_STRIDE_INK
+              : p1.lineBoxes[0]!.top
     const endY = lastLineTopInk
     // END type 2 attaches to the baseline of the last explicit source
     // position, not the top of the implicit final blank paragraph. A live LF
@@ -89,11 +82,12 @@ export function computeAnchorOffsets(
         const para = paras[pIdx]
         if (para) {
             baselineEndY = last.offset === -1
-                ? para.firstBaselineInk + (para.lineStarts.length - 1) * para.lineStrideInk
-                : lineTopOf(paras, pIdx, last.offset, endY) + para.baselineOffsetInk
+                ? para.lineBoxes.at(-1)!.baseline
+                : lineBoxAt(para, last.offset)!.baseline
         }
     }
     const charAt = new Map(chars.map((c) => [crdtIdKey(c.id), c]))
+    const tails = new Map(chars.flatMap(c => c.surrogateTail ? [[crdtIdKey(c.surrogateTail), c]] : []))
 
     for (const g of groups) {
         let dy: number
@@ -105,24 +99,14 @@ export function computeAnchorOffsets(
             dy = posY + (g.anchorType === 2 ? baselineEndY : endY)
             dx = g.originX ?? posX
         } else {
-            const pos = charAt.get(crdtIdKey(g.anchorId))
+            const key = crdtIdKey(g.anchorId)
+            const pos = (g.anchorType === 2 ? tails.get(key) : undefined) ?? charAt.get(key)
             // Anchor to a vanished char degrades to end-of-text. '\n' opener
             // (offset -1) anchors at its line's top; a mid-line char (offset
             // >= 0) anchors at that line's baseline.
             if (pos) {
-                const para = paras[pos.paragraphIndex]
-                if (pos.offset >= 0 && para) {
-                    let lineIdx = 0
-                    for (let i = para.lineStarts.length - 1; i >= 0; i--) {
-                        if (pos.offset >= para.lineStarts[i]!) {
-                            lineIdx = i
-                            break
-                        }
-                    }
-                    dy = posY + para.firstBaselineInk + lineIdx * para.lineStrideInk
-                } else {
-                    dy = posY + lineTopOf(paras, pos.paragraphIndex, pos.offset, endY)
-                }
+                const box = lineBoxAt(paras[pos.paragraphIndex], pos.offset)
+                dy = posY + (box ? pos.offset < 0 ? box.top : box.baseline : endY)
             } else {
                 dy = posY + endY
             }
