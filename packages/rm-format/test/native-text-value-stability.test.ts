@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { BlockType, writeBlock } from '../src/blocks'
-import { crdtId, deleteText, insertText, linearizeRootText, mergeRootTextInto, RmDocument, RootTextWireConflict } from '../src/index'
+import { createRootText, crdtId, deleteText, insertText, linearizeRootText, mergeRootTextInto, RmDocument, RootTextWireConflict } from '../src/index'
 import { TaggedBlockWriter } from '../src/tagged-block'
 
 const AUTHOR = '3db60462-7158-4c31-a2dd-0f47d0064342'
@@ -67,6 +67,13 @@ test('an unknown trailing value field remains an opaque byte-exact block', () =>
     const original = nativePage('opaque', undefined, 6)
     const document = RmDocument.parse(original)
     expect(document.rootTextBlock).toBeNull()
+    expect(document.serialize()).toEqual(original)
+})
+
+test('creating text does not add a second root beside an opaque native text block', () => {
+    const original = nativePage('opaque', undefined, 6)
+    const document = RmDocument.parse(original)
+    expect(() => createRootText(document)).toThrow(RootTextWireConflict)
     expect(document.serialize()).toEqual(original)
 })
 

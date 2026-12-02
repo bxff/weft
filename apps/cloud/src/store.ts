@@ -157,12 +157,15 @@ export class CheckpointUnavailableError extends Error {
 export class UnsupportedEraseFold extends Error {}
 
 export class NativeBranchConflict extends Error {
-  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch") {
+  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch" | "native-authority-changed") {
     super(reason);
   }
 }
 
-type NativeBranchProof = { head: string; baseSha256: string; deviceDigest: string };
+export type NativeBranchProof = {
+  head: string; baseSha256: string; deviceDigest: string;
+  authority?: { expected: string; current: string };
+};
 
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
@@ -376,6 +379,13 @@ export class CloudStore {
         ? mkdtempSync(join(tmpdir(), "weft-files-"))
         : join(dirname(resolve(path)), `${basename(path)}-files`);
     if (readOnly) return;
+    // Inspect both tables before the additive migrations erase their age.
+    // Guarded image publication was introduced with both receipt columns.
+    const snapshotColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_snapshots)").all();
+    const floorColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_floors)").all();
+    const predatesGuardedImages = snapshotColumns.length > 0 && floorColumns.length > 0 &&
+      !snapshotColumns.some(({ name }) => name === "publication") &&
+      !floorColumns.some(({ name }) => name === "publication_floor");
     mkdirSync(this.filesDir, { recursive: true });
     // Required for the usage counters: `files` is written INSERT OR REPLACE, and
     // SQLite fires a replaced row's AFTER DELETE trigger only with
@@ -406,6 +416,7 @@ export class CloudStore {
             CREATE TABLE IF NOT EXISTS assets (
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
                 file TEXT NOT NULL, bytes BLOB NOT NULL, etag TEXT,
+                guarded_write INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (user_id, doc, page, file)
             );
             CREATE TABLE IF NOT EXISTS recovery_epochs (
@@ -651,6 +662,11 @@ export class CloudStore {
     if (!(this.db.query<{ name: string }, []>("PRAGMA table_info(assets)").all())
       .some((column) => column.name === "etag")) {
       this.db.run("ALTER TABLE assets ADD COLUMN etag TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('assets') WHERE name='guarded_write'").get()) {
+      // Later historical rows may have come from either route. Protect those
+      // bytes unless a writer proves the predecessor.
+      this.db.run(`ALTER TABLE assets ADD COLUMN guarded_write INTEGER NOT NULL DEFAULT ${predatesGuardedImages ? 0 : 1}`);
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='sha256'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN sha256 TEXT");
@@ -1876,19 +1892,26 @@ export class CloudStore {
     checkAdmission: () => void, checkStorage: (before: number, after: number) => void,
   ): { revision: string; changed: boolean; merged: boolean; branchSha256: string } {
     const branchSha256 = sha256hex(bytes);
-    const captureId = sha256hex(Buffer.from(JSON.stringify([
+    const capture = [
       proof.deviceDigest, baseRevision, proof.baseSha256, proof.head, branchSha256,
-    ])));
+    ];
+    // Keep legacy receipts under their original key. A v2 retry must prove
+    // the exact authority from the original request, including after restart.
+    const captureId = sha256hex(Buffer.from(JSON.stringify(proof.authority
+      ? ["native-branch-v2", proof.authority.expected, ...capture] : capture)));
     return this.publishGuardedPage(user, doc, page, () => {
       if (!this.isOpModePage(user, doc, page)) {
         throw new NativeBranchConflict("native-base-unproven");
       }
-      const current = this.reconstructDevicePage(user, doc, page);
       const prior = this.db.query<
         { op_seq: number; snapshot_seq: number; merged: number }, [string, string, string, string, string]
       >(`SELECT op_seq, snapshot_seq, merged FROM page_native_branch_receipts
           WHERE user_id=? AND doc=? AND page=? AND capture_id=? AND request_hash=?`)
         .get(user, doc, page, captureId, branchSha256);
+      if (!prior && proof.authority && proof.authority.expected !== proof.authority.current) {
+        throw new NativeBranchConflict("native-authority-changed");
+      }
+      const current = this.reconstructDevicePage(user, doc, page);
       if (prior) {
         return {
           kind: "accepted", revision: opMarker(prior.op_seq, prior.snapshot_seq),
@@ -2698,28 +2721,39 @@ export class CloudStore {
     bytes: Uint8Array,
   ): void {
     this.db.run(
-      "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)",
+      `INSERT INTO assets (user_id, doc, page, file, bytes, etag, guarded_write) VALUES (?, ?, ?, ?, ?, ?, 1)
+       ON CONFLICT(user_id, doc, page, file) DO UPDATE SET bytes=excluded.bytes, etag=excluded.etag`,
       [user, doc, page, file, bytes, sha256hex(bytes)],
     );
   }
 
-  /** Device writes must prove the predecessor (or prove the filename is new). */
+  /** A raw upload can replace legacy assets. An accepted guarded upload
+   *  enrolls that filename so later writes must prove the predecessor. */
   putAssetConditionally<T>(
     user: string, doc: string, page: string, file: string, bytes: Uint8Array,
-    expected: string | null, admit: (growth: number) => T | null,
+    expected: string | null | undefined, admit: (growth: number) => T | null,
   ): { kind: "accepted"; changed: boolean; digest: string } | { kind: "stale" } | { kind: "blocked"; response: T } {
     const digest = sha256hex(bytes);
+    const key: [string, string, string, string] = [user, doc, page, file];
+    const guarded = expected !== undefined;
     const write = this.db.transaction(() => {
-      const existing = this.getAsset(user, doc, page, file);
-      const current = existing ? sha256hex(existing) : null;
-      // A lost acknowledgment can retry the same bytes without spending quota.
-      if (current === digest) return { kind: "accepted", changed: false, digest } as const;
-      if (current !== expected) return { kind: "stale" } as const;
-      const response = admit(Math.max(0, bytes.length - (existing?.length ?? 0)));
+      const existing = this.db.query<{ bytes: Uint8Array; guarded_write: number }, typeof key>(
+        "SELECT bytes, guarded_write FROM assets WHERE user_id=? AND doc=? AND page=? AND file=?",
+      ).get(...key);
+      const current = existing ? sha256hex(existing.bytes) : null;
+      // An exact retry or same-byte enrollment neither replaces nor charges the asset.
+      if (current === digest) {
+        if (guarded && !existing?.guarded_write) this.db.run(
+          "UPDATE assets SET guarded_write=1 WHERE user_id=? AND doc=? AND page=? AND file=?", key,
+        );
+        return { kind: "accepted", changed: false, digest } as const;
+      }
+      if (guarded ? current !== expected : existing?.guarded_write) return { kind: "stale" } as const;
+      const response = admit(Math.max(0, bytes.length - (existing?.bytes.length ?? 0)));
       if (response !== null) return { kind: "blocked", response } as const;
       this.db.run(
-        "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag) VALUES (?, ?, ?, ?, ?, ?)",
-        [user, doc, page, file, bytes, digest],
+        "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag, guarded_write) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [...key, bytes, digest, guarded ? 1 : 0],
       );
       return { kind: "accepted", changed: true, digest } as const;
     });

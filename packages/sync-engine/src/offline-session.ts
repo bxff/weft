@@ -5,7 +5,7 @@
  */
 
 import { encodePublicationBytes, newPublicationId, type BrowserPublication } from './browser-publication'
-import { RmDocument, type CrdtId } from '@weft/rm-format'
+import { assertNoOpaqueRootText, RmDocument, RootTextWireConflict, type CrdtId } from '@weft/rm-format'
 import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, layerRefToId, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, resolveAcceptedTextIds, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
@@ -175,6 +175,7 @@ export class OfflineSession {
     private pendingOps: LocalOp[] = []
     private publication: BrowserPublication | undefined
     private checkpointRelayAuthority: string | null = null
+    private admittingRelayAuthority: string | null = null
     private pendingRelayAuthority: string | null | undefined
     private confirmedPrefix = 0
     private readonly parkedRepairs = new Set<string>()
@@ -757,7 +758,7 @@ export class OfflineSession {
         try {
             return this.buildPendingView()
         } catch (error) {
-            if (!(error instanceof NativeTextReferenceConflict)) throw error
+            if (!(error instanceof NativeTextReferenceConflict || error instanceof RootTextWireConflict)) throw error
             // Pending replay can fail after changing its private working copy.
             // Never paint that partial result or remove the durable queue.
             this.viewIncr = null
@@ -963,6 +964,12 @@ export class OfflineSession {
         }
     }
 
+    private validateRootTextCreation(op: LocalOp): void {
+        if (op.type === 'edit-root-text' && op.create && !this.baseDoc.rootTextBlock) {
+            assertNoOpaqueRootText(this.baseDoc)
+        }
+    }
+
     /** Apply local edits: instant and durable, tablet not required. */
     async apply(ops: LocalOp[], beforeEnqueue?: () => void, publishDelayMs = 0): Promise<void> {
         // Capture the basis the caller edited, not whichever process answers
@@ -973,6 +980,7 @@ export class OfflineSession {
         const authority = authorities.size === 1 ? authorities.values().next().value! : null
         try {
             await this.writePending(async () => {
+                for (const op of captured) this.validateRootTextCreation(op)
                 beforeEnqueue?.()
                 let pendingAuthority = this.pendingRelayAuthority
                 if (this.tracksRelayAuthority) {
@@ -1064,6 +1072,7 @@ export class OfflineSession {
             const wasCommitted = this.pendingLocallyCommitted
             try {
                 const result = plan((op) => {
+                    this.validateRootTextCreation(op)
                     this.pendingOps.push(op)
                     this.pendingVersion++
                 })
@@ -1236,7 +1245,8 @@ export class OfflineSession {
         await this.writePending(async () => {
             if (this.disposed || gen !== this.generation || !this.pendingOps.length || this.publication) return
             const relayEpoch = this.checkpointRelayAuthority
-            if (this.tracksRelayAuthority && (!relayEpoch || this.pendingRelayAuthority !== relayEpoch)) {
+            if (this.tracksRelayAuthority && (!relayEpoch || this.pendingRelayAuthority !== relayEpoch ||
+                this.admittingRelayAuthority !== relayEpoch)) {
                 throw this.heldForRelayAuthority()
             }
             if (this.pendingOps.some(op => op.type === 'edit-root-text' && !op.textIntentId && (
@@ -1497,16 +1507,21 @@ export class OfflineSession {
         let legacyPhotoTail = false
         let tailScope: string | undefined
         let observed: string | null | undefined
+        let admittingAuthority: string | null = null
         const expectedAuthority = receiptFold?.authority
         const trackGuardedAuthority = this.tracksRelayAuthority || expectedAuthority !== undefined
         const observeSnapshot = (stamp: string | undefined, scope?: string, guardedSave?: boolean) => {
             snapshotAuthority = stamp
             snapshotScope = scope
             if (!trackGuardedAuthority) return
-            const authority = guardedSave ? stamp ?? null : null
+            // A paused relay can prove a receipt or keep a clean, already
+            // confirmed checkpoint current. Neither path enables fresh writes.
+            const sameCleanCheckpoint = !this.pendingOps.length && stamp === this.checkpointRelayAuthority
+            const authority = guardedSave || expectedAuthority !== undefined || sameCleanCheckpoint ? stamp ?? null : null
             if ((expectedAuthority !== undefined && authority !== expectedAuthority) ||
                 (observed !== undefined && observed !== authority)) throw this.heldForRelayAuthority()
             observed = authority
+            admittingAuthority = guardedSave ? authority : null
         }
         const observeTail = (stamp: string | undefined, scope?: string, legacyWithoutAuthority = false) => {
             tailAuthority = stamp
@@ -1740,6 +1755,7 @@ export class OfflineSession {
         const photoMetadataChanged = !guardedView &&
             (oldImageAuthority?.scope !== this.cachedImageAuthority?.scope ||
                 oldImageAuthority?.authority !== this.cachedImageAuthority?.authority)
+        this.admittingRelayAuthority = admittingAuthority
         receiptFold?.complete?.()
         let repaintNeeded = false
         const observeConfirmed = (callback: () => void) => {
