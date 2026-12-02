@@ -2645,7 +2645,8 @@ export class CloudStore {
     if (!understoodRootText(head) || Buffer.compare(head.serialize(), current.bytes) !== 0) return null;
     const next = RmDocument.parse(current.bytes);
     const lineage: RootTextMergeLineage = {
-      ancestor: branch.ancestor, publisher: this.checkpointTextLineage(user, doc, page, current.revision),
+      ancestor: branch.ancestor, ancestorIsIncoming: true,
+      publisher: this.checkpointTextLineage(user, doc, page, current.revision),
       relay: branch.lineage,
     };
     mergeRootTextInto(next, branch.text, lineage);

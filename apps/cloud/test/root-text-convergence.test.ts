@@ -212,7 +212,7 @@ test('equal runs by the same author remain separate when the operation clocks di
     expect(rendered(RmDocument.parse(head(store).bytes))).toBe('Asamesame🪶Z')
 })
 
-test('an unprovable legacy deletion leaves the current and previous copies recoverable', () => {
+test.each(['legacy', 'guarded', 'recoverable'] as const)('an unprovable deletion leaves both copies recoverable (%s)', mode => {
     const { store, initial } = fixture()
     const original = fork(initial.bytes, web, 'same')
     publish(store, original.doc, initial.revision)
@@ -226,7 +226,15 @@ test('an unprovable legacy deletion leaves the current and previous copies recov
     const oldIds = positions(original.doc).filter(position => position.id.part1 === original.start.part1)
         .map(position => position.id)
     deleteText(original.doc, oldIds)
-    expect(() => publish(store, original.doc, originalRevision)).toThrow(RootTextIdentityConflict)
+    const submit = () => {
+        if (mode === 'legacy') return publish(store, original.doc, originalRevision)
+        const batch = { snapshot: encodeSnapshot(original.doc.serialize(), overlay), deltas: [], author: web }
+        return store.publishSnapshot(user, notebook, page, encodeSnapshotBatch(batch), {
+            id: crypto.randomUUID(), baseSeq: Number(originalRevision.split('+')[1]),
+            nativeTextRequired: true, ...(mode === 'recoverable' && { ordinaryBase: originalRevision }),
+        }, () => null, batch)
+    }
+    expect(submit).toThrow(RootTextIdentityConflict)
     expect(head(store)).toEqual(stored)
     expect(rendered(RmDocument.parse(stored.bytes))).toBe('Asame🪶Z')
     expect(rendered(original.doc)).toBe('A🪶Z')
