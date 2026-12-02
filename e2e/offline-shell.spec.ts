@@ -4,12 +4,12 @@ import type { Editor } from 'tldraw'
 const DOC = '11111111-1111-4111-a111-111111111111'
 const AUTH = { authorization: 'Bearer dev:e2e' }
 const FONT = '/fonts/ShantellSans.ttf'
+const STYLED_FONT = '/fonts/projection/WeftOverlayMonoBoldItalic.woff'
 
 type ProjectionWindow = Window & {
     __weftEditor: Editor
     __weftController: { flush(): Promise<void>; schedule(): void }
     __projectionReady?: () => void
-    __projected?: Promise<void>
 }
 
 test('a visited notebook reloads with the whole browser offline and retains its first label', async ({ context, page, request, baseURL }) => {
@@ -30,7 +30,7 @@ test('a visited notebook reloads with the whole browser offline and retains its 
                 return fetch(input, init)
             }
         }
-    }, { origin: baseURL!, font: FONT })
+    }, { origin: baseURL!, font: STYLED_FONT })
     const saved = async () => {
         const response = await request.get(endpoint, { headers: AUTH })
         expect(response.ok()).toBe(true)
@@ -50,26 +50,25 @@ test('a visited notebook reloads with the whole browser offline and retains its 
     await synced()
 
     await page.evaluate(() => sessionStorage.setItem('hold-projection-font', '1'))
+    const protocol = await context.newCDPSession(page)
+    await protocol.send('Network.clearBrowserCache')
+    await protocol.detach()
     await context.setOffline(true)
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(page.getByTestId('sync-status')).toHaveText('offline')
     await expect.poll(visible).toBe(1)
-    await page.waitForFunction(() => !!(window as ProjectionWindow).__projectionReady)
     await page.evaluate(() => {
-        const harness = window as ProjectionWindow
-        const { __weftEditor: editor, __weftController: controller } = harness
-        controller.schedule = () => {}
-        editor.createShape({ type: 'geo', x: 120, y: 120, props: { richText: {
-            type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Pen' }] }],
+        const editor = (window as ProjectionWindow).__weftEditor
+        editor.createShape({ type: 'geo', x: 120, y: 120, props: { font: 'mono', richText: {
+            type: 'doc', content: [{ type: 'paragraph', content: [
+                { type: 'text', text: 'Pen', marks: [{ type: 'bold' }, { type: 'italic' }] },
+            ] }],
         } } })
-        editor.store._flushHistory()
-        harness.__projected = controller.flush()
     })
-    await page.evaluate(async () => {
-        const harness = window as ProjectionWindow
-        harness.__projectionReady!()
-        await harness.__projected
-    })
+    await page.waitForFunction(() => !!(window as ProjectionWindow).__projectionReady)
+    await expect(page.getByTestId('sync-status')).toHaveText('label draft saved')
+    await page.evaluate(() => (window as ProjectionWindow).__projectionReady!())
+    await expect(page.getByTestId('sync-status')).toHaveText('offline')
     expect(await saved()).toHaveLength(1)
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(page.getByTestId('sync-status')).toHaveText('offline')
@@ -83,6 +82,7 @@ test('a visited notebook reloads with the whole browser offline and retains its 
     })
     expect(cached).toContain('/app/shell/shell.html')
     expect(cached).toContain(FONT)
+    expect(cached).toContain(STYLED_FONT)
     expect(cached.every((path) => path === '/app/shell/shell.html' || path === '/_app/env.js' ||
         path.startsWith('/_app/immutable/') || path.startsWith('/fonts/'))).toBe(true)
 

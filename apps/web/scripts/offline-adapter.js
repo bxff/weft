@@ -45,8 +45,10 @@ export function withNotebookOfflineManifest(adapter) {
                 if (/\/pdf(?:\.worker\.min)?\.mjs(?:\?url)?$/.test(child)) add(child)
             }
             assets.add(`${fontPath}ShantellSans.ttf`)
-            for (const font of await readdir('static/fonts/rm')) {
-                if (font.endsWith('.ttf')) assets.add(`${fontPath}rm/${font}`)
+            for (const [directory, extension] of [['rm', '.ttf'], ['projection', '.woff']]) {
+                for (const font of await readdir(`static/fonts/${directory}`)) {
+                    if (font.endsWith(extension)) assets.add(`${fontPath}${directory}/${font}`)
+                }
             }
             const stablePaths = [`${paths.base}/_app/env.js`, ...[...assets].filter(path => path.startsWith(fontPath))]
             const stableHashes = Object.fromEntries(await Promise.all(stablePaths.map(async path => [
