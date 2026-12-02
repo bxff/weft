@@ -18,29 +18,29 @@ function endpoint(id: string) {
     return '/api/documents/' + DOC + '/pages/' + id + '/rm'
 }
 
-async function anchoredText(text: string) {
+async function anchoredText(text: string, width = 224, anchor = 'سلام') {
     const { first } = await anchoredReflowPushes()
     const doc = RmDocument.parse(first)
     const root = doc.rootTextBlock!.text
     deleteText(doc, rootTextCharPositions(root).map(char => char.id))
-    root.width = 224
+    root.width = width
     root.posX = -360
     root.posY = 240
     insertText(doc, null, text, { authorUuid: AUTHOR })
-    const target = rootTextCharPositions(root).find(char => !char.deleted && char.offset === text.lastIndexOf('سلام'))
+    const target = rootTextCharPositions(root).find(char => !char.deleted && char.offset === text.lastIndexOf(anchor))
     const group = doc.blocks.find(block => block.type === 'treeNode' && block.anchorId)
     if (target && group?.type === 'treeNode' && group.anchorId) group.anchorId.value = target.id
     return doc
 }
 
-async function holdArabic(page: Page) {
+async function holdFont(page: Page, path = arabicFont) {
     let release!: () => void
     const ready = new Promise<void>(resolve => { release = resolve })
-    await page.route('**' + arabicFont, async route => {
+    await page.route('**' + path, async route => {
         await ready
         await route.continue().catch(() => {})
     })
-    return { release, started: page.waitForRequest(request => new URL(request.url()).pathname === arabicFont) }
+    return { release, started: page.waitForRequest(request => new URL(request.url()).pathname === path) }
 }
 
 async function projection(page: Page) {
@@ -67,7 +67,7 @@ test('cold contextual text projects its native wrap and anchor only after its lo
     const initial = await anchoredText(source)
     const id = crypto.randomUUID()
     expect((await request.put(endpoint(id), { data: Buffer.from(initial.serialize()) })).ok()).toBe(true)
-    const held = await holdArabic(page)
+    const held = await holdFont(page)
     try {
         await page.goto('/app/' + DOC + '/' + id, { waitUntil: 'domcontentloaded' })
         await held.started
@@ -88,12 +88,38 @@ test('cold contextual text projects its native wrap and anchor only after its lo
     }
 })
 
+test('cold mixed RTL text waits for the selected Korean symbol face before projecting anchored ink', async ({ page, request }) => {
+    const initial = await anchoredText('שלום 한＃漢 אבג', 126, '＃')
+    const id = crypto.randomUUID()
+    expect((await request.put(endpoint(id), { data: Buffer.from(initial.serialize()) })).ok()).toBe(true)
+    const held = await holdFont(page, '/fonts/weft-fallback/WeftKoreanSymbols-32-400.woff2')
+    try {
+        const url = '/app/' + DOC + '/' + id
+        await page.goto(url, { waitUntil: 'domcontentloaded' })
+        await held.started
+        await expect(page.locator(inkSelector)).toHaveCount(0)
+        expect(await projection(page)).toBeNull()
+        held.release()
+
+        await expect.poll(async () => (await projection(page))?.rows.map(row => row.replace(/[\u061c\u200e\u200f]/g, '').trimEnd()))
+            .toEqual(['שלום 한', '＃漢', 'אבג'])
+        const accepted = (await projection(page))!
+        expect(accepted.editable).toBe(true)
+        expect(typeof accepted.offset).toBe('number')
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await expect.poll(() => projection(page)).toEqual(accepted)
+        expect(paint(RmDocument.parse(await (await request.get(endpoint(id))).body()))).toEqual(paint(initial))
+    } finally {
+        held.release()
+    }
+})
+
 for (const change of ['local edit', 'remote resync'] as const) {
     test('Latin remains available while Arabic loads for a ' + change, async ({ page, request }) => {
         const initial = await anchoredText('A')
         const id = crypto.randomUUID()
         expect((await request.put(endpoint(id), { data: Buffer.from(initial.serialize()) })).ok()).toBe(true)
-        const held = await holdArabic(page)
+        const held = await holdFont(page)
         const read = async () => RmDocument.parse(await (await request.get(endpoint(id))).body())
         const content = (doc: RmDocument) => linearizeRootText(doc.tree().rootText!)
             .flatMap(p => p.spans.map(span => span.text)).join('')

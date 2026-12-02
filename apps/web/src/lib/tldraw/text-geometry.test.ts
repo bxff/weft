@@ -13,7 +13,7 @@ import { paragraphsToRichText } from './device-text-richtext'
 import { buildSvgLines } from './device-text-svg'
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { createTerminalReserve } from './device-wrap-reserve'
-import { canvasMeasure, devicePaintRanges, INK_PER_PX, japaneseEditorSpacing, layoutText, markedTrailingSpaceStart, penPositions, metricsFor, scriptFontSpans, wrappedBidiContext, type LayoutParagraph } from './text-metrics'
+import { canvasMeasure, contextualFontLoads, devicePaintRanges, INK_PER_PX, japaneseEditorSpacing, layoutText, markedTrailingSpaceStart, penPositions, metricsFor, scriptFontSpans, wrappedBidiContext, type LayoutParagraph } from './text-metrics'
 
 const span = (text: string, bold = false, italic = false) => ({
     text,
@@ -246,6 +246,48 @@ test('mixed missing marks preserve authored text, native pens, and their base fo
     expect(markedTrailingSpaceStart(tagged, 0, tagged.length)).toBeUndefined()
     expect(createTerminalReserve([span('A⃟', true, true)], m)(0, 2)).toBe(1)
     expect(createTerminalReserve([span('A⃟', false, true)], metricsFor(1, 1))(0, 2)).toBe(4)
+})
+
+test('emergency wrap keeps missing combining marks with their base across faces', () => {
+    const prefix = 'M'.repeat(20)
+    for (const mark of ['\u0816', '\u20df']) {
+        const paragraph = para(prefix + 'A' + mark + 'Q')
+        const layout = layoutText([paragraph], 600).paras[0]!
+        expect(layout.lineStarts).toEqual([0, prefix.length])
+        expect(svg([paragraph], 600).map(line => line.runs.map(run => run.text).join('')))
+            .toEqual([prefix, 'A' + mark + 'Q'])
+        expect(layoutText([paragraph], 680).paras[0]!.lineStarts).toEqual([0])
+    }
+})
+
+test('word joiner keeps native space breaks and contributes its selected font height', () => {
+    const plain = layoutText([para('A B V')], 62).paras[0]!
+    for (const [text, start] of [['A B \u2060V', 4], ['A B\u2060 V', 5]] as const) {
+        const layout = layoutText([para(text)], 62).paras[0]!
+        expect(layout.lineStarts).toEqual([0, start])
+        expect(layout.lineWidthsInk).toEqual(plain.lineWidthsInk)
+        expect(layout.lineBoxes).toEqual([
+            { top: 0, baseline: 38.203125, bottom: 51.546875 },
+            { top: 51.546875, baseline: 89.75, bottom: 103.09375 },
+        ])
+    }
+    const mixed = layoutText([para('A あ \u2060V')], 72).paras[0]!
+    expect(mixed.lineStarts).toEqual([0, 4])
+    expect(mixed.lineBoxes.map(line => line.baseline)).toEqual([41.109375, 95.65625])
+})
+
+test('cold shaping loads the same regional face selected in full paragraph context', () => {
+    const paragraph = para('שלום 한：漢')
+    const korean = "400 32px 'Weft Korean Symbols 32'"
+    const calls: Array<{ font: string; text: string }> = []
+    const measure = Object.assign((text: string, font: string) => {
+        calls.push({ font, text })
+        return 16
+    }, { nativeSize: true, supportsShaping: () => true, emojiFontReady: () => true })
+    layoutText([paragraph], 126, measure)
+    const loaded = contextualFontLoads([paragraph])
+    expect(calls).toContainEqual({ font: korean, text: '：' })
+    expect(loaded.filter(item => item.text.includes('：'))).toEqual([{ font: korean, text: '：' }])
 })
 
 test('script boxes suppress native zero-width marks and do not inherit descent on pure box lines', () => {

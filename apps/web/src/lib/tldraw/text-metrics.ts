@@ -450,6 +450,7 @@ export function hasJapaneseAdvance(scalar: string): boolean {
 
 const SOFT_HYPHEN = '\u00ad'
 const ZERO_WIDTH_SPACE = '\u200b'
+const WORD_JOINER = '\u2060'
 
 function isHiddenBreak(text: string): boolean {
     return text === SOFT_HYPHEN || text === ZERO_WIDTH_SPACE
@@ -670,7 +671,7 @@ export function glyphAdvanceInk(
     span?: SpanStyle,
     measure?: MeasureFn,
 ): number {
-    if (isHiddenBreak(ch) || ch === '\u2060') return 0
+    if (isHiddenBreak(ch) || ch === WORD_JOINER) return 0
     if (span?.missingMark) return span.missingMark.widthInk
     if (span?.cjkSymbolFace) {
         const width = cjkSymbolWidth(presentationBase(ch) ?? ch, m, span)
@@ -1125,7 +1126,9 @@ function* indicScriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics
     }
 }
 
-export function* scriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics): Iterable<TextSpan & { family?: string; scriptFace?: DeviceScriptFace; indic?: boolean; indicMark?: boolean }> {
+type ScriptFontSpan = TextSpan & { family?: string; scriptFace?: DeviceScriptFace; indic?: boolean; indicMark?: boolean }
+
+export function* scriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics): Iterable<ScriptFontSpan> {
     for (const span of indicScriptFontSpans(mixedMissingMarkSpans(cjkContextSpans(spans, metrics), metrics), metrics)) {
         if (span.missingMark) {
             yield { ...span, family: "'" + span.missingMark.family + "'" }
@@ -1225,12 +1228,17 @@ export function wrappedBidiContext(text: string, direction: TextDirection) {
 /** Shaped text must be measured in the same contiguous styled runs that
  * the SVG lays out. Measuring Arabic as isolated letters loses joins and
  * ligatures and can then put a whole word on the wrong line. */
-function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure: MeasureFn, direction: TextDirection) {
+function measureShapedText(
+    spans: Iterable<ScriptFontSpan>,
+    m: StyleMetrics,
+    measureForSpan: (span: ScriptFontSpan) => MeasureFn,
+    direction: TextDirection,
+) {
     let offset = 0
-    const scale = measure.nativeSize ? 1 : RM_SCALE
-    const records = Array.from(scriptFontSpans(spans, m), span => {
+    const records = Array.from(spans, span => {
+        const measure = measureForSpan(span)
         const record = { start: offset, end: offset + span.text.length, text: span.text,
-            font: canvasFont(m, span, span.family, measure.nativeSize), span,
+            font: canvasFont(m, span, span.family, measure.nativeSize), span, measure,
             fractions: fractionRuns(span.text, m, span) }
         offset = record.end
         return record
@@ -1246,6 +1254,8 @@ function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure:
         let advance = 0
         for (let i = first; i < records.length && records[i]!.start < end; i++) {
             const r = records[i]!
+            const { measure } = r
+            const scale = measure.nativeSize ? 1 : RM_SCALE
             const from = Math.max(0, start - r.start)
             const to = Math.min(end, r.end) - r.start
             const raw = r.text.slice(from, to)
@@ -1257,14 +1267,14 @@ function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure:
                     slice = slice.replace(/\p{Mark}/gu, ch => missingGlyph(ch, m.emInk,
                         nativeTextWeight(m.emInk, r.span), r.span.italic) ? '\u{10fffd}' : ch)
                 }
-                return measure(slice, r.font, direction)
+                return measure(slice, r.font, direction) / scale
             }
             const fragments = fractionLineGlyphs(r.fractions, from, to)
             if (fragments.length) {
                 // Preserve unrelated shaped fallback joins in the canvas run.
                 const standalone = fractionLineGlyphs(fractionRuns(raw, m, r.span), 0, raw.length)
                 advance += (penPositions(raw, m, r.span, measure, fragments).end -
-                    penPositions(raw, m, r.span, measure, standalone).end) * scale
+                    penPositions(raw, m, r.span, measure, standalone).end)
             }
             if (!text) continue
             if (r.span.indicMark && /^\p{Mark}/u.test(text)) {
@@ -1272,18 +1282,18 @@ function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure:
                 // Indic script in an isolated canvas measurement. Both
                 // advances come from the same offline secondary face.
                 const context = '\ua8f2\u2060'
-                advance += measure(context + text, r.font, direction) - measure(context, r.font, direction)
+                advance += (measure(context + text, r.font, direction) - measure(context, r.font, direction)) / scale
                 continue
             }
             let painted = 0
             for (const { index, parts, segment, kernBeforeInk, kernAfterInk } of devicePaintRanges(text, m, r.span, measure)) {
                 if (painted < index) advance += measureRun(text.slice(painted, index))
-                advance += (kernBeforeInk + kernAfterInk + parts.reduce((total, part) => total + part.widthInk, 0)) * scale
+                advance += kernBeforeInk + kernAfterInk + parts.reduce((total, part) => total + part.widthInk, 0)
                 painted = index + segment.length
             }
             if (painted < text.length) advance += measureRun(text.slice(painted))
         }
-        return advance / scale
+        return advance
     }
 }
 
@@ -1302,7 +1312,8 @@ export function contextualFontLoads(paragraphs: readonly LayoutParagraph[]): { f
         const m = metricsFor(paragraph.style, paragraph.sizeCode, paragraph.indentLevel)
         const direction = paragraphDirection(text)
         const sized = (name: string) => "'Weft " + name + ' ' + m.emInk + "'"
-        for (const span of scriptFontSpans(textPaintSpans(paragraph.spans), m)) {
+        const spans = scriptFontSpans(textPaintSpans(paragraph.spans), m)
+        const captureFor = (span: ScriptFontSpan): MeasureFn => {
             const primary = OPEN_FONT_ADVANCES[spanFontKey(m, span)]
             const capture: MeasureFn = (value, font) => {
                 if (!font.includes(',')) {
@@ -1325,9 +1336,10 @@ export function contextualFontLoads(paragraphs: readonly LayoutParagraph[]): { f
             capture.supportsShaping = () => true
             capture.emojiFontReady = () => true
             capture.japaneseFontReady = () => true
-            if (direction) measureShapedText([span], m, capture, direction)(0, span.text.length)
-            else penPositions(span.text, m, span, capture)
+            return capture
         }
+        if (direction) measureShapedText(spans, m, captureFor, direction)(0, text.length)
+        else for (const span of spans) penPositions(span.text, m, span, captureFor(span))
     }
     return Array.from(requests, ([font, chars]) => ({ font, text: Array.from(chars).join('') }))
 }
@@ -1353,14 +1365,14 @@ function wrapParagraph(
 ): Pick<ParagraphLayout, 'lineStarts' | 'lineWidthsInk' | 'lineHyphens' | 'direction' | 'hasBearingBreak'> {
     const text = spans.map((s) => s.text).join('')
     const direction = paragraphDirection(text)
-    const painted = mixedMissingMarkSpans(cjkContextSpans(textPaintSpans(spans), m), m)
+    const source = textPaintSpans(spans)
+    const painted = mixedMissingMarkSpans(cjkContextSpans(source, m), m)
     const shapedWidth = measure && direction && (measure.supportsShaping?.() ?? true)
-        ? measureShapedText(painted, m, measure, direction)
+        ? measureShapedText(scriptFontSpans(source, m), m, () => measure, direction)
         : undefined
     const cumulative = new Float64Array(text.length + 1)
     const hyphens = new Map<number, number>()
     const leadingKern = new Float64Array(text.length)
-    const measuredUnits: MeasuredUnit[] = []
     const shapedInteriors = new Map<number, MeasuredUnit>()
     let at = 0
     for (const span of painted) {
@@ -1368,7 +1380,6 @@ function wrapParagraph(
         let previous: MeasuredUnit | undefined
         for (const { segment: char, glyph, feature } of measuredPaintUnits(span.text, m, span)) {
             const unit: MeasuredUnit = { index: at, segment: char, glyph, span, previous }
-            measuredUnits.push(unit)
             const next = at + char.length
             if (isHiddenBreak(char)) {
                 if (char === SOFT_HYPHEN) {
@@ -1454,12 +1465,10 @@ function wrapParagraph(
     }
     let previousUnicodeUnit = false
     const finalHyphen = hyphens.get(text.length - 1)
-    const needsUnicodeSegmentation = !/^[ -~]*$/.test(text)
-    const units = shapedInteriors.size || (needsUnicodeSegmentation && typeof Intl.Segmenter !== 'function')
-        ? wrapUnits(text)
-        : measuredUnits
+    // Paint can switch faces inside a cluster. Fit only at source boundaries,
+    // including the native standalone emoji-modifier breaks from wrapUnits.
     const boundaries: number[] = []
-    for (const { index, segment } of units) {
+    for (const { index, segment } of wrapUnits(text)) {
         boundaries.push(index)
         const end = index + segment.length
         if (unicodeBreaks) {
@@ -1573,7 +1582,8 @@ function fontExtentItems(spans: readonly TextSpan[], text: string, m: StyleMetri
             if (HEBREW_SCRIPT.test(segment)) add(from, end, 'Hebrew')
             for (const ch of normalized) {
                 if (primary?.[ch] !== undefined) continue
-                if (openFallbackWidths.has(ch) && (ch === ZERO_WIDTH_SPACE || !/\p{Default_Ignorable_Code_Point}/u.test(ch))) add(from, end, 'Fallback')
+                if (openFallbackWidths.has(ch) && (ch === ZERO_WIDTH_SPACE || ch === WORD_JOINER ||
+                    !/\p{Default_Ignorable_Code_Point}/u.test(ch))) add(from, end, 'Fallback')
                 else if (devanagariWidths.has(ch)) add(from, end, 'Devanagari')
                 else if (hasJapaneseAdvance(ch)) add(from, end, 'Japanese')
             }
