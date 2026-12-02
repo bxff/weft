@@ -1,0 +1,24 @@
+name: Check production notebook shell from a fresh browser
+on:
+  push:
+    branches: [qa/check-public-notebook-shell-20261202]
+permissions:
+  contents: read
+jobs:
+  public-shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install the repository's pinned Playwright and full Chromium
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/weft-shell-qa" --no-audit --no-fund --ignore-scripts playwright@1.60.0
+          node "$RUNNER_TEMP/weft-shell-qa/node_modules/playwright/cli.js" install --with-deps --no-shell chromium
+      - name: Check the live public app and offline shell
+        run: |
+          set -euo pipefail
+          cp .github/qa/public-notebook-shell.mjs "$RUNNER_TEMP/weft-shell-qa/probe.mjs"
+          node "$RUNNER_TEMP/weft-shell-qa/probe.mjs"
