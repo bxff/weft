@@ -14,9 +14,9 @@
     "format": "prettier --write ."
   },
   "devDependencies": {
-    "@playwright/test": "^1.60.0",
+    "@playwright/test": "^1.65.2",
     "oxlint": "^1.0.0",
-    "playwright": "^1.60.0",
+    "playwright": "^1.65.2",
     "prettier": "^3.8.1",
     "typescript": "^5.9.3"
   }
