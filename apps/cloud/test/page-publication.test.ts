@@ -647,6 +647,94 @@ test('a restarted relay confirms a lost native-text reply but a same-sequence ar
     }
 })
 
+test('guarded save admission is limited to the selected account while its exact receipts remain readable', async () => {
+    const { encodeSnapshotBatch, SNAPSHOT_BATCH_CONTENT_TYPE } = await import('@weft/sync-engine')
+    const dir = mkdtempSync(join(tmpdir(), 'weft-guarded-account-'))
+    const db = join(dir, 'relay.sqlite')
+    const env = {
+        CLOUD_DEV_USER: '1', WEFT_ENABLE_GUARDED_SAVES: '1', WEFT_GUARDED_SAVES_ACCOUNT: USER,
+    }
+    const prior = Object.entries(env).map(([key]) => [key, process.env[key]] as const)
+    Object.assign(process.env, env)
+    let relay = startCloud({ port: 0, db })
+    const other = 'other-publisher'
+    const initial = encodeSnapshot(blank, overlay)
+    const snapshot = encodeSnapshot(tabletFile(), overlay)
+    const batch = encodeSnapshotBatch({ snapshot, deltas: [operation], author: 'web' })
+    const endpoint = (route: string) => `http://localhost:${relay.port}/api/documents/${DOC}/pages/${PAGE}/${route}`
+    const read = (user: string) => fetch(endpoint('snapshot'), { headers: { authorization: `Bearer dev:${user}` } })
+    try {
+        const base = relay.store.putSnapshot(...PAGE_KEY, initial)
+        const otherBase = relay.store.putSnapshot(other, DOC, PAGE, initial)
+        const admitted = await read(USER)
+        const epoch = admitted.headers.get('x-weft-snapshot-authority')!
+        expect(admitted.headers.get('x-weft-guarded-save')).toBe('1')
+        const excluded = await read(other)
+        expect(excluded.ok).toBe(true)
+        expect(excluded.headers.get('x-weft-snapshot-authority')).toBe(epoch)
+        expect(excluded.headers.get('x-weft-guarded-save')).toBeNull()
+        const health = await fetch(`http://localhost:${relay.port}/api/health`)
+        expect(await health.json()).not.toHaveProperty('guardedSaveEpoch')
+
+        const id = crypto.randomUUID()
+        const sendSnapshot = (user: string, baseSeq: number, publicationId = id, authority = epoch) => fetch(endpoint('snapshot-batch'), {
+            method: 'POST', body: batch,
+            headers: { authorization: `Bearer dev:${user}`, 'x-weft-save-epoch': authority,
+                'x-snapshot-publication-id': publicationId, 'x-snapshot-base-seq': String(baseSeq), 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE },
+        })
+        const sendOps = (user: string, baseSeq: number, batchId: string, authority = epoch) => fetch(endpoint('ops-batch'), {
+            method: 'POST', body: JSON.stringify({ baseSeq, batch: { ops: [Buffer.from(operation).toString('base64')], author: 'web' } }),
+            headers: { authorization: `Bearer dev:${user}`, 'x-weft-save-epoch': authority, 'x-op-batch-id': batchId,
+                'content-type': 'application/json' },
+        })
+        expect((await sendSnapshot(other, otherBase)).status).toBe(404)
+        expect((await sendOps(other, otherBase, crypto.randomUUID())).status).toBe(404)
+        expect((await fetch(endpoint('snapshot'), {
+            method: 'POST', body: snapshot,
+            headers: { authorization: `Bearer dev:${other}`, 'x-weft-save-epoch': epoch,
+                'x-snapshot-publication-id': id, 'x-snapshot-base-seq': String(otherBase) },
+        })).status).toBe(404)
+        expect(relay.store.latestSnapshotSeq(other, DOC, PAGE)).toBe(otherBase)
+        expect(relay.store.changesSince(other, 0)).toEqual([])
+
+        const published = await sendSnapshot(USER, base)
+        expect(published.status).toBe(200)
+        const snapshotReceipt = await published.json() as { seq: number }
+        const batchId = crypto.randomUUID()
+        const appended = await sendOps(USER, snapshotReceipt.seq, batchId)
+        expect(appended.status).toBe(200)
+        const opReceipt = await appended.json()
+        const changes = relay.store.changesSince(USER, 0)
+
+        relay.stop()
+        process.env.WEFT_GUARDED_SAVES_ACCOUNT = other
+        relay = startCloud({ port: 0, db })
+        const paused = await read(USER)
+        expect(paused.headers.get('x-weft-guarded-save')).toBeNull()
+        const currentEpoch = paused.headers.get('x-weft-snapshot-authority')!
+        expect((await read(other)).headers.get('x-weft-guarded-save')).toBe('1')
+        expect(await (await sendSnapshot(USER, base)).json()).toEqual(snapshotReceipt)
+        expect(await (await sendOps(USER, snapshotReceipt.seq, batchId)).json()).toEqual(opReceipt)
+        for (const wrongAccount of [await sendSnapshot(other, base), await sendOps(other, snapshotReceipt.seq, batchId)]) {
+            expect(wrongAccount.status).toBe(409)
+            expect(await wrongAccount.json()).toMatchObject({ reason: 'save-epoch' })
+        }
+        expect((await sendSnapshot(USER, snapshotReceipt.seq, crypto.randomUUID(), currentEpoch)).status).toBe(404)
+        expect((await sendOps(USER, snapshotReceipt.seq, crypto.randomUUID(), currentEpoch)).status).toBe(404)
+        expect(relay.store.changesSince(USER, 0)).toEqual(changes)
+        expect((await fetch(endpoint('snapshot'), {
+            method: 'PUT', body: initial, headers: { authorization: `Bearer dev:${USER}` },
+        })).status).toBe(200)
+    } finally {
+        relay.stop()
+        for (const [key, value] of prior) {
+            if (value === undefined) delete process.env[key]
+            else process.env[key] = value
+        }
+        rmSync(dir, { recursive: true, force: true })
+    }
+})
+
 test('guarded snapshot publications require both headers and validate the base cursor', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-snapshot-headers-'))
     process.env.CLOUD_DEV_USER = '1'
