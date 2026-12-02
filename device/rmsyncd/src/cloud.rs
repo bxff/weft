@@ -205,6 +205,10 @@ struct CloudState {
     asset_install_intents: Option<asset_install::Intents>,
     #[serde(skip)]
     asset_install_intents_unavailable: bool,
+    #[serde(skip)]
+    page_install_intents: Option<asset_install::Intents>,
+    #[serde(skip)]
+    page_install_intents_unavailable: bool,
     /// Verified local file generations. Recheck against the digest on startup.
     #[serde(skip)]
     asset_file_stamps: HashMap<String, AssetFileStamp>,
@@ -331,6 +335,22 @@ fn load_asset_install_intents(state_path: &Path, store: &Store, cloud: &mut Clou
     }
 }
 
+fn load_page_install_intents(state_path: &Path, store: &Store, cloud: &mut CloudState) {
+    match asset_install::Intents::open_pages(state_path, &cloud.cloud_identity) {
+        Ok(mut intents) => {
+            intents.recover_pages(store, &cloud.pushed);
+            cloud.page_install_intents = Some(intents);
+            cloud.page_install_intents_unavailable = false;
+        }
+        Err(error) => {
+            if !cloud.page_install_intents_unavailable {
+                eprintln!("cloud: could not open first-page intents ({error}); holding native uploads");
+            }
+            cloud.page_install_intents_unavailable = true;
+        }
+    }
+}
+
 pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
     tokio::spawn(async move {
         // Timeouts are load-bearing: suspend pauses CLOCK_MONOTONIC, so pooled
@@ -370,6 +390,7 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
         };
         cloud = reconcile_state_identity(cloud, &identity);
         load_asset_install_intents(&state_path, &state.store, &mut cloud);
+        load_page_install_intents(&state_path, &state.store, &mut cloud);
         if std::env::var("WEFT_TABLET_RECOVERY").as_deref() == Ok("1") {
             let root = state_path.with_file_name("recovery-v1");
             match recovery::Budget::open(&root) {
@@ -494,6 +515,13 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                     if cloud.asset_install_intents_unavailable {
                         load_asset_install_intents(&state_path, &state.store, &mut cloud);
                         if !cloud.asset_install_intents_unavailable {
+                            sweep_etag = None;
+                            startup_sweeps_left = 2;
+                        }
+                    }
+                    if cloud.page_install_intents_unavailable {
+                        load_page_install_intents(&state_path, &state.store, &mut cloud);
+                        if !cloud.page_install_intents_unavailable {
                             sweep_etag = None;
                             startup_sweeps_left = 2;
                         }
@@ -627,7 +655,8 @@ async fn pull_last_opened(state: &AppState, client: &reqwest::Client, config: &C
 fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
     // The feed cursor and deferred pages must be one atomic update. Neither a
     // failed write nor a crash may save the cursor without the deferred edit.
-    let retire = cloud.asset_install_intents.as_ref().is_some_and(asset_install::Intents::needs_retirement);
+    let retire = cloud.asset_install_intents.iter().chain(cloud.page_install_intents.iter())
+        .any(asset_install::Intents::needs_retirement);
     let saved = serde_json::to_vec(cloud).map_err(std::io::Error::other).and_then(|json| {
         if retire { crate::store::atomic_write_durable(path, &json) }
         else { crate::store::atomic_write(path, &json) }
@@ -636,8 +665,10 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
         eprintln!("cloud: could not save local sync state ({error})");
         return false;
     }
-    if let Some(intents) = cloud.asset_install_intents.as_mut().filter(|_| retire) {
-        intents.retire_saved();
+    if retire {
+        for intents in cloud.asset_install_intents.iter_mut().chain(cloud.page_install_intents.iter_mut()) {
+            intents.retire_saved();
+        }
     }
     true
 }
@@ -991,6 +1022,13 @@ async fn push_page(
     };
     let base = cloud.revisions.get(&key).cloned().unwrap_or_default();
     let last_pushed = cloud.pushed.get(&key).map(String::as_str);
+    if cloud.page_install_intents_unavailable || cloud.page_install_intents.as_ref().is_some_and(|intents| {
+        intents.proves(&key, &local_rev, last_pushed)
+    }) {
+        // An interrupted relay download must go through the pull retry, even
+        // if its rename triggered an ordinary tablet change notification.
+        return false;
+    }
     if should_skip_push(&base, last_pushed, &local_rev) {
         return true; // already in sync (see should_skip_push for the two regimes)
     }
@@ -1025,6 +1063,9 @@ async fn push_page(
             if !merged {
                 cloud.deferred_pages.remove(&key);
                 cloud.revisions.insert(key.clone(), ack.revision);
+            }
+            if let Some(intents) = cloud.page_install_intents.as_mut() {
+                intents.settle(&key);
             }
             cloud.pushed.insert(key, local_rev.clone());
             eprintln!("cloud: pushed {doc}/{page}");
@@ -1595,7 +1636,9 @@ async fn reconcile_pulls(
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
             });
-            if needs_pull(cloud.revisions.get(&key).map(String::as_str), cloud_rev)
+            let pending_install = cloud.page_install_intents.as_ref().is_some_and(|intents| intents.is_pending(&key));
+            if (needs_pull(cloud.revisions.get(&key).map(String::as_str), cloud_rev)
+                || (pending_install && !cloud_rev.is_empty()))
                 && !pull_page(state, client, config, cloud, &doc.id, &page.id).await
             {
                 all_ok = false;
@@ -2572,19 +2615,26 @@ async fn pull_page_inner(
         );
         return false;
     }
-    if capture {
+    if capture || cloud.page_install_intents_unavailable {
         return false;
     }
-    if !native_changed {
+    let last_pushed = cloud.pushed.get(&key).map(String::as_str);
+    let pending_install = cloud.page_install_intents.as_ref().is_some_and(|intents| {
+        intents.proves(&key, &local_rev, last_pushed)
+    });
+    if !native_changed && !pending_install {
         cloud.deferred_pages.remove(&key);
         cloud.revisions.insert(key.clone(), cloud_rev);
+        if let Some(intents) = cloud.page_install_intents.as_mut() {
+            intents.settle(&key);
+        }
         cloud.pushed.insert(key, fetched_rev);
         return true;
     }
 
     // A differing page that the tablet has not pushed cannot be overwritten.
     // Push it using the existing causal base and let the relay merge first.
-    if native_changed && has_unpushed_local(&local_rev, cloud.pushed.get(&key).map(String::as_str))
+    if !pending_install && has_unpushed_local(&local_rev, last_pushed)
     {
         if matches!(mode, PullMode::AfterUpload) {
             // Both copies stay intact and the caller keeps this change pending.
@@ -2608,7 +2658,7 @@ async fn pull_page_inner(
         &mut changed,
         None,
         false,
-        (local_rev.is_empty() && !cloud_rev.is_empty()).then_some((cloud_rev.as_str(), fetched_rev.as_str())),
+        ((local_rev.is_empty() || pending_install) && !cloud_rev.is_empty()).then_some((cloud_rev.as_str(), fetched_rev.as_str())),
     )
     .await
     .is_none()
@@ -2616,7 +2666,17 @@ async fn pull_page_inner(
         // Leave the page revision pending until its listed assets can be read.
         return false;
     }
-    match state.store.write_page(doc, page, &local_rev, &bytes).await {
+    let result = if pending_install && !native_changed {
+        state.store.certify_initial_page(doc, page, &local_rev).await
+    } else if let Some(intents) = cloud.page_install_intents.as_mut().filter(|_| local_rev.is_empty() || pending_install) {
+        state.store.write_initial_page(doc, page, &local_rev, &bytes, || {
+            intents.record(&key, cloud.pushed.get(&key).map(String::as_str),
+                (!local_rev.is_empty()).then_some(local_rev.as_str()), &fetched_rev)
+        }).await
+    } else {
+        state.store.write_page(doc, page, &local_rev, &bytes).await
+    };
+    match result {
         Ok(_) => changed.push(format!("{doc}/{page}.rm")),
         Err(WriteError::StaleRevision { current }) => {
             eprintln!(
@@ -2632,6 +2692,9 @@ async fn pull_page_inner(
     }
     cloud.deferred_pages.remove(&key);
     cloud.revisions.insert(key.clone(), cloud_rev);
+    if let Some(intents) = cloud.page_install_intents.as_mut() {
+        intents.settle(&key);
+    }
     cloud.pushed.insert(key, fetched_rev);
     if let Some(conn) = &state.dbus {
         crate::dbus::trigger_reload(conn, doc, &changed).await;
@@ -4001,6 +4064,73 @@ mod tests {
         assert!(state.store.read_page(STAMP_DOC, STAMP_PAGE).is_none());
         assert_eq!(std::fs::read(path.with_file_name(SECOND)).unwrap(), PHOTO);
         assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn first_page_rename_failure_keeps_the_pull_and_revision_pending_across_restart() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const NATIVE: &str = "downloaded native page";
+        const LATEST: &str = "new relay version of the page";
+        let advanced = Arc::new(AtomicBool::new(false));
+        let puts = Arc::new(AtomicUsize::new(0));
+        let page_version = advanced.clone();
+        let requests = puts.clone();
+        let relay = Router::new()
+            .route("/api/documents/{doc}/pages/{page}/rm", get(move || {
+                let advanced = page_version.load(Ordering::SeqCst);
+                async move {
+                    if advanced { ([("x-rm-revision", "ops:5+1")], LATEST) }
+                    else { ([("x-rm-revision", "ops:4+1")], NATIVE) }
+                }
+            }).put(move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+            }))
+            .route("/api/documents/{doc}/pages/{page}/assets", get(|| async {
+                Json(serde_json::json!({"files": []}))
+            }));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", socket.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(socket, relay).await.unwrap() });
+        let disk = tempfile::tempdir().unwrap();
+        let state = AppState {
+            store: Store::new(disk.path().to_path_buf()), dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: disk.path().to_path_buf(),
+        };
+        let state_path = disk.path().join("cloud-state.json");
+        let document = disk.path().join(STAMP_DOC);
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let client = reqwest::Client::new();
+        let mut cloud = CloudState { cloud_identity: "paired relay".to_owned(), ..CloudState::default() };
+        load_page_install_intents(&state_path, &state.store, &mut cloud);
+        crate::store::fail_directory_sync_once(&document);
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, NATIVE.as_bytes());
+        assert!(!cloud.revisions.contains_key(&key));
+        assert!(save(&state_path, &mut cloud));
+
+        cloud = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        load_page_install_intents(&state_path, &state.store, &mut cloud);
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(puts.load(Ordering::SeqCst), 0);
+        crate::store::fail_directory_sync_once(&document);
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(!cloud.revisions.contains_key(&key));
+
+        advanced.store(true, Ordering::SeqCst);
+        crate::store::fail_directory_sync_once(&document);
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, NATIVE.as_bytes(),
+            "a later download must keep the predecessor while its rename is still uncertain");
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, LATEST.as_bytes());
+        assert_eq!(cloud.revisions[&key], "ops:5+1");
+        assert_eq!(puts.load(Ordering::SeqCst), 0);
+        assert!(save(&state_path, &mut cloud));
+        assert!(!cloud.page_install_intents.as_ref().unwrap().needs_retirement());
         server.abort();
     }
 

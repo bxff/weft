@@ -313,6 +313,28 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
     ) -> Result<String, WriteError> {
+        self.write_page_inner(doc, page, base_revision, bytes, None::<fn() -> std::io::Result<()>>).await
+    }
+
+    pub(crate) async fn write_initial_page(
+        &self,
+        doc: &str,
+        page: &str,
+        base_revision: &str,
+        bytes: &[u8],
+        record_install: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<String, WriteError> {
+        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install)).await
+    }
+
+    async fn write_page_inner(
+        &self,
+        doc: &str,
+        page: &str,
+        base_revision: &str,
+        bytes: &[u8],
+        record_install: Option<impl FnOnce() -> std::io::Result<()>>,
+    ) -> Result<String, WriteError> {
         if !safe_id(doc) || !safe_id(page) {
             return Err(WriteError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -323,28 +345,77 @@ impl Store {
         let _guard = lock.lock().await;
 
         let path = self.page_path(doc, page);
-        let current = std::fs::read(&path).ok();
-        let current_rev = current.as_deref().map(sha256_hex).unwrap_or_default();
+        let strict = record_install.is_some();
+        let read_current = || match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if !strict || error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let current_bytes = read_current()?;
+        let current_rev = current_bytes.as_deref().map(sha256_hex).unwrap_or_default();
         if current_rev != base_revision {
             return Err(WriteError::StaleRevision { current: current_rev });
         }
 
-        let old_hash: Option<[u8; 32]> = current.as_deref().map(|c| Sha256::digest(c).into());
+        let old_hash: Option<[u8; 32]> = current_bytes.as_deref().map(|c| Sha256::digest(c).into());
         // First write to an un-annotated page: the doc directory may not exist.
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        atomic_write(&path, bytes)?;
+        if let Some(record_install) = record_install {
+            if current_bytes.is_some() {
+                // The previous proof can be replaced only after the current
+                // pathname is durable. Otherwise a later crash can restore a
+                // still-possible predecessor that the new proof never names.
+                std::fs::File::open(&path)?.sync_all()?;
+                self.sync_document_directory(doc)?;
+            }
+            atomic_write_checked(&path, bytes, true, |_| {
+                record_install()?;
+                if read_current()? != current_bytes {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "page changed before install"));
+                }
+                Ok(())
+            })?;
+            sync_directory(&self.xochitl_dir)?;
+        } else {
+            atomic_write(&path, bytes)?;
+        }
 
         let new_hash: [u8; 32] = Sha256::digest(bytes).into();
-        {
-            let _tree_guard = self.tree_lock.lock().await;
-            if let Err(e) = self.patch_tree(doc, page, old_hash.as_ref(), &new_hash) {
-                eprintln!("store: .tree patch skipped: {e}");
-            }
-            self.touch_metadata(doc);
-        }
+        self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
         Ok(hex::encode(new_hash))
+    }
+
+    pub(crate) async fn certify_initial_page(&self, doc: &str, page: &str, revision: &str) -> Result<String, WriteError> {
+        let lock = self.page_lock(doc, page).await;
+        let _guard = lock.lock().await;
+        let path = self.page_path(doc, page);
+        let mut file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        let new_hash: [u8; 32] = Sha256::digest(&bytes).into();
+        let current = hex::encode(new_hash);
+        if current != revision {
+            return Err(WriteError::StaleRevision { current });
+        }
+        file.sync_all()?;
+        self.sync_document_directory(doc)?;
+        self.finish_page_write(doc, page, None, &new_hash).await;
+        Ok(current)
+    }
+
+    fn sync_document_directory(&self, doc: &str) -> std::io::Result<()> {
+        sync_directory(&self.xochitl_dir.join(doc))?;
+        sync_directory(&self.xochitl_dir)
+    }
+
+    async fn finish_page_write(&self, doc: &str, page: &str, old_hash: Option<&[u8; 32]>, new_hash: &[u8; 32]) {
+        let _tree_guard = self.tree_lock.lock().await;
+        if let Err(e) = self.patch_tree(doc, page, old_hash, new_hash) {
+            eprintln!("store: .tree patch skipped: {e}");
+        }
+        self.touch_metadata(doc);
     }
 
     #[cfg(test)]
