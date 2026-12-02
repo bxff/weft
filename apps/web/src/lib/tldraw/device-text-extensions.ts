@@ -340,15 +340,16 @@ export const richTextConfig = {
             focusText()
             if (editor.view.hasFocus()) entryFocusState.set(editor, editor.state)
 
-            // Chromium can blur the newly mounted text view when it completes
-            // the entry click on the old canvas target. An actual focus move
-            // provides a destination and must be left alone.
+            // Completing the entry click can move focus back to the canvas
+            // container or the page body before the first frame.
             const view = editor.view.dom
+            const doc = view.ownerDocument
+            const canvas = view.closest('.tl-container')
             const restoreEntryFocus = (event: FocusEvent) => {
-                if (event.relatedTarget === null) {
+                if (event.relatedTarget === null || event.relatedTarget === canvas) {
                     queueMicrotask(() => {
-                        const active = document.activeElement
-                        if (document.hasFocus() && active === document.body) focusText()
+                        const active = doc.activeElement
+                        if (doc.hasFocus() && (active === doc.body || (canvas && active === canvas))) focusText()
                     })
                 }
             }
