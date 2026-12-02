@@ -129,12 +129,10 @@
 <style>
     .pricing-stack {
         --overlap: .5rem;
-        --drop: .375rem;
         position: relative;
         isolation: isolate;
         display: flex;
         margin-block: 1.5rem 0;
-        padding-bottom: calc(2 * var(--drop));
     }
     .plan {
         --inset: clamp(1.25rem, 2.6vw, 2rem);
@@ -157,15 +155,16 @@
         margin-inline-start: calc(-1 * var(--overlap));
     }
     .free { z-index: 2; }
-    .plus { z-index: 1; top: var(--drop); }
-    .enterprise { top: calc(2 * var(--drop)); }
+    .plus { z-index: 1; }
     .plan::before {
         position: absolute;
         z-index: -1;
         inset: 0;
-        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.56' numOctaves='2' seed='17' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath d='M0 0h180v180H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='144' height='144'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.43' numOctaves='3' seed='17' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath d='M0 0h144v144H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
+        filter: grayscale(1) contrast(1.65);
+        mask-image: linear-gradient(to top right, transparent 7%, #0004 34%, #000c 68%, black 100%);
         mix-blend-mode: soft-light;
-        opacity: .11;
+        opacity: .48;
         pointer-events: none;
         content: '';
     }
