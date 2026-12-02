@@ -141,24 +141,24 @@ describe('OfflineSession op-mode', () => {
         }
     })
 
-    test('a snapshot-only save keeps its pending prefix if queue retirement fails', async () => {
+    test('a text snapshot remains pending if the write-ahead journal cannot be sealed', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         daemon.subscribe = () => () => {}
         const put = spyOn(daemon, 'putSnapshot')
         const append = spyOn(daemon, 'appendOps')
         const pendingKey = `page/${DOC}/${PAGE}/pending/${AUTHOR_A}`
         const storage = new MemoryStorage()
-        const remove = storage.delete.bind(storage)
-        let failRetirement = true
-        storage.delete = async (key, ...others) => {
-            if (key === pendingKey && failRetirement) throw new Error('Local queue retirement failed')
-            return remove(key, ...others)
+        const seal = storage.setPairStrict.bind(storage)
+        let failSeal = true
+        storage.setPairStrict = async (first, second, mayWrite) => {
+            if (second[0] === pendingKey && failSeal) throw new Error('Local snapshot journal could not be sealed')
+            return seal(first, second, mayWrite)
         }
         const fault = Promise.withResolvers<void>()
         const session = await OfflineSession.open(storage, daemon, DOC, PAGE, {
             clientId: 'client-A', authorUuid: AUTHOR_A, retryIntervalMs: 100_000, onPatch() {},
             onStatus: status => {
-                if (status.state === 'error' && status.detail.includes('Local queue retirement failed')) fault.resolve()
+                if (status.state === 'error' && status.detail.includes('Local snapshot journal could not be sealed')) fault.resolve()
             },
         })
         const edits: LocalOp[] = [
@@ -175,7 +175,7 @@ describe('OfflineSession op-mode', () => {
             const pending = await storage.get(pendingKey)
             expect(pending && JSON.parse(new TextDecoder().decode(pending))).toEqual(edits)
 
-            failRetirement = false
+            failSeal = false
             await settle(session)
             expect(put).toHaveBeenCalledTimes(1)
             expect(append).not.toHaveBeenCalled()

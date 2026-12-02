@@ -80,6 +80,7 @@ export interface ObservedCheckpoint {
     seq: number
     opSeq: number
     nativeTextConvergence?: true
+    recoverableSnapshot?: true
 }
 
 /** Authority and optional account scope of the bearer used for a page read. */
@@ -122,6 +123,7 @@ export interface Transport {
         page: string,
         ops: Uint8Array[],
         author: string | null,
+        canSend?: (scope: string | null) => boolean,
     ): Promise<{ firstSeq: number; lastSeq: number }>
     /** Ops for a page with seq strictly greater than `sinceSeq`, in order.
      *  A checkpoint-stamped range with no authority header is distinguishable
@@ -152,7 +154,8 @@ export interface Transport {
     guardedTextAliases?(doc: string, page: string, seq: number, authority: string):
         Promise<Readonly<Record<string, string>> | undefined>
     /** Store a whole-page snapshot; returns its seq. */
-    putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string): Promise<{ seq: number; merged?: boolean }>
+    putSnapshot?(doc: string, page: string, bytes: Uint8Array, baseRevision?: string,
+        canSend?: (scope: string | null) => boolean): Promise<{ seq: number; merged?: boolean; authority?: string }>
     putImageSnapshot?(doc: string, page: string, bytes: Uint8Array, identity: ImageSnapshotIdentity):
         Promise<{ seq: number; authority: string }>
 }
