@@ -18,7 +18,7 @@ import {
 } from './blocks'
 import { type Line, type Image } from './scene-items'
 import { lww, type LwwValue } from './crdt-id'
-import { SceneTree, buildTree, displayedRootTextBlock } from './scene-tree'
+import { SceneTree, buildTree, displayedRootTextBlock, sceneAuthors } from './scene-tree'
 import { textItemClockSpan } from './text-doc'
 
 export class RmDocument {
@@ -105,18 +105,7 @@ export class RmDocument {
     // --- authors (numbers are file-local; resolve by UUID per document) ---
 
     authorTable(): Map<number, string> {
-        // xochitl appends a new authorIds block when an author joins a page
-        // instead of rewriting the first one, so a file can carry several.
-        // Merge them all (later blocks win per index): reading only the
-        // first block makes later authors' strokes resolve to a null ref
-        // and silently vanish from the render.
-        const merged = new Map<number, string>()
-        for (const block of this.blocks) {
-            if (block.type === 'authorIds') {
-                for (const [index, uuid] of block.authors) merged.set(index, uuid)
-            }
-        }
-        return merged
+        return sceneAuthors(this.blocks)
     }
 
     /** Author index for `uuid`, registering it in the table if missing.

@@ -10,6 +10,7 @@
 
 import { type CrdtId, crdtId, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id'
 import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence'
+import { compareWireUuids } from './blocks'
 import { ParagraphStyle, type Text } from './scene-items'
 
 export interface TextSpan {
@@ -184,18 +185,46 @@ export function compactTextRuns(items: readonly RawTextItem[]): Set<RawTextItem>
     return compact
 }
 
+/** A clock-ordered root text array is an insertion log. A backwards ID
+ * marks a materialized snapshot, whose array already is document order.
+ * This compares raw run starts, even when their scalar intervals overlap. */
+export function isTextSnapshot(items: readonly RawTextItem[], authors?: ReadonlyMap<number, string>): boolean {
+    return items.some(({ itemId }, index) => {
+        if (index === 0) return false
+        const previous = items[index - 1]!.itemId
+        if (itemId.part2 !== previous.part2) return itemId.part2 < previous.part2
+        if (itemId.part1 === previous.part1) return false
+        const a = authors?.get(itemId.part1)
+        const b = authors?.get(previous.part1)
+        return a && b ? compareWireUuids(a, b) < 0 : itemId.part1 < previous.part1
+    })
+}
+
+interface TextLink {
+    id: CrdtId
+    previous?: TextLink | undefined
+    next?: TextLink | undefined
+    deleted: boolean
+    unresolved: boolean
+}
+
 /** Build a scalar-based view of the wire sequence. The anchored stroke and
  * wire splice can address the trailing UTF-16 unit of a scalar, but the
  * editor's sequence and cursor use its leading unit. */
-export function expandRootTextItems(items: readonly RawTextItem[]): {
+export function expandRootTextItems(items: readonly RawTextItem[], authors?: ReadonlyMap<number, string>): {
     sequence: CrdtSequence<string | number>
     tails: Map<string, CrdtId>
     leads: Map<string, CrdtId>
+    nativeIds: CrdtId[]
 } {
     const compact = compactTextRuns(items)
     const expanded: CrdtSequenceItem<string | number>[] = []
     const tails = new Map<string, CrdtId>()
     const leadingIds = new Map<string, CrdtId>()
+    const snapshot = isTextSnapshot(items, authors)
+    const links = new Map<string, TextLink>()
+    let head: TextLink | undefined
+    let tail: TextLink | undefined
     let previousRootTail: CrdtId | undefined
     for (const item of items) {
         // Independent visible string runs with two empty origins are appended
@@ -203,17 +232,35 @@ export function expandRootTextItems(items: readonly RawTextItem[]): {
         // item origins for edits and serialization.
         const independent = item.deletedLength === 0 && typeof item.value === 'string' && item.value.length > 0 &&
             isEndMarker(item.leftId) && isEndMarker(item.rightId)
+        const left = links.get(crdtIdKey(item.leftId))
+        const right = links.get(crdtIdKey(item.rightId))
+        const unresolved = !isEndMarker(item.rightId) && !right
+        // Log entries append at the terminal cursor when the right record
+        // was unavailable. A selection between live records starts after
+        // its left character. Otherwise its known right record locates it.
+        let before: TextLink | undefined
+        if (!snapshot && right && !right.unresolved) {
+            before = typeof item.value === 'number' && !right.deleted && left ? left.next : right
+        }
         const legacy = compact.has(item)
         for (const char of expandItem(item as CrdtSequenceItem<string | number>, legacy)) {
             if (independent) {
                 if (previousRootTail && isEndMarker(char.leftId)) char.leftId = previousRootTail
                 previousRootTail = char.itemId
             }
+            const previous = before ? before.previous : tail
+            const link: TextLink = { id: char.itemId, previous, next: before, deleted: !!item.deletedLength, unresolved }
+            if (previous) previous.next = link
+            else head = link
+            if (before) before.previous = link
+            else tail = link
+            links.set(crdtIdKey(char.itemId), link)
             expanded.push(char)
             if (!legacy && char.deletedLength === 0 && typeof char.value === 'string' && char.value.length === 2) {
                 const tail = crdtId(char.itemId.part1, char.itemId.part2 + 1)
                 tails.set(crdtIdKey(char.itemId), tail)
                 leadingIds.set(crdtIdKey(tail), char.itemId)
+                links.set(crdtIdKey(tail), link)
             }
         }
     }
@@ -221,7 +268,9 @@ export function expandRootTextItems(items: readonly RawTextItem[]): {
     const sequence = new CrdtSequence(tails.size ? expanded.map(char => ({
         ...char, leftId: leading(char.leftId), rightId: leading(char.rightId),
     })) : expanded)
-    return { sequence, tails, leads: leadingIds }
+    const nativeIds: CrdtId[] = []
+    for (let cursor = head; cursor; cursor = cursor.next) nativeIds.push(cursor.id)
+    return { sequence, tails, leads: leadingIds, nativeIds }
 }
 
 /** Stock recognizes the endpoints of one selection by consecutive clocks
@@ -319,8 +368,8 @@ function paragraphStyleKeys(
 }
 
 export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }): TextParagraph[] {
-    const { sequence: expanded, tails } = expandRootTextItems(text.items.allItems())
-    const ids = expanded.orderedIds()
+    const { sequence: expanded, tails, nativeIds } = expandRootTextItems(text.items.allItems(), text.authors)
+    const ids = options?.stockPaint ? nativeIds : expanded.orderedIds()
     if (ids.length === 0) return []
 
     const { winners } = paragraphStyleKeys(text, expanded, ids, tails)
@@ -420,8 +469,7 @@ export interface CharPosition {
 }
 
 export function rootTextCharPositions(text: Text): CharPosition[] {
-    const { sequence: expanded, tails } = expandRootTextItems(text.items.allItems())
-    const ids = expanded.orderedIds()
+    const { sequence: expanded, tails, nativeIds: ids } = expandRootTextItems(text.items.allItems(), text.authors)
     if (ids.length === 0) return []
     const out: CharPosition[] = []
     let i = 0
@@ -470,6 +518,6 @@ export function firstParagraphStyleShadows(text: Text): string[] {
  * opener keys so that rewriting the canonical anchor alone cannot leave
  * a stale visible style. */
 export function paragraphStyleShadows(text: Text): Map<number, string[]> {
-    const { sequence, tails } = expandRootTextItems(text.items.allItems())
-    return paragraphStyleKeys(text, sequence, sequence.orderedIds(), tails).shadows
+    const { sequence, tails, nativeIds } = expandRootTextItems(text.items.allItems(), text.authors)
+    return paragraphStyleKeys(text, sequence, nativeIds, tails).shadows
 }

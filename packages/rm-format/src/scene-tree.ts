@@ -61,11 +61,29 @@ function emptyGroup(nodeId: CrdtId): Group {
     }
 }
 
+export function sceneAuthors(blocks: readonly RmBlock[]): Map<number, string> {
+    // xochitl appends a new authorIds block when an author joins a page
+    // instead of rewriting the first one, so a file can carry several.
+    // Merge them all (later blocks win per index): reading only the
+    // first block makes later authors' strokes resolve to a null ref
+    // and silently vanish from the render.
+    const merged = new Map<number, string>()
+    for (const block of blocks) {
+        if (block.type === 'authorIds') {
+            for (const [index, uuid] of block.authors) merged.set(index, uuid)
+        }
+    }
+    return merged
+}
+
 /** The root text record selected for Weft's single-column view. */
 export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBlock | null {
     for (let i = blocks.length - 1; i >= 0; i--) {
         const block = blocks[i]!
-        if (block.type === 'rootText') return block
+        if (block.type === 'rootText') {
+            block.text.authors = sceneAuthors(blocks)
+            return block
+        }
     }
     return null
 }

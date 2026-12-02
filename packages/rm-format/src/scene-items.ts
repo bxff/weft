@@ -101,6 +101,8 @@ export interface TextStyleValue extends LwwValue<number> {
 
 export interface Text {
     readonly kind: 'text'
+    /** File-local author slots used to resolve equal native operation clocks. */
+    authors?: ReadonlyMap<number, string>
     /** Sequence of string fragments and formatting codes. */
     items: CrdtSequence<string | number>
     /** Paragraph style per anchor char id (key = crdtIdKey). Values beyond

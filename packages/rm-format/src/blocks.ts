@@ -362,6 +362,15 @@ export function uuidToBytesLE(uuid: string): Uint8Array {
     ])
 }
 
+export function compareWireUuids(a: string, b: string): number {
+    const left = uuidToBytesLE(a)
+    const right = uuidToBytesLE(b)
+    for (let i = 0; i < left.length; i++) {
+        if (left[i] !== right[i]) return left[i]! - right[i]!
+    }
+    return 0
+}
+
 function readAuthorIds(reader: TaggedBlockReader, version: BlockVersion): AuthorIdsBlock {
     const count = reader.data.readVaruint()
     const authors = new Map<number, string>()
