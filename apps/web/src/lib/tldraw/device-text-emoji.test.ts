@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { emojiParts, emojiTextFace, EMOJI_FONT, JAPANESE_SYMBOL_FONT } from './device-text-emoji'
-import { devicePaintRanges, glyphAdvanceInk, metricsFor, penPositions } from './text-metrics'
+import { devicePaintRanges, glyphAdvanceInk, japaneseEditorSpacing, metricsFor, penPositions } from './text-metrics'
 import { loadWrapShaping } from './device-wrap-shaping'
 
 beforeAll(async () => {
@@ -68,4 +68,18 @@ test('primary text presentation retains both surrounding kerning pairs', () => {
         expect(projected!.kernAfterInk).toBe(plain.xs[2]! - plain.xs[1]! - glyphAdvanceInk('*', metrics, span))
         expect(penPositions('Q*️Q', metrics, span).xs).not.toEqual(plain.xs)
     }
+})
+
+test('Japanese editor spacing follows the selected face for shared emoji scalars', () => {
+    const span = { text: '日🉐🉑🉐︎🉑️日', bold: false, italic: false }
+    const xl = metricsFor(1, 1)
+    const adjustment = -1 / 64
+    expect(japaneseEditorSpacing([span], xl)).toEqual([
+        { from: 0, to: 1, spacingInk: adjustment },
+        { from: 11, to: 12, spacingInk: adjustment },
+    ])
+    expect(japaneseEditorSpacing([span], metricsFor(1), false)).toEqual([
+        { from: 0, to: 1, spacingInk: 0, widthInk: 32 },
+        { from: 11, to: 12, spacingInk: 0, widthInk: 32 },
+    ])
 })

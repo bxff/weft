@@ -642,3 +642,23 @@ test('only unqualified keycap bases take the surrounding fraction role', () => {
     expectInk(penPositions('c1⁄2‍c', m).end, penPositions('c1⁄2c', m).end)
     expectInk(penPositions('d1⁄2\u2060d', m).end, penPositions('d1⁄2d', m).end)
 })
+
+test('Arabic numeric format signs and Thai baht keep their source font extents', () => {
+    const measure = Object.assign(() => 0, { supportsShaping: () => true })
+    for (const { text, signs, face, ascent } of [
+        { text: 'Qس١Q', signs: ['؅', '۝', '࣢'], face: 'Arabic', ascent: 1.374 },
+        { text: 'QกQ', signs: ['฿'], face: 'ThaiLooped', ascent: 1.25 },
+    ] as const) {
+        for (const size of [0, 1, 2, 3]) {
+            const metrics = metricsFor(1, size)
+            const box = (source: string) => layoutText([{ ...para(source), sizeCode: size }], 1500, measure).paras[0]!
+            for (const sign of signs) {
+                const actual = box('Q' + sign + 'Q')
+                expect(actual.lineBoxes[0]).toEqual(box(text).lineBoxes[0])
+                expect(actual.lineBoxes[0]!.baseline).toBe(4 + Math.floor(ascent * metrics.emInk * 64) / 64)
+                if (face === 'Arabic') expect(actual.direction).toBe('ltr')
+                else expect([...scriptFontSpans([span(sign)], metrics)][0]!.scriptFace).toBe(face)
+            }
+        }
+    }
+})

@@ -11,7 +11,7 @@ const SUPPRESS_BOX_MARKS = /^[\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}\p
 const INVISIBLE = /^[\p{Default_Ignorable_Code_Point}\p{Control}]$/u
 const NONSPACING = /^\p{Nonspacing_Mark}$/u
 
-function hasNativeGlyph(code: number): boolean {
+export function hasNativeGlyph(code: number): boolean {
     let lo = 0
     let hi = NATIVE_CMAP_RANGES.length / 2
     while (lo < hi) {

@@ -142,3 +142,22 @@ for (const change of ['local edit', 'remote resync'] as const) {
         }
     })
 }
+
+test('a failed contextual face leaves no provisional page and reload can retry', async ({ page, request }) => {
+    const initial = await anchoredText(source)
+    const id = crypto.randomUUID()
+    expect((await request.put(endpoint(id), { data: Buffer.from(initial.serialize()) })).ok()).toBe(true)
+    const path = '**' + arabicFont
+    const url = '/app/' + DOC + '/' + id
+    await page.route(path, route => route.abort('failed'))
+    await page.goto(url, { waitUntil: 'domcontentloaded' })
+    await expect(page.getByText(/Native text layout fonts are unavailable/)).toBeVisible()
+    expect(await projection(page)).toBeNull()
+    await expect(page.locator(inkSelector)).toHaveCount(0)
+
+    await page.unroute(path)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await expect.poll(() => projection(page)).toEqual({
+        rows: ['A سلام سلام', 'سلام Z'], offset: 363.5, editable: true,
+    })
+})

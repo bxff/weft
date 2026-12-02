@@ -2,7 +2,7 @@ import type { TextParagraph } from '@weft/rm-format'
 import bidiFactory from 'bidi-js'
 import { emojiParts, EMOJI_FONT, terminalEmojiFontOffset } from './device-text-emoji'
 import { OPEN_FONT_ADVANCES, OPEN_FONT_LIGATURES } from './noto-font-advances'
-import { bidiSource, hasJapaneseAdvance, measuredPaintUnits, scriptFontSpans, spanFontKey, type MeasureFn, type StyleMetrics } from './text-metrics'
+import { bidiSource, hasArabicNumberMark, hasJapaneseAdvance, measuredPaintUnits, scriptFontSpans, spanFontKey, type MeasureFn, type StyleMetrics } from './text-metrics'
 import { minimumRightBearingMagnitude, primaryGlyphReserve, fallbackGlyphReserve, garamondGlyphReserve } from './native-glyph-bearings'
 import { wrapFaceHasGlyph, wrapItemGlyphs, type WrapFamily } from './device-wrap-shaping'
 
@@ -35,6 +35,8 @@ type Cluster = {
 function sourceFamily(family?: string): WrapFamily | undefined {
     if (!family) return
     const name = /^'Weft (.+) \d+'$/.exec(family)?.[1]
+    const symbol = /^(Japanese|Korean|Chinese) Symbols(?: Light)?$/.exec(name ?? '')
+    if (symbol) return symbol[1] as WrapFamily
     if (name === 'Japanese Localized') return 'Japanese'
     if (name === 'Indic') return 'Fallback'
     if (name === 'Indic secondary') return 'Devanagari'
@@ -44,7 +46,7 @@ function sourceFamily(family?: string): WrapFamily | undefined {
 function defaultFamily(text: string, script: string): WrapFamily | undefined {
     const cp = text.codePointAt(0)!
     if (wrapFaceHasGlyph('Fallback', cp)) return 'Fallback'
-    if (script === 'Arab' && wrapFaceHasGlyph('Arabic', cp)) return 'Arabic'
+    if ((script === 'Arab' || hasArabicNumberMark(text)) && wrapFaceHasGlyph('Arabic', cp)) return 'Arabic'
     if (script === 'Hebr' && wrapFaceHasGlyph('Hebrew', cp)) return 'Hebrew'
     if (script === 'Deva' && wrapFaceHasGlyph('Devanagari', cp)) return 'Devanagari'
     if (hasJapaneseAdvance(String.fromCodePoint(cp)) && wrapFaceHasGlyph('Japanese', cp)) return 'Japanese'
@@ -116,7 +118,7 @@ export function createTerminalReserve(spans: readonly TextSpan[], metrics: Style
         }
         let plan = plans.get(item)
         if (!plan) {
-            levels ??= /[\p{Script=Arabic}\p{Script=Hebrew}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(text)
+            levels ??= hasArabicNumberMark(text) || /[\p{Script=Arabic}\p{Script=Hebrew}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(text)
                 ? bidi.getEmbeddingLevels(bidiSource(text)).levels : new Uint8Array(text.length)
             plan = clusterPlan(item, metrics, levels)
             plans.set(item, plan)

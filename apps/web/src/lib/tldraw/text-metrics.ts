@@ -8,9 +8,10 @@ import { FALLBACK_GROUPS } from './open-fallback-widths'
 import bidiFactory from 'bidi-js'
 import { Rules as LineBreakRules } from '@cto.af/linebreak'
 import type { TextParagraph } from '@weft/rm-format'
-import { missingGlyph, REQUIRES_STOCK_SHAPING, SCRIPT_BOX_FONT } from './device-text-missing-glyph'
+import { hasNativeGlyph, missingGlyph, type MissingGlyph, REQUIRES_STOCK_SHAPING, SCRIPT_BOX_FONT } from './device-text-missing-glyph'
 import { EMOJI_FONT, JAPANESE_SYMBOL_FONT, emojiParts, emojiTextFace, emojiKerningBase, unqualifiedKeycapBase, type EmojiPart } from './device-text-emoji'
 import { RM_SCALE } from '@weft/rm-ink'
+import cjkData from './open-cjk-symbol-widths.json'
 import localizedJapaneseTicks from './japanese-localized-advances.json'
 import { JAPANESE_ADVANCE_GROUPS, OPEN_FONT_ADVANCES, OPEN_FONT_KERNING, OPEN_FONT_LIGATURES, OPEN_SCRIPT_EXTENTS } from './noto-font-advances'
 
@@ -247,7 +248,11 @@ export function canvasMeasure(): MeasureFn {
 
 export const INK_PER_PX = 1 / RM_SCALE
 
+type CjkRegion = 'Japanese' | 'Korean' | 'Chinese'
+
 export interface SpanStyle {
+    missingMark?: MissingGlyph
+    cjkSymbolFace?: CjkRegion
     japaneseLocalized?: boolean
     bold?: boolean
     italic?: boolean
@@ -314,37 +319,94 @@ for (const [designEm, ink, characters] of JAPANESE_ADVANCE_GROUPS) {
 
 const jpLocalized: Record<number, Record<number, Record<string, number>>> = localizedJapaneseTicks
 const localizedScalars = new Set(Object.keys(localizedJapaneseTicks[32][400]))
+const cjkWidthKeys = new Map(cjkData.keys.map((key, i) => [key, i]))
+const cjkWidths = new Map<string, number[]>()
+for (const [widths, chars] of cjkData.groups as [number[], string][]) {
+    for (const ch of chars) cjkWidths.set(ch, widths)
+}
+function cjkSymbolWidth(ch: string, m: StyleMetrics, span?: SpanStyle) {
+    const row = cjkWidths.get(ch)
+    if (!row) return
+    const i = cjkWidthKeys.get(m.emInk + '/' + fallbackWeight(m, span))
+    return i === undefined ? undefined : row[i]! / 64
+}
 const neutralScript = /[\p{Script=Common}\p{Script=Inherited}\p{Script=Unknown}]/u
 const localizedScript = /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}]/u
+function cjkRegion(ch: string): CjkRegion {
+    if (/\p{Script=Hangul}/u.test(ch)) return 'Korean'
+    if (/\p{Script=Bopomofo}/u.test(ch)) return 'Chinese'
+    return 'Japanese'
+}
+
+// Qt can fall back for a combining mark independently of its base. Without a
+// font boundary Chromium can select its missing glyph for the whole cluster.
+// The generic Devanagari shaping item already draws its own native .notdef.
+function mixedMissingMarkSpans(spans: readonly TextSpan[], m: StyleMetrics): readonly TextSpan[] {
+    if (!spans.some(span => /\p{Mark}/u.test(span.text))) return spans
+    const result: TextSpan[] = []
+    let changed = false
+    for (const span of spans) {
+        let from = 0
+        for (const { segment, index } of wrapUnits(span.text)) {
+            if (!/\p{Mark}/u.test(segment) || /\p{Script=Devanagari}/u.test(segment)) continue
+            const scalars = Array.from(segment)
+            if (!scalars.some(ch => !/\p{Mark}/u.test(ch) && (hasNativeGlyph(ch.codePointAt(0)!) || garamondGlyph(ch, span.italic)))) continue
+            let at = index
+            for (const ch of scalars) {
+                const to = at + ch.length
+                const missing = /\p{Mark}/u.test(ch) && missingGlyph(ch, m.emInk, nativeTextWeight(m.emInk, span), span.italic)
+                if (missing && missing.family !== SCRIPT_BOX_FONT) {
+                    if (from < at) result.push({ ...span, text: span.text.slice(from, at) })
+                    result.push({ ...span, text: ch, missingMark: missing })
+                    from = to
+                    changed = true
+                }
+                at = to
+            }
+        }
+        if (from < span.text.length || !span.text.length) result.push(from ? { ...span, text: span.text.slice(from) } : span)
+    }
+    return changed ? result : spans
+}
 
 // Qt resolves Common characters against the preceding script, or the first
 // strong script when they lead the paragraph. Combining marks stay with
 // their base. Resolve before wrapping or splitting at native formatting.
-function japaneseScriptSpans(spans: readonly TextSpan[], m: StyleMetrics): readonly (TextSpan & SpanStyle)[] {
-    if (!spans.some(span => [...localizedScalars].some(ch => span.text.includes(ch)))) return spans
-    const text = spans.map(span => span.text).join('')
-    const first = Array.from(text).find(ch => !neutralScript.test(ch))
-    let local = !!first && localizedScript.test(first)
+function cjkContextSpans(spans: readonly TextSpan[], m: StyleMetrics): readonly TextSpan[] {
+    if (!spans.some(span => /[^ -~]/.test(span.text) &&
+        Array.from(span.text).some(ch => cjkWidths.has(ch) || localizedScalars.has(ch)))) return spans
+    const first = Array.from(spans.map(span => span.text).join('')).find(ch => !neutralScript.test(ch)) ?? ''
+    let script = first
     let seenStrong = false
-    const result: (TextSpan & SpanStyle)[] = []
+    const result: TextSpan[] = []
     for (const span of spans) {
-        let start = 0
-        let offset = 0
         const primary = OPEN_FONT_ADVANCES[spanFontKey(m, span)]
+        let from = 0
+        let offset = 0
+        let region: CjkRegion | undefined
+        let localized = false
+        const flush = () => {
+            if (from < offset) result.push({ ...span, text: span.text.slice(from, offset),
+                cjkSymbolFace: region, japaneseLocalized: localized })
+            from = offset
+        }
         for (const ch of span.text) {
             if (!neutralScript.test(ch) && (!seenStrong || !/\p{Mark}/u.test(ch))) {
-                local = localizedScript.test(ch)
+                script = ch
                 seenStrong = true
             }
-            if (local && localizedScalars.has(ch) && primary?.[ch] === undefined &&
-                !openFallbackWidths.has(ch) && !deviceScriptGlyph(ch, span.italic)) {
-                if (start < offset) result.push({ ...span, text: span.text.slice(start, offset) })
-                result.push({ ...span, text: ch, japaneseLocalized: true })
-                start = offset + ch.length
+            const available = (localizedScalars.has(ch) || cjkWidths.has(ch)) &&
+                primary?.[ch] === undefined && !openFallbackWidths.has(ch) && !deviceScriptGlyph(ch, span.italic)
+            const nextLocalized = available && localizedScalars.has(ch) && localizedScript.test(script)
+            const next = available && !nextLocalized && cjkWidths.has(ch) ? cjkRegion(script) : undefined
+            if (region !== next || localized !== nextLocalized) {
+                flush()
+                region = next
+                localized = nextLocalized
             }
             offset += ch.length
         }
-        if (start < offset) result.push({ ...span, text: span.text.slice(start) })
+        flush()
     }
     return result
 }
@@ -412,6 +474,7 @@ function primaryTextSelector(unit: string, metrics: StyleMetrics, span?: SpanSty
 }
 
 export function positionedDeviceParts(text: string, metrics: StyleMetrics, span?: SpanStyle, measure?: MeasureFn, feature?: FractionFeature): DevicePaintPart[] | undefined {
+    if (span?.missingMark) return
     const emoji = positionedEmojiParts(text, metrics, span, measure)
     if (emoji) {
         const keycap = feature && unqualifiedKeycapBase(text)
@@ -570,6 +633,7 @@ export function glyphAdvanceInk(
     measure?: MeasureFn,
 ): number {
     if (isHiddenBreak(ch) || ch === '\u2060') return 0
+    if (span?.missingMark) return span.missingMark.widthInk
     const emoji = positionedEmojiParts(ch, m, span, measure)
     if (emoji) return emoji.reduce((total, part) => total + part.widthInk, 0)
     const presentation = primaryPresentation(ch, m, span)
@@ -598,7 +662,7 @@ export function glyphAdvanceInk(
     if (fallback !== undefined) return fallback
     const [base, ...marks] = Array.from(glyph)
     if (base && marks.length && /^\p{Mark}+$/u.test(marks.join('')) &&
-        marks.every(mark => devanagariWidths.has(mark) || openFallbackInk(mark, m, span) === 0)) {
+        marks.every(mark => devanagariWidths.has(mark) || openFallbackInk(mark, m, span) === 0 || cjkSymbolWidth(mark, m, span) === 0)) {
         const baseAdvance = OPEN_FONT_ADVANCES[font]?.[base]
         if (baseAdvance !== undefined) return baseAdvance * m.emInk +
             marks.reduce((extra, mark) => extra + (openFallbackInk(mark, m, span, true) ?? 0), 0)
@@ -607,6 +671,8 @@ export function glyphAdvanceInk(
         const ticks = jpLocalized[m.emInk]?.[nativeTextWeight(m.emInk, span)]?.[ch]
         if (ticks !== undefined) return ticks / 64
     }
+    const cjk = cjkSymbolWidth(ch, m, span)
+    if (cjk !== undefined) return cjk
     const japanese = japaneseAdvances.get(ch)?.ink[m.emInk]
     if (japanese !== undefined && (!measure || measure.japaneseFontReady)) return japanese
     const missing = missingGlyph(ch, m.emInk, nativeTextWeight(m.emInk, span), span?.italic)
@@ -639,6 +705,8 @@ function pairKernInk(m: StyleMetrics, span: SpanStyle | undefined, previous: str
     // In …*⃣ the base stays in the preceding primary face run. The FE0F
     // of …*️⃣ breaks that kerning pair before the emoji combining mark.
     if (measure?.emojiFontReady) next = emojiKerningBase(next) ?? next
+    if (previous.length > 1) previous = previous.normalize('NFC')
+    if (next.length > 1) next = next.normalize('NFC')
     const face = spanFontKey(m, span)
     const forms = openLigatures(face)
     const primary = OPEN_FONT_ADVANCES[face]
@@ -909,7 +977,9 @@ export function japaneseEditorSpacing(spans: readonly TextSpan[], style: StyleMe
             const from = offset
             offset += segment.length
             const advances = japaneseAdvances.get(segment)
-            if (!advances || primary?.[segment] !== undefined) continue
+            // A Japanese cmap entry can also have a native emoji or symbol
+            // presentation. The selected paint face already supplies its width.
+            if (!advances || primary?.[segment] !== undefined || emojiParts(segment, span.italic)) continue
             const ink = advances.ink[style.emInk]
             if (ink === undefined) continue
             // A system fallback face can have a different advance. Give each
@@ -1002,7 +1072,16 @@ function* indicScriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics
 }
 
 export function* scriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics): Iterable<TextSpan & { family?: string; scriptFace?: DeviceScriptFace; indicMark?: boolean }> {
-    for (const span of indicScriptFontSpans(japaneseScriptSpans(spans, metrics), metrics)) {
+    for (const span of indicScriptFontSpans(mixedMissingMarkSpans(cjkContextSpans(spans, metrics), metrics), metrics)) {
+        if (span.missingMark) {
+            yield { ...span, family: "'" + span.missingMark.family + "'" }
+            continue
+        }
+        if (span.cjkSymbolFace) {
+            const light = fallbackWeight(metrics, span) === 300 ? ' Light' : ''
+            yield { ...span, family: `'Weft ${span.cjkSymbolFace} Symbols${light} ${metrics.emInk}'` }
+            continue
+        }
         if (span.japaneseLocalized) {
             yield { ...span, family: `'Weft Japanese Localized ${metrics.emInk}'` }
             continue
@@ -1040,8 +1119,18 @@ const unicodeLineBreaks = new LineBreakRules()
 const bidi = bidiFactory()
 const RTL_TEXT = /[\p{Script=Arabic}\p{Script=Hebrew}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u
 
+// Some visible Arabic number signs have Script=Common. Their numeric bidi
+// class persists even when no Arabic letters accompany the sign.
+export function hasArabicNumberMark(text: string): boolean {
+    if (!/\p{Format}/u.test(text)) return false
+    for (const ch of text) {
+        if (/\p{Format}/u.test(ch) && bidi.getBidiCharTypeName(ch) === 'AN') return true
+    }
+    return false
+}
+
 function paragraphDirection(text: string): TextDirection | undefined {
-    if (!RTL_TEXT.test(text)) return /[\p{Script=Devanagari}\p{Script=Thai}\p{Script=Lao}]/u.test(text) ? 'ltr' : undefined
+    if (!RTL_TEXT.test(text) && !hasArabicNumberMark(text)) return /[\p{Script=Devanagari}\p{Script=Thai}\p{Script=Lao}]/u.test(text) ? 'ltr' : undefined
     const level = bidi.getEmbeddingLevels(text).paragraphs[0]?.level ?? 0
     return level % 2 ? 'rtl' : 'ltr'
 }
@@ -1201,7 +1290,7 @@ function wrapParagraph(
 ): Pick<ParagraphLayout, 'lineStarts' | 'lineWidthsInk' | 'lineHyphens' | 'direction' | 'hasBearingBreak'> {
     const text = spans.map((s) => s.text).join('')
     const direction = paragraphDirection(text)
-    const painted = japaneseScriptSpans(textPaintSpans(spans), m)
+    const painted = mixedMissingMarkSpans(cjkContextSpans(textPaintSpans(spans), m), m)
     const shapedWidth = measure && direction && (measure.supportsShaping?.() ?? true)
         ? measureShapedText(painted, m, measure, direction)
         : undefined
@@ -1448,7 +1537,7 @@ function lineMetrics(text: string, style: StyleMetrics, generic: boolean, second
     }) as { ascent: number; descent: number }[]
     if (generic) faces.push({ ascent: 1069 / 1000, descent: 293 / 1000 })
     if (secondary) faces.push({ ascent: 896 / 1000, descent: 408 / 1000 })
-    if (ARABIC_SCRIPT.test(text)) faces.push(OPEN_SCRIPT_EXTENTS.Arabic)
+    if (ARABIC_SCRIPT.test(text) || hasArabicNumberMark(text)) faces.push(OPEN_SCRIPT_EXTENTS.Arabic)
     if (HEBREW_SCRIPT.test(text)) faces.push(OPEN_SCRIPT_EXTENTS.Hebrew)
     const boxGlyphs = REQUIRES_STOCK_SHAPING.test(text)
         ? Array.from(wrapUnits(text.trimEnd()), ({ segment }) => {
@@ -1509,7 +1598,7 @@ export function layoutText(
             let offset = 0
             for (const span of scriptFontSpans(textPaintSpans(p.spans), m)) {
                 const end = offset + span.text.length
-                if (span.japaneseLocalized) scriptRuns.push({ start: offset, end, face: 'JapaneseSymbols' })
+                if (span.japaneseLocalized || span.cjkSymbolFace) scriptRuns.push({ start: offset, end, face: 'JapaneseSymbols' })
                 if (span.scriptFace) scriptRuns.push({ start: offset, end, face: span.scriptFace })
                 if (!span.family || measure?.emojiFontReady) {
                     for (const { index, segment } of wrapUnits(span.text)) {

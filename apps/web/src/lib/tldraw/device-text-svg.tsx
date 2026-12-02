@@ -129,7 +129,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 if (b <= a) continue
                 const source = seg.text.slice(a - s0, b - s0)
                 const text = para.lineHyphens[li] && b === end ? source.slice(0, -1) + '-' : source
-                const span = { bold: seg.bold, italic: seg.italic, family: seg.family, japaneseLocalized: seg.japaneseLocalized }
+                const span = { bold: seg.bold, italic: seg.italic, family: seg.family, missingMark: seg.missingMark, japaneseLocalized: seg.japaneseLocalized, cjkSymbolFace: seg.cjkSymbolFace }
                 const fractionGlyphs = fractionLineGlyphs(seg.fractions, a - s0, b - s0)
                 if (para.direction) {
                     const special: { from: number; to: number; run: SvgRun; after?: number }[] = []

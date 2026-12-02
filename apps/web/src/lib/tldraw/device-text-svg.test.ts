@@ -132,6 +132,20 @@ test('native symbol fallback follows italic style and the paragraph script acros
     expect(layoutText([paragraph], 89.203125).paras[0]!.lineStarts).toEqual([0, 2])
 })
 
+test('CJK symbols inherit the regional font and its exact size and weight', () => {
+    const body = metricsFor(1)
+    const style = { bold: false, italic: false }
+    const regions = (text: string) => [...scriptFontSpans([{ text, ...style }], body)]
+        .filter(run => run.cjkSymbolFace).map(run => [run.text, run.cjkSymbolFace])
+    expect(regions('Q⌘①')).toEqual([['⌘①', 'Japanese']])
+    expect(regions('한！Q')).toEqual([['！', 'Korean']])
+    expect(regions('ㄅ！Q')).toEqual([['ㄅ！', 'Chinese']])
+    expect(regions('Q！ㄅ')).toEqual([['！', 'Japanese'], ['ㄅ', 'Chinese']])
+    expect(glyphAdvanceInk('✓', body, style)).toBe(1398 / 64)
+    expect(glyphAdvanceInk('✓', body, { bold: true })).toBe(1480 / 64)
+    expect(glyphAdvanceInk('A⃝', body, style)).toBe(glyphAdvanceInk('A', body, style))
+})
+
 test('Thai and Lao variable glyphs use the native linear outline advances at each weight', () => {
     const heading = metricsFor(1, 2)
     expect(glyphAdvanceInk('ล', heading, { bold: true })).toBe(1414 / 64)

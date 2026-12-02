@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fontTools import subset, unicodedata
 from fontTools.otlLib import builder
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTCollection, TTFont
 from fontTools.ttLib.scaleUpem import scale_upem
 from fontTools.varLib.instancer import instantiateVariableFont
 
@@ -76,6 +76,19 @@ def css_face(family, em, weight, name, style):
 }}"""
 
 
+# These slots follow the public font order in the bundled shaping collection.
+SCRIPT_FACES = {"Arabic": ("Arab", 2), "Hebrew": ("Hebr", 3), "ThaiLooped": ("Thai", 7), "LaoLooped": ("Laoo", 8)}
+
+
+def script_repertoire(family, source):
+    script, slot = SCRIPT_FACES[family]
+    with TTCollection(FONT_DIR.parent / "weft-shaping/WeftShaping.ttc") as collection:
+        other_coverage = set().union(*(f.getBestCmap() for i, f in enumerate(collection.fonts) if i != slot))
+    # Script and Script_Extensions both mark some visible native characters
+    # as Common. Retain those for which this source is the only drawing face.
+    return {c for c in source if script in unicodedata.script_extension(chr(c)) or c not in other_coverage}
+
+
 def build(source, family, base_source=None):
     data = source.read_bytes()
     if sha1(f"blob {len(data)}\0".encode() + data).hexdigest() != BLOBS[family]:
@@ -92,6 +105,10 @@ def build(source, family, base_source=None):
     FONT_DIR.mkdir(parents=True, exist_ok=True)
     design_widths = defaultdict(dict)
     css = []
+    repertoire = None
+    if family in SCRIPT_FACES:
+        with TTFont(source) as original:
+            repertoire = script_repertoire(family, original.getBestCmap())
     for weight in WEIGHTS:
         print(f"Instancing weight {weight}", flush=True)
         variable = TTFont(source, recalcTimestamp=False)
@@ -110,9 +127,8 @@ def build(source, family, base_source=None):
                 cmap.add(0x25CC)
             elif family == "Inherited":
                 cmap = {c for c in cmap if unicodedata.category(chr(c)).startswith("M")}
-        elif family != "Fallback":
-            script = {"Arabic": "Arab", "Hebrew": "Hebr", "ThaiLooped": "Thai", "LaoLooped": "Laoo"}[family]
-            cmap = [c for c in cmap if script in unicodedata.script_extension(chr(c))]
+        elif repertoire is not None:
+            cmap = list(repertoire)
             if family in ("Arabic", "Hebrew"):
                 # HarfBuzz uses the space glyph for default-ignorable characters.
                 cmap.append(0x20)

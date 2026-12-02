@@ -9,6 +9,7 @@
 @import './lib/tldraw/open-laolooped-faces.css';
 @import './lib/tldraw/open-mono-faces.css';
 @import './lib/tldraw/open-cjk-faces.css';
+@import './lib/tldraw/open-cjk-symbol-faces.css';
 @import './lib/tldraw/japanese-localized-faces.css';
 @import './lib/tldraw/open-garamond-faces.css';
 @import 'tailwindcss';
