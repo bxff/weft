@@ -26,8 +26,8 @@ struct Record {
 }
 
 impl Record {
-    fn valid(&self) -> bool {
-        asset_path(&self.key).is_some()
+    fn valid(&self, kind: InstallKind) -> bool {
+        kind.valid_key(&self.key)
             && is_digest(&self.after)
             && self.before.as_deref().is_none_or(is_digest)
             && self.base.as_deref().is_none_or(is_digest)
@@ -39,6 +39,30 @@ impl Record {
 
     fn matches(&self, digest: &str) -> bool {
         self.after == digest || self.before.as_deref() == Some(digest)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InstallKind {
+    Asset,
+    Page,
+}
+
+impl InstallKind {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Asset => "initial-asset-installs-v1",
+            Self::Page => "initial-page-installs-v1",
+        }
+    }
+
+    fn valid_key(self, key: &str) -> bool {
+        match self {
+            Self::Asset => asset_path(key).is_some(),
+            Self::Page => key.split_once('/').is_some_and(|(doc, page)| {
+                store::safe_id(doc) && store::safe_id(page)
+            }),
+        }
     }
 }
 
@@ -55,6 +79,7 @@ struct Pending {
 }
 
 pub(super) struct Intents {
+    kind: InstallKind,
     directory: PathBuf,
     directory_certified: bool,
     scope: String,
@@ -63,9 +88,18 @@ pub(super) struct Intents {
 
 impl Intents {
     pub(super) fn open(state_path: &Path, scope: &str) -> io::Result<Self> {
-        let root = state_path.with_file_name("initial-asset-installs-v1");
+        Self::open_kind(state_path, scope, InstallKind::Asset)
+    }
+
+    pub(super) fn open_pages(state_path: &Path, scope: &str) -> io::Result<Self> {
+        Self::open_kind(state_path, scope, InstallKind::Page)
+    }
+
+    fn open_kind(state_path: &Path, scope: &str, kind: InstallKind) -> io::Result<Self> {
+        let root = state_path.with_file_name(kind.directory());
         let directory = root.join(store::sha256_hex(scope.as_bytes()));
         let mut intents = Self {
+            kind,
             directory,
             directory_certified: false,
             scope: scope.to_owned(),
@@ -119,7 +153,7 @@ impl Intents {
                 .then(|| serde_json::from_slice::<Record>(&bytes).ok())
                 .flatten();
             let record = record.filter(|record| {
-                record.scope == scope && record.valid() && intents.intent_path(&record.key) == path
+                record.scope == scope && record.valid(kind) && intents.intent_path(&record.key) == path
             });
             if let Some(record) = record {
                 intents.pending.insert(
@@ -173,8 +207,28 @@ impl Intents {
 
     pub(super) fn proves(&self, key: &str, digest: &str, known: Option<&str>) -> bool {
         self.pending.get(key).is_some_and(|pending| {
-            !pending.settled && pending.record.covers(known) && pending.record.matches(digest)
+            let record = &pending.record;
+            let already_known = matches!(self.kind, InstallKind::Page) && known == Some(&record.after);
+            !pending.settled && (already_known || record.covers(known)) && record.matches(digest)
         })
+    }
+
+    pub(super) fn is_pending(&self, key: &str) -> bool {
+        self.pending.get(key).is_some_and(|pending| !pending.settled)
+    }
+
+    pub(super) fn recover_pages(&mut self, store: &Store, pushed: &HashMap<String, String>) {
+        for (key, pending) in &mut self.pending {
+            let Some((doc, page)) = key.split_once('/') else { continue };
+            let known = pushed.get(key).map(String::as_str);
+            // The ordinary index can match an earlier copy at the same
+            // path, even when the most recent rename failed to sync.
+            if (known != Some(&pending.record.after) && !pending.record.covers(known))
+                || store.page_path(doc, page).try_exists().is_ok_and(|present| !present)
+            {
+                pending.settled = true;
+            }
+        }
     }
 
     pub(super) fn record(
@@ -200,7 +254,7 @@ impl Intents {
             after: after.to_owned(),
         };
         let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        if !record.valid() || bytes.len() > MAX_RECORD_BYTES {
+        if !record.valid(self.kind) || bytes.len() > MAX_RECORD_BYTES {
             return Err(io::Error::other("invalid initial asset intent"));
         }
         if !self.directory_certified {
