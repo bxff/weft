@@ -4,6 +4,7 @@ on:
     branches: [qa/check-public-notebook-shell-20261202]
 permissions:
   contents: read
+  actions: read
 jobs:
   public-shell:
     runs-on: ubuntu-24.04
@@ -22,3 +23,14 @@ jobs:
           set -euo pipefail
           cp .github/qa/public-notebook-shell.mjs "$RUNNER_TEMP/weft-shell-qa/probe.mjs"
           node "$RUNNER_TEMP/weft-shell-qa/probe.mjs"
+  historical-builds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Identify public notebook releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/qa/public-notebook-history.mjs
