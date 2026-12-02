@@ -4158,11 +4158,10 @@ export class CloudStore {
     ops: Uint8Array[],
     author: string | null,
     checkFoldStorage: () => void,
-    deferAutomaticCompactionOnQuota = true,
   ): { firstSeq: number; lastSeq: number } {
     if (!this.stagedPageFiles) {
       return this.publishPage(user, doc, page, () =>
-        this.appendBrowserOps(user, doc, page, ops, author, checkFoldStorage, deferAutomaticCompactionOnQuota));
+        this.appendBrowserOps(user, doc, page, ops, author, checkFoldStorage));
     }
     const checkpoint = this.db.query<
       { op_seq: number; path: string; size: number; sha256: string | null; unmatched_ink_erases: string | null },
@@ -4186,8 +4185,7 @@ export class CloudStore {
         decodeFoldableOperation(readStoredOp(row));
       }
     }
-    const range = this.appendOps(user, doc, page, ops, author,
-      deferAutomaticCompactionOnQuota ? checkFoldStorage : undefined);
+    const range = this.appendOps(user, doc, page, ops, author, checkFoldStorage);
     if (matches) {
       if ((this.latestSnapshotRow(user, doc, page)?.op_seq ?? 0) < range.lastSeq) {
         this.compact(user, doc, page, { keepAll: true });

@@ -156,7 +156,7 @@ for (const publisher of ['browser', 'tablet'] as const) {
 }
 
 
-test('a guarded receipt and automatic compaction both check the retained lineage before commit', async () => {
+test('a guarded receipt pays for retained lineage and an ordinary append defers compaction', async () => {
     const oldDevUser = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
     const server = startCloud({ port: 0, nativeTextConvergence: true })
@@ -206,17 +206,29 @@ test('a guarded receipt and automatic compaction both check the retained lineage
         store.appendOps(user, doc, page, Array<Uint8Array>(COMPACT_EVERY_N_OPS - 1).fill(op), 'test')
         const oldPage = store.reconstructDevicePage(user, doc, page)
         const oldOps = store.latestOpSeq(user, doc, page)
+        const checkpoint = store.latestSnapshot(user, doc, page)!
+        const aliases = store.guardedTextAliases(user, doc, page, checkpoint.seq)
+        expect(Object.keys(aliases ?? {})).not.toHaveLength(0)
         const used = store.usageBytes(user, 'created')
-        store.setUserQuota(user, 'created', used + store.latestSnapshot(user, doc, page)!.bytes.length + op.length + 128)
-        const compact = await fetch(api + '/ops', {
+        store.setUserQuota(user, 'created', used + checkpoint.bytes.length + op.length + 128)
+        const append = () => fetch(api + '/ops', {
             method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
             body: JSON.stringify({ ops: [Buffer.from(op).toString('base64')] }),
         })
-        expect(compact.status).toBe(507)
-        expect(await compact.json()).toMatchObject({ reason: 'quota', usage: used })
-        expect(store.latestOpSeq(user, doc, page)).toBe(oldOps)
-        expect(store.reconstructDevicePage(user, doc, page)).toEqual(oldPage)
-        expect(store.usageBytes(user, 'created')).toBe(used)
+        const deferred = await append()
+        expect(deferred.status).toBe(200)
+        expect(await deferred.json()).toMatchObject({ firstSeq: oldOps + 1, lastSeq: oldOps + 1 })
+        expect(store.latestOpSeq(user, doc, page)).toBe(oldOps + 1)
+        expect(store.latestSnapshotSeq(user, doc, page)).toBe(checkpoint.seq)
+        expect(store.reconstructDevicePage(user, doc, page).bytes).toEqual(oldPage.bytes)
+        expect(store.usageBytes(user, 'created')).toBe(used + op.length)
+
+        store.setUserQuota(user, 'created', 0)
+        expect((await append()).status).toBe(200)
+        const compacted = store.latestSnapshotSeq(user, doc, page)
+        expect(compacted).toBeGreaterThan(checkpoint.seq)
+        expect(store.guardedTextAliases(user, doc, page, compacted)).toEqual(aliases)
+        expect(store.reconstructDevicePage(user, doc, page).bytes).toEqual(oldPage.bytes)
     } finally {
         server.stop()
         if (oldDevUser === undefined) delete process.env.CLOUD_DEV_USER
