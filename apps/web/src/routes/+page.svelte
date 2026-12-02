@@ -128,7 +128,7 @@
 
 <style>
     .pricing-stack {
-        --overlap: .5rem;
+        --overlap: .875rem;
         position: relative;
         isolation: isolate;
         display: flex;
@@ -147,12 +147,14 @@
         padding: var(--inset) var(--inset) var(--inset) calc(var(--inset) + var(--overlap));
         border: 1px solid #33353a;
         border-radius: 12px;
-        background: radial-gradient(ellipse at 95% 0%, #242a34, #1e2024 66%);
+        background: radial-gradient(ellipse at 95% 0%, #1d2129, #191a1d 68%);
         color: var(--gray-b);
-        box-shadow: 5px 2px 12px #0004;
+        box-shadow: 4px 0 8px #0003;
     }
     .plan + .plan {
         margin-inline-start: calc(-1 * var(--overlap));
+        border-start-start-radius: 0;
+        border-end-start-radius: 0;
     }
     .free { z-index: 2; }
     .plus { z-index: 1; }
@@ -164,7 +166,7 @@
         filter: grayscale(1) contrast(1.65);
         mask-image: linear-gradient(to top right, transparent 7%, #0004 34%, #000c 68%, black 100%);
         mix-blend-mode: soft-light;
-        opacity: .48;
+        opacity: .32;
         pointer-events: none;
         content: '';
     }
@@ -196,6 +198,8 @@
         .plan { --inset: 1.125rem; top: auto; }
         .plan + .plan {
             margin-inline-start: 0;
+            border-start-start-radius: 12px;
+            border-end-start-radius: 12px;
         }
         .plus { top: -.25rem; left: .3125rem; }
         .enterprise { top: -.5rem; left: .625rem; }
