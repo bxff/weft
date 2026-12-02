@@ -241,6 +241,8 @@ export interface SnapshotPublication {
   mayPublish?: boolean;
   /** Part of the receipt identity for a save that requires strict text merge. */
   nativeTextRequired?: boolean;
+  /** Full native ancestor of a recoverable ordinary browser batch. */
+  ordinaryBase?: string;
   id: string;
   baseSeq: number;
 }
@@ -265,6 +267,7 @@ export class SnapshotUnavailable extends CheckpointUnavailableError {}
 type SnapshotPublicationResult<T> =
   | { kind: "accepted"; seq: number; merged: boolean; duplicate: boolean }
   | { kind: "stale"; currentSeq: number }
+  | { kind: "unproven-basis" }
   | { kind: "reused" }
   | { kind: "wrong-epoch" }
   | { kind: "blocked"; response: T };
@@ -2603,7 +2606,7 @@ export class CloudStore {
   private proveStaleRootText(
     user: string, doc: string, page: string, baseSeq: number, currentSeq: number, batch: SnapshotBatch,
   ): StaleRootText | null {
-    if (baseSeq <= 0 || baseSeq >= currentSeq || batch.deltas.length > 0) return null;
+    if (baseSeq <= 0 || baseSeq > currentSeq || batch.deltas.length > 0) return null;
     if (this.db.query(
       "SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq>? AND seq<=? AND revert=1 LIMIT 1",
     ).get(user, doc, page, baseSeq, currentSeq)) return null;
@@ -2668,8 +2671,10 @@ export class CloudStore {
     baseRevision = "",
     checkCheckpointStorage?: (before: number, after: number) => void,
   ): SnapshotPublicationResult<T> {
+    const ordinaryBase = publication?.ordinaryBase;
     const requestHash = publication
-      ? (batch ? "batch:" : "") + (publication.nativeTextRequired ? "native-text:" : "") + sha256hex(bytes)
+      ? (batch ? "batch:" : "") + (publication.nativeTextRequired ? "native-text:" : "") +
+        (ordinaryBase !== undefined ? `ordinary:${ordinaryBase}:` : "") + sha256hex(bytes)
       : null;
     const write = (): SnapshotPublicationResult<T> => {
       let guardedCheckpoint: ReturnType<CloudStore["latestSnapshotReference"]> = null;
@@ -2693,7 +2698,26 @@ export class CloudStore {
         if (publication.mayPublish === false) return { kind: "wrong-epoch" };
         guardedCheckpoint = this.latestSnapshotReference(user, doc, page, true);
         const currentSeq = guardedCheckpoint?.seq ?? 0;
-        if (publication.baseSeq !== currentSeq) {
+        if (ordinaryBase !== undefined) {
+          const marker = parseOpMarker(ordinaryBase);
+          if (!batch || !this.nativeTextConvergence || marker?.snapSeq !== publication.baseSeq) {
+            return { kind: "unproven-basis" };
+          }
+          if (ordinaryBase !== this.deviceRevision(user, doc, page)) {
+            // A stale whole-page batch could replace native layers or images
+            // even when it safely merges the text. The only stale snapshot we
+            // can apply is a proved text-only branch of a retained checkpoint.
+            const retained = this.db.query<{ op_seq: number }, [string, string, string, number]>(
+              "SELECT op_seq FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
+            ).get(user, doc, page, publication.baseSeq);
+            if (retained?.op_seq === marker.opSeq) {
+              staleText = this.proveStaleRootText(user, doc, page, publication.baseSeq, currentSeq, batch);
+            }
+            if (!staleText) return { kind: "unproven-basis" };
+          } else if (publication.baseSeq === 0 && this.hasLegacyPage(user, doc, page)) {
+            return { kind: "unproven-basis" };
+          }
+        } else if (publication.baseSeq !== currentSeq) {
           staleText = this.nativeTextConvergence && batch
             ? this.proveStaleRootText(user, doc, page, publication.baseSeq, currentSeq, batch) : null;
           if (!staleText) return { kind: "stale", currentSeq };
@@ -2706,15 +2730,21 @@ export class CloudStore {
       return this.withCheckpointMetadataQuota(user, doc, page, (): SnapshotPublicationResult<T> => {
         // The exact snapshot proves root-text ancestry. Its op tail can
         // contain ink the sender has not seen, so it proves no ink ancestor.
-        const guardedTextBasis = this.nativeTextConvergence && !staleText && guardedCheckpoint ? {
+        const guardedTextBasis = this.nativeTextConvergence && !staleText && guardedCheckpoint && ordinaryBase === undefined ? {
           ancestor: RmDocument.parse(decodeSnapshot(guardedCheckpoint.readBytes()).rm),
           publisher: this.readCheckpointTextLineage(user, doc, page, guardedCheckpoint.seq),
         } : undefined;
-        if (batch && !staleText) this.appendOps(user, doc, page, batch.deltas, batch.author);
+        if (batch && !staleText) {
+          if (ordinaryBase !== undefined) {
+            // A full checkpoint follows in this transaction. Compaction here
+            // could prune the exact ancestor before we merge the snapshot.
+            this.insertOps(user, doc, page, batch.deltas, batch.author);
+          } else this.appendOps(user, doc, page, batch.deltas, batch.author);
+        }
         // Guarded publications may pin past both existing and newly appended
         // deltas. Do not acknowledge a checkpoint we could not safely merge.
         const saved = staleText ? this.putStaleRootText(user, doc, page, staleText) : this.putSnapshotMerged(
-          user, doc, page, batch?.snapshot ?? bytes, publication ? "" : baseRevision,
+          user, doc, page, batch?.snapshot ?? bytes, ordinaryBase ?? (publication ? "" : baseRevision),
           { requireMerge: publication !== null, ...(guardedTextBasis && { guardedTextBasis }) },
         );
         if (!saved) return { kind: "stale", currentSeq: guardedCheckpoint?.seq ?? 0 };
@@ -4205,6 +4235,15 @@ export class CloudStore {
     author: string | null,
     checkCompactionStorage?: () => void,
   ): { firstSeq: number; lastSeq: number } {
+    const result = this.insertOps(user, doc, page, ops, author);
+    // Compaction trigger: fold this page's outstanding operations.
+    if (ops.length) this.maybeAutoCompact(user, doc, page, checkCompactionStorage);
+    return result;
+  }
+
+  private insertOps(
+    user: string, doc: string, page: string, ops: Uint8Array[], author: string | null,
+  ): { firstSeq: number; lastSeq: number } {
     if (ops.length === 0) {
       const last = this.latestOpSeq(user, doc, page);
       return { firstSeq: last, lastSeq: last };
@@ -4226,10 +4265,6 @@ export class CloudStore {
         lastSeq = seq;
       }
     })();
-    // Compaction trigger: fold the log into a checkpoint once THIS page has
-    // COMPACT_EVERY_N_OPS un-compacted ops of its own. During page publication
-    // this runs after the insert, inside the outer transaction.
-    this.maybeAutoCompact(user, doc, page, checkCompactionStorage);
     return { firstSeq, lastSeq };
   }
 
