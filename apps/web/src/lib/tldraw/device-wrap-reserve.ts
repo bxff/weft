@@ -1,4 +1,5 @@
 import type { TextParagraph } from '@weft/rm-format'
+import type { MissingGlyph } from './device-text-missing-glyph'
 import bidiFactory from 'bidi-js'
 import { emojiParts, EMOJI_FONT, terminalEmojiFontOffset } from './device-text-emoji'
 import { OPEN_FONT_ADVANCES, OPEN_FONT_LIGATURES } from './noto-font-advances'
@@ -18,7 +19,7 @@ const scripts: [RegExp, string][] = [
     [/\p{Script=Cyrillic}/u, 'Cyrl'], [/\p{Script=Latin}/u, 'Latn'],
 ]
 
-type PaintSpan = TextSpan & { family?: string; scriptFace?: WrapFamily | 'Garamond' }
+type PaintSpan = TextSpan & { missingMark?: MissingGlyph; family?: string; scriptFace?: WrapFamily | 'Garamond' }
 type Item = { start: number; end: number; span: PaintSpan; font: string }
 type Cluster = {
     start: number
@@ -113,6 +114,7 @@ export function createTerminalReserve(spans: readonly TextSpan[], metrics: Style
         const item = containing(items, end)
         if (!item || remainingInk >= minimumRightBearingMagnitude(item.font)) return 0
         if (hyphen) return primaryGlyphReserve(item.font, '-')
+        if (item.span.missingMark) return primaryGlyphReserve(item.font, '.notdef')
         if (item.span.scriptFace === 'Garamond') {
             return garamondGlyphReserve(item.font, text[end - 1]!)
         }

@@ -149,13 +149,14 @@ test('CJK symbols inherit the regional font and its exact size and weight', () =
     expect(glyphAdvanceInk('A⃝', body, style)).toBe(glyphAdvanceInk('A', body, style))
 })
 
-test('the native generic fallback paints Unicode hyphens between primary letters', () => {
+test('Unicode hyphens and fractional spaces use their native generic face between primary letters', () => {
     const body = metricsFor(1)
     for (const italic of [false, true]) {
-        const spans = [{ text: 'Q‐Q‑Q', bold: false, italic }]
+        const spans = [{ text: 'Q‐Q‑Q Q Q', bold: false, italic }]
         const runs = [...scriptFontSpans(spans, body)]
         expect(runs.filter(r => r.family).map(r => [r.text, r.family])).toEqual([
             ['‐', "'Weft Fallback 32'"], ['‑', "'Weft Fallback 32'"],
+            [' ', "'Weft Fallback 32'"], [' ', "'Weft Fallback 32'"],
         ])
     }
 })

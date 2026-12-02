@@ -26,6 +26,7 @@ export function svgContentBounds(
 import type { TLRichText } from 'tldraw'
 import {
     canvasMeasure,
+    markedTrailingSpaceStart,
     fractionLineGlyphs,
     fractionLineStyles,
     fractionRuns,
@@ -110,9 +111,10 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
             : undefined
         para.lineStarts.forEach((start, li) => {
             const rawEnd = para.lineStarts[li + 1] ?? full.length
-            const end = para.direction && !para.lineHyphens[li]
+            const trailingMark = markedTrailingSpaceStart(full, start, rawEnd)
+            const end = trailingMark ?? (para.direction && !para.lineHyphens[li]
                 ? start + full.slice(start, rawEnd).replace(/ +$/, '').length
-                : rawEnd
+                : rawEnd)
             const xStart = para.lineLeftInk[li]!
             const box = para.lineBoxes[li]!
             const y = box.baseline

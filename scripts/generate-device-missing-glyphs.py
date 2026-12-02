@@ -2,12 +2,16 @@
 """Build the open missing-glyph fonts and the device's scalar coverage index."""
 import argparse
 import hashlib
+from copy import deepcopy
 from pathlib import Path
 
 from fontTools.fontBuilder import FontBuilder
+import regex
+from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
+from fontTools.ttLib.scaleUpem import scale_upem
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "apps/web"
@@ -23,10 +27,24 @@ SIZES = {
 }
 
 
-def save_face(name, glyph, width, ascent, descent):
+# Use the pinned Unicode 17 character properties (regex 2026.1.15); the
+# platform Python Unicode database can predate marks recognized by the editor.
+IS_MARK = regex.compile(r"\p{M}").fullmatch
+MARK_SCALARS = {cp: "missing" for cp in range(0x110000)
+                if IS_MARK(chr(cp))}
+
+
+def save_face(name, glyph, width, ascent, descent, size=None):
+    glyph = deepcopy(glyph)
     builder = FontBuilder(UPM, isTTF=True)
     builder.setupGlyphOrder([".notdef", "missing"])
-    builder.setupCharacterMap({0xFFFD: "missing"})
+    cmap = {0xFFFD: "missing"}
+    if name.startswith("Weft Missing"):
+        # Keep the authored combining scalar and its bidi class while painting a
+        # missing glyph with a positive advance. The renderer chooses this face
+        # only after querying the complete native scalar coverage.
+        cmap.update(MARK_SCALARS)
+    builder.setupCharacterMap(cmap)
     builder.setupGlyf({".notdef": TTGlyphPen(None).glyph(), "missing": glyph})
     builder.setupHorizontalMetrics({".notdef": (0, 0), "missing": (width, glyph.xMin)})
     builder.setupHorizontalHeader(ascent=ascent, descent=-descent)
@@ -40,6 +58,14 @@ def save_face(name, glyph, width, ascent, descent):
     builder.setupOS2(sTypoAscender=ascent, sTypoDescender=-descent,
                       usWinAscent=ascent, usWinDescent=descent)
     builder.setupPost()
+    if name.startswith("Weft Missing"):
+        addOpenTypeFeaturesFromString(builder.font, "table GDEF { GlyphClassDef [missing], , , ; } GDEF;")
+    if size is not None:
+        # This face is used only at its native pixel size. Encode the pen in
+        # exact 1/64 units to avoid a second rounding in the browser.
+        scale_upem(builder.font, size * 64)
+        _, bearing = builder.font["hmtx"]["missing"]
+        builder.font["hmtx"]["missing"] = width, bearing
     builder.font["head"].created = 3786912000
     builder.font["head"].modified = 3786912000
     builder.font.recalcTimestamp = False
@@ -86,9 +112,8 @@ def main():
     for size, faces in SIZES.items():
         for weight, per_em in faces.items():
             advance = per_em * size * 64 // 1000
-            width = (advance * UPM + size * 64 - 1) // (size * 64)
-            rules.append(save_face(f"Weft Missing {size} {weight}", missing, width,
-                                  round(UPM * .925), round(UPM * .255)))
+            rules.append(save_face(f"Weft Missing {size} {weight}", missing, advance,
+                                  round(UPM * .925), round(UPM * .255), size))
     # An original square outline for the em-sized Qt box engine.
     pen = TTGlyphPen(None)
     outside = ((256, 512), (256, 7936), (7424, 7936), (7424, 512))

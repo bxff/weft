@@ -6,7 +6,7 @@ import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { RM_SCALE } from '@weft/rm-ink'
 import { deviceListMarkers } from './device-list-markers'
 import { richLineToParagraph, richTextToLines } from './device-text-richtext'
-import { canvasMeasure, devicePaintRanges, fractionLineGlyphs, fractionLineStyles, fractionRuns, japaneseEditorSpacing, layoutText, metricsFor, nativeTextWeight, scriptFontSpans, textPaintSpans } from './text-metrics'
+import { canvasMeasure, devicePaintRanges, fractionLineGlyphs, fractionLineStyles, fractionRuns, japaneseEditorSpacing, layoutText, markedTrailingSpaceStart, metricsFor, nativeTextWeight, scriptFontSpans, textPaintSpans } from './text-metrics'
 
 const key = new PluginKey<DecorationSet>('weftDeviceTextLineBoxes')
 
@@ -44,6 +44,16 @@ function lineBoxes(doc: Node, widthInk: number): DecorationSet {
         }))
         if (block.content.size !== rich.text.length || block.textContent !== rich.text) return false
         const style = metricsFor(paragraph.style, paragraph.sizeCode, paragraph.indentLevel)
+        let hasMarkedTail = false
+        for (const [row, start] of layout.lineStarts.entries()) {
+            const end = layout.lineStarts[row + 1] ?? rich.text.length
+            const tail = markedTrailingSpaceStart(rich.text, start, end)
+            if (tail === undefined) continue
+            hasMarkedTail = true
+            decorations.push(Decoration.inline(pos + 1 + tail, pos + 1 + end, {
+                'data-weft-trailing-cluster': '', style: 'font-size:0',
+            }))
+        }
         let spanStart = 0
         for (const span of scriptFontSpans(textPaintSpans(paragraph.spans), style)) {
             if (span.family) {
@@ -151,7 +161,7 @@ function lineBoxes(doc: Node, widthInk: number): DecorationSet {
         const baseline = first.baseline - first.top
         // A uniform shaped paragraph needs no inline boundaries. Keeping its
         // text together preserves bidirectional shaping and native caret motion.
-        if (!layout.hasBearingBreak && !wrappedFraction && layout.direction && layout.lineBoxes.every(line =>
+        if (!layout.hasBearingBreak && !wrappedFraction && !hasMarkedTail && layout.direction && layout.lineBoxes.every(line =>
             line.bottom - line.top === height && line.baseline - line.top === baseline)) {
             decorations.push(Decoration.node(pos, pos + block.nodeSize, {
                 style: `line-height:${height * RM_SCALE}px;--weft-native-baseline:${baseline * RM_SCALE}px;--weft-after-baseline:${(height - baseline) * RM_SCALE}px`,

@@ -341,6 +341,8 @@ function cjkRegion(ch: string): CjkRegion {
     return 'Japanese'
 }
 
+const DEVANAGARI_ITEM = /(?!\p{Mark})\p{Script=Devanagari}(?:(?![\p{Extended_Pictographic}\p{Regional_Indicator}])[\p{Script_Extensions=Devanagari}\p{Script=Common}\p{Script=Inherited}])*/gu
+
 // Qt can fall back for a combining mark independently of its base. Without a
 // font boundary Chromium can select its missing glyph for the whole cluster.
 // The generic Devanagari shaping item already draws its own native .notdef.
@@ -349,16 +351,29 @@ function mixedMissingMarkSpans(spans: readonly TextSpan[], m: StyleMetrics): rea
     const result: TextSpan[] = []
     let changed = false
     for (const span of spans) {
+        const weight = nativeTextWeight(m.emInk, span)
+        const absent = new Map<string, MissingGlyph>()
+        for (const ch of span.text) {
+            if (!/\p{Mark}/u.test(ch) || absent.has(ch)) continue
+            const glyph = missingGlyph(ch, m.emInk, weight, span.italic)
+            if (glyph && glyph.family !== SCRIPT_BOX_FONT) absent.set(ch, glyph)
+        }
+        if (!absent.size) {
+            result.push(span)
+            continue
+        }
+        const indicItems = Array.from(span.text.matchAll(DEVANAGARI_ITEM))
         let from = 0
         for (const { segment, index } of wrapUnits(span.text)) {
-            if (!/\p{Mark}/u.test(segment) || /\p{Script=Devanagari}/u.test(segment)) continue
+            if (!Array.from(segment).some(ch => absent.has(ch)) ||
+                indicItems.some(item => index >= item.index && index < item.index + item[0].length)) continue
             const scalars = Array.from(segment)
             if (!scalars.some(ch => !/\p{Mark}/u.test(ch) && (hasNativeGlyph(ch.codePointAt(0)!) || garamondGlyph(ch, span.italic)))) continue
             let at = index
             for (const ch of scalars) {
                 const to = at + ch.length
-                const missing = /\p{Mark}/u.test(ch) && missingGlyph(ch, m.emInk, nativeTextWeight(m.emInk, span), span.italic)
-                if (missing && missing.family !== SCRIPT_BOX_FONT) {
+                const missing = absent.get(ch)
+                if (missing) {
                     if (from < at) result.push({ ...span, text: span.text.slice(from, at) })
                     result.push({ ...span, text: ch, missingMark: missing })
                     from = to
@@ -488,7 +503,8 @@ function primaryPresentation(text: string, metrics: StyleMetrics, span?: SpanSty
 }
 
 function primaryTextSelector(unit: string, metrics: StyleMetrics, span?: SpanStyle): string | undefined {
-    if (unit.endsWith('\ufe0e')) return primaryPresentation(unit, metrics, span)?.base
+    const base = presentationBase(unit)
+    if (base && (unit.endsWith('\ufe0e') || !/\p{Emoji}/u.test(base))) return primaryPresentation(unit, metrics, span)?.base
 }
 
 export function positionedDeviceParts(text: string, metrics: StyleMetrics, span?: SpanStyle, measure?: MeasureFn, feature?: FractionFeature): DevicePaintPart[] | undefined {
@@ -503,6 +519,9 @@ export function positionedDeviceParts(text: string, metrics: StyleMetrics, span?
         return emoji
     }
     const primary = primaryPresentation(text, metrics, span)
+    // A selector on an ordinary primary glyph leaves its shaping run intact.
+    // Raw browser text preserves its neighbors’ kerning on both sides.
+    if (primary && !/\p{Emoji}/u.test(primary.base)) return
     if (primary) return [{ text: primary.base, widthInk: primary.widthInk, replacement: 'presentation' }]
     const base = presentationBase(text)
     const textFace = emojiTextFace(text, span?.italic)
@@ -854,6 +873,15 @@ export interface ParagraphLayout {
     style: number
 }
 
+/** Qt consumes the whole whitespace cluster at a wrap, including any marks
+ * attached to its space. Expose that paint boundary without editing the text. */
+export function markedTrailingSpaceStart(text: string, start: number, end: number): number | undefined {
+    const line = text.slice(start, end)
+    if (!/ \p{Mark}/u.test(line)) return
+    const tail = /(?: \p{Mark}*)+$/u.exec(line)
+    if (tail && /\p{Mark}/u.test(tail[0])) return start + tail.index
+}
+
 let graphemes: Intl.Segmenter | undefined
 
 function* wrapUnits(text: string): Iterable<{ index: number; segment: string }> {
@@ -1033,15 +1061,15 @@ function* fallbackSpellingSpans(span: TextSpan, metrics: StyleMetrics, family: s
     let from = 0
     for (const { index, segment } of wrapUnits(span.text)) {
         const normalized = segment.normalize('NFC')
-        // Browsers can draw both Unicode hyphens using the primary ASCII
-        // hyphen, including its surrounding kerning, before trying Noto.
-        const hyphen = normalized === '\u2010' || normalized === '\u2011'
-        if (primary[normalized] !== undefined || !hyphen && normalized.normalize('NFD') === normalized && !/\p{Mark}/u.test(segment)) continue
+        // A browser may synthesize Unicode space widths from the primary
+        // face, or substitute the ASCII hyphen and apply its pair kerning.
+        const synthetic = /^(?:\p{Space_Separator}|[\u2010\u2011])$/u.test(normalized)
+        if (primary[normalized] !== undefined || !synthetic && normalized.normalize('NFD') === normalized && !/[\p{Mark}\u200c\u200d]/u.test(segment)) continue
         let fallbackFrom = index
         if (!openFallbackWidths.has(normalized)) {
             const [base, ...marks] = Array.from(segment)
             if (!base || !marks.length || primary[base] === undefined ||
-                !marks.every(mark => /\p{Mark}/u.test(mark) && primary[mark] === undefined && openFallbackWidths.has(mark))) continue
+                !marks.every(mark => /[\p{Mark}\u200c\u200d]/u.test(mark) && primary[mark] === undefined && openFallbackWidths.has(mark))) continue
             fallbackFrom += base.length
         }
         if (fallbackFrom > from) yield { ...span, text: span.text.slice(from, fallbackFrom) }
@@ -1059,7 +1087,7 @@ function* baseScriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics)
     const family = `'Weft Fallback ${metrics.emInk}'`
     for (const span of spans) {
         let from = 0
-        for (const match of span.text.matchAll(/(?!\p{Mark})\p{Script=Devanagari}(?:(?![\p{Extended_Pictographic}\p{Regional_Indicator}])[\p{Script_Extensions=Devanagari}\p{Script=Common}\p{Script=Inherited}])*/gu)) {
+        for (const match of span.text.matchAll(DEVANAGARI_ITEM)) {
             if (match.index > from) yield* fallbackSpellingSpans({ ...span, text: span.text.slice(from, match.index) }, metrics, family)
             const itemFamily = metrics.emInk === 64 && !span.bold && !span.italic ? "'Weft Indic 64'" : family
             yield { ...span, text: match[0], family: itemFamily, indic: true }
@@ -1072,7 +1100,7 @@ function* baseScriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics)
 // The dedicated Devanagari face supplies only characters absent from the
 // generic Noto face. Qt retains the generic base when an added Vedic mark
 // comes from that second face, even inside a single grapheme.
-function* indicScriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics): Iterable<TextSpan & { family?: string; indicMark?: boolean }> {
+function* indicScriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics): Iterable<TextSpan & { family?: string; indic?: boolean; indicMark?: boolean }> {
     for (const span of baseScriptFontSpans(spans, metrics)) {
         const extended = Array.from(span.text).some(ch => devanagariWidths.has(ch))
         if (!extended) {
@@ -1097,7 +1125,7 @@ function* indicScriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics
     }
 }
 
-export function* scriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics): Iterable<TextSpan & { family?: string; scriptFace?: DeviceScriptFace; indicMark?: boolean }> {
+export function* scriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics): Iterable<TextSpan & { family?: string; scriptFace?: DeviceScriptFace; indic?: boolean; indicMark?: boolean }> {
     for (const span of indicScriptFontSpans(mixedMissingMarkSpans(cjkContextSpans(spans, metrics), metrics), metrics)) {
         if (span.missingMark) {
             yield { ...span, family: "'" + span.missingMark.family + "'" }
@@ -1222,6 +1250,15 @@ function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure:
             const to = Math.min(end, r.end) - r.start
             const raw = r.text.slice(from, to)
             const text = raw.replace(/[\u00ad\u200b]/g, '')
+            const measureRun = (slice: string) => {
+                // Canvas can choose a platform font after an Indic space. Address
+                // the selected open .notdef directly for this measurement only.
+                if (r.span.indic && /\p{Mark}/u.test(slice)) {
+                    slice = slice.replace(/\p{Mark}/gu, ch => missingGlyph(ch, m.emInk,
+                        nativeTextWeight(m.emInk, r.span), r.span.italic) ? '\u{10fffd}' : ch)
+                }
+                return measure(slice, r.font, direction)
+            }
             const fragments = fractionLineGlyphs(r.fractions, from, to)
             if (fragments.length) {
                 // Preserve unrelated shaped fallback joins in the canvas run.
@@ -1240,11 +1277,11 @@ function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure:
             }
             let painted = 0
             for (const { index, parts, segment, kernBeforeInk, kernAfterInk } of devicePaintRanges(text, m, r.span, measure)) {
-                if (painted < index) advance += measure(text.slice(painted, index), r.font, direction)
+                if (painted < index) advance += measureRun(text.slice(painted, index))
                 advance += (kernBeforeInk + kernAfterInk + parts.reduce((total, part) => total + part.widthInk, 0)) * scale
                 painted = index + segment.length
             }
-            if (painted < text.length) advance += measure(text.slice(painted), r.font, direction)
+            if (painted < text.length) advance += measureRun(text.slice(painted))
         }
         return advance / scale
     }
@@ -1432,7 +1469,7 @@ function wrapParagraph(
             }
             previousUnicodeUnit = unicodeUnit
         }
-        if (segment === ' ' || segment === ZERO_WIDTH_SPACE) {
+        if (segment === ' ' || /^ [\p{Mark}]+$/u.test(segment) || segment === ZERO_WIDTH_SPACE) {
             rememberBreak({ next: end, paintEnd: lastNonSpace })
             continue
         }

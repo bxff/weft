@@ -35,6 +35,20 @@ def native_ticks(design_units, em, units_per_em):
     return ((design_units * scale + 32) // 64) // 1024
 
 
+def add_missing_measurement_glyph(font):
+    # Canvas can switch to a platform font when an absent mark follows a space,
+    # even with the surrounding Indic item explicitly set to this family. Give
+    # the measuring path an address for GID 0 within the selected open face.
+    glyph = "weftMissingMeasure"
+    font.setGlyphOrder([*font.getGlyphOrder(), glyph])
+    font["glyf"][glyph] = deepcopy(font["glyf"][".notdef"])
+    font["hmtx"][glyph] = font["hmtx"][".notdef"]
+    for table in font["cmap"].tables:
+        if table.isUnicode() and table.format == 12:
+            assert 0x10FFFD not in table.cmap or table.cmap[0x10FFFD] == glyph
+            table.cmap[0x10FFFD] = glyph
+
+
 def preserve_wide_outlines(font):
     # XL's 4096-unit grid puts U+FDFD beyond TrueType's signed xMax.
     # Re-base that outline and put its original origin back with GPOS.
@@ -116,6 +130,9 @@ def build(source, family, base_source=None):
         font = variable if script_positioning else instantiateVariableFont(variable, {"wght": weight, "wdth": 100})
         options = subset.Options()
         options.hinting = False
+        # Qt uses the open variable .notdef for missing marks in Indic items.
+        # Keeping the outline also keeps its variable phantom-point advance.
+        options.notdef_outline = family == "Fallback"
         options.layout_features = ["*"]
         options.name_IDs = ["*"]
         glyphs = subset.Subsetter(options=options)
@@ -166,6 +183,8 @@ def build(source, family, base_source=None):
             for record in sized["name"].names:
                 if record.nameID in (1, 3, 4, 6, 16):
                     record.string = name.encode(record.getEncoding())
+            if family == "Fallback":
+                add_missing_measurement_glyph(sized)
             sized.flavor = "woff2"
             sized.save(FONT_DIR / (name + ".woff2"))
             css.append(css_face(family, em, weight, name, "normal"))

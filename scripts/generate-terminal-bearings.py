@@ -91,6 +91,9 @@ def primary_profiles(manifest, directory):
         table = {'': face.reserve(0)}
         with TTFont(path) as reference, TTFont(manifest.parent / (spec['name'] + '.woff2')) as drawing:
             minimum = max(0, -reference['hhea'].minRightSideBearing) * size / reference['head'].unitsPerEm
+            missing = face.reserve(0)
+            if missing:
+                table['.notdef'] = missing
             for unit in source_units(drawing, reference):
                 buf = hb.Buffer()
                 source, tag = unit.split('.') if unit.endswith(('.numr', '.dnom')) else (unit, None)

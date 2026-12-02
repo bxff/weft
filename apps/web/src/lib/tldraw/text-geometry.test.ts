@@ -12,7 +12,8 @@ import {
 import { paragraphsToRichText } from './device-text-richtext'
 import { buildSvgLines } from './device-text-svg'
 import { computeAnchorOffsets } from './text-anchor-layout'
-import { canvasMeasure, devicePaintRanges, INK_PER_PX, japaneseEditorSpacing, layoutText, penPositions, metricsFor, scriptFontSpans, wrappedBidiContext, type LayoutParagraph } from './text-metrics'
+import { createTerminalReserve } from './device-wrap-reserve'
+import { canvasMeasure, devicePaintRanges, INK_PER_PX, japaneseEditorSpacing, layoutText, markedTrailingSpaceStart, penPositions, metricsFor, scriptFontSpans, wrappedBidiContext, type LayoutParagraph } from './text-metrics'
 
 const span = (text: string, bold = false, italic = false) => ({
     text,
@@ -218,6 +219,33 @@ test('missing native glyphs reserve the current primary advance or an em-sized s
     expect(penPositions('Qதமிழ்Q', m).xs.at(-1)).toBe(183.671875)
     const boxed = layoutText([para('Qதமிழ்Q'), para('QবাংলাQ')], 936).paras
     expect(boxed.map(p => p.lineBoxes[0]!.baseline)).toEqual([36, 113.546875])
+})
+
+test('mixed missing marks preserve authored text, native pens, and their base font', () => {
+    const m = metricsFor(1)
+    const source = 'Q A\u0301\u20df\u20df Z'
+    const runs = [...scriptFontSpans([span(source)], m)]
+    expect(runs.map(run => run.text).join('')).toBe(source)
+    expect(runs.filter(run => run.missingMark).map(run => [run.text, run.missingMark!.widthInk]))
+        .toEqual([['\u20df', 18.640625], ['\u20df', 18.640625]])
+    const [line] = svg([para(source)], 936)
+    const last = line!.runs.at(-1)!
+    expectInk(last.xs.at(-1)!, 100.171875)
+    const indic = [...scriptFontSpans([span('क ⃟ Q')], m)]
+    expect(indic[0]!.text).toBe('क ⃟ ')
+    expect(indic[0]!.family).toBe("'Weft Fallback 32'")
+    for (const invisible of ['\ufe0e', '\ufe0f', '\u034f', '\u200d']) {
+        const source = 'A' + invisible
+        const spans = [...scriptFontSpans([span(source)], m)]
+        expect(spans.map(run => run.text).join('')).toBe(source)
+        expect(spans.some(run => run.missingMark)).toBe(false)
+    }
+    expect(penPositions('Q Á', m).end).toBe(penPositions('Q A\u0301', m).end)
+    const tagged = 'क ⃟ Q'
+    expect(markedTrailingSpaceStart(tagged, 0, 4)).toBe(1)
+    expect(markedTrailingSpaceStart(tagged, 0, tagged.length)).toBeUndefined()
+    expect(createTerminalReserve([span('A⃟', true, true)], m)(0, 2)).toBe(1)
+    expect(createTerminalReserve([span('A⃟', false, true)], metricsFor(1, 1))(0, 2)).toBe(4)
 })
 
 test('script boxes suppress native zero-width marks and do not inherit descent on pure box lines', () => {
