@@ -456,10 +456,19 @@ export class HttpTransport implements Transport {
                 : {},
             this.base, undefined, observeAuthority ? (actual) => { scope = actual } : undefined,
         )
-        if (r.ok || r.status === 304) observeAuthority?.(
-            r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined,
-            r.headers.get('x-weft-guarded-save') === '1',
-        )
+        if (observeAuthority && (r.ok || r.status === 304)) {
+            const seq = r.headers.get('x-snapshot-seq')
+            const opSeq = r.headers.get('x-snapshot-op-seq')
+            const validHeader = (raw: string | null, min: number) => raw !== null && /^\d+$/.test(raw) &&
+                isSequence(Number(raw), min)
+            const checkpoint = r.status === 204 && (seq === null && opSeq === null || seq === '0' && opSeq === '0')
+                ? { kind: 'empty' as const, seq: 0, opSeq: 0 }
+                : (r.status === 200 || r.status === 304) && validHeader(seq, 1) && validHeader(opSeq, 0)
+                    ? { kind: r.status === 304 ? 'unchanged' as const : 'snapshot' as const, seq: Number(seq), opSeq: Number(opSeq) }
+                    : undefined
+            observeAuthority(r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined,
+                r.headers.get('x-weft-guarded-save') === '1', checkpoint)
+        }
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
         if (!r.ok) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET snapshot ${r.status}` })
@@ -544,6 +553,12 @@ export class HttpTransport implements Transport {
         // committed or that its exact bytes may safely be discarded.
         if (r.status === 404) {
             throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay does not confirm guarded saves' })
+        }
+        if (isSnapshot && r.status === 422) {
+            const reply = await readReplyObject(r, operation).catch(() => null)
+            if (reply?.error === 'unresolved-checkpoint-fold') {
+                throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'The relay cannot apply all operations to this snapshot' })
+            }
         }
         if (r.status === 409) {
             const matches = receiptId === save.id && authority === save.relayEpoch

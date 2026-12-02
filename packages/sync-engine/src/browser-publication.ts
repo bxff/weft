@@ -9,6 +9,8 @@ export interface BrowserPublication {
     count: number
     kind: 'ops' | 'snapshot'
     payload: string
+    /** Local journal only: independent layer additions before an ordinary suffix. */
+    scopedLayers?: true
     /** Local journal only: publish-time resolution of provisional native text items. */
     textRefs?: Record<string, string>
 }
