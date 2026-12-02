@@ -840,6 +840,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
     const [draftDownloadFailed, setDraftDownloadFailed] = useState(false)
+    const [snapshotDrafts, setSnapshotDrafts] = useState<{ controller: StudioController; ids: string[] } | null>(null)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [readyController, setReadyController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
@@ -898,6 +899,18 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         },
         [docId, pageId, replica],
     )
+
+    useEffect(() => {
+        if (readyController !== controller || !controller.canRecoverLocalSnapshots) return
+        let current = true
+        void controller.localSnapshotDraftIds().then(ids => {
+            if (current) setSnapshotDrafts({ controller, ids })
+        }).catch(() => {})
+        return () => { current = false }
+    }, [controller, syncDetail.at, readyController])
+
+    const localSnapshotIds = snapshotDrafts?.controller === controller && controller.canRecoverLocalSnapshots
+        ? snapshotDrafts.ids : []
 
     // The session can certify its data before the controller has drawn it,
     // placed the camera, and installed editing listeners.
@@ -1236,6 +1249,9 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                 />
                 {!conflictDraft && status === 'synced' && 'Cloud '}
                 <span data-testid="sync-status">{conflictDraft ? 'text needs review' : status}</span>
+                {!conflictDraft && localSnapshotIds.length > 0 && <>
+                    <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
+                </>}
             </button>
             {tabletStale !== '' && (
                 <span
@@ -1321,6 +1337,24 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                                 }}>Download queued changes</button>
                                 {draftDownloadFailed && <span role="alert"> The saved changes could not be read.</span>}
                             </p>
+                        )}
+                        {localSnapshotIds.length > 0 && (
+                            <div>
+                                <p>Local snapshot drafts are available to download. The relay may already have received these edits.</p>
+                                {localSnapshotIds.map(id => (
+                                    <p key={id}><button type="button" onClick={() => {
+                                        setDraftDownloadFailed(false)
+                                        void controller.exportLocalSnapshotDraft(id).then(bytes => {
+                                            if (!controller.canRecoverLocalSnapshots) return
+                                            if (bytes) downloadBytes(bytes, `${pageId}-${id}.weft-snapshot`, 'application/octet-stream')
+                                            else setDraftDownloadFailed(true)
+                                        }, () => {
+                                            if (controller.canRecoverLocalSnapshots) setDraftDownloadFailed(true)
+                                        })
+                                    }}>Download snapshot draft</button></p>
+                                ))}
+                                {draftDownloadFailed && <span role="alert"> The saved draft could not be read.</span>}
+                            </div>
                         )}
                         {controller.hasUnreadableShapes && (
                             <p>
