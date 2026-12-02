@@ -675,7 +675,7 @@ export function startCloud(
           model: "cloud",
           authMode,
           accountExport,
-          accountDeletion: !!deletionConfig,
+          accountDeletion: !!deletion?.ready,
           ...(guardedSaves ? { guardedSaveEpoch: snapshotAuthority } : {}),
         }, 200, { "cache-control": "no-store" });
       }
@@ -923,6 +923,7 @@ export function startCloud(
         catch { return json({ error: "invalid confirmation" }, 400, deletionHeaders); }
         if (confirmation !== "DELETE") return json({ error: "confirmation-required" }, 400, deletionHeaders);
         if (!isRecentClerkSession(auth)) return json({ error: "recent-sign-in-required" }, 403, deletionHeaders);
+        if (!deletion.ready) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
         req.signal.throwIfAborted();
         if (!store.isAccountFenced(user)) {
           try {
