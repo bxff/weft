@@ -29,6 +29,9 @@ def make_face(font, widths, em, name):
         for g, width in widths.items():
             _, bearing = sized['hmtx'][g]
             sized['hmtx'][g] = ((width * scale + 32) // 65536, bearing)
+    else:
+        # Preserve the one-em design width exactly on FreeType's 16.16 grid.
+        scale_upem(sized, 8192)
     for record in sized['name'].names:
         if record.nameID in (1, 3, 4, 6, 16):
             record.string = name.encode(record.getEncoding())

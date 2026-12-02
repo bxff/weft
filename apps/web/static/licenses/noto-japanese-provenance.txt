@@ -1,9 +1,9 @@
 Noto Sans JP, Google Fonts public release v56. SIL Open Font License 1.1. See notosansjp.txt.
 Source https://fonts.gstatic.com/s/notosansjp/v56/-F62fjtqLzI2JPCgQBnw7HFoxgIO2lZ9hg.ttf
 Source SHA-256 04b2ac921347b12c63bc35adda5722dd2b1860d900f668dc5050a44202464fa5
-NotoSansJP.woff2 SHA-256 b76751bc367c83072cab961a40872f2d7bd29107e39b1c21a971a9d0ec886a0a
-NotoSansJP-Symbols.woff2 SHA-256 a814170e66b1c942824f89811bf85354d89f7a920a63aefbe56d06843bf5cc2c
+NotoSansJP.woff2 SHA-256 442f670656b344a9d96c5b1fc816a1b51fd9f704a8a0792654893f80a5289591
+NotoSansJP-Symbols.woff2 SHA-256 e3509d90fda30a1f4e1aa8babba4a348cf1a7f2d381ff0922a1183c33393b518
 
-scripts/generate-japanese-emoji-faces.py retains the Japanese script repertoire, upright symbols shared with italic Garamond, variable weight axis and layout features. The symbol face contains the 88 overlapping Japanese and full-width emoji characters. Explicit FE0E mappings select their Japanese drawings for text presentation.
+scripts/generate-japanese-emoji-faces.py retains the Japanese script repertoire, upright symbols shared with italic Garamond, variable weight axis and layout features. The symbol face contains the 88 overlapping Japanese and full-width emoji characters. Explicit FE0E mappings select their Japanese drawings for text presentation. Both variable drawing subsets use an 8192-unit em so full-width and half-width advances have exact binary representations in the browser. The coordinate conversion rounds outline points to the new grid.
 
 The sized localized subsets use the source's default-language Latin, Greek and Cyrillic locl substitutions with the original named-instance outline and FreeType advance at each native size. The paragraph script selects the localized or default drawing.

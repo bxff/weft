@@ -31,7 +31,7 @@ def with_selectors(font, selectors):
         existing.uvsDict[selector] = sorted(entries.items())
 
 
-def write_face(source, target, repertoire=None, selectors=None):
+def write_face(source, target, repertoire=None, selectors=None, *, upem=None):
     with TTFont(source, recalcTimestamp=False) as font:
         if repertoire is not None:
             options = subset.Options()
@@ -41,6 +41,11 @@ def write_face(source, target, repertoire=None, selectors=None):
             sub.subset(font)
         if selectors:
             with_selectors(font, selectors)
+        if upem is not None:
+            # FreeType scales the 1000-unit design grid through 16.16. A
+            # nominal full em can land just above an integer, and accumulate an
+            # extra 1/64 at HTML run edges. Use a binary grid for these faces.
+            scale_upem(font, upem)
         font.flavor = 'woff2'
         font.save(target)
     print(target.name, hashlib.sha256(target.read_bytes()).hexdigest(), flush=True)
@@ -140,9 +145,9 @@ def main():
                        if emoji_font['hmtx'][glyph][0] == 2600 and em == 2048}
         symbols = emoji_codes.intersection(jp_font.getBestCmap())
         upright_symbols.difference_update(emoji_font.getBestCmap())
-    write_face(jp, out/'NotoSansJP.woff2', lambda c: intersect(chr(c)) or c in upright_symbols)
+    write_face(jp, out/'NotoSansJP.woff2', lambda c: intersect(chr(c)) or c in upright_symbols, upem=8192)
     localized_faces(jp, out/'NotoSansJP.woff2', out)
-    write_face(jp, out/'NotoSansJP-Symbols.woff2', symbols.__contains__, {0xfe0e: symbols})
+    write_face(jp, out/'NotoSansJP-Symbols.woff2', symbols.__contains__, {0xfe0e: symbols}, upem=8192)
     write_face(emoji, out/'NotoEmoji.woff2', selectors={0xfe0e: emoji_codes, 0xfe0f: emoji_codes})
 
 

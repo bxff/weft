@@ -66,18 +66,18 @@ const paint = (doc: RmDocument) => writeBlocks(doc.blocks.filter(block =>
 
 test('editing preserves fractional glyph origins across a body line', async ({ page, request }) => {
     const id = crypto.randomUUID()
-    const text = 'Wiii AV Wiii 1234 QQQQ'
+    const text = 'Wiii AV Wiii 1234 Q金金Q↖Q丆训Q'
     const initial = await anchoredText(text, 936)
     expect((await request.put(endpoint(id), { data: Buffer.from(initial.serialize()) })).ok()).toBe(true)
     await page.goto('/app/' + DOC + '/' + id)
     const column = page.locator('[data-shape-type="device-text"]')
-    const saved = column.locator('g[text-rendering="geometricPrecision"] text').first()
+    const saved = column.locator('g[text-rendering="geometricPrecision"]')
     await expect(saved).toHaveText(text)
     await page.evaluate(() => document.fonts.ready)
     const expected = await saved.evaluate(node => {
-        const svg = node as SVGTextElement
-        const origin = svg.getStartPositionOfChar(0).x
-        return Array.from(svg.textContent!, (_, i) => svg.getStartPositionOfChar(i).x - origin)
+        const positions = Array.from(node.querySelectorAll('text')).flatMap(svg =>
+            Array.from(svg.textContent!, (_, i) => svg.getStartPositionOfChar(i).x))
+        return positions.map(x => x - positions[0]!)
     })
     await page.waitForFunction(() => {
         const editor = window.__weftEditor
@@ -89,13 +89,16 @@ test('editing preserves fractional glyph origins across a body line', async ({ p
     await expect(paragraph).toHaveText(text)
     await page.evaluate(() => document.fonts.ready)
     const actual = await paragraph.evaluate((p, inkScale) => {
-        const node = document.createTreeWalker(p, NodeFilter.SHOW_TEXT).nextNode()!
+        const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT)
         const range = new Range()
-        const positions = Array.from(node.textContent!, (_, i) => {
-            range.setStart(node, i)
-            range.setEnd(node, i + 1)
-            return range.getBoundingClientRect().left
-        })
+        const positions: number[] = []
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            for (let i = 0; i < node.textContent!.length; i++) {
+                range.setStart(node, i)
+                range.setEnd(node, i + 1)
+                positions.push(range.getBoundingClientRect().left)
+            }
+        }
         const scale = window.__weftEditor.getZoomLevel() * inkScale
         return positions.map(x => (x - positions[0]!) / scale)
     }, RM_SCALE)
