@@ -1,5 +1,5 @@
-//! Write-ahead proofs for first-page image installs. The ordinary cloud
-//! state remains the settled digest index; these small files bridge the
+//! Write-ahead proofs for incoming pages and first-page images. The ordinary
+//! cloud state remains the settled digest index; these small files bridge the
 //! crash window before that state is saved.
 
 use super::read_live_asset;
@@ -23,11 +23,14 @@ struct Record {
     base: Option<String>,
     before: Option<String>,
     after: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ordinary_page: bool,
 }
 
 impl Record {
     fn valid(&self, kind: InstallKind) -> bool {
         kind.valid_key(&self.key)
+            && (!self.ordinary_page || matches!(kind, InstallKind::Page))
             && is_digest(&self.after)
             && self.before.as_deref().is_none_or(is_digest)
             && self.base.as_deref().is_none_or(is_digest)
@@ -217,6 +220,10 @@ impl Intents {
         self.pending.get(key).is_some_and(|pending| !pending.settled)
     }
 
+    pub(super) fn is_ordinary_page(&self, key: &str) -> bool {
+        self.pending.get(key).is_some_and(|pending| pending.record.ordinary_page)
+    }
+
     pub(super) fn recover_pages(&mut self, store: &Store, pushed: &HashMap<String, String>) {
         for (key, pending) in &mut self.pending {
             let Some((doc, page)) = key.split_once('/') else { continue };
@@ -237,6 +244,7 @@ impl Intents {
         base: Option<&str>,
         before: Option<&str>,
         after: &str,
+        ordinary_page: bool,
     ) -> io::Result<()> {
         let previous = self.pending.get(key);
         if previous.is_none() && self.pending.len() >= MAX_INTENTS {
@@ -252,6 +260,7 @@ impl Intents {
             base,
             before: before.map(str::to_owned),
             after: after.to_owned(),
+            ordinary_page,
         };
         let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
         if !record.valid(self.kind) || bytes.len() > MAX_RECORD_BYTES {
@@ -364,7 +373,7 @@ mod tests {
             let assets = asset_store(dir.path());
             let mut journal = Intents::open(&state, "same").unwrap();
             journal
-                .record(KEY, Some(&previous), Some(&previous), &next)
+                .record(KEY, Some(&previous), Some(&previous), &next, false)
                 .unwrap();
             let path = journal.intent_path(KEY);
             assets
@@ -398,7 +407,7 @@ mod tests {
         let path = dir.path().join("cloud-state.json");
         let after = store::sha256_hex(b"new image");
         let mut intents = Intents::open(&path, "scope").unwrap();
-        intents.record(KEY, None, None, &after).unwrap();
+        intents.record(KEY, None, None, &after, false).unwrap();
         let proof = intents.intent_path(KEY);
         intents.settle(KEY);
         let mut state = CloudState {
@@ -434,12 +443,13 @@ mod tests {
                         base: None,
                         before: None,
                         after: digest.clone(),
+                        ordinary_page: false,
                     },
                     settled: false,
                 },
             );
         }
-        assert!(intents.record(KEY, None, None, &digest).is_err());
+        assert!(intents.record(KEY, None, None, &digest, false).is_err());
         assert_eq!(intents.pending.len(), MAX_INTENTS);
         assert!(!intents.directory.exists());
     }

@@ -123,6 +123,42 @@ impl Fixture {
         command
     }
 
+    fn native_sources(&self) -> [PathBuf; 2] {
+        let sources = [
+            self._root.path().join("local-view"),
+            self._root.path().join("stock-view"),
+        ];
+        for (index, root) in sources.iter().enumerate() {
+            let assets = root.join(DOC).join(PAGE);
+            fs::create_dir_all(&assets).unwrap();
+            fs::write(root.join(DOC).join(format!("{PAGE}.rm")), SAMPLES[index].1).unwrap();
+            fs::write(assets.join("photo.png"), SAMPLES[index + 2].1).unwrap();
+        }
+        sources
+    }
+
+    fn stage(&self, inbox: &Path, sources: &[PathBuf; 2]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rmsyncd"));
+        command
+            .arg("--stage-native-capture")
+            .arg(inbox)
+            .arg("--capture-local")
+            .arg(&sources[0])
+            .arg("--capture-incoming")
+            .arg(&sources[1])
+            .args([
+                "--capture-id",
+                CAPTURE,
+                "--capture-doc",
+                DOC,
+                "--capture-page",
+                PAGE,
+            ])
+            .arg("--xochitl-dir")
+            .arg(&self.live);
+        command
+    }
+
     fn run(&self, ready: &Path, spool: &Path) -> Output {
         self.command(ready, spool).output().unwrap()
     }
@@ -159,6 +195,136 @@ impl Drop for Worker {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+fn assert_success(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn frozen_sources_flow_through_concurrent_staging_and_the_inbox_watcher() {
+    let fixture = Fixture::new();
+    let inbox = fixture.inbox();
+    let sources = fixture.native_sources();
+    let retained = inbox.join(format!("retained-{CAPTURE}"));
+    let archive = fixture.spool.join(format!("capture-{CAPTURE}"));
+    let mut worker = Worker(fixture.watch(&inbox).spawn().unwrap());
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| fixture.stage(&inbox, &sources).output().unwrap());
+        let second = scope.spawn(|| fixture.stage(&inbox, &sources).output().unwrap());
+        assert_success(first.join().unwrap());
+        assert_success(second.join().unwrap());
+    });
+    worker.wait_for(&retained);
+    assert_success(fixture.stage(&inbox, &sources).output().unwrap());
+    assert_eq!(fs::read_dir(&fixture.spool).unwrap().count(), 1);
+    assert!(!inbox.join(format!("ready-{CAPTURE}")).exists());
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(archive.join("capture.json")).unwrap()).unwrap();
+    assert_eq!(manifest["captureId"], CAPTURE);
+    assert_eq!(manifest["doc"], DOC);
+    assert_eq!(manifest["page"], PAGE);
+    for (index, side) in ["local", "incoming"].iter().enumerate() {
+        let asset = &manifest[side]["assets"][0];
+        assert_eq!(asset["name"], "photo.png");
+        assert_eq!(
+            fs::read(archive.join(asset["file"].as_str().unwrap())).unwrap(),
+            SAMPLES[index + 2].1
+        );
+        assert_eq!(
+            fs::read(archive.join(manifest[side]["page"]["file"].as_str().unwrap())).unwrap(),
+            SAMPLES[index].1
+        );
+    }
+    fs::write(
+        sources[1].join(DOC).join(PAGE).join("photo.png"),
+        b"new pixels",
+    )
+    .unwrap();
+    assert!(!fixture
+        .stage(&inbox, &sources)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read_dir(&fixture.spool).unwrap().count(), 1);
+    assert!(!inbox.join(format!("ready-{CAPTURE}")).exists());
+    assert_eq!(
+        fs::read(archive.join(manifest["incoming"]["assets"][0]["file"].as_str().unwrap()))
+            .unwrap(),
+        SAMPLES[3].1
+    );
+}
+
+#[test]
+fn staging_rejects_active_store_and_aliased_or_unavailable_source_files() {
+    let fixture = Fixture::new();
+    let inbox = fixture.inbox();
+    let sources = fixture.native_sources();
+    let live_page = fixture.live.join(DOC).join(format!("{PAGE}.rm"));
+    let from_live = [fixture.live.clone(), sources[1].clone()];
+    assert!(!fixture
+        .stage(&inbox, &from_live)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!fixture
+        .stage(&inbox, &[sources[0].clone(), sources[0].clone()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let incoming = sources[1].join(DOC).join(format!("{PAGE}.rm"));
+    fs::remove_file(&incoming).unwrap();
+    assert!(!fixture
+        .stage(&inbox, &sources)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::os::unix::fs::symlink(&live_page, &incoming).unwrap();
+    assert!(!fixture
+        .stage(&inbox, &sources)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::remove_file(&incoming).unwrap();
+    fs::write(&incoming, b"branch").unwrap();
+    let photo = sources[1].join(DOC).join(PAGE).join("photo.png");
+    fs::remove_file(&photo).unwrap();
+    fs::hard_link(&live_page, &photo).unwrap();
+    assert!(!fixture
+        .stage(&inbox, &sources)
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    assert!(!inbox.join(format!("ready-{CAPTURE}")).exists());
+    assert!(!inbox.join(format!("retained-{CAPTURE}")).exists());
+    assert_eq!(fs::read(live_page).unwrap(), b"active library page");
+}
+
+#[test]
+fn staging_accepts_a_page_without_an_asset_directory() {
+    let fixture = Fixture::new();
+    let inbox = fixture.inbox();
+    let sources = fixture.native_sources();
+    fs::remove_file(sources[1].join(DOC).join(PAGE).join("photo.png")).unwrap();
+    fs::remove_dir(sources[1].join(DOC).join(PAGE)).unwrap();
+    assert_success(fixture.stage(&inbox, &sources).output().unwrap());
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(inbox.join(format!("ready-{CAPTURE}")).join("ready.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["incoming"]["assets"], json!([]));
 }
 
 #[test]

@@ -86,3 +86,42 @@ acknowledgment. The receiver preserves the archive.
 
 The watcher expects the adapter to supply coherent copies of both pages and
 their assets. A change notification alone cannot provide that guarantee.
+
+## Stage a frozen pair
+
+The producer can assemble the ready directory directly from two frozen native
+views using their standard notebook layout:
+
+```sh
+rmsyncd --stage-native-capture /path/to/inbox \
+  --capture-local /path/to/local-view --capture-incoming /path/to/incoming-view \
+  --capture-id 11111111-1111-4111-a111-111111111111 \
+  --capture-doc 22222222-2222-4222-a222-222222222222 \
+  --capture-page 33333333-3333-4333-a333-333333333333 \
+  --xochitl-dir /path/to/live/xochitl
+```
+
+Close out the writes to each view before staging. Both roots must be separate
+from each other, the inbox, and the live library. The command copies the
+`<doc>/<page>.rm` file and the regular asset files directly under
+`<doc>/<page>/` from each view, preserving the original filenames in each
+manifest branch. An absent asset directory is treated as empty. The command
+uses separate temporary storage and makes the job visible to the watcher once
+the manifest and its files are durable.
+
+Reuse the capture ID when retrying the same sealed input. A conflicting retry
+leaves the original inbox entry unchanged. A successful stage means the job is
+ready for recovery processing. The watcher records its separate acknowledgment
+after it has verified the durable archive.
+
+The staging receipt reports the directory observed as `ready` or `retained`.
+Use the capture ID to look up its current name after the watcher moves it.
+Keep retained inputs until the adapter has observed the acknowledgment and
+finished any staging retries for that ID. The archive remains the durable
+record after the adapter removes a retained input.
+
+Supply views whose application-level writes have completed. The command
+captures the files present in those views and checks them during staging. It
+cannot recover a missing image from a partially written source, infer the
+remote edit's starting revision, or make a shared writable directory a
+snapshot.

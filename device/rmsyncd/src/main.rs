@@ -112,6 +112,39 @@ async fn main() {
         arg("--xochitl-dir")
             .unwrap_or_else(|| "/home/root/.local/share/remarkable/xochitl".to_string()),
     );
+    if flag("--stage-native-capture") {
+        if flag("--watch-native-captures")
+            || flag("--receive-native-capture")
+            || flag("--publish-native-branch")
+        {
+            eprintln!("Native capture staging, recovery and publication are separate commands");
+            std::process::exit(2);
+        }
+        let (Some(inbox), Some(local), Some(incoming), Some(capture), Some(doc), Some(page)) = (
+            arg("--stage-native-capture"),
+            arg("--capture-local"),
+            arg("--capture-incoming"),
+            arg("--capture-id"),
+            arg("--capture-doc"),
+            arg("--capture-page"),
+        ) else {
+            eprintln!("Usage: rmsyncd --stage-native-capture INBOX --capture-local LOCAL_ROOT --capture-incoming INCOMING_ROOT --capture-id UUID --capture-doc UUID --capture-page UUID [--xochitl-dir DIRECTORY]");
+            std::process::exit(2);
+        };
+        match native_capture::stage(
+            Path::new(&inbox), Path::new(&local), Path::new(&incoming), &xochitl_dir, &capture, &doc, &page,
+        ) {
+            Ok(receipt) => println!("{}", serde_json::json!({
+                "status": receipt.status,
+                "directory": receipt.directory.display().to_string(),
+            })),
+            Err(error) => {
+                eprintln!("native capture: could not stage the page versions: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if flag("--watch-native-captures") {
         if flag("--receive-native-capture") || flag("--publish-native-branch") {
             eprintln!("Native capture watch, one-shot recovery and branch publication are separate commands");
