@@ -2,18 +2,18 @@
     import { onMount } from 'svelte'
     import { afterNavigate, beforeNavigate, goto } from '$app/navigation'
     import { navigating } from '$app/state'
-    import type { StudioController } from './tldraw/controller'
-    import { useReplica } from './replicaSweep'
+    import type { NotebookReplica, StudioController } from './tldraw/controller'
+    import { replicaLockKey, useReplica } from './replicaSweep'
     import type { HeldImage } from '@weft/sync-engine'
 
-    let { docId, pageId }: { docId: string; pageId: string } = $props()
+    let { docId, pageId, replica }: { docId: string; pageId: string; replica?: NotebookReplica } = $props()
     let loadingEditor = $state(true)
     let downloadFailed = $state(false)
     // Protect the offline page as soon as its route mounts, including while
     // the editor bundle is still downloading.
     $effect.pre(() => {
         if (downloadFailed) return
-        const key = `${docId}/${pageId}`
+        const key = replicaLockKey(`${docId}/${pageId}`, replica?.account.key)
         const lifetime = new AbortController()
         void useReplica(key, lifetime.signal).catch(() => {})
         return () => lifetime.abort()
@@ -173,7 +173,7 @@
             createElement = react.createElement
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
-            root.render(createElement(TldrawApp, { docId, pageId, onController }))
+            root.render(createElement(TldrawApp, { docId, pageId, replica, onController }))
             loadingEditor = false
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
@@ -190,8 +190,9 @@
     $effect(() => {
         const d = docId
         const p = pageId
+        const current = replica
         if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { docId: d, pageId: p, onController }))
+            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController }))
         }
     })
 </script>
