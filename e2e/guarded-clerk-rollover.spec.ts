@@ -2,6 +2,99 @@ import { expect, test } from '@playwright/test'
 
 test.skip(process.env.PUBLIC_GUARDED_SAVES !== '1', 'Requires the guarded build')
 
+for (const switchBack of [false, true]) test(`the lazy editor keeps its original scope after account change (switch back: ${switchBack})`, async ({ page, baseURL }) => {
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const api = `/api/documents/${doc}/pages/${sheet}/snapshot`
+    const first = 'lazy-original', next = 'lazy-replacement'
+    await page.addInitScript(({ relay, owner }) => {
+        localStorage.setItem('weft-server-url', relay)
+        localStorage.setItem('weft-clerk-pk', '')
+        if (!localStorage.getItem('weft-dev-user')) localStorage.setItem('weft-dev-user', owner)
+    }, { relay: baseURL!, owner: first })
+    const bundleRequested = Promise.withResolvers<void>()
+    const releaseBundle = Promise.withResolvers<void>()
+    let blocked = false
+    await page.route('**/_app/immutable/chunks/*.js', async route => {
+        const response = await route.fetch()
+        if (!blocked && (await response.body()).includes(Buffer.from('weft:open start@'))) {
+            blocked = true
+            bundleRequested.resolve()
+            await releaseBundle.promise
+        }
+        await route.fulfill({ response })
+    })
+    const authors: string[] = []
+    page.on('request', request => {
+        if (new URL(request.url()).pathname === api) authors.push(request.headers().authorization ?? '')
+    })
+    const select = (owner: string) => page.evaluate(owner => {
+        const key = 'weft-dev-user'
+        localStorage.setItem(key, owner)
+        window.dispatchEvent(new StorageEvent('storage', { key, newValue: owner }))
+    }, owner)
+    try {
+        await page.goto(`/app/${doc}/${sheet}`, { waitUntil: 'domcontentloaded' })
+        await bundleRequested.promise
+        await select(next)
+        await expect(page.getByRole('button', { name: 'Reload to reopen' })).toBeVisible()
+        if (switchBack) await select(first)
+    } finally {
+        releaseBundle.resolve()
+    }
+    await page.waitForFunction(() => (window as any).__weftController)
+    const loaded = await page.evaluate(async ({ doc, sheet }) => {
+        const controller = (window as any).__weftController
+        try {
+            await controller.opts.transport.getSnapshot(doc, sheet)
+            return 'requested'
+        } catch {
+            return 'fenced'
+        }
+    }, { doc, sheet })
+    expect(loaded).toBe('fenced')
+    expect(authors).toEqual([])
+})
+
+test('signing out during notebook storage open prevents the initial view from attaching', async ({ page, baseURL }) => {
+    await page.addInitScript(relay => {
+        localStorage.setItem('weft-server-url', relay)
+        localStorage.setItem('weft-clerk-pk', '')
+        localStorage.setItem('weft-dev-user', 'owner-during-storage-open')
+        const open = indexedDB.open.bind(indexedDB)
+        indexedDB.open = (name, version) => {
+            const request = open(name, version)
+            if (name.startsWith('weft-guarded-v1/')) {
+                Object.defineProperty(request, 'onsuccess', {
+                    set(onSuccess: (event: Event) => void) {
+                        request.addEventListener('success', event => {
+                            ;(window as any).releaseReplicaOpen = () => onSuccess.call(request, event)
+                        }, { once: true })
+                    },
+                })
+            }
+            return request
+        }
+    }, baseURL!)
+    await page.goto(`/app/${crypto.randomUUID()}/${crypto.randomUUID()}`)
+    await page.waitForFunction(() => {
+        const w = window as any
+        return !!(w.releaseReplicaOpen && w.__weftController?.sessionOpening)
+    })
+    await page.evaluate(() => {
+        localStorage.removeItem('weft-dev-user')
+        window.dispatchEvent(new StorageEvent('storage', { key: 'weft-dev-user', newValue: null }))
+    })
+    await expect(page.getByRole('button', { name: 'Reload to reopen' })).toBeVisible()
+    const attached = await page.evaluate(async () => {
+        const w = window as any
+        w.releaseReplicaOpen()
+        const controller = w.__weftController
+        await controller.sessionOpening
+        return !!controller.session
+    })
+    expect(attached).toBe(false)
+})
+
 test('a mounted guarded Clerk notebook waits for verified selection and revokes on same-tab rollover', async ({
     page, context, baseURL,
 }) => {

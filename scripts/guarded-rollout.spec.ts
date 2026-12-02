@@ -39,7 +39,7 @@ function pagesServer(served: string): Promise<Server> {
         try {
             const body = readFileSync(join(served, file))
             const extension = file.split('.').at(-1)
-            const contentTypes: Record<string, string> = { html: 'text/html', js: 'text/javascript',
+            const contentTypes: Record<string, string> = { html: 'text/html', js: 'text/javascript', mjs: 'text/javascript',
                 css: 'text/css', json: 'application/json', ttf: 'font/ttf', woff2: 'font/woff2',
                 svg: 'image/svg+xml', png: 'image/png' }
             res.writeHead(200, { 'Content-Type': contentTypes[extension!] ?? 'application/octet-stream' }).end(body)

@@ -5,7 +5,7 @@
     import Editor from '$lib/Editor.svelte'
     import { cachedDocuments, resetTransport, transport } from '$lib/transport'
     import { readCachedDocumentList } from '$lib/library-cache'
-    import { getAuthToken, guardedPageScope, isKnownSignedOut, localPreferenceOwner, watchGuardedPageScope } from '$lib/auth'
+    import { getAuthToken, guardedPageScope, isKnownSignedOut, localPreferenceOwner, watchGuardedPageScope, type GuardedPageScope } from '$lib/auth'
     import { connection, watchRelayChange } from '$lib/settings'
     import type { DocumentInfo } from '@weft/sync-engine'
 
@@ -21,7 +21,11 @@
     })
 
     const guarded = import.meta.env.PUBLIC_GUARDED_SAVES === '1'
-    let guardedOwner = $state<string | null>(null)
+    const notebookLifetime = new AbortController()
+    let notebookScope = $state.raw<GuardedPageScope | null>(null)
+    const replica = $derived(notebookScope ? {
+        account: notebookScope, guardedSaves: guarded, signal: notebookLifetime.signal,
+    } : undefined)
     let guardedChecked = $state(false)
     let guardedReloadRequired = $state(false)
     let notebookRelay: string | null = null
@@ -31,10 +35,11 @@
     let reconnectRequired = $state(false)
 
     function checkNotebookScope(): boolean {
-        if (guarded && !guardedReloadRequired && guardedOwner && guardedPageScope()?.key !== guardedOwner) {
+        if (!guardedReloadRequired && notebookScope && guardedPageScope()?.key !== notebookScope.key) {
             // A mounted guarded editor never changes account in place. Preserve
             // its journal under the original scope and require a fresh open.
             guardedReloadRequired = true
+            notebookLifetime.abort()
             resetTransport()
         }
         if (guardedReloadRequired) return true
@@ -71,7 +76,7 @@
     onMount(() => {
         notebookRelay = connection().cloudUrl
         notebookOwner = localPreferenceOwner()
-        guardedOwner = guarded ? guardedPageScope()?.key ?? null : null
+        notebookScope = guarded ? guardedPageScope() : null
         const listener = new AbortController()
         if (guarded) watchGuardedPageScope(checkNotebookScope, listener.signal)
         else {
@@ -89,12 +94,15 @@
         void getAuthToken().then(() => {
             if (listener.signal.aborted || notebookRelay !== connection().cloudUrl) return
             notebookOwner ??= localPreferenceOwner()
-            if (guarded) guardedOwner ??= guardedPageScope()?.key ?? null
+            if (guarded) notebookScope ??= guardedPageScope()
             checkNotebookScope()
         }).catch(() => {}).finally(() => {
             if (!listener.signal.aborted) guardedChecked = true
         })
-        return () => listener.abort()
+        return () => {
+            listener.abort()
+            notebookLifetime.abort()
+        }
     })
 
     let docs = $state<DocumentInfo[]>([])
@@ -131,8 +139,8 @@
 
 <!-- top-center: tldraw owns top-left (toolbar) and top-right (style panel) -->
 <div
-    inert={scopeChanged || guardedReloadRequired || (guarded && !guardedOwner)}
-    class:invisible={guarded && (!guardedOwner || guardedReloadRequired)}
+    inert={scopeChanged || guardedReloadRequired || (guarded && !notebookScope)}
+    class:invisible={guarded && (!notebookScope || guardedReloadRequired)}
     class="fixed top-2 left-1/2 z-[250] flex max-w-[calc(100vw-16px)] -translate-x-1/2 flex-nowrap items-center gap-2 overflow-hidden border px-3 py-1.5 whitespace-nowrap sm:gap-3"
     style="border-color: var(--gray-3); border-radius: var(--radius); background: color-mix(in srgb, var(--gray-1) 96%, transparent)"
 >
@@ -169,12 +177,12 @@
      editor (its mount is the dominant open cost). Editor persists across
      navigations and swaps only the page content on docId/pageId change. -->
 <div inert={scopeChanged || reconnectRequired || guardedReloadRequired} class:invisible={scopeChanged || reconnectRequired || guardedReloadRequired}>
-    {#if !guarded || guardedOwner}
-        <Editor {docId} {pageId} />
+    {#if !guarded || notebookScope}
+        <Editor {docId} {pageId} {replica} />
     {/if}
 </div>
 
-{#if scopeChanged || reconnectRequired || guardedReloadRequired || (guarded && !guardedOwner)}
+{#if scopeChanged || reconnectRequired || guardedReloadRequired || (guarded && !notebookScope)}
     <p role="status"
         class="fixed top-14 left-1/2 z-[250] w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 border px-3 py-2 text-sm"
         style="border-color: var(--gray-3); background: var(--gray-1)"
@@ -186,7 +194,7 @@
             Notebook paused because the connection changed.
             <a class="underline" href="/settings" target="_blank" rel="noopener">Open Settings in a new tab</a>
             to select the original relay and account.
-        {:else if guarded && !guardedOwner}
+        {:else if guarded && !notebookScope}
             {#if guardedChecked}
                 Sign in to open this notebook.
                 <a class="underline" href="/settings">Open Settings</a>

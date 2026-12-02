@@ -11,8 +11,19 @@ const account = (user = 'e2e') => ({ authorization: `Bearer dev:${user}` })
 const bytes = (src: string) => Buffer.from(src.split(',')[1]!, 'base64')
 
 async function upload(page: Page, src: string, user?: string) {
-    const result = await page.request.put(photo, { headers: account(user), data: bytes(src) })
-    expect(result.ok()).toBe(true)
+    const headers = account(user)
+    const paired = await page.request.post('/api/pair', { headers, data: { label: 'scoped photo fixture' } })
+    expect(paired.ok()).toBe(true)
+    const { token } = await paired.json() as { token: string }
+    const current = await page.request.get(photo, { headers })
+    expect([200, 404]).toContain(current.status())
+    const previous = current.headers().etag
+    if (current.ok()) expect(previous).toMatch(/^"[a-f0-9]{64}"$/)
+    const condition = previous ? { 'if-match': previous } : { 'if-none-match': '*' }
+    const result = await page.request.put(photo + '/replace', {
+        headers: { 'x-device-token': token, ...condition }, data: bytes(src),
+    })
+    expect(result.status(), await result.text()).toBe(200)
 }
 
 async function colors(page: Page) {

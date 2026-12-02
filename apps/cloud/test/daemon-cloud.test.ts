@@ -14,7 +14,7 @@
 
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
@@ -1014,6 +1014,175 @@ itDaemon('tablet Duplicate preserves native bytes and recovers only the explicit
     } finally {
         await stop()
         relay.stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 30_000)
+
+itDaemon('a fenced native capture refuses a restored relay and only replays an exact committed receipt', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-fenced-capture-'))
+    const db = join(root, 'relay.db')
+    let relay = startCloud({ experimentalNativeBranch: true, port: 0, db })
+    let restored: CloudServer | undefined
+    let target = relay.port
+    let olderRelay = false
+    let withholdAck = false
+    let wrongAck = false
+    let accepted: unknown
+    const writes: string[] = []
+    const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
+        const path = new URL(request.url).pathname
+        if (request.method === 'PUT') writes.push(path)
+        if (olderRelay && path.endsWith('/native-branch-v2')) return new Response(null, { status: 404 })
+        const result = await fetch(`http://127.0.0.1:${target}${path}`, {
+            method: request.method, headers: request.headers,
+            body: request.method === 'PUT' ? await request.arrayBuffer() : undefined,
+        })
+        if (request.method === 'PUT' && result.ok && withholdAck) {
+            accepted = await result.json()
+            return new Response(null, { status: 502 })
+        }
+        if (request.method === 'PUT' && result.ok && wrongAck) {
+            return Response.json({ ...await result.json() as object, authority: crypto.randomUUID() })
+        }
+        return result
+    } })
+    const live = join(root, 'xochitl')
+    const stage = join(root, 'staged')
+    const link = join(root, 'cloud.json')
+    const manifest = join(stage, 'capture.json')
+    const origin = proxy.url.origin
+    const endpoint = `/api/documents/${DOC}/pages/${PAGE}/native-branch-v2`
+    const user = 'fenced-native-fixture'
+    const token = relay.store.mintDeviceToken(user, 'original link')
+    const sibling = relay.store.mintDeviceToken(user, 'different pairing')
+    const hash = (data: string | Uint8Array) => new Bun.CryptoHasher('sha256').update(data).digest('hex')
+    const read = () => fetch(origin + endpoint, { headers: { 'x-device-token': token } })
+    const writeLink = (url = origin, credential = token) => writeFileSync(link, JSON.stringify({ url, token: credential }))
+    const run = async () => {
+        const child = spawn([DAEMON, '--publish-native-branch', manifest, '--cloud-config', link, '--xochitl-dir', live], {
+            stdout: 'pipe', stderr: 'pipe',
+        })
+        const [exit, out, err] = await Promise.all([
+            child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        ])
+        return { exit, out, err }
+    }
+    try {
+        mkdirSync(live)
+        mkdirSync(stage)
+        const base = pageWith([[0, 0, 40, 60]])
+        const branch = pageWith([[0, 0, 40, 60], [100, 120, 140, 160]])
+        relay.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(base, { shapes: [] }))
+        const anonymous = await fetch(origin + endpoint)
+        expect(anonymous.status).toBe(401)
+        expect(anonymous.headers.get('x-weft-snapshot-authority')).toBeNull()
+        const observed = await read()
+        expect(observed.status).toBe(200)
+        expect(observed.headers.get('cache-control')).toBe('private, no-store')
+        expect(new Uint8Array(await observed.arrayBuffer())).toEqual(base)
+        const authority = observed.headers.get('x-weft-snapshot-authority')!
+        expect(authority).toBeString()
+        const baseRevision = observed.headers.get('x-rm-revision')!
+        const competing = RmDocument.parse(base)
+        competing.createLayer('Preserve relay edit', { authorUuid: 'ab250001-0000-4000-a000-000000000001' })
+        relay.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(competing.serialize(), { shapes: [] }))
+        const head = relay.store.deviceRevision(user, DOC, PAGE)
+        const capture = { doc: DOC, page: PAGE, head, baseRevision, baseFile: 'base.rm', branchFile: 'branch.rm',
+            baseSha256: hash(base), branchSha256: hash(branch) }
+        const sealed = { version: 2, destination: { url: origin, deviceSha256: hash(token), authority }, capture }
+        writeFileSync(join(stage, 'base.rm'), base)
+        writeFileSync(join(stage, 'branch.rm'), branch)
+        writeFileSync(manifest, JSON.stringify(sealed))
+        writeLink(undefined, sibling)
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('relay link changed') })
+        writeLink(`http://127.0.0.1:${relay.port}`)
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('relay link changed') })
+        writeLink(origin + '/')
+        for (const invalid of [
+            JSON.stringify({ ...sealed, version: null }),
+            JSON.stringify({ ...capture, ...sealed }),
+            JSON.stringify({ ...capture, destination: null }),
+            JSON.stringify({ ...capture, capture: null }),
+            `{"version":1,${JSON.stringify(sealed).slice(1)}`,
+        ]) {
+            writeFileSync(manifest, invalid)
+            expect((await run()).exit).toBe(1)
+        }
+        writeFileSync(manifest, JSON.stringify(sealed))
+        expect(writes).toEqual([])
+
+        olderRelay = true
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('404') })
+        olderRelay = false
+        expect(writes).toEqual([endpoint])
+        expect(relay.store.deviceRevision(user, DOC, PAGE)).toBe(head)
+
+        const backup = relay.store.backup(join(root, 'backups'))
+        const restoredDb = join(root, 'restored.db')
+        cpSync(join(backup, 'weft.db'), restoredDb)
+        cpSync(join(backup, 'files'), restoredDb + '-files', { recursive: true })
+        restored = startCloud({ experimentalNativeBranch: true, port: 0, db: restoredDb })
+        target = restored.port
+        const remote = await read()
+        expect(remote.status).toBe(200)
+        expect(remote.headers.get('x-rm-revision')).toBe(head)
+        expect(remote.headers.get('x-weft-snapshot-authority')).not.toBe(authority)
+        await remote.arrayBuffer()
+        const restoredBefore = restored.store.reconstructDevicePage(user, DOC, PAGE)
+        const restoredFeed = restored.store.changesSince(user, 0)
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('409') })
+        expect(restored.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(restoredBefore)
+        expect(restored.store.changesSince(user, 0)).toEqual(restoredFeed)
+
+        target = relay.port
+        withholdAck = true
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('502') })
+        withholdAck = false
+        const committed = relay.store.reconstructDevicePage(user, DOC, PAGE)
+        expect(accepted).toEqual({ revision: committed.revision, merged: true, branchSha256: hash(branch), authority })
+        expect(RmDocument.parse(committed.bytes).layers().map(layer => layer.label)).toContain('Preserve relay edit')
+        const feed = relay.store.changesSince(user, 0)
+        const usage = relay.store.usageBytes(user, 'created')
+        relay.stop()
+        relay = startCloud({ experimentalNativeBranch: true, port: 0, db })
+        target = relay.port
+        const afterRestart = await read()
+        const liveAuthority = afterRestart.headers.get('x-weft-snapshot-authority')!
+        expect(liveAuthority).not.toBe(authority)
+        await afterRestart.arrayBuffer()
+        const proof = { 'x-device-token': token, 'x-base-revision': baseRevision,
+            'x-weft-native-base-sha256': capture.baseSha256, 'if-match': `"${head}"` }
+        const send = (headers: Record<string, string>, bytes = branch) => fetch(`http://127.0.0.1:${target}${endpoint}`, {
+            method: 'PUT', headers: { ...proof, ...headers }, body: Buffer.from(bytes),
+        })
+        const missingProof = await send({})
+        expect(missingProof.status).toBe(400)
+        expect(await missingProof.json()).toEqual({ error: 'Invalid native branch authority' })
+        for (const refused of [
+            await send({ 'x-weft-snapshot-authority': authority, 'x-device-token': sibling }),
+            await send({ 'x-weft-snapshot-authority': crypto.randomUUID() }),
+            await send({ 'x-weft-snapshot-authority': authority }, base),
+        ]) {
+            expect({ status: refused.status, body: await refused.text() }).toEqual({
+                status: 409, body: JSON.stringify({ error: 'native-authority-changed' }),
+            })
+        }
+        wrongAck = true
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('invalid publication acknowledgment') })
+        wrongAck = false
+        const retry = await run()
+        expect(retry.exit, retry.err).toBe(0)
+        expect(JSON.parse(retry.out)).toEqual(accepted)
+        expect(relay.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(committed)
+        expect(relay.store.changesSince(user, 0)).toEqual(feed)
+        expect(relay.store.usageBytes(user, 'created')).toBe(usage)
+        expect(readFileSync(join(stage, 'base.rm'))).toEqual(Buffer.from(base))
+        expect(readFileSync(join(stage, 'branch.rm'))).toEqual(Buffer.from(branch))
+        expect(writes.every(path => path === endpoint)).toBe(true)
+    } finally {
+        proxy.stop(true)
+        relay.stop()
+        restored?.stop()
         rmSync(root, { recursive: true, force: true })
     }
 }, 30_000)

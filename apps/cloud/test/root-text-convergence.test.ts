@@ -381,14 +381,15 @@ test('an older guarded snapshot can merge only root text without replacing curre
     const previous = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
     const epoch = '6556869c-ae81-4074-86a2-d5b9db2d0443'
-    const relay = startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch: epoch })
+    const startRelay = (guardedSaveEpoch: string) => startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch })
+    let relay = startRelay(epoch)
     try {
-        const submit = (packet: Uint8Array, id = crypto.randomUUID()) => fetch(
+        const submit = (packet: Uint8Array, id = crypto.randomUUID(), authority = epoch) => fetch(
             `http://127.0.0.1:${relay.port}/api/documents/${notebook}/pages/${page}/snapshot-batch`, {
                 method: 'POST', body: packet as unknown as BodyInit,
                 headers: {
                     authorization: `Bearer dev:${user}`, 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
-                    'x-weft-save-epoch': epoch, 'x-snapshot-publication-id': id,
+                    'x-weft-save-epoch': authority, 'x-snapshot-publication-id': id,
                     'x-snapshot-base-seq': String(baseSeq), connection: 'close',
                 },
             },
@@ -409,6 +410,21 @@ test('an older guarded snapshot can merge only root text without replacing curre
 
         const body = packet()
         const id = crypto.randomUUID()
+        relay.stop()
+        relay = startRelay('')
+        const checkpoint = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${notebook}/pages/${page}/snapshot`, {
+            headers: { authorization: `Bearer dev:${user}`, connection: 'close' },
+        })
+        expect(checkpoint.ok).toBe(true)
+        expect(checkpoint.headers.get('x-weft-guarded-save')).toBeNull()
+        const pausedAuthority = checkpoint.headers.get('x-weft-snapshot-authority')!
+        expect(pausedAuthority).not.toBe(epoch)
+        await checkpoint.arrayBuffer()
+        expect((await submit(body, id, pausedAuthority)).status).toBe(404)
+        expect(head(store)).toEqual(before)
+        expect(store.changesSince(user, 0)).toEqual(beforeFeed)
+        relay.stop()
+        relay = startRelay(epoch)
         const saved = await submit(body, id)
         expect(saved.status, await saved.clone().text()).toBe(200)
         const receipt = await saved.json()
@@ -423,6 +439,8 @@ test('an older guarded snapshot can merge only root text without replacing curre
         const refused = await submit(body)
         expect(refused.status, await refused.clone().text()).toBe(409)
         expect(await refused.json()).toMatchObject({ reason: 'snapshot-base' })
+        relay.stop()
+        relay = startRelay('')
         const retried = await submit(body, id)
         expect(retried.status).toBe(200)
         expect(await retried.json()).toEqual(receipt)
