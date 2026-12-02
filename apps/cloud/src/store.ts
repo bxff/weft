@@ -239,7 +239,7 @@ function referencedImageFiles(document: RmDocument) {
 export interface SnapshotPublication {
   /** Old process authorities can confirm an exact receipt, never publish. */
   mayPublish?: boolean;
-  /** Part of the receipt identity for a save that requires strict text merge. */
+  /** Text protocol discriminator persisted in the receipt identity. */
   nativeTextRequired?: boolean;
   /** Full native ancestor of a recoverable ordinary browser batch. */
   ordinaryBase?: string;
@@ -1737,8 +1737,7 @@ export class CloudStore {
     return this.stagedPageFiles ? transaction() : withFullDurability(this.db, transaction, "at-least-FULL");
   }
 
-  /** Check retained checkpoint metadata before publishing. The text experiment
-   * also checks the complete retained size of its publication. */
+  /** Check retained checkpoint metadata and optionally the whole publication. */
   publishWithCheckpointMetadataQuota<T>(
     user: string,
     doc: string,
@@ -1752,6 +1751,7 @@ export class CloudStore {
   private withCheckpointMetadataQuota<T>(
     user: string, doc: string, page: string,
     write: () => T, checkStorage?: (before: number, after: number) => void,
+    checkRetainedBytes = false,
   ): T {
     if (!checkStorage) return write();
     const before = this.usageBytes(user, "created");
@@ -1761,7 +1761,7 @@ export class CloudStore {
       `SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq>?
        AND (unmatched_ink_erases IS NOT NULL OR text_lineage IS NOT NULL) LIMIT 1`,
     ).get(user, doc, page, previous);
-    if (addedMetadataCheckpoint || this.nativeTextConvergence) {
+    if (addedMetadataCheckpoint || this.nativeTextConvergence || checkRetainedBytes) {
       if (this.latestSnapshotSeq(user, doc, page) > previous) this.pruneSupersededSnapshots(user, doc, page);
       checkStorage(before, this.usageBytes(user, "created"));
     }
@@ -2701,10 +2701,11 @@ export class CloudStore {
         const currentSeq = guardedCheckpoint?.seq ?? 0;
         if (ordinaryBase !== undefined) {
           const marker = parseOpMarker(ordinaryBase);
-          if (!batch || !this.nativeTextConvergence || marker?.snapSeq !== publication.baseSeq) {
+          if (!batch || marker?.snapSeq !== publication.baseSeq) {
             return { kind: "unproven-basis" };
           }
           if (ordinaryBase !== this.deviceRevision(user, doc, page)) {
+            if (!this.nativeTextConvergence) return { kind: "unproven-basis" };
             // A stale whole-page batch could replace native layers or images
             // even when it safely merges the text. The only stale snapshot we
             // can apply is a proved text-only branch of a retained checkpoint.
@@ -2760,7 +2761,7 @@ export class CloudStore {
         }
         this.recordOpChange(user, doc, page, "web");
         return { kind: "accepted", seq, merged, duplicate: false };
-      }, checkCheckpointStorage);
+      }, checkCheckpointStorage, ordinaryBase !== undefined);
     };
     return publication ? this.publishGuardedPage(user, doc, page, write) : this.publishPage(user, doc, page, write);
   }
