@@ -9,7 +9,7 @@ import {
 } from '@weft/rm-format'
 import { decodeSnapshot, encodeOp, encodeSnapshot, encodeSnapshotBatch, HttpTransport, MemoryStorage, OfflineSession, SNAPSHOT_BATCH_CONTENT_TYPE } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
-import { CloudStore } from '../src/store'
+import { CloudStore, UnsupportedEraseFold } from '../src/store'
 
 const user = 'text-test'
 const notebook = 'notebook'
@@ -451,6 +451,23 @@ test('an older guarded snapshot can merge only root text without replacing curre
         if (previous === undefined) delete process.env.CLOUD_DEV_USER
         else process.env.CLOUD_DEV_USER = previous
     }
+})
+
+test('a stale guarded text merge keeps an unknown operation outside the checkpoint', () => {
+    const { store, initial } = fixture()
+    const baseSeq = store.latestSnapshotSeq(user, notebook, page)
+    const branch = fork(initial.bytes, web, '[guarded]').doc
+    native(store, fork(initial.bytes, tablet, '[tablet]').doc, initial.revision)
+    expect(store.latestSnapshotSeq(user, notebook, page)).toBeGreaterThan(baseSeq)
+    const opaque = new TextEncoder().encode(JSON.stringify({ op: 'future-text-change' }))
+    store.appendOps(user, notebook, page, [opaque], peer)
+    const before = head(store)
+    const batch = { snapshot: encodeSnapshot(branch.serialize(), overlay), deltas: [], author: web }
+
+    expect(() => store.publishSnapshot(user, notebook, page, encodeSnapshotBatch(batch),
+        { id: crypto.randomUUID(), baseSeq }, () => null, batch)).toThrow(UnsupportedEraseFold)
+    expect(head(store)).toEqual(before)
+    expect(store.opsSince(user, notebook, page, 0).map(row => row.op)).toContainEqual(opaque)
 })
 
 test.each(['duplicate', 'opaque'] as const)('a stale text-only snapshot refuses an extra root text block (%s)', extra => {

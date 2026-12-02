@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crdtId, linearizeRootText, Pen, PenColor, RmDocument } from '@weft/rm-format'
 import { diffToOps, encodeOp, encodeSnapshot, EngineFailure, HttpTransport, MemoryStorage, OfflineSession, type ImageIntent, type LocalOp, type StorageEntry } from '@weft/sync-engine'
-import { SNAPSHOT_BATCH_CONTENT_TYPE } from '../../../packages/sync-engine/src/snapshot'
+import { encodeSnapshotBatch, SNAPSHOT_BATCH_CONTENT_TYPE } from '../../../packages/sync-engine/src/snapshot'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { startCloud } from '../src/server'
 
@@ -19,6 +19,62 @@ function visible(session: OfflineSession) {
     const root = session.document.tree().rootText
     return root ? linearizeRootText(root).flatMap(paragraph => paragraph.spans.map(span => span.text)).join('') : ''
 }
+
+test('a fresh exact snapshot cannot cover an unknown operation that arrived after preparation', async () => {
+    const oldDevAuth = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const epoch = crypto.randomUUID()
+    const relay = startCloud({ port: 0, db: ':memory:', guardedSaveEpoch: epoch })
+    const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${DOC}/pages/${PAGE}/snapshot-batch`
+    const native = RmDocument.empty(AUTHOR)
+    const packet = (deltas: Uint8Array[] = []) => Buffer.from(encodeSnapshotBatch({
+        snapshot: encodeSnapshot(native.serialize(), { shapes: [] }), deltas, author: AUTHOR,
+    }))
+    const send = (id: string, base: number, body: Buffer) => fetch(endpoint, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer dev:${USER}`,
+            connection: 'close',
+            'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
+            'x-weft-save-epoch': epoch,
+            'x-snapshot-publication-id': id,
+            'x-snapshot-base-seq': String(base),
+        },
+        body,
+    })
+    try {
+        const initial = relay.store.putSnapshot(USER, DOC, PAGE, encodeSnapshot(native.serialize(), { shapes: [] }))
+        const acceptedId = crypto.randomUUID()
+        const acceptedBytes = packet()
+        const accepted = await send(acceptedId, initial, acceptedBytes)
+        expect(accepted.status).toBe(200)
+        const saved = await accepted.json() as { seq: number; merged: boolean }
+        const editId = crypto.randomUUID()
+        native.createLayer('Pending layer', { authorUuid: AUTHOR })
+        const prepared = packet([encodeOp({ op: 'tombstone', id: { author: AUTHOR, clock: 42 } })])
+
+        const opaque = new TextEncoder().encode(JSON.stringify({ op: 'future-stroke-change', revision: 2 }))
+        const { lastSeq } = relay.store.appendOps(USER, DOC, PAGE, [opaque], PEER)
+        const checkpoint = relay.store.latestSnapshot(USER, DOC, PAGE)
+        const changes = relay.store.changesSince(USER, 0)
+        const rejected = await send(editId, saved.seq, prepared)
+        expect(rejected.status).toBe(422)
+        expect(await rejected.json()).toEqual({ error: 'unresolved-checkpoint-fold' })
+        expect(relay.store.latestSnapshot(USER, DOC, PAGE)).toEqual(checkpoint)
+        expect(relay.store.latestOpSeq(USER, DOC, PAGE)).toBe(lastSeq)
+        expect(relay.store.opsSince(USER, DOC, PAGE, 0).map(row => row.op)).toEqual([opaque])
+        expect(relay.store.changesSince(USER, 0)).toEqual(changes)
+
+        const retry = await send(acceptedId, initial, acceptedBytes)
+        expect(retry.status).toBe(200)
+        expect(await retry.json()).toEqual(saved)
+        expect(relay.store.latestSnapshot(USER, DOC, PAGE)).toEqual(checkpoint)
+    } finally {
+        relay.stop()
+        if (oldDevAuth === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = oldDevAuth
+    }
+})
 
 test('a browser retires an accepted native snapshot after the relay pauses new guarded saves', async () => {
     const oldDevAuth = process.env.CLOUD_DEV_USER
