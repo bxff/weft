@@ -13,6 +13,8 @@ export interface BrowserPublication {
     scopedLayers?: true
     /** Verified bearer scope of a typed snapshot. Also selects strict native text admission. */
     scopedText?: { bearerScope: string; owner: string }
+    /** Account-scoped ordinary snapshot compiled from a verified complete revision. */
+    recoverableSnapshot?: { scope: string; baseRevision: string }
     /** Local journal only: publish-time resolution of provisional native text items. */
     textRefs?: Record<string, string>
 }
@@ -20,7 +22,7 @@ export interface BrowserPublication {
 export type BrowserReceipt =
     | { kind: 'stale'; currentSeq: number }
     | { kind: 'ops'; lastSeq: number; authority?: string }
-    | { kind: 'snapshot'; seq: number; authority?: string }
+    | { kind: 'snapshot'; seq: number; authority?: string; merged?: boolean }
 
 export function encodePublicationBytes(bytes: Uint8Array): string {
     const parts: string[] = []
