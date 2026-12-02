@@ -621,6 +621,7 @@ export class StudioController {
                 }),
                 cachePrimary: primaryAtOpen,
                 adoptOrphanAuthor,
+                ordinarySnapshotScope: () => this.ordinarySnapshotScope(openedRelay),
                 eraseEvidenceScope: () => {
                     if (this.disposed || !this.replicaScopeCurrent() || connection().cloudUrl !== openedRelay) return null
                     const current = libraryViewScope()
@@ -940,7 +941,8 @@ export class StudioController {
     get hasGuardedOutbox(): boolean {
         return !this.disposed && this.replicaScopeCurrent() && !!this.session?.pendingCount &&
             (this.opts.replica?.guardedSaves === true || this.session.hasScopedLayerOutbox ||
-                this.session.hasScopedTypedOutbox || this.session.hasScopedTextOutbox)
+                this.session.hasScopedTypedOutbox || this.session.hasScopedTextOutbox ||
+                this.session.hasOrdinarySnapshotOutbox)
     }
 
     async exportGuardedOutbox(): Promise<Uint8Array | null> {
@@ -955,19 +957,27 @@ export class StudioController {
             !this.disposed && this.replicaScopeCurrent() ? replica.account.key : null
     }
 
-    get canRecoverLocalSnapshots(): boolean {
-        return this.snapshotRecoveryScope() !== null
+    private ordinarySnapshotScope(relay = this.imageRelay): string | null {
+        if (this.disposed || !this.replicaScopeCurrent() || connection().cloudUrl !== relay ||
+            (!this.opts.replica && !isCurrentTransport(this.opts.transport))) return null
+        const current = libraryViewScope()
+        return this.deviceTextScope === null || this.deviceTextScope === current ? current : null
     }
 
-    async localSnapshotDraftIds(): Promise<string[]> {
-        return this.snapshotRecoveryScope() && this.session ? this.session.localSnapshotDraftIds() : []
+    get canRecoverLocalSnapshots(): boolean {
+        return this.snapshotRecoveryScope() !== null || this.ordinarySnapshotScope() !== null
+    }
+
+    async localSnapshotDrafts() {
+        return this.canRecoverLocalSnapshots && this.session ? this.session.localSnapshotDrafts() : []
     }
 
     async exportLocalSnapshotDraft(id: string): Promise<Uint8Array | null> {
-        const owner = this.snapshotRecoveryScope()
-        if (!owner || !this.session) return null
-        const bytes = await this.session.readLocalSnapshotDraft(id)
-        return owner === this.snapshotRecoveryScope() ? bytes : null
+        return this.canRecoverLocalSnapshots && this.session ? this.session.readLocalSnapshotDraft(id) : null
+    }
+
+    async exportLocalSnapshotDraftQueue(id: string): Promise<Uint8Array | null> {
+        return this.canRecoverLocalSnapshots && this.session ? this.session.readLocalSnapshotDraftQueue(id) : null
     }
 
     private readonly overlayPropsChecks = new Map<TLShape['type'], (props: object) => boolean>()
