@@ -293,7 +293,9 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
         // A previous Weft release could address a style with a code-point
         // clock. In native UTF-16 that key can name a visible character
         // inside the paragraph, including the second half of a scalar.
-        let entry = styleEntryOf(startId)
+        const openingStyle = styleEntryOf(startId)
+        let liveStyle: ReturnType<typeof styleEntryOf>
+        let multipleLiveStyles = false
         const spans: TextSpan[] = []
         while (i < ids.length) {
             const item = expanded.getItem(ids[i]!)!
@@ -315,10 +317,15 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
                 i++
                 continue
             }
-            if (!entry && text.styles.size) {
+            if (!openingStyle && !multipleLiveStyles && text.styles.size) {
                 const id = ids[i]!
                 const tail = tails.get(crdtIdKey(id))
-                entry = styleEntryOf(id) ?? (tail && styleEntryOf(tail))
+                const headStyle = styleEntryOf(id)
+                const tailStyle = tail && styleEntryOf(tail)
+                if (headStyle || tailStyle) {
+                    multipleLiveStyles = !!(liveStyle || headStyle && tailStyle)
+                    liveStyle = headStyle ?? tailStyle
+                }
             }
             const bold = boldDepth > 0
             const italic = italicDepth > 0
@@ -330,6 +337,7 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
             }
             i++
         }
+        const entry = openingStyle ?? (multipleLiveStyles ? undefined : liveStyle)
         const props = parseStyleExtra(entry?.extra)
         const sizeCode = props.get(2) ?? 0
         const indentLevel = props.get(3)
@@ -439,13 +447,30 @@ export function paragraphStyleShadows(text: Text): Map<number, string[]> {
             out.set(para, l)
         }
     }
+    const live = new Map<number, string | null>()
+    const openers = new Map<number, string>([[0, end]])
+    const record = (para: number, key: string) => {
+        if (styled.has(key)) live.set(para, live.has(para) ? null : key)
+    }
     for (const c of rootTextCharPositions(text)) {
         if (c.deleted) {
             add(c.offset <= 0 ? c.paragraphIndex : c.paragraphIndex + 1, crdtIdKey(c.id))
-        } else if (c.offset >= 0) {
-            add(c.paragraphIndex, crdtIdKey(c.id))
-            if (c.surrogateTail) add(c.paragraphIndex, crdtIdKey(c.surrogateTail))
+        } else if (c.offset === -1) {
+            openers.set(c.paragraphIndex, crdtIdKey(c.id))
+        } else {
+            record(c.paragraphIndex, crdtIdKey(c.id))
+            if (c.surrogateTail) record(c.paragraphIndex, crdtIdKey(c.surrogateTail))
         }
+    }
+    // Expose an unambiguous live attachment to the editor. Competing old
+    // registers must not be normalized merely because other text changed.
+    for (const [para, key] of live) {
+        if (!key || out.has(para)) continue
+        const opener = styled.get(openers.get(para)!)
+        const shadow = styled.get(key)!
+        if (opener && (opener.value !== shadow.value || opener.extra?.length !== shadow.extra?.length ||
+            opener.extra?.some((byte, i) => byte !== shadow.extra?.[i]))) continue
+        add(para, key)
     }
     return out
 }
