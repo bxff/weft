@@ -30,8 +30,8 @@ export function transport(): HttpTransport {
     return instance.transport
 }
 
-export function guardedPageTransport(scope: GuardedPageScope) {
-    let active = true
+export function guardedPageTransport(scope: GuardedPageScope, lifetime: AbortSignal) {
+    let active = !lifetime.aborted
     const transport = new HttpTransport({
         baseUrl: scope.relay,
         scopeForBearer: libraryViewScope,
@@ -41,13 +41,14 @@ export function guardedPageTransport(scope: GuardedPageScope) {
             return bearer
         },
     })
-    return {
-        transport,
-        revoke: () => {
-            active = false
-            transport.close()
-        },
+    const revoke = () => {
+        active = false
+        lifetime.removeEventListener('abort', revoke)
+        transport.close()
     }
+    if (lifetime.aborted) revoke()
+    else lifetime.addEventListener('abort', revoke, { once: true })
+    return { transport, revoke }
 }
 
 export function isCurrentTransport(source: Transport): boolean {

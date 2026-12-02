@@ -4,6 +4,7 @@ Keep the relay opt-in and `PUBLIC_GUARDED_SAVES` off in production.
 
 - The relay has one in-memory `snapshotAuthority` per process. Native image placement and guarded browser saves share that value, not two separately generated epochs. The extra `x-weft-guarded-save` response header signals generic guarded support; image support alone is not enough.
 - A publication remains bound to the scoped account, notebook, page, process authority, original request ID, and exact bytes. A new process can confirm an older request only if the corresponding exact receipt survived. It cannot create or advance history with an unknown old request, even when a restored checkpoint has the same numeric sequence.
+- Pausing guarded admission stops advertising the capability and blocks fresh guarded writes. A browser with a retained exact receipt can still establish the matching checkpoint and tail, then retire its saved request. A clean editor can keep reading that same verified relay while new guarded drafts stay local.
 - The local guarded checkpoint and unsent edit queue record the authority that actually supplied the edited view. A browser can still read using an older relay without generic guarded support. Its queued text is not sent through the unguarded endpoint or silently rebased after restore. A held draft is not marked synced; recovery is local to its original account and relay.
 - This is not a rollout or migration solution. Already-open pre-guard browsers still run the old queue-retirement code and can lose a pending native edit before their first rejected write. Existing unstamped drafts remain held. The sync panel can download the exact committed outbox for the current page and account. The JSON preserves the saved bytes for manual recovery. Legacy migration, rollback, tab cutover, and real hosted/device verification remain separate.
 
@@ -65,6 +66,5 @@ not the worker's state alone. Use the same measurements on any staging deploymen
 The current compile-time and relay switches are global. The test uses an isolated local
 relay, and confirms an unrelated synthetic account still receives the capability when the
 relay flag is on. Even a single disposable hosted account is not isolated by these flags on a
-shared relay. This draft does not implement pilot controls, rollback receipt access when the
-relay flag is off, or an existing-account recovery/migration UI. Keep both flags off in
-production.
+shared relay. This draft does not implement pilot controls or an existing-account
+recovery and migration UI. Keep both flags off in production.
