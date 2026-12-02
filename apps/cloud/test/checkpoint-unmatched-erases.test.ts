@@ -303,8 +303,10 @@ test("a routine opaque checkpoint keeps its exact bytes and prior verified erase
   } finally { relay.close(); }
 });
 
-test("a routine append can defer automatic compaction when erase metadata would exceed quota", async () => {
-  const relay = open(":memory:");
+for (const nativeTextConvergence of [false, true]) test(
+  `routine appends defer unaffordable automatic compaction with text convergence ${nativeTextConvergence}`,
+  async () => {
+  const relay = open(":memory:", "", { nativeTextConvergence });
   try {
     const { blank, add } = draw();
     const first = pinBlank(relay, blank);
