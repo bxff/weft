@@ -94,7 +94,7 @@ import {
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { parse as parseFont, type Font } from 'opentype.js'
-import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, uuidv4 } from '../transport'
+import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, transport, uuidv4 } from '../transport'
 import { fetchDataUrl, seedAssetBytes } from '../authedAsset'
 import { getPointsFromDrawSegments } from 'tldraw'
 import { decodeRmPointData } from '@weft/rm-ink'
@@ -496,8 +496,12 @@ export class StudioController {
         // right from the first frame); the fresh fetch lands in the background.
         this.adoptDocs(readCachedDocumentList() ?? [])
         lap('meta-cache')
+        // Use the same authenticated metadata source as the notebook header.
+        // Page reads and writes still use the account-bound session transport.
+        const metadataSource = this.opts.replica ? transport() : this.opts.transport
         const loadDocs = () => {
-            void cachedDocuments(this.opts.transport).then((docs) => {
+            if (this.disposed || !this.replicaScopeCurrent()) return
+            void cachedDocuments(metadataSource).then((docs) => {
                 if (this.disposed || !this.replicaScopeCurrent()) return
                 this.adoptDocs(docs)
                 if (this.imageOwner === null) void this.bindImageOwner()
@@ -511,7 +515,7 @@ export class StudioController {
         }).catch(() => {})
         loadDocs()
         // Template and page metadata follow the tablet's doc-list events.
-        const sub = this.opts.transport as { subscribeDocList?: (h: () => void) => () => void }
+        const sub = metadataSource as { subscribeDocList?: (h: () => void) => () => void }
         this.docListUnsub = sub.subscribeDocList?.(loadDocs) ?? null
         const assets = this.opts.transport as {
             subscribePageAssets?: (handler: (event?: { doc: string; page: string; file: string }) => void) => () => void
