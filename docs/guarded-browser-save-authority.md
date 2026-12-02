@@ -2,6 +2,21 @@
 
 Keep the relay opt-in and `PUBLIC_GUARDED_SAVES` off in production.
 
+`PUBLIC_CLERK_SCOPED_NOTEBOOKS=1` enables a separate staging pilot for Clerk notebooks.
+With `PUBLIC_GUARDED_SAVES=0`, the editor opens the selected account's journal and
+continues using ordinary relay writes. Self-host password and development sessions
+use their existing journal. The pilot leaves legacy browser records in their original
+storage and keeps the selected account and relay fixed until the notebook reopens.
+Use a fresh pilot browser profile if that notebook still has unsent legacy drafts.
+Ordinary checkpoints lack the relay authority marker that the scoped cache sweep
+requires. The sweep retains them under storage pressure, so keep pilot use to a
+limited set of notebooks.
+
+To check the pilot with the synthetic browser fixture, build the app with those two
+settings and run `node node_modules/@playwright/test/cli.js test e2e/scoped-ordinary-notebook.spec.ts`
+with the same settings. Set `WEFT_SCOPED_NOTEBOOK_OLD_RELAY` to an installed older
+Weft checkout to run the Clerk save case against that relay.
+
 - The relay has one in-memory `snapshotAuthority` per process. Native image placement and guarded browser saves share that value, not two separately generated epochs. The extra `x-weft-guarded-save` response header signals generic guarded support; image support alone is not enough.
 - A publication remains bound to the scoped account, notebook, page, process authority, original request ID, and exact bytes. A new process can confirm an older request only if the corresponding exact receipt survived. It cannot create or advance history with an unknown old request, even when a restored checkpoint has the same numeric sequence.
 - Pausing guarded admission stops advertising the capability and blocks fresh guarded writes. A browser with a retained exact receipt can still establish the matching checkpoint and tail, then retire its saved request. A clean editor can keep reading that same verified relay while new guarded drafts stay local.
