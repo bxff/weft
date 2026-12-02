@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { Database } from 'bun:sqlite'
 import { RmDocument } from '@weft/rm-format'
-import { encodeSnapshot } from '@weft/sync-engine'
+import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
 import { CloudStore, SNAPSHOT_KEEP } from '../src/store'
 
 const body = new Uint8Array(64).fill(9)
@@ -125,8 +125,8 @@ test('restored relay deletes source and snapshot blobs only from its copy', () =
         const [pruneName] = readdirSync(liveSnapshots)
         const clearSeq = live.putSnapshot('u', 'd1', 'clear', snapshot, true)
         const clearName = readdirSync(liveSnapshots).find((name) => name !== pruneName)!
-        const noop = new TextEncoder().encode('{"op":"test-noop"}')
-        live.appendOps('u', 'd1', 'clear', [noop, noop, noop], author)
+        const deleted = encodeOp({ op: 'delete-object', id: 'shape:old', version: { ts: 1, actor: author } })
+        live.appendOps('u', 'd1', 'clear', [deleted, deleted, deleted], author)
 
         const restoredDir = join(dir, 'restored')
         const restored = restoreBackup(live.backup(join(dir, 'archive')), restoredDir)
