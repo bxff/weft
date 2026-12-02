@@ -145,9 +145,9 @@
         overflow: hidden;
         min-width: 0;
         padding: var(--inset) var(--inset) var(--inset) calc(var(--inset) + var(--overlap));
-        border: 1px solid #33353a;
+        border: 1px solid #2b2d31;
         border-radius: 12px;
-        background: radial-gradient(ellipse at 95% 0%, #1d2129, #191a1d 68%);
+        background: radial-gradient(ellipse at 95% 0%, #171a20, #131416 68%);
         color: var(--gray-b);
         box-shadow: 4px 0 8px #0003;
     }
