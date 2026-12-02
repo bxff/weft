@@ -95,3 +95,17 @@ test('old compact clock collisions retain prior web character identities through
         paragraphIndex: 1, offset: 3,
     })
 })
+
+test('an unrelated edit keeps competing legacy style registers byte-for-byte', async () => {
+    let doc = await legacy('style')
+    setParagraphStyle(doc, key(14), ParagraphStyle.CHECKBOX, author)
+    doc = reopen(doc)
+    const registers = Array.from(doc.tree().rootText!.styles)
+    // The two live-key observations disagree. The editor cannot normalize
+    // them when it only needs to insert a character in the other paragraph.
+    expect(paragraphStyleShadows(doc.tree().rootText!).get(0)).toBeUndefined()
+    insertText(doc, key(22), '!', author)
+    doc = reopen(doc)
+    expect(Array.from(doc.tree().rootText!.styles)).toEqual(registers)
+    expect(doc.anchoredGroups()[0]!.anchorId).toEqual(key(20))
+})
