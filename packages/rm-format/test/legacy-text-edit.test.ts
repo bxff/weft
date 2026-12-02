@@ -120,3 +120,34 @@ test('a style on the trailing native clock of a supplementary scalar applies to 
     expect(read(saved).map(p => p.style)).toEqual([ParagraphStyle.PLAIN, ParagraphStyle.BULLET, ParagraphStyle.PLAIN])
     expect(paragraphStyleShadows(saved.tree().rootText!).get(1)).toEqual([crdtIdKey(tail)])
 })
+
+test('independent native text runs keep their serialized order through reload and adjacent edits', () => {
+    const zero = crdtId(0, 0)
+    const first = { itemId: key(20), leftId: zero, rightId: zero, deletedLength: 0, value: 'AX' }
+    const second = { ...first, itemId: crdtId(2, 30), value: 'Bxyz' }
+    for (const reverse of [false, true]) {
+        for (const hasTombstone of [false, true]) {
+            let doc = RmDocument.empty(author.authorUuid)
+            createRootText(doc)
+            doc.resolveAuthor('cccc0000-0000-4000-a000-000000000002')
+            const raw = doc.rootTextBlock!.textItems
+            raw.push(...(reverse ? [second, first] : [first, second]))
+            if (hasTombstone) {
+                raw.push({ itemId: crdtId(2, 70), leftId: crdtId(2, 33), rightId: crdtId(2, 31),
+                    deletedLength: 1, value: null })
+            }
+            const bytes = doc.serialize()
+            doc = reopen(doc)
+            const expected = reverse ? 'BxyzAX' : 'AXBxyz'
+            expect(chars(doc)).toBe(expected)
+            const positions = rootTextCharPositions(doc.tree().rootText!)
+            expect(positions.find(c => crdtIdKey(c.id) === '1:20')?.offset).toBe(expected.indexOf('A'))
+            expect(doc.serialize()).toEqual(bytes)
+            const id = insertText(doc, key(20), 'Q', author)
+            doc = reopen(doc)
+            expect(chars(doc)).toBe(expected.replace('A', 'AQ'))
+            deleteText(doc, [id])
+            expect(chars(reopen(doc))).toBe(expected)
+        }
+    }
+})

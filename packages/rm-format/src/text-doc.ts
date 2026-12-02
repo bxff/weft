@@ -8,7 +8,7 @@
  * format codes 1/2 toggle bold, 3/4 italic.
  */
 
-import { type CrdtId, crdtId, crdtIdKey, END_MARKER } from './crdt-id'
+import { type CrdtId, crdtId, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id'
 import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence'
 import { ParagraphStyle, type Text } from './scene-items'
 
@@ -196,9 +196,19 @@ export function expandRootTextItems(items: readonly RawTextItem[]): {
     const expanded: CrdtSequenceItem<string | number>[] = []
     const tails = new Map<string, CrdtId>()
     const leadingIds = new Map<string, CrdtId>()
+    let previousRootTail: CrdtId | undefined
     for (const item of items) {
+        // Independent visible string runs with two empty origins are appended
+        // in wire order. Connect only their expanded view, preserving native
+        // item origins for edits and serialization.
+        const independent = item.deletedLength === 0 && typeof item.value === 'string' && item.value.length > 0 &&
+            isEndMarker(item.leftId) && isEndMarker(item.rightId)
         const legacy = compact.has(item)
         for (const char of expandItem(item as CrdtSequenceItem<string | number>, legacy)) {
+            if (independent) {
+                if (previousRootTail && isEndMarker(char.leftId)) char.leftId = previousRootTail
+                previousRootTail = char.itemId
+            }
             expanded.push(char)
             if (!legacy && char.deletedLength === 0 && typeof char.value === 'string' && char.value.length === 2) {
                 const tail = crdtId(char.itemId.part1, char.itemId.part2 + 1)
