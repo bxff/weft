@@ -50,16 +50,18 @@ export function clearReplicaInUse(doc: string, page: string, owner?: string): vo
     inUse.delete(replicaLockKey(`${doc}/${page}`, owner))
 }
 
-// All index read-modify-writes serialize through this chain. The index is one
-// IDB key updated by three async callers (open, close, sweep); without
-// serialization their read/write windows interleave and lose updates.
+// Without Web Locks, serialize access within this tab (including the
+// in-memory store). A persistent index can also be written in other tabs.
 const indexChains = new WeakMap<KeyValueStorage, Promise<unknown>>()
-function withIndex<T>(scope: ReplicaScope, fn: (index: ReplicaIndex) => Promise<T> | T): Promise<T | undefined> {
-    const run = (indexChains.get(scope.storage) ?? Promise.resolve()).then(async () => {
+async function withIndex<T>(scope: ReplicaScope, fn: (index: ReplicaIndex) => Promise<T> | T): Promise<T | undefined> {
+    const update = async () => {
         if (!scope.current()) return
         const index = await readIndex(scope.storage)
         if (scope.current()) return fn(index)
-    })
+    }
+    const locks = globalThis.navigator?.locks
+    if (locks) return locks.request(replicaLockKey('weft-replica-index', scope.owner), update)
+    const run = (indexChains.get(scope.storage) ?? Promise.resolve()).then(update)
     indexChains.set(scope.storage, run.catch(() => undefined))
     return run
 }
