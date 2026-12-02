@@ -1,5 +1,6 @@
 // Verify completeness of an immutable local recovery archive. This only
 // checks supported native image references and the captured file hashes.
+import { createHash } from 'node:crypto'
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync,
     readSync, readdirSync, realpathSync, type BigIntStats } from 'node:fs'
 import { basename, isAbsolute, join, resolve } from 'node:path'
@@ -11,7 +12,7 @@ const MAX_ASSET = 20 * 1024 * 1024
 const manifestFile = 'capture.json'
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const digest = /^[0-9a-f]{64}$/
-const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
 type JsonObject = Record<string, unknown>
 
 type FileEntry = { file: string; sha256: string }

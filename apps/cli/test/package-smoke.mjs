@@ -28,6 +28,9 @@ try {
     const bin = join(consumer, 'node_modules/.bin/weft')
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
+    assert.doesNotMatch(help, /Tablet installer/)
+    assert.equal(run('npx', ['--offline', '--no-install', '@bxff/weft', '--help'], consumer), help)
+    assert.equal(run(bin, [], consumer), help, 'no-argument pipe mode must stay noninteractive')
     for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup', 'verify-native-capture']) {
         assert.ok(help.includes(subcommand))
     }
