@@ -6,9 +6,16 @@ import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { RM_SCALE } from '@weft/rm-ink'
 import { deviceListMarkers } from './device-list-markers'
 import { richLineToParagraph, richTextToLines } from './device-text-richtext'
-import { canvasMeasure, devicePaintRanges, fractionLineGlyphs, fractionLineStyles, fractionRuns, japaneseEditorSpacing, layoutText, markedTrailingSpaceStart, metricsFor, nativeTextWeight, scriptFontSpans, textPaintSpans } from './text-metrics'
+import { canvasMeasure, devicePaintRanges, fractionLineGlyphs, fractionLineStyles, fractionRuns, japaneseEditorSpacing, layoutText, markedTrailingSpaceStart, metricsFor, nativeTextWeight, scriptFontSpans, textPaintSpans, wrappedBidiContext } from './text-metrics'
 
 const key = new PluginKey<DecorationSet>('weftDeviceTextLineBoxes')
+
+function bidiBoundary(document: Document, context: string): HTMLSpanElement {
+    const mark = document.createElement('span')
+    mark.setAttribute('aria-hidden', 'true')
+    mark.dataset.weftBidiBoundary = context
+    return mark
+}
 
 function lineBoxes(doc: Node, widthInk: number): DecorationSet {
     const paragraphs = richTextToLines(doc.toJSON())
@@ -170,23 +177,37 @@ function lineBoxes(doc: Node, widthInk: number): DecorationSet {
         }
 
         decorations.push(Decoration.node(pos, pos + block.nodeSize, { 'data-weft-line-boxes': 'true' }))
+        // A forced <br> restarts bidi resolution. Restore the same directional
+        // context as the saved SVG without adding characters to the editor DOM.
+        const bidiContext = layout.direction && layout.lineStarts.length > 1
+            ? wrappedBidiContext(rich.text, layout.direction)
+            : undefined
         for (const [i, line] of layout.lineBoxes.entries()) {
+            const start = layout.lineStarts[i]!
             const next = layout.lineStarts[i + 1]
-            const end = pos + 1 + (next ?? block.content.size)
+            const sourceEnd = next ?? block.content.size
+            const end = pos + 1 + sourceEnd
             const height = (line.bottom - line.top) * RM_SCALE
             const descent = (line.bottom - line.baseline) * RM_SCALE
             const hyphen = layout.lineHyphens[i]
+            const [head, tail] = bidiContext?.(start, markedTrailingSpaceStart(rich.text, start, sourceEnd) ??
+                (hyphen ? sourceEnd : start + rich.text.slice(start, sourceEnd).replace(/ +$/, '').length)) ?? []
+            if (head) {
+                decorations.push(Decoration.widget(pos + 1 + start, view => bidiBoundary(view.dom.ownerDocument, head),
+                    { side: 1, ignoreSelection: true, key: 'bidi-start/' + head }))
+            }
             decorations.push(Decoration.widget(end, view => {
                 const document = view.dom.ownerDocument
                 const widget = document.createElement('span')
                 widget.setAttribute('aria-hidden', 'true')
                 if (hyphen) widget.dataset.weftHyphen = ''
+                if (tail) widget.append(bidiBoundary(document, tail))
                 const strut = document.createElement('span')
                 strut.style.cssText = `display:inline-block;width:0;height:${height}px;vertical-align:-${descent}px`
                 widget.append(strut)
                 if (next !== undefined) widget.append(document.createElement('br'))
                 return widget
-            }, { side: -1, ignoreSelection: true, key: `${height}/${descent}/${hyphen}/${next !== undefined}` }))
+            }, { side: -1, ignoreSelection: true, key: `${height}/${descent}/${hyphen}/${next !== undefined}/${tail ?? ''}` }))
         }
         return false
     })

@@ -273,6 +273,10 @@ ${SCOPE} .tl-rich-text .ProseMirror [data-weft-line-boxes] {
     align-content: normal;
 }
 ${SCOPE} [data-weft-hyphen]::before { content: '-'; }
+${SCOPE} [data-weft-bidi-boundary]::before {
+    content: attr(data-weft-bidi-boundary);
+    font-size: 0;
+}
 
 `
 

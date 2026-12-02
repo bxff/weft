@@ -987,6 +987,60 @@ test('discretionary wraps preserve hidden text, native ink, and the stock anchor
 test.describe('RTL text editing', () => {
     test.use({ serviceWorkers: 'block' })
 
+    test('live native line breaks preserve the embedding of leading neutral symbols', async ({ page, request }) => {
+        const { createRootText, insertText, linearizeRootText, RmDocument } = await import('../packages/rm-format/src/index')
+        const { RM_SCALE } = await import('../packages/rm-ink/src/pen')
+        const text = 'שלום 한＃漢 אבג'
+        const id = crypto.randomUUID()
+        const path = '/api/documents/' + DOC + '/pages/' + id + '/rm'
+        const doc = RmDocument.empty(DEVICE_AUTHOR)
+        createRootText(doc, { width: 126 })
+        insertText(doc, null, text, { authorUuid: DEVICE_AUTHOR })
+        expect((await request.put(path, { data: Buffer.from(doc.serialize()) })).ok()).toBe(true)
+        await page.goto('/app/' + DOC + '/' + id)
+        const column = page.locator('.tl-shape[data-shape-type="device-text"]')
+        const rows = column.locator('svg text[direction]')
+        await expect(rows).toHaveCount(3)
+        const glyphs = ['＃', '漢']
+        const savedOrigins = await rows.nth(1).evaluate((node, chars) => {
+            const text = node as SVGTextElement
+            return chars.map(ch => text.getStartPositionOfChar(text.textContent!.indexOf(ch)).x)
+        }, glyphs)
+        expect(savedOrigins).toEqual([58, 90])
+
+        await page.evaluate(() => {
+            (window as unknown as { __weftEditor: Editor }).__weftEditor
+                .setEditingShape('shape:device-text' as TLShapeId)
+        })
+        const p = column.locator('.ProseMirror p')
+        await expect(p).toHaveText(text)
+        const liveOrigins = () => p.evaluate((node, { chars, rmScale }) => {
+            const scale = (window as unknown as { __weftEditor: Editor }).__weftEditor.getZoomLevel() * rmScale
+            const left = node.getBoundingClientRect().left
+            const origins: Record<string, number> = {}
+            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+            for (let child = walker.nextNode(); child; child = walker.nextNode()) {
+                for (const char of chars) {
+                    const start = child.textContent!.indexOf(char)
+                    if (start < 0) continue
+                    const range = document.createRange()
+                    range.setStart(child, start)
+                    range.setEnd(child, start + char.length)
+                    origins[char] = (range.getBoundingClientRect().left - left) / scale
+                }
+            }
+            return chars.map(char => Math.round(origins[char]! * 64) / 64)
+        }, { chars: glyphs, rmScale: RM_SCALE })
+        await expect.poll(liveOrigins).toEqual(savedOrigins)
+
+        await p.evaluate(placeCaretAtEnd)
+        await page.keyboard.insertText(' ד')
+        await page.keyboard.press('Escape')
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        const saved = RmDocument.parse(await (await request.get(path)).body())
+        expect(linearizeRootText(saved.tree().rootText!)[0]!.spans.map(span => span.text).join('')).toBe(text + ' ד')
+    })
+
     test('native RTL stays right-aligned through editing and reload', async ({ page, request }) => {
         const { deleteText, insertText, linearizeRootText, RmDocument, rootTextCharPositions } =
             await import('../packages/rm-format/src/index')
