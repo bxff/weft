@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Build native-size fallback faces from the pinned OFL Noto Sans source."""
 import argparse
+import ast
 from collections import defaultdict
 from copy import deepcopy
 from hashlib import sha1
 import json
 from pathlib import Path
+
+import regex
 
 from fontTools import subset, unicodedata
 from fontTools.otlLib import builder
@@ -35,18 +38,32 @@ def native_ticks(design_units, em, units_per_em):
     return ((design_units * scale + 32) // 64) // 1024
 
 
-def add_missing_measurement_glyph(font):
-    # Canvas can switch to a platform font when an absent mark follows a space,
-    # even with the surrounding Indic item explicitly set to this family. Give
-    # the measuring path an address for GID 0 within the selected open face.
+def missing_indic_marks():
+    # This is the same generated native cmap index used by hasNativeGlyph().
+    coverage = (LIB_DIR / "native-font-coverage.ts").read_text().split("export const NATIVE_CMAP_RANGES = ", 1)[1]
+    endpoints = ast.literal_eval(coverage)
+    supported = {cp for lo, hi in zip(endpoints[::2], endpoints[1::2], strict=True) for cp in range(lo, hi + 1)}
+    # Match DEVANAGARI_ITEM in text-metrics.ts, preserving ignorable selectors.
+    mark = regex.compile(r"(?!\p{Default_Ignorable_Code_Point})(?=\p{M})"
+                         r"[\p{Script_Extensions=Devanagari}\p{Script=Common}\p{Script=Inherited}]").fullmatch
+    return [cp for cp in range(0x110000) if cp not in supported and mark(chr(cp))]
+
+
+def add_missing_glyph(font, marks):
+    # Qt keeps its selected Noto face for a missing mark in an Indic item.
+    # Give Chromium real cmap coverage so its platform fallback cannot replace
+    # the whole grapheme. Both paint and measurement use the open .notdef.
     glyph = "weftMissingMeasure"
     font.setGlyphOrder([*font.getGlyphOrder(), glyph])
     font["glyf"][glyph] = deepcopy(font["glyf"][".notdef"])
     font["hmtx"][glyph] = font["hmtx"][".notdef"]
+    font["GDEF"].table.GlyphClassDef.classDefs[glyph] = 1  # keep its positive advance
     for table in font["cmap"].tables:
-        if table.isUnicode() and table.format == 12:
-            assert 0x10FFFD not in table.cmap or table.cmap[0x10FFFD] == glyph
-            table.cmap[0x10FFFD] = glyph
+        if table.isUnicode() and table.format in (4, 12):
+            for cp in (*marks, 0x10FFFD):
+                if table.format == 12 or cp <= 0xFFFF:
+                    assert cp not in table.cmap
+                    table.cmap[cp] = glyph
 
 
 def preserve_wide_outlines(font):
@@ -123,6 +140,7 @@ def build(source, family, base_source=None):
     if family in SCRIPT_FACES:
         with TTFont(source) as original:
             repertoire = script_repertoire(family, original.getBestCmap())
+    missing = missing_indic_marks() if family == "Fallback" else []
     for weight in WEIGHTS:
         print(f"Instancing weight {weight}", flush=True)
         variable = TTFont(source, recalcTimestamp=False)
@@ -184,7 +202,7 @@ def build(source, family, base_source=None):
                 if record.nameID in (1, 3, 4, 6, 16):
                     record.string = name.encode(record.getEncoding())
             if family == "Fallback":
-                add_missing_measurement_glyph(sized)
+                add_missing_glyph(sized, missing)
             sized.flavor = "woff2"
             sized.save(FONT_DIR / (name + ".woff2"))
             css.append(css_face(family, em, weight, name, "normal"))

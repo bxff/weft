@@ -1480,3 +1480,36 @@ test.describe('table-backed glyph positions before first paint', () => {
         })
     }
 })
+
+test('an unsupported mark in a Devanagari item stays in its selected font', async ({ page, request }) => {
+    const { RmDocument, createRootText, insertText } = await import('../packages/rm-format/src/index')
+    const { RM_SCALE } = await import('../packages/rm-ink/src/pen')
+    const doc = RmDocument.empty(DEVICE_AUTHOR)
+    createRootText(doc, { width: 936, posX: -360, posY: 240 })
+    insertText(doc, null, 'Q क⃟ Q ا', { authorUuid: DEVICE_AUTHOR })
+    const id = crypto.randomUUID()
+    expect((await request.put(`/api/documents/${DOC}/pages/${id}/rm`, { data: Buffer.from(doc.serialize()) })).ok()).toBe(true)
+    await page.goto(`/app/${DOC}/${id}`)
+    const column = page.locator('[data-shape-type="device-text"]')
+    const saved = column.locator('svg tspan').filter({ hasText: 'क⃟' })
+    await expect(saved).toHaveCount(1)
+    // The bundled regular 32 px face advances 1572/64 for KA and 1228/64
+    // for its open .notdef. A platform fallback can take the whole cluster.
+    const width = (1572 + 1228) / 64
+    const savedWidth = await saved.evaluate(node => (node as SVGTSpanElement).getSubStringLength(0, 2))
+    expect(savedWidth).toBeCloseTo(width, 3)
+    await page.evaluate(() => {
+        const editor = (window as unknown as { __weftEditor: Editor }).__weftEditor
+        editor.setEditingShape('shape:device-text' as TLShapeId)
+    })
+    const run = column.locator('.ProseMirror span').filter({ hasText: 'क⃟' })
+    await expect(run).toBeVisible()
+    const liveWidth = await run.evaluate((el, scale) => {
+        const range = new Range()
+        range.setStart(el.firstChild!, 0)
+        range.setEnd(el.firstChild!, 2)
+        const editor = (window as unknown as { __weftEditor: Editor }).__weftEditor
+        return range.getBoundingClientRect().width / (editor.getZoomLevel() * scale)
+    }, RM_SCALE)
+    expect(liveWidth).toBeCloseTo(width, 3)
+})
