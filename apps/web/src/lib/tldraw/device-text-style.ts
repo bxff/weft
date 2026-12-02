@@ -1,10 +1,16 @@
 /** Typography and list geometry for the live device-text editor. */
 import { RM_SCALE } from '@weft/rm-ink'
+import { CHECKBOX_SIZE_INK, CHECKBOX_TOP_INK, checkboxPath } from './device-list-markers'
 import { DEVICE_TEXT_LEFT_MARGIN_INK, DEVICE_TEXT_RIGHT_MARGIN_INK, MARKER_BASELINE_DROP_INK, metricsFor, nativeBulletGlyph, nativeTextWeight } from './text-metrics'
 
 const S = RM_SCALE
 const px = (ink: number) => `${ink * S}px`
 
+
+function checkboxMask(checked: boolean) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill-rule="evenodd" d="${checkboxPath(checked)}"/></svg>`
+    return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`
+}
 
 const body = metricsFor(1)
 const bold = metricsFor(3)
@@ -215,32 +221,33 @@ ${SCOPE} .tl-rich-text p[data-device-style='9'] {
     position: relative;
     padding-left: ${px(checkbox2.indentInk)};
 }
-/* checkboxes are real boxes, not glyphs: checkboxes must be consistent across fonts, so a
-   substituted glyph would render at an arbitrary size. Box is a 26.667-ink
-   square from baseline-24.9 */
 ${SCOPE} .tl-rich-text p[data-device-style='6']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='7']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='8']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='9']::before {
     content: '';
     position: absolute;
-    top: ${px(8.677)};
-    width: ${px(26.667)};
-    height: ${px(26.667)};
-    border: ${px(1.594)} solid #1a1a18;
-    box-sizing: border-box;
+    top: 0;
+    left: 0;
+    width: 32px;
+    height: 32px;
+    /* Transform the icon grid like the static SVG to avoid layout-unit rounding. */
+    transform-origin: top left;
+    transform: translate(var(--weft-checkbox-left), ${px(CHECKBOX_TOP_INK)}) scale(${S * CHECKBOX_SIZE_INK / 32});
+    background-color: #1a1a18;
+    mask: ${checkboxMask(false)} center / contain no-repeat;
 }
 ${SCOPE} .tl-rich-text p[data-device-style='7']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='9']::before {
-    background: #1a1a18 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 27 27'%3E%3Cpath d='M7.5 14l4 4 8-9' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/contain no-repeat;
+    mask-image: ${checkboxMask(true)};
 }
 ${SCOPE} .tl-rich-text p[data-device-style='6']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='7']::before {
-    left: ${px(checkbox.checkbox!.xInk)};
+    --weft-checkbox-left: ${px(checkbox.checkbox!.xInk)};
 }
 ${SCOPE} .tl-rich-text p[data-device-style='8']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='9']::before {
-    left: ${px(checkbox2.checkbox!.xInk)};
+    --weft-checkbox-left: ${px(checkbox2.checkbox!.xInk)};
 }
 ${SCOPE} .tl-rich-text p[data-device-style='7'],
 ${SCOPE} .tl-rich-text p[data-device-style='9'] {

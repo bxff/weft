@@ -5,7 +5,7 @@
  */
 
 import { useMemo } from 'react'
-import { deviceListMarkers } from './device-list-markers'
+import { CHECKBOX_SIZE_INK, CHECKBOX_TOP_INK, checkboxPath, deviceListMarkers } from './device-list-markers'
 
 /** Content bounds (ink) of the rendered lines, including empty lines'
  *  vertical extent. What the selection indicator hugs. */
@@ -81,11 +81,6 @@ interface SvgLine {
     checkbox?: { x: number; checked: boolean }
 }
 
-/** device checkbox geometry (relative to marker x / baseline):
- *  26.667-ink square from baseline-24.917 to baseline+1.75. */
-const CHECKBOX_SIZE_INK = 26.666667
-const CHECKBOX_TOP_INK = -24.916667
-const CHECKBOX_STROKE_INK = 1.59375
 /** strike line: 1.59375 wide, 9.864583 above the baseline. */
 const STRIKE_RISE_INK = 9.864583
 const STRIKE_WIDTH_INK = 1.59375
@@ -230,36 +225,11 @@ function paintDeviceParts(parts: NonNullable<SvgRun['parts']>, origin?: number) 
 
 const INK_COLOR = '#1a1a18'
 
-function Checkbox({ x, y, checked }: { x: number; y: number; checked: boolean }) {
-    const top = y + CHECKBOX_TOP_INK
-    if (!checked) {
-        return (
-            <rect
-                x={x}
-                y={top}
-                width={CHECKBOX_SIZE_INK}
-                height={CHECKBOX_SIZE_INK}
-                fill="none"
-                stroke={INK_COLOR}
-                strokeWidth={CHECKBOX_STROKE_INK}
-            />
-        )
-    }
-    // filled box + white check (device geometry, path from its own PDF)
-    const cx = x + CHECKBOX_SIZE_INK / 2
-    const cy = top + CHECKBOX_SIZE_INK / 2
+function Checkbox({ x, top, checked }: { x: number; top: number; checked: boolean }) {
     return (
-        <g>
-            <rect x={x} y={top} width={CHECKBOX_SIZE_INK} height={CHECKBOX_SIZE_INK} fill={INK_COLOR} />
-            <path
-                d={`M ${cx - 5.9} ${cy + 0.6} L ${cx - 1.9} ${cy + 4.6} L ${cx + 6.1} ${cy - 4.4}`}
-                fill="none"
-                stroke="#ffffff"
-                strokeWidth={2.5}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-            />
-        </g>
+        <svg x={x} y={top + CHECKBOX_TOP_INK} width={CHECKBOX_SIZE_INK} height={CHECKBOX_SIZE_INK} viewBox="0 0 32 32">
+            <path d={checkboxPath(checked)} fillRule="evenodd" fill={INK_COLOR} />
+        </svg>
     )
 }
 
@@ -295,7 +265,7 @@ export function DeviceTextSvgContent({
                             {l.marker.text}
                         </text>
                     )}
-                    {l.checkbox && <Checkbox x={l.checkbox.x} y={l.y} checked={l.checkbox.checked} />}
+                    {l.checkbox && <Checkbox x={l.checkbox.x} top={l.top} checked={l.checkbox.checked} />}
                     {l.direction ? (
                         <text
                             x={l.textOriginX}

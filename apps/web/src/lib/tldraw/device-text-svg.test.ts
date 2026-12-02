@@ -176,3 +176,16 @@ test('SVG missing-glyph components quote the size and weight in their CSS family
     const markup = renderToStaticMarkup(createElement(DeviceTextSvgContent, { richText, widthInk: 936, layoutGen: 1 }))
     expect(markup).toContain('font-family="&quot;Weft Missing 32 400&quot;"')
 })
+
+
+test('a checkbox stays at its first line top when fallback raises the text baseline', () => {
+    const richText = paragraphsToRichText([{
+        style: 6, startId: crdtId(1, 1), spans: [{ text: '京京京京京京京京', bold: false, italic: false }],
+    }])
+    const lines = buildSvgLines(richText, 215.984375)
+    expect(lines).toHaveLength(2)
+    expect(lines[0]!.y).toBe(41.109375)
+    const markup = renderToStaticMarkup(createElement(DeviceTextSvgContent, { richText, widthInk: 215.984375, layoutGen: 0 }))
+    const box = markup.match(/<svg x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"/)
+    expect(box?.slice(1).map(Number)).toEqual([10.666667, 26 / 3, 80 / 3, 80 / 3])
+})
