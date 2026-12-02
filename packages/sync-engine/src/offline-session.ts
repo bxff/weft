@@ -68,6 +68,11 @@ function encodePending(ops: LocalOp[], publication?: BrowserPublication, authori
 const SNAPSHOT_DRAFT_RE = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const ASSET_FREE_BLOCKS = new Set(['authorIds', 'migrationInfo', 'pageInfo', 'sceneTree', 'treeNode',
     'sceneGroupItem', 'sceneLineItem', 'sceneTombstoneItem', 'sceneInfo', 'rootText'])
+const ASSET_FREE_SHAPES = new Set(['text', 'geo', 'arrow', 'line', 'draw-native', 'draw'])
+const SNAPSHOT_DRAFT_OPS = new Set<LocalOp['type']>([
+    'edit-root-text', 'create-layer', 'set-layer-visible', 'upsert-shape', 'set-browser-index',
+    'remove-shape', 'release-shape', 'remove-ink', 'transform-ink',
+])
 
 interface ScopedImageAuthority {
     scope: string
@@ -917,7 +922,7 @@ export class OfflineSession {
         const scope = this.opts.snapshotRecoveryScope?.() ?? undefined
         return scope && !this.opts.guardedSaves && !this.publication &&
             (!previousCount || this.pendingSnapshotScope === scope) &&
-            next.every(op => op.type === 'edit-root-text' || op.type === 'create-layer' || op.type === 'set-layer-visible')
+            next.every(op => SNAPSHOT_DRAFT_OPS.has(op.type))
             ? scope : undefined
     }
 
@@ -1508,24 +1513,22 @@ export class OfflineSession {
         const { deltas, complete } = applyOps(doc, overlay, ops, this.opts)
         const blobs = deltas.map(encodeOp)
         const owner = this.pendingSnapshotScope
-        const prefix = !complete && blobs.length === 0 && owner && owner === this.opts.snapshotRecoveryScope?.() &&
-            !overlay.shapes.length && doc.blocks.every(block => ASSET_FREE_BLOCKS.has(block.type))
+        const prefix = !complete && owner && owner === this.opts.snapshotRecoveryScope?.() &&
+            overlay.shapes.every(shape => ASSET_FREE_SHAPES.has(shape?.kind)) &&
+            doc.blocks.every(block => ASSET_FREE_BLOCKS.has(block.type))
             ? this.snapshotDraftPrefix() : null
         const recovery = prefix ? { key: prefix + newPublicationId(), bytes: encodeSnapshot(doc.serialize(), overlay) } : null
-        if (blobs.length > 0) {
-            await this.transport.appendOps!(
-                this.docId,
-                this.pageId,
-                blobs,
-                this.opts.historyAuthor ?? this.opts.authorUuid,
-            )
-        }
+        const active = () => gen === this.generation && !this.disposed && (!recovery || this.snapshotDraftPrefix() === prefix)
+        const append = () => this.transport.appendOps!(
+            this.docId, this.pageId, blobs, this.opts.historyAuthor ?? this.opts.authorUuid,
+        )
+        if (blobs.length > 0 && !recovery) await append()
         let committed = false
         while (this.localEdit) await this.localEdit.catch(() => {})
         await this.writePending(async () => {
             // The watchdog may have replaced this run during the relay call
             // or while this acknowledgement waited for a queue transfer.
-            if (gen !== this.generation || this.disposed) return
+            if (!active()) return
             const remaining = this.pendingOps.slice(ops.length)
             if (recovery) {
                 const store = this.storage.setPairStrict?.bind(this.storage)
@@ -1533,7 +1536,7 @@ export class OfflineSession {
                 let sealed = false
                 await store([recovery.key, recovery.bytes], [this.pendingKey(), remaining.length
                     ? encodePending(remaining, undefined, undefined, this.pendingSnapshotScope) : null], () => {
-                    sealed = !this.disposed && gen === this.generation && this.snapshotDraftPrefix() === prefix
+                    sealed = active()
                     return sealed
                 })
                 if (!sealed) return
@@ -1552,22 +1555,30 @@ export class OfflineSession {
             if (!remaining.length) this.pendingSnapshotScope = undefined
             this.pendingVersion++
             committed = true
-            if (blobs.length > 0) await this.persistPending()
+            if (blobs.length > 0 && !recovery) await this.persistPending()
         })
         if (!committed) return
+        let appended = false
         let confirmed = false
         try {
             await this.persist(gen)
-            if (complete || gen !== this.generation || this.disposed || (recovery && this.snapshotDraftPrefix() !== prefix)) return
+            if (complete || !active()) return
+            if (recovery && blobs.length > 0) {
+                // Preserve the complete authored snapshot before the first
+                // request. An ambiguous append cannot safely be replayed as
+                // fresh intents, and a successful append cannot carry text.
+                await append()
+                appended = true
+                if (!active()) return
+            }
             // A snapshot with effects the delta log cannot carry lets peers
             // catch up. Leave the frontier unchanged after a merged reply so
             // the next pull reads the relay's full result.
             const { seq, merged } = await this.transport.putSnapshot!(
                 this.docId, this.pageId, recovery?.bytes ?? encodeSnapshot(doc.serialize(), overlay), baseRevision,
             )
-            if (merged || (recovery && seq <= predecessor) || gen !== this.generation || this.disposed) return
+            if (merged || (recovery && seq <= predecessor) || !active()) return
             if (recovery) {
-                if (this.snapshotDraftPrefix() !== prefix) return
                 this.baseDoc = doc
                 this.overlay = overlay
                 this.overlayVersion++
@@ -1579,18 +1590,25 @@ export class OfflineSession {
             }
             this.lastSnapshotSeq = Math.max(this.lastSnapshotSeq, seq)
             await this.persist(gen)
-            if (recovery && gen === this.generation && this.snapshotDraftPrefix() === prefix) {
+            if (recovery && active()) {
                 await this.storage.delete(recovery.key)
             }
         } finally {
-            if (recovery && !confirmed && gen === this.generation && this.snapshotDraftPrefix() === prefix) {
+            if (recovery && !confirmed && active()) {
+                if (appended) {
+                    // Paint acknowledged ink from the relay even when the
+                    // snapshot failed. This read never drains the raw suffix.
+                    try { await this.pullOps(gen) } catch { /* a later pull can recover the accepted ink */ }
+                }
                 // Clear any optimistic paint without discarding newer queued edits.
-                const patch = { type: 'document-replaced' } as const
-                try {
-                    if (this.opts.onPatchBatch) this.opts.onPatchBatch([patch])
-                    else this.opts.onPatch(patch)
-                } catch {
-                    this.reportFailure('codec', 'ViewPatch', 'Snapshot draft view observer failed')
+                if (active()) {
+                    const patch = { type: 'document-replaced' } as const
+                    try {
+                        if (this.opts.onPatchBatch) this.opts.onPatchBatch([patch])
+                        else this.opts.onPatch(patch)
+                    } catch {
+                        this.reportFailure('codec', 'ViewPatch', 'Snapshot draft view observer failed')
+                    }
                 }
             }
         }
