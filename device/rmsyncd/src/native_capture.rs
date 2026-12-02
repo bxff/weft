@@ -1133,6 +1133,15 @@ mod mounts {
         point: PathBuf,
     }
 
+    impl Mount {
+        fn filesystem_root(&self) -> io::Result<&Path> {
+            if !self.root.is_absolute() {
+                return Err(invalid("capture mount root is not a filesystem path"));
+            }
+            Ok(&self.root)
+        }
+    }
+
     pub(super) struct Table(Vec<Mount>);
 
     #[derive(Debug)]
@@ -1163,7 +1172,7 @@ mod mounts {
             }
         }
         let path = Path::new(std::ffi::OsStr::from_bytes(&raw));
-        if !path.is_absolute() || raw.contains(&0) {
+        if raw.is_empty() || raw.contains(&0) {
             return Err(invalid("invalid mountinfo path"));
         }
         Ok(path.to_path_buf())
@@ -1209,6 +1218,9 @@ mod mounts {
                 let device = fields.nth(1).ok_or_else(invalid_mount)?.to_owned();
                 let root = unescape_path(fields.next().ok_or_else(invalid_mount)?)?;
                 let point = unescape_path(fields.next().ok_or_else(invalid_mount)?)?;
+                if !point.is_absolute() {
+                    return Err(invalid("invalid mountinfo mount point"));
+                }
                 mounts.push(Mount {
                     id,
                     device,
@@ -1235,16 +1247,18 @@ mod mounts {
                 .map_err(|_| invalid("capture path is outside its opened mount"))?;
             let mut origins = vec![Origin {
                 device: &mount.device,
-                path: mount.root.join(relative),
+                path: mount.filesystem_root()?.join(relative),
             }];
 
             // The live store is a tree. Include known mounts below its root,
             // which can expose a different filesystem anywhere in that tree.
+            // Namespace handles elsewhere have roots like net:[...], which
+            // cannot describe a backing path in either capture tree.
             for nested in &self.0 {
                 if nested.point != path && nested.point.starts_with(path) {
                     origins.push(Origin {
                         device: &nested.device,
-                        path: nested.root.clone(),
+                        path: nested.filesystem_root()?.to_owned(),
                     });
                 }
             }
@@ -1263,6 +1277,23 @@ mod mounts {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn ignores_namespace_handles_only_outside_capture_trees() {
+            let table = Table::parse(
+                br"11 1 8:3 / / rw - ext4 /dev/sda3 rw
+12 11 0:4 net:[4026532412] /run/docker/netns/fixture rw - nsfs nsfs rw",
+            )
+            .unwrap();
+            let live = table.origins_at(Path::new("/data/live"), 11).unwrap();
+            let incoming = table.origins_at(Path::new("/data/incoming"), 11).unwrap();
+            assert!(!overlap(&live, &incoming));
+            assert!(table.origins_at(Path::new("/run"), 11).is_err());
+            assert!(table
+                .origins_at(Path::new("/run/docker/netns/fixture"), 12)
+                .is_err());
+            assert!(Table::parse(br"11 1 8:3 / relative rw - ext4 /dev/sda3 rw").is_err());
+        }
 
         #[test]
         fn recognizes_a_bind_mount_of_a_live_descendant() {
