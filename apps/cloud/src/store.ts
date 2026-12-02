@@ -154,7 +154,7 @@ export class CheckpointUnavailableError extends Error {
   }
 }
 
-/** A forced ink fold cannot claim to have materialized opaque data. */
+/** A relay checkpoint cannot claim to have materialized opaque data. */
 export class UnsupportedEraseFold extends Error {}
 
 export class NativeBranchConflict extends Error {
@@ -172,6 +172,8 @@ export type NativeBranchProof = {
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
  *  page_ops autoincrement. 0 disables the auto trigger (compact() stays callable). */
 export const COMPACT_EVERY_N_OPS = 1000;
+const UNSUPPORTED_COMPACTION_RETRY_MS = 30_000;
+const MAX_DEFERRED_COMPACTIONS = 128;
 
 /** The device-facing revision marker. One producer: the daemon's is_op_mode()
  *  keys off the exact "ops:" prefix and the reconcile sweep compares these
@@ -338,30 +340,35 @@ function canFoldOverlay(overlay: OverlayDocument): boolean {
       && Object.values(tombstones).every(canFoldVersion)));
 }
 
-function canFoldOperation(bytes: Uint8Array): boolean {
+function canFoldOperation(op: Op | { op: "revert-marker"; toSeq: number }): boolean {
   const isReference = (ref: OpRef) => isExplicitInkRef(ref) ||
     (ref?.author === null && Number.isSafeInteger(ref.clock) && ref.clock >= 0);
-  try {
-    const op = decodeOp(bytes) as Op | { op: "revert-marker"; toSeq: number };
-    switch (op?.op) {
-      case "add": return op.payload?.kind === "line" && Array.isArray(op.payload.points)
-        && isReference(op.id) && isReference(op.parent) && isReference(op.left) && isReference(op.right)
-        && (!op.payload.moveId || isReference(op.payload.moveId))
-        && [op.payload.tool, op.payload.color, op.payload.thicknessScale, op.payload.startingLength].every(Number.isFinite)
-        && op.payload.points.every(point => point
-          && [point.x, point.y, point.speed, point.direction, point.width, point.pressure].every(Number.isFinite));
-      case "tombstone": return isReference(op.id);
-      case "upsert-object": return typeof op.id === "string" && typeof op.objType === "string"
-        && !!op.transform && [op.transform.x, op.transform.y, op.transform.rotation].every(Number.isFinite)
-        && canFoldRenderedParts(op.rendered)
-        && [op.version, op.opacityVersion, op.browserIndexVersion].every(version => version === undefined || canFoldVersion(version));
-      case "delete-object": return typeof op.id === "string" && canFoldVersion(op.version);
-      case "revert-marker": return Number.isSafeInteger(op.toSeq) && op.toSeq >= 0;
-      default: return false;
-    }
-  } catch {
-    return false;
+  switch (op?.op) {
+    case "add": return op.payload?.kind === "line" && Array.isArray(op.payload.points)
+      && isReference(op.id) && isReference(op.parent) && isReference(op.left) && isReference(op.right)
+      && (!op.payload.moveId || isReference(op.payload.moveId))
+      && [op.payload.tool, op.payload.color, op.payload.thicknessScale, op.payload.startingLength].every(Number.isFinite)
+      && op.payload.points.every(point => point
+        && [point.x, point.y, point.speed, point.direction, point.width, point.pressure].every(Number.isFinite));
+    case "tombstone": return isReference(op.id);
+    case "upsert-object": return typeof op.id === "string" && typeof op.objType === "string"
+      && !!op.transform && [op.transform.x, op.transform.y, op.transform.rotation].every(Number.isFinite)
+      && canFoldRenderedParts(op.rendered)
+      && [op.version, op.opacityVersion, op.browserIndexVersion].every(version => version === undefined || canFoldVersion(version));
+    case "delete-object": return typeof op.id === "string" && canFoldVersion(op.version);
+    case "revert-marker": return Number.isSafeInteger(op.toSeq) && op.toSeq >= 0;
+    default: return false;
   }
+}
+
+function decodeFoldableOperation(bytes: Uint8Array): Op {
+  try {
+    const op = decodeOp(bytes);
+    if (canFoldOperation(op)) return op;
+  } catch (cause) {
+    throw new UnsupportedEraseFold("cannot decode checkpoint operation", { cause });
+  }
+  throw new UnsupportedEraseFold("cannot fold checkpoint operation");
 }
 
 function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
@@ -375,6 +382,7 @@ function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
 }
 
 export class CloudStore {
+  private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
   private readonly opColumn: OpStorageColumn;
   private stagedPageFiles: string[] | null = null;
@@ -3806,16 +3814,18 @@ export class CloudStore {
         erases.has(`${op.id.author.toLowerCase()}:${op.id.clock}`);
     });
     if (checkpoint && matches) {
-      const tail = this.opRowsInRange(user, doc, page, checkpoint.op_seq, this.latestOpSeq(user, doc, page));
       const base = checkpointInk(this.readRequiredCheckpoint(checkpoint));
-      if (!ops.every(canFoldOperation) || !tail.every(row => canFoldOperation(readStoredOp(row))) ||
-          !base || !canFoldOverlay(base.overlay)) throw new UnsupportedEraseFold();
+      if (!base || !canFoldOverlay(base.overlay)) throw new UnsupportedEraseFold();
+      for (const op of ops) decodeFoldableOperation(op);
+      for (const row of this.opRowsInRange(user, doc, page, checkpoint.op_seq, this.latestOpSeq(user, doc, page))) {
+        decodeFoldableOperation(readStoredOp(row));
+      }
     }
     const range = this.appendOps(user, doc, page, ops, author,
       deferAutomaticCompactionOnQuota ? checkFoldStorage : undefined);
     if (matches) {
       if ((this.latestSnapshotRow(user, doc, page)?.op_seq ?? 0) < range.lastSeq) {
-        this.compact(user, doc, page, { keepAll: true, requireSupportedFold: true });
+        this.compact(user, doc, page, { keepAll: true });
       }
       this.pruneSupersededSnapshots(user, doc, page);
       checkFoldStorage();
@@ -4338,8 +4348,10 @@ export class CloudStore {
     page: string,
     after: number,
     target: number,
+    requireSupportedFold = false,
   ): Op[] {
-    return this.opRowsInRange(user, doc, page, after, target).map(row => decodeOp(readStoredOp(row)));
+    const decode = requireSupportedFold ? decodeFoldableOperation : decodeOp;
+    return Array.from(this.opRowsInRange(user, doc, page, after, target), row => decode(readStoredOp(row)));
   }
 
   private opRowsInRange(
@@ -4348,13 +4360,13 @@ export class CloudStore {
     page: string,
     after: number,
     target: number,
-  ): StoredOp[] {
+  ): IterableIterator<StoredOp> {
     return this.db
       .query<StoredOp, [string, string, string, number, number]>(
         `SELECT ${storedOpSelect(this.opColumn)} FROM page_ops
                  WHERE user_id=? AND doc=? AND page=? AND seq>? AND seq<=? ORDER BY seq ASC`,
       )
-      .all(user, doc, page, after, target);
+      .iterate(user, doc, page, after, target);
   }
 
   /**
@@ -4386,14 +4398,16 @@ export class CloudStore {
     const overlay: OverlayDocument = base?.overlay
       ? (JSON.parse(JSON.stringify(base.overlay)) as OverlayDocument)
       : { shapes: [] };
-    const tail = this.opRowsInRange(
-      user, doc, page, snap?.opSeq ?? 0, this.latestOpSeq(user, doc, page),
-    );
-    if (requireSupportedFold && ((base && (!Array.isArray(base.overlay?.shapes) || !canFoldOverlay(base.overlay))) ||
-      !tail.every(row => canFoldOperation(readStoredOp(row))))) {
+    if (requireSupportedFold && base && (!Array.isArray(base.overlay?.shapes) || !canFoldOverlay(base.overlay))) {
       throw new NativeBranchConflict("unsupported-native-branch");
     }
-    const ops = tail.map(row => decodeOp(readStoredOp(row)));
+    let ops: Op[];
+    try {
+      ops = this.opsInRange(user, doc, page, snap?.opSeq ?? 0, this.latestOpSeq(user, doc, page), requireSupportedFold);
+    } catch (error) {
+      if (error instanceof UnsupportedEraseFold) throw new NativeBranchConflict("unsupported-native-branch");
+      throw error;
+    }
     foldOverlayOps(overlay, ops);
     return overlay;
   }
@@ -4420,7 +4434,10 @@ export class CloudStore {
     const snap = this.snapshotForSeq(user, doc, page, target);
     if (floor > 0 && (!snap || snap.opSeq < floor)) throw new CheckpointUnavailableError();
     const base = snap ? this.decodeHistoryCheckpoint(snap.bytes) : null;
-    const ops = this.opsInRange(user, doc, page, snap?.opSeq ?? 0, target);
+    if (requireSupportedFold && base && !canFoldOverlay(base.overlay)) {
+      throw new UnsupportedEraseFold("cannot fold checkpoint overlay");
+    }
+    const ops = this.opsInRange(user, doc, page, snap?.opSeq ?? 0, target, requireSupportedFold);
     const overlay: OverlayDocument = base?.overlay
       ? JSON.parse(JSON.stringify(base.overlay))
       : { shapes: [] };
@@ -4628,13 +4645,14 @@ export class CloudStore {
    *
    * No-op when there are no ops (nothing to fold). Returns the checkpoint seq
    * (or the existing head snapshot when nothing was folded) plus how many ops
-   * were truncated (0 in keep-all mode) and the op head it compacted to.
+   * were truncated (0 in keep-all mode) and the op head it compacted to. An
+   * unrecognized operation prevents the relay from advancing either checkpoint.
    */
   compact(
     user: string,
     doc: string,
     page: string,
-    opts: { keepAll?: boolean; keepRecentOps?: number; requireSupportedFold?: boolean } = {},
+    opts: { keepAll?: boolean; keepRecentOps?: number } = {},
   ): { snapshotSeq: number | null; head: number; opsTruncated: number } {
     if (!this.stagedPageFiles) {
       return this.publishPage(user, doc, page, () => this.compact(user, doc, page, opts));
@@ -4672,9 +4690,9 @@ export class CloudStore {
     }
     // Validate both required bases before writing anything. Inserting the
     // boundary first would also shadow the head's distinct, newer checkpoint.
-    const state = this.stateWithErasesAt(user, doc, page, head, opts.requireSupportedFold);
+    const state = this.stateWithErasesAt(user, doc, page, head, true);
     if (floor !== null) {
-      const boundary = this.stateWithErasesAt(user, doc, page, floor);
+      const boundary = this.stateWithErasesAt(user, doc, page, floor, true);
       // insertSnapshotRow, not putSnapshot: this checkpoint is deliberately
       // pinned at a PAST seq (the head assertion must not apply), and it is
       // written FIRST so the head checkpoint below stays the newest-by-seq
@@ -4743,8 +4761,8 @@ export class CloudStore {
    * (seq > latest snapshot's op_seq) — NOT the global page_ops autoincrement
    * value, which is store-wide and would fire on a page after a single op just
    * because other pages advanced the global seq. Called from appendOps after the
-   * batch is inserted. Failures are best effort unless SQLite also rolls back
-   * the enclosing publication.
+   * batch is inserted. A refused fold leaves opaque operations in the live tail.
+   * Failures are best effort unless SQLite also rolls back the enclosing publication.
    */
   private maybeAutoCompact(user: string, doc: string, page: string, checkStorage?: () => void): void {
     if (COMPACT_EVERY_N_OPS <= 0) return;
@@ -4759,6 +4777,9 @@ export class CloudStore {
         .get(user, doc, page, sinceSeq) as { c: number }
     ).c;
     if (uncompacted < COMPACT_EVERY_N_OPS) return;
+    const key = JSON.stringify([user, doc, page, snap?.seq ?? 0]);
+    if (Date.now() < (this.deferredCompactions.get(key) ?? 0)) return;
+    this.deferredCompactions.delete(key);
     const inTransaction = this.db.inTransaction;
     try {
       const compact = () => this.compact(user, doc, page);
@@ -4768,6 +4789,14 @@ export class CloudStore {
       // SQLite can roll back the whole transaction instead of the savepoint.
       // Abort publication before any later write can run in autocommit mode.
       if (inTransaction && !this.db.inTransaction) throw error;
+      if (error instanceof UnsupportedEraseFold) {
+        // Avoid rescanning the same tail on each new save. Retry eventually
+        // since the unsupported operation may belong to an uncommitted append.
+        this.deferredCompactions.set(key, Date.now() + UNSUPPORTED_COMPACTION_RETRY_MS);
+        if (this.deferredCompactions.size > MAX_DEFERRED_COMPACTIONS) {
+          this.deferredCompactions.delete(this.deferredCompactions.keys().next().value!);
+        }
+      }
     }
   }
 
