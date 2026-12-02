@@ -99,6 +99,7 @@
                         </div>
                         <div class="plan-description">
                             <p>Keep your whole library ready to edit in the browser, even with your tablet off. Includes a larger storage allowance and no inactivity cutoff.</p>
+                            <a class="wf-link" href="/settings">See Weft+ in Settings &rarr;</a>
                         </div>
                     </article>
                     <article class="plan enterprise">
@@ -127,8 +128,8 @@
 
 <style>
     .pricing-stack {
-        --overlap: .875rem;
-        --drop: .5rem;
+        --overlap: .5rem;
+        --drop: .375rem;
         position: relative;
         isolation: isolate;
         display: flex;
@@ -142,13 +143,15 @@
         display: flex;
         flex: 0 0 calc((100% + 2 * var(--overlap)) / 3);
         flex-direction: column;
+        gap: 1.25rem;
         overflow: hidden;
         min-width: 0;
-        border: 1px solid #343a43;
-        border-radius: 14px;
-        background: linear-gradient(146deg, #263144, #1b212c 62%);
-        color: #c1c7d0;
-        box-shadow: 6px 2px 15px #0005;
+        padding: var(--inset) var(--inset) var(--inset) calc(var(--inset) + var(--overlap));
+        border: 1px solid #33353a;
+        border-radius: 12px;
+        background: radial-gradient(ellipse at 95% 0%, #242a34, #1e2024 66%);
+        color: var(--gray-b);
+        box-shadow: 5px 2px 12px #0004;
     }
     .plan + .plan {
         margin-inline-start: calc(-1 * var(--overlap));
@@ -162,17 +165,16 @@
         inset: 0;
         background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.56' numOctaves='2' seed='17' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath d='M0 0h180v180H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
         mix-blend-mode: soft-light;
-        opacity: .18;
+        opacity: .11;
         pointer-events: none;
         content: '';
     }
     .plan-heading {
-        min-block-size: calc(var(--inset) + 7.4rem);
-        padding: var(--inset) var(--inset) 1.2rem calc(var(--inset) + var(--overlap));
+        min-block-size: 6.5rem;
     }
-    .plan h3 { color: #e5ebf4; font-weight: 600; }
-    .price { margin-top: .4rem; font-size: 2rem; line-height: 1.15; color: var(--gray-f); }
-    .price span, .price-note { font-size: .875rem; color: #b9c2d0; }
+    .plan h3 { color: var(--gray-e); font-weight: 600; }
+    .price { margin-top: .55rem; font-size: 2rem; line-height: 1.15; color: var(--gray-f); }
+    .price span, .price-note { font-size: .875rem; color: var(--gray-b); }
     .price span { margin-left: .25rem; }
     .price-note { margin-top: .4rem; }
     .plan-description {
@@ -181,13 +183,6 @@
         flex-direction: column;
         align-items: flex-start;
         gap: 1rem;
-        margin-inline-start: var(--overlap);
-        padding: 1rem var(--inset) var(--inset);
-        border: 1px solid #ffffff0d;
-        border-right: 0;
-        border-bottom: 0;
-        border-radius: 10px 0 0;
-        background: #171b22;
     }
     .plan a {
         margin-top: auto;
