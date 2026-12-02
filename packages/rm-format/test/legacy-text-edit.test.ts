@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import {
-    RmDocument, crdtId, crdtIdKey, deleteText, insertFormatCode, insertText, linearizeRootText,
+    RmDocument, createRootText, crdtId, crdtIdKey, deleteText, insertFormatCode, insertText, linearizeRootText,
     paragraphStyleShadows, ParagraphStyle, Pen, PenColor, planFormatEdits, rootTextCharPositions, setParagraphStyle,
 } from '../src/index'
 
@@ -108,4 +108,15 @@ test('an unrelated edit keeps competing legacy style registers byte-for-byte', a
     doc = reopen(doc)
     expect(Array.from(doc.tree().rootText!.styles)).toEqual(registers)
     expect(doc.anchoredGroups()[0]!.anchorId).toEqual(key(20))
+})
+
+test('a style on the trailing native clock of a supplementary scalar applies to its paragraph', () => {
+    const doc = RmDocument.empty(author.authorUuid)
+    createRootText(doc)
+    const first = insertText(doc, null, 'AB😀C\nDE😀F\nGH', author)
+    const tail = crdtId(first.part1, first.part2 + 9)
+    setParagraphStyle(doc, tail, ParagraphStyle.BULLET, author)
+    const saved = reopen(doc)
+    expect(read(saved).map(p => p.style)).toEqual([ParagraphStyle.PLAIN, ParagraphStyle.BULLET, ParagraphStyle.PLAIN])
+    expect(paragraphStyleShadows(saved.tree().rootText!).get(1)).toEqual([crdtIdKey(tail)])
 })
