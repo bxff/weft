@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { RmDocument, crdtIdKey, createRootText, insertText, linearizeRootText, mergeRootTextInto,
     rootTextCharPositions, type CrdtId } from '@weft/rm-format'
-import type { LocalOp } from '../src/apply-ops'
+import { nativeTextPlanBasis, type LocalOp } from '../src/apply-ops'
 import { decodePublicationBytes, type BrowserPublication, type BrowserReceipt } from '../src/browser-publication'
 import { FakeDaemon } from '../src/fake-daemon'
 import { OfflineSession } from '../src/offline-session'
@@ -38,16 +38,19 @@ function relay() {
     const opsReads: number[] = []
     const legacy: string[] = []
     const receipts = new Map<string, BrowserReceipt>()
-    const flags = { lost: false, authority, operationScope: scope, admit: true, badCursor: false, operationDelay: undefined as Promise<void> | undefined }
+    const flags = { lost: false, authority, operationScope: scope, writeScope: scope, admit: true,
+        nativeTextConvergence: false, badCursor: false, operationDelay: undefined as Promise<void> | undefined }
     const transport: Transport = Object.assign(backend, {
         subscribe: () => () => {}, pageEventsConnection: {}, usesRelayIncarnation: true,
         async getSnapshot(d: string, p: string, cursor?: number, observe?: ObservePageAuthority) {
             reads.push(cursor)
             const [result, latest] = await Promise.all([read(d, p, cursor), read(d, p)])
-            observe?.(flags.authority, scope, flags.admit, latest ? {
+            const checkpoint = latest ? {
                 kind: result ? 'snapshot' : 'unchanged', seq: latest.seq,
                 opSeq: latest.opSeq + Number(flags.badCursor && !result),
-            } : { kind: 'empty', seq: 0, opSeq: 0 })
+            } as const : { kind: 'empty', seq: 0, opSeq: 0 } as const
+            observe?.(flags.authority, scope, flags.admit, { ...checkpoint,
+                ...(flags.nativeTextConvergence && { nativeTextConvergence: true }) })
             return result && { ...result, complete: true }
         },
         async opsSince(d: string, p: string, cursor: number, _snap?: number, observe?: ObserveOperationAuthority) {
@@ -60,7 +63,9 @@ function relay() {
             legacy.push('snapshot')
             return write(d, p, bytes)
         },
-        async publishBrowserSave(d: string, p: string, save: BrowserPublication): Promise<BrowserReceipt> {
+        async publishBrowserSave(d: string, p: string, save: BrowserPublication,
+            canSend?: (scope: string | null) => boolean): Promise<BrowserReceipt> {
+            if (canSend && !canSend(flags.writeScope)) throw new EngineFailure({ _tag: 'Unauthorized' })
             attempts.push(save)
             let receipt = receipts.get(save.id)
             if (!receipt) {
@@ -105,6 +110,274 @@ function scopedStorage() {
         },
     })
 }
+
+function textOf(document: RmDocument): string {
+    return linearizeRootText(document.tree().rootText!).flatMap(line => line.spans.map(span => span.text)).join('')
+}
+
+const typedCreate: LocalOp = { type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'Sealed' }] }
+
+test('an exact typed create recovers with admission paused and the pilot off', async () => {
+    const { transport, flags, attempts, legacy, read } = relay()
+    const store = scopedStorage()
+    flags.nativeTextConvergence = true
+    let session = await open(transport, store)
+    try {
+        await drain(session)
+        expect(session.exactTypedSaveBasis).toBeDefined()
+        flags.lost = true
+        await session.apply([typedCreate])
+        expect(textOf(session.document)).toBe('Sealed')
+        await drain(session)
+        const queued = await session.readGuardedOutbox()
+        expect(queued).toEqual(await store.get(pending))
+        expect(attempts[0]?.scopedText).toEqual({ owner: scope, bearerScope: scope })
+        expect((await read(doc, page))?.seq).toBe(1)
+
+        session.dispose()
+        flags.lost = false
+        flags.admit = flags.nativeTextConvergence = false
+        flags.writeScope = 'replacement-account'
+        session = await open(transport, store, false)
+        const firstAttempts = attempts.length
+        await drain(session)
+        expect(attempts).toHaveLength(firstAttempts)
+        expect(await session.readGuardedOutbox()).toEqual(queued)
+
+        flags.writeScope = scope
+        flags.operationScope = 'replacement-account'
+        await drain(session)
+        expect(await session.readGuardedOutbox()).toEqual(queued)
+        flags.operationScope = scope
+        await drain(session)
+        expect(attempts.length).toBeGreaterThan(firstAttempts)
+        expect(attempts.every(attempt => JSON.stringify(attempt) === JSON.stringify(attempts[0]))).toBe(true)
+        expect(textOf(session.document)).toBe('Sealed')
+        expect((await read(doc, page))?.seq).toBe(1)
+        expect(await store.get(pending)).toBeNull()
+        expect(legacy).toEqual([])
+    } finally { session.dispose() }
+})
+
+for (const reverify of [false, true]) {
+    test(`an anchored stable batch uses its original typed proof with reverify=${reverify}`, async () => {
+        const { transport, flags, attempts, legacy, write } = relay()
+        const fixture = RmDocument.empty(author)
+        createRootText(fixture, {})
+        insertText(fixture, null, 'A', { authorUuid: author })
+        await write(doc, page, encodeSnapshot(fixture.serialize(), { shapes: [] }))
+        flags.nativeTextConvergence = true
+        const session = await open(transport, scopedStorage())
+        try {
+            await drain(session)
+            const basis = session.exactTypedSaveBasis
+            expect(basis).toBeDefined()
+            if (reverify) await session.reconcile()
+            expect(session.exactTypedSaveBasis).toBe(basis)
+            const anchor = crdtIdKey(rootTextCharPositions(session.document.tree().rootText!)[0]!.id)
+            await session.applyStableLocalBatch(stage => {
+                stage({ type: 'edit-root-text', inserts: [{ afterKey: anchor, text: 'B' }] })
+            }, { exactBasis: basis!, renderedBasis: nativeTextPlanBasis(session.document) })
+            await drain(session)
+            expect(attempts).toHaveLength(1)
+            expect(attempts[0]?.scopedText).toBeDefined()
+            expect(textOf(session.document)).toBe('AB')
+            expect(legacy).toEqual([])
+        } finally { session.dispose() }
+    })
+}
+
+test('guarded admission alone does not opt an ordinary typed snapshot into the exact route', async () => {
+    const { transport, attempts, legacy } = relay()
+    const session = await open(transport, scopedStorage())
+    try {
+        await drain(session)
+        expect(session.canStageExactLayer).toBe(true)
+        expect(session.exactTypedSaveBasis).toBeUndefined()
+        await session.apply([typedCreate])
+        await drain(session)
+        expect(textOf(session.document)).toBe('Sealed')
+        expect(attempts).toEqual([])
+        expect(legacy).toEqual(['snapshot'])
+    } finally { session.dispose() }
+})
+
+test('a stale typed request stays sealed without minting or using the ordinary route', async () => {
+    const { transport, flags, attempts, legacy, write } = relay()
+    flags.nativeTextConvergence = true
+    const session = await open(transport, scopedStorage())
+    try {
+        await drain(session)
+        await write(doc, page, blank())
+        await session.apply([typedCreate])
+        await drain(session)
+        expect(await session.readGuardedOutbox()).not.toBeNull()
+        expect(session.pendingCount).toBe(1)
+        expect(attempts.length).toBeGreaterThan(0)
+        expect(attempts.every(attempt => JSON.stringify(attempt) === JSON.stringify(attempts[0]))).toBe(true)
+        expect(legacy).toEqual([])
+    } finally { session.dispose() }
+})
+
+for (const mixed of [false, true]) test(`a typed capture crossing a replacement keeps its original character intent (mixed: ${mixed})`, async () => {
+    const { transport, flags, attempts, legacy, write } = relay()
+    flags.nativeTextConvergence = true
+    const withText = (text: string) => {
+        const document = RmDocument.empty(author)
+        createRootText(document, {})
+        insertText(document, null, text, { authorUuid: author })
+        return encodeSnapshot(document.serialize(), { shapes: [] })
+    }
+    await write(doc, page, withText('A'))
+    const store = scopedStorage()
+    const session = await open(transport, store)
+    try {
+        await drain(session)
+        expect(session.exactTypedSaveBasis).toBeDefined()
+        const anchor = crdtIdKey(rootTextCharPositions(session.document.tree().rootText!)[0]!.id)
+        const edit = session.captureRootTextEdit({ type: 'edit-root-text', deleteKeys: [anchor] })
+        await write(doc, page, withText('B'))
+        await drain(session)
+        expect(crdtIdKey(rootTextCharPositions(session.document.tree().rootText!)[0]!.id)).toBe(anchor)
+        await session.apply(mixed ? [edit, layer('Independent layer')] : [edit])
+        await drain(session)
+        expect(textOf(session.document)).toBe('B')
+        expect(await session.readGuardedOutbox()).toEqual(await store.get(pending))
+        expect(session.pendingCount).toBe(mixed ? 2 : 1)
+        expect(attempts).toEqual([])
+        expect(legacy).toEqual([])
+    } finally { session.dispose() }
+})
+
+test('a verified typed receipt still permits an independently committed ordinary dependent edit', async () => {
+    const { transport, flags, attempts, legacy } = relay()
+    flags.nativeTextConvergence = true
+    const session = await open(transport, scopedStorage())
+    try {
+        await drain(session)
+        flags.lost = true
+        await session.apply([typedCreate])
+        await drain(session)
+        const anchor = rootTextCharPositions(session.document.tree().rootText!)[0]!.id
+        await session.apply([{ type: 'edit-root-text', deleteKeys: [crdtIdKey(anchor)] }])
+        flags.lost = false
+        await drain(session)
+        expect(textOf(session.document)).toBe('ealed')
+        expect(attempts.every(attempt => JSON.stringify(attempt) === JSON.stringify(attempts[0]))).toBe(true)
+        expect(session.pendingCount).toBe(0)
+        expect(legacy).toEqual(['snapshot'])
+    } finally { session.dispose() }
+})
+
+for (const stable of [false, true]) test(`ordinary actions on the same verified text can publish together (stable: ${stable})`, async () => {
+    const { transport, flags, attempts, legacy, write } = relay()
+    flags.nativeTextConvergence = true
+    const fixture = RmDocument.empty(author)
+    createRootText(fixture, {})
+    insertText(fixture, null, 'AB', { authorUuid: author })
+    await write(doc, page, encodeSnapshot(fixture.serialize(), { shapes: [] }))
+    const session = await open(transport, scopedStorage())
+    try {
+        await drain(session)
+        expect(session.exactTypedSaveBasis).toBeDefined()
+        const [a, b] = rootTextCharPositions(session.document.tree().rootText!)
+        const batch: LocalOp[] = [
+            { type: 'edit-root-text', deleteKeys: [crdtIdKey(a!.id)] },
+            layer('Independent layer'),
+            { type: 'edit-root-text', inserts: [{ afterKey: crdtIdKey(b!.id), text: 'C' }] },
+        ]
+        if (stable) await session.applyStableLocalBatch(stage => batch.forEach(stage), {
+            exactBasis: session.exactTypedSaveBasis!, renderedBasis: nativeTextPlanBasis(session.document),
+        })
+        else await session.apply(batch)
+        await drain(session)
+        expect(textOf(session.document)).toBe('BC')
+        expect(session.document.layers().some(layer => layer.label === 'Independent layer')).toBe(true)
+        expect(session.pendingCount).toBe(0)
+        expect(attempts).toEqual([])
+        expect(legacy).toEqual(['snapshot'])
+    } finally { session.dispose() }
+})
+
+for (const paused of [false, true]) test(`an ordinary planned batch keeps its rendered text through a replacement (paused: ${paused})`, async () => {
+    const { transport, flags, attempts, legacy, write } = relay()
+    flags.nativeTextConvergence = true
+    const native = (text: string) => {
+        const document = RmDocument.empty(author)
+        createRootText(document, {})
+        insertText(document, null, text, { authorUuid: author })
+        return document
+    }
+    await write(doc, page, encodeSnapshot(native('A').serialize(), { shapes: [] }))
+    const store = scopedStorage()
+    const session = await open(transport, store)
+    const release = Promise.withResolvers<void>()
+    try {
+        await drain(session)
+        expect(session.exactTypedSaveBasis).toBeDefined()
+        const renderedBasis = nativeTextPlanBasis(session.document)
+        const anchor = crdtIdKey(rootTextCharPositions(session.document.tree().rootText!)[0]!.id)
+        if (paused) {
+            flags.admit = flags.nativeTextConvergence = false
+            await drain(session)
+        }
+        const exactBasis = session.exactTypedSaveBasis
+        expect(!!exactBasis).toBe(!paused)
+        const started = Promise.withResolvers<void>()
+        const read = transport.getSnapshot!.bind(transport)
+        transport.getSnapshot = async (...args) => {
+            started.resolve()
+            await release.promise
+            return read(...args)
+        }
+        await session.applyStableLocalBatch(stage => {
+            stage({ type: 'edit-root-text', deleteKeys: [anchor] })
+            stage(layer('Local layer'))
+        }, { renderedBasis, ...(exactBasis && { exactBasis }) })
+        await started.promise
+        const after = native('B')
+        expect(crdtIdKey(rootTextCharPositions(after.tree().rootText!)[0]!.id)).toBe(anchor)
+        await write(doc, page, encodeSnapshot(after.serialize(), { shapes: [] }))
+        release.resolve()
+        await drain(session)
+        expect(textOf(session.document)).toBe('B')
+        expect(session.pendingCount).toBe(2)
+        expect(await session.readGuardedOutbox()).toEqual(await store.get(pending))
+        expect(attempts).toEqual([])
+        expect(legacy).toEqual([])
+    } finally {
+        release.resolve()
+        session.dispose()
+    }
+})
+
+test('an ahead accepted receipt does not publish a dependent suffix against a reused native identity', async () => {
+    const { transport, flags, attempts, legacy, write, read } = relay()
+    flags.nativeTextConvergence = true
+    const store = scopedStorage()
+    const session = await open(transport, store)
+    try {
+        await drain(session)
+        flags.lost = true
+        await session.apply([typedCreate])
+        await drain(session)
+        const anchor = rootTextCharPositions(session.document.tree().rootText!)[0]!.id
+        await session.apply([{ type: 'edit-root-text', deleteKeys: [crdtIdKey(anchor)] }])
+        const queued = await store.get(pending)
+        const replacement = RmDocument.empty(author)
+        createRootText(replacement, {})
+        insertText(replacement, null, 'Other', { authorUuid: author })
+        expect(rootTextCharPositions(replacement.tree().rootText!)[0]!.id).toEqual(anchor)
+        await write(doc, page, encodeSnapshot(replacement.serialize(), { shapes: [] }))
+        flags.lost = false
+        await drain(session)
+        expect(await session.readGuardedOutbox()).toEqual(queued)
+        expect(session.pendingCount).toBe(2)
+        expect(attempts.every(attempt => JSON.stringify(attempt) === JSON.stringify(attempts[0]))).toBe(true)
+        expect(textOf(RmDocument.parse(decodeSnapshot((await read(doc, page))!.bytes).rm))).toBe('Other')
+        expect(legacy).toEqual([])
+    } finally { session.dispose() }
+})
 
 test('a lost exact receipt replays its original prefix and an ordinary text suffix still drains', async () => {
     const { transport, flags, attempts, legacy, read } = relay()

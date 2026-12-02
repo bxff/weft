@@ -339,12 +339,14 @@ test('guarded erase parks while newer browser text is waiting for projection', a
         const w = window as any
         const controller = w.__weftController
         const editor = w.__weftEditor as Editor
-        const previousFont = controller.font
-        controller.font = null
+        const previousFontGet = controller.fonts.get
+        const previousEnsure = controller.ensureFont
+        controller.fonts.get = () => undefined
         const hold = new Promise(resolve => {
             w.releaseGuardedProjection = () => {
-                controller.font = previousFont
-                resolve(previousFont)
+                controller.fonts.get = previousFontGet
+                controller.ensureFont = previousEnsure
+                resolve(previousFontGet.call(controller.fonts, 'draw'))
             }
         })
         controller.ensureFont = () => {
