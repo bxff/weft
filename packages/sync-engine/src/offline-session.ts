@@ -566,11 +566,11 @@ export class OfflineSession {
             overlay: this.overlay,
             opCursor: this.opCursor,
             lastSnapshotSeq: this.lastSnapshotSeq,
-            ...(!this.opts.guardedSaves && !this.publication && this.observedSnapshotSeq !== undefined
+            ...(!this.opts.guardedSaves && this.observedSnapshotSeq !== undefined
                 ? { observedSnapshotSeq: this.observedSnapshotSeq } : {}),
             ...(this.inkEraseEvidence ? { inkEraseEvidence: this.inkEraseEvidence } : {}),
             ...(this.tracksRelayAuthority && { relayAuthority: this.checkpointRelayAuthority }),
-            ...(!this.opts.guardedSaves && !this.publication && this.cachedImageAuthority
+            ...(!this.opts.guardedSaves && this.cachedImageAuthority
                 ? { imageAuthority: this.cachedImageAuthority } : {}),
         }
         const stateBytes = new TextEncoder().encode(JSON.stringify(state))
@@ -597,10 +597,21 @@ export class OfflineSession {
             const oldCursor = previous.opCursor ?? 0
             const changedAuthority = this.tracksRelayAuthority && !!this.checkpointRelayAuthority &&
                 previous.relayAuthority !== this.checkpointRelayAuthority
+            const sameFrontier = this.lastSnapshotSeq === oldSnapshot && this.opCursor === oldCursor
+            let sameState = !sameFrontier || sameBytes(checkpoint[1][1], expected[1])
+            if (!sameState && queue && !this.opts.guardedSaves && this.publication) {
+                // Confirming a retained request may verify the ordinary view's
+                // existing snapshot and make an empty tombstone map explicit.
+                const current = JSON.parse(new TextDecoder().decode(checkpoint[1][1])) as PersistedState
+                const content = (state: PersistedState) => JSON.stringify({
+                    ...state, observedSnapshotSeq: undefined,
+                    overlay: { ...state.overlay, tombstones: state.overlay.tombstones ?? {} },
+                })
+                sameState = content(previous) === content(current)
+            }
             if (![oldSnapshot, oldCursor].every(value => Number.isSafeInteger(value) && value >= 0) ||
                 (!changedAuthority && (this.lastSnapshotSeq < oldSnapshot || this.opCursor < oldCursor ||
-                    (this.lastSnapshotSeq === oldSnapshot && this.opCursor === oldCursor &&
-                        (!sameBytes(checkpoint[0][1], expected[0]) || !sameBytes(checkpoint[1][1], expected[1])))))) {
+                    (sameFrontier && (!sameBytes(checkpoint[0][1], expected[0]) || !sameState))))) {
                 throw new Error('Cannot replace checkpoint: relay frontier changed')
             }
         }
@@ -619,13 +630,17 @@ export class OfflineSession {
         if (this.disposed || !active()) return
         this.checkpointDirty = true
         const checkpoint = this.checkpointEntries(nativeBytes)
-        const write = (this.opts.guardedSaves || this.publication)
+        const guarded = this.opts.guardedSaves || !!this.publication
+        const write = guarded
             ? this.commitGuardedCheckpoint(checkpoint, active).then(() => {})
             : this.storage.setPair(...checkpoint, active)
         this.checkpointWrites.add(write)
         try {
             await write
-            if (active()) this.checkpointDirty = false
+            if (active()) {
+                if (!guarded) this.diskCheckpoint = [checkpoint[0][1], checkpoint[1][1]]
+                this.checkpointDirty = false
+            }
         } finally {
             this.checkpointWrites.delete(write)
         }
@@ -681,8 +696,8 @@ export class OfflineSession {
                         return
                     }
                     // An immutable prefix cannot be inserted behind other edits.
-                    if (this.pendingOps.length && (publication ||
-                        (this.tracksRelayAuthority && authority !== this.pendingRelayAuthority))) {
+                    // Keep the original authority even when this tab uses ordinary saves.
+                    if (this.pendingOps.length && (publication || authority !== this.pendingRelayAuthority)) {
                         this.deferredOrphan = true
                         return
                     }
@@ -1128,6 +1143,14 @@ export class OfflineSession {
 
     // ----- the commutative op channel (the sole sync path) -----
 
+    private holdUnpreparedGuardedDraft(): boolean {
+        if (this.opts.guardedSaves || this.publication || !this.pendingOps.length || this.pendingRelayAuthority === undefined) {
+            return false
+        }
+        this.status({ state: 'held', ops: this.pendingOps.length })
+        return true
+    }
+
     /**
      * Op-mode reconcile: bootstrap (snapshot + replay) once, push pending local
      * ops as deltas, then pull foreign ops. No CAS, no 409, no rebase loop —
@@ -1144,6 +1167,10 @@ export class OfflineSession {
             // to record its acknowledgement behind a storage transfer.
             await this.pendingWrites
             if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
+            // A previously guarded draft cannot become an ordinary write
+            // when a client reopens its journal with the option disabled.
+            // An already prepared request can still resolve its exact receipt.
+            if (this.holdUnpreparedGuardedDraft()) return
             await this.quarantineLegacyImages()
             if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             const hadOrdinaryEdits = this.pendingOps.length > 0
@@ -1185,7 +1212,22 @@ export class OfflineSession {
                     await this.pendingWrites
                 }
                 if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
+                // Cache-primary promotion can adopt a guarded queue during the pull.
+                if (this.holdUnpreparedGuardedDraft()) return
+                if (this.publication) {
+                    void this.reconcile()
+                    return
+                }
                 await this.pushPendingOps(gen)
+                if (gen !== this.generation || this.disposed) return
+                if (!this.pendingOps.length && this.deferredOrphan) {
+                    await this.adoptOrphanPending()
+                    if (gen !== this.generation || this.disposed) return
+                    if (this.pendingOps.length) {
+                        void this.reconcile()
+                        return
+                    }
+                }
             }
             // A reopened page may have both ordinary edits and a photo job.
             // Resolve the general journal before touching the photo receipt.
@@ -1372,7 +1414,8 @@ export class OfflineSession {
         const key = `legacy-image-holds-v1/${this.docId}/${this.pageId}/${this.opts.authorUuid}`
         await this.writePending(async () => {
             const first = this.pendingOps.findIndex(op => op.type === 'insert-image')
-            if (this.disposed || !this.pendingLocallyCommitted || this.publication || first < 0) return
+            if (this.disposed || !this.pendingLocallyCommitted || this.publication ||
+                this.pendingRelayAuthority !== undefined || first < 0) return
             const prior = await this.storage.get(key)
             const older = prior ? JSON.parse(new TextDecoder().decode(prior)) as LocalOp[] : []
             const held: LocalOp[] = [], remaining: LocalOp[] = []
