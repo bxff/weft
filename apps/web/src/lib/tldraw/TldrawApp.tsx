@@ -114,11 +114,13 @@ import { restorePageCamera } from './page-camera'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
 import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
+import { guardedPageScope } from '../auth'
 import { apiBase } from '../settings'
 import { authHeaders, fetchBlobUrl } from '../authedAsset'
 import { idb } from '../idb'
 import { openSource } from '../sourceFile'
 import { HistoryPanel } from './HistoryPanel'
+import { RelaySnapshotRecovery } from './RelaySnapshotRecovery'
 import { announceDockOpen, onOtherDockOpen } from './dock'
 import { panelProse, panelRow, rowAction } from './panel-styles'
 import { TemplatePanel } from './TemplatePanel'
@@ -854,10 +856,11 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     // captured here so the session-swap effect can (re)bind to it.
     const [editor, setEditor] = useState<Editor | null>(null)
 
-    const { controller, relay, closeScopedTransport } = useMemo(
+    const { controller, relay, closeScopedTransport, recoveryScope } = useMemo(
         () => {
             const scopedTransport = replica ? guardedPageTransport(replica.account, replica.signal) : null
             const sessionTransport = scopedTransport?.transport ?? transport()
+            const scope = replica?.account ?? guardedPageScope()
             const controller = new StudioController({
                 transport: sessionTransport,
                 ...(replica && scopedTransport ? { replica: {
@@ -901,6 +904,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
             return {
                 controller, relay: sessionTransport.baseUrl,
                 closeScopedTransport: scopedTransport?.revoke,
+                recoveryScope: scope?.relay === sessionTransport.baseUrl ? scope : null,
             }
         },
         [docId, pageId, replica],
@@ -1390,6 +1394,10 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                                 ))}
                                 {draftDownloadFailed && <span role="alert"> The saved draft could not be read.</span>}
                             </div>
+                        )}
+                        {readyController === controller && recoveryScope && (
+                            <RelaySnapshotRecovery scope={recoveryScope} docId={docId} pageId={pageId}
+                                notebookSignal={replica?.signal} downloadBytes={downloadBytes} />
                         )}
                         {controller.hasUnreadableShapes && (
                             <p>
