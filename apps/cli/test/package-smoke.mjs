@@ -2,19 +2,20 @@
 // in an isolated directory so a missing runtime file can't resolve in the repo.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const source = fileURLToPath(new URL('../', import.meta.url))
-const scratch = mkdtempSync(join(tmpdir(), 'weft-package-smoke-'))
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'weft-package-smoke-')))
 const run = (command, args, cwd) => execFileSync(command, args, {
     cwd, encoding: 'utf8', timeout: 30_000,
 })
 
 try {
-    run('npm', ['pack', '--offline', '--ignore-scripts', '--pack-destination', scratch], source)
+    run('npm', ['pack', '--offline', '--pack-destination', scratch], source)
     const archives = readdirSync(scratch).filter(name => name.endsWith('.tgz'))
     assert.equal(archives.length, 1, 'npm pack should produce one CLI tarball')
 
@@ -24,9 +25,12 @@ try {
         'install', '--prefer-offline', '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock',
         join(scratch, archives[0]),
     ], consumer)
-    const help = run(join(consumer, 'node_modules/.bin/weft'), ['--help'], consumer)
+    const bin = join(consumer, 'node_modules/.bin/weft')
+    const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
-    for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup']) assert.ok(help.includes(subcommand))
+    for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup', 'verify-native-capture']) {
+        assert.ok(help.includes(subcommand))
+    }
     assert.throws(
         () => run(join(consumer, 'node_modules/.bin/weft'), ['backup'], consumer),
         error => error.status === 1 && /^Usage: weft backup --output NEW_FOLDER/m.test(error.stderr),
@@ -37,6 +41,29 @@ try {
     ], consumer)
     assert.match(dryRelink, /Dry run: would update the link/)
     assert.ok(!dryRelink.includes('test-token'))
+
+    const captureId = '11111111-1111-4111-a111-111111111111'
+    const doc = '22222222-2222-4222-a222-222222222222'
+    const page = '33333333-3333-4333-a333-333333333333'
+    const archive = join(scratch, `capture-${captureId}`)
+    mkdirSync(archive)
+    const native = 'reMarkable .lines file, version=6          '
+    const sha256 = value => createHash('sha256').update(value).digest('hex')
+    const branch = name => {
+        const file = name + '.rm'
+        writeFileSync(join(archive, file), native)
+        return { page: { file, sha256: sha256(native) }, assets: [] }
+    }
+    const manifest = JSON.stringify({ version: 1, captureId, doc, page, local: branch('local'), incoming: branch('incoming') })
+    writeFileSync(join(archive, 'capture.json'), manifest)
+    const verified = JSON.parse(run(bin, ['verify-native-capture', archive], consumer))
+    assert.deepEqual(verified, {
+        captureId, doc, page, manifestSha256: sha256(manifest),
+        local: { pageSha256: sha256(native), images: [] }, incoming: { pageSha256: sha256(native), images: [] },
+    })
+    writeFileSync(join(archive, 'incoming.rm'), 'changed')
+    assert.throws(() => run(bin, ['verify-native-capture', archive], consumer),
+        error => error.status === 1 && !error.stdout && /Archive hash mismatch: incoming.rm/.test(error.stderr))
     console.log(`CLI smoke passed: ${archives[0]}`)
 } finally {
     rmSync(scratch, { recursive: true, force: true })
