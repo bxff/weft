@@ -2058,6 +2058,12 @@ async fn pull_asset(
                     }
                     return None; // keep the catalogue pending while a local edit still needs to upload
                 }
+                if initial {
+                    // Before replacing the durable proof, make this exact
+                    // predecessor durable. Earlier generations must no longer
+                    // be able to reappear after a crash.
+                    store.certify_initial_asset(doc, page, &local).ok()?;
+                }
                 replace_if = Some(sha256);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -3833,7 +3839,7 @@ mod tests {
                     }
                     let revision = if step == 0 { "ops:3+1" } else { REVISION };
                     let native = if step == 1 { EDIT } else { NATIVE };
-                    let sha = crate::store::sha256_hex(PHOTO);
+                    let sha = crate::store::sha256_hex(if step == 8 { DIRTY } else { PHOTO });
                     let mut assets = vec![serde_json::json!({ "name": ASSET, "sha256": sha })];
                     if step == 2 { assets.push(assets[0].clone()); }
                     if step == 7 {
@@ -3848,7 +3854,7 @@ mod tests {
             .route(&format!("{URL}/assets/{ASSET}"), get(move || {
                 let step = photo_step.load(Ordering::SeqCst);
                 downloads.fetch_add(1, Ordering::SeqCst);
-                async move { if step == 3 { DIRTY } else { PHOTO } }
+                async move { if matches!(step, 3 | 8) { DIRTY } else { PHOTO } }
             }))
             .route(&format!("{URL}/assets/{SECOND}"), get(move || {
                 let link = retarget.clone();
@@ -3900,6 +3906,13 @@ mod tests {
         assert!(cloud.asset_install_intents.as_ref().unwrap().proves(
             &asset_key, &crate::store::sha256_hex(PHOTO), None,
         ));
+
+        step.store(8, Ordering::SeqCst);
+        crate::store::fail_directory_sync_once(path.parent().unwrap());
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(std::fs::read(&path).unwrap(), PHOTO, "do not replace the proof until its predecessor is durable");
+        assert_eq!(asset_gets.load(Ordering::SeqCst), 2);
+        step.store(4, Ordering::SeqCst);
 
         // Startup also retries certification before its first push. If that
         // fails, the downloaded bytes must not look like a tablet upload.
