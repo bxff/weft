@@ -56,7 +56,7 @@ function pinBlank(relay: ReturnType<typeof open>, blank: Uint8Array) {
   return relay.store.latestSnapshot(account, docId, pageId)!.seq;
 }
 
-async function publishPhoto(relay: ReturnType<typeof open>) {
+async function preparePhoto(relay: ReturnType<typeof open>, id = "33333333-4444-4444-8444-444444444444") {
   const token = relay.store.mintDeviceToken(account, "fixture inventory");
   expect((await relay.request("/api/documents", {
     method: "PUT", headers: { "content-type": "application/json", "x-device-token": token },
@@ -64,7 +64,6 @@ async function publishPhoto(relay: ReturnType<typeof open>) {
   })).status).toBe(200);
   const predecessor = await relay.request(endpoint + "/snapshot", { headers: auth });
   expect(predecessor.status).toBe(200);
-  const id = "33333333-4444-4444-8444-444444444444";
   const filename = id + ".png";
   const photo = Uint8Array.of(1, 2, 3);
   const hash = new Bun.CryptoHasher("sha256").update(photo).digest("hex");
@@ -79,10 +78,15 @@ async function publishPhoto(relay: ReturnType<typeof open>) {
     vertices: [0, 0, 0, 0, 100, 0, 1, 0, 100, 100, 1, 1, 0, 100, 0, 1] }], { authorUuid: author });
   const packet = encodeSnapshot(native.serialize(), overlay) as Uint8Array<ArrayBuffer>;
   const request = (target = relay) => target.request(endpoint + "/snapshot-once", {
-    method: "PUT", headers: { ...identity, "x-weft-publication-id": id,
+    method: "PUT", headers: { ...identity, connection: "close", "x-weft-publication-id": id,
       "x-weft-publication-base": predecessor.headers.get("x-snapshot-seq")! },
     body: packet,
   });
+  return { packet, request };
+}
+
+async function publishPhoto(relay: ReturnType<typeof open>) {
+  const { packet, request } = await preparePhoto(relay);
   const usage = relay.store.usageBytes(account, "created");
   const previous = await relay.get();
   const changes = relay.store.changesSince(account, 0);
@@ -104,6 +108,34 @@ async function publishPhoto(relay: ReturnType<typeof open>) {
   relay.store.setUserQuota(account, "created", null);
   return { request, receipt };
 }
+
+test("an exact photo preserves an unknown operation that arrived after preparation", async () => {
+  const relay = open(":memory:");
+  try {
+    pinBlank(relay, draw().blank);
+    const prior = await preparePhoto(relay);
+    const accepted = await prior.request();
+    expect(accepted.status).toBe(200);
+    const receipt = await accepted.json();
+    const next = await preparePhoto(relay, crypto.randomUUID());
+    const opaque = new TextEncoder().encode('{"op":"future-stroke-change","revision":2}');
+    relay.store.appendOps(account, docId, pageId, [opaque], author);
+    const checkpoint = relay.store.latestSnapshot(account, docId, pageId)!;
+    const feed = relay.store.changesSince(account, 0);
+    const usage = relay.store.usageBytes(account, "created");
+
+    const refused = await next.request();
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "unknown" });
+    const retry = await prior.request();
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(receipt);
+    expect(relay.store.latestSnapshot(account, docId, pageId)).toEqual(checkpoint);
+    expect(relay.store.opsSince(account, docId, pageId, checkpoint.opSeq).map(row => row.op)).toEqual([opaque]);
+    expect(relay.store.changesSince(account, 0)).toEqual(feed);
+    expect(relay.store.usageBytes(account, "created")).toBe(usage);
+  } finally { relay.close(); }
+});
 
 test.each(["keep-all", "truncate", "browser checkpoint", "exact photo checkpoint"] as const)(
   "a delayed add remains erased after %s and relay reopen",
