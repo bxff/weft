@@ -79,3 +79,56 @@ test('opening a notebook through the static SPA fallback does not throw', async 
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     expect(errors).toEqual([])
 })
+
+test('library navigation keeps the workspace light while the notebook opens', async ({ page, baseURL, request }) => {
+    // Verify the static shell has a surface and a status before the editor
+    // JavaScript runs. The homepage still has its own layout.
+    const shell = await request.get('/app/shell/shell.html')
+    expect(shell.ok()).toBe(true)
+    expect(await shell.text()).toContain('Opening this page')
+
+    await page.addInitScript((origin) => {
+        localStorage.setItem('weft-server-url', origin)
+        localStorage.setItem('weft-dev-user', 'e2e')
+        localStorage.setItem('weft-clerk-pk', '')
+    }, baseURL!)
+
+    const doc = '22222222-2222-4222-a222-222222222222'
+    const notebookPage = 'bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
+    const path = `/app/${doc}/${notebookPage}`
+    const endpoint = `/api/documents/${doc}/pages/${notebookPage}`
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    await page.route((url) => [`${endpoint}/ops`, `${endpoint}/snapshot`, `${endpoint}/rm`].includes(url.pathname), async (route) => {
+        if (route.request().method() === 'GET') {
+            started.resolve()
+            await resume.promise
+        }
+        await route.continue()
+    })
+
+    const opening = page.getByRole('status').filter({ hasText: 'Opening this page' })
+    const inactive = page.locator('[inert]').filter({ has: page.locator('.tl-canvas') })
+    try {
+        await page.goto('/library')
+        await page.locator(`a[href="${path}"]`).click()
+        await page.waitForURL(path)
+        await started.promise
+        await expect(opening).toBeVisible()
+        await expect(opening).toHaveCSS('background-color', 'rgb(249, 250, 251)')
+        await expect(opening.getByText('Opening this page', { exact: true })).toHaveCSS('clip-path', 'inset(50%)')
+        expect(await opening.evaluate((element) => {
+            const paper = getComputedStyle(element, '::before')
+            return [paper.backgroundColor, paper.aspectRatio]
+        })).toEqual(['rgb(255, 255, 255)', '3 / 4'])
+        await expect(inactive).toHaveCount(1)
+        await page.getByRole('link', { name: '← Files', exact: true }).click({ trial: true })
+    } finally {
+        resume.resolve()
+    }
+
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    await expect(opening).toHaveCount(0)
+    await expect(inactive).toHaveCount(0)
+    await expect(page.locator('.tl-canvas')).toBeVisible()
+})

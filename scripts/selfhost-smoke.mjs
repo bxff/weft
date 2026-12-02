@@ -11,7 +11,9 @@ const origin = new URL(process.argv[2]).origin
 const password = process.env.WEFT_PASSWORD
 assert.ok(password, 'set a disposable WEFT_PASSWORD')
 
-const browser = await chromium.launch()
+const browser = await chromium.launch({
+    channel: process.env.WEFT_E2E_FULL_CHROMIUM === '1' ? 'chromium' : undefined,
+})
 try {
     const context = await browser.newContext({ serviceWorkers: 'block' })
     const blocked = []
