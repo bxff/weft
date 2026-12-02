@@ -161,10 +161,16 @@ test('an inserted PDF note uses the native notebook border between source pages'
             image.naturalWidth, image.naturalHeight,
         ])).toEqual([width * 2, height * 2])
         const borderWidth = width * pdfPointToInk * RM_SCALE
-        const rect = await border.evaluate(el => ({ x: el.style.left, w: el.style.width }))
+        const { borderRect, imageRect } = await root.evaluate(el => {
+            const rect = (element: HTMLElement) => ({ x: element.style.left, w: element.style.width })
+            return {
+                borderRect: rect(el.querySelector<HTMLElement>('[data-testid="editor-page-border"]')!),
+                imageRect: rect(el.querySelector<HTMLImageElement>('img[src^="data:image/jpeg"]')!),
+            }
+        })
         // The editor suppresses page rect updates smaller than one CSS pixel.
-        expect(Math.abs(parseFloat(rect.w) - borderWidth)).toBeLessThan(1)
-        expect(await pdf.evaluate(el => ({ x: el.style.left, w: el.style.width }))).toEqual(rect)
+        expect(Math.abs(parseFloat(borderRect.w) - borderWidth)).toBeLessThan(1)
+        expect(imageRect).toEqual(borderRect)
     }
 
     await page.goto(`/app/${PDF}/${PDF_PAGE}`)
