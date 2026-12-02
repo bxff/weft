@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { Editor, TLShapeId } from 'tldraw'
+import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import type { StudioController } from '../apps/web/src/lib/tldraw/controller'
 import { deleteText, insertText, linearizeRootText, RmDocument, rootTextCharPositions, writeBlocks } from '../packages/rm-format/src/index'
 import { anchoredReflowPushes } from './device-blob'
@@ -62,6 +63,40 @@ async function projection(page: Page) {
 const paint = (doc: RmDocument) => writeBlocks(doc.blocks.filter(block =>
     block.type === 'sceneLineItem' || (block.type === 'treeNode' && block.anchorId),
 ))
+
+test('editing preserves fractional glyph origins across a body line', async ({ page, request }) => {
+    const id = crypto.randomUUID()
+    const text = 'Wiii AV Wiii 1234 QQQQ'
+    const initial = await anchoredText(text, 936)
+    expect((await request.put(endpoint(id), { data: Buffer.from(initial.serialize()) })).ok()).toBe(true)
+    await page.goto('/app/' + DOC + '/' + id)
+    const column = page.locator('[data-shape-type="device-text"]')
+    const saved = column.locator('g[text-rendering="geometricPrecision"] text').first()
+    await expect(saved).toHaveText(text)
+    await page.evaluate(() => document.fonts.ready)
+    const expected = await saved.evaluate(node => {
+        const svg = node as SVGTextElement
+        const origin = svg.getStartPositionOfChar(0).x
+        return Array.from(svg.textContent!, (_, i) => svg.getStartPositionOfChar(i).x - origin)
+    })
+    await page.evaluate(() => window.__weftEditor.setEditingShape('shape:device-text' as TLShapeId))
+    const paragraph = column.locator('.ProseMirror p').first()
+    await expect(paragraph).toHaveText(text)
+    await page.evaluate(() => document.fonts.ready)
+    const actual = await paragraph.evaluate((p, inkScale) => {
+        const node = document.createTreeWalker(p, NodeFilter.SHOW_TEXT).nextNode()!
+        const range = new Range()
+        const positions = Array.from(node.textContent!, (_, i) => {
+            range.setStart(node, i)
+            range.setEnd(node, i + 1)
+            return range.getBoundingClientRect().left
+        })
+        const scale = window.__weftEditor.getZoomLevel() * inkScale
+        return positions.map(x => (x - positions[0]!) / scale)
+    }, RM_SCALE)
+    expect(actual).toHaveLength(expected.length)
+    expect(Math.max(...actual.map((x, i) => Math.abs(x - expected[i]!)))).toBeLessThan(0.001)
+})
 
 test('cold contextual text projects its native wrap and anchor only after its local face is ready', async ({ page, request }) => {
     const initial = await anchoredText(source)

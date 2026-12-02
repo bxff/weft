@@ -220,6 +220,7 @@ export function canvasMeasure(): MeasureFn {
         // Create the canvas only when measuring text outside the tables.
         if (context === undefined) {
             context = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d')
+            if (context) context.textRendering = 'geometricPrecision'
         }
         return context
     }

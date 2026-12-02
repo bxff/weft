@@ -58,6 +58,8 @@ ${SCOPE} .tl-text-label__inner > .tl-text-content {
 }
 ${SCOPE} .tl-rich-text {
     width: 100%;
+    /* Use fractional glyph advances in the editor, as in the saved SVG. */
+    text-rendering: geometricPrecision;
     /* RichTextLabel rounds its inherited line height to whole CSS pixels. */
     line-height: ${px(body.lineStrideInk)};
     caret-color: #1a1a18;
