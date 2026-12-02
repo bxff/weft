@@ -123,6 +123,7 @@ function validOrdinaryBase(revision: unknown, snapshotSeq: number): boolean {
 const ASSET_FREE_BLOCKS = new Set(['authorIds', 'migrationInfo', 'pageInfo', 'sceneTree', 'treeNode',
     'sceneGroupItem', 'sceneLineItem', 'sceneTombstoneItem', 'sceneInfo', 'rootText'])
 const ASSET_FREE_SHAPES = new Set(['text', 'geo', 'arrow', 'line', 'draw-native', 'draw'])
+const LEGACY_DRAFT_FENCE = new TextEncoder().encode('{"version":2,"legacyDraft":true}')
 const SNAPSHOT_DRAFT_OPS = new Set<LocalOp['type']>([
     'edit-root-text', 'create-layer', 'set-layer-visible', 'upsert-shape', 'set-browser-index',
     'remove-shape', 'release-shape', 'remove-ink', 'transform-ink',
@@ -378,8 +379,19 @@ export class OfflineSession {
         return session
     }
 
-    private pendingKey(): string {
+    private sealedPending = false
+    private deferredOwnPending = false
+
+    private legacyPendingKey(): string {
         return this.key(`pending/${this.opts.authorUuid}`)
+    }
+
+    private sealedPendingKey(): string {
+        return this.key(`pending/v2/${this.opts.authorUuid}`)
+    }
+
+    private pendingKey(): string {
+        return this.sealedPending ? this.sealedPendingKey() : this.legacyPendingKey()
     }
 
     private get tracksRelayAuthority(): boolean {
@@ -654,20 +666,34 @@ export class OfflineSession {
 
     private async load(): Promise<void> {
         const [baseBytes, stateRaw] = this.diskCheckpoint = await this.storage.getPair(this.key('base'), this.key('state'))
+        const cachedState = baseBytes && stateRaw ? JSON.parse(new TextDecoder().decode(stateRaw)) as PersistedState : undefined
         // per-author key: two tabs can never clobber each other's unflushed ops
-        const pendingRaw = await this.storage.get(this.pendingKey())
+        const [legacyQueue, sealedQueue] = await this.storage.getPair(this.legacyPendingKey(), this.sealedPendingKey())
+        const fenced = sameBytes(sealedQueue, LEGACY_DRAFT_FENCE)
+        const pendingRaw = fenced ? null : sealedQueue ?? legacyQueue
+        this.sealedPending = sealedQueue !== null && !fenced
+        this.deferredOwnPending = sealedQueue !== null && (legacyQueue !== null || !!cachedState?.pendingOps?.length)
+        if (fenced && !this.deferredOwnPending) await this.storage.delete(this.sealedPendingKey())
         if (pendingRaw) {
             const saved = decodePending(pendingRaw)
+            if (this.sealedPending && !saved.ordinarySnapshot && !saved.publication?.recoverableSnapshot) {
+                throw new Error('Invalid sealed snapshot queue')
+            }
+            if (!this.sealedPending && (saved.ordinarySnapshot || saved.publication?.recoverableSnapshot) &&
+                this.storage.setPairStrict) {
+                this.sealedPending = await this.movePending(pendingRaw, this.legacyPendingKey(), this.sealedPendingKey(),
+                    () => !this.disposed)
+            }
             this.pendingOps = saved.ops
             this.publication = saved.publication
             this.ordinarySnapshot = saved.ordinarySnapshot
             this.pendingRelayAuthority = saved.authority
             this.pendingSnapshotScope = saved.snapshotScope
         }
-        if (baseBytes && stateRaw) {
+        if (baseBytes && cachedState) {
             // local replica exists: offline-capable immediately
             this.baseDoc = RmDocument.parse(baseBytes)
-            const state = JSON.parse(new TextDecoder().decode(stateRaw)) as PersistedState
+            const state = cachedState
             this.baseRevision = state.baseRevision
             this.overlay = state.overlay
             this.opCursor = state.opCursor ?? 0
@@ -694,7 +720,8 @@ export class OfflineSession {
             // would double-flush; each applyOps run mints fresh ids, so the
             // strokes would duplicate). persist() below rewrites the state
             // without the field, so this runs at most once.
-            if (this.cachePrimary && state.pendingOps?.length && !this.ordinarySnapshot && !this.publication?.recoverableSnapshot) {
+            if (this.cachePrimary && state.pendingOps?.length && !this.deferredOwnPending &&
+                !this.ordinarySnapshot && !this.publication?.recoverableSnapshot) {
                 this.pendingOps.push(...state.pendingOps)
                 this.pendingSnapshotScope = undefined
                 await this.persistPending()
@@ -836,6 +863,13 @@ export class OfflineSession {
         } else await this.storage.set(this.pendingKey(), bytes)
     }
 
+    private async movePending(bytes: Uint8Array, from: string, to: string, active: () => boolean): Promise<boolean> {
+        if (!this.storage.setPairStrict) throw new Error('Verified local save storage is required')
+        let moved = false
+        await this.storage.setPairStrict([to, bytes], [from, null], () => moved = active())
+        return moved
+    }
+
     /**
      * Fold closed tabs' queues into this author's queue under each orphan
      * author's lock. LocalOps can replay under any author (ids are minted at
@@ -846,20 +880,34 @@ export class OfflineSession {
         if (!this.cachePrimary || !this.opts.adoptOrphanAuthor || !transfer) return
         this.deferredOrphan = false
         const prefix = this.key('pending/')
-        for (const key of await this.storage.keys(prefix)) {
+        const keys = new Set(await this.storage.keys(prefix))
+        for (const key of keys) {
             if (this.disposed) return
-            const author = key.slice(prefix.length)
-            if (author === this.opts.authorUuid) continue
+            const path = key.slice(prefix.length)
+            const sealed = path.startsWith('v2/')
+            const author = sealed ? path.slice('v2/'.length) : path
+            if (author === this.opts.authorUuid || (!sealed && keys.has(prefix + 'v2/' + author))) continue
             await this.opts.adoptOrphanAuthor(author, async () => {
+                // Moving the sealed request would remove the only guard on
+                // that tab's unattributed rollback queue.
+                if (sealed && await this.storage.get(prefix + author)) return
                 const raw = await this.storage.get(key)
                 if (!raw) return
+                if (sealed && sameBytes(raw, LEGACY_DRAFT_FENCE)) {
+                    const stateRaw = await this.storage.get(this.key('state'))
+                    let state: PersistedState | undefined
+                    try { if (stateRaw) state = JSON.parse(new TextDecoder().decode(stateRaw)) }
+                    catch { return } // The older checkpoint may still contain its queue.
+                    if (!state?.pendingOps?.length) await this.storage.delete(key)
+                    return
+                }
                 let saved: ReturnType<typeof decodePending>
                 try { saved = decodePending(raw) } catch { return } // keep unreadable bytes
-                if (saved.ordinarySnapshot) return // It may already have reached the relay.
+                if (saved.ordinarySnapshot || (sealed && !saved.publication?.recoverableSnapshot)) return
                 const { ops, publication, authority, snapshotScope } = saved
                 while (this.localEdit) await this.localEdit.catch(() => {})
                 await this.writePending(async () => {
-                    if (this.disposed || this.ordinarySnapshot || this.publication?.recoverableSnapshot) return
+                    if (this.disposed || this.deferredOwnPending || this.ordinarySnapshot || this.publication?.recoverableSnapshot) return
                     if (ops.length === 0) {
                         await this.storage.delete(key)
                         return
@@ -877,8 +925,14 @@ export class OfflineSession {
                     const combined = [...this.pendingOps, ...ops]
                     const adopted = publication ?? this.publication
                     const combinedAuthority = this.pendingOps.length ? this.pendingRelayAuthority : authority
-                    await transfer(this.pendingKey(), publication?.recoverableSnapshot
-                        ? raw : encodePending(combined, adopted, combinedAuthority, snapshotScope), key)
+                    if (publication?.recoverableSnapshot) {
+                        if (!this.storage.setPairStrict || !await this.movePending(raw, key, this.sealedPendingKey(),
+                            () => this.canAccessRecoverableSnapshot(publication))) return
+                        this.sealedPending = true
+                    } else {
+                        if (sealed) return
+                        await transfer(this.pendingKey(), encodePending(combined, adopted, combinedAuthority, snapshotScope), key)
+                    }
                     this.pendingRelayAuthority = combinedAuthority
                     this.pendingSnapshotScope = snapshotScope
                     this.pendingOps = combined
@@ -1324,7 +1378,7 @@ export class OfflineSession {
     }
 
     private assertOrdinarySnapshotWritable(): void {
-        if (this.holdsOrdinarySnapshot() || this.holdsRecoverableSnapshot()) {
+        if (this.deferredOwnPending || this.holdsOrdinarySnapshot() || this.holdsRecoverableSnapshot()) {
             throw this.heldForRelayAuthority()
         }
     }
@@ -1560,6 +1614,10 @@ export class OfflineSession {
                 : 'This browser has a saved draft for a different account or relay.' })
             return true
         }
+        if (this.deferredOwnPending && !this.publication) {
+            this.status({ state: 'held', ops: 0, detail: 'This tab also has edits saved by an older browser. Open that version to recover its draft.' })
+            return true
+        }
         if (this.publication || !this.pendingOps.length) return false
         const guardedDraft = !this.opts.guardedSaves && this.pendingRelayAuthority !== undefined
         const otherSnapshotScope = this.pendingSnapshotScope && this.pendingSnapshotScope !== this.opts.snapshotRecoveryScope?.()
@@ -1623,6 +1681,7 @@ export class OfflineSession {
                 }
                 const retry = await this.deliverPublication(gen)
                 if (gen !== this.generation || this.disposed) return
+                if (this.holdUnpreparedGuardedDraft()) return
                 if (retry || this.pendingOps.length || this.publication || this.deferredOrphan) {
                     this.status(this.pendingCount ? { state: 'pending', ops: this.pendingCount } : { state: 'synced' })
                     if (retry) this.scheduleQuickRetry()
@@ -1949,7 +2008,7 @@ export class OfflineSession {
                 }
                 replacement = this.scopedLayerPublication(rest.slice(0, publication.count), proof)
             }
-            const secondaryOrdinary = !!ordinary && !this.cachePrimary
+            const queueOnly = !!ordinary && (!this.cachePrimary || this.deferredOwnPending)
             if (ordinary && rest.length) {
                 // The next batch carries its verified basis and account
                 // across a reload, under either cache writer.
@@ -1960,9 +2019,10 @@ export class OfflineSession {
                 replacement = this.recoverablePublication(rest, proof)
             }
             const queue = rest.length ? encodePending(rest, replacement, this.pendingRelayAuthority,
-                isScopedPublication(publication) ? this.pendingSnapshotScope : undefined) : null
+                isScopedPublication(publication) ? this.pendingSnapshotScope : undefined)
+                : ordinary && this.deferredOwnPending ? LEGACY_DRAFT_FENCE : null
             let refreshCheckpoint = false
-            if (!secondaryOrdinary) {
+            if (!queueOnly) {
                 try {
                     // Persist the proven basis and its dependent queue together.
                     if (!await this.commitGuardedCheckpoint(this.checkpointEntries(), active, {
@@ -1973,7 +2033,7 @@ export class OfflineSession {
                     refreshCheckpoint = true
                 }
             }
-            if (secondaryOrdinary || refreshCheckpoint) {
+            if (queueOnly || refreshCheckpoint) {
                 if (!active()) return
                 if (queue) await this.storage.setStrict!(this.pendingKey(), queue)
                 else await this.storage.delete(this.pendingKey())
@@ -1988,7 +2048,10 @@ export class OfflineSession {
                 this.pendingSnapshotScope = undefined
             }
             this.publication = replacement
-            if (ordinary) this.liveRecoverableSnapshot = this.liveRecoverableSnapshot === publication ? replacement : undefined
+            if (ordinary) {
+                this.liveRecoverableSnapshot = this.liveRecoverableSnapshot === publication ? replacement : undefined
+                if (!replacement) this.sealedPending = false
+            }
             this.confirmedPrefix = 0
             this.pendingVersion++
             if (refreshCheckpoint && !replacement) void this.reconcile()
@@ -2057,7 +2120,7 @@ export class OfflineSession {
         const recoverable = this.ordinarySnapshotOffered && !!this.opts.ordinarySnapshotScope &&
             ops.some(op => op.type === 'edit-root-text')
         const proof = recoverable ? this.currentOrdinarySnapshotBasis() : undefined
-        if (recoverable && (!proof || !this.storage.setStrict || !this.storage.commitSave ||
+        if (recoverable && (!proof || !this.storage.setPairStrict || !this.storage.commitSave ||
             !this.transport.publishBrowserSave)) throw this.heldForRelayAuthority()
         if (proof) {
             const publication = this.recoverablePublication(ops, proof)
@@ -2066,9 +2129,12 @@ export class OfflineSession {
                 if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted ||
                     this.publication || this.ordinarySnapshot || this.currentOrdinarySnapshotBasis() !== proof ||
                     !ops.every((op, index) => this.pendingOps[index] === op)) return
-                await this.storage.setStrict!(this.pendingKey(), encodePending(
+                const bytes = encodePending(
                     this.pendingOps, publication, this.pendingRelayAuthority, this.pendingSnapshotScope,
-                ))
+                )
+                if (!await this.movePending(bytes, this.legacyPendingKey(), this.sealedPendingKey(),
+                    () => !this.disposed && gen === this.generation && this.canAccessRecoverableSnapshot(publication))) return
+                this.sealedPending = true
                 this.liveRecoverableSnapshot = this.publication = publication
             })
             if (this.publication === publication) await this.deliverPublication(gen)
@@ -2104,10 +2170,11 @@ export class OfflineSession {
             await this.writePending(async () => {
                 if (!maySend() || this.publication || this.ordinarySnapshot || !this.pendingLocallyCommitted ||
                     !ops.every((op, index) => this.pendingOps[index] === op)) return
-                if (!this.storage.setStrict) throw new Error('Verified local snapshot storage is required')
-                await this.storage.setStrict(this.pendingKey(), encodePending(
+                const record = encodePending(
                     this.pendingOps, undefined, this.pendingRelayAuthority, this.pendingSnapshotScope, draft,
-                ))
+                )
+                if (!await this.movePending(record, this.legacyPendingKey(), this.sealedPendingKey(), maySend)) return
+                this.sealedPending = true
                 this.sendingOrdinarySnapshot = this.ordinarySnapshot = attempt = draft
             })
             if (!attempt || !maySend()) return
@@ -2165,10 +2232,17 @@ export class OfflineSession {
                 // Only the very attempt that received a valid response may
                 // retire this prefix. Reloaded drafts are never replayed.
                 if (remaining.length) {
-                    await this.storage.setStrict!(this.pendingKey(), encodePending(
+                    if (attempt.scope) {
+                        throw new NativeTextReferenceConflict('Later edits still need an account-bound checkpoint')
+                    }
+                    const savedAttempt = attempt
+                    const bytes = encodePending(
                         remaining, undefined, this.pendingRelayAuthority, this.pendingSnapshotScope,
-                    ))
+                    )
+                    if (!await this.movePending(bytes, this.pendingKey(), this.legacyPendingKey(),
+                        () => active() && this.canReadOrdinarySnapshot(savedAttempt))) return
                 } else await this.storage.delete(this.pendingKey())
+                this.sealedPending = false
                 this.sendingOrdinarySnapshot = this.ordinarySnapshot = undefined
                 this.confirmedPrefix = 0
             } else if (blobs.length === 0 && !recovery) await this.persistPending(remaining)

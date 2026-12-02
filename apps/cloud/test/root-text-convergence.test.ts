@@ -997,7 +997,7 @@ test.each([false, true])('an ordinary browser confirms a lost exact receipt afte
     }
     let transport = makeTransport()
     const storage = new MemoryStorage()
-    const key = `page/${notebook}/${page}/pending/${web}`
+    const key = `page/${notebook}/${page}/pending/v2/${web}`
     const open = () => OfflineSession.open(storage, transport, notebook, page, {
         clientId: 'ordinary-browser', authorUuid: web, retryIntervalMs: 100_000,
         ordinarySnapshotScope: () => scope, onPatch() {},
@@ -1013,6 +1013,7 @@ test.each([false, true])('an ordinary browser confirms a lost exact receipt afte
         transport.publishBrowserSave = async (...args) => {
             first = args[2]
             sealed = await storage.get(key)
+            expect(await storage.get(`page/${notebook}/${page}/pending/${web}`)).toBeNull()
             await publish(...args)
             throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Lost committed receipt' })
         }
@@ -1081,6 +1082,7 @@ test.each([
     ['the relay commits but the response is invalid', 'invalid'],
     ['native text arrives before the browser save', 'merged'],
     ['the relay instance changes after a merge', 'relay-replacement'],
+    ['a later edit is queued on a legacy relay', 'dependent-draft'],
 ] as const)('an ordinary browser preserves native text when %s', async (_label, outcome) => {
     const previous = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
@@ -1101,7 +1103,7 @@ test.each([
             observe(authority, readScope, guarded, checkpoint && legacy as typeof checkpoint)
         }))
     const storage = new MemoryStorage()
-    const key = `page/${notebook}/${page}/pending/${peer}`
+    const key = `page/${notebook}/${page}/pending/v2/${peer}`
     const options = { clientId: 'ordinary-browser', authorUuid: peer, retryIntervalMs: 100_000,
         ordinarySnapshotScope: () => scope, onPatch() {} }
     let session: Awaited<ReturnType<typeof OfflineSession.open>> | undefined
@@ -1144,6 +1146,11 @@ test.each([
                 if (error instanceof EngineFailure && error.error._tag === 'DeviceUnreachable') refusal = error.error.cause
                 throw error
             })
+            if (outcome === 'dependent-draft') {
+                await session!.applyStableLocalBatch(stage => stage({
+                    type: 'create-layer', label: 'Retain this layer draft',
+                }))
+            }
             merged = reply.merged === true
             if (outcome === 'relay-replacement') {
                 alternate = startCloud({ port: 0, db: ':memory:', nativeTextConvergence: true })
@@ -1172,6 +1179,21 @@ test.each([
         const after = head(relay.store)
         const accepted = rendered(RmDocument.parse(after.bytes))
         if (outcome === 'refused') expect(refusal).toBe('PUT snapshot 422')
+        if (outcome === 'dependent-draft') {
+            const saved = await storage.get(key)
+            expect(saved).not.toBeNull()
+            expect(await storage.get(`page/${notebook}/${page}/pending/${peer}`)).toBeNull()
+            expect(JSON.parse(new TextDecoder().decode(saved!)).ops).toHaveLength(2)
+            expect(accepted).toBe('LOCAL-A[NATIVE][WEB]Z')
+            session.dispose()
+            scope = 'test-relay:another-account'
+            session = await OfflineSession.open(storage, transport, notebook, page, options)
+            await session.reconcile()
+            expect(await session.readGuardedOutbox()).toBeNull()
+            expect(await storage.get(key)).toEqual(saved)
+            expect(head(relay.store)).toEqual(after)
+            return
+        }
         if (outcome === 'merged') {
             expect(merged).toBe(true)
             expect(accepted).toContain('LOCAL-')
@@ -1274,7 +1296,7 @@ test.each(['none', 'text', 'shape', 'reopen', 'lost-first-reply', 'promote', 're
         await primary.reconcile()
         await secondary.reconcile()
         const stateKey = `page/${notebook}/${page}/state`
-        const pendingKey = `page/${notebook}/${page}/pending/${peer}`
+        const pendingKey = `page/${notebook}/${page}/pending/v2/${peer}`
         const shared = await storage.get(stateKey)
         const promote = followup === 'promote' || followup === 'restore-and-promote'
         if (followup === 'restore-and-promote') {
@@ -1379,7 +1401,7 @@ test.each(['none', 'text', 'shape', 'reopen', 'lost-first-reply', 'promote', 're
     }
 })
 
-test('an exact follow-up keeps its account when the cache primary closes', async () => {
+test.each([false, true])('an exact follow-up keeps its account when the cache primary closes (older draft: %s)', async olderDraft => {
     const previous = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
     const { path } = fixture()
@@ -1391,11 +1413,13 @@ test('an exact follow-up keeps its account when the cache primary closes', async
         scopeForBearer: bearer => bearer,
     })
     transport.subscribe = () => () => {}
-    const open = () => OfflineSession.open(storage, transport, notebook, page, {
-        clientId: 'browser', authorUuid: peer, retryIntervalMs: 100_000,
+    const open = (authorUuid = peer) => OfflineSession.open(storage, transport, notebook, page, {
+        clientId: 'browser', authorUuid, retryIntervalMs: 100_000,
         ordinarySnapshotScope: () => `dev:${account}`, onPatch() {},
+        adoptOrphanAuthor: async (_author, adopt) => { await adopt(); return true },
     })
-    const queueKey = `page/${notebook}/${page}/pending/${peer}`
+    const queueKey = `page/${notebook}/${page}/pending/v2/${peer}`
+    const legacyKey = `page/${notebook}/${page}/pending/${peer}`
     let session: OfflineSession | undefined
     try {
         session = await open()
@@ -1431,7 +1455,12 @@ test('an exact follow-up keeps its account when the cache primary closes', async
         storage.commitSave = commitSave
         const sealed = await storage.get(queueKey)
         expect(sealed).not.toBeNull()
+        expect(await storage.get(legacyKey)).toBeNull()
         expect(posted).toBe(1)
+        const older = new TextEncoder().encode(JSON.stringify([
+            { type: 'edit-root-text', inserts: [{ afterKey: null, text: '[OLDER]' }] },
+        ]))
+        if (olderDraft) await storage.set(legacyKey, older)
         account = 'other-account'
         session = await open()
         await session.reconcile()
@@ -1442,11 +1471,37 @@ test('an exact follow-up keeps its account when the cache primary closes', async
 
         session.dispose()
         account = user
+        if (olderDraft) {
+            session = await open(web)
+            await session.reconcile()
+            expect(await storage.get(queueKey)).toEqual(sealed)
+            expect(await storage.get(legacyKey)).toEqual(older)
+            expect(posted).toBe(1)
+            session.dispose()
+        }
         session = await open()
         await session.reconcile()
-        expect(await storage.get(queueKey)).toBeNull()
+        const settled = await storage.get(queueKey)
+        if (olderDraft) expect(JSON.parse(new TextDecoder().decode(settled!))).toEqual({ version: 2, legacyDraft: true })
+        else expect(settled).toBeNull()
         expect((await transport.getOverlay(notebook, page)).shapes.map(shape => shape.shapeId)).toEqual(['shape:account-only'])
         expect(posted).toBe(2)
+        expect(await storage.get(legacyKey)).toEqual(olderDraft ? older : null)
+        if (olderDraft) {
+            await expect(session.apply([{ type: 'create-layer', label: 'A new edit' }])).rejects.toThrow()
+            expect(await storage.get(legacyKey)).toEqual(older)
+            session.dispose()
+            account = 'other-account'
+            session = await open(web)
+            await session.reconcile()
+            expect(await storage.get(legacyKey)).toEqual(older)
+            expect(posted).toBe(2)
+            await storage.delete(legacyKey)
+            session.dispose()
+            session = await open(web)
+            await session.reconcile()
+            expect(await storage.get(queueKey)).toBeNull()
+        }
     } finally {
         session?.dispose()
         transport.close()
