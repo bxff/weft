@@ -74,6 +74,11 @@ const SNAPSHOT_DRAFT_OPS = new Set<LocalOp['type']>([
     'remove-shape', 'release-shape', 'remove-ink', 'transform-ink',
 ])
 
+function hasNativeTextAnchors(op: LocalOp): op is RootTextEdit {
+    return op.type === 'edit-root-text' && !!(op.inserts?.some(insert => insert.afterKey !== null) ||
+        op.deleteKeys?.length || op.styles?.length)
+}
+
 interface ScopedImageAuthority {
     scope: string
     authority: string
@@ -226,6 +231,7 @@ export class OfflineSession {
     private retryTimer: ReturnType<typeof setInterval> | null = null
     private disposed = false
     private drainingWrites = false
+    private readonly scopedTextOwner: string | null
     private readonly checkpointWrites = new Set<Promise<void>>()
     /** Mutable shadow of opts.cachePrimary: a queued cross-tab lock can
      *  promote this session when the previous primary's tab closes. */
@@ -237,7 +243,9 @@ export class OfflineSession {
         readonly docId: string,
         readonly pageId: string,
         private readonly opts: OfflineSessionOptions,
-    ) {}
+    ) {
+        this.scopedTextOwner = opts.guardedSaves ? null : opts.snapshotRecoveryScope?.() ?? null
+    }
 
     private key(suffix: string): string {
         return `page/${this.docId}/${this.pageId}/${suffix}`
@@ -809,6 +817,7 @@ export class OfflineSession {
             ? this.pendingOps.slice(this.confirmedPrefix).map(op => this.publication?.textRefs
                 ? acceptedTextEdit(op, this.publication.textRefs) : op)
             : this.pendingOps
+        this.verifyScopedTextAnchors(pending)
         const key = this.viewKey
         if (this.viewCache && this.viewCache.key === key) return this.viewCache
         // Fast path: with no pending local ops, the view IS the base — return
@@ -892,10 +901,27 @@ export class OfflineSession {
         return prefix && this.cachedImageAuthority?.scope === prefix ? this.cachedImageAuthority.authority : null
     }
 
-    /** Return only this author's committed outbox. Reading does not retry,
-     * clear or interpret the immutable publication. */
+    private currentScopedTextOwner(): string | null {
+        return !this.disposed && this.scopedTextOwner === this.opts.snapshotRecoveryScope?.()
+            ? this.scopedTextOwner : null
+    }
+
+    private verifyScopedTextAnchors(ops: LocalOp[]): void {
+        if (this.scopedTextOwner && ops.some(op => hasNativeTextAnchors(op) && !op.textIntentId)) {
+            throw new NativeTextReferenceConflict('An older native text draft has no verified character references')
+        }
+    }
+
+    get hasScopedTextOutbox(): boolean {
+        return !!this.currentScopedTextOwner() && this.pendingLocallyCommitted && this.pendingOps.some(hasNativeTextAnchors)
+    }
+
+    /** Return this author's committed queue without retrying or clearing it. */
     async readGuardedOutbox(): Promise<Uint8Array | null> {
-        return this.opts.guardedSaves && !this.disposed ? this.storage.get(this.pendingKey()) : null
+        if (this.opts.guardedSaves && !this.disposed) return this.storage.get(this.pendingKey())
+        if (!this.hasScopedTextOutbox) return null
+        const bytes = await this.storage.get(this.pendingKey())
+        return this.currentScopedTextOwner() ? bytes : null
     }
 
     private snapshotDraftPrefix(): string | null {
@@ -953,12 +979,17 @@ export class OfflineSession {
 
     /** Capture before any controller awaits: numeric slots belong to the current edited view. */
     captureRootTextEdit(edit: RootTextEdit, basis?: RootTextEdit): RootTextEdit {
-        if (!this.opts.guardedSaves || edit.textIntentId) return edit
+        const scoped = this.currentScopedTextOwner()
+        if (edit.textIntentId || (!this.opts.guardedSaves && !scoped && !basis?.textIntentId)) return edit
         const intent = newPublicationId()
         let captured: RootTextEdit
         if (basis?.textIntentId) {
             const held = this.capturedRootText.get(basis.textIntentId)
             if (!held) throw new NativeTextReferenceConflict('Rendered native text basis is unavailable')
+            const inherited = this.scopedTextOwner ? held.expectedTextBasis : undefined
+            if (inherited !== undefined && edit.expectedTextBasis !== undefined && edit.expectedTextBasis !== inherited) {
+                throw new NativeTextReferenceConflict('Rendered native text basis changed while the edit was open')
+            }
             const references = new Map(basis.deleteKeys?.map((key, i) => [key, held.deleteKeys![i]!]))
             captured = {
                 ...mapRootTextReferences(edit, key => {
@@ -967,10 +998,12 @@ export class OfflineSession {
                     return ref
                 }),
                 textIntentId: intent,
+                ...(inherited !== undefined && { expectedTextBasis: inherited }),
             }
         } else {
             const view = this.buildView()
-            captured = captureTextReferences(view.doc, edit, intent, view.mintedText ?? new Map())
+            captured = captureTextReferences(view.doc, edit, intent, view.mintedText ?? new Map(),
+                scoped ? this.baseDoc : undefined)
         }
         this.capturedRootText.set(captured.textIntentId!, captured)
         if (this.tracksRelayAuthority) this.capturedRootTextAuthority.set(captured.textIntentId!, basis?.textIntentId
@@ -1140,6 +1173,10 @@ export class OfflineSession {
             try {
                 const result = plan((op) => {
                     this.validateRootTextCreation(op)
+                    if (op.type === 'edit-root-text' && !op.textIntentId && this.currentScopedTextOwner()) {
+                        op = this.captureRootTextEdit(op)
+                        this.releaseCapturedRootText(op)
+                    }
                     this.pendingOps.push(op)
                     this.pendingVersion++
                 })
@@ -1305,7 +1342,9 @@ export class OfflineSession {
         } catch (e) {
             if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
             const relayUnavailable = e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable'
-            if (e instanceof EngineFailure && e.error._tag === 'GuardedSaveHeld' && this.pendingOps.length) {
+            if (e instanceof NativeTextReferenceConflict && this.hasScopedTextOutbox) {
+                this.status({ state: 'error', detail: 'Native text changed or could not be verified. Download queued changes to recover this draft' })
+            } else if (e instanceof EngineFailure && e.error._tag === 'GuardedSaveHeld' && this.pendingOps.length) {
                 this.status({ state: 'held', ops: this.pendingOps.length })
             } else if (relayUnavailable || (e instanceof EngineFailure && e.error._tag === 'GuardedSaveHeld')) {
                 this.status({ state: 'offline', ops: this.pendingCount })
@@ -1508,6 +1547,7 @@ export class OfflineSession {
             ? `ops:${this.opCursor}+${this.lastSnapshotSeq}`
             : undefined
         const ops = [...this.pendingOps]
+        this.verifyScopedTextAnchors(ops)
         const doc = RmDocument.parse(this.baseDoc.serialize())
         const overlay = structuredClone(this.overlay)
         const { deltas, complete } = applyOps(doc, overlay, ops, this.opts)
