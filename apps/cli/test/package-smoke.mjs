@@ -69,6 +69,15 @@ try {
         captureId, doc, page, manifestSha256: sha256(manifest),
         local: { pageSha256: sha256(native), images: [] }, incoming: { pageSha256: sha256(native), images: [] },
     })
+    const slowStdout = 'data:text/javascript,' + encodeURIComponent(`
+        const write = process.stdout.write.bind(process.stdout)
+        process.stdout.write = (...args) => {
+            setTimeout(() => write(...args), 30)
+            return false
+        }
+    `)
+    const delayedReport = run('node', ['--import', slowStdout, bin, 'verify-native-capture', archive], consumer)
+    assert.deepEqual(JSON.parse(delayedReport), verified, 'the CLI must finish writing before exiting')
     writeFileSync(join(archive, 'incoming.rm'), 'changed')
     assert.throws(() => run(bin, ['verify-native-capture', archive], consumer),
         error => error.status === 1 && !error.stdout && /Archive hash mismatch: incoming.rm/.test(error.stderr))

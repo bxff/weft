@@ -23,11 +23,20 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
+async function exitAfterOutput(code = process.exitCode ?? 0): Promise<never> {
+    // Node queues writes to pipes. Wait for the terminal report to drain
+    // before taking an early exit from a standalone command.
+    await Promise.all([process.stdout, process.stderr].map(stream =>
+        new Promise<void>(resolve => stream.write('', () => resolve())),
+    ))
+    process.exit(code)
+}
+
 const inputArgs = process.argv.slice(2)
 if (!inputArgs.length && process.stdin.isTTY && process.stdout.isTTY) {
     const { installerMenu } = await import('./installer-menu')
     const chosen = await installerMenu()
-    if (!chosen) process.exit()
+    if (!chosen) await exitAfterOutput()
     inputArgs.push(...chosen)
 }
 const [command, ...commandArgs] = inputArgs
@@ -49,7 +58,7 @@ if (command === 'verify-native-capture') {
         console.error(error instanceof Error ? error.message : 'Native capture verification failed')
         process.exitCode = 1
     }
-    process.exit()
+    await exitAfterOutput()
 }
 
 // Stock USB backup takes neither a relay nor SSH options.
@@ -64,7 +73,7 @@ if (command === 'backup') {
             console.log(backupUsage)
             console.log('  --output NEW_FOLDER  Save native .rmdoc archives and a manifest. A terminal asks before writing.')
             console.log('  --dry-run            List documents and reported sizes without saving files. Add --output to see available space.')
-            process.exit(0)
+            await exitAfterOutput(0)
         }
         const { backupLibrary } = await import('./backup')
         const result = await backupLibrary({
@@ -77,7 +86,7 @@ if (command === 'backup') {
         console.error(error instanceof Error ? error.message : 'USB backup failed')
         process.exitCode = 1
     }
-    process.exit()
+    await exitAfterOutput()
 }
 async function confirmBackup(): Promise<boolean> {
     const { createInterface } = await import('node:readline')
@@ -875,5 +884,5 @@ switch (command) {
         console.log('usage: weft <setup [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)
-        process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
+        await exitAfterOutput(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }

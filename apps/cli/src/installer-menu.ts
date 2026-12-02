@@ -111,7 +111,9 @@ async function readInput(prompt: string, hidden = false): Promise<string | null>
 
 export function setupCommand(source: string) {
     if (/[\r\n]/.test(source.trim())) return null
-    const [runner, pkg, command, ...args] = source.trim().split(/[ \t]+/)
+    const [runner, ...invocation] = source.trim().split(/[ \t]+/)
+    if (runner === 'bunx' && invocation[0] === '--bun') invocation.shift()
+    const [pkg, command, ...args] = invocation
     if (!['bunx', 'npx'].includes(runner ?? '') || pkg !== '@bxff/weft' || command !== 'setup') return null
     const fields = new Map<string, string>()
     let reinstall = true
