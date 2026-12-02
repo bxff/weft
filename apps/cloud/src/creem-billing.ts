@@ -14,6 +14,8 @@ export type CreemProvider = Provider;
 
 const checkoutStates = new Set(["pending", "processing", "completed", "expired"]);
 const subscriptionStates = new Set(["active", "scheduled_cancel", "trialing", "past_due", "unpaid", "paused", "canceled", "expired", "incomplete", "error"]);
+const paidInvoiceStates = new Set(["paid", "partialRefund", "partially_refunded"]);
+const acceptedInvoiceStates = new Set([...paidInvoiceStates, "refunded", "chargedBack", "chargeback"]);
 const prices = { month: 399, annual: 3999 } as const;
 const portalOrigins = new Set(["https://creem.io", "https://www.creem.io", "https://portal.creem.io"]);
 const checkoutOrigins = new Set(["https://checkout.creem.io", "https://test-checkout.creem.io", "https://www.creem.io", "https://creem.io"]);
@@ -77,6 +79,7 @@ export function creemLedger(db: Database) {
     closeCheckout(id: string) { db.run("DELETE FROM creem_checkouts WHERE id=?", [id]); },
     subscription: (id: string) => db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE id=?").get(id),
     forUser: (userId: string) => db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE user_id=? ORDER BY paid_until DESC, updated DESC").all(userId),
+    hasSubscription: (userId: string) => !!db.query("SELECT 1 FROM creem_subscriptions WHERE user_id=? LIMIT 1").get(userId),
     publish: (row: Subscription, checkoutId: string | undefined, canWrite: (id: string) => boolean) => withFullDurability(db, () => db.transaction(() => {
       if (!canWrite(row.user_id)) return;
       if (db.query("SELECT 1 FROM creem_subscriptions WHERE customer=? AND user_id<>?").get(row.customer, row.user_id)) {
@@ -159,13 +162,14 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
         const tx = object(await provider("transactions?transaction_id=" + encodeURIComponent(transactionId)));
         const from = time(tx.period_start);
         const through = time(tx.period_end);
+        const paymentState = typeof tx.status === "string" ? tx.status : "";
         if (tx.id !== transactionId || entityId(tx.subscription, "sub") !== id ||
             (tx.customer != null && entityId(tx.customer, "cust") !== customer) || !expectedMode(tx.mode) ||
             tx.type !== "invoice" || tx.currency !== "USD" || tx.amount !== prices[period] || !from || through <= from ||
-            !["paid", "partially_refunded", "refunded", "chargeback"].includes(String(tx.status))) {
+            !acceptedInvoiceStates.has(paymentState)) {
           throw new Error("Invalid Creem subscription payment state");
         }
-        if (["paid", "partially_refunded"].includes(String(tx.status)) && from <= Date.now()) {
+        if (paidInvoiceStates.has(paymentState) && from <= Date.now()) {
           paidUntil = Math.min(through, time(sub.current_period_end_date) || through);
         }
       }

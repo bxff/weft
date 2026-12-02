@@ -3434,7 +3434,7 @@ export class CloudStore {
     doc: string,
     bytes: Uint8Array,
     mime = "application/pdf",
-    limit = 0,
+    sourceQuota: () => number = () => 0,
   ): boolean {
     const etag = sha256hex(bytes);
     let staged: string | undefined;
@@ -3444,9 +3444,14 @@ export class CloudStore {
         // A source admitted through HTTP before an account closes cannot stage
         // a file after the fence commits. This is inside BEGIN IMMEDIATE.
         if (this.isAccountFenced(user)) throw new Error("Account is fenced");
+        const limit = sourceQuota();
         const old = this.sourceRow(user, doc);
         const needed = this.usageBytes(user, "sources") - (old?.size ?? 0) + bytes.length - limit;
-        const victims = limit > 0 && needed > 0 ? this.colderSources(user, doc, needed) : [];
+        const wouldExceed = limit > 0 && needed > 0;
+        // Retain a linked billing account's library even after its paid period
+        // ends. An open checkout alone leaves the Free source rotation in place.
+        if (wouldExceed && this.creem.hasSubscription(user)) return false;
+        const victims = wouldExceed ? this.colderSources(user, doc, needed) : [];
         if (!victims) return false;
 
         // Do not truncate the live source (including a pre-upgrade file).

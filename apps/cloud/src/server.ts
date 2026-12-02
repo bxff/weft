@@ -1998,14 +1998,8 @@ export function startCloud(
             const cap = atCapacity(user);
             if (cap) return cap;
           }
-          // Never let a downgrade automatically evict paid-library source
-          // files. Existing reads/deletes remain available if over the free cap.
-          if (store.creem.forUser(user).length && quotaFor(user, "sources") > 0 &&
-              store.usageBytes(user, "sources") > quotaFor(user, "sources")) {
-            return quotaError(user, "sources");
-          }
-          // Per-user source replacement and any colder evictions publish together.
-          if (!store.putFile(user, doc, body.bytes, mime, quotaFor(user, "sources"))) {
+          // Evaluate the entitlement and any source replacement in one transaction.
+          if (!store.putFile(user, doc, body.bytes, mime, () => quotaFor(user, "sources"))) {
             return quotaError(user, "sources");
           }
           return json({ ok: true });
