@@ -44,13 +44,19 @@ function browserFaceHarness() {
 }
 
 const staticPath = `${import.meta.dir}/../../../static`
-const localFetch = async (path: RequestInfo | URL) => {
-    const file = Bun.file(staticPath + path.toString())
+const localFetch = async (path: string) => {
+    const file = Bun.file(staticPath + path)
     return await file.exists() ? new Response(await file.arrayBuffer()) : new Response(null, { status: 404 })
 }
 
+function mockFontFetch(load: (path: string, options?: RequestInit) => Promise<Response> = localFetch) {
+    globalThis.fetch = Object.assign((path: RequestInfo | URL, options?: RequestInit) =>
+        typeof path === 'string' && path.startsWith('/fonts/') ? load(path, options) : originalFetch(path, options),
+    originalFetch)
+}
+
 test('every built-in family variant loads actual outline bytes and the expected CSS style', async () => {
-    globalThis.fetch = localFetch as typeof fetch
+    mockFontFetch()
     const { doc, faces, loads } = browserFaceHarness()
     const loader = new ProjectionFontLoader()
     for (const family of ['draw', 'sans', 'serif', 'mono'] as const satisfies readonly ProjectionFamily[]) {
@@ -84,8 +90,7 @@ test('failed SDK face never counts as ready; projection waits and retries both f
     const key = 'serif:bold-italic'
     const loader = new ProjectionFontLoader()
     let fetches = 0
-    globalThis.fetch = (async path => ++fetches === 1 ?
-        new Response(null, { status: 503 }) : localFetch(path)) as typeof fetch
+    mockFontFetch(async path => ++fetches === 1 ? new Response(null, { status: 503 }) : localFetch(path))
 
     const pending = loader.ensure(key, doc)
     expect(loader.ensure(key, doc)).toBe(pending)
@@ -98,9 +103,11 @@ test('failed SDK face never counts as ready; projection waits and retries both f
     expect(loads()).toBe(1)
 
     setReject(false)
+    const unrelated = Array.from({ length: 4 }, () => fetch('data:text/plain,other request'))
     expect(await loader.ensure(key, doc)).not.toBeNull()
     expect(await loader.ensure(key, doc)).toBe(loader.get(key)!)
     expect(fetches).toBe(3)
+    expect(await Promise.all(unrelated.map(async response => (await response).text()))).toEqual(Array(4).fill('other request'))
     expect(loads()).toBe(2)
     expect([...faces].at(-1)).toMatchObject({
         family: 'tldraw_serif', weight: 'bold', style: 'italic', status: 'loaded',
@@ -110,7 +117,7 @@ test('failed SDK face never counts as ready; projection waits and retries both f
 test('reuses a loaded browser WOFF2 face without registering another', async () => {
     const { doc, faces, loads } = browserFaceHarness()
     faces.add({ family: 'tldraw_mono', weight: '700', style: 'normal', status: 'loaded' })
-    globalThis.fetch = localFetch as typeof fetch
+    mockFontFetch()
     expect(await new ProjectionFontLoader().ensure('mono:bold', doc)).not.toBeNull()
     expect(loads()).toBe(0)
     expect(faces.size).toBe(1)
@@ -121,14 +128,14 @@ test('a timed out font request can be retried', async () => {
     const stalled = new AbortController()
     const deadline = spyOn(AbortSignal, 'timeout').mockReturnValueOnce(stalled.signal)
     let usedSignal: AbortSignal | null | undefined
-    globalThis.fetch = (async (_path, options) => {
+    mockFontFetch(async (_path, options) => {
         const signal = options?.signal
         usedSignal = signal
         if (!signal) return new Response(null, { status: 503 })
         return new Promise<Response>((_, reject) => {
             signal.addEventListener('abort', () => reject(signal.reason), { once: true })
         })
-    }) as typeof fetch
+    })
 
     try {
         const loader = new ProjectionFontLoader()
@@ -136,7 +143,7 @@ test('a timed out font request can be retried', async () => {
         expect(usedSignal).toBe(stalled.signal)
         stalled.abort()
         expect(await pending).toBeNull()
-        globalThis.fetch = localFetch as typeof fetch
+        mockFontFetch()
         expect(await loader.ensure('draw', doc)).not.toBeNull()
     } finally {
         deadline.mockRestore()
