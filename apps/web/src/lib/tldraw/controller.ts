@@ -262,7 +262,15 @@ export class StudioController {
                 scope !== libraryCacheScope() || (this.photoOwner !== null && this.photoOwner !== scope) ||
                 !this.canReadImagePage(documents)) return
             this.imageOwner = this.photoOwner = scope
-            void this.session?.reconcile()
+            const session = this.session ?? await this.sessionOpening
+            if (!session || !active() || scope !== this.currentImageScope()) return
+            // A pull that started before binding could report synced without
+            // recording authority for this account's photo journal.
+            if (this.interruptedImageRecovery === 'enabled' && !session.imagePlacementAuthority) {
+                await session.reconcile()
+            } else {
+                void session.reconcile()
+            }
         })().catch(() => {}).finally(() => { this.imageOwnerBinding = undefined })
         await this.imageOwnerBinding
     }
@@ -2970,7 +2978,8 @@ export class StudioController {
             const { x, y } = center
             const target = this.listLayers().find((layer) => layer.active)
             const insert = async () => {
-                if (this.imageOwner === null) await this.bindImageOwner()
+                if (this.imageOwnerBinding) await this.imageOwnerBinding
+                else if (this.imageOwner === null) await this.bindImageOwner()
                 const scope = this.currentImageScope()
                 const ownerIsCurrent = () => !!scope && scope === this.currentImageScope()
                 const checkTarget = () => {
