@@ -391,11 +391,11 @@ export function startCloud(
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256, x-weft-native-text-convergence",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-publication-status, x-op-batch-id, x-snapshot-publication-id, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-publication-status, x-op-batch-id, x-snapshot-publication-id, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -2212,6 +2212,12 @@ export function startCloud(
         if (req.method === "POST" || (!isBatch && req.method === "PUT")) {
           const publicationId = req.headers.get("x-snapshot-publication-id");
           const base = req.headers.get("x-snapshot-base-seq");
+          const textRequirement = req.headers.get("x-weft-native-text-convergence");
+          if (textRequirement !== null && (textRequirement !== "1" || !isBatch || req.method !== "POST")) {
+            return json({ error: "invalid native text publication requirement" }, 400);
+          }
+          const nativeTextRequired = textRequirement === "1";
+          const admitPublication = admitGuardedSaves && (!nativeTextRequired || nativeTextConvergence);
           let publication: SnapshotPublication | null = null;
           // A pause blocks new admission but leaves exact receipts readable.
           if (req.method === "POST") {
@@ -2227,8 +2233,8 @@ export function startCloud(
             ) {
               return json({ error: "invalid snapshot publication headers" }, 400);
             }
-            publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq,
-              mayPublish: admitGuardedSaves && authority === snapshotAuthority };
+            publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq, nativeTextRequired,
+              mayPublish: admitPublication && authority === snapshotAuthority };
           }
           if (isBatch && req.headers.get("content-type") !== SNAPSHOT_BATCH_CONTENT_TYPE) {
             return json({ error: "unsupported snapshot batch format" }, 415);
@@ -2258,7 +2264,7 @@ export function startCloud(
             "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
           } : {};
           if (result instanceof Response) return result;
-          if (publication && !admitGuardedSaves && result.kind !== "accepted") return guardedSaveUnavailable();
+          if (publication && !admitPublication && result.kind !== "accepted") return guardedSaveUnavailable();
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
@@ -2305,7 +2311,9 @@ export function startCloud(
           const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding",
             "x-weft-snapshot-authority": snapshotAuthority,
             ...(admitGuardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
-          if (!snap) return new Response(null, { status: 204, headers: privateHeaders });
+          const nativeTextHeaders = admitGuardedSaves && nativeTextConvergence
+            ? { "x-weft-native-text-convergence": "1" } : {};
+          if (!snap) return new Response(null, { status: 204, headers: { ...privateHeaders, ...nativeTextHeaders } });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes
           // of snapshot the client already held on EVERY tick/echo (a real
@@ -2319,12 +2327,12 @@ export function startCloud(
           };
           const ifSeqGt = Number(req.headers.get("x-if-snapshot-seq-gt"));
           if (Number.isFinite(ifSeqGt) && snap.seq <= ifSeqGt) {
-            return new Response(null, { status: 304, headers });
+            return new Response(null, { status: 304, headers: { ...headers, ...nativeTextHeaders } });
           }
           const [encoding] = acceptedEncodings(req, ["br", "gzip", "identity"], ["br", "gzip"]);
           if (!encoding) return new Response(null, { status: 406, headers });
           const bytes = snap.readBytes();
-          const responseHeaders = { "content-type": "application/octet-stream", ...headers };
+          const responseHeaders = { "content-type": "application/octet-stream", ...headers, ...nativeTextHeaders };
           if (encoding === "identity") return new Response(bytes as unknown as BodyInit, { headers: responseHeaders });
           // Compress off the event loop; avoid buffering a second full snapshot.
           // Keep the faster Brotli setting for larger snapshots to bound compression work.

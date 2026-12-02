@@ -1,5 +1,9 @@
 import { expect, test, type Page } from '@playwright/test'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { RmDocument, createRootText, insertText, writeBlocks } from '../packages/rm-format/src'
+import { encodeSnapshot } from '../packages/sync-engine/src/snapshot'
 import { startTestRelay } from './test-relay'
 
 test.skip(process.env.PUBLIC_CLERK_SCOPED_NOTEBOOKS !== '1' || process.env.PUBLIC_GUARDED_SAVES === '1',
@@ -141,9 +145,13 @@ test('an ordinary Clerk notebook keeps its journal and requests in the selected 
     }
 })
 
-test('a verified scoped layer save reuses its exact receipt after a lost response', async ({ page, context }) => {
+for (const mode of ['layer', 'typed'] as const) test(`a verified scoped ${mode} save reuses its exact receipt after a lost response`, async ({ page, context }) => {
     test.skip(process.env.PUBLIC_SCOPED_EXACT_SAVES !== '1', 'Requires the scoped exact-save build')
-    const relay = await startTestRelay({ WEFT_ENABLE_GUARDED_SAVES: '1', WEFT_GUARDED_SAVES_ACCOUNT: original })
+    const temp = mode === 'typed' ? await mkdtemp(join(tmpdir(), 'weft-typed-receipt-')) : undefined
+    const db = temp ? join(temp, 'relay.db') : undefined
+    const relayEnv = { WEFT_ENABLE_GUARDED_SAVES: '1', WEFT_GUARDED_SAVES_ACCOUNT: original,
+        WEFT_EXPERIMENTAL_NATIVE_TEXT_CONVERGENCE: mode === 'typed' ? '1' : '0' }
+    let relay: Awaited<ReturnType<typeof startTestRelay>> | undefined
     const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
     const path = `/app/${doc}/${sheet}`
     const endpoint = `/api/documents/${doc}/pages/${sheet}`
@@ -151,11 +159,24 @@ test('a verified scoped layer save reuses its exact receipt after a lost respons
     const legacy = JSON.stringify([{ type: 'create-layer', label: 'Old unassigned layer' }])
     const reads: string[] = []
     const writes: string[] = []
-    const attempts: Array<{ id: string | undefined, authority: string | undefined, body: string | undefined }> = []
+    const attempts: Array<{ id: string | undefined, authority: string | undefined,
+        strictText: string | undefined, body: string | undefined }> = []
     let committed = false
     let firstSnapshot: number | undefined
     let replay: number | undefined
     try {
+        relay = await startTestRelay(relayEnv, { db })
+        if (mode === 'typed') {
+            const author = crypto.randomUUID()
+            const rm = RmDocument.empty(author)
+            createRootText(rm, {})
+            insertText(rm, null, 'Original typed text', { authorUuid: author })
+            const snapshot = await page.request.put(relay.origin + endpoint + '/snapshot', {
+                headers: { authorization: 'Bearer dev:' + original },
+                data: Buffer.from(encodeSnapshot(rm.serialize(), { shapes: [] })),
+            })
+            expect(snapshot.ok()).toBe(true)
+        }
         await context.route(relay.origin + '/api/**', async route => {
             const request = route.request()
             const headers = request.headers()
@@ -175,6 +196,7 @@ test('a verified scoped layer save reuses its exact receipt after a lost respons
             attempts.push({
                 id: headers['x-snapshot-publication-id'],
                 authority: headers['x-weft-save-epoch'],
+                strictText: headers['x-weft-native-text-convergence'],
                 body: request.postDataBuffer()?.toString('base64'),
             })
             if (committed && new URL(request.frame().url()).search !== '?reopen') return route.abort()
@@ -195,25 +217,126 @@ test('a verified scoped layer save reuses its exact receipt after a lost respons
         await page.waitForFunction(() => (window as any).notebookTokenRequested)
         await page.evaluate(() => (window as any).releaseNotebookToken())
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
-        await page.waitForFunction(() => (window as any).__weftController?.session.canStageExactLayer)
+        await page.waitForFunction((mode) => {
+            const session = (window as any).__weftController?.session
+            return mode === 'typed' ? !!session?.exactTypedSaveBasis : session?.canStageExactLayer === true
+        }, mode)
         expect(reads).toEqual(['/snapshot', '/ops'])
 
-        await page.evaluate(() => (window as any).__weftController.createLayer('Exact layer'))
+        if (mode === 'typed') {
+            await expect(nativeText(page)).toContainText('Original typed text')
+            await page.evaluate(() => (window as any).__weftController.commitDeviceText({
+                type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Original typed text plus' }] }],
+            }))
+        } else {
+            await page.evaluate(() => (window as any).__weftController.createLayer('Exact layer'))
+        }
         await expect.poll(() => committed).toBe(true)
         expect(firstSnapshot).toBeGreaterThan(0)
         expect(attempts[0]?.id).toBeTruthy()
         expect(attempts[0]?.authority).toBeTruthy()
         expect(attempts[0]?.body).toBeTruthy()
+        expect(attempts[0]?.strictText).toBe(mode === 'typed' ? '1' : undefined)
 
+        if (mode === 'typed') {
+            const port = relay.port
+            await relay.stopAndWait()
+            relay = await startTestRelay({ ...relayEnv, WEFT_ENABLE_GUARDED_SAVES: '0' }, { db, port })
+        }
         await page.goto(path + '?reopen')
         await expect.poll(() => replay).toBe(firstSnapshot)
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
         expect(attempts.length).toBeGreaterThanOrEqual(2)
         expect(attempts).toEqual(Array(attempts.length).fill(attempts[0]))
         expect(writes).toEqual(Array(attempts.length).fill('POST /snapshot-batch'))
-        expect(await page.evaluate(() => (window as any).__weftController.listLayers()
-            .filter((layer: { label: string }) => layer.label === 'Exact layer').length)).toBe(1)
+        if (mode === 'typed') {
+            await expect(nativeText(page)).toHaveText('Original typed text plus')
+        } else {
+            expect(await page.evaluate(() => (window as any).__weftController.listLayers()
+                .filter((layer: { label: string }) => layer.label === 'Exact layer').length)).toBe(1)
+        }
         expect(await legacyDraft(page, legacyKey)).toBe(legacy)
+    } finally {
+        await relay?.stopAndWait()
+        if (temp) await rm(temp, { recursive: true, force: true })
+    }
+})
+
+test('a rendered native draft keeps its original author identity after exact admission disappears', async ({ page, context }) => {
+    test.skip(process.env.PUBLIC_SCOPED_EXACT_SAVES !== '1', 'Requires the scoped exact-save build')
+    const relayEnv = { WEFT_ENABLE_GUARDED_SAVES: '1', WEFT_GUARDED_SAVES_ACCOUNT: original,
+        WEFT_EXPERIMENTAL_NATIVE_TEXT_CONVERGENCE: '1' }
+    let relay = await startTestRelay(relayEnv)
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const path = `/app/${doc}/${sheet}`
+    const endpoint = `${relay.origin}/api/documents/${doc}/pages/${sheet}`
+    const originalAuthor = crypto.randomUUID(), replacementAuthor = crypto.randomUUID()
+    const text = 'Original text'
+    const draft = ' text'
+    const native = (author: string) => {
+        const rm = RmDocument.empty(author)
+        createRootText(rm, {})
+        insertText(rm, null, text, { authorUuid: author })
+        return rm
+    }
+    const before = native(originalAuthor), after = native(replacementAuthor)
+    const rootBytes = writeBlocks([before.rootTextBlock!])
+    expect(writeBlocks([after.rootTextBlock!])).toEqual(rootBytes)
+    const seed = async (rm: RmDocument) => {
+        const response = await page.request.put(endpoint + '/snapshot', {
+            headers: { authorization: 'Bearer dev:' + original },
+            data: Buffer.from(encodeSnapshot(rm.serialize(), { shapes: [] })),
+        })
+        expect(response.ok()).toBe(true)
+    }
+    const writes: string[] = []
+    try {
+        await seed(before)
+        await context.route(relay.origin + '/api/**', route => {
+            const request = route.request()
+            const headers = request.headers()
+            if (!headers.authorization?.startsWith('Bearer fixture.')) return route.continue()
+            const { sub } = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64url').toString())
+            if (new URL(request.url()).pathname === '/api/ws-ticket') return route.abort()
+            if (request.url().startsWith(endpoint + '/') && request.method() !== 'GET') {
+                writes.push(request.method() + ' ' + request.url().slice(endpoint.length))
+            }
+            return route.continue({ headers: { ...headers, authorization: 'Bearer dev:' + sub } })
+        })
+        await mockClerk(page, relay.origin, original)
+        await page.goto(path)
+        await page.waitForFunction(() => (window as any).notebookTokenRequested)
+        await page.evaluate(() => (window as any).releaseNotebookToken())
+        await page.waitForFunction(() => !!(window as any).__weftController?.session?.exactTypedSaveBasis)
+        await expect(nativeText(page)).toHaveText(text)
+        const projectedBasis = await page.evaluate(() => (window as any).__weftController.projectedDeviceText.typedBasis)
+        expect(projectedBasis).toBeTruthy()
+        await page.evaluate(() => (window as any).__weftEditor.setEditingShape('shape:device-text'))
+        await expect(nativeText(page).locator('.ProseMirror')).toBeVisible()
+
+        const port = relay.port
+        await relay.stopAndWait()
+        relay = await startTestRelay({ ...relayEnv, WEFT_ENABLE_GUARDED_SAVES: '0' }, { port })
+        await seed(after)
+        await page.evaluate(() => (window as any).__weftController.session.reconcile())
+        expect(await page.evaluate(() => {
+            const controller = (window as any).__weftController
+            return { basis: controller.projectedDeviceText.typedBasis,
+                currentBasis: controller.nativeTextSignature(), qualified: !!controller.session.exactTypedSaveBasis,
+                authors: [...controller.session.document.authorTable().values()] }
+        })).toMatchObject({ basis: projectedBasis, currentBasis: expect.not.stringMatching(projectedBasis),
+            qualified: false, authors: expect.arrayContaining([replacementAuthor]) })
+
+        await page.evaluate(text => (window as any).__weftController.commitDeviceText({
+            type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }],
+        }), draft)
+        const conflict = page.getByTestId('device-text-conflict')
+        await expect(conflict.getByRole('textbox')).toHaveValue(draft, { timeout: 5000 })
+        expect(writes).toEqual([])
+        await page.goto(path + '?reopen')
+        await expect(conflict.getByRole('textbox')).toHaveValue(draft)
+        await expect(nativeText(page)).toHaveText(text)
+        expect(writes).toEqual([])
     } finally {
         await relay.stopAndWait()
     }
