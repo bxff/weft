@@ -162,6 +162,8 @@ function wasNumbered(item: Node): boolean {
     return style === 10 || style === 11
 }
 
+const nativeNavigationKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
+
 const DeviceInput = Extension.create({
     name: 'weftDeviceInput',
     priority: 1200,
@@ -176,7 +178,23 @@ const DeviceInput = Extension.create({
         if (!isDeviceColumn(this.editor)) return []
         return [
             new Plugin({
-                props: { clipboardParser: new TabletClipboardParser(this.editor.schema) },
+                props: {
+                    clipboardParser: new TabletClipboardParser(this.editor.schema),
+                    handleKeyDown(view, event) {
+                        if (
+                            event.isTrusted &&
+                            !event.isComposing &&
+                            !view.composing &&
+                            nativeNavigationKeys.has(event.key)
+                        ) {
+                            // ProseMirror's private focus timestamp guards against the browser
+                            // snapping to document start. Yield to actual keyboard navigation.
+                            const input = (view as typeof view & { input?: { lastFocus?: number } }).input
+                            if (typeof input?.lastFocus === 'number') input.lastFocus = 0
+                        }
+                        return false
+                    },
+                },
                 appendTransaction(transactions, previous, state) {
                     if (!transactions.some((transaction) => transaction.docChanged)) return null
                     const start = previous.doc.content.findDiffStart(state.doc.content)
