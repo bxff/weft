@@ -85,7 +85,7 @@ test('the published setup command can be copied before acknowledging the backup'
     await expect(copy).toBeDisabled()
     await expect(command).toContainText('<TOKEN>')
     await page.getByRole('button', { name: 'Generate setup command' }).click()
-    await expect(command).toContainText('bunx @bxff/weft setup --host root@10.11.99.1')
+    await expect(command).toContainText('bunx --bun @bxff/weft setup --host root@10.11.99.1')
     await expect(command).toContainText('chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
     await page.getByText('Advanced options and SSH help').click()
     await page.getByRole('checkbox', { name: /Survive firmware updates/ }).uncheck()

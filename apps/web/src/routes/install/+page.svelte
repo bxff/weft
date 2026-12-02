@@ -78,7 +78,7 @@
     }
 
     const command = $derived(
-        `bunx @bxff/weft setup --host root@${host} --cloud ${server || '<your-server>'}` +
+        `bunx --bun @bxff/weft setup --host root@${host} --cloud ${server || '<your-server>'}` +
             ` --token ${token ?? '<TOKEN>'} --store-timeout ${storeTimeout}` +
             (autoUpdate ? '' : ' --no-auto-reinstall'),
     )
@@ -322,7 +322,7 @@
             <p class="my-4 text-gray-7">
                 If you kept the firmware update option on, Weft tries to reinstall after a
                 reMarkable software update. If the app shows "tablet unreachable", run
-                <code class="wf-icode">bunx @bxff/weft doctor</code>.
+                <code class="wf-icode">bunx --bun @bxff/weft doctor</code>.
             </p>
         </section>
     </main>
