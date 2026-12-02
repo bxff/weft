@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_INTENTS: usize = 512;
 const MAX_RECORD_BYTES: usize = 4096;
+const MAX_UPLOAD_ATTEMPTS: usize = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct AssetHead {
@@ -22,17 +23,54 @@ pub(super) struct AssetHead {
 
 impl AssetHead {
     pub(super) fn valid(&self) -> bool {
-        self.token.len() == 36 && self.token.bytes().enumerate().all(|(i, byte)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-            }
-        })
+        valid_asset_token(&self.token)
     }
 
     pub(super) fn follows(&self, previous: &Self) -> bool {
         self == previous || (self.generation > previous.generation && self.token != previous.token)
+    }
+}
+
+fn valid_asset_token(token: &str) -> bool {
+    token.len() == 36 && token.bytes().enumerate().all(|(i, byte)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            byte == b'-'
+        } else {
+            byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+        }
+    })
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct AssetLineageBasis {
+    pub(super) predecessor: Option<String>,
+    pub(super) fingerprint: Option<String>,
+}
+
+impl AssetLineageBasis {
+    fn valid(&self) -> bool {
+        match (&self.predecessor, &self.fingerprint) {
+            (Some(token), None) => valid_asset_token(token),
+            (None, Some(fingerprint)) => is_digest(fingerprint),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct AssetUploadAttempts {
+    pub(super) basis: AssetLineageBasis,
+    earlier: Vec<String>,
+}
+
+impl AssetUploadAttempts {
+    fn valid(&self) -> bool {
+        self.basis.valid() && self.earlier.len() < MAX_UPLOAD_ATTEMPTS
+            && self.earlier.iter().all(|sha| is_digest(sha))
+    }
+
+    pub(super) fn includes(&self, latest: &str, sha: &str) -> bool {
+        latest == sha || self.earlier.iter().any(|earlier| earlier == sha)
     }
 }
 
@@ -52,6 +90,8 @@ struct Record {
     asset_head: Option<AssetHead>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     asset_upload: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload_attempt: Option<AssetUploadAttempts>,
 }
 
 impl Record {
@@ -61,6 +101,9 @@ impl Record {
             && (!self.reload || matches!(kind, InstallKind::Asset))
             && self.asset_head.as_ref().is_none_or(|head| matches!(kind, InstallKind::Asset) && head.valid())
             && (!self.asset_upload || (!self.reload && self.asset_head.is_some()))
+            && self.upload_attempt.as_ref().is_none_or(|attempts| {
+                matches!(kind, InstallKind::Asset) && !self.reload && !self.asset_upload && attempts.valid()
+            })
             && is_digest(&self.after)
             && self.before.as_deref().is_none_or(is_digest)
             && self.base.as_deref().is_none_or(is_digest)
@@ -232,6 +275,16 @@ impl Intents {
             let record = &pending.record;
             let known = digests.get(key).map(String::as_str);
             let saved_after = known == Some(&record.after);
+            if record.upload_attempt.is_some() {
+                if !record.covers(known) {
+                    pending.settled = true;
+                } else if let Some(previous) = &record.before {
+                    // A second attempt may replace an already persisted ACK
+                    // before the ordinary digest index catches up to it.
+                    digests.insert(key.clone(), previous.clone());
+                }
+                continue;
+            }
             if record.asset_upload {
                 // A successful upload establishes the relay base even when
                 // the editor wrote another local version during its reply.
@@ -273,8 +326,20 @@ impl Intents {
         self.pending.get(key).is_some_and(|pending| {
             let record = &pending.record;
             let already_known = matches!(self.kind, InstallKind::Page) && known == Some(&record.after);
-            !pending.settled && (already_known || record.covers(known)) && record.matches(digest)
+            !pending.settled && record.upload_attempt.is_none()
+                && (already_known || record.covers(known)) && record.matches(digest)
         })
+    }
+
+    pub(super) fn pending_upload(&self, key: &str) -> Option<(&str, &AssetUploadAttempts)> {
+        let pending = self.pending.get(key).filter(|pending| !pending.settled)?;
+        Some((&pending.record.after, pending.record.upload_attempt.as_ref()?))
+    }
+
+    pub(super) fn pending_upload_pages(&self) -> HashSet<String> {
+        self.pending.iter().filter(|(_, entry)| !entry.settled && entry.record.upload_attempt.is_some())
+            .filter_map(|(key, _)| key.rsplit_once('/').map(|(page, _)| page.to_owned()))
+            .collect()
     }
 
     pub(super) fn has_slot(&self, key: &str) -> bool {
@@ -401,7 +466,7 @@ impl Intents {
         after: &str,
         ordinary_page: bool,
     ) -> io::Result<()> {
-        self.record_install(key, base, before, after, ordinary_page, false, None, false)
+        self.record_install(key, base, before, after, ordinary_page, false, None, false, None)
     }
 
     pub(super) fn record_asset(
@@ -420,13 +485,46 @@ impl Intents {
             // installed generation on disk with its editor reload outstanding.
             return Err(io::Error::other("previous asset reload is still pending"));
         }
-        self.record_install(key, base, before, after, false, reload, head, false)
+        self.record_install(key, base, before, after, false, reload, head, false, None)
     }
 
     pub(super) fn record_asset_upload(
         &mut self, key: &str, base: Option<&str>, sha256: &str, head: &AssetHead,
     ) -> io::Result<()> {
-        self.record_install(key, base, Some(sha256), sha256, false, false, Some(head), true)
+        self.record_install(key, base, Some(sha256), sha256, false, false, Some(head), true, None)
+    }
+
+    pub(super) fn record_upload_attempt(
+        &mut self, key: &str, confirmed: Option<&str>, submitted: &str, basis: &AssetLineageBasis,
+    ) -> io::Result<bool> {
+        let (attempts, newly_submitted) = if let Some((latest, pending)) = self.pending_upload(key) {
+            if submitted == latest {
+                return Ok(false);
+            }
+            let newly_submitted = !pending.includes(latest, submitted);
+            let mut attempts = pending.clone();
+            attempts.earlier.retain(|sha| sha != submitted);
+            attempts.earlier.push(latest.to_owned());
+            (attempts, newly_submitted)
+        } else {
+            (AssetUploadAttempts { basis: basis.clone(), earlier: Vec::new() }, true)
+        };
+        if !attempts.valid() {
+            return Err(io::Error::other("too many unconfirmed asset uploads"));
+        }
+        self.record_install(key, confirmed, confirmed, submitted, false, false, None, false, Some(attempts))?;
+        Ok(newly_submitted)
+    }
+
+    pub(super) fn remove_rejected_upload(&mut self, key: &str, confirmed: Option<&str>) -> io::Result<()> {
+        let Some((_, attempts)) = self.pending_upload(key) else { return Ok(()) };
+        let mut attempts = attempts.clone();
+        if let Some(earlier) = attempts.earlier.pop() {
+            self.record_install(key, confirmed, confirmed, &earlier, false, false, None, false, Some(attempts))
+        } else {
+            self.settle(key);
+            Ok(())
+        }
     }
 
     fn record_install(
@@ -439,6 +537,7 @@ impl Intents {
         reload: bool,
         head: Option<&AssetHead>,
         asset_upload: bool,
+        upload_attempt: Option<AssetUploadAttempts>,
     ) -> io::Result<()> {
         let previous = self.pending.get(key);
         if previous.is_none() && self.pending.len() >= MAX_INTENTS {
@@ -458,6 +557,7 @@ impl Intents {
             reload,
             asset_head: head.cloned().or_else(|| previous.and_then(|pending| pending.record.asset_head.clone())),
             asset_upload,
+            upload_attempt,
         };
         let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
         if !record.valid(self.kind) || bytes.len() > MAX_RECORD_BYTES {
@@ -535,6 +635,60 @@ mod tests {
 
     fn asset_store(dir: &Path) -> Store {
         Store::new(dir.join("xochitl"))
+    }
+
+    #[test]
+    fn definite_asset_refusals_leave_room_without_erasing_an_earlier_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("cloud-state.json");
+        let mut intents = Intents::open(&state, "relay-pairing").unwrap();
+        let previous = store::sha256_hex(b"confirmed");
+        let ambiguous = store::sha256_hex(b"may have committed");
+        let basis = AssetLineageBasis {
+            predecessor: Some("10000000-0000-4000-a000-000000000002".into()),
+            fingerprint: None,
+        };
+        assert!(intents.record_upload_attempt(KEY, Some(&previous), &ambiguous, &basis).unwrap());
+        assert!(!intents.record_upload_attempt(KEY, Some(&previous), &ambiguous, &basis).unwrap());
+        for i in 0..MAX_UPLOAD_ATTEMPTS + 1 {
+            let rejected = store::sha256_hex(&i.to_le_bytes());
+            assert!(intents.record_upload_attempt(KEY, Some(&previous), &rejected, &basis).unwrap());
+            intents.remove_rejected_upload(KEY, Some(&previous)).unwrap();
+        }
+        assert!(intents.pending_upload(KEY).is_some_and(|(sha, _)| sha == ambiguous));
+    }
+
+    #[test]
+    fn an_unacknowledged_asset_attempt_keeps_the_last_confirmed_digest_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("cloud-state.json");
+        let store = asset_store(dir.path());
+        let old = store::sha256_hex(b"old photo");
+        let accepted = store::sha256_hex(b"accepted photo");
+        let attempted = store::sha256_hex(b"attempted photo");
+        let head = AssetHead { generation: 4, token: "10000000-0000-4000-a000-000000000002".into() };
+        let basis = AssetLineageBasis { predecessor: Some(head.token.clone()), fingerprint: None };
+        let mut intents = Intents::open(&state, "relay-pairing").unwrap();
+        intents.record_asset_upload(KEY, Some(&old), &accepted, &head).unwrap();
+        intents.settle(KEY);
+        intents.record_upload_attempt(KEY, Some(&accepted), &attempted, &basis).unwrap();
+        // The next local save can reuse the bytes from before the accepted write.
+        intents.record_upload_attempt(KEY, Some(&accepted), &old, &basis).unwrap();
+        drop(intents);
+
+        let mut reopened = Intents::open(&state, "relay-pairing").unwrap();
+        let mut digests = HashMap::from([(KEY.to_owned(), old.clone())]);
+        let mut heads = HashMap::new();
+        reopened.recover_asset_heads(&mut heads).unwrap();
+        reopened.recover(&store, &mut digests);
+
+        assert_eq!(heads["document/page"], head);
+        assert_eq!(digests[KEY], accepted);
+        assert!(reopened.pending_upload(KEY).is_some_and(|(sha, saved)|
+            sha == old && saved.basis == basis && saved.includes(sha, &attempted)
+        ));
+        assert!(!reopened.proves(KEY, &attempted, Some(&accepted)));
+        assert!(!reopened.needs_retirement());
     }
 
     #[test]
@@ -757,6 +911,7 @@ mod tests {
                         reload: false,
                         asset_head: None,
                         asset_upload: false,
+                        upload_attempt: None,
                     },
                     settled: false,
                 },
