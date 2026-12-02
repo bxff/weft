@@ -32,6 +32,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
 import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
+import { stagedAnchoredInkCheckpoint } from "./native-anchored-ink";
 import {
   reconstructRm,
   reconstructInkState,
@@ -1926,7 +1927,7 @@ export class CloudStore {
       if (!prior && proof.authority && proof.authority.expected !== proof.authority.current) {
         throw new NativeBranchConflict("native-authority-changed");
       }
-      const current = this.reconstructDevicePage(user, doc, page);
+      const current = this.reconstructDevicePage(user, doc, page, true);
       if (prior) {
         return {
           kind: "accepted", revision: opMarker(prior.op_seq, prior.snapshot_seq),
@@ -1949,12 +1950,24 @@ export class CloudStore {
         throw new NativeBranchConflict("unsupported-native-branch");
       }
       const staged = stagedInkAdditions(base, bytes, head);
-      if (!staged) {
+      const checkpoint = staged ? null : stagedAnchoredInkCheckpoint(base, bytes, current.bytes, current.unmatchedErases);
+      if (!staged && !checkpoint) {
         throw new NativeBranchConflict("unsupported-native-branch");
       }
-      const { operations, newInk } = staged;
       const usage = this.usageBytes(user, "created");
-      if (operations.length) {
+      const changed = checkpoint !== null || (staged?.operations.length ?? 0) > 0;
+      if (checkpoint) {
+        // The ink op log cannot represent nested groups or the captured line
+        // timestamps. Pin the lossless checkpoint to the same tail as its overlay.
+        const opSeq = this.latestOpSeq(user, doc, page);
+        const overlay = this.overlayAtHead(user, doc, page, true);
+        this.putSnapshot(user, doc, page, encodeSnapshot(checkpoint, overlay), false, opSeq, {
+          unmatchedErases: current.unmatchedErases,
+          textLineage: this.checkpointTextLineage(user, doc, page, current.revision),
+        });
+        this.pruneSupersededSnapshots(user, doc, page);
+      } else if (staged?.operations.length) {
+        const { operations, newInk } = staged;
         const stagedCount = this.stagedPageFiles!.length;
         this.appendOps(user, doc, page, operations.map(encodeOp), DEVICE_BRIDGE_AUTHOR);
         if (!preservesStagedInk(head, this.reconstructDevicePage(user, doc, page).bytes, operations, newInk)) {
@@ -1963,8 +1976,8 @@ export class CloudStore {
         if (this.stagedPageFiles!.length > stagedCount) {
           this.pruneSupersededSnapshots(user, doc, page);
         }
-        this.recordOpChange(user, doc, page, originClient);
       }
+      if (changed) this.recordOpChange(user, doc, page, originClient);
       const opSeq = this.latestOpSeq(user, doc, page);
       const snapshotSeq = this.latestSnapshotSeq(user, doc, page);
       const merged = Buffer.compare(current.bytes, base) !== 0;
@@ -1976,7 +1989,7 @@ export class CloudStore {
       checkStorage(usage, this.usageBytes(user, "created"));
       return {
         kind: "accepted", revision: opMarker(opSeq, snapshotSeq),
-        changed: operations.length > 0, merged, branchSha256,
+        changed, merged, branchSha256,
       };
     });
   }
@@ -4367,15 +4380,20 @@ export class CloudStore {
    *  needs the snapshot's overlay + the object ops after it, and stateAt's
    *  reconstructRm over the same range was pure throwaway work on every
    *  overlay read of a heavy page. */
-  overlayAtHead(user: string, doc: string, page: string): OverlayDocument {
+  overlayAtHead(user: string, doc: string, page: string, requireSupportedFold = false): OverlayDocument {
     const snap = this.latestSnapshot(user, doc, page, true);
     const base = snap ? decodeSnapshot(snap.bytes) : null;
     const overlay: OverlayDocument = base?.overlay
       ? (JSON.parse(JSON.stringify(base.overlay)) as OverlayDocument)
       : { shapes: [] };
-    const ops = this.opsInRange(
+    const tail = this.opRowsInRange(
       user, doc, page, snap?.opSeq ?? 0, this.latestOpSeq(user, doc, page),
     );
+    if (requireSupportedFold && ((base && (!Array.isArray(base.overlay?.shapes) || !canFoldOverlay(base.overlay))) ||
+      !tail.every(row => canFoldOperation(readStoredOp(row))))) {
+      throw new NativeBranchConflict("unsupported-native-branch");
+    }
+    const ops = tail.map(row => decodeOp(readStoredOp(row)));
     foldOverlayOps(overlay, ops);
     return overlay;
   }
