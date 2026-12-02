@@ -162,6 +162,8 @@ function wasNumbered(item: Node): boolean {
     return style === 10 || style === 11
 }
 
+const nativeNavigationKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
+
 const DeviceInput = Extension.create({
     name: 'weftDeviceInput',
     priority: 1200,
@@ -176,7 +178,23 @@ const DeviceInput = Extension.create({
         if (!isDeviceColumn(this.editor)) return []
         return [
             new Plugin({
-                props: { clipboardParser: new TabletClipboardParser(this.editor.schema) },
+                props: {
+                    clipboardParser: new TabletClipboardParser(this.editor.schema),
+                    handleKeyDown(view, event) {
+                        if (
+                            event.isTrusted &&
+                            !event.isComposing &&
+                            !view.composing &&
+                            nativeNavigationKeys.has(event.key)
+                        ) {
+                            // ProseMirror's private focus timestamp guards against the browser
+                            // snapping to document start. Yield to actual keyboard navigation.
+                            const input = (view as typeof view & { input?: { lastFocus?: number } }).input
+                            if (typeof input?.lastFocus === 'number') input.lastFocus = 0
+                        }
+                        return false
+                    },
+                },
                 appendTransaction(transactions, previous, state) {
                     if (!transactions.some((transaction) => transaction.docChanged)) return null
                     const start = previous.doc.content.findDiffStart(state.doc.content)
@@ -284,11 +302,18 @@ export const richTextConfig = {
     extensions: [...stockExtensions, DeviceStyleAttr, DeviceInput, PreserveLabelCaret],
     onBeforeCreate({ editor }: { editor: TextEditor }) {
         if (isDeviceColumn(editor)) {
-            editor.setOptions({ enableInputRules: deviceRules, enablePasteRules: deviceRules })
-            // Native toolbar entry has no click position or select-all event.
-            // Preserve changes made before the SDK's delayed focus('end') retry.
+            const initializeText = editor.options.onCreate
+            editor.setOptions({ autofocus: 'end', enableInputRules: deviceRules, enablePasteRules: deviceRules })
             queueMicrotask(() => {
-                if (!editor.isDestroyed) entryFocusState.set(editor, editor.state)
+                if (editor.isDestroyed) return
+                // Start at the toolbar's default caret. Apply any SDK entry hint
+                // before typing and prevent TipTap from refocusing on a later frame.
+                editor.setOptions({ autofocus: false })
+                editor.off('create', initializeText)
+                if (editor.view.dom.isConnected) editor.view.focus()
+                initializeText({ editor })
+                // The SDK still retries focus after entry. Keep any intervening edits or moves.
+                entryFocusState.set(editor, editor.state)
             })
             return
         }
@@ -340,15 +365,16 @@ export const richTextConfig = {
             focusText()
             if (editor.view.hasFocus()) entryFocusState.set(editor, editor.state)
 
-            // Chromium can blur the newly mounted text view when it completes
-            // the entry click on the old canvas target. An actual focus move
-            // provides a destination and must be left alone.
+            // Completing the entry click can move focus back to the canvas
+            // container or the page body before the first frame.
             const view = editor.view.dom
+            const doc = view.ownerDocument
+            const canvas = view.closest('.tl-container')
             const restoreEntryFocus = (event: FocusEvent) => {
-                if (event.relatedTarget === null) {
+                if (event.relatedTarget === null || event.relatedTarget === canvas) {
                     queueMicrotask(() => {
-                        const active = document.activeElement
-                        if (document.hasFocus() && active === document.body) focusText()
+                        const active = doc.activeElement
+                        if (doc.hasFocus() && (active === doc.body || (canvas && active === canvas))) focusText()
                     })
                 }
             }

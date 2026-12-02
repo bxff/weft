@@ -192,11 +192,13 @@ test('an unrelated peer update cannot overwrite a pending opacity edit', async (
     }
 })
 
-for (const scenario of ['opacity', 'geometry', 'snapshot'] as const) {
+for (const scenario of ['opacity', 'geometry', 'legacy snapshot', 'recoverable snapshot'] as const) {
     test(`deferred peer opacity repaints after a local ${scenario} conflict`, async ({ page, browser, baseURL }) => {
         const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
         const url = `/app/${doc}/${sheet}`
         const api = `/api/documents/${doc}/pages/${sheet}`
+        const snapshotWrite = scenario === 'legacy snapshot' ? { method: 'PUT', route: '/snapshot' }
+            : scenario === 'recoverable snapshot' ? { method: 'POST', route: '/snapshot-batch' } : null
         await signIn(page)
         await page.goto(url)
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
@@ -208,6 +210,16 @@ for (const scenario of ['opacity', 'geometry', 'snapshot'] as const) {
         try {
             const peer = await context.newPage()
             await signIn(peer)
+            if (scenario === 'legacy snapshot') {
+                // Exercise a writer that has not negotiated exact snapshot receipts.
+                await peer.route(url => url.pathname === api + '/snapshot', async route => {
+                    if (route.request().method() !== 'GET') return route.continue()
+                    const response = await route.fetch()
+                    const headers = response.headers()
+                    delete headers['x-weft-recoverable-snapshot']
+                    await route.fulfill({ response, headers })
+                })
+            }
             await peer.goto(url)
             await expect.poll(async () => (await opacities(peer))[0]).toBe(0.25)
             const editOpacity = scenario === 'opacity'
@@ -223,22 +235,25 @@ for (const scenario of ['opacity', 'geometry', 'snapshot'] as const) {
                 clearTimeout(controller.debounce)
                 if (!controller.pendingShapeIds.has(id)) throw new Error('expected an unflushed edit')
             }, { id: arrow, editOpacity })
-            if (scenario === 'snapshot') await page.route('**/api/**', route => route.abort('connectionfailed'))
+            if (snapshotWrite) await page.route('**/api/**', route => route.abort('connectionfailed'))
             await peer.evaluate(id => {
                 const editor = (window as unknown as { __weftEditor: Editor }).__weftEditor
                 editor.updateShape({ id, type: 'arrow', opacity: 0.75 })
             }, arrow)
-            if (scenario === 'snapshot') {
+            if (snapshotWrite) {
                 await expect.poll(async () => {
                     const response = await peer.request.get(api + '/overlay', { headers: auth })
                     return ((await response.json()).shapes as OverlayShape[]).find(shape => shape.shapeId === arrow)?.opacity
                 }).toBe(0.75)
-                const snapshot = peer.waitForResponse(response => response.url().includes(api + '/snapshot') &&
-                    response.request().method() === 'PUT' && response.ok())
+                const snapshot = peer.waitForResponse(response => new URL(response.url()).pathname === api + snapshotWrite.route &&
+                    response.request().method() === snapshotWrite.method && response.ok())
                 await peer.evaluate(() => (window as unknown as {
                     __weftController: { editRootText(edit: { create: object }): Promise<void> },
                 }).__weftController.editRootText({ create: {} }))
-                await snapshot
+                const published = await snapshot
+                if (scenario === 'recoverable snapshot') {
+                    expect(published.request().headers()['x-weft-native-text-convergence']).toBe('recoverable')
+                }
                 await page.unroute('**/api/**')
                 await page.evaluate(() => (window as unknown as {
                     __weftController: { session: { reconcile(): Promise<void> } },
@@ -252,7 +267,9 @@ for (const scenario of ['opacity', 'geometry', 'snapshot'] as const) {
             expect((await opacities(page))[0]).toBe(editOpacity ? 0.5 : 0.25)
             const publications: string[] = []
             page.on('request', request => {
-                if (request.method() === 'POST' && /\/(ops|snapshot)$/.test(new URL(request.url()).pathname)) {
+                const resource = new URL(request.url()).pathname
+                if (resource.startsWith(api + '/') && ['PUT', 'POST'].includes(request.method()) &&
+                    /\/(ops|ops-batch|snapshot|snapshot-batch)$/.test(resource)) {
                     publications.push(request.url())
                 }
             })
