@@ -36,6 +36,13 @@ function release(version,source,routeFile) {
         [node,['text/javascript','export default '+JSON.stringify(version)]]
     ])}
 }
+async function until(check,message) {
+    const deadline=Date.now()+15000
+    while(!await check()) {
+        assert.ok(Date.now()<deadline,message)
+        await new Promise(resolve=>setTimeout(resolve,50))
+    }
+}
 const browser = await chromium.launch({channel:'chromium'})
 try {
     for (const oldMode of ['pre154','staged']) {
@@ -60,7 +67,7 @@ try {
             // Model the resource timing buffer dropping the route node.
             if(oldMode==='pre154') {
                 await tab.evaluate(()=>navigator.serviceWorker.controller.postMessage({type:'cache-notebook-assets',paths:['/_app/immutable/entry/start.A.js','/_app/immutable/entry/app.A.js']}))
-                await tab.waitForFunction(async()=>!!await caches.match('/_app/immutable/entry/app.A.js'))
+                await until(()=>tab.evaluate(async()=>!!await caches.match('/_app/immutable/entry/app.A.js')),'Old worker failed to warm reported entry')
             }
             const cacheName=tag=>'weft-shell:'+origin+'/:'+tag
             const inventory=(p,tag,path)=>p.evaluate(async ([name,path])=>!!await caches.match(path,{cacheName:name}),[cacheName(tag),path])
@@ -75,7 +82,7 @@ try {
             })
             const immediate=await snapshot()
             console.log('Update returned',oldMode,JSON.stringify(immediate))
-            await tab.waitForFunction(async()=>(await navigator.serviceWorker.getRegistration())?.waiting?.state==='installed')
+            await until(async()=>(await snapshot()).waiting==='installed','New worker did not finish installing')
             console.log('Worker installed',oldMode,JSON.stringify(await snapshot()))
             assert.equal(await inventory(tab,'B',second.node),true)
             const protocol=await context.newCDPSession(tab)
@@ -96,11 +103,7 @@ try {
             const waiting=contenders.find(candidate=>candidate.version==='B')?.worker
             assert.ok(waiting)
             await tab.close()
-            const deadline=Date.now()+15000
-            while (!(await waiting.evaluate(()=>!self.registration.waiting && self.registration.active?.state==='activated'))) {
-                assert.ok(Date.now()<deadline,'Waiting worker did not activate')
-                await new Promise(resolve=>setTimeout(resolve,50))
-            }
+            await until(()=>waiting.evaluate(()=>!self.registration.waiting && self.registration.active?.state==='activated'),'Waiting worker did not activate')
             const blank=await context.newPage()
             const after=await blank.goto(notebook)
             assert.ok(after.fromServiceWorker())
