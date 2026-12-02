@@ -107,6 +107,7 @@ test('offline release handoff stages the next editor before retiring the visited
                 }
                 return respond(upstream.headers.get('content-type') ?? 'application/octet-stream', new Uint8Array(await upstream.arrayBuffer()))
             }
+            if (path === '/licenses/notebook.txt') return respond('text/plain', await readFile(join(BUILD, path)))
             if (/^\/(?:_app\/immutable\/|fonts\/)[\w./-]+$/.test(path) && !path.includes('..')) {
                 return respond(path.endsWith('.css') ? 'text/css'
                     : /\.m?js$/.test(path) ? 'text/javascript'

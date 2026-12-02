@@ -80,20 +80,6 @@
     src: url('/fonts/rm/NotoSerif-Bold.ttf') format('truetype');
 }
 @font-face {
-    font-family: 'RM Noto Sans Arabic';
-    font-style: normal;
-    font-weight: 100 900;
-    font-display: block;
-    src: url('/fonts/rm/NotoSansArabic.woff2') format('woff2');
-}
-@font-face {
-    font-family: 'RM Noto Sans Hebrew';
-    font-style: normal;
-    font-weight: 100 900;
-    font-display: block;
-    src: url('/fonts/rm/NotoSansHebrew.woff2') format('woff2');
-}
-@font-face {
     font-family: 'RM Noto Japanese';
     font-style: normal;
     font-weight: 100 900;

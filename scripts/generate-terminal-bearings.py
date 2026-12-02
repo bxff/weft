@@ -8,6 +8,7 @@ or the pinned open fallback files to regenerate the corresponding profile.
 import argparse
 import base64
 import itertools
+from hashlib import sha256
 import json
 from pathlib import Path
 
@@ -15,13 +16,7 @@ import freetype
 from fontTools.ttLib import TTFont
 import uharfbuzz as hb
 
-
-FAMILIES = {
-    'Fallback': 'NotoSans', 'Hebrew': 'NotoSansHebrew', 'Arabic': 'NotoSansArabic',
-    'Devanagari': 'NotoSansDevanagari', 'LaoLooped': 'NotoSansLaoLooped',
-    'ThaiLooped': 'NotoSansThaiLooped', 'Mono': 'NotoSansMono', 'Japanese': 'NotoSansJP',
-    'Korean': 'NotoSansKR', 'Chinese': 'NotoSansSC', 'Emoji': 'NotoEmoji',
-}
+from open_shaping_sources import SHAPING_SOURCES
 
 
 class NativeFace:
@@ -154,11 +149,24 @@ def pack(values):
     return prefix + base64.b64encode(data).decode('ascii')
 
 
-def fallback_profiles(sources):
-    # Family names map to local copies of the pinned open shaping sources.
+def checked_fallback_sources(mapping):
+    paths = {}
+    for family, (name, digest, _) in SHAPING_SOURCES.items():
+        if family not in mapping:
+            raise ValueError(f'Missing pinned source for {name}')
+        path = Path(mapping[family])
+        if sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f'Unexpected source for {name}; the bearing table must use the shaping collection glyph order')
+        paths[family] = path
+    return paths
+
+
+def fallback_profiles(paths):
     profiles, payloads, indices = {}, [], {}
-    for family in FAMILIES:
-        path = Path(sources[family])
+    # Keep the established packed payload order stable between rebuilds.
+    for family in ('Fallback', 'Hebrew', 'Arabic', 'Devanagari', 'LaoLooped', 'ThaiLooped',
+                   'Mono', 'Japanese', 'Korean', 'Chinese', 'Emoji'):
+        path = paths[family]
         profiles[family] = {}
         for size in (32, 36, 46, 64):
             for bold, italic in itertools.product((False, True), repeat=2):
@@ -195,9 +203,10 @@ if __name__ == '__main__':
         parser.error('regeneration requires the reference FreeType 2.14.3 build')
     if not any((args.primary_dir, args.fallback_sources, args.garamond_dir)):
         parser.error('provide at least one reference source directory or --fallback-sources')
+    paths = checked_fallback_sources(json.loads(args.fallback_sources.read_text())) if args.fallback_sources else None
     if args.primary_dir:
         save(args.output / 'primary-terminal-bearings.json', primary_profiles(args.manifest, args.primary_dir))
     if args.garamond_dir:
         save(args.output / 'garamond-terminal-bearings.json', garamond_profiles(args.manifest, args.garamond_dir))
-    if args.fallback_sources:
-        save(args.output / 'fallback-terminal-bearings.json', fallback_profiles(json.loads(args.fallback_sources.read_text())))
+    if paths:
+        save(args.output / 'fallback-terminal-bearings.json', fallback_profiles(paths))

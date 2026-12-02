@@ -9,6 +9,12 @@ export function withNotebookOfflineManifest(adapter) {
         ...adapter,
         /** @param {import('@sveltejs/kit').Builder} builder */
         async adapt(builder) {
+            // Bundle the font and shaping notices in one precompressed offline asset.
+            const notices = []
+            for (const name of (await readdir('static/licenses')).filter(name => name.endsWith('.txt')).sort()) {
+                notices.push(name + '\n\n' + await readFile(join('static/licenses', name), 'utf8'))
+            }
+            await writeFile(join(builder.getClientDirectory(), 'licenses/notebook.txt'), notices.join('\n\n'))
             await adapter.adapt(builder)
             const { outDir, version, paths } = builder.config.kit
             const manifest = JSON.parse(await readFile(join(outDir, 'output/client/.vite/manifest.json'), 'utf8'))
@@ -49,7 +55,8 @@ export function withNotebookOfflineManifest(adapter) {
                     if (/\.(?:[ot]tf|ttc|woff2?)$/.test(font)) assets.add(`${fontPath}${directory}/${font}`)
                 }
             }
-            const stablePaths = [`${paths.base}/_app/env.js`, ...[...assets].filter(path => path.startsWith(fontPath))]
+            assets.add(`${paths.base}/licenses/notebook.txt`)
+            const stablePaths = [`${paths.base}/_app/env.js`, ...[...assets].filter(path => !path.startsWith(immutable))]
             const stableHashes = Object.fromEntries(await Promise.all(stablePaths.map(async path => [
                 path,
                 createHash('sha256').update(await readFile(join('build', path.slice(paths.base.length)))).digest('hex'),

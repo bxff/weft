@@ -3,7 +3,8 @@
 from collections import defaultdict
 from pathlib import Path
 import json
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTCollection, TTFont
+from open_shaping_sources import SHAPING_FACE_ORDER
 
 root = Path(__file__).resolve().parents[1]
 fonts = root / "apps/web/static/fonts/rm"
@@ -134,25 +135,25 @@ for key, file in face_files.items():
         }
         data[key].update({seq: hmtx[glyph][0] / upm for seq, glyph in (sequences | fractions).items()})
 data["sansMedium"] = data["sansRegular"]
-vertical = {}
-fallback_faces = {
-    "Arabic": "NotoSansArabic.woff2",
-    "Hebrew": "NotoSansHebrew.woff2",
-    "Japanese": "NotoSansJP.woff2",
-    "IPA": "NotoSans-Regular.ttf",
-}
-for script, filename in fallback_faces.items():
-    with TTFont(fonts / filename) as font:
-        upm = font["head"].unitsPerEm
-        vertical[script] = {
-            "ascent": font["hhea"].ascent / upm,
-            "descent": -font["hhea"].descent / upm,
-        }
+
+
+def extents(font):
+    upm = font["head"].unitsPerEm
+    return {"ascent": font["hhea"].ascent / upm, "descent": -font["hhea"].descent / upm}
+
+
+with TTCollection(fonts.parent / "weft-shaping/WeftShaping.ttc") as collection:
+    vertical = {role: extents(collection.fonts[SHAPING_FACE_ORDER.index(role)]) for role in ("Arabic", "Hebrew")}
+japanese_face = fonts / "NotoSansJP.woff2"
+for role, filename in (("Japanese", japanese_face), ("IPA", fonts / "NotoSans-Regular.ttf")):
+    with TTFont(filename) as font:
+        vertical[role] = extents(font)
+
 # Store script fallback widths by value. Characters present in the primary
 # faces resolve there before fallback. The remaining widths are invariant
 # across the weight axis in the pinned Japanese subset.
 japanese = defaultdict(str)
-with TTFont(fonts / fallback_faces["Japanese"]) as font:
+with TTFont(japanese_face) as font:
     cmap = font.getBestCmap()
     weights = [font.getGlyphSet(location={"wght": weight}) for weight in (400, 500, 700)]
     for code, glyph in sorted(cmap.items()):

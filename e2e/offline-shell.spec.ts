@@ -84,7 +84,7 @@ test('a visited notebook reloads with the whole browser offline and retains its 
     expect(cached).toContain('/app/shell/shell.html')
     expect(cached).toContain(FONT)
     expect(cached.every((path) => path === '/app/shell/shell.html' || path === '/_app/env.js' ||
-        path.startsWith('/_app/immutable/') || path.startsWith('/fonts/'))).toBe(true)
+        path === '/licenses/notebook.txt' || path.startsWith('/_app/immutable/') || path.startsWith('/fonts/'))).toBe(true)
 
     await context.setOffline(false)
     await synced()
@@ -226,6 +226,7 @@ test('only verified startup and visited notebook resources enter the public shel
     expect(manifest.ok()).toBe(true)
     const startup = new Set<string>((await manifest.json()).assets)
     expect(startup.has('/fonts/weft-shaping/WeftShaping.ttc')).toBe(true)
+    expect(startup.has('/licenses/notebook.txt')).toBe(true)
     expect(startup.has('/fonts/rm/NotoEmoji.woff2')).toBe(true)
     expect([...startup].some(path => path.startsWith('/fonts/weft-text/'))).toBe(true)
     expect([...startup].some(path => path.startsWith('/fonts/weft-fallback/'))).toBe(true)
@@ -291,6 +292,7 @@ test('only verified startup and visited notebook resources enter the public shel
     })
     await expect.poll(cachedPaths).toContain(FONT)
     const publicPaths = await cachedPaths()
+    expect(publicPaths).toContain('/licenses/notebook.txt')
     expect(publicPaths).toContain('/app/shell/shell.html')
     expect(publicPaths.some(path => path.startsWith('/_app/immutable/entry/'))).toBe(true)
     expect(publicPaths.filter(path => /^\/(?:_app\/immutable\/|fonts\/)/.test(path))
@@ -303,6 +305,10 @@ test('only verified startup and visited notebook resources enter the public shel
     const protocol = await context.newCDPSession(page)
     await protocol.send('Network.clearBrowserCache')
     await context.setOffline(true)
+    const notices = await page.evaluate(async () => (await fetch('/licenses/notebook.txt')).text())
+    expect(notices).toContain('The Bitter Project Authors')
+    expect(notices).toContain('SIL OPEN FONT LICENSE Version 1.1')
+    expect(notices).toContain('HarfBuzz is licensed')
     for (const [index, path] of paths.entries()) {
         const reopened = await context.newPage()
         await reopened.goto(path + '/')
