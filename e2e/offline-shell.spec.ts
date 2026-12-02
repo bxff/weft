@@ -155,7 +155,7 @@ for (const checkpoint of [false, true]) {
         try {
             await partial.goto(`/app/${DOC}/${pageId}`)
             await blockedTail.promise
-            await expect(partial.getByText('Opening this page', { exact: true })).toBeVisible()
+            await expect(partial.getByRole('status').filter({ hasText: 'Opening this page' })).toHaveCount(1)
             await expect(inactiveCanvas).toHaveCount(1)
         } finally {
             failTail.resolve()

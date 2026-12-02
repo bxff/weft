@@ -9,12 +9,12 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { OfflineSession } from '../src/offline-session'
 import { MemoryStorage, type StorageEntry } from '../src/storage'
 import { FakeDaemon } from '../src/fake-daemon'
-import type { ViewPatch } from '../src/types'
+import { EngineFailure, type ViewPatch } from '../src/types'
 import type { Transport } from '../src/transport'
 import { applyOps, type LocalOp } from '../src/apply-ops'
 import { applyInkDeltas, encodeOp, idToOpRef, lineBlockToAddOp, OP_END, type AddItemOp } from '../src/ops'
 import { decodeSnapshot, encodeSnapshot } from '../src/snapshot'
-import { RmDocument } from '@weft/rm-format'
+import { BlockType, RmDocument, RootTextWireConflict } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 
 const DOC = 'doc-1'
@@ -94,6 +94,53 @@ async function settle(...sessions: OfflineSession[]) {
 }
 
 describe('OfflineSession op-mode', () => {
+    test('an opaque native text column keeps a new creation out of the queue and an older draft recoverable', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const native = RmDocument.empty(AUTHOR_A)
+        native.blocks.push({
+            type: 'raw', blockType: BlockType.RootText, version: { min: 1, current: 1 },
+            extraData: new Uint8Array(), data: Uint8Array.of(1), parseError: null,
+        })
+        const original = native.serialize()
+        await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(original, { shapes: [] }))
+        const put = spyOn(daemon, 'putSnapshot')
+        const snapshotEdit: LocalOp = {
+            type: 'edit-root-text', create: { width: 936 }, inserts: [{ afterKey: null, text: 'Browser text' }],
+        }
+        const pendingKey = `page/${DOC}/${PAGE}/pending/${AUTHOR_A}`
+        const storage = new MemoryStorage()
+        let session = await openSession(daemon, storage, 'opaque-text-browser', AUTHOR_A)
+        try {
+            await settle(session)
+            let painted = false
+            const beforeEnqueue = () => { painted = true }
+            await expect(session.apply([snapshotEdit], beforeEnqueue)).rejects.toBeInstanceOf(RootTextWireConflict)
+            expect(painted).toBe(false)
+            await expect(session.applyStableLocalBatch(stage => {
+                stage(shapeOp('shape:rolled-back'))
+                stage(snapshotEdit)
+            })).rejects.toBeInstanceOf(RootTextWireConflict)
+            expect(session.pendingCount).toBe(0)
+            expect(await storage.get(pendingKey)).toBeNull()
+            expect(session.document.serialize()).toEqual(original)
+            expect(put).not.toHaveBeenCalled()
+            session.dispose()
+
+            const olderDraft = new TextEncoder().encode(JSON.stringify([snapshotEdit]))
+            await storage.set(pendingKey, olderDraft)
+            session = await openSession(daemon, storage, 'opaque-text-browser', AUTHOR_A)
+            await settle(session)
+            expect(session.pendingCount).toBe(1)
+            expect(await storage.get(pendingKey)).toEqual(olderDraft)
+            expect(session.document.serialize()).toEqual(original)
+            expect(put).not.toHaveBeenCalled()
+        } finally {
+            session.dispose()
+            put.mockRestore()
+        }
+    })
+
     test('a snapshot-only save keeps its pending prefix if queue retirement fails', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         daemon.subscribe = () => () => {}
@@ -563,6 +610,31 @@ describe('OfflineSession op-mode', () => {
         expect(c.currentOverlay.shapes.map((s) => s.shapeId).sort()).toEqual(['shape:a', 'shape:a2'])
         a.dispose()
         c.dispose()
+    })
+
+    test('a transient first read retries before the regular poll', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const readSnapshot = daemon.getSnapshot.bind(daemon)
+        let reads = 0
+        daemon.getSnapshot = async (...args) => {
+            if (++reads === 1) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'first read failed' })
+            return readSnapshot(...args)
+        }
+        let available = false
+        const session = await OfflineSession.open(new MemoryStorage(), daemon, DOC, PAGE, {
+            clientId: 'client-A', authorUuid: AUTHOR_A, retryIntervalMs: 100_000,
+            onPatch() {}, onPageAvailable() { available = true },
+        })
+        try {
+            const deadline = Date.now() + 2500
+            while (!available && Date.now() < deadline) await Bun.sleep(20)
+            expect(available).toBe(true)
+            expect(reads).toBe(2)
+            expect(session.pendingCount).toBe(0)
+        } finally {
+            session.dispose()
+        }
     })
 
     test('an incomplete (image) op publishes a snapshot the peer re-bootstraps from', async () => {

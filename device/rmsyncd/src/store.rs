@@ -313,6 +313,28 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
     ) -> Result<String, WriteError> {
+        self.write_page_inner(doc, page, base_revision, bytes, None::<fn() -> std::io::Result<()>>).await
+    }
+
+    pub(crate) async fn write_pulled_page(
+        &self,
+        doc: &str,
+        page: &str,
+        base_revision: &str,
+        bytes: &[u8],
+        record_install: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<String, WriteError> {
+        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install)).await
+    }
+
+    async fn write_page_inner(
+        &self,
+        doc: &str,
+        page: &str,
+        base_revision: &str,
+        bytes: &[u8],
+        record_install: Option<impl FnOnce() -> std::io::Result<()>>,
+    ) -> Result<String, WriteError> {
         if !safe_id(doc) || !safe_id(page) {
             return Err(WriteError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -323,28 +345,77 @@ impl Store {
         let _guard = lock.lock().await;
 
         let path = self.page_path(doc, page);
-        let current = std::fs::read(&path).ok();
-        let current_rev = current.as_deref().map(sha256_hex).unwrap_or_default();
+        let strict = record_install.is_some();
+        let read_current = || match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if !strict || error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let current_bytes = read_current()?;
+        let current_rev = current_bytes.as_deref().map(sha256_hex).unwrap_or_default();
         if current_rev != base_revision {
             return Err(WriteError::StaleRevision { current: current_rev });
         }
 
-        let old_hash: Option<[u8; 32]> = current.as_deref().map(|c| Sha256::digest(c).into());
+        let old_hash: Option<[u8; 32]> = current_bytes.as_deref().map(|c| Sha256::digest(c).into());
         // First write to an un-annotated page: the doc directory may not exist.
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        atomic_write(&path, bytes)?;
+        if let Some(record_install) = record_install {
+            if current_bytes.is_some() {
+                // The previous proof can be replaced only after the current
+                // pathname is durable. Otherwise a later crash can restore a
+                // still-possible predecessor that the new proof never names.
+                std::fs::File::open(&path)?.sync_all()?;
+                self.sync_document_directory(doc)?;
+            }
+            atomic_write_checked(&path, bytes, true, |_| {
+                record_install()?;
+                if read_current()? != current_bytes {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "page changed before install"));
+                }
+                Ok(())
+            })?;
+            sync_directory(&self.xochitl_dir)?;
+        } else {
+            atomic_write(&path, bytes)?;
+        }
 
         let new_hash: [u8; 32] = Sha256::digest(bytes).into();
-        {
-            let _tree_guard = self.tree_lock.lock().await;
-            if let Err(e) = self.patch_tree(doc, page, old_hash.as_ref(), &new_hash) {
-                eprintln!("store: .tree patch skipped: {e}");
-            }
-            self.touch_metadata(doc);
-        }
+        self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
         Ok(hex::encode(new_hash))
+    }
+
+    pub(crate) async fn certify_pulled_page(&self, doc: &str, page: &str, revision: &str) -> Result<String, WriteError> {
+        let lock = self.page_lock(doc, page).await;
+        let _guard = lock.lock().await;
+        let path = self.page_path(doc, page);
+        let mut file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        let new_hash: [u8; 32] = Sha256::digest(&bytes).into();
+        let current = hex::encode(new_hash);
+        if current != revision {
+            return Err(WriteError::StaleRevision { current });
+        }
+        file.sync_all()?;
+        self.sync_document_directory(doc)?;
+        self.finish_page_write(doc, page, None, &new_hash).await;
+        Ok(current)
+    }
+
+    fn sync_document_directory(&self, doc: &str) -> std::io::Result<()> {
+        sync_directory(&self.xochitl_dir.join(doc))?;
+        sync_directory(&self.xochitl_dir)
+    }
+
+    async fn finish_page_write(&self, doc: &str, page: &str, old_hash: Option<&[u8; 32]>, new_hash: &[u8; 32]) {
+        let _tree_guard = self.tree_lock.lock().await;
+        if let Err(e) = self.patch_tree(doc, page, old_hash, new_hash) {
+            eprintln!("store: .tree patch skipped: {e}");
+        }
+        self.touch_metadata(doc);
     }
 
     #[cfg(test)]
@@ -355,7 +426,7 @@ impl Store {
         file: &str,
         bytes: &[u8],
     ) -> std::io::Result<()> {
-        self.write_asset_if(doc, page, file, bytes, || true).map(|_| ())
+        self.write_asset_if(doc, page, file, bytes, false, || true).map(|_| ())
     }
 
     /// Install an image only while the expected resource remains unchanged.
@@ -365,6 +436,7 @@ impl Store {
         page: &str,
         file: &str,
         bytes: &[u8],
+        durable: bool,
         still_current: impl FnOnce() -> bool,
     ) -> std::io::Result<Option<u64>> {
         // Traversal guard: doc/page/file come from cloud JSON and are joined
@@ -375,16 +447,72 @@ impl Store {
                 "unsafe asset path",
             ));
         }
-        let dir = self.xochitl_dir.join(doc).join(page);
-        std::fs::create_dir_all(&dir)?;
-        atomic_write_checked(&dir.join(file), bytes, |staged| {
+        let dir = if durable {
+            std::fs::create_dir_all(&self.xochitl_dir)?;
+            self.initial_asset_directory(doc, page, true)?
+        } else {
+            let path = self.xochitl_dir.join(doc).join(page);
+            std::fs::create_dir_all(&path)?;
+            path
+        };
+        let mtime = atomic_write_checked(&dir.join(file), bytes, durable, |staged| {
             if !still_current() {
                 return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "asset changed during download"));
             }
             Ok(staged.metadata()?.modified().ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|time| time.as_millis() as u64))
-        })
+        })?;
+        if durable {
+            // The file's directory was flushed by the durable rename. Its
+            // parent links may also have been created for this first page.
+            sync_directory(&self.xochitl_dir.join(doc))?;
+            sync_directory(&self.xochitl_dir)?;
+        }
+        Ok(mtime)
+    }
+
+    fn initial_asset_directory(&self, doc: &str, page: &str, create: bool) -> std::io::Result<PathBuf> {
+        let document = self.xochitl_dir.join(doc);
+        let directory = document.join(page);
+        for path in [&document, &directory] {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Err(std::io::Error::other("invalid first-page asset directory")),
+                Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(path)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(directory)
+    }
+
+    pub(crate) fn certify_initial_asset(
+        &self, doc: &str, page: &str, file: &Path,
+    ) -> std::io::Result<()> {
+        let directory = self.initial_asset_directory(doc, page, false)?;
+        let parent = file.parent().ok_or_else(|| std::io::Error::other("asset has no directory"))?;
+        let nested = if parent == directory {
+            None
+        } else {
+            let root = directory.canonicalize()?;
+            if !parent.starts_with(&root) {
+                return Err(std::io::Error::other("initial asset is outside the page directory"));
+            }
+            Some(root)
+        };
+        std::fs::File::open(file)?.sync_all()?;
+        if let Some(root) = nested {
+            // A local asset link can resolve to a nested file. Flush every
+            // directory entry on the target path, as well as the link below.
+            for ancestor in parent.ancestors().take_while(|path| *path != root) {
+                sync_directory(ancestor)?;
+            }
+        }
+        sync_directory(&directory)?;
+        sync_directory(&self.xochitl_dir.join(doc))?;
+        sync_directory(&self.xochitl_dir)
     }
 
     /// Materialize a complete notebook catalogue before making it visible.
@@ -1086,17 +1214,55 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Write via temp file + fsync + atomic rename in the target directory.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    atomic_write_checked(path, bytes, |_| Ok(()))
+    atomic_write_checked(path, bytes, false, |_| Ok(()))
+}
+
+pub(crate) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_checked(path, bytes, true, |_| Ok(()))
+}
+
+pub(crate) const DURABLE_TEMP_PREFIX: &str = ".weft-durable-";
+
+#[cfg(test)]
+static DIRECTORY_SYNC_FAILURES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn fail_directory_sync_once(dir: &Path) {
+    DIRECTORY_SYNC_FAILURES.lock().unwrap().push(dir.to_path_buf());
+}
+
+pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut failures = DIRECTORY_SYNC_FAILURES.lock().unwrap();
+        if let Some(index) = failures.iter().position(|path| path == dir) {
+            failures.swap_remove(index);
+            return Err(std::io::Error::other("injected asset directory sync failure"));
+        }
+    }
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    std::fs::File::open(dir)?.sync_all()
 }
 
 fn atomic_write_checked<T>(
     path: &Path,
     bytes: &[u8],
+    durable_directory: bool,
     check: impl FnOnce(&std::fs::File) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
+    if durable_directory {
+        let directory = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let mut temp = tempfile::Builder::new().prefix(DURABLE_TEMP_PREFIX).tempfile_in(directory)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        let result = check(temp.as_file())?;
+        temp.persist(path).map_err(|error| error.error)?;
+        sync_directory(directory)?;
+        return Ok(result);
+    }
     let tmp = dir.join(format!(
         ".weft-tmp-{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("x")

@@ -92,6 +92,7 @@ export {
 } from './text-doc'
 export { RmDocument } from './document'
 export {
+    assertNoOpaqueRootText,
     createRootText,
     insertText,
     insertFormatCode,
@@ -104,6 +105,7 @@ export {
     RootTextIdentityConflict,
     RootTextWireConflict,
     rootTextUnresolvedMergeSlots,
+    verifyOpaqueRootText,
     rootTextStateKey,
     diffCodePoints,
     type FormatPlan,

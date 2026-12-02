@@ -74,8 +74,16 @@ export interface OpRecord {
     ts: number
 }
 
+/** The checkpoint headers of a successful or conditional snapshot response. */
+export interface ObservedCheckpoint {
+    kind: 'snapshot' | 'empty' | 'unchanged'
+    seq: number
+    opSeq: number
+}
+
 /** Authority and optional account scope of the bearer used for a page read. */
-export type ObservePageAuthority = (authority: string | undefined, scope?: string, guardedSave?: boolean) => void
+export type ObservePageAuthority = (authority: string | undefined, scope?: string, guardedSave?: boolean,
+    checkpoint?: ObservedCheckpoint) => void
 
 /** An empty, fully checkpoint-stamped range may come from an older photo relay. */
 export type ObserveOperationAuthority = (

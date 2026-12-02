@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { CLOUD_ORIGIN, E2E_USER, useCloudMode } from './cloud-mode'
 import { devicePut, deviceToken } from './device-blob'
 import {
@@ -13,6 +13,20 @@ import {
     setParagraphStyle,
 } from '../packages/rm-format/src/index'
 useCloudMode()
+
+async function moveCaretToEnd(page: Page, column: Locator): Promise<void> {
+    await expect(column.locator('.ProseMirror')).toBeFocused()
+    await expect.poll(() => page.evaluate(() => {
+        const editor = (window as unknown as {
+            __weftEditor: {
+                getRichTextEditor(): { view: { dom: HTMLElement }; commands: { focus(where: string): boolean } } | null
+            }
+        }).__weftEditor.getRichTextEditor()
+        if (!editor || editor.view.dom !== document.activeElement) return false
+        return editor.commands.focus('end')
+    })).toBe(true)
+}
+
 for (const c of [
     { style: 1, indent: 1, marker: '◦' },
     { style: 1, indent: 2, marker: '-' },
@@ -22,7 +36,7 @@ for (const c of [
 ])
     test(JSON.stringify(c), async ({ page, browser }) => {
         const notebook = '22222222-2222-4222-a222-222222222222'
-        const pid = `4321c2d3-0000-4000-a000-00000000000${c.listAction === 'remove' ? 6 : c.listAction === 'ordered' ? 4 : (c.indent ?? 3)}`
+        const pid = crypto.randomUUID()
         const author = 'aaaaaaaa-0000-4000-a000-000000000001'
         const source = RmDocument.empty(author)
         createRootText(source)
@@ -68,8 +82,12 @@ for (const c of [
             ).__weftEditor
             editor.setEditingShape('shape:device-text')
         })
-        await expect(column.locator('.ProseMirror')).toBeVisible()
-        await page.keyboard.press('End')
+        if (c.listAction) {
+            await expect(column.locator('.ProseMirror')).toBeVisible()
+            await page.keyboard.press('End')
+        } else {
+            await moveCaretToEnd(page, column)
+        }
         await page.keyboard.type(' edit')
         if (c.listAction) {
             await page.keyboard.press('Home')
@@ -114,7 +132,7 @@ for (const c of [
 
 test('typing into a flat native bullet preserves the tombstoned style register', async ({ page }) => {
     const notebook = '22222222-2222-4222-a222-222222222222'
-    const pid = '4321c2d3-0000-4000-a000-000000000005'
+    const pid = crypto.randomUUID()
     const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
     const source = RmDocument.empty(authorUuid)
     createRootText(source)
@@ -134,7 +152,7 @@ test('typing into a flat native bullet preserves the tombstoned style register',
         editor.setEditingShape('shape:device-text')
     })
     await expect(column.locator('.ProseMirror ul')).toHaveText('Flat native bullet')
-    await page.keyboard.press('End')
+    await moveCaretToEnd(page, column)
     await page.keyboard.type(' edit')
     await page.keyboard.press('Escape')
     await expect(column.locator('svg')).toContainText('Flat native bullet edit')

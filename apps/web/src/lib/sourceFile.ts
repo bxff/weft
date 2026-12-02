@@ -8,7 +8,7 @@
  * to plain fetches.
  */
 import { apiBase } from './settings'
-import { authHeaders } from './authedAsset'
+import { assetHeadersMatchSelection, authHeaders } from './authedAsset'
 import { libraryCacheScope } from './library-cache'
 
 export const SOURCE_CACHE = 'weft-files'
@@ -140,7 +140,8 @@ export async function openSource(docId: string): Promise<SourceHandle> {
         return { kind: 'error', detail: String(error) }
     }
     const scope = libraryCacheScope()
-    if (apiBase() !== relay || (startingScope !== null && startingScope !== scope)) return changed
+    if (apiBase() !== relay || (startingScope !== null && startingScope !== scope) ||
+        !assetHeadersMatchSelection(headers, scope)) return changed
     const owner: SourceOwner = {
         scope,
         isCurrent: () => apiBase() === relay && libraryCacheScope() === scope,
@@ -148,7 +149,7 @@ export async function openSource(docId: string): Promise<SourceHandle> {
     const getHeaders = async () => {
         if (!owner.isCurrent()) throw new Error('The account or relay changed')
         const next = await authHeaders(relay)
-        if (!owner.isCurrent()) throw new Error('The account or relay changed')
+        if (!owner.isCurrent() || !assetHeadersMatchSelection(next, scope)) throw new Error('The account or relay changed')
         return next
     }
     const url = `${relay}/api/documents/${docId}/file`

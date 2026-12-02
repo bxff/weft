@@ -4,7 +4,7 @@
  * editor. Programmatic editor writes go through mergeRemoteChanges (see remote).
  */
 
-import { getAuthToken, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope } from '../auth'
+import { getAuthToken, guardedBearer, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope, type GuardedPageScope } from '../auth'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
 import { apiBase, connection, isManagedHosted } from '../settings'
 import {
@@ -99,7 +99,7 @@ import { computeAnchorOffsets } from './text-anchor-layout'
 import { LabelDrafts, type LabelDraftState } from './label-drafts'
 import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } from './projection-fonts'
 import { measureRichProjection, richProjection } from './richtext-projection'
-import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, uuidv4 } from '../transport'
+import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, transport, uuidv4 } from '../transport'
 import { fetchDataUrl, seedAssetBytes } from '../authedAsset'
 import { getPointsFromDrawSegments } from 'tldraw'
 import { decodeRmPointData } from '@weft/rm-ink'
@@ -150,11 +150,15 @@ function overlayShapeType(kind: OverlayShape['kind']): TLShape['type'] {
 export type DeviceTextConflict = { text: string; richText: TLRichText; saved: boolean }
 type RootTextEdit = Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>
 
+export type NotebookReplica = {
+    readonly account: GuardedPageScope
+    readonly guardedSaves: boolean
+    readonly signal: AbortSignal
+}
+
 export interface ControllerOptions {
     transport: Transport
-    // undefined = legacy build; null = guarded but the owner is not known.
-    guardedScope?: string | null
-    revokeGuardedTransport?: () => void
+    replica?: NotebookReplica & { revoke: () => void }
     docId: string
     pageId: string
     clientId: string
@@ -232,7 +236,7 @@ export class StudioController {
 
     private imageTransportCurrent(): boolean {
         return !this.disposed && this.imageRelay === apiBase() &&
-            (this.opts.guardedScope === undefined ? isCurrentTransport(this.opts.transport) : this.guardedScopeCurrent())
+            (this.opts.replica ? this.replicaScopeCurrent() : isCurrentTransport(this.opts.transport))
     }
 
     private currentImageScope(): string | null {
@@ -253,7 +257,7 @@ export class StudioController {
             // A cold Clerk session can finish loading after the offline editor
             // opens. Use its exact bearer to verify ownership before pinning it.
             const account = await hostedAccountRequest()
-            if (!account || !active() || !account.stillCurrent() || scope !== libraryCacheScope()) return
+            if (!account || !active() || !account.stillCurrent() || scope !== libraryCacheScope(account.token)) return
             const response = await fetch(`${account.relay}/api/documents`, {
                 cache: 'no-store',
                 headers: { authorization: `Bearer ${account.token}` },
@@ -265,7 +269,15 @@ export class StudioController {
                 scope !== libraryCacheScope() || (this.photoOwner !== null && this.photoOwner !== scope) ||
                 !this.canReadImagePage(documents)) return
             this.imageOwner = this.photoOwner = scope
-            void this.session?.reconcile()
+            const session = this.session ?? await this.sessionOpening
+            if (!session || !active() || scope !== this.currentImageScope()) return
+            // A pull that started before binding could report synced without
+            // recording authority for this account's photo journal.
+            if (this.interruptedImageRecovery === 'enabled' && !session.imagePlacementAuthority) {
+                await session.reconcile()
+            } else {
+                void session.reconcile()
+            }
         })().catch(() => {}).finally(() => { this.imageOwnerBinding = undefined })
         await this.imageOwnerBinding
     }
@@ -386,10 +398,11 @@ export class StudioController {
     private assetUnsub: (() => void) | null = null
     private docListUnsub: (() => void) | null = null
 
-    private guardedScopeBlocked = false
-    private guardedScopeCurrent(): boolean {
-        return this.opts.guardedScope === undefined ||
-            (!this.guardedScopeBlocked && this.opts.guardedScope === guardedPageScope()?.key)
+    private replicaScopeBlocked = false
+    private replicaScopeCurrent(): boolean {
+        const replica = this.opts.replica
+        return !replica || (!this.replicaScopeBlocked && !replica.signal.aborted &&
+            replica.account.key === guardedPageScope()?.key)
     }
 
     constructor(private readonly opts: ControllerOptions) {
@@ -406,7 +419,7 @@ export class StudioController {
     private async electCachePrimary(): Promise<boolean> {
         const locks = (globalThis.navigator as Navigator | undefined)?.locks
         if (!locks) return true
-        const name = primaryLockName(replicaLockKey(this.replicaKey, this.opts.guardedScope ?? undefined))
+        const name = primaryLockName(this.replicaKey)
         const immediate = await new Promise<boolean>((resolve) => {
             locks
                 .request(name, { ifAvailable: true }, (lock) => {
@@ -463,13 +476,13 @@ export class StudioController {
     }
 
     private get replicaKey(): string {
-        return `${this.opts.docId}/${this.opts.pageId}`
+        return replicaLockKey(`${this.opts.docId}/${this.opts.pageId}`, this.opts.replica?.account.key)
     }
 
-    async start(editor: Editor): Promise<void> {
+    async start(editor: Editor): Promise<boolean> {
         const closing = closingReplicas.get(this.replicaKey)
         if (closing) await closing
-        if (this.disposed) return
+        if (this.disposed || !this.replicaScopeCurrent()) return false
         const t0 = performance.now()
         const lap = (label: string) =>
             console.debug(`weft:open ${label} +${(performance.now() - t0).toFixed(0)}ms`)
@@ -482,15 +495,15 @@ export class StudioController {
         this.editor = editor
         this.imageRelay = apiBase()
         this.imageOwner = this.photoOwner = libraryCacheScope()
-        const scope = this.opts.guardedScope
-        if (scope === null) throw new Error('Sign in to open a guarded notebook')
+        const scope = this.opts.replica?.account.key
+        const guardedSaves = this.opts.replica?.guardedSaves ?? false
         const pageStorage = scope === undefined ? storage : guardedReplicaStorage(scope)
         if (scope !== undefined) {
-            this.replicaSweepScope = { storage: pageStorage, owner: scope, current: () => guardedPageScope()?.key === scope }
+            this.replicaSweepScope = { storage: pageStorage, owner: scope, current: () => this.replicaScopeCurrent() }
             const fence = () => {
-                if (!this.guardedScopeBlocked && !this.guardedScopeCurrent()) {
-                    this.guardedScopeBlocked = true
-                    this.opts.revokeGuardedTransport?.()
+                if (!this.replicaScopeBlocked && !this.replicaScopeCurrent()) {
+                    this.replicaScopeBlocked = true
+                    this.opts.replica?.revoke()
                     for (const pending of this.loadingNativeImages.values()) pending.abort()
                 }
             }
@@ -503,9 +516,13 @@ export class StudioController {
         // right from the first frame); the fresh fetch lands in the background.
         this.adoptDocs(readCachedDocumentList() ?? [])
         lap('meta-cache')
+        // Use the same authenticated metadata source as the notebook header.
+        // Page reads and writes still use the account-bound session transport.
+        const metadataSource = this.opts.replica ? transport() : this.opts.transport
         const loadDocs = () => {
-            void cachedDocuments(this.opts.transport).then((docs) => {
-                if (this.disposed || !this.guardedScopeCurrent()) return
+            if (this.disposed || !this.replicaScopeCurrent()) return
+            void cachedDocuments(metadataSource).then((docs) => {
+                if (this.disposed || !this.replicaScopeCurrent()) return
                 this.adoptDocs(docs)
                 if (this.imageOwner === null) void this.bindImageOwner()
                 if (this.session) this.onMetaChanged?.()
@@ -513,18 +530,19 @@ export class StudioController {
             }).catch(() => {})
         }
         void this.opts.transport.health().then(() => {
-            if (this.disposed) return
+            if (this.disposed || !this.replicaScopeCurrent()) return
             if (this.session) this.onMetaChanged?.()
         }).catch(() => {})
         loadDocs()
         // Template and page metadata follow the tablet's doc-list events.
-        const sub = this.opts.transport as { subscribeDocList?: (h: () => void) => () => void }
+        const sub = metadataSource as { subscribeDocList?: (h: () => void) => () => void }
         this.docListUnsub = sub.subscribeDocList?.(loadDocs) ?? null
         const assets = this.opts.transport as {
             subscribePageAssets?: (handler: (event?: { doc: string; page: string; file: string }) => void) => () => void
         }
         this.assetUnsub = assets.subscribePageAssets?.((event) => {
-            if (this.disposed || (event && (event.doc !== this.opts.docId || event.page !== this.opts.pageId))) return
+            if (this.disposed || !this.replicaScopeCurrent() ||
+                (event && (event.doc !== this.opts.docId || event.page !== this.opts.pageId))) return
             for (const [id, file] of this.nativeImageFiles) {
                 if (!event || event.file === file) this.loadNativeImage(id, file, true)
             }
@@ -532,12 +550,12 @@ export class StudioController {
         // mark in-use synchronously so a concurrent app-start sweep can never
         // delete the replica we are about to open
         try {
-            await useReplica(replicaLockKey(this.replicaKey, scope), this.replicaUse.signal)
+            await useReplica(this.replicaKey, this.replicaUse.signal)
         } catch (error) {
-            if (this.disposed) return
+            if (this.disposed || !this.replicaScopeCurrent()) return false
             throw error
         }
-        if (this.disposed || !this.guardedScopeCurrent()) return
+        if (this.disposed || !this.replicaScopeCurrent()) return false
         markReplicaInUse(this.opts.docId, this.opts.pageId, scope)
         this.replicaMarkedInUse = true
         void noteReplicaOpened(this.opts.docId, this.opts.pageId, this.replicaSweepScope)
@@ -549,7 +567,7 @@ export class StudioController {
             ensureUniqueAuthorUuid(),
             this.electCachePrimary(),
         ])
-        if (this.disposed) return
+        if (this.disposed || !this.replicaScopeCurrent()) return false
         const primaryAtOpen = cachePrimary || this.pageLockRelease !== null
         const openedRelay = connection().cloudUrl
         const labelOwner = guardedPageScope()?.key
@@ -563,7 +581,7 @@ export class StudioController {
             }, this.replicaUse.signal)
             this.labelDrafts = new LabelDrafts(guardedReplicaStorage(labelOwner),
                 `page/${this.opts.docId}/${this.opts.pageId}/label-drafts/`, uuidv4(),
-                () => activeOwner && !this.disposed && guardedPageScope()?.key === labelOwner && this.guardedScopeCurrent(),
+                () => activeOwner && !this.disposed && guardedPageScope()?.key === labelOwner && this.replicaScopeCurrent(),
                 state => this.opts.onLabelDrafts?.(state))
             void this.labelDrafts.open().catch(() => { if (this.labelDrafts?.isCurrent()) this.opts.onLabelDrafts?.('failed') })
         }
@@ -578,14 +596,23 @@ export class StudioController {
                 authorUuid: author,
                 // history timeline label; CRDT identity stays authorUuid
                 historyAuthor: 'web',
-                guardedSaves: scope !== undefined,
-                ...(scope !== undefined && { canApplyGuardedRepair: (shape: OverlayShape) => this.canApplyGuardedRepair(shape) }),
+                guardedSaves,
+                ...(!guardedSaves && this.opts.replica?.account.clerkAccount && {
+                    snapshotRecoveryScope: () => this.snapshotRecoveryScope(),
+                    ...(import.meta.env.PUBLIC_SCOPED_EXACT_SAVES === '1' && {
+                        scopedExactSaveScope: () => this.snapshotRecoveryScope() ? libraryViewScope() : null,
+                    }),
+                }),
+                ...(guardedSaves && { canApplyGuardedRepair: (shape: OverlayShape) => this.canApplyGuardedRepair(shape) }),
                 ...(this.interruptedImageRecovery === 'enabled' && {
                     imageStorage: storage,
                     imagePublicationScope: () => this.currentImageScope(),
-                    imagePublicationBearerAllowed: bearer => !!bearer && libraryViewScope(bearer) !== null,
+                    imagePublicationBearerAllowed: bearer => {
+                        const scope = this.currentImageScope()
+                        return !!bearer && scope !== null && scope === libraryCacheScope(bearer)
+                    },
                     onHeldImages: (jobs: HeldImage[], legacy: boolean) => {
-                        if (this.disposed) return
+                        if (this.disposed || !this.replicaScopeCurrent()) return
                         const current = this.imageOwner === null || this.currentImageScope() !== null
                         this.heldImageState = current ? { jobs, legacy } : { jobs: [], legacy: false }
                         const state = this.heldImageState
@@ -595,18 +622,19 @@ export class StudioController {
                 cachePrimary: primaryAtOpen,
                 adoptOrphanAuthor,
                 eraseEvidenceScope: () => {
-                    if (this.disposed || connection().cloudUrl !== openedRelay) return null
+                    if (this.disposed || !this.replicaScopeCurrent() || connection().cloudUrl !== openedRelay) return null
                     const current = libraryViewScope()
                     return this.deviceTextScope === null || this.deviceTextScope === current ? current : null
                 },
                 onPatch: (patch) => this.onPatches([patch]),
                 onPatchBatch: (patches) => this.onPatches(patches),
                 onStatus: (status) => {
+                    if (!this.replicaScopeCurrent()) return
                     this.lastSessionStatus = status
                     if (!this.disposed && !this.drawStagePending && !this.drawSaveFailed && !this.deviceTextSaveFailed) this.opts.onStatus?.(status)
                 },
                 onPageAvailable: () => {
-                    if (this.disposed) return
+                    if (this.disposed || !this.replicaScopeCurrent()) return
                     this.opts.onPageAvailable?.()
                     // The projection font is for future text edits. A cold
                     // drawing takes the network ahead of this warm-up.
@@ -614,14 +642,19 @@ export class StudioController {
                 },
             },
         )
-        this.session = await this.sessionOpening
+        const session = await this.sessionOpening
         lap('session-open')
         // A closing controller already waits for this session and drains it.
-        if (this.disposed) return
+        if (this.disposed) return false
+        if (!this.replicaScopeCurrent()) {
+            session.dispose()
+            return false
+        }
+        this.session = session
         if (!primaryAtOpen && this.pageLockRelease) void this.session.promoteToCachePrimary()
         if (this.deviceTextScope) {
             await this.restoreDeviceTextConflict()
-        } else {
+        } else if (scope === undefined) {
             // The editor may have opened from a local cache while Clerk was
             // still initializing. Pin the first confirmed owner before reading
             // any conflict that belongs to that account.
@@ -631,7 +664,11 @@ export class StudioController {
                 if (this.deviceTextScope) return this.restoreDeviceTextConflict()
             }).catch(() => {})
         }
-        if (this.disposed) return
+        if (this.disposed) return false
+        if (!this.replicaScopeCurrent()) {
+            session.dispose()
+            return false
+        }
         this.registerImageDrop()
         this.renderInitial()
         lap('render')
@@ -713,6 +750,7 @@ export class StudioController {
         }
         this.editor.on('event', completeDraw)
         this.completedDrawUnsub = () => this.editor.off('event', completeDraw)
+        return true
     }
 
     private hasOnlyFreshCompletedDraws(): boolean {
@@ -900,7 +938,8 @@ export class StudioController {
     }
 
     get hasGuardedOutbox(): boolean {
-        return !this.disposed && this.opts.guardedScope != null && this.guardedScopeCurrent() &&
+        return !this.disposed && (this.opts.replica?.guardedSaves === true || this.session?.hasScopedLayerOutbox === true) &&
+            this.replicaScopeCurrent() &&
             !!this.session?.pendingCount
     }
 
@@ -908,6 +947,27 @@ export class StudioController {
         if (!this.hasGuardedOutbox) return null
         const bytes = await this.session.readGuardedOutbox()
         return this.hasGuardedOutbox ? bytes : null
+    }
+
+    private snapshotRecoveryScope(): string | null {
+        const replica = this.opts.replica
+        return replica && !replica.guardedSaves && replica.account.clerkAccount &&
+            !this.disposed && this.replicaScopeCurrent() ? replica.account.key : null
+    }
+
+    get canRecoverLocalSnapshots(): boolean {
+        return this.snapshotRecoveryScope() !== null
+    }
+
+    async localSnapshotDraftIds(): Promise<string[]> {
+        return this.snapshotRecoveryScope() && this.session ? this.session.localSnapshotDraftIds() : []
+    }
+
+    async exportLocalSnapshotDraft(id: string): Promise<Uint8Array | null> {
+        const owner = this.snapshotRecoveryScope()
+        if (!owner || !this.session) return null
+        const bytes = await this.session.readLocalSnapshotDraft(id)
+        return owner === this.snapshotRecoveryScope() ? bytes : null
     }
 
     private readonly overlayPropsChecks = new Map<TLShape['type'], (props: object) => boolean>()
@@ -952,12 +1012,24 @@ export class StudioController {
      *  optimization, and the next online open records itself. */
     private async recordWebOpen(): Promise<void> {
         try {
-            const { apiBase } = await import('../settings')
-            const { authHeaders } = await import('../authedAsset')
-            await fetch(`${apiBase()}/api/documents/${this.opts.docId}/open`, {
+            const replica = this.opts.replica
+            let relay: string
+            let headers: Record<string, string>
+            if (replica) {
+                relay = replica.account.relay
+                const bearer = await guardedBearer(replica.account)
+                if (!bearer || this.disposed || !this.replicaScopeCurrent()) return
+                headers = { authorization: `Bearer ${bearer}` }
+            } else {
+                const { authHeaders } = await import('../authedAsset')
+                relay = apiBase()
+                headers = await authHeaders(relay)
+            }
+            await fetch(`${relay}/api/documents/${this.opts.docId}/open`, {
                 method: 'POST',
-                headers: { ...(await authHeaders()), 'content-type': 'application/json' },
+                headers: { ...headers, 'content-type': 'application/json' },
                 body: JSON.stringify({ page: this.opts.pageId }),
+                signal: replica?.signal,
             })
         } catch {
             // best-effort
@@ -1108,7 +1180,7 @@ export class StudioController {
         const loaded = await Promise.allSettled(specs.map((s) => document.fonts.load(s)))
         if (loaded.every((r) => r.status === 'rejected')) return
         // A missing optional face must not suppress reflow for the ones that did load.
-        if (this.disposed || !this.session) return
+        if (this.disposed || !this.session || !this.replicaScopeCurrent()) return
         if (!this.session.document.tree().rootText) return // nothing to re-lay out
         this.layoutGen++
         this.requestSceneRebuild()
@@ -1759,7 +1831,7 @@ export class StudioController {
     private readonly loadingNativeImages = new Map<TLAssetId, AbortController>()
 
     private loadNativeImage(id: TLAssetId, filename: string, refresh = false): void {
-        if (!this.guardedScopeCurrent()) return
+        if (!this.replicaScopeCurrent()) return
         const scope = libraryCacheScope()
         if (this.photoOwner && this.photoOwner !== scope) return
         this.photoOwner ??= scope
@@ -1776,7 +1848,7 @@ export class StudioController {
         this.loadingNativeImages.set(id, loading)
         const path = `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`
         const install = (url: string | null) => {
-            if (this.disposed || !this.guardedScopeCurrent() || loading.signal.aborted || !url) return
+            if (this.disposed || !this.replicaScopeCurrent() || loading.signal.aborted || !url) return
             const live = this.editor.getAsset(id)
             if (live?.type === 'image' && live.props.name === filename && live.props.src !== url) {
                 this.remote(() => this.editor.updateAssets([{ ...live, props: { ...live.props, src: url } }]))
@@ -2407,7 +2479,8 @@ export class StudioController {
     }
 
     private ownsDeviceTextConflicts(): boolean {
-        return this.deviceTextScope !== null && this.deviceTextScope === libraryViewScope()
+        return this.replicaScopeCurrent() && this.deviceTextScope !== null &&
+            this.deviceTextScope === libraryViewScope()
     }
 
     private deviceTextConflictPrefix(): string | null {
@@ -2425,6 +2498,7 @@ export class StudioController {
         const prefix = this.deviceTextConflictPrefix()
         try {
             for (const key of prefix && this.ownsDeviceTextConflicts() ? await storage.keys(prefix) : []) {
+                if (this.disposed || !this.ownsDeviceTextConflicts()) return
                 const bytes = await storage.get(key)
                 if (!bytes) continue
                 try {
@@ -2440,7 +2514,8 @@ export class StudioController {
         } catch {
             // An unavailable cache is not a valid draft to display.
         }
-        if (replacing && this.deviceTextConflict === replacing && (!prefix || this.ownsDeviceTextConflicts())) {
+        if (!this.disposed && this.replicaScopeCurrent() && replacing &&
+            this.deviceTextConflict === replacing && (!prefix || this.ownsDeviceTextConflicts())) {
             this.setDeviceTextConflict(null)
         }
     }
@@ -2997,7 +3072,8 @@ export class StudioController {
             const { x, y } = center
             const target = this.listLayers().find((layer) => layer.active)
             const insert = async () => {
-                if (this.imageOwner === null) await this.bindImageOwner()
+                if (this.imageOwnerBinding) await this.imageOwnerBinding
+                else if (this.imageOwner === null) await this.bindImageOwner()
                 const scope = this.currentImageScope()
                 const ownerIsCurrent = () => !!scope && scope === this.currentImageScope()
                 const checkTarget = () => {
@@ -3981,10 +4057,10 @@ export class StudioController {
         // a reconcile already in flight when the page was switched away can
         // resolve after dispose(); the editor is shared and persistent, so a
         // dead session must never paint its page onto whatever page is shown now.
-        if (this.disposed) return
+        if (this.disposed || !this.replicaScopeCurrent()) return
         // A peer update can land before the SDK delivers this frame's user
         // changes. Record those edits before resolving their display gaps.
-        if (this.opts.guardedScope !== undefined || this.browserOrderTies.size) this.editor.store._flushHistory()
+        if (this.opts.replica?.guardedSaves || this.browserOrderTies.size) this.editor.store._flushHistory()
         let inkChanged = false
         let visibilityChanged = false
         let orderChanged = false
@@ -4164,7 +4240,7 @@ export class StudioController {
     }
 
     private canApplyGuardedRepair(basis: OverlayShape): boolean {
-        if (this.disposed || !this.session || !this.guardedScopeCurrent()) return false
+        if (this.disposed || !this.session || !this.replicaScopeCurrent()) return false
         // The SDK listener is frame-batched. An edit can be visible before
         // pendingShapeIds is populated, or before the engine can stage it.
         this.editor.store._flushHistory()
