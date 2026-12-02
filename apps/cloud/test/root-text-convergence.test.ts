@@ -896,12 +896,13 @@ test('an opaque competing root text block refuses the write without changing the
     expect(head(store)).toEqual(stored)
 })
 
-test.each(['mixed', 'native-layer', 'native-ink'] as const)('recoverable ordinary snapshot batches survive a relay restart (%s)', async mode => {
-    const mixed = mode === 'mixed'
+test.each(['mixed', 'default-mixed', 'native-layer', 'native-ink'] as const)('recoverable ordinary snapshot batches survive a relay restart (%s)', async mode => {
+    const mixed = mode === 'mixed' || mode === 'default-mixed'
+    const strict = mode !== 'default-mixed'
     const previous = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
     const { path, initial } = fixture()
-    const startRelay = () => startCloud({ port: 0, db: path, nativeTextConvergence: true, guardedSaveEpoch: '' })
+    const startRelay = () => startCloud({ port: 0, db: path, nativeTextConvergence: strict, guardedSaveEpoch: '' })
     let relay = startRelay()
     try {
         const endpoint = (suffix: string) => `http://127.0.0.1:${relay.port}/api/documents/${notebook}/pages/${page}/${suffix}`
@@ -924,7 +925,7 @@ test.each(['mixed', 'native-layer', 'native-ink'] as const)('recoverable ordinar
                 headers: {
                     authorization, connection: 'close', 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE,
                     'x-weft-native-text-convergence': 'recoverable', 'x-weft-save-epoch': epoch,
-                    'x-snapshot-publication-id': publication, 'x-snapshot-base-seq': String(baseSeq),
+                    'x-snapshot-publication-id': publication, 'x-snapshot-base-seq': revision.split('+')[1]!,
                     'x-base-revision': revision,
                 },
             })
@@ -953,6 +954,24 @@ test.each(['mixed', 'native-layer', 'native-ink'] as const)('recoverable ordinar
         expect(landed.layers().some(layer => layer.label === 'Native layer')).toBe(mode === 'native-layer')
         expect(landed.blocks.filter(block => block.type === 'sceneLineItem' && block.deletedLength === 0))
             .toHaveLength(mode === 'native-ink' ? 1 : 0)
+        if (!strict) {
+            const previousBasis = head(relay.store)
+            const previousSeq = relay.store.latestSnapshotSeq(user, notebook, page)
+            const device = RmDocument.parse(previousBasis.bytes)
+            device.appendLine({
+                kind: 'line', tool: Pen.FINELINER_1, color: PenColor.BLACK, thicknessScale: 1,
+                startingLength: 0, timestamp: crdtId(0, 0), moveId: null,
+                points: [{ x: 10, y: 20, width: 8, speed: 0, direction: 0, pressure: 127 }],
+            }, { authorUuid: tablet })
+            native(relay.store, device, previousBasis.revision)
+            const later = head(relay.store)
+            expect(relay.store.latestSnapshotSeq(user, notebook, page)).toBe(previousSeq)
+            expect(later.revision).not.toBe(previousBasis.revision)
+            const refused = await submit(packet, crypto.randomUUID(), previousBasis.revision)
+            expect(refused.status).toBe(409)
+            expect(await refused.json()).toMatchObject({ reason: 'snapshot-basis' })
+            expect(head(relay.store)).toEqual(later)
+        }
         const ops = relay.store.opsSince(user, notebook, page, 0)
         expect(ops.filter(row => Buffer.compare(row.op, delta) === 0)).toHaveLength(Number(mixed))
         const beforeRestart = head(relay.store)
@@ -1509,4 +1528,56 @@ test.each([false, true])('an exact follow-up keeps its account when the cache pr
         if (previous === undefined) delete process.env.CLOUD_DEV_USER
         else process.env.CLOUD_DEV_USER = previous
     }
+})
+
+test('a default relay rolls back an exact batch that retains more data than its quota', () => {
+    const store = new CloudStore(':memory:')
+    try {
+        const seed = RmDocument.empty(tablet)
+        createRootText(seed)
+        insertText(seed, null, 'Base', { authorUuid: tablet })
+        const initial = store.putSnapshot(user, notebook, page, encodeSnapshot(seed.serialize(), {
+            shapes: [{
+                shapeId: 'shape:retained', kind: 'geo', props: { value: 'a'.repeat(24_000) },
+                x: 0, y: 0, rotation: 0, renderRevision: 'large', state: 'live', rendered: [],
+                version: { ts: 1, actor: tablet },
+            }],
+        }))
+        const before = head(store)
+        const bytesUsed = store.usageBytes(user, 'created')
+        const acceptedChanges = store.changesSince(user, 0)
+        const changed = fork(before.bytes, web, '[WEB]').doc
+        const batch = {
+            snapshot: encodeSnapshot(changed.serialize(), overlay),
+            deltas: [encodeOp({ op: 'delete-object', id: 'different-shape', version: { ts: 1, actor: web } })],
+            author: web,
+        }
+        const wire = encodeSnapshotBatch(batch)
+        const publication = { id: crypto.randomUUID(), baseSeq: initial, ordinaryBase: before.revision }
+        const limit = bytesUsed + wire.length + 512
+        expect(() => store.publishSnapshot(user, notebook, page, wire, publication, () => null, batch, '',
+            (_before, after) => { if (after > limit) throw new Error('Quota limit') })).toThrow('Quota limit')
+        expect(head(store)).toEqual(before)
+        expect(store.changesSince(user, 0)).toEqual(acceptedChanges)
+        expect(store.opsSince(user, notebook, page, 0)).toEqual([])
+        expect(store.usageBytes(user, 'created')).toBe(bytesUsed)
+        expect(store.publishSnapshot(user, notebook, page, wire, publication, () => null, batch))
+            .toMatchObject({ kind: 'accepted', duplicate: false })
+    } finally {
+        store.close()
+    }
+})
+
+test('a legacy text-only snapshot preserves a newer native layer on a strict relay', () => {
+    const { store, initial } = fixture()
+    const browser = fork(initial.bytes, web, '[BROWSER]').doc
+    const device = fork(initial.bytes, tablet, '[TABLET]').doc
+    device.createLayer('New native layer', { authorUuid: tablet })
+    native(store, device, initial.revision)
+
+    const saved = publish(store, browser, initial.revision)
+    const accepted = RmDocument.parse(head(store).bytes)
+    expect(rendered(accepted)).toBe('A[TABLET][BROWSER]🪶Z')
+    expect(accepted.layers().some(layer => layer.label === 'New native layer')).toBe(true)
+    expect(saved.merged).toBe(true)
 })
