@@ -12,7 +12,7 @@ import {
 } from '@weft/rm-format'
 import { paragraphsToRichText } from './device-text-richtext'
 import { buildSvgLines, DeviceTextSvgContent } from './device-text-svg'
-import { glyphAdvanceInk, metricsFor, nativeTextWeight, scriptFontSpans } from './text-metrics'
+import { glyphAdvanceInk, layoutText, metricsFor, nativeTextWeight, scriptFontSpans } from './text-metrics'
 import { OPEN_FONT_ADVANCES } from './noto-font-advances'
 
 describe('native imported indentation before editing', () => {
@@ -114,6 +114,22 @@ test('the native fallback chain preserves primary punctuation and Japanese cover
     expect(glyphAdvanceInk('한', metrics)).toBe(29.4375)
     expect(glyphAdvanceInk('∃', metrics)).toBe(19.1875)
     expect(glyphAdvanceInk('丆', metricsFor(1, 1))).toBe(63.984375)
+})
+
+test('native symbol fallback follows italic style and the paragraph script across formatting', () => {
+    const body = metricsFor(1)
+    const span = (text: string, italic = false) => ({ text, italic, bold: false })
+    expect([...scriptFontSpans([span('←Ⅰ')], body)].map(s => s.scriptFace)).toEqual(['Mono', undefined])
+    expect([...scriptFontSpans([span('←Ⅰ', true)], body)].map(s => s.scriptFace)).toEqual(['Garamond'])
+    for (const [text, local] of [['⋯', false], ['⋯金', false], ['Q⋯金', true], ['金⋯Q', false], ['⋯Я', true]] as const) {
+        const runs = [...scriptFontSpans(Array.from(text, c => span(c)), body)]
+        const target = runs.find(s => s.text.includes('⋯'))!
+        expect(!!target.japaneseLocalized).toBe(local)
+        expect(glyphAdvanceInk('⋯', body, target)).toBe(local ? 2168 / 64 : 32)
+    }
+    const paragraph = { style: 1, spans: [span('Q⋯Q')] }
+    expect(layoutText([paragraph], 89.21875).paras[0]!.lineStarts).toEqual([0])
+    expect(layoutText([paragraph], 89.203125).paras[0]!.lineStarts).toEqual([0, 2])
 })
 
 test('Thai and Lao variable glyphs use the native linear outline advances at each weight', () => {

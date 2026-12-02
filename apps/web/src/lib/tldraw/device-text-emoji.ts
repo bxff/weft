@@ -52,12 +52,15 @@ function scalarPresentation(text: string, italic: boolean): Presentation | undef
     const cp = base.codePointAt(0)!
     if (!wrapFaceHasGlyph('Emoji', cp)) return
     const selector = match[2]
+    const matchingItalic = italic && garamondGlyph(base, true)
+    // Qt itemizes a lone regional indicator as text, even with a selector.
+    // Pairs enter the emoji shaper below and retain their flag ligatures.
+    if (matchingItalic && /\p{Regional_Indicator}/u.test(base)) return 'Garamond'
     if (selector === '\ufe0f' || !selector && /[\p{Emoji_Presentation}\p{Emoji_Modifier_Base}]/u.test(base)) return 'Emoji'
-    for (const family of ['Fallback', 'Mono', 'Japanese'] as const) {
-        if (wrapFaceHasGlyph(family, cp)) {
-            if (family === 'Japanese' && italic && garamondGlyph(base, true)) return 'Garamond'
-            return family
-        }
+    if (wrapFaceHasGlyph('Fallback', cp)) return 'Fallback'
+    if (matchingItalic) return 'Garamond'
+    for (const family of ['Mono', 'Japanese'] as const) {
+        if (wrapFaceHasGlyph(family, cp)) return family
     }
     return 'Emoji'
 }

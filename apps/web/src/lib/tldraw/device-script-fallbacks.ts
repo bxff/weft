@@ -51,5 +51,5 @@ for (const [start, end, width, face] of CJK_RANGES) {
 export function deviceScriptGlyph(ch: string, italic = false) {
     if (ch === '◽\ufe0e' || ch === '◾\ufe0e') return glyphs.get(ch[0]!)
     if (ch === '◽' || ch === '◾') return undefined
-    return glyphs.get(ch) ?? garamondGlyph(ch, italic)
+    return italic ? garamondItalic.get(ch) ?? glyphs.get(ch) : glyphs.get(ch) ?? garamondUpright.get(ch)
 }

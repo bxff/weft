@@ -1,4 +1,4 @@
-Weft Garamond supplies EB Garamond symbols used by native text. Its italic subset also contains the north-west arrow (U+2196), which uses Garamond in italic text presentation and Noto Sans JP in upright text presentation. The regular and italic sources are version 1.000, Copyright 2017 The EB Garamond Project Authors (https://github.com/octaviopardo/EBGaramond12). Both use the SIL Open Font License 1.1, reproduced in ebgaramond.txt.
+Weft Garamond supplies EB Garamond symbols used by native text. The italic subset includes symbols shared with the upright Noto Sans Mono and Japanese faces. For text presentation, native italic Garamond takes precedence over those faces after the primary face and generic Noto Sans. The regular and italic sources are version 1.000, Copyright 2017 The EB Garamond Project Authors (https://github.com/octaviopardo/EBGaramond12). Both use the SIL Open Font License 1.1, reproduced in ebgaramond.txt.
 
 Regular source
 https://fonts.gstatic.com/s/ebgaramond/v17/SlGUmQSNjdsmc35JDF1K5FRyQjgdYxPJ.ttf

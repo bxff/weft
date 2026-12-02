@@ -129,14 +129,14 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 if (b <= a) continue
                 const source = seg.text.slice(a - s0, b - s0)
                 const text = para.lineHyphens[li] && b === end ? source.slice(0, -1) + '-' : source
-                const span = { bold: seg.bold, italic: seg.italic, family: seg.family }
+                const span = { bold: seg.bold, italic: seg.italic, family: seg.family, japaneseLocalized: seg.japaneseLocalized }
                 const fractionGlyphs = fractionLineGlyphs(seg.fractions, a - s0, b - s0)
                 if (para.direction) {
                     const special: { from: number; to: number; run: SvgRun; after?: number }[] = []
-                    for (const { index, segment, parts, feature, kernBeforeInk } of devicePaintRanges(text, m, span, measure, fractionGlyphs)) {
+                    for (const { index, segment, parts, feature, kernBeforeInk, kernAfterInk } of devicePaintRanges(text, m, span, measure, fractionGlyphs)) {
                         special.push({ from: index, to: index + segment.length,
                             run: { ...span, text: segment, xs: [], parts, fractionFeature: feature,
-                                dx: feature ? kernBeforeInk : undefined } })
+                                dx: feature || parts[0]?.replacement ? kernBeforeInk : undefined }, after: kernAfterInk })
                     }
                     for (const { from, to, feature, before, after } of fractionLineStyles(text, m, span, fractionGlyphs)) {
                         if (special.some(entry => entry.from === from && entry.to === to)) continue

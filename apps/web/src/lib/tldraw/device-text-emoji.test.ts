@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { emojiParts, emojiTextFace, EMOJI_FONT, JAPANESE_SYMBOL_FONT } from './device-text-emoji'
-import { glyphAdvanceInk, metricsFor } from './text-metrics'
+import { devicePaintRanges, glyphAdvanceInk, metricsFor, penPositions } from './text-metrics'
 import { loadWrapShaping } from './device-wrap-shaping'
 
 beforeAll(async () => {
@@ -40,5 +40,32 @@ test('the XL heading uses its selected Japanese or italic symbol face at the nat
         const marks = { bold, italic }
         for (const text of ['↖', '↖︎']) expect(glyphAdvanceInk(text, metrics, marks, measure) * 64).toBe(arrow)
         for (const text of ['♥︎', '⚽︎']) expect(glyphAdvanceInk(text, metrics, marks, measure) * 64).toBe(4095)
+    }
+})
+
+test('italic symbol fallback preserves lone indicator text and shaped emoji ligatures', () => {
+    for (const base of ['↔', '↘', '▶', '♾']) {
+        expect(emojiTextFace(base, true)).toBe('Garamond')
+        expect(emojiTextFace(base + '︎', true)).toBe('Garamond')
+        expect(emojiParts(base + '️', true)?.[0]?.family).toBe(EMOJI_FONT)
+    }
+    expect(emojiTextFace('☝︎', true)).toBe('Garamond')
+    expect(emojiTextFace('ℹ︎', true)).toBe('Fallback')
+    expect(emojiTextFace('🇦️', true)).toBe('Garamond')
+    for (const sequence of ['🇺🇳', '👍🏽']) {
+        expect(emojiParts(sequence, true)).toEqual([{ text: sequence, family: EMOJI_FONT, advanceEm: 2600 / 2048 }])
+    }
+})
+
+test('primary text presentation retains both surrounding kerning pairs', () => {
+    const metrics = metricsFor(1)
+    for (const bold of [false, true]) {
+        const span = { bold, italic: true }
+        const plain = penPositions('Q*Q', metrics, span)
+        expect(penPositions('Q*︎Q', metrics, span).xs).toEqual(plain.xs)
+        const [projected] = [...devicePaintRanges('Q*︎Q', metrics, span)]
+        expect(projected!.kernBeforeInk).toBe(plain.xs[1]! - glyphAdvanceInk('Q', metrics, span))
+        expect(projected!.kernAfterInk).toBe(plain.xs[2]! - plain.xs[1]! - glyphAdvanceInk('*', metrics, span))
+        expect(penPositions('Q*️Q', metrics, span).xs).not.toEqual(plain.xs)
     }
 })

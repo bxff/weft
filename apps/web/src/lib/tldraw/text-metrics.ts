@@ -11,6 +11,7 @@ import type { TextParagraph } from '@weft/rm-format'
 import { missingGlyph, REQUIRES_STOCK_SHAPING, SCRIPT_BOX_FONT } from './device-text-missing-glyph'
 import { EMOJI_FONT, JAPANESE_SYMBOL_FONT, emojiParts, emojiTextFace, emojiKerningBase, unqualifiedKeycapBase, type EmojiPart } from './device-text-emoji'
 import { RM_SCALE } from '@weft/rm-ink'
+import localizedJapaneseTicks from './japanese-localized-advances.json'
 import { JAPANESE_ADVANCE_GROUPS, OPEN_FONT_ADVANCES, OPEN_FONT_KERNING, OPEN_FONT_LIGATURES, OPEN_SCRIPT_EXTENTS } from './noto-font-advances'
 
 /** body paragraph baseline->baseline step. */
@@ -247,6 +248,7 @@ export function canvasMeasure(): MeasureFn {
 export const INK_PER_PX = 1 / RM_SCALE
 
 export interface SpanStyle {
+    japaneseLocalized?: boolean
     bold?: boolean
     italic?: boolean
 }
@@ -310,12 +312,45 @@ for (const [designEm, ink, characters] of JAPANESE_ADVANCE_GROUPS) {
     for (const char of characters) japaneseAdvances.set(char, advances)
 }
 
-function usesJapaneseFallback(text: string): boolean {
-    for (const { segment } of wrapUnits(text)) {
-        if (emojiParts(segment)?.some(part => part.family === EMOJI_FONT)) continue
-        for (const char of segment) if (japaneseAdvances.has(char)) return true
+const jpLocalized: Record<number, Record<number, Record<string, number>>> = localizedJapaneseTicks
+const localizedScalars = new Set(Object.keys(localizedJapaneseTicks[32][400]))
+const neutralScript = /[\p{Script=Common}\p{Script=Inherited}\p{Script=Unknown}]/u
+const localizedScript = /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}]/u
+
+// Qt resolves Common characters against the preceding script, or the first
+// strong script when they lead the paragraph. Combining marks stay with
+// their base. Resolve before wrapping or splitting at native formatting.
+function japaneseScriptSpans(spans: readonly TextSpan[], m: StyleMetrics): readonly (TextSpan & SpanStyle)[] {
+    if (!spans.some(span => [...localizedScalars].some(ch => span.text.includes(ch)))) return spans
+    const text = spans.map(span => span.text).join('')
+    const first = Array.from(text).find(ch => !neutralScript.test(ch))
+    let local = !!first && localizedScript.test(first)
+    let seenStrong = false
+    const result: (TextSpan & SpanStyle)[] = []
+    for (const span of spans) {
+        let start = 0
+        let offset = 0
+        const primary = OPEN_FONT_ADVANCES[spanFontKey(m, span)]
+        for (const ch of span.text) {
+            if (!neutralScript.test(ch) && (!seenStrong || !/\p{Mark}/u.test(ch))) {
+                local = localizedScript.test(ch)
+                seenStrong = true
+            }
+            if (local && localizedScalars.has(ch) && primary?.[ch] === undefined &&
+                !openFallbackWidths.has(ch) && !deviceScriptGlyph(ch, span.italic)) {
+                if (start < offset) result.push({ ...span, text: span.text.slice(start, offset) })
+                result.push({ ...span, text: ch, japaneseLocalized: true })
+                start = offset + ch.length
+            }
+            offset += ch.length
+        }
+        if (start < offset) result.push({ ...span, text: span.text.slice(start) })
     }
-    return false
+    return result
+}
+
+export function hasJapaneseAdvance(scalar: string): boolean {
+    return japaneseAdvances.has(scalar)
 }
 
 const SOFT_HYPHEN = '\u00ad'
@@ -356,10 +391,23 @@ function presentationBase(text: string): string | undefined {
     return /^(.)(?:\ufe0e|\ufe0f)$/u.exec(text)?.[1]
 }
 
+function textPresentationWidth(text: string, m: StyleMetrics, span: SpanStyle | undefined, face: ReturnType<typeof emojiTextFace>) {
+    const base = presentationBase(text) ?? text
+    if (face === 'Garamond') {
+        const glyph = garamondGlyph(base, true)
+        if (glyph) return nativeAdvanceInk(glyph.widths[weightIndex[fallbackWeight(m, span)]]!, 1000, m.emInk)
+    }
+    return openFallbackInk(text, m, span) ?? openFallbackInk(base, m, span)
+}
+
 function primaryPresentation(text: string, metrics: StyleMetrics, span?: SpanStyle) {
     const base = presentationBase(text)
     const primary = base && OPEN_FONT_ADVANCES[spanFontKey(metrics, span)]?.[base]
     if (base && primary !== undefined) return { base, widthInk: Number(primary) * metrics.emInk }
+}
+
+function primaryTextSelector(unit: string, metrics: StyleMetrics, span?: SpanStyle): string | undefined {
+    if (unit.endsWith('\ufe0e')) return primaryPresentation(unit, metrics, span)?.base
 }
 
 export function positionedDeviceParts(text: string, metrics: StyleMetrics, span?: SpanStyle, measure?: MeasureFn, feature?: FractionFeature): DevicePaintPart[] | undefined {
@@ -376,7 +424,7 @@ export function positionedDeviceParts(text: string, metrics: StyleMetrics, span?
     const base = presentationBase(text)
     const textFace = emojiTextFace(text, span?.italic)
     if (base && (textFace || deviceScriptGlyph(text)?.face === 'Mono')) {
-        const widthInk = openFallbackInk(text, metrics, span) ?? openFallbackInk(base, metrics, span)
+        const widthInk = textPresentationWidth(text, metrics, span, textFace)
         if (widthInk !== undefined) return [{ text: base, widthInk, replacement: 'presentation' }]
     }
     const missing = missingGlyph(text, metrics.emInk, nativeTextWeight(metrics.emInk, span), span?.italic)
@@ -390,13 +438,25 @@ export function* devicePaintRanges(
     if (!/[^\x00-\x7f]/.test(text)) return
     let index = 0
     let previous = ''
-    for (const { segment, glyph, feature } of linePaintUnits(text, metrics, span, fragments)) {
+    const units = linePaintUnits(text, metrics, span, fragments)
+    let unit = units.next()
+    while (!unit.done) {
+        const { segment, glyph, feature } = unit.value
+        unit = units.next()
         const parts = positionedDeviceParts(segment, metrics, span, measure, feature)
         if (parts) {
-            const kernBeforeInk = emojiKerningBase(segment)
+            // A primary text presentation stays in the surrounding shaping
+            // item. The browser projects its visible base in a separate box,
+            // so carry kerning across both edges of that box.
+            const primaryText = primaryTextSelector(segment, metrics, span)
+            const kernBeforeInk = primaryText || emojiKerningBase(segment)
                 ? pairKernInk(metrics, span, previous, glyph, measure)
                 : 0
-            yield { index, segment, parts, kernBeforeInk, feature }
+            const next = unit.done ? undefined : unit.value.glyph
+            const kernAfterInk = primaryText && next && !primaryTextSelector(next, metrics, span) && !emojiKerningBase(next)
+                ? pairKernInk(metrics, span, glyph, next, measure)
+                : 0
+            yield { index, segment, parts, kernBeforeInk, kernAfterInk, feature }
         }
         index += segment.length
         if (!isHiddenBreak(segment)) previous = glyph
@@ -515,8 +575,7 @@ export function glyphAdvanceInk(
     if (presentation) return presentation.widthInk
     const textFace = emojiTextFace(ch, span?.italic)
     if (textFace) {
-        const base = presentationBase(ch) ?? ch
-        const width = openFallbackInk(ch, m, span) ?? openFallbackInk(base, m, span)
+        const width = textPresentationWidth(ch, m, span, textFace)
         if (width !== undefined) return width
     }
     const font = spanFontKey(m, span)
@@ -542,6 +601,10 @@ export function glyphAdvanceInk(
         const baseAdvance = OPEN_FONT_ADVANCES[font]?.[base]
         if (baseAdvance !== undefined) return baseAdvance * m.emInk +
             marks.reduce((extra, mark) => extra + (openFallbackInk(mark, m, span, true) ?? 0), 0)
+    }
+    if (span?.japaneseLocalized) {
+        const ticks = jpLocalized[m.emInk]?.[nativeTextWeight(m.emInk, span)]?.[ch]
+        if (ticks !== undefined) return ticks / 64
     }
     const japanese = japaneseAdvances.get(ch)?.ink[m.emInk]
     if (japanese !== undefined && (!measure || measure.japaneseFontReady?.())) return japanese
@@ -580,8 +643,8 @@ function pairKernInk(m: StyleMetrics, span: SpanStyle | undefined, previous: str
     const primary = OPEN_FONT_ADVANCES[face]
     const fractionLeft = primary?.['0.numr'] !== undefined ? fractionGlyphs(previous)?.at(-1)?.glyph : undefined
     const fractionRight = primary?.['0.numr'] !== undefined ? fractionGlyphs(next)?.[0]?.glyph : undefined
-    const left = fractionLeft ?? forms?.[previous] ?? previous
-    const right = fractionRight ?? forms?.[next] ?? next
+    const left = fractionLeft ?? forms?.[previous] ?? primaryTextSelector(previous, m, span) ?? previous
+    const right = fractionRight ?? forms?.[next] ?? primaryTextSelector(next, m, span) ?? next
     const leftPrimary = primary?.[left.normalize('NFC')] !== undefined
     const rightPrimary = primary?.[right.normalize('NFC')] !== undefined
     if (leftPrimary !== rightPrimary) return 0
@@ -791,7 +854,7 @@ export function* fontPaintUnits(text: string, metrics: StyleMetrics, span?: Span
     }
 }
 
-type TextSpan = TextParagraph['spans'][number]
+type TextSpan = TextParagraph['spans'][number] & SpanStyle
 function visibleTextMarks(source: readonly TextSpan[]): readonly TextSpan[] {
     if (!source.some(span => span.hideBold || span.hideItalic)) return source
     const runs: TextSpan[] = []
@@ -835,7 +898,11 @@ export function textPaintSpans(source: readonly TextSpan[]): readonly TextSpan[]
 export function japaneseEditorSpacing(spans: readonly TextSpan[], style: StyleMetrics) {
     const ranges: { from: number; to: number; spacingInk: number }[] = []
     let offset = 0
-    for (const span of textPaintSpans(spans)) {
+    for (const span of scriptFontSpans(textPaintSpans(spans), style)) {
+        if (span.family) {
+            offset += span.text.length
+            continue
+        }
         const primary = OPEN_FONT_ADVANCES[spanFontKey(style, span)]
         for (const { segment } of wrapUnits(span.text)) {
             const from = offset
@@ -928,7 +995,11 @@ function* indicScriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics
 }
 
 export function* scriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetrics): Iterable<TextSpan & { family?: string; scriptFace?: DeviceScriptFace; indicMark?: boolean }> {
-    for (const span of indicScriptFontSpans(spans, metrics)) {
+    for (const span of indicScriptFontSpans(japaneseScriptSpans(spans, metrics), metrics)) {
+        if (span.japaneseLocalized) {
+            yield { ...span, family: `'Weft Japanese Localized ${metrics.emInk}'` }
+            continue
+        }
         if (span.family || !/[^ -~]/.test(span.text)) {
             yield span
             continue
@@ -941,7 +1012,8 @@ export function* scriptFontSpans(spans: readonly TextSpan[], metrics: StyleMetri
             // Compatibility ideographs may use a different native fallback
             // from their unified equivalents. Look up the authored scalar first.
             const base = Array.from(segment)[0]!
-            const selected = deviceScriptGlyph(segment, span.italic) ?? deviceScriptGlyph(base, span.italic) ?? deviceScriptGlyph(normalized, span.italic)
+            const italicFace = emojiTextFace(segment, span.italic) === 'Garamond'
+            const selected = italicFace ? garamondGlyph(base, true) : deviceScriptGlyph(segment, span.italic) ?? deviceScriptGlyph(base, span.italic) ?? deviceScriptGlyph(normalized, span.italic)
             const next = primary?.[base] === undefined && !openFallbackWidths.has(base) && !emojiParts(segment, span.italic)
                 ? selected?.face : undefined
             if (face === next) continue
@@ -1045,9 +1117,9 @@ function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure:
                 continue
             }
             let painted = 0
-            for (const { index, parts, segment, kernBeforeInk } of devicePaintRanges(text, m, r.span, measure)) {
+            for (const { index, parts, segment, kernBeforeInk, kernAfterInk } of devicePaintRanges(text, m, r.span, measure)) {
                 if (painted < index) advance += measure(text.slice(painted, index), r.font, direction)
-                advance += (kernBeforeInk + parts.reduce((total, part) => total + part.widthInk, 0)) * scale
+                advance += (kernBeforeInk + kernAfterInk + parts.reduce((total, part) => total + part.widthInk, 0)) * scale
                 painted = index + segment.length
             }
             if (painted < text.length) advance += measure(text.slice(painted), r.font, direction)
@@ -1077,7 +1149,7 @@ function wrapParagraph(
 ): Pick<ParagraphLayout, 'lineStarts' | 'lineWidthsInk' | 'lineHyphens' | 'direction' | 'hasBearingBreak'> {
     const text = spans.map((s) => s.text).join('')
     const direction = paragraphDirection(text)
-    const painted = textPaintSpans(spans)
+    const painted = japaneseScriptSpans(textPaintSpans(spans), m)
     const shapedWidth = measure && direction && (measure.supportsShaping?.() ?? true)
         ? measureShapedText(painted, m, measure, direction)
         : undefined
@@ -1259,20 +1331,22 @@ const COMMON_OR_INHERITED = /[\p{Script=Common}\p{Script=Inherited}]/u
 const EMOJI_ITEM = /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u
 const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u
 
-interface FallbackItem { start: number; end: number; generic: boolean; secondary: boolean; garamond: boolean }
+interface FallbackItem { start: number; end: number; generic: boolean; secondary: boolean; garamond: boolean; emoji: boolean }
 
-function openFallbackRuns(spans: readonly TextSpan[], m: StyleMetrics): FallbackItem[] {
+function openFallbackRuns(spans: readonly TextSpan[], m: StyleMetrics, measure?: MeasureFn): FallbackItem[] {
     const runs: FallbackItem[] = []
     let offset = 0
     for (const span of textPaintSpans(spans)) {
         const primary = OPEN_FONT_ADVANCES[spanFontKey(m, span)]
         const usesFallback = (ch: string) => primary?.[ch] === undefined && openFallbackWidths.has(ch) &&
             (ch === ZERO_WIDTH_SPACE || !IGNORABLE.test(ch))
-        if (Array.from(span.text.normalize('NFC')).some(ch => usesFallback(ch) || devanagariWidths.has(ch) || garamondGlyph(ch, span.italic))) {
+        const modifier = /\p{Emoji_Modifier}/u.test(span.text) && measure?.emojiFontReady?.(EMOJI_FONT)
+        if (modifier || Array.from(span.text.normalize('NFC')).some(ch => usesFallback(ch) || devanagariWidths.has(ch) || garamondGlyph(ch, span.italic))) {
             let start = offset
             let generic = false
             let secondary = false
             let garamond = false
+            let emoji = false
             let script: RegExp | undefined
             for (const { index, segment } of wrapUnits(span.text)) {
                 const chars = segment.normalize('NFC')
@@ -1281,14 +1355,19 @@ function openFallbackRuns(spans: readonly TextSpan[], m: StyleMetrics): Fallback
                 const nextScript = mark ? undefined : FALLBACK_SCRIPTS.find(pattern => pattern.test(base))
                 const other = EMOJI_ITEM.test(chars) || (!nextScript && !mark && !COMMON_OR_INHERITED.test(base))
                 if (other || (script && nextScript && script !== nextScript)) {
-                    if (generic || secondary || garamond) runs.push({ start, end: offset + index, generic, secondary, garamond })
+                    if (generic || secondary || garamond || emoji) runs.push({ start, end: offset + index, generic, secondary, garamond, emoji })
                     start = offset + index + (other ? segment.length : 0)
                     generic = false
                     secondary = false
                     garamond = false
+                    emoji = false
                     script = undefined
                 }
                 if (other) continue
+                // A separate modifier glyph participates in the surrounding
+                // text item. Its font extents therefore apply on either side
+                // of a wrap even when the modifier itself is on another line.
+                if (modifier && /\p{Emoji_Modifier}/u.test(base)) emoji = true
                 if (nextScript) script = nextScript
                 for (const ch of chars) {
                     if (garamondGlyph(ch, span.italic)) garamond = true
@@ -1296,7 +1375,7 @@ function openFallbackRuns(spans: readonly TextSpan[], m: StyleMetrics): Fallback
                     if (usesFallback(ch) || script === INDIC_SCRIPT && openFallbackWidths.has(ch)) generic = true
                 }
             }
-            if (generic || secondary || garamond) runs.push({ start, end: offset + span.text.length, generic, secondary, garamond })
+            if (generic || secondary || garamond || emoji) runs.push({ start, end: offset + span.text.length, generic, secondary, garamond, emoji })
         }
         offset += span.text.length
     }
@@ -1319,7 +1398,6 @@ function lineMetrics(text: string, style: StyleMetrics, generic: boolean, second
     if (secondary) faces.push({ ascent: 896 / 1000, descent: 408 / 1000 })
     if (ARABIC_SCRIPT.test(text)) faces.push(OPEN_SCRIPT_EXTENTS.Arabic)
     if (HEBREW_SCRIPT.test(text)) faces.push(OPEN_SCRIPT_EXTENTS.Hebrew)
-    if (usesJapaneseFallback(text)) faces.push(OPEN_SCRIPT_EXTENTS.Japanese)
     const boxGlyphs = REQUIRES_STOCK_SHAPING.test(text)
         ? Array.from(wrapUnits(text.trimEnd()), ({ segment }) => {
             if (/^[\p{Default_Ignorable_Code_Point}\p{Control}]+$/u.test(segment)) return undefined
@@ -1373,17 +1451,23 @@ export function layoutText(
             ? widthInk - inset - width
             : inset)
         const text = p.spans.map(span => span.text).join('')
-        const fallbackRuns = openFallbackRuns(p.spans, m)
+        const fallbackRuns = openFallbackRuns(p.spans, m, measure)
         const scriptRuns: { start: number; end: number; face: LineFace }[] = []
         if (/[^ -~]/.test(text)) {
             let offset = 0
             for (const span of scriptFontSpans(textPaintSpans(p.spans), m)) {
                 const end = offset + span.text.length
+                if (span.japaneseLocalized) scriptRuns.push({ start: offset, end, face: 'JapaneseSymbols' })
                 if (span.scriptFace) scriptRuns.push({ start: offset, end, face: span.scriptFace })
-                if (measure?.emojiFontReady) {
+                if (!span.family || measure?.emojiFontReady) {
                     for (const { index, segment } of wrapUnits(span.text)) {
                         const start = offset + index
                         const end = start + segment.length
+                        if (!span.family && Array.from(segment).some(hasJapaneseAdvance) &&
+                            !emojiParts(segment, span.italic)?.some(part => part.family === EMOJI_FONT)) {
+                            scriptRuns.push({ start, end, face: 'JapaneseSymbols' })
+                        }
+                        if (!measure?.emojiFontReady) continue
                         const face = emojiTextFace(segment, span.italic)
                         if (face) scriptRuns.push({ start, end, face })
                         for (const part of availableEmojiParts(segment, measure, span.italic) ?? []) {
@@ -1409,6 +1493,7 @@ export function layoutText(
                 generic ||= fallbackRuns[j]!.generic
                 secondary ||= fallbackRuns[j]!.secondary
                 if (fallbackRuns[j]!.garamond) scripts.add('Garamond')
+                if (fallbackRuns[j]!.emoji) scripts.add('Emoji')
             }
             while (scriptRuns[nextScript] && scriptRuns[nextScript]!.end <= start) nextScript++
             for (let j = nextScript; scriptRuns[j] && scriptRuns[j]!.start < end; j++) scripts.add(scriptRuns[j]!.face)

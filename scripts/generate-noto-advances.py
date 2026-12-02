@@ -157,7 +157,7 @@ with TTFont(fonts / fallback_faces["Japanese"]) as font:
     weights = [font.getGlyphSet(location={"wght": weight}) for weight in (400, 500, 700)]
     for code, glyph in sorted(cmap.items()):
         char = chr(code)
-        if all(char in data[key] for key in faces):
+        if all(char in data[key] for key in face_files if face_files[key].suffix == ".woff2"):
             continue
         widths = {face[glyph].width for face in weights}
         assert len(widths) == 1

@@ -49,7 +49,7 @@ function lineBoxes(doc: Node, widthInk: number): DecorationSet {
                 const start = pos + 1 + spanStart
                 decorations.push(Decoration.inline(start, start + span.text.length, { style: `font-family:${span.family}` }))
             }
-            for (const { index: from, segment, parts, kernBeforeInk } of devicePaintRanges(span.text, style, span, measure)) {
+            for (const { index: from, segment, parts, kernBeforeInk, kernAfterInk } of devicePaintRanges(span.text, style, span, measure)) {
                 const start = pos + 1 + spanStart + from
                 const end = start + segment.length
                 const first = parts[0]!
@@ -76,6 +76,9 @@ function lineBoxes(doc: Node, widthInk: number): DecorationSet {
                         style: (kernBeforeInk && !layout.lineStarts.includes(spanStart + from)
                             ? 'margin-inline-start:' + kernBeforeInk * RM_SCALE + 'px;'
                             : '') +
+                            (kernAfterInk && !layout.lineStarts.includes(spanStart + from + segment.length)
+                                ? 'margin-inline-end:' + kernAfterInk * RM_SCALE + 'px;'
+                                : '') +
                             '--weft-emoji-width:' + widthInk * RM_SCALE + 'px;' +
                             '--weft-emoji-second-x:' + first.widthInk * RM_SCALE + 'px;' +
                             '--weft-emoji-tail-spacing:' + tailSpacing * RM_SCALE + 'px;' +

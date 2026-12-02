@@ -39,11 +39,28 @@ test('line fit separates a modifier from an ordinary letter while keeping a join
     const metrics = metricsFor(1)
     for (const [prefix, word, split] of [['HH ', 'A🏻', 4], ['HH ', '👍🏽', 3]] as const) {
         const line = prefix + word
-        const span = { text: line + ' Z', italic: true }
+        const span = { text: line + ' Z', bold: false, italic: true }
         const available = 8 + penPositions(line, metrics, span, measure).end +
             createTerminalReserve([span], metrics)(0, line.length)
         const wraps = (width: number) => layoutText([{ style: 1, spans: [span] }], width, measure).paras[0]!.lineStarts
         expect(wraps(available)).toEqual([0, line.length + 1])
         expect(wraps(available - 1 / 64)).toEqual([0, split])
     }
+})
+
+test('a separate modifier shares extents within its formatted script item', () => {
+    const measure = Object.assign(() => 0, { nativeSize: true, emojiFontReady: () => true })
+    const spans = (text: string) => [{ text }]
+    const boxes = (runs: { text: string; italic?: boolean }[]) => {
+        const styled = runs.map(span => ({ bold: false, italic: false, ...span }))
+        return layoutText([{ style: 1, spans: styled }], 112, measure).paras[0]!.lineBoxes
+            .map(line => line.baseline - line.top)
+    }
+    const primary = boxes(spans('NNN'))[0]
+    const emoji = boxes(spans('👍🏽'))[0]
+    expect(emoji).toBeGreaterThan(primary!)
+    expect(boxes(spans('NNN QQQ Q🏽 AAA ZZZ'))).toEqual([emoji, emoji, emoji, emoji, emoji])
+    expect(boxes([{ text: 'NNN QQQ ' }, { text: 'Q🏽', italic: true }, { text: ' AAA ZZZ' }]))
+        .toEqual([primary, emoji, emoji, primary, primary])
+    expect(boxes(spans('NNN QQQ 👍🏽 AAA ZZZ'))).toEqual([primary, primary, emoji, primary, primary])
 })
