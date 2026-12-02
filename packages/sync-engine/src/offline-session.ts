@@ -1338,6 +1338,7 @@ export class OfflineSession {
         if (this.disposed || gen !== this.generation || !this.pendingOps.length || this.publication) return
         await this.writePending(async () => {
             if (this.disposed || gen !== this.generation || !this.pendingOps.length || this.publication) return
+            if (!this.storage.setStrict) throw new Error('Verified local save storage is required')
             const relayEpoch = this.checkpointRelayAuthority
             if (this.tracksRelayAuthority && (!relayEpoch || this.pendingRelayAuthority !== relayEpoch ||
                 this.admittingRelayAuthority !== relayEpoch)) {
@@ -1362,7 +1363,9 @@ export class OfflineSession {
                 payload: isOps ? JSON.stringify({ baseSeq, batch: { ops: blobs.map(encodePublicationBytes), author } })
                     : encodePublicationBytes(encodeSnapshotBatch({ snapshot: encodeSnapshot(doc.serialize(), overlay), deltas: blobs, author })),
             }
-            await this.storage.set(this.pendingKey(), encodePending(this.pendingOps, publication, this.pendingRelayAuthority))
+            // The relay may commit before the browser sees its reply. A
+            // power loss must restore this exact request instead of its raw ops.
+            await this.storage.setStrict(this.pendingKey(), encodePending(this.pendingOps, publication, this.pendingRelayAuthority))
             this.publication = publication
         })
     }
