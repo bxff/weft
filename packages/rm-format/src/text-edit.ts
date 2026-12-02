@@ -366,6 +366,8 @@ export interface RootTextMergeLineage {
     result?: RootTextLineage | undefined
     /** The publisher's version, when its wire projection can be verified. */
     ancestor?: RmDocument
+    /** The edited branch is merged into the already accepted native page. */
+    ancestorIsIncoming?: true
 }
 
 function textAuthorSlots(block: RootTextBlock | null): Set<number> {
@@ -848,15 +850,21 @@ function mergeTextRuns(
     const ancestorRuns = new Map<string, TextItem>()
     if (ancestorDoc?.rootTextBlock) {
         const authors = ancestorDoc.authorTable()
+        const incomingEdit = lineage?.ancestorIsIncoming === true
+        const ancestorProjection = incomingEdit ? lineage?.relay : publisher
         for (const item of ancestorDoc.rootTextBlock.textItems) {
-            if (item.valueWire) ancestorRuns.set(textIdentity(item.itemId, authors, publisher), item)
+            if (item.valueWire) ancestorRuns.set(textIdentity(item.itemId, authors, ancestorProjection), item)
         }
         for (const c of ancestorDoc.rootTextBlock.textItems.flatMap(charsIn)) {
-            ancestor.set(textIdentity(c.itemId, authors, publisher), c)
+            ancestor.set(textIdentity(c.itemId, authors, ancestorProjection), c)
         }
-        const relay = new Set(incomingCharacters.map(c => incomingIdentity(c.itemId)))
-        if (baseCharacters.some(c => c.deletedLength > 0 && ancestor.has(baseIdentity(c.itemId))
-            && !relay.has(baseIdentity(c.itemId)))) {
+        const edited = incomingEdit ? incomingCharacters : baseCharacters
+        const editedIdentity = incomingEdit ? incomingIdentity : baseIdentity
+        const accepted = incomingEdit ? baseCharacters.map(c => baseIdentity(c.itemId))
+            : incomingCharacters.map(c => incomingIdentity(c.itemId))
+        const checkpoint = new Set(accepted)
+        if (edited.some(c => c.deletedLength > 0 && ancestor.has(editedIdentity(c.itemId))
+            && !checkpoint.has(editedIdentity(c.itemId)))) {
             throw new RootTextIdentityConflict('A root text deletion refers to an identity missing from the checkpoint')
         }
     }
