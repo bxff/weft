@@ -31,6 +31,40 @@ function tabletFile() {
     return doc.serialize()
 }
 
+test('a solitary tablet cannot publish from a revision ahead of the restored relay', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:' })
+    const token = relay.store.mintDeviceToken(USER, 'restarting tablet')
+    const endpoint = `http://localhost/api/documents/${DOC}/pages/${PAGE}/rm`
+    const upload = (base: string, body: Uint8Array) => relay.fetch(new Request(endpoint, {
+        method: 'PUT',
+        headers: { 'x-device-token': token, 'x-base-revision': base },
+        body: Buffer.from(body),
+    }))
+    try {
+        const checkpoint = relay.store.putSnapshot(...PAGE_KEY, encodeSnapshot(blank, overlay))
+        relay.store.appendOps(...PAGE_KEY, [operation], 'browser')
+        const before = relay.store.reconstructDevicePage(...PAGE_KEY)
+        const opHead = relay.store.latestOpSeq(...PAGE_KEY)
+        const changes = relay.store.changesSince(USER, 0)
+        const edit = tabletFile()
+        for (const base of [`ops:0+${checkpoint + 1}`, `ops:${opHead + 1}+${checkpoint}`, `ops:${opHead + 1}`]) {
+            for (const bytes of [edit, before.bytes]) {
+                const refused = await upload(base, bytes)
+                expect(refused.status).toBe(422)
+                expect(await refused.json()).toMatchObject({
+                    reason: 'missing-tablet-base', currentRevision: before.revision,
+                })
+            }
+        }
+        expect(relay.store.reconstructDevicePage(...PAGE_KEY)).toEqual(before)
+        expect(relay.store.changesSince(USER, 0)).toEqual(changes)
+        // A genuinely older operation cursor remains a valid starting point.
+        expect((await upload(`ops:0+${checkpoint}`, edit)).status).toBe(200)
+    } finally {
+        relay.stop()
+    }
+})
+
 test('a tablet download uses one checkpoint, operation tail and revision when a peer publishes', () => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-tablet-read-'))
     const dbPath = join(dir, 'relay.sqlite')
