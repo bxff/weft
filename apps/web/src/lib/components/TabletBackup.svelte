@@ -31,6 +31,7 @@
             Connect a USB data cable, unlock the tablet, and
             <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files"
                 class="wf-link" target="_blank" rel="noreferrer">turn on the stock USB web interface</a>.
+            On the tablet, find it under <strong>Settings › General settings › Storage</strong>.
             Download any cloud-only files you want to keep onto the tablet first.
             USB backup does not need a Weft account or Connect.
         </p>
