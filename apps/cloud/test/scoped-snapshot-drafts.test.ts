@@ -39,7 +39,7 @@ test.each([
     'ordinary success', 'pure ink',
 ] as const)('scoped snapshot recovery against the real relay (%s)', async cut => {
     const savedDev = process.env.CLOUD_DEV_USER
-    process.env.CLOUD_DEV_USER = '1'
+    const realFetch = globalThis.fetch
     const doc = crypto.randomUUID(), page = crypto.randomUUID()
     const row = [user, doc, page] as const
     const own = 'page/' + doc + '/' + page + '/'
@@ -60,54 +60,57 @@ test.each([
         }
     }
     const storage = new Disk()
-    const relay = startCloud({ port: 0, db: ':memory:' })
-    const proxy = Bun.serve({
-        hostname: '127.0.0.1', port: 0,
-        async fetch(request) {
-            const path = new URL(request.url)
-            const mutation = path.pathname.startsWith('/api/documents/' + doc + '/pages/' + page + '/') &&
-                (request.method === 'POST' || request.method === 'PUT')
-            const resource = path.pathname.split('/').at(-1)
-            if (mutation) {
-                const keys = await storage.keys(draftPrefix)
-                sealed.push(keys[0] ? await storage.get(keys[0]) : null)
-                if (resource === 'snapshot' && (cut === 'snapshot rejected' || existingInk)) {
-                    writes.push('PUT snapshot 507')
-                    return Response.json({ error: 'injected failure' }, { status: 507 })
-                }
-            }
-            const origin = 'http://127.0.0.1:' + relay.port
-            const headers = new Headers(request.headers)
-            headers.set('accept-encoding', 'identity')
-            const reply = await fetch(new Request(origin + path.pathname + path.search, request), { headers })
-            if (mutation) {
-                writes.push(request.method + ' ' + resource + ' ' + reply.status)
-                if (resource === 'ops' && cut === 'account switched after append') scope = 'replacement'
-                if (resource === 'ops' && cut === 'append acknowledgment lost') {
-                    await reply.body?.cancel()
-                    return Response.json({ error: 'injected lost acknowledgment' }, { status: 504 })
-                }
-            }
-            return reply
-        },
-    })
-    const source = new HttpTransport({ baseUrl: proxy.url.origin, getAuthToken: () => 'dev:' + user })
-    source.subscribe = () => () => {}
-    const open = (disk: MemoryStorage) => OfflineSession.open(disk, source, doc, page, {
-        clientId: author, authorUuid: author, snapshotRecoveryScope: () => scope,
-        onPatch() {}, retryIntervalMs: 100_000,
-    })
+    let relay: ReturnType<typeof startCloud> | undefined
+    let source: HttpTransport | undefined
     let editor: OfflineSession | undefined
     let clean: OfflineSession | undefined
-    const remote = () => RmDocument.parse(relay.store.reconstructDevicePage(...row).bytes)
     try {
+        process.env.CLOUD_DEV_USER = '1'
+        const cloud = startCloud({ port: 0, db: ':memory:' })
+        relay = cloud
+        const origin = 'http://127.0.0.1:' + cloud.port
+        const pagePath = '/api/documents/' + doc + '/pages/' + page + '/'
+        // Intercept only this fixture's requests and use the real relay's
+        // HTTP handler directly so page assertions don't depend on TCP timing.
+        globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = new URL(input instanceof Request ? input.url : input.toString())
+            if (url.origin !== origin || !url.pathname.startsWith(pagePath)) return realFetch(input, init)
+            const request = new Request(input, init)
+            const headers = new Headers(request.headers)
+            headers.set('accept-encoding', 'identity')
+            const send = () => cloud.fetch(new Request(request, { headers }))
+            if (request.method !== 'POST' && request.method !== 'PUT') return send()
+            const resource = url.pathname.slice(pagePath.length)
+            const keys = await storage.keys(draftPrefix)
+            sealed.push(keys[0] ? await storage.get(keys[0]) : null)
+            if (resource === 'snapshot' && (cut === 'snapshot rejected' || existingInk)) {
+                writes.push('PUT snapshot 507')
+                return Response.json({ error: 'injected failure' }, { status: 507 })
+            }
+            const reply = await send()
+            writes.push(request.method + ' ' + resource + ' ' + reply.status)
+            if (resource === 'ops' && cut === 'account switched after append') scope = 'replacement'
+            if (resource === 'ops' && cut === 'append acknowledgment lost') {
+                await reply.body?.cancel()
+                return Response.json({ error: 'injected lost acknowledgment' }, { status: 504 })
+            }
+            return reply
+        }, { preconnect: realFetch.preconnect })
+        const transport = new HttpTransport({ baseUrl: origin, getAuthToken: () => 'dev:' + user })
+        source = transport
+        transport.subscribe = () => () => {}
+        const open = (disk: MemoryStorage) => OfflineSession.open(disk, transport, doc, page, {
+            clientId: author, authorUuid: author, snapshotRecoveryScope: () => scope,
+            onPatch() {}, retryIntervalMs: 100_000,
+        })
+        const remote = () => RmDocument.parse(cloud.store.reconstructDevicePage(...row).bytes)
         const before = RmDocument.empty(author)
         createRootText(before)
         insertText(before, null, original, { authorUuid: author })
-        relay.store.putSnapshot(...row, encodeSnapshot(before.serialize(), { shapes: [] }))
+        cloud.store.putSnapshot(...row, encodeSnapshot(before.serialize(), { shapes: [] }))
         if (existingInk) {
             const { deltas } = applyOps(RmDocument.parse(before.serialize()), { shapes: [] }, [stroke], { authorUuid: author })
-            relay.store.appendOps(...row, deltas.map(encodeOp), author)
+            cloud.store.appendOps(...row, deltas.map(encodeOp), author)
         }
         editor = await open(storage)
         await editor.reconcile()
@@ -180,12 +183,15 @@ test.each([
         expect(inkCount(clean.document)).toBe(inkCount(remote()))
         expect(writes).toEqual(expected)
     } finally {
-        await editor?.disposeAndDrainLocalWrites()
-        await clean?.disposeAndDrainLocalWrites()
-        source.close()
-        proxy.stop(true)
-        relay.stop()
-        if (savedDev === undefined) delete process.env.CLOUD_DEV_USER
-        else process.env.CLOUD_DEV_USER = savedDev
+        try {
+            await editor?.disposeAndDrainLocalWrites()
+            await clean?.disposeAndDrainLocalWrites()
+        } finally {
+            globalThis.fetch = realFetch
+            if (savedDev === undefined) delete process.env.CLOUD_DEV_USER
+            else process.env.CLOUD_DEV_USER = savedDev
+            source?.close()
+            relay?.stop()
+        }
     }
 })

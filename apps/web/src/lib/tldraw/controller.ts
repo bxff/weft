@@ -572,6 +572,9 @@ export class StudioController {
                 guardedSaves,
                 ...(!guardedSaves && this.opts.replica?.account.clerkAccount && {
                     snapshotRecoveryScope: () => this.snapshotRecoveryScope(),
+                    ...(import.meta.env.PUBLIC_SCOPED_EXACT_SAVES === '1' && {
+                        scopedExactSaveScope: () => this.snapshotRecoveryScope() ? libraryViewScope() : null,
+                    }),
                 }),
                 ...(guardedSaves && { canApplyGuardedRepair: (shape: OverlayShape) => this.canApplyGuardedRepair(shape) }),
                 ...(this.interruptedImageRecovery === 'enabled' && {
@@ -889,7 +892,7 @@ export class StudioController {
 
     get hasGuardedOutbox(): boolean {
         return !this.disposed && this.replicaScopeCurrent() && !!this.session?.pendingCount &&
-            (this.opts.replica?.guardedSaves === true || this.session.hasScopedTextOutbox)
+            (this.opts.replica?.guardedSaves === true || this.session.hasScopedLayerOutbox || this.session.hasScopedTextOutbox)
     }
 
     async exportGuardedOutbox(): Promise<Uint8Array | null> {
