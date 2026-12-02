@@ -101,9 +101,9 @@ test('an unrelated edit keeps competing legacy style registers byte-for-byte', a
     setParagraphStyle(doc, key(14), ParagraphStyle.CHECKBOX, author)
     doc = reopen(doc)
     const registers = Array.from(doc.tree().rootText!.styles)
-    // The two live-key observations disagree. The editor cannot normalize
-    // them when it only needs to insert a character in the other paragraph.
-    expect(paragraphStyleShadows(doc.tree().rootText!).get(0)).toBeUndefined()
+    // Only the first register supplies the visible style. Adding a character
+    // in another paragraph preserves both registers, including the inactive one.
+    expect(paragraphStyleShadows(doc.tree().rootText!).get(0)).toEqual(['1:17'])
     insertText(doc, key(22), '!', author)
     doc = reopen(doc)
     expect(Array.from(doc.tree().rootText!.styles)).toEqual(registers)
@@ -148,6 +148,45 @@ test('independent native text runs keep their serialized order through reload an
             expect(chars(doc)).toBe(expected.replace('A', 'AQ'))
             deleteText(doc, [id])
             expect(chars(reopen(doc))).toBe(expected)
+        }
+    }
+})
+
+test('the earliest serialized register wins across live, canonical and missing paragraph anchors', () => {
+    const zero = crdtId(0, 0)
+    for (const [offsetA, offsetB] of [[-1, 0], [2, 3], [3, 1], [5, 7], [-1, 60], [5, 60]] as const) {
+        for (const reversed of [false, true]) {
+            for (const reverseStamps of [false, true]) {
+                const doc = RmDocument.empty(author.authorUuid)
+                createRootText(doc)
+                const first = insertText(doc, null, 'AB😀C\nDE😀F\nGH', author)
+                const at = (n: number) => n === -1 ? zero : crdtId(first.part1, first.part2 + n)
+                const a = at(offsetA), b = at(offsetB)
+                setParagraphStyle(doc, a, ParagraphStyle.BULLET, { ...author, indent: 1 })
+                setParagraphStyle(doc, b, ParagraphStyle.BULLET, { ...author, indent: 2 })
+                const root = doc.rootTextBlock!
+                const entries = [...root.text.styles.entries()]
+                if (reverseStamps) {
+                    const [firstEntry, secondEntry] = entries
+                    entries[0] = [firstEntry![0], { ...firstEntry![1], timestamp: secondEntry![1].timestamp }]
+                    entries[1] = [secondEntry![0], { ...secondEntry![1], timestamp: firstEntry![1].timestamp }]
+                }
+                root.text.styles = new Map(reversed ? entries.reverse() : entries)
+                const saved = reopen(doc)
+                const depths = read(saved).map(p => p.indentLevel)
+                const index = offsetA === 5 ? 1 : 0
+                if (offsetA === 5 && offsetB === 60) {
+                    expect(depths).toEqual([2, 1, undefined])
+                } else {
+                    expect(depths[index]).toBe(reversed ? 2 : 1)
+                    const winner = reversed ? b : a
+                    const canonical = index === 0 ? zero : at(5)
+                    expect(paragraphStyleShadows(saved.tree().rootText!).get(index) ?? []).toEqual(
+                        crdtIdKey(winner) === crdtIdKey(canonical) ? [] : [crdtIdKey(winner)],
+                    )
+                }
+                expect(saved.serialize()).toEqual(doc.serialize())
+            }
         }
     }
 })

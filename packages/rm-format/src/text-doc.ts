@@ -264,12 +264,66 @@ export function pairedFormatRanges(sequence: CrdtSequence<string | number>, ids:
     return ranges
 }
 
+/** A paragraph can have several style registers at different character IDs.
+ * Stock visits registers in their serialized order. A missing ID addresses
+ * the first paragraph, and a newline addresses the paragraph it opens. */
+function paragraphStyleKeys(
+    text: Text, sequence: CrdtSequence<string | number>, ids: readonly CrdtId[], tails: Map<string, CrdtId>,
+) {
+    const winners = new Map<number, string>()
+    const shadows = new Map<number, string[]>()
+    if (!text.styles.size) return { winners, shadows }
+    const positions = new Map<string, number | null>()
+    const canonical = new Set<string>([crdtIdKey(END_MARKER)])
+    const addShadow = (index: number, key: string) => {
+        const existing = shadows.get(index)
+        if (existing) existing.push(key)
+        else shadows.set(index, [key])
+    }
+    let paragraph = 0
+    let atStart = true
+    for (const id of ids) {
+        const item = sequence.getItem(id)!
+        const key = crdtIdKey(id)
+        if (item.deletedLength || typeof item.value === 'number') {
+            if (text.styles.has(key)) {
+                positions.set(key, null)
+                // A dead opener survives a restyle/retype. Preserve its
+                // existing editor reconciliation independently of live keys.
+                if (item.deletedLength) addShadow(atStart ? paragraph : paragraph + 1, key)
+            }
+            continue
+        }
+        if (item.value === '\n') {
+            paragraph++
+            atStart = true
+            if (text.styles.has(key)) canonical.add(key)
+        } else {
+            atStart = false
+        }
+        if (text.styles.has(key)) positions.set(key, paragraph)
+        const tail = tails.get(key)
+        if (tail && text.styles.has(crdtIdKey(tail))) positions.set(crdtIdKey(tail), paragraph)
+    }
+    for (const key of text.styles.keys()) {
+        const index = positions.get(key)
+        if (index === null) continue
+        const target = index ?? 0
+        if (winners.has(target)) continue
+        winners.set(target, key)
+        // The editor can restyle just the winning noncanonical registration
+        // without rewriting shadowed values during unrelated edits.
+        if (!canonical.has(key)) addShadow(target, key)
+    }
+    return { winners, shadows }
+}
+
 export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }): TextParagraph[] {
     const { sequence: expanded, tails } = expandRootTextItems(text.items.allItems())
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
 
-    const styleEntryOf = (id: CrdtId) => text.styles.get(crdtIdKey(id))
+    const { winners } = paragraphStyleKeys(text, expanded, ids, tails)
 
     const paired = options?.stockPaint ? {
         bold: new Int32Array(ids.length + 1),
@@ -300,12 +354,6 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
             }
             i++
         }
-        // A previous Weft release could address a style with a code-point
-        // clock. In native UTF-16 that key can name a visible character
-        // inside the paragraph, including the second half of a scalar.
-        const openingStyle = styleEntryOf(startId)
-        let liveStyle: ReturnType<typeof styleEntryOf>
-        let multipleLiveStyles = false
         const spans: TextSpan[] = []
         while (i < ids.length) {
             const item = expanded.getItem(ids[i]!)!
@@ -327,16 +375,6 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
                 i++
                 continue
             }
-            if (!openingStyle && !multipleLiveStyles && text.styles.size) {
-                const id = ids[i]!
-                const tail = tails.get(crdtIdKey(id))
-                const headStyle = styleEntryOf(id)
-                const tailStyle = tail && styleEntryOf(tail)
-                if (headStyle || tailStyle) {
-                    multipleLiveStyles = !!(liveStyle || headStyle && tailStyle)
-                    liveStyle = headStyle ?? tailStyle
-                }
-            }
             const bold = boldDepth > 0
             const italic = italicDepth > 0
             const last = spans[spans.length - 1]
@@ -347,7 +385,8 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
             }
             i++
         }
-        const entry = openingStyle ?? (multipleLiveStyles ? undefined : liveStyle)
+        const key = winners.get(paragraphs.length)
+        const entry = key === undefined ? undefined : text.styles.get(key)
         const props = parseStyleExtra(entry?.extra)
         const sizeCode = props.get(2) ?? 0
         const indentLevel = props.get(3)
@@ -421,66 +460,16 @@ export function rootTextCharPositions(text: Text): CharPosition[] {
     return out
 }
 
-/**
- * Additional style-map keys addressed to the first paragraph, excluding
- * END_MARKER: xochitl keys the first paragraph's style to
- * its persistent first-char id, which may be a tombstoned char (restyle then
- * retype leaves the old style on the dead first char), falling back to
- * END_MARKER only if no shadow carries a style. A stale shadow style
- * overrides the web's END_MARKER write. Callers must reconcile every
- * returned key to the paragraph's target style.
- */
+/** Noncanonical first-paragraph registrations the editor may need to update. */
 export function firstParagraphStyleShadows(text: Text): string[] {
     return paragraphStyleShadows(text).get(0) ?? []
 }
 
-/**
- * Per-paragraph shadow anchors: paragraphIndex -> style-map keys the device
- * may read instead of the canonical paragraph anchor. A live character ID
- * belongs to its paragraph, including the trailing UTF‑16 clock of a scalar.
- * xochitl keys a paragraph's style to its opener id, which can be a
- * tombstoned char (restyle-then-retype leaves the old style on the dead
- * opener). A styled tombstone at a paragraph's head (offset <= 0) anchors
- * that paragraph; at the tail (offset > 0) it's a dead '\n' opener of the
- * next paragraph. Callers must reconcile every key to the paragraph's target
- * style.
- */
+/** Return the persistent paragraph anchors for explicit style edits.
+ * Include the effective noncanonical registration and surviving dead
+ * opener keys so that rewriting the canonical anchor alone cannot leave
+ * a stale visible style. */
 export function paragraphStyleShadows(text: Text): Map<number, string[]> {
-    const end = crdtIdKey(END_MARKER)
-    const styled = text.styles
-    const out = new Map<number, string[]>()
-    const add = (para: number, key: string) => {
-        if (para < 0 || key === end || !styled.has(key)) return
-        const l = out.get(para) ?? []
-        if (!l.includes(key)) {
-            l.push(key)
-            out.set(para, l)
-        }
-    }
-    const live = new Map<number, string | null>()
-    const openers = new Map<number, string>([[0, end]])
-    const record = (para: number, key: string) => {
-        if (styled.has(key)) live.set(para, live.has(para) ? null : key)
-    }
-    for (const c of rootTextCharPositions(text)) {
-        if (c.deleted) {
-            add(c.offset <= 0 ? c.paragraphIndex : c.paragraphIndex + 1, crdtIdKey(c.id))
-        } else if (c.offset === -1) {
-            openers.set(c.paragraphIndex, crdtIdKey(c.id))
-        } else {
-            record(c.paragraphIndex, crdtIdKey(c.id))
-            if (c.surrogateTail) record(c.paragraphIndex, crdtIdKey(c.surrogateTail))
-        }
-    }
-    // Expose an unambiguous live attachment to the editor. Competing old
-    // registers must not be normalized merely because other text changed.
-    for (const [para, key] of live) {
-        if (!key || out.has(para)) continue
-        const opener = styled.get(openers.get(para)!)
-        const shadow = styled.get(key)!
-        if (opener && (opener.value !== shadow.value || opener.extra?.length !== shadow.extra?.length ||
-            opener.extra?.some((byte, i) => byte !== shadow.extra?.[i]))) continue
-        add(para, key)
-    }
-    return out
+    const { sequence, tails } = expandRootTextItems(text.items.allItems())
+    return paragraphStyleKeys(text, sequence, sequence.orderedIds(), tails).shadows
 }
