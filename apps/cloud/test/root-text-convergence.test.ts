@@ -7,7 +7,7 @@ import {
     createRootText, deleteText, insertText, linearizeRootText, lww, rootTextCharPositions,
     setParagraphStyle,
 } from '@weft/rm-format'
-import { decodeSnapshot, encodeOp, encodeSnapshot, encodeSnapshotBatch, HttpTransport, MemoryStorage, OfflineSession, SNAPSHOT_BATCH_CONTENT_TYPE } from '@weft/sync-engine'
+import { decodeSnapshot, encodeOp, encodeSnapshot, encodeSnapshotBatch, EngineFailure, HttpTransport, MemoryStorage, nativeTextPlanBasis, OfflineSession, SNAPSHOT_BATCH_CONTENT_TYPE } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 import { CloudStore, UnsupportedEraseFold } from '../src/store'
 
@@ -818,13 +818,15 @@ test.each([false, true])('an exact guarded retry resolves a dependent delete (pa
     }
 })
 
-test('successive browser text edits verify the exact published checkpoint without repainting', async () => {
+test.each([false, true])('successive browser text edits verify the exact published checkpoint without repainting (recoverable: %s)', async recoverable => {
     const previous = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
     const relay = startCloud({ port: 0, nativeTextConvergence: true, db: ':memory:' })
     const store = relay.store
+    const scope = () => 'ordinary-browser:test-account'
     const transport = new HttpTransport({
         baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${user}`,
+        ...(recoverable && { scopeForBearer: scope }),
     })
     // Drive each HTTP reconciliation explicitly; this test is about the base
     // used for consecutive writes, independent of websocket notification time.
@@ -844,9 +846,15 @@ test('successive browser text edits verify the exact published checkpoint withou
             bases.push(args[3])
             return putSnapshot(...args)
         }
+        const publishBrowserSave = transport.publishBrowserSave.bind(transport)
+        transport.publishBrowserSave = (...args) => {
+            bases.push(args[2].recoverableSnapshot?.baseRevision)
+            return publishBrowserSave(...args)
+        }
         const paints: string[] = []
         session = await OfflineSession.open(new MemoryStorage(), transport, notebook, page, {
             clientId: 'test-browser', authorUuid: peer, retryIntervalMs: 100_000,
+            ...(recoverable && { ordinarySnapshotScope: scope }),
             onPatch: patch => paints.push(patch.type),
         })
         await session.reconcile()
@@ -985,6 +993,537 @@ test.each(['mixed', 'default-mixed', 'native-layer', 'native-ink'] as const)('re
         expect(await unknown.json()).toMatchObject({ reason: 'save-epoch' })
         expect(head(relay.store)).toEqual(beforeRestart)
     } finally {
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test.each([false, true])('an ordinary browser confirms a lost exact receipt after reopening (mixed: %s)', async mixed => {
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const { path } = fixture()
+    const startRelay = () => startCloud({ port: 0, db: path, nativeTextConvergence: true, guardedSaveEpoch: '' })
+    let relay = startRelay()
+    const scope = 'ordinary-browser:test-account'
+    const makeTransport = () => {
+        const client = new HttpTransport({
+            baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${user}`,
+            scopeForBearer: () => scope,
+        })
+        client.subscribe = () => () => {}
+        return client
+    }
+    let transport = makeTransport()
+    const storage = new MemoryStorage()
+    const key = `page/${notebook}/${page}/pending/v2/${web}`
+    const open = () => OfflineSession.open(storage, transport, notebook, page, {
+        clientId: 'ordinary-browser', authorUuid: web, retryIntervalMs: 100_000,
+        ordinarySnapshotScope: () => scope, onPatch() {},
+        adoptOrphanAuthor: async (_author, adopt) => { await adopt(); return true },
+    })
+    let session: OfflineSession | undefined
+    try {
+        session = await open()
+        await session.reconcile()
+        const publish = transport.publishBrowserSave.bind(transport)
+        let first: Parameters<HttpTransport['publishBrowserSave']>[2] | undefined
+        let sealed: Uint8Array | null = null
+        transport.publishBrowserSave = async (...args) => {
+            first = args[2]
+            sealed = await storage.get(key)
+            expect(await storage.get(`page/${notebook}/${page}/pending/${web}`)).toBeNull()
+            await publish(...args)
+            throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Lost committed receipt' })
+        }
+        await session.applyStableLocalBatch(stage => {
+            stage({ type: 'edit-root-text', inserts: [{ afterKey: null, text: '[BROWSER]' }] })
+            if (mixed) stage({
+                type: 'upsert-shape', parts: [],
+                shape: {
+                    shapeId: 'shape:browser-edit', kind: 'geo', props: {},
+                    x: 0, y: 0, rotation: 0, renderRevision: 'browser-edit',
+                    version: { ts: 1, actor: web },
+                },
+            })
+        })
+        await session.reconcile()
+        expect(first).toBeDefined()
+        expect(sealed).not.toBeNull()
+        expect(JSON.parse(new TextDecoder().decode(sealed!)).version).toBe(2)
+        const accepted = head(relay.store)
+        expect(rendered(RmDocument.parse(accepted.bytes))).toBe('[BROWSER]A🪶Z')
+        expect(relay.store.opsSince(user, notebook, page, 0)).toHaveLength(Number(mixed))
+        session.dispose()
+        transport.close()
+        relay.stop()
+        relay = startRelay()
+        transport = makeTransport()
+        const saved = transport.publishBrowserSave.bind(transport)
+        const attempts: Parameters<HttpTransport['publishBrowserSave']>[2][] = []
+        transport.publishBrowserSave = (...args) => {
+            attempts.push(args[2])
+            return saved(...args)
+        }
+        const live = head(relay.store)
+        native(relay.store, fork(live.bytes, tablet, '[AFTER]').doc, live.revision)
+        const final = head(relay.store)
+        const changes = relay.store.changesSince(user, 0)
+        const ops = relay.store.opsSince(user, notebook, page, 0)
+        const oldOrphan = `page/${notebook}/${page}/pending/${peer}`
+        const unscoped = new TextEncoder().encode(JSON.stringify([
+            { type: 'edit-root-text', inserts: [{ afterKey: null, text: '[UNSCOPED]' }] },
+        ]))
+        await storage.set(oldOrphan, unscoped)
+        session = await open()
+        await session.reconcile()
+        expect(attempts).toEqual([first!])
+        expect(await storage.get(key)).toBeNull()
+        expect(await storage.get(oldOrphan)).toEqual(unscoped)
+        expect(session.pendingCount).toBe(0)
+        expect(rendered(session.document)).toBe(rendered(RmDocument.parse(final.bytes)))
+        expect(session.currentOverlay.shapes.some(shape => shape.shapeId === 'shape:browser-edit')).toBe(mixed)
+        expect(head(relay.store)).toEqual(final)
+        expect(relay.store.changesSince(user, 0)).toEqual(changes)
+        expect(relay.store.opsSince(user, notebook, page, 0)).toEqual(ops)
+    } finally {
+        session?.dispose()
+        transport.close()
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test.each([
+    ['the relay prunes its basis', 'refused'],
+    ['the relay commits but the response is lost', 'lost'],
+    ['the relay commits but the response is invalid', 'invalid'],
+    ['native text arrives before the browser save', 'merged'],
+    ['the relay instance changes after a merge', 'relay-replacement'],
+    ['a later edit is queued on a legacy relay', 'dependent-draft'],
+] as const)('an ordinary browser preserves native text when %s', async (_label, outcome) => {
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const relay = startCloud({ port: 0, db: ':memory:', nativeTextConvergence: true })
+    let scope = 'test-relay:test-account'
+    const owner = scope
+    const transport = new HttpTransport({
+        baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${user}`,
+        scopeForBearer: () => scope,
+    })
+    transport.subscribe = () => () => {}
+    const getSnapshot = transport.getSnapshot.bind(transport)
+    transport.getSnapshot = (doc, sheet, seq, observe) => getSnapshot(doc, sheet, seq,
+        observe && ((authority, readScope, guarded, checkpoint) => {
+            // An older relay can read a checkpoint under the right account
+            // but does not advertise the exact ordinary snapshot protocol.
+            const { recoverableSnapshot: _recoverable, ...legacy } = checkpoint ?? {}
+            observe(authority, readScope, guarded, checkpoint && legacy as typeof checkpoint)
+        }))
+    const storage = new MemoryStorage()
+    const key = `page/${notebook}/${page}/pending/v2/${peer}`
+    const options = { clientId: 'ordinary-browser', authorUuid: peer, retryIntervalMs: 100_000,
+        ordinarySnapshotScope: () => scope, onPatch() {} }
+    let session: Awaited<ReturnType<typeof OfflineSession.open>> | undefined
+    let reopened: OfflineSession | undefined
+    let alternate: ReturnType<typeof startCloud> | undefined
+    let alternateTransport: HttpTransport | undefined
+    try {
+        const seed = RmDocument.empty(tablet)
+        createRootText(seed)
+        insertText(seed, null, 'AZ', { authorUuid: tablet })
+        relay.store.putSnapshot(user, notebook, page, encodeSnapshot(seed.serialize(), overlay))
+        const initial = head(relay.store)
+        publish(relay.store, fork(initial.bytes, web, '[WEB]').doc, initial.revision)
+        native(relay.store, fork(initial.bytes, tablet, '[NATIVE]').doc, initial.revision)
+        session = await OfflineSession.open(storage, transport, notebook, page, options)
+        await session.reconcile()
+        const basis = head(relay.store).revision
+        const put = transport.putSnapshot.bind(transport)
+        let attempts = 0
+        let merged = false
+        let refusal: string | undefined
+        let sent: Uint8Array | undefined
+        let queuedWhenSent: Uint8Array | null = null
+        transport.putSnapshot = async (doc, sheet, bytes, revision, canSend) => {
+            attempts++
+            expect(revision).toBe(basis)
+            if (outcome === 'refused') {
+                for (let i = 0; i < 16; i++) {
+                    const live = head(relay.store)
+                    relay.store.putSnapshotMerged(user, notebook, page, encodeSnapshot(live.bytes, overlay), live.revision)
+                }
+                expect(relay.store.getSnapshotBytes(user, notebook, page, Number(basis.split('+')[1]))).toBeNull()
+            } else if (outcome === 'merged' || outcome === 'relay-replacement') {
+                const current = head(relay.store)
+                native(relay.store, fork(current.bytes, tablet, '[TABLET-NEXT]').doc, current.revision)
+            }
+            queuedWhenSent = await storage.get(key)
+            sent = bytes
+            const reply = await put(doc, sheet, bytes, revision, canSend).catch(error => {
+                if (error instanceof EngineFailure && error.error._tag === 'DeviceUnreachable') refusal = error.error.cause
+                throw error
+            })
+            if (outcome === 'dependent-draft') {
+                await session!.applyStableLocalBatch(stage => stage({
+                    type: 'create-layer', label: 'Retain this layer draft',
+                }))
+            }
+            merged = reply.merged === true
+            if (outcome === 'relay-replacement') {
+                alternate = startCloud({ port: 0, db: ':memory:', nativeTextConvergence: true })
+                alternateTransport = new HttpTransport({
+                    baseUrl: `http://127.0.0.1:${alternate.port}`, getAuthToken: () => `dev:${user}`,
+                    scopeForBearer: () => scope,
+                })
+                const replacement = RmDocument.empty(tablet)
+                createRootText(replacement)
+                insertText(replacement, null, 'UNRELATED', { authorUuid: tablet })
+                for (let i = 0; i <= reply.seq; i++) {
+                    alternate.store.putSnapshot(user, notebook, page, encodeSnapshot(replacement.serialize(), overlay))
+                }
+                // The browser still uses the same URL and bearer scope after
+                // a relay restart behind a reverse proxy.
+                transport.getSnapshot = alternateTransport.getSnapshot.bind(alternateTransport)
+                transport.opsSince = alternateTransport.opsSince.bind(alternateTransport)
+            }
+            if (outcome === 'lost') throw new Error('Response lost after relay commit')
+            return outcome === 'invalid' ? { seq: 0 } : reply
+        }
+        await session.applyStableLocalBatch(stage => stage({
+            type: 'edit-root-text', inserts: [{ afterKey: null, text: 'LOCAL-' }],
+        }))
+        await session.reconcile()
+        const after = head(relay.store)
+        const accepted = rendered(RmDocument.parse(after.bytes))
+        if (outcome === 'refused') expect(refusal).toBe('PUT snapshot 422')
+        if (outcome === 'dependent-draft') {
+            const saved = await storage.get(key)
+            expect(saved).not.toBeNull()
+            expect(await storage.get(`page/${notebook}/${page}/pending/${peer}`)).toBeNull()
+            expect(JSON.parse(new TextDecoder().decode(saved!)).ops).toHaveLength(2)
+            expect(accepted).toBe('LOCAL-A[NATIVE][WEB]Z')
+            session.dispose()
+            scope = 'test-relay:another-account'
+            session = await OfflineSession.open(storage, transport, notebook, page, options)
+            await session.reconcile()
+            expect(await session.readGuardedOutbox()).toBeNull()
+            expect(await storage.get(key)).toEqual(saved)
+            expect(head(relay.store)).toEqual(after)
+            return
+        }
+        if (outcome === 'merged') {
+            expect(merged).toBe(true)
+            expect(accepted).toContain('LOCAL-')
+            expect(accepted).toContain('[TABLET-NEXT]')
+            expect(rendered(session.document)).toBe(accepted)
+            expect(await storage.get(key)).toBeNull()
+            expect(session.pendingCount).toBe(0)
+            expect(attempts).toBe(1)
+            return
+        }
+        if (outcome === 'relay-replacement') {
+            expect(merged).toBe(true)
+            expect(accepted).toContain('LOCAL-')
+            expect(accepted).toContain('[TABLET-NEXT]')
+            expect(session.pendingCount).toBe(1)
+            expect(await storage.get(key)).toEqual(queuedWhenSent!)
+            const [id] = await session.localSnapshotDraftIds()
+            expect(await session.readLocalSnapshotDraft(id!)).toEqual(sent!)
+            expect(attempts).toBe(1)
+            return
+        }
+        expect(accepted).toBe(outcome === 'refused' ? 'A[NATIVE][WEB]Z' :
+            rendered(RmDocument.parse(decodeSnapshot(sent!).rm)))
+        expect(queuedWhenSent).not.toBeNull()
+        expect(await storage.get(key)).not.toBeNull()
+        expect(session.pendingCount).toBe(1)
+        expect(attempts).toBe(1)
+        const [id] = await session.localSnapshotDraftIds()
+        expect(id).toBeDefined()
+        expect(await session.readLocalSnapshotDraft(id!)).toEqual(sent!)
+        session.dispose()
+        reopened = await OfflineSession.open(storage, transport, notebook, page, {
+            ...options, authorUuid: web, adoptOrphanAuthor: async (_author, adopt) => { await adopt(); return true },
+        })
+        await reopened.reconcile()
+        expect(reopened.pendingCount).toBe(0)
+        expect(await reopened.localSnapshotDraftIds()).toEqual([id!])
+        expect(await reopened.readLocalSnapshotDraft(id!)).toEqual(sent!)
+        expect(await reopened.readLocalSnapshotDraftQueue(id!)).toEqual(queuedWhenSent!)
+        expect(attempts).toBe(1)
+        expect(head(relay.store)).toEqual(after)
+        reopened.dispose()
+        session = await OfflineSession.open(storage, transport, notebook, page, options)
+        await session.reconcile()
+        expect(rendered(session.document)).toBe(accepted)
+        session.dispose()
+        scope = 'test-relay:another-account'
+        session = await OfflineSession.open(storage, transport, notebook, page, options)
+        await session.reconcile()
+        expect(await session.localSnapshotDraftIds()).toEqual([])
+        expect(await session.readGuardedOutbox()).toBeNull()
+        expect(await session.readLocalSnapshotDraft(id!)).toBeNull()
+        expect(await session.readLocalSnapshotDraftQueue(id!)).toBeNull()
+        await expect(session.applyStableLocalBatch(stage => stage({
+            type: 'edit-root-text', inserts: [{ afterKey: null, text: 'OTHER-' }],
+        }))).rejects.toThrow()
+        expect(attempts).toBe(1)
+        scope = owner
+        expect(await session.readGuardedOutbox()).toEqual(queuedWhenSent!)
+    } finally {
+        session?.dispose()
+        reopened?.dispose()
+        alternateTransport?.close()
+        alternate?.stop()
+        transport.close()
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test.each(['none', 'text', 'shape', 'reopen', 'lost-first-reply', 'promote', 'restore-and-promote', 'native-merge'] as const)('a secondary browser preserves queued saves through cache changes (%s)', async followup => {
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const { path } = fixture()
+    const relay = startCloud({ port: 0, db: path, nativeTextConvergence: true, guardedSaveEpoch: '' })
+    const storage = new MemoryStorage()
+    const scope = () => 'ordinary-browser:test-account'
+    const transport = new HttpTransport({
+        baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${user}`, scopeForBearer: scope,
+    })
+    transport.subscribe = () => () => {}
+    const paints: string[] = []
+    const open = (authorUuid: string, cachePrimary: boolean) => OfflineSession.open(storage, transport, notebook, page, {
+        clientId: authorUuid, authorUuid, cachePrimary, retryIntervalMs: 100_000,
+        ordinarySnapshotScope: scope, onPatch: patch => {
+            if (!cachePrimary && patch.type === 'document-replaced' && secondary) paints.push(rendered(secondary.document))
+        },
+    })
+    const stageText = (session: OfflineSession, text: string) => session.applyStableLocalBatch(stage =>
+        stage({ type: 'edit-root-text', inserts: [{ afterKey: null, text }] }))
+    let primary: OfflineSession | undefined
+    let secondary: OfflineSession | undefined
+    try {
+        primary = await open(web, true)
+        await primary.reconcile()
+        secondary = await open(peer, false)
+        await secondary.reconcile()
+        await stageText(primary, '[FIRST]')
+        await primary.reconcile()
+        await secondary.reconcile()
+        const stateKey = `page/${notebook}/${page}/state`
+        const pendingKey = `page/${notebook}/${page}/pending/v2/${peer}`
+        const shared = await storage.get(stateKey)
+        const promote = followup === 'promote' || followup === 'restore-and-promote'
+        if (followup === 'restore-and-promote') {
+            secondary.dispose()
+            const beforeRestore = JSON.parse(new TextDecoder().decode(shared!))
+            await storage.set(stateKey, new TextEncoder().encode(JSON.stringify({
+                ...beforeRestore, lastSnapshotSeq: 99, observedSnapshotSeq: 99,
+            })))
+            secondary = await open(peer, false)
+            await secondary.reconcile()
+        }
+        const publish = transport.publishBrowserSave.bind(transport)
+        let firstId: string | undefined
+        let interruptedId: string | undefined
+        let reopened = false
+        const textSuffix = followup === 'text' || followup === 'reopen' ||
+            followup === 'lost-first-reply' || followup === 'native-merge'
+        transport.publishBrowserSave = async (...args) => {
+            const packet = args[2]
+            if (firstId && packet.id !== firstId && followup === 'reopen' && !reopened) {
+                interruptedId = packet.id
+                throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Offline before the next save' })
+            }
+            if (followup === 'native-merge' && !firstId) {
+                const before = head(relay.store)
+                native(relay.store, fork(before.bytes, tablet, '[NATIVE]').doc, before.revision)
+            }
+            const reply = await publish(...args)
+            if (!firstId) {
+                firstId = packet.id
+                if (promote) {
+                    primary!.dispose()
+                    await secondary!.promoteToCachePrimary()
+                }
+                if (textSuffix) {
+                    const visible = secondary!.document
+                    const { id } = positions(visible)[0]!
+                    await secondary!.applyStableLocalBatch(stage => stage({
+                        type: 'edit-root-text', expectedTextBasis: nativeTextPlanBasis(visible),
+                        inserts: [{ afterKey: `${id.part1}:${id.part2}`, text: '!' }],
+                    }))
+                } else if (followup === 'shape') {
+                    await secondary!.applyStableLocalBatch(stage => stage({
+                        type: 'upsert-shape', parts: [],
+                        shape: {
+                            shapeId: 'shape:followup', kind: 'geo', props: {},
+                            x: 0, y: 0, rotation: 0, renderRevision: 'followup',
+                            version: { ts: 1, actor: peer },
+                        },
+                    }))
+                }
+            }
+            if (followup === 'lost-first-reply' && !reopened) {
+                interruptedId = packet.id
+                throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Lost the confirmed first save' })
+            }
+            if (reopened && followup === 'reopen') expect(packet.id).toBe(interruptedId)
+            return reply
+        }
+        await stageText(secondary, '[SECOND]')
+        await secondary.reconcile()
+        await secondary.reconcile()
+        if (followup === 'native-merge') {
+            const published = rendered(RmDocument.parse(head(relay.store).bytes))
+            expect(published).toContain('[SECOND]')
+            expect(published).toContain('[NATIVE]')
+            expect(published).not.toContain('!')
+            expect(secondary.pendingCount).toBe(2)
+            const saved = await secondary.readGuardedOutbox()
+            expect(saved).not.toBeNull()
+            expect(JSON.parse(new TextDecoder().decode(saved!)).publication.id).toBe(firstId)
+            expect(await storage.get(stateKey)).toEqual(shared)
+            return
+        }
+        if (followup === 'reopen' || followup === 'lost-first-reply') {
+            expect(interruptedId).toBeDefined()
+            expect(await storage.get(pendingKey)).not.toBeNull()
+            secondary.dispose()
+            reopened = true
+            secondary = await open(peer, false)
+            await secondary.reconcile()
+            await secondary.reconcile()
+        }
+        const expected = `${textSuffix ? '[!SECOND]' : '[SECOND]'}[FIRST]A🪶Z`
+        expect(rendered(RmDocument.parse(head(relay.store).bytes))).toBe(expected)
+        if (followup === 'reopen' || followup === 'lost-first-reply') expect(paints).toContain(expected)
+        expect(secondary.currentOverlay.shapes.some(shape => shape.shapeId === 'shape:followup')).toBe(followup === 'shape')
+        expect(secondary.pendingCount).toBe(0)
+        expect(await storage.get(pendingKey)).toBeNull()
+        const finalCache = await storage.get(stateKey)
+        if (promote) {
+            expect(JSON.parse(new TextDecoder().decode(finalCache!)).lastSnapshotSeq)
+                .toBe(relay.store.latestSnapshotSeq(user, notebook, page))
+        } else expect(finalCache).toEqual(shared)
+    } finally {
+        primary?.dispose()
+        secondary?.dispose()
+        transport.close()
+        relay.stop()
+        if (previous === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previous
+    }
+})
+
+test.each([false, true])('an exact follow-up keeps its account when the cache primary closes (older draft: %s)', async olderDraft => {
+    const previous = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const { path } = fixture()
+    const relay = startCloud({ port: 0, db: path, nativeTextConvergence: true, guardedSaveEpoch: '' })
+    const storage = new MemoryStorage()
+    let account = user
+    const transport = new HttpTransport({
+        baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${account}`,
+        scopeForBearer: bearer => bearer,
+    })
+    transport.subscribe = () => () => {}
+    const open = (authorUuid = peer) => OfflineSession.open(storage, transport, notebook, page, {
+        clientId: 'browser', authorUuid, retryIntervalMs: 100_000,
+        ordinarySnapshotScope: () => `dev:${account}`, onPatch() {},
+        adoptOrphanAuthor: async (_author, adopt) => { await adopt(); return true },
+    })
+    const queueKey = `page/${notebook}/${page}/pending/v2/${peer}`
+    const legacyKey = `page/${notebook}/${page}/pending/${peer}`
+    let session: OfflineSession | undefined
+    try {
+        session = await open()
+        await session.reconcile()
+        const original = transport.publishBrowserSave.bind(transport)
+        let first: string | undefined
+        let posted = 0
+        transport.publishBrowserSave = async (...args) => {
+            posted++
+            const reply = await original(...args)
+            if (!first) {
+                first = args[2].id
+                await session!.applyStableLocalBatch(stage => stage({
+                    type: 'upsert-shape', parts: [],
+                    shape: {
+                        shapeId: 'shape:account-only', kind: 'geo', props: {},
+                        x: 0, y: 0, rotation: 0, renderRevision: 'account-only',
+                        version: { ts: 1, actor: peer },
+                    },
+                }))
+            }
+            return reply
+        }
+        const commitSave = storage.commitSave.bind(storage)
+        storage.commitSave = async commit => {
+            const result = await commitSave(commit)
+            if (result === 'committed' && commit.queue?.key === queueKey && first) session!.dispose()
+            return result
+        }
+        await session.applyStableLocalBatch(stage =>
+            stage({ type: 'edit-root-text', inserts: [{ afterKey: null, text: '[ACCOUNT]' }] }))
+        await session.reconcile()
+        storage.commitSave = commitSave
+        const sealed = await storage.get(queueKey)
+        expect(sealed).not.toBeNull()
+        expect(await storage.get(legacyKey)).toBeNull()
+        expect(posted).toBe(1)
+        const older = new TextEncoder().encode(JSON.stringify([
+            { type: 'edit-root-text', inserts: [{ afterKey: null, text: '[OLDER]' }] },
+        ]))
+        if (olderDraft) await storage.set(legacyKey, older)
+        account = 'other-account'
+        session = await open()
+        await session.reconcile()
+        expect(await session.readGuardedOutbox()).toBeNull()
+        expect(await storage.get(queueKey)).toEqual(sealed)
+        expect((await transport.getOverlay(notebook, page)).shapes).toEqual([])
+        expect(posted).toBe(1)
+
+        session.dispose()
+        account = user
+        if (olderDraft) {
+            session = await open(web)
+            await session.reconcile()
+            expect(await storage.get(queueKey)).toEqual(sealed)
+            expect(await storage.get(legacyKey)).toEqual(older)
+            expect(posted).toBe(1)
+            session.dispose()
+        }
+        session = await open()
+        await session.reconcile()
+        const settled = await storage.get(queueKey)
+        if (olderDraft) expect(JSON.parse(new TextDecoder().decode(settled!))).toEqual({ version: 2, legacyDraft: true })
+        else expect(settled).toBeNull()
+        expect((await transport.getOverlay(notebook, page)).shapes.map(shape => shape.shapeId)).toEqual(['shape:account-only'])
+        expect(posted).toBe(2)
+        expect(await storage.get(legacyKey)).toEqual(olderDraft ? older : null)
+        if (olderDraft) {
+            await expect(session.apply([{ type: 'create-layer', label: 'A new edit' }])).rejects.toThrow()
+            expect(await storage.get(legacyKey)).toEqual(older)
+            session.dispose()
+            account = 'other-account'
+            session = await open(web)
+            await session.reconcile()
+            expect(await storage.get(legacyKey)).toEqual(older)
+            expect(posted).toBe(2)
+            await storage.delete(legacyKey)
+            session.dispose()
+            session = await open(web)
+            await session.reconcile()
+            expect(await storage.get(queueKey)).toBeNull()
+        }
+    } finally {
+        session?.dispose()
+        transport.close()
         relay.stop()
         if (previous === undefined) delete process.env.CLOUD_DEV_USER
         else process.env.CLOUD_DEV_USER = previous

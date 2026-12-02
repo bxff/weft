@@ -329,12 +329,13 @@ export class HttpTransport implements Transport {
         page: string,
         ops: Uint8Array[],
         author: string | null,
+        canSend?: (scope: string | null) => boolean,
     ): Promise<{ firstSeq: number; lastSeq: number }> {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ ops: ops.map(bytesToB64), author }),
-        })
+        }, this.base, canSend && (bearer => canSend(bearer ? this.opts.scopeForBearer?.(bearer) ?? null : null)))
         const operation = 'POST ops'
         expectOkReply(r, operation)
         const { firstSeq, lastSeq } = await readReplyObject(r, operation)
@@ -466,9 +467,12 @@ export class HttpTransport implements Transport {
                 : (r.status === 200 || r.status === 304) && validHeader(seq, 1) && validHeader(opSeq, 0)
                     ? { kind: r.status === 304 ? 'unchanged' as const : 'snapshot' as const, seq: Number(seq), opSeq: Number(opSeq) }
                     : undefined
+            const recoverable = r.headers.get('x-weft-recoverable-snapshot') === '1'
+            if (recoverable && !checkpoint) throw invalidReply('GET snapshot')
             observeAuthority(r.headers.get('x-weft-snapshot-authority') || undefined, scope ?? undefined,
                 r.headers.get('x-weft-guarded-save') === '1', checkpoint && { ...checkpoint,
                     ...(r.headers.get('x-weft-native-text-convergence') === '1' && { nativeTextConvergence: true }),
+                    ...(recoverable && { recoverableSnapshot: true }),
                 })
         }
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
@@ -535,6 +539,11 @@ export class HttpTransport implements Transport {
             throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Saved publication has no relay generation' })
         }
         const isSnapshot = save.kind === 'snapshot'
+        const recoverable = save.recoverableSnapshot
+        if (recoverable && !isSnapshot) throw invalidReply('POST snapshot batch')
+        const checkScope = recoverable
+            ? (scope: string | null) => scope === recoverable.scope && canSend?.(scope) !== false
+            : canSend
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/${isSnapshot ? 'snapshot-batch' : 'ops-batch'}`, {
             method: 'POST',
             headers: isSnapshot ? {
@@ -543,13 +552,17 @@ export class HttpTransport implements Transport {
                 'x-weft-save-epoch': save.relayEpoch,
                 'x-snapshot-base-seq': String(save.baseSeq),
                 ...(save.scopedText && { 'x-weft-native-text-convergence': '1' }),
+                ...(recoverable && {
+                    'x-weft-native-text-convergence': 'recoverable',
+                    'x-base-revision': recoverable.baseRevision,
+                }),
             } : {
                 'content-type': 'application/json',
                 'x-op-batch-id': save.id,
                 'x-weft-save-epoch': save.relayEpoch,
             },
             body: isSnapshot ? decodePublicationBytes(save.payload) as BodyInit : save.payload,
-        }, this.base, canSend && (bearer => canSend(bearer ? this.opts.scopeForBearer?.(bearer) ?? null : null)))
+        }, this.base, checkScope && (bearer => checkScope(bearer ? this.opts.scopeForBearer?.(bearer) ?? null : null)))
         const operation = isSnapshot ? 'POST snapshot batch' : 'POST op batch'
         const receiptId = r.headers.get(isSnapshot ? 'x-snapshot-publication-id' : 'x-op-batch-id')
         const authority = r.headers.get('x-weft-snapshot-authority')
@@ -573,6 +586,9 @@ export class HttpTransport implements Transport {
             if (reply?.reason === 'save-epoch') {
                 throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay save generation changed' })
             }
+            if (recoverable && matches && reply?.reason === 'snapshot-basis') {
+                throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'The original snapshot revision can no longer be verified' })
+            }
             if (matches && reply?.reason === 'snapshot-base' && isSequence(reply.currentSeq, save.baseSeq + 1)) {
                 return { kind: 'stale', currentSeq: reply.currentSeq }
             }
@@ -585,7 +601,7 @@ export class HttpTransport implements Transport {
         if (isSnapshot) {
             const { seq, merged } = receipt
             if (!isSequence(seq, save.baseSeq + 1) || typeof merged !== 'boolean') throw invalidReply(operation)
-            return { kind: 'snapshot', seq, authority }
+            return { kind: 'snapshot', seq, authority, ...(recoverable && { merged }) }
         }
         const { firstSeq, lastSeq } = receipt
         // The local action count may differ from the encoded op count. Only
@@ -606,7 +622,8 @@ export class HttpTransport implements Transport {
         page: string,
         bytes: Uint8Array,
         baseRevision?: string,
-    ): Promise<{ seq: number; merged?: boolean }> {
+        canSend?: (scope: string | null) => boolean,
+    ): Promise<{ seq: number; merged?: boolean; authority?: string }> {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot`, {
             method: 'PUT',
             headers: {
@@ -614,12 +631,14 @@ export class HttpTransport implements Transport {
                 ...(baseRevision ? { 'x-base-revision': baseRevision } : {}),
             },
             body: bytes as unknown as BodyInit,
-        })
+        }, this.base, canSend && (bearer => canSend(bearer ? this.opts.scopeForBearer?.(bearer) ?? null : null)))
         const operation = 'PUT snapshot'
         expectOkReply(r, operation)
         const { seq, merged } = await readReplyObject(r, operation)
         if (!isSequence(seq, 1) || (merged !== undefined && typeof merged !== 'boolean')) throw invalidReply(operation)
-        return merged === undefined ? { seq } : { seq, merged }
+        const authority = r.headers.get('x-weft-snapshot-authority')
+        if (authority !== null && !isImagePublicationAuthority(authority)) throw invalidReply(operation)
+        return { seq, ...(merged !== undefined && { merged }), ...(authority && { authority }) }
     }
 
     async putImageSnapshot(doc: string, page: string, bytes: Uint8Array, identity: ImageSnapshotIdentity):
