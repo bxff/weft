@@ -272,6 +272,29 @@ type SnapshotPublicationResult<T> =
   | { kind: "wrong-epoch" }
   | { kind: "blocked"; response: T };
 
+class ConcurrentNativeSceneConflict extends Error {}
+class LegacySnapshotFoldConflict extends UnsupportedEraseFold {}
+
+export function snapshotRefusalReason(error: unknown) {
+  if (error instanceof ConcurrentNativeSceneConflict) return "concurrent-native-scene";
+  if (error instanceof LegacySnapshotFoldConflict) return "unresolved-checkpoint-fold";
+  if (error instanceof RootTextWireConflict) return "unsupported-native-text-value";
+  if (error instanceof RootTextIdentityConflict) return "unresolved-text-identity";
+  if (error instanceof RootTextAuthorConflict) return "unresolved-text-author";
+}
+
+type SnapshotRefusalReason = NonNullable<ReturnType<typeof snapshotRefusalReason>>;
+type LegacySnapshotRecovery = {
+  id: string;
+  doc: string;
+  page: string;
+  baseRevision: string;
+  sha256: string;
+  reason: SnapshotRefusalReason;
+  size: number;
+  createdAt: number;
+};
+
 /**
  * The two storage classes. `created` is the user's own irreplaceable output
  * (pages, ops, snapshots, overlays, assets, thumbnails, templates). `sources`
@@ -313,6 +336,7 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   // snapshots by prune.
   ["page_ops", "op", "created"],
   ["page_snapshots", "size", "created"],
+  ["page_legacy_snapshot_recovery", "bytes", "created"],
   ["page_op_batch_receipts", null, "created"],
   ["page_snapshot_receipts", null, "created"],
   ["page_native_branch_receipts", null, "created"],
@@ -591,6 +615,15 @@ export class CloudStore {
                 sha256 TEXT
             );
             CREATE INDEX IF NOT EXISTS page_snapshots_page ON page_snapshots(user_id, doc, page, seq);
+            CREATE TABLE IF NOT EXISTS page_legacy_snapshot_recovery (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, id TEXT NOT NULL,
+                base_revision TEXT NOT NULL, sha256 TEXT NOT NULL, reason TEXT NOT NULL,
+                created_at INTEGER NOT NULL, bytes BLOB NOT NULL,
+                UNIQUE (user_id, id), UNIQUE (user_id, doc, page, base_revision, sha256)
+            );
+            CREATE INDEX IF NOT EXISTS page_legacy_snapshot_recovery_account
+                ON page_legacy_snapshot_recovery(user_id, seq);
             -- A receipt must outlive snapshot pruning: a browser may restart
             -- and retry an already accepted upload long after it was pruned.
             CREATE TABLE IF NOT EXISTS page_snapshot_receipts (
@@ -941,7 +974,7 @@ export class CloudStore {
   }
 
   documentStoredPages(user: string): Map<string, Set<string>> {
-    const ranges = USAGE_TABLES.flatMap(([table]) => table === "templates" || table === "files"
+    const ranges = USAGE_TABLES.flatMap(([table]) => table === "templates" || table === "files" || table === "page_legacy_snapshot_recovery"
       ? [] : [`SELECT doc, page FROM ${table} WHERE user_id=?1`]);
     const result = new Map<string, Set<string>>();
     for (const { doc, page } of this.db.query<{ doc: string; page: string }, [string]>(
@@ -2651,9 +2684,10 @@ export class CloudStore {
     return this.proveStaleRootText(user, doc, page, marker.snapSeq, currentSeq, batch);
   }
 
-  private putStaleRootText(user: string, doc: string, page: string, branch: StaleRootText):
-    { seq: number; merged: boolean } | null {
-    const overlay = this.overlayAtHead(user, doc, page, true);
+  private putStaleRootText(
+    user: string, doc: string, page: string, branch: StaleRootText,
+    overlay = this.overlayAtHead(user, doc, page, true),
+  ): { seq: number; merged: boolean } | null {
     const current = this.reconstructDevicePage(user, doc, page);
     const head = RmDocument.parse(current.bytes);
     if (!understoodRootText(head) || Buffer.compare(head.serialize(), current.bytes) !== 0) return null;
@@ -2670,6 +2704,77 @@ export class CloudStore {
         false, undefined, { textLineage: lineage.result }),
       merged: true,
     };
+  }
+
+  /** A legacy editor may discard its queue on a refused PUT. Keep its exact
+   * container outside the accepted stream. The inner publication rolls back
+   * before the archive is inserted, under the same durable writer lock. */
+  publishLegacySnapshotWithRecovery<T>(
+    user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
+    checkStorage: () => T | null, checkCheckpointStorage?: (before: number, after: number) => void,
+  ): SnapshotPublicationResult<T>
+    | { kind: "retained-refusal"; id: string; reason: SnapshotRefusalReason }
+    | { kind: "account-fenced" } {
+    return this.publishPage(user, doc, page, () => {
+      if (this.isAccountFenced(user)) return { kind: "account-fenced" };
+      const scope = [user, doc, page, baseRevision] as const;
+      let sha256: string | undefined;
+      if (this.db.query(`SELECT 1 FROM page_legacy_snapshot_recovery
+          WHERE user_id=? AND doc=? AND page=? AND base_revision=? LIMIT 1`).get(...scope)) {
+        sha256 = sha256hex(bytes);
+        const retained = this.db.query<
+          { id: string; bytes: Uint8Array; reason: SnapshotRefusalReason }, [string, string, string, string, string]
+        >(`SELECT id, bytes, reason FROM page_legacy_snapshot_recovery
+           WHERE user_id=? AND doc=? AND page=? AND base_revision=? AND sha256=?`).get(...scope, sha256);
+        if (retained) {
+          if (Buffer.compare(retained.bytes, bytes) !== 0) {
+            throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
+          }
+          return { kind: "retained-refusal", id: retained.id, reason: retained.reason };
+        }
+      }
+      // The archive is charged for the exact body this guard already admits.
+      const blocked = checkStorage();
+      if (blocked !== null) return { kind: "blocked", response: blocked };
+      try {
+        return this.publishSnapshot<T>(user, doc, page, bytes, null, () => null, undefined, baseRevision, checkCheckpointStorage);
+      } catch (error) {
+        const reason = snapshotRefusalReason(error);
+        if (!reason) throw error;
+        const id = crypto.randomUUID();
+        this.db.run(`INSERT INTO page_legacy_snapshot_recovery
+          (user_id, doc, page, id, base_revision, sha256, reason, created_at, bytes) VALUES (?,?,?,?,?,?,?,?,?)`,
+          [user, doc, page, id, baseRevision, sha256 ?? sha256hex(bytes), reason, Date.now(), bytes]);
+        return { kind: "retained-refusal", id, reason };
+      }
+    });
+  }
+
+  listLegacySnapshotRecovery(user: string, before: number, doc: string | null, page: string | null) {
+    const limit = 50;
+    const rows = this.db.query<LegacySnapshotRecovery & { seq: number }, [string, number, string | null, string | null, number]>(`
+      SELECT seq, id, doc, page, base_revision AS baseRevision, sha256, reason, length(bytes) AS size, created_at AS createdAt
+      FROM page_legacy_snapshot_recovery WHERE user_id=?1 AND seq<?2 AND (?3 IS NULL OR (doc=?3 AND page=?4))
+      ORDER BY seq DESC LIMIT ?5
+    `).all(user, before, doc, page, limit + 1);
+    return {
+      drafts: rows.slice(0, limit).map(({ seq, ...draft }) => draft),
+      nextBefore: rows.length > limit ? rows[limit - 1]!.seq : null,
+    };
+  }
+
+  readLegacySnapshotRecovery(user: string, id: string): { sha256: string; bytes: Uint8Array } | null {
+    const draft = this.db.query<{ sha256: string; bytes: Uint8Array }, [string, string]>(`
+      SELECT sha256, bytes FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?
+    `).get(user, id);
+    if (draft && sha256hex(draft.bytes) !== draft.sha256) {
+      throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
+    }
+    return draft;
+  }
+
+  deleteLegacySnapshotRecovery(user: string, id: string): boolean {
+    return this.db.run("DELETE FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?", [user, id]).changes > 0;
   }
 
   /** Accept a client snapshot and its delivery marker in one publication.
@@ -2805,15 +2910,17 @@ export class CloudStore {
     let merged: boolean;
     let unmatchedErases: OpRef[] | undefined;
     let savedLineage: RootTextLineage | undefined;
+    const strictLegacy = this.nativeTextConvergence && !requireMerge;
+    const staleLegacy = strictLegacy && baseRevision !== this.deviceRevision(user, doc, page);
     try {
-      // A guarded snapshot advances past the current tail, including ops
-      // that arrived after the client read its basis.
-      const guardedOverlay = requireMerge ? this.overlayAtHead(user, doc, page, true) : undefined;
+      // A matching marker does not prove the sender understood every accepted
+      // operation. Verify the tail before folding it into the checkpoint.
+      const acceptedOverlay = requireMerge || strictLegacy ? this.overlayAtHead(user, doc, page, true) : undefined;
       // Validate the committed storage basis before attempting the optional
       // format merge: an opaque incoming container must not hide storage loss.
       const current = this.reconstructDevicePage(user, doc, page, true);
       const { bytes: prev, revision } = current;
-      if (this.nativeTextConvergence && !requireMerge && baseRevision && baseRevision !== revision) {
+      if (staleLegacy && baseRevision) {
         const baseSeq = parseOpMarker(baseRevision)?.snapSeq;
         const currentSeq = parseOpMarker(revision)?.snapSeq ?? 0;
         const stale = baseSeq && baseSeq < currentSeq
@@ -2822,7 +2929,7 @@ export class CloudStore {
         if (stale && !sameNonTextWire(stale.ancestor, RmDocument.parse(prev))) {
           // A proved text-only legacy write carries no scene changes.
           // Apply its text atop the current native page.
-          const saved = this.putStaleRootText(user, doc, page, stale);
+          const saved = this.putStaleRootText(user, doc, page, stale, acceptedOverlay);
           if (!saved) throw new RootTextIdentityConflict("Current checkpoint cannot adopt the stale text edit");
           return saved;
         }
@@ -2836,14 +2943,30 @@ export class CloudStore {
       // original union behavior and rely on explicit tombstones.
       const inkBase = baseRevision.startsWith("ops:") && baseRevision !== revision
         ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
+      const causalBase = baseRevision === revision ? prev : inkBase ?? (
+        this.nativeTextConvergence && baseRevision && !baseRevision.startsWith("ops:")
+          ? this.reconstructAtMarker(user, doc, page, baseRevision) : null);
       const textLineage = this.nativeTextConvergence
-        ? this.mergeTextLineage(user, doc, page, { bytes: prev, revision }, baseRevision,
-          baseRevision === revision ? prev : inkBase ?? (baseRevision && !baseRevision.startsWith("ops:")
-            ? this.reconstructAtMarker(user, doc, page, baseRevision) : null))
+        ? this.mergeTextLineage(user, doc, page, { bytes: prev, revision }, baseRevision, causalBase)
         : undefined;
       if (textLineage && guardedTextBasis) Object.assign(textLineage, guardedTextBasis);
-      const mergedRm = mergeForSnapshot(snap.rm, prev, inkBase ? { browserBaseRm: inkBase } : "never", textLineage);
-      savedLineage = textLineage?.result;
+      // Exact ancestor bytes prove the publisher changed only the overlay.
+      // Carry forward the accepted native scene and its text identity intact.
+      const overlayOnly = staleLegacy && causalBase !== null && Buffer.compare(snap.rm, causalBase) === 0;
+      const mergedRm = overlayOnly ? prev
+        : mergeForSnapshot(snap.rm, prev, inkBase ? { browserBaseRm: inkBase } : "never", textLineage);
+      if (staleLegacy && Buffer.compare(mergedRm, prev) !== 0) {
+        const head = RmDocument.parse(prev);
+        // The union reconciles ink and root text. A stale snapshot can
+        // replace other scene blocks only if the accepted scene is unchanged
+        // from its ancestor, including ink whose parent it could now replace.
+        const ancestor = textLineage?.ancestor;
+        if (!sameNonTextWire(head, RmDocument.parse(mergedRm), { ignoreInk: true }) &&
+            !(ancestor && sameNonTextWire(head, ancestor))) {
+          throw new ConcurrentNativeSceneConflict("Cannot safely replace concurrent native scene changes");
+        }
+      }
+      savedLineage = overlayOnly ? textLineage?.relay : textLineage?.result;
       // The OVERLAY needs the same protection as the ink above. Taking the
       // publisher's overlay VERBATIM let a client that published a stale/empty
       // overlay (a transient document-replaced, an open before objects loaded)
@@ -2856,7 +2979,7 @@ export class CloudStore {
       // publisher merely lacks (no tombstone) survives; a real deletion (a
       // newer tombstone) still wins — the same rule the client uses on adoption.
       const mergedOverlay = mergeOverlayDocuments(
-        guardedOverlay ?? this.overlayAtHead(user, doc, page),
+        acceptedOverlay ?? this.overlayAtHead(user, doc, page),
         snap.overlay,
       );
       bytes = encodeSnapshot(mergedRm, mergedOverlay);
@@ -2866,16 +2989,21 @@ export class CloudStore {
         new Map(shapes.map((shape) => [shape.shapeId, shape]));
       merged =
         (Buffer.compare(snap.rm, mergedRm) !== 0 &&
-          (contentBeyond(snap.rm, mergedRm) || (inkBase !== null && contentBeyond(mergedRm, snap.rm)))) ||
+          (overlayOnly || contentBeyond(snap.rm, mergedRm) || (inkBase !== null && contentBeyond(mergedRm, snap.rm)))) ||
         !isDeepStrictEqual(byId(snap.overlay.shapes), byId(mergedOverlay.shapes)) ||
         !isDeepStrictEqual(snap.overlay.tombstones ?? {}, mergedOverlay.tombstones ?? {});
     } catch (error) {
-      if (requireMerge || error instanceof RootTextAuthorConflict || error instanceof RootTextIdentityConflict ||
-          error instanceof RootTextWireConflict || error instanceof SceneEraseAuthorConflict
+      if (requireMerge || snapshotRefusalReason(error) || error instanceof SceneEraseAuthorConflict
           || error instanceof InkIdentityConflict || error instanceof CheckpointUnavailableError) throw error;
+      if (strictLegacy && error instanceof UnsupportedEraseFold) {
+        throw new LegacySnapshotFoldConflict("Cannot fold the accepted tail into a legacy snapshot", { cause: error });
+      }
       if (this.nativeTextConvergence &&
           this.checkpointTextLineage(user, doc, page, this.deviceRevision(user, doc, page))) {
         throw new RootTextIdentityConflict("Cannot replace a tracked root text checkpoint with an opaque snapshot");
+      }
+      if (staleLegacy) {
+        throw new ConcurrentNativeSceneConflict("Cannot verify an opaque stale snapshot preserves the current native scene", { cause: error });
       }
       // the snapshot channel is contractually OPAQUE: anything we cannot
       // parse (tests, future formats) stores verbatim, exactly as before —
