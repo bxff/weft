@@ -316,7 +316,7 @@ impl Store {
         self.write_page_inner(doc, page, base_revision, bytes, None::<fn() -> std::io::Result<()>>).await
     }
 
-    pub(crate) async fn write_initial_page(
+    pub(crate) async fn write_pulled_page(
         &self,
         doc: &str,
         page: &str,
@@ -387,7 +387,7 @@ impl Store {
         Ok(hex::encode(new_hash))
     }
 
-    pub(crate) async fn certify_initial_page(&self, doc: &str, page: &str, revision: &str) -> Result<String, WriteError> {
+    pub(crate) async fn certify_pulled_page(&self, doc: &str, page: &str, revision: &str) -> Result<String, WriteError> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
         let path = self.page_path(doc, page);

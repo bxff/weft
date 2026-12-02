@@ -2149,7 +2149,7 @@ async fn pull_asset(
     let mtime = store.write_asset_if(doc, page, name, &bytes, initial, || {
         if initial {
             let Some(intents) = cloud.asset_install_intents.as_mut() else { return false };
-            if let Err(error) = intents.record(&key, confirmed, replace_if.as_deref(), &digest) {
+            if let Err(error) = intents.record(&key, confirmed, replace_if.as_deref(), &digest, false) {
                 eprintln!("cloud: could not record first-page asset {key} ({error})");
                 return false;
             }
@@ -2607,7 +2607,8 @@ async fn pull_page_inner(
         return false;
     }
     let last_pushed = cloud.pushed.get(&key).map(String::as_str);
-    let pending_install = cloud.page_install_intents.as_ref().is_some_and(|intents| {
+    let page_intents = cloud.page_install_intents.as_ref();
+    let pending_install = page_intents.is_some_and(|intents| {
         intents.proves(&key, &local_rev, last_pushed)
     });
     if !native_changed && !pending_install {
@@ -2633,6 +2634,8 @@ async fn pull_page_inner(
         eprintln!("cloud: {doc}/{page} has unpushed local edits; pushing before pull");
         return Box::pin(push_page(state, client, config, cloud, doc, page)).await;
     }
+    let initial_page = local_rev.is_empty() || (pending_install &&
+        page_intents.is_some_and(|intents| !intents.is_ordinary_page(&key)));
     let mut changed = Vec::new();
     if pull_assets(
         state,
@@ -2646,7 +2649,7 @@ async fn pull_page_inner(
         &mut changed,
         None,
         false,
-        ((local_rev.is_empty() || pending_install) && !cloud_rev.is_empty()).then_some((cloud_rev.as_str(), fetched_rev.as_str())),
+        (initial_page && !cloud_rev.is_empty()).then_some((cloud_rev.as_str(), fetched_rev.as_str())),
     )
     .await
     .is_none()
@@ -2655,11 +2658,11 @@ async fn pull_page_inner(
         return false;
     }
     let result = if pending_install && !native_changed {
-        state.store.certify_initial_page(doc, page, &local_rev).await
-    } else if let Some(intents) = cloud.page_install_intents.as_mut().filter(|_| local_rev.is_empty() || pending_install) {
-        state.store.write_initial_page(doc, page, &local_rev, &bytes, || {
+        state.store.certify_pulled_page(doc, page, &local_rev).await
+    } else if let Some(intents) = cloud.page_install_intents.as_mut() {
+        state.store.write_pulled_page(doc, page, &local_rev, &bytes, || {
             intents.record(&key, cloud.pushed.get(&key).map(String::as_str),
-                (!local_rev.is_empty()).then_some(local_rev.as_str()), &fetched_rev)
+                (!local_rev.is_empty()).then_some(local_rev.as_str()), &fetched_rev, !initial_page)
         }).await
     } else {
         state.store.write_page(doc, page, &local_rev, &bytes).await
@@ -2678,16 +2681,19 @@ async fn pull_page_inner(
             return false;
         }
     }
+    if let Some(conn) = &state.dbus {
+        if !crate::dbus::trigger_reload(conn, doc, &changed).await {
+            // The page is on disk. Keep its proof so retry can dispatch the
+            // reload before treating these bytes as already synchronized.
+            return false;
+        }
+    }
     cloud.deferred_pages.remove(&key);
     cloud.revisions.insert(key.clone(), cloud_rev);
     if let Some(intents) = cloud.page_install_intents.as_mut() {
         intents.settle(&key);
     }
     cloud.pushed.insert(key, fetched_rev);
-    if let Some(conn) = &state.dbus {
-        crate::dbus::trigger_reload(conn, doc, &changed).await;
-    }
-
     true
 }
 
@@ -4119,6 +4125,87 @@ mod tests {
         assert_eq!(puts.load(Ordering::SeqCst), 0);
         assert!(save(&state_path, &mut cloud));
         assert!(!cloud.page_install_intents.as_ref().unwrap().needs_retirement());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_existing_page_pull_stays_pending_after_restart() {
+        use axum::{extract::RawQuery, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const OLD_BODY: &[u8] = b"old page still open in the editor";
+        const NEW_BODY: &[u8] = b"new page received from the relay";
+        const OLD_REVISION: &str = "ops:4+1";
+        const NEW_REVISION: &str = "ops:5+1";
+        let puts = Arc::new(AtomicUsize::new(0));
+        let observed_puts = puts.clone();
+        let relay = Router::new()
+            .route(
+                "/api/documents/{doc}/pages/{page}/rm",
+                get(|| async { ([("x-rm-revision", NEW_REVISION)], NEW_BODY) }).put(
+                    move |body: axum::body::Bytes| {
+                        observed_puts.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            assert_eq!(body.as_ref(), NEW_BODY);
+                            Json(serde_json::json!({"revision": NEW_REVISION, "merged": false}))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/documents/{doc}/pages/{page}/assets",
+                get(|RawQuery(query): RawQuery| async move {
+                    assert!(query.is_none(), "an ordinary page retry must not request a first-install asset manifest");
+                    Json(serde_json::json!({"files": []}))
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", socket.local_addr().unwrap()),
+            token: "synthetic-restart-test".to_owned(),
+        };
+        let server = tokio::spawn(async move { axum::serve(socket, relay).await.unwrap() });
+        let disk = tempfile::tempdir().unwrap();
+        let state = AppState {
+            store: Store::new(disk.path().to_path_buf()),
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+            templates_dir: disk.path().to_path_buf(),
+        };
+        let state_path = disk.path().join("cloud-state.json");
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let client = reqwest::Client::new();
+        let previous = state.store.write_page(STAMP_DOC, STAMP_PAGE, "", OLD_BODY).await.unwrap();
+        let mut cloud = CloudState { cloud_identity: cloud_identity(&config), ..CloudState::default() };
+        cloud.revisions.insert(key.clone(), OLD_REVISION.to_owned());
+        cloud.pushed.insert(key.clone(), previous);
+        load_page_install_intents(&state_path, &state.store, &mut cloud);
+        assert!(save(&state_path, &mut cloud));
+
+        // Run the actual incoming write without an editor connection. Drop its
+        // in-memory state before saving, at the same disk boundary as a restart
+        // after page installation but before the refresh and state save.
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, NEW_BODY);
+        assert_eq!(puts.load(Ordering::SeqCst), 0);
+        drop(cloud);
+
+        let mut restarted: CloudState = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        load_page_install_intents(&state_path, &state.store, &mut restarted);
+        assert_eq!(restarted.revisions[&key], OLD_REVISION);
+        // Startup pushes local edits before it attempts to pull. The relay's
+        // interrupted install must still go through the pull and reload path.
+        let uploaded = push_page(&state, &client, &config, &mut restarted, STAMP_DOC, STAMP_PAGE).await;
+        assert_eq!(puts.load(Ordering::SeqCst), 0, "restart re-uploaded a relay-installed page before retrying its reload");
+        assert!(!uploaded);
+        assert!(pull_page(&state, &client, &config, &mut restarted, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(restarted.revisions[&key], NEW_REVISION);
+        assert_eq!(puts.load(Ordering::SeqCst), 0);
+        assert!(save(&state_path, &mut restarted));
+        load_page_install_intents(&state_path, &state.store, &mut restarted);
+        assert!(!restarted.page_install_intents.as_ref().unwrap().is_pending(&key));
         server.abort();
     }
 

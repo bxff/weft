@@ -71,8 +71,11 @@ test('offline drawing at the bottom edge keeps growing the page', async ({ page 
 
     const border = page.getByTestId('editor-page-border')
     const heightOf = () => border.evaluate(element => (element as HTMLElement).offsetHeight)
-    const before = await heightOf()
-    expect(before).toBeGreaterThan(0)
+    let before = 0
+    await expect.poll(async () => {
+        before = await heightOf()
+        return before
+    }).toBeGreaterThan(0)
 
     const canvas = page.locator('.tl-canvas')
     const box = (await canvas.boundingBox())!
