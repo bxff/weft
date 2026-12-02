@@ -57,6 +57,11 @@ try {
     const manifest = JSON.stringify({ version: 1, captureId, doc, page, local: branch('local'), incoming: branch('incoming') })
     writeFileSync(join(archive, 'capture.json'), manifest)
     const verified = JSON.parse(run(bin, ['verify-native-capture', archive], consumer))
+    assert.deepEqual(JSON.parse(run(bin, ['verify-native-capture', archive,
+        '--expect-manifest-sha256', sha256(manifest)], consumer)), verified)
+    assert.throws(() => run(bin, ['verify-native-capture', archive,
+        '--expect-manifest-sha256', '0'.repeat(64)], consumer),
+    error => error.status === 1 && !error.stdout && /does not match the staged capture receipt/.test(error.stderr))
     assert.deepEqual(verified, {
         captureId, doc, page, manifestSha256: sha256(manifest),
         local: { pageSha256: sha256(native), images: [] }, incoming: { pageSha256: sha256(native), images: [] },

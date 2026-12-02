@@ -143,7 +143,8 @@ snapshot.
 ## Verify the retained archive before cleanup
 
 ```sh
-weft verify-native-capture /absolute/path/to/recovery/capture-11111111-1111-4111-a111-111111111111
+weft verify-native-capture /absolute/path/to/recovery/capture-11111111-1111-4111-a111-111111111111 \
+  --expect-manifest-sha256 "$manifest_sha256"
 ```
 
 Use the canonical path to the immutable `capture-<uuid>` directory. The
@@ -156,9 +157,10 @@ causes a nonzero exit. The archive and staged inputs are left untouched.
 On success, stdout contains one JSON object with `captureId`, `doc`, `page`,
 `manifestSha256`, and separate `local` and `incoming` results. Each branch
 reports its `pageSha256` and required `images` with their original `name` and
-verified `sha256`. A supervisor can compare the manifest digest with the
-capture it staged before cleaning up the retained input. A raw archive can be
-useful for recovery even if this check fails. Keep the retained input for
+verified `sha256`. Pass the stager's `manifestSha256` as
+`--expect-manifest-sha256` before cleaning up the retained input. The command
+requires the exact receipt digest when that option is supplied. A raw archive
+can be useful for recovery even if this check fails. Keep the retained input for
 inspection in that case.
 
 The check covers the presence and hashes of supported native image resources.
