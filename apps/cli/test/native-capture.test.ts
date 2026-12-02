@@ -4,7 +4,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { verifyNativeCapture } from '../src/native-capture'
-import { RmDocument, crdtId, lww, uuidToBytesLE } from '../../../packages/rm-format/src'
+import { HEADER_V6, RmDocument, crdtId, lww, uuidToBytesLE } from '../../../packages/rm-format/src'
 
 const binary = process.env.WEFT_RMSYNCD
 if (binary && !isAbsolute(binary)) throw Error('Pass an absolute WEFT_RMSYNCD binary path')
@@ -112,6 +112,23 @@ test('rejects a missing listed image, a tampered listed image, and an altered pa
     writeFileSync(incoming, incomingPng)
     writeFileSync(join(archive, 'local.rm'), nativeImage(12).scene.serialize())
     expect(() => verifyNativeCapture(archive)).toThrow('Archive hash mismatch: local.rm')
+}))
+
+test('refuses every partial final block header even when the page hash matches', () => scratch(async root => {
+    const native = nativeImage(11).scene.serialize()
+    const { archive, manifest, save } = buildArchive(root, native)
+    expect(verifyNativeCapture(archive).incoming.pageSha256).toBe(sha256(native))
+    const header = native.subarray(HEADER_V6.length, HEADER_V6.length + 8)
+    const originalBlocks = RmDocument.parse(native).blocks
+
+    for (let length = 1; length < header.length; length++) {
+        const truncated = Buffer.concat([native, header.subarray(0, length)])
+        writeFileSync(join(archive, 'incoming.rm'), truncated)
+        manifest.incoming.page.sha256 = sha256(truncated)
+        save()
+        expect(RmDocument.parse(truncated).blocks).toEqual(originalBlocks)
+        expect(() => verifyNativeCapture(archive)).toThrow('Incomplete native block header')
+    }
 }))
 
 test('requires native decoding, rejects unknown raw blocks and unresolved names', async () => {
