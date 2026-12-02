@@ -687,6 +687,7 @@ for (const delayed of ['snapshot', 'tail'] as const) test(`an old cached placeme
 
 test('remote plaintext still uploads an image and explains how to enable interrupted recovery', async () => {
     const browser = await chromium.launch({
+        channel: process.env.WEFT_E2E_FULL_CHROMIUM === '1' ? 'chromium' : undefined,
         args: ['--host-resolver-rules=MAP weft-plain.test 127.0.0.1', '--no-proxy-server'],
     })
     const server = await startPhotoTestRelay()
