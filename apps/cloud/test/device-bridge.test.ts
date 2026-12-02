@@ -2084,6 +2084,108 @@ test.each(['browser', 'tablet'] as const)('a racing %s save merges the visible n
     expect(writeBlocks([saved.blocks.find(block => block.type === 'rootText')!])).toEqual(hiddenBytes)
 })
 
+test.each(['browser', 'tablet'] as const)('a stale %s save keeps a newer opaque RootText block recoverable', async publisher => {
+    const relay = startCloud({ port: 0, db: ':memory:' })
+    try {
+        const store = relay.store
+        const token = store.mintDeviceToken(U, 'synthetic tablet')
+        const original = RmDocument.empty(TABLET_AUTHOR)
+        createRootText(original)
+        const first = insertText(original, null, 'Before', { authorUuid: TABLET_AUTHOR })
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(original.serialize()))
+        const base = store.reconstructDevicePage(U, D, P).revision
+        const newer = RmDocument.parse(original.serialize())
+        newer.blocks.splice(newer.blocks.indexOf(newer.rootTextBlock!), 1, {
+            type: 'raw', blockType: BlockType.RootText, version: { min: 99, current: 99 },
+            data: Uint8Array.of(17, 21), extraData: new Uint8Array(), parseError: null,
+        })
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(newer.serialize()))
+        const head = store.reconstructDevicePage(U, D, P)
+        const changes = store.changesSince(U, 0)
+        insertText(original, first, ' local edit', { authorUuid: TABLET_AUTHOR })
+        const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}`
+        const route = publisher === 'browser' ? '/snapshot' : '/rm'
+        const send = (rm: Uint8Array, revision: string) => fetch(endpoint + route, {
+            method: 'PUT', headers: { 'x-device-token': token, 'x-base-revision': revision },
+            body: Buffer.from(publisher === 'browser' ? encodeSnapshotFixture(rm) : rm),
+        })
+        const response = await send(original.serialize(), base)
+        expect(response.status).toBe(422)
+        expect(await response.json()).toEqual({ error: 'unresolved-text-identity' })
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(head)
+        expect(store.changesSince(U, 0)).toEqual(changes)
+
+        const withPen = tabletDraw(head.bytes, [{ x: 2, y: 3 }, { x: 7, y: 11 }])
+        expect((await send(withPen, head.revision)).status).toBe(200)
+        const afterPen = store.reconstructDevicePage(U, D, P)
+        expect(liveLines(afterPen.bytes)).toBe(1)
+        const retained = RmDocument.parse(afterPen.bytes).blocks.find(b => b.type === 'raw' && b.blockType === BlockType.RootText)
+        expect(retained?.type === 'raw' && retained.data).toEqual(Uint8Array.of(17, 21))
+        if (publisher === 'tablet') {
+            // A newer relay pen stroke must not make a conflicting opaque-only edit
+            // look like an ordinary stroke-only merge on the native fast path.
+            const changed = RmDocument.parse(head.bytes)
+            const changedRaw = changed.blocks.find(b => b.type === 'raw' && b.blockType === BlockType.RootText)
+            if (changedRaw?.type !== 'raw') throw new Error('Missing native fixture')
+            changedRaw.data = Uint8Array.of(17, 22)
+            expect((await send(changed.serialize(), head.revision)).status).toBe(422)
+            expect(store.reconstructDevicePage(U, D, P)).toEqual(afterPen)
+            // Native edits against the exact accepted revision may update even an unfamiliar block.
+            const updated = RmDocument.parse(afterPen.bytes)
+            const raw = updated.blocks.find(b => b.type === 'raw' && b.blockType === BlockType.RootText)
+            if (raw?.type !== 'raw') throw new Error('Missing native fixture')
+            raw.data = Uint8Array.of(17, 22)
+            expect((await send(updated.serialize(), afterPen.revision)).status).toBe(200)
+            const result = RmDocument.parse(store.reconstructDevicePage(U, D, P).bytes)
+            expect(result.blocks.find(b => b.type === 'raw' && b.blockType === BlockType.RootText)).toEqual(raw)
+        }
+    } finally {
+        relay.stop()
+    }
+})
+
+test('a stale native save cannot acknowledge a first opaque text block it did not retain', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:' })
+    try {
+        const store = relay.store
+        const token = store.mintDeviceToken(U, 'synthetic tablet')
+        const original = RmDocument.empty(TABLET_AUTHOR)
+        const bytes = original.serialize()
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(bytes))
+        const base = store.reconstructDevicePage(U, D, P).revision
+        const withPen = tabletDraw(bytes, [{ x: 2, y: 3 }, { x: 7, y: 11 }])
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(withPen))
+        const head = store.reconstructDevicePage(U, D, P)
+        const changes = store.changesSince(U, 0)
+        const opaque = {
+            type: 'raw' as const, blockType: BlockType.RootText, version: { min: 99, current: 99 },
+            data: Uint8Array.of(17, 21), extraData: new Uint8Array(), parseError: null,
+        }
+        original.blocks.push(opaque)
+        const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/rm`
+        const send = (rm: Uint8Array, revision: string) => fetch(endpoint, {
+            method: 'PUT', headers: { 'x-device-token': token, 'x-base-revision': revision, connection: 'close' },
+            body: Buffer.from(rm),
+        })
+        const stale = await send(original.serialize(), base)
+        expect(stale.status).toBe(422)
+        expect(await stale.json()).toEqual({ error: 'unresolved-text-identity' })
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(head)
+        expect(store.changesSince(U, 0)).toEqual(changes)
+
+        const refreshed = RmDocument.parse(head.bytes)
+        refreshed.blocks.push(opaque)
+        expect((await send(refreshed.serialize(), head.revision)).status).toBe(200)
+        const final = store.reconstructDevicePage(U, D, P)
+        expect(liveLines(final.bytes)).toBe(1)
+        const retained = RmDocument.parse(final.bytes).blocks.find(block => block.type === 'raw' && block.blockType === BlockType.RootText)
+        expect(retained && writeBlocks([retained])).toEqual(writeBlocks([opaque]))
+    } finally {
+        relay.stop()
+        relay.store.db.close()
+    }
+})
+
 test.each(['browser', 'tablet'] as const)('an ambiguous %s text author cannot replace the accepted drawing', async publisher => {
     const relay = startCloud({ port: 0 })
     const store = relay.store
