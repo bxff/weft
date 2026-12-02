@@ -20,6 +20,7 @@ use crate::store::{Store, WriteError};
 mod asset_install;
 
 const CLIENT_ID: &str = "rmsyncd";
+const NATIVE_SYNC_PROOF: &str = "x-weft-native-sync-proof";
 
 /// Largest source file (PDF) the daemon reads + uploads. Must match the server
 /// cap (PUT /api/documents/:doc/file, 128 MiB): a larger file is 413-rejected
@@ -150,6 +151,12 @@ struct CloudState {
     cloud_identity: String,
     /// "doc/page" -> last cloud revision we are based on
     revisions: HashMap<String, String>,
+    /// Exact relay bytes at an accepted revision. `pushed` tracks submitted
+    /// tablet bytes and can differ when a write was merged or normalized.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    accepted_native: HashMap<String, NativeBasis>,
+    #[serde(default)]
+    native_sync_proof: bool,
     /// In-memory install path, derived from the configured relay identity.
     #[serde(skip)]
     recovery_root: Option<PathBuf>,
@@ -235,6 +242,42 @@ struct CloudState {
     /// top priority.
     #[serde(default)]
     exclusions: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct NativeBasis {
+    revision: String,
+    sha256: String,
+}
+
+impl CloudState {
+    fn accepted_native_sha<'a>(&'a self, key: &str, revision: &'a str) -> Option<&'a str> {
+        if recovery::is_digest(revision) {
+            return Some(revision); // legacy blobs are content-addressed
+        }
+        self.accepted_native.get(key).filter(|basis| basis.revision == revision && recovery::is_digest(&basis.sha256))
+            .map(|basis| basis.sha256.as_str())
+    }
+
+    fn remember_native(&mut self, key: &str, revision: String, sha256: Option<String>) {
+        if let Some(sha256) = sha256 {
+            self.accepted_native.insert(key.to_owned(), NativeBasis { revision: revision.clone(), sha256 });
+        } else if self.accepted_native.get(key).is_some_and(|basis| basis.revision != revision) {
+            self.accepted_native.remove(key);
+        }
+        self.revisions.insert(key.to_owned(), revision);
+    }
+
+    fn response_uses_native_proof(&mut self, response: &reqwest::Response) -> Option<bool> {
+        match response.headers().get(NATIVE_SYNC_PROOF) {
+            Some(value) if value == "1" => {
+                self.native_sync_proof = true;
+                Some(true)
+            }
+            None if !self.native_sync_proof => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -757,6 +800,8 @@ async fn send_upload(
 struct PageUploadAck {
     revision: String,
     merged: Option<bool>,
+    #[serde(rename = "nativeSha256")]
+    native_sha256: Option<String>,
 }
 
 fn ops_revision(revision: &str) -> Option<(u64, Option<u64>)> {
@@ -796,6 +841,11 @@ impl PageUploadAck {
             return self.merged.is_some() && valid_ops_revision(&self.revision);
         }
         self.revision == local_revision && self.merged != Some(true)
+    }
+
+    fn verified_native_sha(&self) -> Option<&str> {
+        self.native_sha256.as_deref().filter(|sha256| recovery::is_digest(sha256)
+            && (is_op_mode(&self.revision) || self.revision == *sha256))
     }
 }
 
@@ -1051,20 +1101,30 @@ async fn push_page(
         return true; // already in sync (see should_skip_push for the two regimes)
     }
     let url = format!("{}/api/documents/{doc}/pages/{page}/rm", config.url);
-    let response = send_upload(
-        cloud,
-        client
-            .put(&url)
-            .header("x-device-token", &config.token)
-            .header("x-base-revision", &base)
-            .header("x-client-id", CLIENT_ID)
-            .body(bytes),
-    )
-    .await;
+    let mut request = client.put(&url)
+        .header("x-device-token", &config.token)
+        .header("x-base-revision", &base)
+        .header("x-client-id", CLIENT_ID)
+        .header(NATIVE_SYNC_PROOF, "1");
+    let accepted = cloud.accepted_native_sha(&key, &base);
+    let archived = (accepted.is_none() && valid_ops_revision(&base))
+        .then(|| recovered_native_sha(cloud, doc, page, &base)).flatten();
+    // A pre-upgrade pushed digest is a candidate, not an accepted relay
+    // binding. An opted-in relay must verify it before inferring deletions.
+    let candidate = last_pushed.filter(|sha| valid_ops_revision(&base) && recovery::is_digest(sha));
+    if let Some(sha) = accepted.or(archived.as_deref()).or(candidate) {
+        request = request.header("x-weft-native-base-sha256", sha);
+    }
+    let response = send_upload(cloud, request.body(bytes)).await;
     match response {
         Ok(r) if r.status().as_u16() == 200 => {
+            let Some(proven) = cloud.response_uses_native_proof(&r) else {
+                cloud.pages_needing_revision_check.insert(key);
+                cloud.live_assets_pending = true;
+                return false;
+            };
             let ack = match r.json::<PageUploadAck>().await {
-                Ok(ack) if ack.is_valid_for(&local_rev) => ack,
+                Ok(ack) if ack.is_valid_for(&local_rev) && (!proven || ack.verified_native_sha().is_some()) => ack,
                 result => {
                     // A successful PUT with a lost/truncated response is
                     // replayable, but must not update the local dedup state.
@@ -1075,9 +1135,14 @@ async fn push_page(
                     return false;
                 }
             };
-            if regressed_revision(Some(&base), &ack.revision) {
+            let canonical = if proven { ack.verified_native_sha() }
+                else { recovery::is_digest(&ack.revision).then_some(ack.revision.as_str()) };
+            let different_same_revision = base == ack.revision && canonical.is_some_and(|sha| {
+                cloud.accepted_native_sha(&key, &base).is_some_and(|previous| previous != sha)
+            });
+            if regressed_revision(Some(&base), &ack.revision) || different_same_revision {
                 if cloud.pages_needing_revision_check.insert(key) {
-                    eprintln!("cloud: upload for {doc}/{page} returned an older revision; keeping the tablet page");
+                    eprintln!("cloud: upload for {doc}/{page} did not confirm its revision; keeping the tablet page");
                 }
                 cloud.live_assets_pending = true;
                 return false;
@@ -1087,7 +1152,8 @@ async fn push_page(
             // pull_page adopts the union only after writing it to the tablet.
             if !merged {
                 cloud.deferred_pages.remove(&key);
-                cloud.revisions.insert(key.clone(), ack.revision);
+                let canonical = canonical.map(str::to_owned);
+                cloud.remember_native(&key, ack.revision, canonical);
             }
             if let Some(intents) = cloud.page_install_intents.as_mut() {
                 intents.settle(&key);
@@ -1696,6 +1762,9 @@ async fn reconcile_pulls(
                     }
                 }
             }
+            if cloud.pages_needing_revision_check.contains(&key) {
+                continue;
+            }
             if recovery_enabled && needs_recovery(cloud, &key, cloud_rev, asset_marker) {
                 capture.push((
                     key,
@@ -2021,8 +2090,15 @@ fn read_live_asset(path: &std::path::Path) -> Option<Vec<u8>> {
 
 enum AssetRefresh<'a> {
     MissingOnly,
+    VerifiedMissing { remote: &'a str },
     Initial { remote: &'a str },
     VerifyExisting { remote: Option<&'a str>, reload: bool },
+}
+
+#[derive(Clone, Copy)]
+enum AssetPageProof<'a> {
+    Initial { revision: &'a str, sha256: &'a str },
+    Fetched { revision: &'a str, sha256: &'a str },
 }
 
 #[derive(Deserialize)]
@@ -2030,6 +2106,14 @@ struct AssetCatalogue {
     files: Vec<String>,
     #[serde(default)]
     digests: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProvenAssetCatalogue {
+    #[serde(flatten)]
+    catalogue: AssetCatalogue,
+    native_basis: NativeBasis,
 }
 
 #[derive(Deserialize)]
@@ -2070,6 +2154,29 @@ fn recovery_dir(cloud: &CloudState, doc: &str, page: &str) -> Option<PathBuf> {
     recovery::page_dir(cloud.recovery_root.as_deref()?, doc, page)
 }
 
+fn recovered_native_sha(cloud: &CloudState, doc: &str, page: &str, revision: &str) -> Option<String> {
+    let dir = recovery_dir(cloud, doc, page)?;
+    let saved = recovery::load(&dir)?;
+    (saved.head.revision == revision && recovery::verify_files(&dir, &saved))
+        .then_some(saved.head.native_sha256)
+}
+
+fn live_native_sha(cloud: &CloudState, store: &Store, doc: &str, page: &str, key: &str, revision: &str) -> Option<String> {
+    if let Some(sha) = cloud.accepted_native_sha(key, revision) {
+        return Some(sha.to_owned());
+    }
+    if !valid_ops_revision(revision) {
+        return None;
+    }
+    recovered_native_sha(cloud, doc, page, revision).or_else(|| {
+        let previous = cloud.pushed.get(key).filter(|sha| recovery::is_digest(sha))?;
+        let (_, on_disk) = store.read_page(doc, page)?;
+        // A legacy state file's dedup hash is only an upgrade candidate.
+        // The live catalogue must independently confirm the revision/digest.
+        (on_disk == *previous).then_some(on_disk)
+    })
+}
+
 /// Live sync installs missing assets and replaces previously confirmed bytes.
 /// Recovery verifies the manifest and writes to its sidecar.
 async fn pull_asset(
@@ -2095,7 +2202,7 @@ async fn pull_asset(
     let confirmed = cloud.asset_digests.get(&key).map(String::as_str);
     let remote_digest = match refresh {
         AssetRefresh::VerifyExisting { remote, .. } => remote,
-        AssetRefresh::Initial { remote } => Some(remote),
+        AssetRefresh::Initial { remote } | AssetRefresh::VerifiedMissing { remote } => Some(remote),
         AssetRefresh::MissingOnly => None,
     };
     let initial = matches!(refresh, AssetRefresh::Initial { .. });
@@ -2122,6 +2229,9 @@ async fn pull_asset(
             }
             Ok(meta) if meta.is_symlink() && linked_live_asset(&local).is_some() => return Some((false, None)),
             Ok(meta) if meta.is_file() => {
+                if matches!(refresh, AssetRefresh::VerifiedMissing { .. }) {
+                    return Some((false, None)); // native pull only fills missing files
+                }
                 let Some(remote) = remote_digest else {
                     return Some((false, None));
                 };
@@ -2248,39 +2358,86 @@ async fn pull_assets(
     changed: &mut Vec<String>,
     deadline: Option<tokio::time::Instant>,
     refresh_confirmed: bool,
-    initial_page: Option<(&str, &str)>,
+    page_proof: Option<AssetPageProof<'_>>,
 ) -> Option<()> {
     let listed;
     let mut initial = false;
+    let mut verified_catalogue = false;
     let mut catalog_digests = HashMap::new();
     let entries = match manifest {
         Some(assets) => assets,
         None => {
+            let live_basis = match page_proof {
+                Some(AssetPageProof::Fetched { revision, sha256 }) => {
+                    Some((format!("{doc}/{page}"), revision.to_owned(), Some(sha256.to_owned())))
+                }
+                _ if refresh_confirmed => {
+                    let key = format!("{doc}/{page}");
+                    cloud.revisions.get(&key).filter(|rev| !rev.is_empty()).cloned().map(|revision| {
+                        let sha = live_native_sha(cloud, &state.store, doc, page, &key, &revision);
+                        (key, revision, sha)
+                    })
+                }
+                _ => None,
+            };
             let mut request = client
                 .get(format!(
                     "{}/api/documents/{doc}/pages/{page}/assets",
                     config.url
                 ))
                 .header("x-device-token", &config.token);
-            if let Some((revision, _)) = initial_page {
+            if let Some(AssetPageProof::Initial { revision, .. }) = page_proof {
                 request = request.query(&[("for-rm-revision", revision)]);
             }
+            if let Some((_, revision, sha)) = &live_basis {
+                request = request.query(&[("live-rm-proof", "1")]).header("x-base-revision", revision);
+                if let Some(sha) = sha {
+                    request = request.header("x-weft-native-base-sha256", sha);
+                }
+            }
             let response = request.send().await.ok()?;
+            let live_proven = if let Some((key, _, _)) = &live_basis {
+                match cloud.response_uses_native_proof(&response) {
+                    Some(false) => false,
+                    Some(true) if response.status() == reqwest::StatusCode::OK => true,
+                    _ => {
+                        cloud.pages_needing_revision_check.insert(key.clone());
+                        return None;
+                    }
+                }
+            } else { false };
             let protocol = response.headers().get("x-weft-initial-assets");
-            if response.status().as_u16() == 404 && protocol.is_none() {
+            if response.status().as_u16() == 404 && protocol.is_none() && !live_proven {
                 // Very old relay with no assets route.
                 return Some(());
             }
             let catalog = if let Some(protocol) = protocol {
-                let (revision, digest) = initial_page?;
+                let AssetPageProof::Initial { revision, sha256 } = page_proof? else { return None };
                 if protocol != "1" {
                     return None;
                 }
                 let proof = bounded_json::<InitialAssetManifest>(response.error_for_status().ok()?, RECOVERY_RESPONSE_LIMIT).await?;
-                if proof.revision != revision || proof.native_sha256 != digest {
+                if proof.revision != revision || proof.native_sha256 != sha256 {
                     return None;
                 }
                 proof.entries
+            } else if live_proven {
+                let (key, revision, sha) = live_basis?;
+                let proof = bounded_json::<ProvenAssetCatalogue>(response, RECOVERY_RESPONSE_LIMIT).await?;
+                if proof.native_basis.revision != revision || sha.as_ref() != Some(&proof.native_basis.sha256) {
+                    cloud.pages_needing_revision_check.insert(key);
+                    return None;
+                }
+                if proof.catalogue.files.iter().filter(|name| crate::store::valid_asset_filename(name)).any(|name| {
+                    !proof.catalogue.digests.get(name).is_some_and(|sha| recovery::is_digest(sha))
+                }) {
+                    return None;
+                }
+                if refresh_confirmed {
+                    cloud.remember_native(&key, revision, sha);
+                }
+                verified_catalogue = true;
+                InitialAssets::Unsupported(proof.catalogue)
             } else {
                 InitialAssets::Unsupported(response.error_for_status().ok()?.json::<AssetCatalogue>().await.ok()?)
             };
@@ -2315,13 +2472,13 @@ async fn pull_assets(
         }
         let digest = (!asset.sha256.is_empty()).then_some(asset.sha256.as_str());
         let key = format!("{doc}/{page}/{}", asset.name);
+        let remote = catalog_digests.get(&asset.name).map(String::as_str).filter(|digest| recovery::is_digest(digest));
         let refresh = if initial {
             AssetRefresh::Initial { remote: digest? }
         } else if refresh_confirmed {
-            AssetRefresh::VerifyExisting {
-                remote: catalog_digests.get(&asset.name).map(String::as_str).filter(|digest| recovery::is_digest(digest)),
-                reload: state.dbus.is_some(),
-            }
+            AssetRefresh::VerifyExisting { remote, reload: state.dbus.is_some() }
+        } else if verified_catalogue {
+            AssetRefresh::VerifiedMissing { remote: remote? }
         } else {
             AssetRefresh::MissingOnly
         };
@@ -2634,15 +2791,18 @@ async fn pull_page_inner(
             !payload.missing_assets.is_empty(),
         )
     } else {
-        // Older relay: exact existing native protocol, with separate image
-        // GETs and no recovery claim.
+        // Ordinary native protocol, with separate image GETs.
+        let Some(proven) = cloud.response_uses_native_proof(&r) else {
+            return false;
+        };
         let revision = r
             .headers()
             .get("x-rm-revision")
             .and_then(|v| v.to_str().ok())
             .filter(|v| !v.is_empty());
         let Some(revision) = revision.filter(|head| {
-            !regressed_revision(cloud.revisions.get(&key).map(String::as_str), head)
+            (!proven || valid_ops_revision(head) || recovery::is_digest(head))
+                && !regressed_revision(cloud.revisions.get(&key).map(String::as_str), head)
         }) else {
             if new_check {
                 eprintln!("cloud: no current revision for {doc}/{page}; keeping the tablet page");
@@ -2653,15 +2813,23 @@ async fn pull_page_inner(
         let Ok(bytes) = r.bytes().await else {
             return false;
         };
+        let fetched = crate::store::sha256_hex(&bytes);
+        let same_marker = cloud.revisions.get(&key) == Some(&revision);
+        let accepted = cloud.accepted_native_sha(&key, &revision);
+        let archived = (same_marker && accepted.is_none() && valid_ops_revision(&revision))
+            .then(|| recovered_native_sha(cloud, doc, page, &revision)).flatten();
+        let candidate = (proven && same_marker && !local_rev.is_empty())
+            .then(|| cloud.pushed.get(&key).map(String::as_str).filter(|sha| recovery::is_digest(sha)))
+            .flatten();
+        if accepted.or(archived.as_deref()).or(candidate).is_some_and(|sha| sha != fetched) {
+            if new_check {
+                eprintln!("cloud: changed bytes at the same revision for {doc}/{page}; keeping the tablet page");
+            }
+            return false;
+        }
         cloud.pages_needing_revision_check.remove(&key);
         cloud.live_assets_pending = prior_assets_pending;
-        (
-            revision,
-            crate::store::sha256_hex(&bytes),
-            bytes.to_vec(),
-            None,
-            false,
-        )
+        (revision, fetched, bytes.to_vec(), None, false)
     };
     let native_changed = fetched_rev != local_rev;
     if let (Some(checkpoint), Some(dir), Some(boundary)) =
@@ -2733,7 +2901,7 @@ async fn pull_page_inner(
     });
     if !native_changed && !pending_install {
         cloud.deferred_pages.remove(&key);
-        cloud.revisions.insert(key.clone(), cloud_rev);
+        cloud.remember_native(&key, cloud_rev, Some(fetched_rev.clone()));
         if let Some(intents) = cloud.page_install_intents.as_mut() {
             intents.settle(&key);
         }
@@ -2756,6 +2924,11 @@ async fn pull_page_inner(
     }
     let initial_page = local_rev.is_empty() || (pending_install &&
         page_intents.is_some_and(|intents| !intents.is_ordinary_page(&key)));
+    let page_proof = if initial_page {
+        AssetPageProof::Initial { revision: &cloud_rev, sha256: &fetched_rev }
+    } else {
+        AssetPageProof::Fetched { revision: &cloud_rev, sha256: &fetched_rev }
+    };
     let mut changed = Vec::new();
     if pull_assets(
         state,
@@ -2769,12 +2942,14 @@ async fn pull_page_inner(
         &mut changed,
         None,
         false,
-        (initial_page && !cloud_rev.is_empty()).then_some((cloud_rev.as_str(), fetched_rev.as_str())),
+        Some(page_proof),
     )
     .await
     .is_none()
     {
         // Leave the page revision pending until its listed assets can be read.
+        cloud.pages_needing_revision_check.insert(key);
+        cloud.live_assets_pending = true;
         return false;
     }
     let result = if pending_install && !native_changed {
@@ -2809,7 +2984,7 @@ async fn pull_page_inner(
         }
     }
     cloud.deferred_pages.remove(&key);
-    cloud.revisions.insert(key.clone(), cloud_rev);
+    cloud.remember_native(&key, cloud_rev, Some(fetched_rev.clone()));
     if let Some(intents) = cloud.page_install_intents.as_mut() {
         intents.settle(&key);
     }
@@ -3369,6 +3544,280 @@ mod tests {
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:name")], 4);
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:parent")], 5);
         assert_eq!(std::fs::read(metadata).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn ordinary_uploads_keep_the_canonical_relay_digest_separate_from_local_bytes() {
+        use axum::{http::{HeaderMap, StatusCode}, response::IntoResponse, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const BASE: &str = "current raw page";
+        const CANONICAL: &str = "relay canonical serialization of first edit";
+        const MERGED: &str = "relay union after second edit";
+        let stage = Arc::new(AtomicUsize::new(0));
+        let get_stage = stage.clone();
+        let put_stage = stage.clone();
+        let puts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = puts.clone();
+        let relay = Router::new().route(
+            "/api/documents/{doc}/pages/{page}/rm",
+            get(move || async move {
+                match get_stage.load(Ordering::SeqCst) {
+                    2 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    3 => ([("x-rm-revision", "ops:2+2"), (NATIVE_SYNC_PROOF, "1")], "restored alias").into_response(),
+                    _ => ([("x-rm-revision", "ops:1+1"), (NATIVE_SYNC_PROOF, "1")], BASE).into_response(),
+                }
+            }).put(move |headers: HeaderMap| {
+                observed.lock().unwrap().push((
+                    headers[NATIVE_SYNC_PROOF].to_str().unwrap().to_owned(),
+                    headers["x-base-revision"].to_str().unwrap().to_owned(),
+                    headers["x-weft-native-base-sha256"].to_str().unwrap().to_owned(),
+                ));
+                let stage = put_stage.load(Ordering::SeqCst);
+                let (revision, canonical, merged) = if stage == 2 {
+                    ("ops:4+2", MERGED, true)
+                } else {
+                    ("ops:2+2", CANONICAL, false)
+                };
+                async move {
+                    let ack = Json(serde_json::json!({ "revision": revision, "merged": merged,
+                        "nativeSha256": crate::store::sha256_hex(canonical.as_bytes()) }));
+                    if stage == 4 { ack.into_response() }
+                    else { ([(NATIVE_SYNC_PROOF, "1")], ack).into_response() }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let (dir, store) = stamped_store();
+        let disk = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir(disk.parent().unwrap()).unwrap();
+        std::fs::write(&disk, BASE).unwrap();
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: dir.path().to_path_buf(),
+        };
+        let client = reqwest::Client::new();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let mut cloud = CloudState { cloud_identity: cloud_identity(&config), ..CloudState::default() };
+        let base = crate::store::sha256_hex(BASE.as_bytes());
+        let canonical = crate::store::sha256_hex(CANONICAL.as_bytes());
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(cloud.native_sync_proof);
+        assert_eq!(cloud.accepted_native_sha(&key, "ops:1+1"), Some(base.as_str()));
+
+        stage.store(1, Ordering::SeqCst);
+        std::fs::write(&disk, b"first local edit").unwrap();
+        assert!(push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(cloud.accepted_native_sha(&key, "ops:2+2"), Some(canonical.as_str()));
+        assert_eq!(cloud.pushed[&key], crate::store::sha256_hex(b"first local edit"));
+
+        let saved = serde_json::to_vec(&cloud).unwrap();
+        let mut cloud: CloudState = serde_json::from_slice(&saved).unwrap();
+        stage.store(2, Ordering::SeqCst);
+        std::fs::write(&disk, b"second local edit").unwrap();
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(cloud.revisions[&key], "ops:2+2");
+        assert_eq!(cloud.accepted_native_sha(&key, "ops:2+2"), Some(canonical.as_str()));
+        assert_eq!(cloud.pushed[&key], crate::store::sha256_hex(b"second local edit"));
+
+        stage.store(3, Ordering::SeqCst);
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(cloud.pages_needing_revision_check.contains(&key));
+        assert_eq!(std::fs::read(&disk).unwrap(), b"second local edit");
+        assert_eq!(cloud.accepted_native_sha(&key, "ops:2+2"), Some(canonical.as_str()));
+
+        stage.store(4, Ordering::SeqCst);
+        std::fs::write(&disk, b"another tablet edit").unwrap();
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(cloud.pushed[&key], crate::store::sha256_hex(b"second local edit"));
+        assert_eq!(cloud.accepted_native_sha(&key, "ops:2+2"), Some(canonical.as_str()));
+        assert_eq!(*puts.lock().unwrap(), vec![
+            ("1".into(), "ops:1+1".into(), base),
+            ("1".into(), "ops:2+2".into(), canonical.clone()),
+            ("1".into(), "ops:2+2".into(), canonical),
+        ]);
+        assert!(!reconcile_state_identity(cloud, "new pairing").native_sync_proof);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_assets_require_the_confirmed_native_basis_and_download_digest() {
+        use axum::{extract::Query, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const MARKER: &str = "ops:3+7";
+        const PAGE: &str = "older state has these exact page bytes";
+        const OLD: &[u8] = b"confirmed local image";
+        const NEW: &[u8] = b"new image from the same native basis";
+        const FILE: &str = "photo.png";
+        let mode = Arc::new(AtomicUsize::new(0));
+        let catalogue_mode = mode.clone();
+        let download_mode = mode.clone();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let asset_gets = downloads.clone();
+        let page_sha = crate::store::sha256_hex(PAGE.as_bytes());
+        let check_sha = page_sha.clone();
+        let relay = Router::new().route(
+            "/api/documents/{doc}/pages/{page}/assets",
+            get(move |Query(query): Query<HashMap<String, String>>, headers: HeaderMap| {
+                assert_eq!(query["live-rm-proof"], "1");
+                assert_eq!(headers["x-base-revision"], MARKER);
+                let mode = catalogue_mode.load(Ordering::SeqCst);
+                let expected = check_sha.clone();
+                async move {
+                    if mode == 0 {
+                        assert!(!headers.contains_key("x-weft-native-base-sha256"));
+                        return (StatusCode::PRECONDITION_REQUIRED, [(NATIVE_SYNC_PROOF, "1")]).into_response();
+                    }
+                    assert_eq!(headers["x-weft-native-base-sha256"], expected.as_str());
+                    if mode >= 4 {
+                        return Json(serde_json::json!({ "files": [FILE], "digests": {
+                            (FILE): crate::store::sha256_hex(OLD),
+                        } })).into_response();
+                    }
+                    let echoed = if mode == 1 { crate::store::sha256_hex(b"different page at same marker") } else { expected };
+                    ([(NATIVE_SYNC_PROOF, "1")], Json(serde_json::json!({ "files": [FILE], "digests": {
+                        (FILE): crate::store::sha256_hex(NEW),
+                    }, "nativeBasis": { "revision": MARKER, "sha256": echoed } }))).into_response()
+                }
+            }),
+        ).route(
+            "/api/documents/{doc}/pages/{page}/assets/photo.png",
+            get(move || {
+                asset_gets.fetch_add(1, Ordering::SeqCst);
+                let mode = download_mode.load(Ordering::SeqCst);
+                async move { if mode == 2 || mode >= 4 { OLD } else { NEW } }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let (dir, store) = stamped_store();
+        let disk = store.page_path(STAMP_DOC, STAMP_PAGE);
+        store.write_asset(STAMP_DOC, STAMP_PAGE, FILE, OLD).unwrap();
+        let photo = store.xochitl_dir.join(STAMP_DOC).join(STAMP_PAGE).join(FILE);
+        std::fs::write(&disk, b"independent local page edit").unwrap();
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: dir.path().to_path_buf(),
+        };
+        let client = reqwest::Client::new();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let photo_key = format!("{key}/{FILE}");
+        let mut cloud = CloudState::default();
+        cloud.revisions.insert(key.clone(), MARKER.to_owned());
+        cloud.pushed.insert(key.clone(), page_sha.clone());
+        cloud.asset_digests.insert(photo_key.clone(), crate::store::sha256_hex(OLD));
+
+        assert!(!reconcile_live_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(cloud.native_sync_proof);
+        assert!(cloud.accepted_native_sha(&key, MARKER).is_none());
+        std::fs::write(&disk, PAGE).unwrap();
+        for variant in 1..=2 {
+            mode.store(variant, Ordering::SeqCst);
+            assert!(!reconcile_live_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+            assert_eq!(std::fs::read(&photo).unwrap(), OLD);
+        }
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        mode.store(3, Ordering::SeqCst);
+        assert!(reconcile_live_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(cloud.accepted_native_sha(&key, MARKER), Some(page_sha.as_str()));
+        assert_eq!(std::fs::read(&photo).unwrap(), NEW);
+
+        mode.store(4, Ordering::SeqCst);
+        assert!(!reconcile_live_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(downloads.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(&photo).unwrap(), NEW);
+        cloud.native_sync_proof = false;
+        assert!(reconcile_live_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(std::fs::read(&photo).unwrap(), OLD);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_noninitial_native_pull_binds_missing_images_to_the_bytes_it_will_install() {
+        use axum::{extract::Query, http::HeaderMap, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const OLD: &str = "the installed native page";
+        const FETCHED: &str = "the newly fetched native page";
+        const NEW_MARKER: &str = "ops:2+3";
+        const IMAGE: &[u8] = b"exact supporting image";
+        let mode = Arc::new(AtomicUsize::new(0));
+        let catalogue_mode = mode.clone();
+        let body_mode = mode.clone();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let missing_gets = gets.clone();
+        let relay = Router::new()
+            .route("/api/documents/{doc}/pages/{page}/rm", get(|| async {
+                ([(NATIVE_SYNC_PROOF, "1"), ("x-rm-revision", NEW_MARKER)], FETCHED)
+            }))
+            .route("/api/documents/{doc}/pages/{page}/assets", get(move |
+                Query(query): Query<HashMap<String, String>>, headers: HeaderMap,
+            | {
+                assert_eq!(query["live-rm-proof"], "1");
+                assert_eq!(headers["x-base-revision"], NEW_MARKER);
+                let expected = crate::store::sha256_hex(FETCHED.as_bytes());
+                assert_eq!(headers["x-weft-native-base-sha256"], expected.as_str());
+                let mode = catalogue_mode.load(Ordering::SeqCst);
+                async move {
+                    let echoed = if mode == 0 { crate::store::sha256_hex(b"other raw page") } else { expected };
+                    ([(NATIVE_SYNC_PROOF, "1")], Json(serde_json::json!({
+                        "files": ["existing.png", "missing.png"],
+                        "digests": { "existing.png": crate::store::sha256_hex(b"remote pixels"),
+                            "missing.png": crate::store::sha256_hex(IMAGE) },
+                        "nativeBasis": { "revision": NEW_MARKER, "sha256": echoed },
+                    })))
+                }
+            }))
+            .route("/api/documents/{doc}/pages/{page}/assets/missing.png", get(move || {
+                missing_gets.fetch_add(1, Ordering::SeqCst);
+                let mode = body_mode.load(Ordering::SeqCst);
+                async move { if mode == 1 { b"wrong image".as_slice() } else { IMAGE } }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let (dir, store) = stamped_store();
+        let disk = store.page_path(STAMP_DOC, STAMP_PAGE);
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "existing.png", b"existing local image").unwrap();
+        let photo_dir = store.xochitl_dir.join(STAMP_DOC).join(STAMP_PAGE);
+        std::fs::write(&disk, OLD).unwrap();
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: dir.path().to_path_buf(),
+        };
+        let client = reqwest::Client::new();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let mut cloud = CloudState::default();
+        let old_sha = crate::store::sha256_hex(OLD.as_bytes());
+        cloud.remember_native(&key, "ops:1+2".into(), Some(old_sha.clone()));
+        cloud.pushed.insert(key.clone(), old_sha.clone());
+        cloud.asset_digests.insert(format!("{key}/existing.png"), crate::store::sha256_hex(b"existing local image"));
+
+        for variant in 0..=1 {
+            mode.store(variant, Ordering::SeqCst);
+            assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+            assert_eq!(gets.load(Ordering::SeqCst), variant);
+            assert_eq!(cloud.revisions[&key], "ops:1+2");
+            assert_eq!(cloud.accepted_native_sha(&key, "ops:1+2"), Some(old_sha.as_str()));
+            assert!(cloud.accepted_native_sha(&key, NEW_MARKER).is_none());
+            assert!(cloud.pages_needing_revision_check.contains(&key));
+            assert_eq!(std::fs::read(&disk).unwrap(), OLD.as_bytes());
+            assert!(!photo_dir.join("missing.png").exists());
+        }
+
+        mode.store(2, Ordering::SeqCst);
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+        assert_eq!(cloud.revisions[&key], NEW_MARKER);
+        assert_eq!(cloud.accepted_native[&key].sha256, crate::store::sha256_hex(FETCHED.as_bytes()));
+        assert_eq!(std::fs::read(&disk).unwrap(), FETCHED.as_bytes());
+        assert_eq!(std::fs::read(photo_dir.join("missing.png")).unwrap(), IMAGE);
+        assert_eq!(std::fs::read(photo_dir.join("existing.png")).unwrap(), b"existing local image");
+        server.abort();
     }
 
     #[tokio::test]
@@ -4125,7 +4574,7 @@ mod tests {
                 let step = list_step.load(Ordering::SeqCst);
                 async move {
                     if step == 5 {
-                        assert!(query.is_empty(), "existing pages use the legacy catalogue unchanged");
+                        assert_eq!(query.get("live-rm-proof").map(String::as_str), Some("1"));
                         return Json(serde_json::json!({ "files": [ASSET] })).into_response();
                     }
                     let current = if matches!(step, 6 | 7 | 9) { LATER_REVISION } else { REVISION };
@@ -4397,7 +4846,8 @@ mod tests {
             .route(
                 "/api/documents/{doc}/pages/{page}/assets",
                 get(|RawQuery(query): RawQuery| async move {
-                    assert!(query.is_none(), "an ordinary page retry must not request a first-install asset manifest");
+                    assert_eq!(query.as_deref(), Some("live-rm-proof=1"),
+                        "an ordinary page retry uses the live catalogue rather than a first-install manifest");
                     Json(serde_json::json!({"files": []}))
                 }),
             );

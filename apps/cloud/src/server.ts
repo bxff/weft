@@ -388,6 +388,9 @@ export function startCloud(
   const guardedSaveUnavailable = () => json({ error: "guarded saves unavailable" }, 404);
   const isAuthority = (id: string | null): id is string => !!id && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
+  const nativeSyncProofHeaders = {
+    "x-weft-native-sync-proof": "1", "cache-control": "private, no-store",
+  };
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
@@ -1563,7 +1566,7 @@ export function startCloud(
             headers: { ...CORS, ...headers, "content-type": "application/json" },
           });
         }
-        const etag = quoteEtag(String(store.latestChangeSeq(user)));
+        const etag = store.revisionInventoryEtag(user);
         if (ifNoneMatch === etag) return new Response(null, {
           status: 304, headers: { etag, ...CORS },
         });
@@ -1745,6 +1748,16 @@ export function startCloud(
           const manifest = store.readInitialAssetManifest(user, doc, page, revision);
           return manifest ? json(manifest, 200, headers)
             : json({ reason: "initial-page-revision-changed" }, 412, headers);
+        }
+        if (url.searchParams.get("live-rm-proof") === "1" && auth.via === "device") {
+          const baseRevision = req.headers.get("x-base-revision");
+          const baseSha256 = req.headers.get("x-weft-native-base-sha256");
+          if (!baseRevision || !baseSha256 || !/^[0-9a-f]{64}$/.test(baseSha256)) {
+            return json({ reason: "missing-native-asset-basis" }, 428, nativeSyncProofHeaders);
+          }
+          const catalogue = store.readNativeAssetCatalogue(user, doc, page, baseRevision, baseSha256);
+          return catalogue ? json(catalogue, 200, nativeSyncProofHeaders)
+            : json({ reason: "native-asset-basis-changed" }, 412, nativeSyncProofHeaders);
         }
         return json(store.assetCatalogue(user, doc, page));
       }
@@ -2564,7 +2577,7 @@ export function startCloud(
             // the codec-dumb daemon; legacy pages serve the blob.
             const observation = scopedNative ? {
               "x-weft-snapshot-authority": snapshotAuthority, "cache-control": "private, no-store",
-            } : {};
+            } : auth.via === "device" ? nativeSyncProofHeaders : {};
             if (store.isOpModePage(user, doc, page)) {
               const recon = store.reconstructDevicePage(user, doc, page);
               return new Response(recon.bytes as unknown as BodyInit, {
@@ -2592,6 +2605,10 @@ export function startCloud(
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
             const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
+            const nativeProof = !uploadBranch && auth.via === "device" &&
+                req.headers.get("x-weft-native-sync-proof") === "1"
+              ? { baseSha256: req.headers.get("x-weft-native-base-sha256") }
+              : undefined;
             let proof: NativeBranchProof | undefined;
             if (uploadBranch) {
               if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
@@ -2632,7 +2649,7 @@ export function startCloud(
                       const capacity = atCapacity(user);
                       if (capacity) throw capacity;
                     }, checkStorage)
-                  : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet);
+                  : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet, nativeProof);
               } catch (error) {
                 if (error instanceof Response) return error;
                 const textRefusal = nativeTextConvergence ? rootTextRefusalReason(error) : undefined;
@@ -2649,7 +2666,7 @@ export function startCloud(
                       : "A tablet reused an ink ID for a different stroke",
                     reason: missing ? "missing-tablet-base" : "ambiguous-tablet-ink",
                     currentRevision,
-                  }, 422);
+                  }, 422, nativeProof ? nativeSyncProofHeaders : undefined);
                 }
                 throw error;
               }
@@ -2677,7 +2694,10 @@ export function startCloud(
                   ...(proof?.authority ? { authority: proof.authority.expected } : {}),
                 });
               }
-              return json({ revision: result.revision, merged: result.merged });
+              return json({
+                revision: result.revision, merged: result.merged,
+                ...("nativeSha256" in result && { nativeSha256: result.nativeSha256 }),
+              }, 200, nativeProof ? nativeSyncProofHeaders : undefined);
             }
             if (uploadBranch) return json({ error: "native-base-unproven" }, 422);
             const guard = storageGuard(user, body.bytes.length, doc);
@@ -2689,8 +2709,14 @@ export function startCloud(
               base,
               body.bytes,
               client,
+              nativeProof !== undefined,
             );
             if ("conflict" in result) {
+              if (nativeProof && (result.modeChanged || base.startsWith("ops:"))) {
+                return json({
+                  reason: "missing-tablet-base", currentRevision: result.conflict,
+                }, 422, nativeSyncProofHeaders);
+              }
               return json(
                 { error: "stale-revision", currentRevision: result.conflict },
                 409,
@@ -2704,7 +2730,10 @@ export function startCloud(
               origin: auth.via === "device" ? "xochitl" : "client",
               originClientId: auth.via === "device" ? null : client,
             });
-            return json({ revision: result.revision });
+            return json({
+              revision: result.revision,
+              ...(nativeProof && { nativeSha256: result.revision }),
+            }, 200, nativeProof ? nativeSyncProofHeaders : undefined);
           }
         }
         if (kind === "overlay") {
