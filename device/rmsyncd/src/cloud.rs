@@ -18,7 +18,9 @@ use crate::server::AppState;
 use crate::store::{Store, WriteError};
 
 mod asset_install;
+use asset_install::AssetHead;
 
+const ASSET_LINEAGE: &str = "x-weft-asset-lineage";
 const CLIENT_ID: &str = "rmsyncd";
 const NATIVE_SYNC_PROOF: &str = "x-weft-native-sync-proof";
 const NATIVE_HISTORY: &str = "x-weft-native-history";
@@ -161,6 +163,10 @@ struct CloudState {
     native_sync_proof: bool,
     #[serde(default)]
     native_history: bool,
+    #[serde(default)]
+    asset_lineage: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    asset_heads: HashMap<String, AssetHead>,
     /// In-memory install path, derived from the configured relay identity.
     #[serde(skip)]
     recovery_root: Option<PathBuf>,
@@ -371,9 +377,14 @@ fn reconcile_state_identity(loaded: CloudState, identity: &str) -> CloudState {
 }
 
 fn load_asset_install_intents(state_path: &Path, store: &Store, cloud: &mut CloudState) {
-    match asset_install::Intents::open(state_path, &cloud.cloud_identity) {
+    let opened = asset_install::Intents::open(state_path, &cloud.cloud_identity).and_then(|intents| {
+        intents.recover_asset_heads(&mut cloud.asset_heads)?;
+        Ok(intents)
+    });
+    match opened {
         Ok(mut intents) => {
             intents.recover(store, &mut cloud.asset_digests);
+            cloud.asset_lineage |= !cloud.asset_heads.is_empty();
             cloud.asset_install_intents = Some(intents);
             cloud.asset_install_intents_unavailable = false;
         }
@@ -381,6 +392,7 @@ fn load_asset_install_intents(state_path: &Path, store: &Store, cloud: &mut Clou
             if !cloud.asset_install_intents_unavailable {
                 eprintln!("cloud: could not open first-page asset intents ({error}); holding asset uploads");
             }
+            cloud.asset_install_intents = None;
             cloud.asset_install_intents_unavailable = true;
         }
     }
@@ -1323,15 +1335,25 @@ async fn push_assets(
             "{}/api/documents/{doc}/pages/{page}/assets/{name}",
             config.url
         );
-        let mut request = client.put(format!("{url}/replace")).header("x-device-token", &config.token);
+        if !reserve_asset_receipt(cloud, &key) {
+            cloud.transient_upload_failure = true;
+            return;
+        }
+        let route = if cloud.asset_lineage { "replace-with-lineage" } else { "replace" };
+        let page_key = format!("{doc}/{page}");
+        let basis = asset_lineage_basis(cloud, &page_key);
+        let mut request = basis.request(client.put(format!("{url}/{route}")).header("x-device-token", &config.token));
         request = match &confirmed {
             Some(predecessor) => request.header("if-match", format!("\"{predecessor}\"")),
             None => request.header("if-none-match", "*"),
         };
         let accepted = match send_upload(cloud, request.body(bytes)).await {
-            Ok(response) => response.status() == reqwest::StatusCode::OK
-                && asset_response_digest(&response) == Some(digest.as_str()),
-            Err(UploadError::Rejected { status: 404, .. }) if confirmed.is_none() => {
+            Ok(response) if response.status() == reqwest::StatusCode::OK
+                && asset_response_digest(&response) == Some(digest.as_str()) => {
+                confirm_asset_put(cloud, response, &page_key, &key, confirmed.as_deref(), &digest).await
+            }
+            Ok(_) => false,
+            Err(UploadError::Rejected { status: 404, .. }) if confirmed.is_none() && !cloud.asset_lineage => {
                 let present = legacy_asset_matches(client, config, &url, &digest).await;
                 if !present {
                     eprintln!("cloud: asset push {name} held: relay does not support safe asset writes");
@@ -1356,6 +1378,88 @@ async fn push_assets(
             cloud.asset_digests.insert(key, digest);
         }
     }
+}
+
+fn reserve_asset_receipt(cloud: &mut CloudState, key: &str) -> bool {
+    let Some(intents) = cloud.asset_install_intents.as_ref() else {
+        return !cloud.asset_lineage;
+    };
+    if intents.has_slot(key) {
+        return true;
+    }
+    // Bulk reconciliation can confirm hundreds of assets before the loop's
+    // normal state save. Flush settled receipts before publishing more bytes.
+    let path = intents.state_path().to_owned();
+    save(&path, cloud) && cloud.asset_install_intents.as_ref().is_some_and(|intents| intents.has_slot(key))
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct AssetLineageBasis {
+    predecessor: Option<String>,
+    fingerprint: Option<String>,
+}
+
+impl AssetLineageBasis {
+    fn request(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request = request.header(ASSET_LINEAGE, "1");
+        if let Some(token) = &self.predecessor {
+            request = request.header("x-weft-asset-base", token);
+        }
+        if let Some(fingerprint) = &self.fingerprint {
+            request = request.header("x-weft-asset-fingerprint", fingerprint);
+        }
+        request
+    }
+}
+
+fn asset_lineage_basis(cloud: &CloudState, page: &str) -> AssetLineageBasis {
+    if let Some(head) = cloud.asset_heads.get(page) {
+        return AssetLineageBasis { predecessor: Some(head.token.clone()), fingerprint: None };
+    }
+    let prefix = format!("{page}/");
+    let mut files: Vec<_> = cloud.asset_digests.iter().filter_map(|(key, sha)| {
+        let name = key.strip_prefix(&prefix)?;
+        (crate::store::valid_asset_filename(name) && recovery::is_digest(sha)).then_some((name, sha))
+    }).collect();
+    files.sort_unstable_by_key(|(name, _)| *name);
+    AssetLineageBasis {
+        predecessor: None,
+        fingerprint: serde_json::to_vec(&files).ok().map(|bytes| crate::store::sha256_hex(&bytes)),
+    }
+}
+
+fn valid_asset_head(new: Option<&AssetHead>, previous: Option<&AssetHead>) -> bool {
+    new.map_or(previous.is_none(), |head| head.valid() && previous.is_none_or(|old| head.follows(old)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetUploadAck {
+    asset_head: serde_json::Value,
+}
+
+async fn confirm_asset_put(
+    cloud: &mut CloudState, response: reqwest::Response, page: &str, key: &str,
+    previous: Option<&str>, digest: &str,
+) -> bool {
+    let marked = response.headers().get(ASSET_LINEAGE).is_some_and(|value| value == "1");
+    if !marked {
+        return !cloud.asset_lineage;
+    }
+    cloud.asset_lineage = true;
+    let Some(ack) = bounded_json::<AssetUploadAck>(response, 4096).await else { return false };
+    let Ok(head) = serde_json::from_value::<Option<AssetHead>>(ack.asset_head) else { return false };
+    if !valid_asset_head(head.as_ref(), cloud.asset_heads.get(page)) {
+        return false;
+    }
+    if let Some(head) = head {
+        let Some(intents) = cloud.asset_install_intents.as_mut() else { return false };
+        if intents.record_asset_upload(key, previous, digest, &head).is_err() {
+            return false;
+        }
+        cloud.asset_heads.insert(page.to_owned(), head);
+    }
+    true
 }
 
 /// Legacy relays can confirm existing bytes but cannot create a name safely:
@@ -2129,6 +2233,16 @@ struct ProvenAssetCatalogue {
     #[serde(flatten)]
     catalogue: AssetCatalogue,
     native_basis: NativeBasis,
+    asset_lineage: Option<AssetLineageReply>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetLineageReply {
+    #[serde(flatten)]
+    basis: AssetLineageBasis,
+    current: Option<AssetHead>,
+    legacy_matches: bool,
 }
 
 #[derive(Deserialize)]
@@ -2136,6 +2250,7 @@ struct ProvenAssetCatalogue {
 struct InitialAssetManifest {
     revision: String,
     native_sha256: String,
+    asset_lineage: Option<AssetLineageReply>,
     #[serde(flatten)]
     entries: InitialAssets,
 }
@@ -2203,6 +2318,7 @@ async fn pull_asset(
     name: &str,
     expected: Option<&str>,
     refresh: AssetRefresh<'_>,
+    asset_head: Option<&AssetHead>,
     sidecar: Option<(&std::path::Path, &mut Vec<String>)>,
     cloud: &mut CloudState,
     deadline: Option<tokio::time::Instant>,
@@ -2212,6 +2328,9 @@ async fn pull_asset(
     }
     let local = store.xochitl_dir.join(doc).join(page).join(name);
     let key = format!("{doc}/{page}/{name}");
+    if asset_head.is_some() && !reserve_asset_receipt(cloud, &key) {
+        return None;
+    }
     let mut sidecar = sidecar;
     let mut replace_if = None;
     let confirmed = cloud.asset_digests.get(&key).map(String::as_str);
@@ -2222,7 +2341,7 @@ async fn pull_asset(
     };
     let initial = matches!(refresh, AssetRefresh::Initial { .. });
     let reload = matches!(refresh, AssetRefresh::VerifyExisting { reload: true, .. });
-    let durable = initial || reload;
+    let durable = initial || reload || asset_head.is_some();
     if let Some(hash) = expected {
         let (dir, staged) = sidecar.as_mut()?;
         if recovery::has_asset(dir, hash) {
@@ -2333,11 +2452,7 @@ async fn pull_asset(
     let mtime = store.write_asset_if(doc, page, name, &bytes, durable, || {
         if durable {
             let Some(intents) = cloud.asset_install_intents.as_mut() else { return false };
-            let recorded = if reload {
-                intents.record_reload(&key, confirmed, replace_if.as_deref(), &digest)
-            } else {
-                intents.record(&key, confirmed, replace_if.as_deref(), &digest, false)
-            };
+            let recorded = intents.record_asset(&key, confirmed, replace_if.as_deref(), &digest, reload, asset_head);
             if let Err(error) = recorded {
                 eprintln!("cloud: could not record incoming asset {key} ({error})");
                 return false;
@@ -2353,7 +2468,7 @@ async fn pull_asset(
     if durable {
         cloud.asset_digests.insert(key.clone(), digest.clone());
     }
-    if initial {
+    if durable && !reload {
         if let Some(intents) = cloud.asset_install_intents.as_mut() {
             intents.settle(&key);
         }
@@ -2379,6 +2494,8 @@ async fn pull_assets(
     let mut initial = false;
     let mut verified_catalogue = false;
     let mut catalog_digests = HashMap::new();
+    let page_key = format!("{doc}/{page}");
+    let mut asset_head = None;
     let entries = match manifest {
         Some(assets) => assets,
         None => {
@@ -2410,7 +2527,18 @@ async fn pull_assets(
                     request = request.header("x-weft-native-base-sha256", sha);
                 }
             }
+            let basis = (page_proof.is_some() || live_basis.is_some())
+                .then(|| asset_lineage_basis(cloud, &page_key));
+            if let Some(basis) = &basis {
+                request = basis.request(request);
+            }
             let response = request.send().await.ok()?;
+            let require_lineage = basis.is_some() && response.headers().get(ASSET_LINEAGE).is_some_and(|value| value == "1");
+            if basis.is_some() && cloud.asset_lineage && !require_lineage {
+                return None;
+            }
+            cloud.asset_lineage |= require_lineage;
+            let mut lineage = None;
             let live_proven = if let Some((key, _, _)) = &live_basis {
                 match cloud.response_uses_native_proof(&response) {
                     Some(false) => false,
@@ -2435,6 +2563,7 @@ async fn pull_assets(
                 if proof.revision != revision || proof.native_sha256 != sha256 {
                     return None;
                 }
+                lineage = proof.asset_lineage;
                 proof.entries
             } else if live_proven {
                 let (key, revision, sha) = live_basis?;
@@ -2452,10 +2581,36 @@ async fn pull_assets(
                     cloud.remember_native(&key, revision, sha);
                 }
                 verified_catalogue = true;
+                lineage = proof.asset_lineage;
                 InitialAssets::Unsupported(proof.catalogue)
             } else {
                 InitialAssets::Unsupported(response.error_for_status().ok()?.json::<AssetCatalogue>().await.ok()?)
             };
+            if require_lineage {
+                let lineage = lineage?;
+                let requested = basis?;
+                if lineage.basis != requested || !valid_asset_head(lineage.current.as_ref(), cloud.asset_heads.get(&page_key)) {
+                    return None;
+                }
+                if requested.predecessor.is_none() && !lineage.legacy_matches {
+                    // During upgrade, an older ledger cannot adopt a head
+                    // that contradicts any exact bytes the tablet confirmed.
+                    let prefix = format!("{page_key}/");
+                    if cloud.asset_digests.iter().any(|(key, sha)| {
+                        let Some(name) = key.strip_prefix(&prefix) else { return false };
+                        match &catalog {
+                            InitialAssets::Verified { assets, .. } => !assets.iter().any(|asset| asset.name == name && asset.sha256 == *sha),
+                            InitialAssets::Unsupported(catalogue) => catalogue.digests.get(name) != Some(sha),
+                        }
+                    }) {
+                        return None;
+                    }
+                }
+                asset_head = lineage.current;
+                if let Some(head) = &asset_head {
+                    cloud.asset_heads.insert(page_key.clone(), head.clone());
+                }
+            }
             listed = match catalog {
                 InitialAssets::Verified { assets, missing } => {
                     let mut seen = HashSet::with_capacity(assets.len());
@@ -2506,6 +2661,7 @@ async fn pull_assets(
             &asset.name,
             if initial { None } else { digest },
             refresh,
+            asset_head.as_ref(),
             sidecar.as_mut().map(|(dir, staged)| (*dir, &mut **staged)),
             cloud,
             deadline,
@@ -5056,7 +5212,7 @@ mod tests {
             }
             let result = pull_asset(
                 &store, &client, &config, STAMP_DOC, STAMP_PAGE, name, None,
-                AssetRefresh::VerifyExisting { remote: Some(remote), reload: false }, None, &mut cloud, None,
+                AssetRefresh::VerifyExisting { remote: Some(remote), reload: false }, None, None, &mut cloud, None,
             ).await;
             assert_eq!(result.is_some(), success);
             assert_eq!(std::fs::read(&local).unwrap(), expected);
@@ -5152,7 +5308,7 @@ mod tests {
         let remote = crate::store::sha256_hex(b"remote replacement");
         let linked = pull_asset(
             &state.store, &client, &config, STAMP_DOC, STAMP_PAGE, "new.png", None,
-            AssetRefresh::VerifyExisting { remote: Some(&remote), reload: false }, None, &mut cloud, None,
+            AssetRefresh::VerifyExisting { remote: Some(&remote), reload: false }, None, None, &mut cloud, None,
         ).await;
         assert!(matches!(linked, Some((false, None))));
         assert!(std::fs::symlink_metadata(dir.join("new.png")).unwrap().is_symlink());

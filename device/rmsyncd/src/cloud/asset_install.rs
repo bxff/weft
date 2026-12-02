@@ -14,6 +14,28 @@ use std::path::{Path, PathBuf};
 const MAX_INTENTS: usize = 512;
 const MAX_RECORD_BYTES: usize = 4096;
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct AssetHead {
+    pub(super) generation: u64,
+    pub(super) token: String,
+}
+
+impl AssetHead {
+    pub(super) fn valid(&self) -> bool {
+        self.token.len() == 36 && self.token.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
+    }
+
+    pub(super) fn follows(&self, previous: &Self) -> bool {
+        self == previous || (self.generation > previous.generation && self.token != previous.token)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     scope: String,
@@ -26,6 +48,10 @@ struct Record {
     ordinary_page: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reload: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asset_head: Option<AssetHead>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    asset_upload: bool,
 }
 
 impl Record {
@@ -33,6 +59,8 @@ impl Record {
         kind.valid_key(&self.key)
             && (!self.ordinary_page || matches!(kind, InstallKind::Page))
             && (!self.reload || matches!(kind, InstallKind::Asset))
+            && self.asset_head.as_ref().is_none_or(|head| matches!(kind, InstallKind::Asset) && head.valid())
+            && (!self.asset_upload || (!self.reload && self.asset_head.is_some()))
             && is_digest(&self.after)
             && self.before.as_deref().is_none_or(is_digest)
             && self.base.as_deref().is_none_or(is_digest)
@@ -85,6 +113,7 @@ struct Pending {
 
 pub(super) struct Intents {
     kind: InstallKind,
+    state_path: PathBuf,
     directory: PathBuf,
     directory_certified: bool,
     scope: String,
@@ -105,6 +134,7 @@ impl Intents {
         let directory = root.join(store::sha256_hex(scope.as_bytes()));
         let mut intents = Self {
             kind,
+            state_path: state_path.to_owned(),
             directory,
             directory_certified: false,
             scope: scope.to_owned(),
@@ -180,11 +210,37 @@ impl Intents {
             .join(format!("{}.json", store::sha256_hex(key.as_bytes())))
     }
 
+    pub(super) fn recover_asset_heads(&self, heads: &mut HashMap<String, AssetHead>) -> io::Result<()> {
+        for (key, pending) in &self.pending {
+            let Some(head) = &pending.record.asset_head else { continue };
+            let Some((page, _)) = key.rsplit_once('/') else { continue };
+            if let Some(previous) = heads.get(page) {
+                if previous == head || previous.generation > head.generation {
+                    continue;
+                }
+                if !head.follows(previous) {
+                    return Err(io::Error::other("conflicting asset lineage in install proofs"));
+                }
+            }
+            heads.insert(page.to_owned(), head.clone());
+        }
+        Ok(())
+    }
+
     pub(super) fn recover(&mut self, store: &Store, digests: &mut HashMap<String, String>) {
         for (key, pending) in &mut self.pending {
             let record = &pending.record;
             let known = digests.get(key).map(String::as_str);
             let saved_after = known == Some(&record.after);
+            if record.asset_upload {
+                // A successful upload establishes the relay base even when
+                // the editor wrote another local version during its reply.
+                if record.covers(known) {
+                    digests.insert(key.clone(), record.after.clone());
+                }
+                pending.settled = true;
+                continue;
+            }
             if (saved_after && !record.reload) || (!saved_after && !record.covers(known)) {
                 // A durable state save already settled or superseded this proof.
                 pending.settled = true;
@@ -219,6 +275,14 @@ impl Intents {
             let already_known = matches!(self.kind, InstallKind::Page) && known == Some(&record.after);
             !pending.settled && (already_known || record.covers(known)) && record.matches(digest)
         })
+    }
+
+    pub(super) fn has_slot(&self, key: &str) -> bool {
+        self.pending.len() < MAX_INTENTS || self.pending.contains_key(key)
+    }
+
+    pub(super) fn state_path(&self) -> &Path {
+        &self.state_path
     }
 
     pub(super) fn is_pending(&self, key: &str) -> bool {
@@ -337,15 +401,17 @@ impl Intents {
         after: &str,
         ordinary_page: bool,
     ) -> io::Result<()> {
-        self.record_install(key, base, before, after, ordinary_page, false)
+        self.record_install(key, base, before, after, ordinary_page, false, None, false)
     }
 
-    pub(super) fn record_reload(
+    pub(super) fn record_asset(
         &mut self,
         key: &str,
         base: Option<&str>,
         before: Option<&str>,
         after: &str,
+        reload: bool,
+        head: Option<&AssetHead>,
     ) -> io::Result<()> {
         if self.pending.get(key).is_some_and(|pending| {
             !pending.settled && pending.record.reload && before == Some(&pending.record.after)
@@ -354,7 +420,13 @@ impl Intents {
             // installed generation on disk with its editor reload outstanding.
             return Err(io::Error::other("previous asset reload is still pending"));
         }
-        self.record_install(key, base, before, after, false, true)
+        self.record_install(key, base, before, after, false, reload, head, false)
+    }
+
+    pub(super) fn record_asset_upload(
+        &mut self, key: &str, base: Option<&str>, sha256: &str, head: &AssetHead,
+    ) -> io::Result<()> {
+        self.record_install(key, base, Some(sha256), sha256, false, false, Some(head), true)
     }
 
     fn record_install(
@@ -365,6 +437,8 @@ impl Intents {
         after: &str,
         ordinary_page: bool,
         reload: bool,
+        head: Option<&AssetHead>,
+        asset_upload: bool,
     ) -> io::Result<()> {
         let previous = self.pending.get(key);
         if previous.is_none() && self.pending.len() >= MAX_INTENTS {
@@ -382,6 +456,8 @@ impl Intents {
             after: after.to_owned(),
             ordinary_page,
             reload,
+            asset_head: head.cloned().or_else(|| previous.and_then(|pending| pending.record.asset_head.clone())),
+            asset_upload,
         };
         let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
         if !record.valid(self.kind) || bytes.len() > MAX_RECORD_BYTES {
@@ -459,6 +535,33 @@ mod tests {
 
     fn asset_store(dir: &Path) -> Store {
         Store::new(dir.join("xochitl"))
+    }
+
+    #[test]
+    fn recovering_an_upload_receipt_preserves_a_subsequent_local_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("cloud-state.json");
+        let store = asset_store(dir.path());
+        let file = store.xochitl_dir.join(KEY);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let previous = store::sha256_hex(b"original photo");
+        let uploaded = store::sha256_hex(b"uploaded photo");
+        let head = AssetHead { generation: 4, token: "10000000-0000-4000-a000-000000000002".into() };
+        let mut intents = Intents::open(&state, "relay-pairing").unwrap();
+        fs::write(&file, b"a newer editor write").unwrap();
+        intents.record_asset_upload(KEY, Some(&previous), &uploaded, &head).unwrap();
+        drop(intents);
+
+        let mut reopened = Intents::open(&state, "relay-pairing").unwrap();
+        let mut digests = HashMap::from([(KEY.to_owned(), previous)]);
+        let mut heads = HashMap::new();
+        reopened.recover_asset_heads(&mut heads).unwrap();
+        reopened.recover(&store, &mut digests);
+
+        assert_eq!(heads["document/page"], head);
+        assert_eq!(digests[KEY], uploaded);
+        assert_eq!(fs::read(&file).unwrap(), b"a newer editor write");
+        assert!(reopened.needs_retirement());
     }
 
     #[test]
@@ -554,7 +657,7 @@ mod tests {
         let previous = store::sha256_hex(b"old image");
         let next = store::sha256_hex(b"new image");
         let mut intents = Intents::open(&path, "scope").unwrap();
-        intents.record_reload(KEY, Some(&previous), Some(&previous), &next).unwrap();
+        intents.record_asset(KEY, Some(&previous), Some(&previous), &next, true, None).unwrap();
         assets.write_asset("document", "page", "photo.png", b"new image").unwrap();
         let proof = intents.intent_path(KEY);
         drop(intents);
@@ -573,7 +676,7 @@ mod tests {
         let mut intents = Intents::open(&path, "scope").unwrap();
         intents.recover(&assets, &mut state.asset_digests);
         let later = store::sha256_hex(b"later relay image");
-        assert!(intents.record_reload(KEY, Some(&next), Some(&next), &later).is_err());
+        assert!(intents.record_asset(KEY, Some(&next), Some(&next), &later, true, None).is_err());
 
         let mut changed = vec!["document/page/other.png".to_owned()];
         assert!(intents.append_reloads(&assets, "document", "other", &mut changed));
@@ -604,7 +707,7 @@ mod tests {
         const DETACHED: &str = "document/gone/photo.png";
         const UNCERTIFIED: &str = "document/alias/photo.png";
         for key in [KEY, MISSING, DETACHED, UNCERTIFIED] {
-            intents.record_reload(key, Some(&previous), Some(&previous), &next).unwrap();
+            intents.record_asset(key, Some(&previous), Some(&previous), &next, true, None).unwrap();
         }
         assets.write_asset("document", "page", "photo.png", b"independent edit").unwrap();
         assets.write_asset("document", "gone", "photo.png", b"new image").unwrap();
@@ -652,6 +755,8 @@ mod tests {
                         after: digest.clone(),
                         ordinary_page: false,
                         reload: false,
+                        asset_head: None,
+                        asset_upload: false,
                     },
                     settled: false,
                 },

@@ -74,6 +74,16 @@ const DEVICE_BRIDGE_AUTHOR = "c10d0000-0000-4000-a000-000000000001";
  *  earlier ops; materializers filter it by op type, so only the seq advances. */
 const REVERT_AUTHOR = "c10d0000-0000-4000-a000-000000000002";
 
+const ASSET_LINEAGE_KEEP = 32;
+type AssetGeneration = { generation: number; token: string };
+type AssetGenerationRecord = AssetGeneration & { fingerprint: string; root: string };
+export type AssetLineageRequest = { predecessor: string | null; fingerprint: string | null; deviceToken: string };
+
+function assetFingerprint(digests: Record<string, string>): string {
+  const files = Object.keys(digests).filter(validAssetFilename).sort();
+  return sha256hex(Buffer.from(JSON.stringify(files.map(file => [file, digests[file]]))));
+}
+
 /** The op-log marker a revert appends. Opaque to both materializers (unknown op
  *  type, filtered out), so it only occupies a seq. `toSeq` records the restored
  *  target. */
@@ -394,6 +404,7 @@ function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
 
 export class CloudStore {
   private readonly revisionInventoryScope = crypto.randomUUID();
+  private readonly hasAssetLineage: boolean;
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
   private readonly opColumn: OpStorageColumn;
@@ -414,7 +425,11 @@ export class CloudStore {
       path === ":memory:"
         ? mkdtempSync(join(tmpdir(), "weft-files-"))
         : join(dirname(resolve(path)), `${basename(path)}-files`);
-    if (readOnly) return;
+    if (readOnly) {
+      this.hasAssetLineage = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='page_asset_lineage'").get();
+      return;
+    }
+    this.hasAssetLineage = true;
     // Inspect both tables before the additive migrations erase their age.
     // Guarded image publication was introduced with both receipt columns.
     const snapshotColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_snapshots)").all();
@@ -455,6 +470,18 @@ export class CloudStore {
                 guarded_write INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (user_id, doc, page, file)
             );
+            CREATE TABLE IF NOT EXISTS page_asset_lineage (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
+                head TEXT NOT NULL, history TEXT NOT NULL,
+                PRIMARY KEY (user_id, doc, page)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS page_asset_observations (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
+                root TEXT NOT NULL, confirmed_token TEXT, offered_token TEXT NOT NULL,
+                legacy_fingerprint TEXT,
+                PRIMARY KEY (user_id, doc, page, device)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS page_asset_observations_device ON page_asset_observations(user_id, device);
             CREATE TABLE IF NOT EXISTS recovery_epochs (
                 user_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL
             );
@@ -636,6 +663,10 @@ export class CloudStore {
             CREATE TRIGGER IF NOT EXISTS page_native_observations_revoked
               AFTER DELETE ON device_tokens BEGIN
                 DELETE FROM page_native_observations WHERE user_id=OLD.user_id AND device=OLD.id;
+              END;
+            CREATE TRIGGER IF NOT EXISTS page_asset_observations_revoked
+              AFTER DELETE ON device_tokens BEGIN
+                DELETE FROM page_asset_observations WHERE user_id=OLD.user_id AND device=OLD.id;
               END;
             -- Truncation floor: the highest op seq retention deleted for a page
             -- (absent/0 = nothing truncated). Persisted explicitly, never derived
@@ -1930,7 +1961,7 @@ export class CloudStore {
     return this.reconstructAtMarker(user, doc, page, marker);
   }
 
-  private nativeObservationDevice(user: string, token: string) {
+  private observationDevice(user: string, token: string) {
     const row = this.db.query<{ id: string | null }, [string, string]>(
       "SELECT id FROM device_tokens WHERE user_id=? AND token=?",
     ).get(user, token);
@@ -1963,7 +1994,7 @@ export class CloudStore {
    */
   readNativeHistory(user: string, doc: string, page: string, token: string, basis?: { revision: string; sha256: string }) {
     return this.db.transaction(() => {
-      const device = this.nativeObservationDevice(user, token);
+      const device = this.observationDevice(user, token);
       if (!device) return { status: "unauthorized" } as const;
       const current = this.isOpModePage(user, doc, page)
         ? this.reconstructDevicePage(user, doc, page) : this.getPage(user, doc, page);
@@ -2191,7 +2222,7 @@ export class CloudStore {
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const publish = () => this.publishPage(user, doc, page, () => {
       const historyToken = nativeProof?.historyToken;
-      const historyDevice = historyToken ? this.nativeObservationDevice(user, historyToken) : null;
+      const historyDevice = historyToken ? this.observationDevice(user, historyToken) : null;
       if (historyToken && !historyDevice) throw new SharedTabletBaseUnavailable();
       const before = checkStorage ? this.usageBytes(user, "created") : 0;
       const stagedCount = this.stagedPageFiles!.length;
@@ -2918,11 +2949,16 @@ export class CloudStore {
     file: string,
     bytes: Uint8Array,
   ): void {
-    this.db.run(
-      `INSERT INTO assets (user_id, doc, page, file, bytes, etag, guarded_write) VALUES (?, ?, ?, ?, ?, ?, 1)
-       ON CONFLICT(user_id, doc, page, file) DO UPDATE SET bytes=excluded.bytes, etag=excluded.etag`,
-      [user, doc, page, file, bytes, sha256hex(bytes)],
-    );
+    const digest = sha256hex(bytes);
+    this.db.transaction(() => {
+      const { digests } = this.exactAssetCatalogue(user, doc, page);
+      this.db.run(
+        `INSERT INTO assets (user_id, doc, page, file, bytes, etag, guarded_write) VALUES (?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(user_id, doc, page, file) DO UPDATE SET bytes=excluded.bytes, etag=excluded.etag`,
+        [user, doc, page, file, bytes, digest],
+      );
+      if (digests[file] !== digest) this.advanceAssetLineage(user, doc, page, digests, file, digest);
+    }).immediate();
   }
 
   /** A raw upload can replace legacy assets. An accepted guarded upload
@@ -2930,7 +2966,9 @@ export class CloudStore {
   putAssetConditionally<T>(
     user: string, doc: string, page: string, file: string, bytes: Uint8Array,
     expected: string | null | undefined, admit: (growth: number) => T | null,
-  ): { kind: "accepted"; changed: boolean; digest: string } | { kind: "stale" } | { kind: "blocked"; response: T } {
+    lineage?: AssetLineageRequest,
+  ): { kind: "accepted"; changed: boolean; digest: string; assetHead?: AssetGeneration | null }
+      | { kind: "stale" } | { kind: "blocked"; response: T } {
     const digest = sha256hex(bytes);
     const key: [string, string, string, string] = [user, doc, page, file];
     const guarded = expected !== undefined;
@@ -2939,21 +2977,38 @@ export class CloudStore {
         "SELECT bytes, guarded_write FROM assets WHERE user_id=? AND doc=? AND page=? AND file=?",
       ).get(...key);
       const current = existing ? sha256hex(existing.bytes) : null;
+      const decision = lineage && this.assetLineageDecision(user, doc, page, lineage);
+      const proof = decision?.proof;
+      if (lineage && (!proof || (lineage.fingerprint && !proof.legacyMatches))) {
+        return { kind: "stale" } as const;
+      }
       // An exact retry or same-byte enrollment neither replaces nor charges the asset.
       if (current === digest) {
         if (guarded && !existing?.guarded_write) this.db.run(
           "UPDATE assets SET guarded_write=1 WHERE user_id=? AND doc=? AND page=? AND file=?", key,
         );
-        return { kind: "accepted", changed: false, digest } as const;
+        if (lineage && decision && proof?.current) {
+          this.offerAssetHead(user, doc, page, decision.device, proof.current, lineage.predecessor,
+            proof.legacyMatches ? lineage.fingerprint : null);
+        }
+        return { kind: "accepted", changed: false, digest,
+          ...(proof && { assetHead: proof.current && this.assetGeneration(proof.current) }) } as const;
       }
       if (guarded ? current !== expected : existing?.guarded_write) return { kind: "stale" } as const;
       const response = admit(Math.max(0, bytes.length - (existing?.bytes.length ?? 0)));
       if (response !== null) return { kind: "blocked", response } as const;
+      const digests = decision?.catalogue.digests ?? this.exactAssetCatalogue(user, doc, page).digests;
       this.db.run(
         "INSERT OR REPLACE INTO assets (user_id, doc, page, file, bytes, etag, guarded_write) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [...key, bytes, digest, guarded ? 1 : 0],
       );
-      return { kind: "accepted", changed: true, digest } as const;
+      const head = this.advanceAssetLineage(user, doc, page, digests, file, digest);
+      if (lineage && decision) {
+        this.offerAssetHead(user, doc, page, decision.device, head, lineage.predecessor,
+          decision.proof.legacyMatches ? lineage.fingerprint : null);
+      }
+      return { kind: "accepted", changed: true, digest,
+        ...(lineage && { assetHead: this.assetGeneration(head) }) } as const;
     });
     return withFullDurability(this.db, () => write.immediate(), "at-least-FULL");
   }
@@ -2966,14 +3021,118 @@ export class CloudStore {
     return sha256hex(bytes);
   }
 
+  private assetLineageHistory(user: string, doc: string, page: string): AssetGenerationRecord[] {
+    const row = this.db.query<{ history: string }, [string, string, string]>(
+      "SELECT history FROM page_asset_lineage WHERE user_id=? AND doc=? AND page=?",
+    ).get(user, doc, page);
+    return row ? JSON.parse(row.history) : [];
+  }
+
+  private advanceAssetLineage(
+    user: string, doc: string, page: string, before: Record<string, string>, file: string, digest: string,
+  ): AssetGenerationRecord {
+    const previous = assetFingerprint(before);
+    let history = this.assetLineageHistory(user, doc, page);
+    // A pre-feature row starts with the exact inventory before its first edit.
+    // Untracked mutations start a new history and invalidate earlier proofs.
+    if (history[0]?.fingerprint !== previous || !history[0].root) {
+      const root = crypto.randomUUID();
+      history = [{ generation: 0, token: root, fingerprint: previous, root }];
+    }
+    const next = {
+      generation: history[0]!.generation + 1,
+      token: crypto.randomUUID(),
+      fingerprint: assetFingerprint({ ...before, [file]: digest }),
+      root: history[0]!.root,
+    };
+    this.db.run(
+      `INSERT INTO page_asset_lineage (user_id, doc, page, head, history) VALUES (?,?,?,?,?)
+       ON CONFLICT(user_id, doc, page) DO UPDATE SET head=excluded.head, history=excluded.history`,
+      [user, doc, page, next.token, JSON.stringify([next, ...history.slice(0, ASSET_LINEAGE_KEEP)])],
+    );
+    return next;
+  }
+
+  private assetGeneration(record: AssetGenerationRecord): AssetGeneration {
+    return { generation: record.generation, token: record.token };
+  }
+
+  private offerAssetHead(
+    user: string, doc: string, page: string, device: string, head: AssetGenerationRecord,
+    confirmed: string | null, legacyFingerprint: string | null,
+  ) {
+    this.db.run(`INSERT INTO page_asset_observations
+      (user_id,doc,page,device,root,confirmed_token,offered_token,legacy_fingerprint) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT(user_id,doc,page,device) DO UPDATE SET
+        confirmed_token=CASE WHEN root=excluded.root THEN COALESCE(excluded.confirmed_token,confirmed_token)
+          ELSE excluded.confirmed_token END,
+        legacy_fingerprint=CASE WHEN root=excluded.root THEN COALESCE(excluded.legacy_fingerprint,legacy_fingerprint)
+          ELSE excluded.legacy_fingerprint END,
+        root=excluded.root, offered_token=excluded.offered_token
+      WHERE root<>excluded.root OR offered_token<>excluded.offered_token OR
+        (excluded.confirmed_token IS NOT NULL AND confirmed_token IS NOT excluded.confirmed_token) OR
+        (excluded.legacy_fingerprint IS NOT NULL AND legacy_fingerprint IS NOT excluded.legacy_fingerprint)`,
+      [user, doc, page, device, head.root, confirmed, head.token, legacyFingerprint]);
+  }
+
+  private assetLineageDecision(user: string, doc: string, page: string, basis: AssetLineageRequest) {
+    const device = this.observationDevice(user, basis.deviceToken);
+    if (!device) return null;
+    const catalogue = this.exactAssetCatalogue(user, doc, page);
+    const fingerprint = assetFingerprint(catalogue.digests);
+    const history = this.assetLineageHistory(user, doc, page);
+    const head = history[0];
+    const current = head?.root && head.fingerprint === fingerprint ? head : null;
+    if (basis.predecessor) {
+      if (!current) return null;
+      const inHistory = history.some(item => item.token === basis.predecessor);
+      const observed = inHistory || this.db.query(
+        `SELECT 1 FROM page_asset_observations WHERE user_id=?1 AND doc=?2 AND page=?3 AND device=?4
+          AND root=?5 AND (confirmed_token=?6 OR offered_token=?6)`,
+      ).get(user, doc, page, device, current.root, basis.predecessor) !== null;
+      if (!observed) return null;
+    }
+    const legacyMatches = basis.fingerprint !== null && (basis.fingerprint === fingerprint ||
+      (current !== null && (history.some(item => item.fingerprint === basis.fingerprint) || this.db.query(
+        `SELECT 1 FROM page_asset_observations
+          WHERE user_id=? AND doc=? AND page=? AND device=? AND root=? AND legacy_fingerprint=?`,
+      ).get(user, doc, page, device, current.root, basis.fingerprint) !== null)));
+    return { device, catalogue, proof: { current, legacyMatches } };
+  }
+
+  private readAssetLineage(user: string, doc: string, page: string, basis: AssetLineageRequest) {
+    const decision = this.assetLineageDecision(user, doc, page, basis);
+    if (!decision) return null;
+    const { current, legacyMatches } = decision.proof;
+    if (current) {
+      this.offerAssetHead(user, doc, page, decision.device, current, basis.predecessor,
+        legacyMatches ? basis.fingerprint : null);
+    }
+    return {
+      catalogue: decision.catalogue,
+      assetLineage: {
+        predecessor: basis.predecessor, fingerprint: basis.fingerprint,
+        current: current && this.assetGeneration(current), legacyMatches,
+      },
+    };
+  }
+
+  private assetLineageHead(user: string, doc: string, page: string): string | null {
+    if (!this.hasAssetLineage) return null;
+    return this.db.query<{ head: string }, [string, string, string]>(
+      "SELECT head FROM page_asset_lineage WHERE user_id=? AND doc=? AND page=?",
+    ).get(user, doc, page)?.head ?? null;
+  }
+
   private recoveryAssetMarker(
-    rows: { file: string; etag: string | null }[], legacyOverlay: string | null = null,
+    rows: { file: string; etag: string | null }[], legacyOverlay: string | null = null, assetHead: string | null = null,
   ): string {
-    if (!rows.length && legacyOverlay === null) return "";
+    if (!rows.length && legacyOverlay === null && assetHead === null) return "";
     const identity = [rows.map(({ file, etag }) => [file, etag]), legacyOverlay];
     // Legacy rows without digests cannot identify an asset across relay
     // restarts. Recheck those pages once without hashing the whole library.
     if (rows.some(({ etag }) => !etag)) identity.push(this.revisionInventoryScope);
+    if (assetHead) identity.push(assetHead);
     return sha256hex(Buffer.from(JSON.stringify(identity)));
   }
 
@@ -2998,9 +3157,15 @@ export class CloudStore {
         AND NOT EXISTS (SELECT 1 FROM page_snapshots s WHERE s.user_id=?1 AND s.doc=o.doc AND s.page=o.page)
     `).all(user);
     const legacyByPage = new Map(legacy.map(({ doc, page, json }) => [`${doc}/${page}`, json]));
-    const keys = new Set([...groups.keys(), ...legacyByPage.keys()]);
+    const lineage = this.hasAssetLineage
+      ? this.db.query<{ doc: string; page: string; head: string }, [string]>(
+        "SELECT doc, page, head FROM page_asset_lineage WHERE user_id=?",
+      ).all(user)
+      : [];
+    const headByPage = new Map(lineage.map(({ doc, page, head }) => [`${doc}/${page}`, head]));
+    const keys = new Set([...groups.keys(), ...legacyByPage.keys(), ...headByPage.keys()]);
     return Object.fromEntries([...keys].map((key) => [
-      key, this.recoveryAssetMarker(groups.get(key) ?? [], legacyByPage.get(key) ?? null),
+      key, this.recoveryAssetMarker(groups.get(key) ?? [], legacyByPage.get(key) ?? null, headByPage.get(key) ?? null),
     ]));
   }
 
@@ -3064,7 +3229,7 @@ export class CloudStore {
       const revision = blob?.revision ?? opMarker(opSeq, snapshotSeq);
       const legacyOverlay = blob ? this.getOverlay(user, doc, page) : null;
       const rows = this.assetCatalogueRows(user, doc, page);
-      const assetRevision = this.recoveryAssetMarker(rows, legacyOverlay);
+      const assetRevision = this.recoveryAssetMarker(rows, legacyOverlay, this.assetLineageHead(user, doc, page));
       if (this.truncationFloor(user, doc, page) > (snapshot?.op_seq ?? 0)) {
         throw new Error("Recovery checkpoint is below the retained operation floor");
       }
@@ -3128,31 +3293,40 @@ export class CloudStore {
     };
   }
 
+  private exactAssetCatalogue(user: string, doc: string, page: string) {
+    const rows = this.assetCatalogueRows(user, doc, page);
+    return {
+      files: rows.map(({ file }) => file),
+      digests: Object.fromEntries(rows.map(row => [row.file, this.assetDigest(user, doc, page, row)])),
+    };
+  }
+
   /** Take the page proof and the live catalogue from the same database view. */
-  readNativeAssetCatalogue(user: string, doc: string, page: string, revision: string, sha256: string) {
-    return this.db.transaction(() => {
+  readNativeAssetCatalogue(user: string, doc: string, page: string, revision: string, sha256: string, lineage?: AssetLineageRequest) {
+    const read = this.db.transaction(() => {
       const opMode = this.isOpModePage(user, doc, page);
       if (opMode && this.deviceRevision(user, doc, page) !== revision) return null;
       const native = opMode ? this.reconstructDevicePage(user, doc, page) : this.getPage(user, doc, page);
       if (!native || native.revision !== revision || sha256hex(native.bytes) !== sha256) return null;
-      const rows = this.assetCatalogueRows(user, doc, page);
-      return {
-        files: rows.map(({ file }) => file),
-        digests: Object.fromEntries(rows.map(row => [row.file, this.assetDigest(user, doc, page, row)])),
-        nativeBasis: { revision, sha256 },
-      };
-    })();
+      const proof = lineage && this.readAssetLineage(user, doc, page, lineage);
+      if (proof === null) return null;
+      const catalogue = proof?.catalogue ?? this.exactAssetCatalogue(user, doc, page);
+      return { ...catalogue, nativeBasis: { revision, sha256 }, ...(proof && { assetLineage: proof.assetLineage }) };
+    });
+    return lineage ? read.immediate() : read();
   }
 
   /** Bind the first-install image list to the binary GET /rm, even across a
    * restore that reuses a revision number. No overlay or recovery download. */
-  readInitialAssetManifest(user: string, doc: string, page: string, revision: string) {
-    return this.db.transaction(() => {
+  readInitialAssetManifest(user: string, doc: string, page: string, revision: string, lineage?: AssetLineageRequest) {
+    const read = this.db.transaction(() => {
       const opMode = this.isOpModePage(user, doc, page);
       if (opMode && this.deviceRevision(user, doc, page) !== revision) return null;
       const native = opMode ? this.reconstructDevicePage(user, doc, page) : this.getPage(user, doc, page);
       if (!native || native.revision !== revision) return null;
-      const head = { revision, nativeSha256: sha256hex(native.bytes) };
+      const proof = lineage && this.readAssetLineage(user, doc, page, lineage);
+      if (proof === null) return null;
+      const head = { revision, nativeSha256: sha256hex(native.bytes), ...(proof && { assetLineage: proof.assetLineage }) };
 
       let references: ReturnType<typeof referencedImageFiles> | undefined;
       try {
@@ -3167,13 +3341,13 @@ export class CloudStore {
         // Unknown .rm formats, including pre-v6 blobs, stay importable.
       }
       if (!references || [...references.required].some(name => !validAssetFilename(name))) {
-        return { ...head, status: "unsupported", ...this.assetCatalogue(user, doc, page) };
+        return { ...head, status: "unsupported", ...(proof?.catalogue ?? this.assetCatalogue(user, doc, page)) };
       }
 
       const { required, missingAssets } = references;
       const assets: { name: string; sha256: string }[] = [];
       if (required.size) {
-        const { files, digests } = this.assetCatalogue(user, doc, page);
+        const { files, digests } = proof?.catalogue ?? this.assetCatalogue(user, doc, page);
         const available = new Set(files);
         for (const name of required) {
           if (!available.has(name)) {
@@ -3187,7 +3361,8 @@ export class CloudStore {
         }
       }
       return { ...head, status: "verified", assets, missingAssets: [...missingAssets] };
-    })();
+    });
+    return lineage ? read.immediate() : read();
   }
 
   getAsset(
