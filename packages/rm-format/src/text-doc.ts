@@ -9,7 +9,7 @@
  */
 
 import { type CrdtId, crdtId, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id'
-import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence'
+import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence'
 import { compareWireUuids } from './blocks'
 import { ParagraphStyle, type Text } from './scene-items'
 
@@ -222,6 +222,7 @@ export function expandRootTextItems(items: readonly RawTextItem[], authors?: Rea
     const tails = new Map<string, CrdtId>()
     const leadingIds = new Map<string, CrdtId>()
     const snapshot = isTextSnapshot(items, authors)
+    const hasFormat = items.some(item => !item.deletedLength && typeof item.value === 'number')
     const links = new Map<string, TextLink>()
     let head: TextLink | undefined
     let tail: TextLink | undefined
@@ -268,8 +269,42 @@ export function expandRootTextItems(items: readonly RawTextItem[], authors?: Rea
     const sequence = new CrdtSequence(tails.size ? expanded.map(char => ({
         ...char, leftId: leading(char.leftId), rightId: leading(char.rightId),
     })) : expanded)
-    const nativeIds: CrdtId[] = []
-    for (let cursor = head; cursor; cursor = cursor.next) nativeIds.push(cursor.id)
+    let nativeIds: CrdtId[]
+    if (snapshot) {
+        nativeIds = expanded.map(item => item.itemId)
+    } else {
+        // Text and tombstones retain both causal origins. Selection endpoints
+        // use the cursor established during replay; they cannot move a text
+        // run ahead of its left origin.
+        const replayIndex = new Map<string, number>()
+        for (let cursor = head; cursor; cursor = cursor.next) replayIndex.set(crdtIdKey(cursor.id), replayIndex.size)
+        nativeIds = toposortItems(sequence.allItems(), (a, b) =>
+            replayIndex.get(crdtIdKey(a))! < replayIndex.get(crdtIdKey(b))!,
+        )
+        if (hasFormat) {
+            const before = new Map<string, CrdtId[]>()
+            let pending: CrdtId[] = []
+            for (let cursor = head; cursor; cursor = cursor.next) {
+                const char = sequence.getItem(cursor.id)!
+                if (!char.deletedLength && typeof char.value === 'number') {
+                    pending.push(cursor.id)
+                } else if (pending.length && !char.deletedLength) {
+                    before.set(crdtIdKey(cursor.id), pending)
+                    pending = []
+                }
+            }
+            const projected: CrdtId[] = []
+            for (const id of nativeIds) {
+                const char = sequence.getItem(id)!
+                if (!char.deletedLength && typeof char.value === 'number') continue
+                const marks = before.get(crdtIdKey(id))
+                if (marks) for (const mark of marks) projected.push(mark)
+                projected.push(id)
+            }
+            for (const mark of pending) projected.push(mark)
+            nativeIds = projected
+        }
+    }
     return { sequence, tails, leads: leadingIds, nativeIds }
 }
 

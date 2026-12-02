@@ -114,3 +114,14 @@ test('concurrent inserts in the same packed gap retain their order on both repli
     expect(marked(left)).toBe('')
     expect(marked(right)).toBe('')
 })
+
+test('chronological character runs retain both known origins after a replacement', () => {
+    const doc = page(
+        record(10, null), record(20, 'AB'), record(22, null, 21),
+        record(23, 'CD', 22, 10), record(30, 'X', 21, 22, 2),
+    )
+    const restored = doc.tree().rootText!
+    expect(linearizeRootText(restored, { stockPaint: true })[0]!.spans[0]!.text).toBe('ABXCD')
+    expect(rootTextCharPositions(restored).filter(p => !p.deleted).map(p => crdtIdKey(p.id)))
+        .toEqual(['1:20', '1:21', '2:30', '1:23', '1:24'])
+})
