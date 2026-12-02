@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
+import { Database } from 'bun:sqlite'
 import { RmDocument, crdtId, lww, uuidToBytesLE } from '@weft/rm-format'
 import { startCloud } from '../src/server'
 
@@ -102,9 +103,11 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         await until(() => existsSync(b.native) && existsSync(join(b.dir, `${DOC}.metadata`)))
         const native = readFileSync(b.native)
         expect(RmDocument.parse(native).blocks.filter(block => block.type === 'sceneImageItem')).toHaveLength(2)
-        const upload = async (uuid: string, bytes = png) => {
-            const response = await fetch(page + `/assets/${uuid}.png`, {
-                method: 'PUT', headers: { 'x-device-token': sourceToken }, body: bytes as unknown as BodyInit,
+        const upload = async (uuid: string, bytes = png, predecessor?: Buffer) => {
+            const headers: Record<string, string> = { 'x-device-token': sourceToken }
+            if (predecessor) headers['if-match'] = `"${new Bun.CryptoHasher('sha256').update(predecessor).digest('hex')}"`
+            const response = await fetch(page + `/assets/${uuid}.png` + (predecessor ? '/replace' : ''), {
+                method: 'PUT', headers, body: bytes as unknown as BodyInit,
             })
             expect(response.ok).toBe(true)
         }
@@ -123,9 +126,9 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         expect(readFileSync(b.asset(missed))).toEqual(png)
         expect(readFileSync(b.native)).toEqual(native)
 
-        // A relay history restore changes the bytes under the existing name.
+        // A confirmed replacement changes the bytes under the existing name.
         const replacement = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX9sAAAAASUVORK5CYII=', 'base64')
-        await upload(live, replacement)
+        await upload(live, replacement, png)
         await until(() => readFileSync(b.asset(live)).equals(replacement))
         expect(readFileSync(b.asset(missed))).toEqual(png)
         expect(readFileSync(b.native)).toEqual(native)
@@ -134,8 +137,8 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         const file = b.asset(live)
         const dirty = Buffer.from('unpublished local bytes')
         writeFileSync(file, dirty)
-        await upload(live, png)
-        await upload(missed, replacement)
+        await upload(live, png, replacement)
+        await upload(missed, replacement, png)
         await until(() => readFileSync(b.asset(missed)).equals(replacement))
         expect(readFileSync(file)).toEqual(dirty)
         writeFileSync(file, replacement)
@@ -170,7 +173,7 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         writeFileSync(file, png)
         utimesSync(file, new Date(nextTime), new Date(nextTime))
         const independentRelayBytes = Buffer.from('independent relay bytes')
-        await upload(live, independentRelayBytes)
+        await upload(live, independentRelayBytes, replacement)
         const replaceAsset = cloud.store.putAssetConditionally.bind(cloud.store)
         let held = false
         cloud.store.putAssetConditionally = (...args) => {
@@ -247,3 +250,95 @@ test('asset creation and replacement are conditional and an unknown reply can sa
         cloud.stop()
     }
 })
+
+test('legacy uploads replace legacy images until a modern writer claims the filename', async () => {
+    const cloud = startCloud({ port: 0, db: ':memory:' })
+    const named = `http://127.0.0.1:${cloud.port}/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
+    const account = 'legacy-tablet-assets'
+    const legacy = { 'x-device-token': cloud.store.mintDeviceToken(account, 'previous tablet'), connection: 'close' }
+    const modern = { 'x-device-token': cloud.store.mintDeviceToken(account, 'current tablet'), connection: 'close' }
+    const put = (body: string) => fetch(named, { method: 'PUT', headers: legacy, body })
+    try {
+        const created = await put('first image')
+        expect(created.status).toBe(200)
+        expect(await created.json()).toEqual({ ok: true })
+        const oldUpdate = await put('legacy replacement')
+        expect(oldUpdate.status).toBe(200)
+        expect(await oldUpdate.json()).toEqual({ ok: true })
+        const first = await fetch(named, { headers: modern })
+        const etag = first.headers.get('etag')!
+        expect(await first.text()).toBe('legacy replacement')
+
+        const replacement = await fetch(named + '/replace', {
+            method: 'PUT', headers: { ...modern, 'if-match': etag }, body: 'next image',
+        })
+        expect(replacement.status).toBe(200)
+        await replacement.text()
+        const charged = cloud.store.usageBytes(account, 'created')
+
+        const stale = await put('legacy replacement')
+        expect(stale.status).toBe(409)
+        expect(await stale.json()).toMatchObject({ reason: 'asset-exists' })
+        expect(await (await fetch(named, { headers: modern })).text()).toBe('next image')
+
+        cloud.store.setUserQuota(account, 'created', charged)
+        const identical = await put('next image')
+        expect(identical.status).toBe(200)
+        expect(await identical.json()).toEqual({ ok: true })
+        expect(cloud.store.usageBytes(account, 'created')).toBe(charged)
+        expect(await (await fetch(named, { headers: modern })).text()).toBe('next image')
+    } finally {
+        cloud.stop()
+    }
+})
+
+test.each(['before guarded publishing', 'unknown upload route'] as const)(
+    'image migration preserves compatible writes and bytes (%s)', async (historical) => {
+        const root = mkdtempSync(join(tmpdir(), 'weft-asset-migration-'))
+        const db = join(root, 'relay.db')
+        const asset = `/api/documents/${DOC}/pages/${PAGE}/assets/${ASSETS[0]}.png`
+        const origin = () => `http://127.0.0.1:${relay.port}${asset}`
+        const oldSchema = historical === 'before guarded publishing'
+        const request = (path: string, headers: Record<string, string>, body: string) =>
+            fetch(origin() + path, { method: 'PUT', headers: { ...headers, connection: 'close' }, body })
+        let relay = startCloud({ port: 0, db })
+        try {
+            const token = relay.store.mintDeviceToken('asset-migration', 'tablet')
+            const headers = { 'x-device-token': token, connection: 'close' }
+            const created = oldSchema ? await request('', headers, 'initial image')
+                : await request('/replace', { ...headers, 'if-none-match': '*' }, 'initial image')
+            expect(created.status).toBe(200)
+            await created.text()
+            relay.stop()
+
+            const previousSchema = new Database(db)
+            previousSchema.run('ALTER TABLE assets DROP COLUMN guarded_write')
+            if (oldSchema) {
+                previousSchema.run('ALTER TABLE page_snapshots DROP COLUMN publication')
+                previousSchema.run('ALTER TABLE page_floors DROP COLUMN publication_floor')
+            }
+            previousSchema.close()
+            relay = startCloud({ port: 0, db })
+
+            const raw = await request('', headers, 'legacy edited image')
+            expect(raw.status).toBe(oldSchema ? 200 : 409)
+            await raw.text()
+            const current = await fetch(origin(), { headers })
+            const etag = current.headers.get('etag')!
+            const live = oldSchema ? 'legacy edited image' : 'initial image'
+            expect(await current.text()).toBe(live)
+
+            const identical = await request('', headers, live)
+            expect(identical.status).toBe(200)
+            await identical.text()
+            const replacement = await request('/replace', { ...headers, 'if-match': etag }, 'updated safely')
+            expect(replacement.status).toBe(200)
+            await replacement.text()
+            expect(await (await fetch(origin(), { headers })).text()).toBe('updated safely')
+            expect((await request('', headers, live)).status).toBe(409)
+        } finally {
+            relay.stop()
+            rmSync(root, { force: true, recursive: true })
+        }
+    },
+)
