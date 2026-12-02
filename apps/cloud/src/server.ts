@@ -13,7 +13,7 @@ import {
   SharedTabletInkConflict,
   CloudStore,
   NativeBranchConflict,
-  rootTextRefusalReason,
+  snapshotRefusalReason,
   saveReceiptBytes,
   SnapshotUnavailable,
   type NativeBranchProof,
@@ -2761,7 +2761,7 @@ export function startCloud(
                   : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet, nativeProof);
               } catch (error) {
                 if (error instanceof Response) return error;
-                const textRefusal = nativeTextConvergence ? rootTextRefusalReason(error) : undefined;
+                const textRefusal = nativeTextConvergence ? snapshotRefusalReason(error) : undefined;
                 if (textRefusal || error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
                   // Older daemons treat 409 as permission to fetch a different
                   // page. A 422 keeps the tablet edit; the current revision
@@ -2892,8 +2892,8 @@ export function startCloud(
         if (err.reason === "native-authority-changed") return json({ error: err.reason }, 409);
         return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);
       }
-      const textRefusal = rootTextRefusalReason(err);
-      if (textRefusal) return json({ error: textRefusal }, 422);
+      const snapshotRefusal = snapshotRefusalReason(err);
+      if (snapshotRefusal) return json({ error: snapshotRefusal }, 422);
       if (err instanceof SnapshotImageConflict) {
         return json({ error: "unresolved-image-merge" }, 422);
       }

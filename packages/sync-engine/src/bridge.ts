@@ -1168,9 +1168,13 @@ export function mergeForSnapshot(
 
 /** A replay may only freshen root text clocks. Keep the current projection
  *  if every other block is byte-identical and its author references retain
- *  their meaning. Opaque references require the entire author table to match. */
-export function sameNonTextWire(a: RmDocument, b: RmDocument): boolean {
-    const nativeBlocks = (doc: RmDocument) => doc.blocks.filter(block => block.type !== 'rootText' && block.type !== 'authorIds')
+ *  their meaning. Opaque references require the entire author table to match.
+ *  A caller comparing scene structure can exclude separately merged ink. */
+export function sameNonTextWire(a: RmDocument, b: RmDocument, { ignoreInk = false } = {}): boolean {
+    const nativeBlocks = (doc: RmDocument) => doc.blocks.filter(block =>
+        block.type !== 'rootText' && block.type !== 'authorIds' &&
+        !(ignoreInk && (block.type === 'sceneLineItem' || isSceneErase(block))),
+    )
     const blocks = nativeBlocks(a)
     const peer = nativeBlocks(b)
     if (!sameBytes(writeBlocks(blocks), writeBlocks(peer))) return false
