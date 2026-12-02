@@ -410,7 +410,7 @@ export function startCloud(
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-publication-status, x-op-batch-id, x-snapshot-publication-id, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-recoverable-snapshot, x-weft-publication-status, x-op-batch-id, x-snapshot-publication-id, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -2215,6 +2215,7 @@ export function startCloud(
         const endpoint = snapMatch[3];
         const isBatch = endpoint === "snapshot-batch";
         const isPlacement = endpoint === "snapshot-once";
+        const accountSession = auth.via !== "device" && auth.via !== "apikey";
         if (isPlacement) {
           if (req.method !== "PUT") return json({ error: "not found" }, 404);
           const publication = req.headers.get("x-weft-publication-id");
@@ -2252,17 +2253,20 @@ export function startCloud(
           const publicationId = req.headers.get("x-snapshot-publication-id");
           const base = req.headers.get("x-snapshot-base-seq");
           const textRequirement = req.headers.get("x-weft-native-text-convergence");
-          if (textRequirement !== null && (textRequirement !== "1" || !isBatch || req.method !== "POST")) {
+          const recoverable = textRequirement === "recoverable";
+          if (textRequirement !== null && ((!recoverable && textRequirement !== "1") || !isBatch || req.method !== "POST")) {
             return json({ error: "invalid native text publication requirement" }, 400);
           }
-          const nativeTextRequired = textRequirement === "1";
-          const admitPublication = admitGuardedSaves && (!nativeTextRequired || nativeTextConvergence);
+          if (recoverable && !accountSession) return json({ error: "Account session required" }, 403);
+          const nativeTextRequired = textRequirement !== null;
+          const admitPublication = (recoverable || admitGuardedSaves) && (!nativeTextRequired || nativeTextConvergence);
           let publication: SnapshotPublication | null = null;
           // A pause blocks new admission but leaves exact receipts readable.
           if (req.method === "POST") {
             const authority = req.headers.get("x-weft-save-epoch");
             if (!isAuthority(authority)) return refusedAuthority();
             const baseSeq = Number(base);
+            const ordinaryBase = recoverable ? req.headers.get("x-base-revision") : null;
             if (
               publicationId === null ||
               !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(publicationId) ||
@@ -2272,7 +2276,11 @@ export function startCloud(
             ) {
               return json({ error: "invalid snapshot publication headers" }, 400);
             }
+            if (recoverable && !/^ops:(0|[1-9]\d*)\+(0|[1-9]\d*)$/.test(ordinaryBase ?? "")) {
+              return json({ error: "invalid recoverable snapshot basis" }, 400);
+            }
             publication = { id: `${authority}:${publicationId.toLowerCase()}`, baseSeq, nativeTextRequired,
+              ...(ordinaryBase !== null && { ordinaryBase }),
               mayPublish: admitPublication && authority === snapshotAuthority };
           }
           if (isBatch && req.headers.get("content-type") !== SNAPSHOT_BATCH_CONTENT_TYPE) {
@@ -2299,15 +2307,19 @@ export function startCloud(
             batch, req.method === "PUT" ? req.headers.get("x-base-revision") ?? "" : "",
             checkRetainedCheckpointQuota(user),
           ));
-          const receiptHeaders = publication ? {
-            "x-snapshot-publication-id": publicationId!, "x-weft-snapshot-authority": snapshotAuthority,
-          } : {};
+          const receiptHeaders = {
+            "x-weft-snapshot-authority": snapshotAuthority,
+            ...(publication && { "x-snapshot-publication-id": publicationId! }),
+          };
           if (result instanceof Response) return result;
           if (publication && !admitPublication && result.kind !== "accepted") return guardedSaveUnavailable();
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
           if (result.kind === "reused") {
             return json({ error: "snapshot publication ID already used", reason: "publication-id-reused" }, 409);
+          }
+          if (result.kind === "unproven-basis") {
+            return json({ error: "snapshot basis no longer verifiable", reason: "snapshot-basis" }, 409, receiptHeaders);
           }
           if (result.kind === "stale") {
             return json({
@@ -2350,8 +2362,10 @@ export function startCloud(
           const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding",
             "x-weft-snapshot-authority": snapshotAuthority,
             ...(admitGuardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
-          const nativeTextHeaders = admitGuardedSaves && nativeTextConvergence
-            ? { "x-weft-native-text-convergence": "1" } : {};
+          const nativeTextHeaders = nativeTextConvergence ? {
+            ...(admitGuardedSaves && { "x-weft-native-text-convergence": "1" }),
+            ...(accountSession && { "x-weft-recoverable-snapshot": "1" }),
+          } : {};
           if (!snap) return new Response(null, { status: 204, headers: { ...privateHeaders, ...nativeTextHeaders } });
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes
