@@ -2637,7 +2637,7 @@ export function startCloud(
                   if (textRefusal) return json({ error: textRefusal, reason: textRefusal, currentRevision }, 422);
                   const missing = error instanceof SharedTabletBaseUnavailable;
                   return json({
-                    error: missing ? "Shared tablet edit needs its original revision"
+                    error: missing ? "Tablet edit needs its original revision"
                       : "A tablet reused an ink ID for a different stroke",
                     reason: missing ? "missing-tablet-base" : "ambiguous-tablet-ink",
                     currentRevision,

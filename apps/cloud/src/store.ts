@@ -182,6 +182,15 @@ function opMarker(opSeq: number, snapSeq: number): string {
   return `ops:${opSeq}+${snapSeq}`;
 }
 
+function parseOpMarker(marker: string): { opSeq: number; snapSeq: number | undefined } | null {
+  const match = /^ops:(\d+)(?:\+(\d+))?$/.exec(marker);
+  if (!match) return null;
+  const opSeq = Number(match[1]);
+  const snapSeq = match[2] === undefined ? undefined : Number(match[2]);
+  if (!Number.isSafeInteger(opSeq) || (snapSeq !== undefined && !Number.isSafeInteger(snapSeq))) return null;
+  return { opSeq, snapSeq };
+}
+
 /** Stable ordering across equivalent restored schemas with different column order. */
 function retainedFields(row: Record<string, unknown>, except?: string) {
   return Object.keys(row).filter(key => key !== except).sort().map(key => [key, row[key]]);
@@ -1846,8 +1855,8 @@ export class CloudStore {
     page: string,
     marker: string,
   ): Uint8Array | null {
-    const m = /^ops:(\d+)\+(\d+)$/.exec(marker);
-    if (!m) {
+    const parsed = parseOpMarker(marker);
+    if (parsed?.snapSeq === undefined) {
       // a blob-era base: usable only if the blob row still holds EXACTLY the
       // revision the daemon is based on (sha-addressed, so it can't be stale)
       if (/^[0-9a-f]{64}$/.test(marker)) {
@@ -1856,9 +1865,7 @@ export class CloudStore {
       }
       return null;
     }
-    const opHead = Number(m[1]);
-    const snapSeq = Number(m[2]);
-    if (!Number.isSafeInteger(opHead) || !Number.isSafeInteger(snapSeq)) return null;
+    const { opSeq: opHead, snapSeq } = parsed;
     let snapOpSeq = 0;
     let checkpointErases: OpRef[] = [];
     if (snapSeq > 0) {
@@ -2056,7 +2063,8 @@ export class CloudStore {
   /**
    * Apply the daemon's PUT /rm (xochitl's merged file) to an op-mode page:
    * diff it against the reconstructed current state and append the deltas it
-   * introduced. No CAS — ops commute, so a stale base never rejects. When the
+   * introduced. Older bases can reconcile without a CAS. A base ahead of the
+   * relay is held because the claimed edit may come from newer history. When the
    * tablet introduced something the line diff can't represent (glyph/image),
    * publish a full snapshot (rm + current overlay) so peers re-bootstrap rather
    * than silently lose it. Returns the new op-head revision marker.
@@ -2130,6 +2138,14 @@ export class CloudStore {
   ): { revision: string; changed: boolean; merged: boolean } {
     const before = this.reconstructDevicePage(user, doc, page, true);
     const { bytes: prev, revision, unmatchedErases } = before;
+    const claimed = baseRevision === revision ? null : parseOpMarker(baseRevision);
+    const current = claimed && parseOpMarker(revision);
+    // Ordinary rewinds publish a new head and checkpoint. A claimed component
+    // ahead of this relay can instead come from a more recent database.
+    if (claimed && current && (claimed.opSeq > current.opSeq ||
+        (claimed.snapSeq !== undefined && current.snapSeq !== undefined && claimed.snapSeq > current.snapSeq))) {
+      throw new SharedTabletBaseUnavailable();
+    }
     if (Buffer.compare(prev, bytes) === 0) {
       return { revision, changed: false, merged: false };
     }

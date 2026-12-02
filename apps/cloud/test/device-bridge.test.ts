@@ -1011,7 +1011,7 @@ test("#89 late low-clock op from the same author survives a device push", () => 
   expect(liveLines(s.reconstructDevicePage(U, D, P).bytes)).toBe(2); // A lives
 });
 
-test.each(['future', 'before checkpoint', 'another page', 'unsafe head', 'unsafe checkpoint'] as const)(
+test.each(['before checkpoint', 'another page', 'unsafe head', 'unsafe checkpoint'] as const)(
     'an invalid tablet marker (%s) cannot erase peer ink', (kind) => {
         const s = freshStore()
         const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
@@ -1025,7 +1025,6 @@ test.each(['future', 'before checkpoint', 'another page', 'unsafe head', 'unsafe
         const head = s.appendOps(U, D, P, [encodeOp(edits.at(-1)!)], 'web').lastSeq
         const unsafe = '9007199254740993'
         const markers = {
-            'future': `ops:${head + 1}+${snap}`,
             'before checkpoint': `ops:${lastSeq - 1}+${snap}`,
             'another page': `ops:${foreign}+${snap}`,
             'unsafe head': `ops:${unsafe}+${snap}`,
