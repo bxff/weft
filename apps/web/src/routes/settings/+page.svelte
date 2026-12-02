@@ -227,10 +227,11 @@
         exclusionSaveFailed = false
         const { relay, controller: { signal } } = context
         try {
-            if (!context.scope) throw new Error('No active sync session')
             const { authHeaders } = await import('$lib/authedAsset')
             const headers = await authHeaders(relay)
+            // A cold Clerk session can establish its scope during this token read.
             if (!syncContextCurrent(context)) return refreshSyncScope()
+            if (!context.scope) throw new Error('No active sync session')
             async function request<T>(path: string): Promise<T> {
                 const response = await fetch(relay + path, {
                     headers,
