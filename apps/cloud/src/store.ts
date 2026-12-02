@@ -272,6 +272,24 @@ type SnapshotPublicationResult<T> =
   | { kind: "wrong-epoch" }
   | { kind: "blocked"; response: T };
 
+export function rootTextRefusalReason(error: unknown) {
+  if (error instanceof RootTextWireConflict) return "unsupported-native-text-value";
+  if (error instanceof RootTextIdentityConflict) return "unresolved-text-identity";
+  if (error instanceof RootTextAuthorConflict) return "unresolved-text-author";
+}
+
+type RootTextRefusalReason = NonNullable<ReturnType<typeof rootTextRefusalReason>>;
+type LegacySnapshotRecovery = {
+  id: string;
+  doc: string;
+  page: string;
+  baseRevision: string;
+  sha256: string;
+  reason: RootTextRefusalReason;
+  size: number;
+  createdAt: number;
+};
+
 /**
  * The two storage classes. `created` is the user's own irreplaceable output
  * (pages, ops, snapshots, overlays, assets, thumbnails, templates). `sources`
@@ -313,6 +331,7 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   // snapshots by prune.
   ["page_ops", "op", "created"],
   ["page_snapshots", "size", "created"],
+  ["page_legacy_snapshot_recovery", "bytes", "created"],
   ["page_op_batch_receipts", null, "created"],
   ["page_snapshot_receipts", null, "created"],
   ["page_native_branch_receipts", null, "created"],
@@ -591,6 +610,15 @@ export class CloudStore {
                 sha256 TEXT
             );
             CREATE INDEX IF NOT EXISTS page_snapshots_page ON page_snapshots(user_id, doc, page, seq);
+            CREATE TABLE IF NOT EXISTS page_legacy_snapshot_recovery (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, id TEXT NOT NULL,
+                base_revision TEXT NOT NULL, sha256 TEXT NOT NULL, reason TEXT NOT NULL,
+                created_at INTEGER NOT NULL, bytes BLOB NOT NULL,
+                UNIQUE (user_id, id), UNIQUE (user_id, doc, page, base_revision, sha256)
+            );
+            CREATE INDEX IF NOT EXISTS page_legacy_snapshot_recovery_account
+                ON page_legacy_snapshot_recovery(user_id, seq);
             -- A receipt must outlive snapshot pruning: a browser may restart
             -- and retry an already accepted upload long after it was pruned.
             CREATE TABLE IF NOT EXISTS page_snapshot_receipts (
@@ -941,7 +969,7 @@ export class CloudStore {
   }
 
   documentStoredPages(user: string): Map<string, Set<string>> {
-    const ranges = USAGE_TABLES.flatMap(([table]) => table === "templates" || table === "files"
+    const ranges = USAGE_TABLES.flatMap(([table]) => table === "templates" || table === "files" || table === "page_legacy_snapshot_recovery"
       ? [] : [`SELECT doc, page FROM ${table} WHERE user_id=?1`]);
     const result = new Map<string, Set<string>>();
     for (const { doc, page } of this.db.query<{ doc: string; page: string }, [string]>(
@@ -2656,6 +2684,77 @@ export class CloudStore {
         false, undefined, { textLineage: lineage.result }),
       merged: true,
     };
+  }
+
+  /** A legacy editor may discard its queue on a refused PUT. Keep its exact
+   * container outside the accepted stream. The inner publication rolls back
+   * before the archive is inserted, under the same durable writer lock. */
+  publishLegacySnapshotWithRecovery<T>(
+    user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
+    checkStorage: () => T | null, checkCheckpointStorage?: (before: number, after: number) => void,
+  ): SnapshotPublicationResult<T>
+    | { kind: "retained-refusal"; id: string; reason: RootTextRefusalReason }
+    | { kind: "account-fenced" } {
+    return this.publishPage(user, doc, page, () => {
+      if (this.isAccountFenced(user)) return { kind: "account-fenced" };
+      const scope = [user, doc, page, baseRevision] as const;
+      let sha256: string | undefined;
+      if (this.db.query(`SELECT 1 FROM page_legacy_snapshot_recovery
+          WHERE user_id=? AND doc=? AND page=? AND base_revision=? LIMIT 1`).get(...scope)) {
+        sha256 = sha256hex(bytes);
+        const retained = this.db.query<
+          { id: string; bytes: Uint8Array; reason: RootTextRefusalReason }, [string, string, string, string, string]
+        >(`SELECT id, bytes, reason FROM page_legacy_snapshot_recovery
+           WHERE user_id=? AND doc=? AND page=? AND base_revision=? AND sha256=?`).get(...scope, sha256);
+        if (retained) {
+          if (Buffer.compare(retained.bytes, bytes) !== 0) {
+            throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
+          }
+          return { kind: "retained-refusal", id: retained.id, reason: retained.reason };
+        }
+      }
+      // The archive is charged for the exact body this guard already admits.
+      const blocked = checkStorage();
+      if (blocked !== null) return { kind: "blocked", response: blocked };
+      try {
+        return this.publishSnapshot<T>(user, doc, page, bytes, null, () => null, undefined, baseRevision, checkCheckpointStorage);
+      } catch (error) {
+        const reason = rootTextRefusalReason(error);
+        if (!reason) throw error;
+        const id = crypto.randomUUID();
+        this.db.run(`INSERT INTO page_legacy_snapshot_recovery
+          (user_id, doc, page, id, base_revision, sha256, reason, created_at, bytes) VALUES (?,?,?,?,?,?,?,?,?)`,
+          [user, doc, page, id, baseRevision, sha256 ?? sha256hex(bytes), reason, Date.now(), bytes]);
+        return { kind: "retained-refusal", id, reason };
+      }
+    });
+  }
+
+  listLegacySnapshotRecovery(user: string, before: number, doc: string | null, page: string | null) {
+    const limit = 50;
+    const rows = this.db.query<LegacySnapshotRecovery & { seq: number }, [string, number, string | null, string | null, number]>(`
+      SELECT seq, id, doc, page, base_revision AS baseRevision, sha256, reason, length(bytes) AS size, created_at AS createdAt
+      FROM page_legacy_snapshot_recovery WHERE user_id=?1 AND seq<?2 AND (?3 IS NULL OR (doc=?3 AND page=?4))
+      ORDER BY seq DESC LIMIT ?5
+    `).all(user, before, doc, page, limit + 1);
+    return {
+      drafts: rows.slice(0, limit).map(({ seq, ...draft }) => draft),
+      nextBefore: rows.length > limit ? rows[limit - 1]!.seq : null,
+    };
+  }
+
+  readLegacySnapshotRecovery(user: string, id: string): { sha256: string; bytes: Uint8Array } | null {
+    const draft = this.db.query<{ sha256: string; bytes: Uint8Array }, [string, string]>(`
+      SELECT sha256, bytes FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?
+    `).get(user, id);
+    if (draft && sha256hex(draft.bytes) !== draft.sha256) {
+      throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
+    }
+    return draft;
+  }
+
+  deleteLegacySnapshotRecovery(user: string, id: string): boolean {
+    return this.db.run("DELETE FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?", [user, id]).changes > 0;
   }
 
   /** Accept a client snapshot and its delivery marker in one publication.

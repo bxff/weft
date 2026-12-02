@@ -13,6 +13,7 @@ import {
   SharedTabletInkConflict,
   CloudStore,
   NativeBranchConflict,
+  rootTextRefusalReason,
   saveReceiptBytes,
   SnapshotUnavailable,
   type NativeBranchProof,
@@ -36,7 +37,7 @@ import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
-import { RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict } from "@weft/rm-format";
+import { RmDocument } from "@weft/rm-format";
 import { createReadStream, openSync, readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { createBrotliCompress, createGzip, constants as zlib } from "node:zlib";
@@ -227,12 +228,6 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
   return new Response(null, { status: 406, headers });
 }
 
-function rootTextRefusalReason(error: unknown) {
-  if (error instanceof RootTextWireConflict) return "unsupported-native-text-value";
-  if (error instanceof RootTextIdentityConflict) return "unresolved-text-identity";
-  if (error instanceof RootTextAuthorConflict) return "unresolved-text-author";
-}
-
 export function startCloud(
   opts: {
     port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
@@ -410,7 +405,7 @@ export function startCloud(
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-recoverable-snapshot, x-weft-publication-status, x-op-batch-id, x-snapshot-publication-id, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-recoverable-snapshot, x-weft-publication-status, x-weft-snapshot-recovery, x-weft-snapshot-recovery-id, x-op-batch-id, x-snapshot-publication-id, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -2207,6 +2202,35 @@ export function startCloud(
         }
       }
 
+      const snapshotRecovery = /^\/api\/snapshot-recovery(?:\/([^/]+))?$/.exec(path);
+      if (snapshotRecovery && (req.method === "GET" || (req.method === "DELETE" && snapshotRecovery[1]))) {
+        const headers = { "cache-control": "private, no-store" };
+        if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403, headers);
+        const id = snapshotRecovery[1];
+        if (id !== undefined) {
+          if (req.method === "DELETE") {
+            if (!isAuthority(id) || !store.deleteLegacySnapshotRecovery(user, id)) {
+              return json({ error: "not found" }, 404, headers);
+            }
+            return new Response(null, { status: 204, headers: { ...CORS, ...headers } });
+          }
+          const draft = isAuthority(id) ? store.readLegacySnapshotRecovery(user, id) : null;
+          if (!draft) return json({ error: "not found" }, 404, headers);
+          return new Response(draft.bytes as unknown as BodyInit, { headers: {
+            ...CORS, ...headers, "content-type": "application/octet-stream", etag: quoteEtag(draft.sha256),
+            "content-disposition": `attachment; filename="${id}.weft-snapshot"`,
+          } });
+        }
+        const cursor = url.searchParams.get("before");
+        const before = cursor === null ? Number.MAX_SAFE_INTEGER : Number(cursor);
+        const doc = url.searchParams.get("doc"), page = url.searchParams.get("page");
+        if ((cursor !== null && (!/^[1-9]\d*$/.test(cursor) || !Number.isSafeInteger(before))) ||
+            (doc === null) !== (page === null) || doc === "" || page === "") {
+          return json({ error: "invalid snapshot recovery query" }, 400, headers);
+        }
+        return json(store.listLegacySnapshotRecovery(user, before, doc, page), 200, headers);
+      }
+
       // Snapshot channel (#45): whole-page compacted .rm at a version.
       const snapMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(snapshot|snapshot-batch|snapshot-once)$/.exec(path);
@@ -2301,17 +2325,23 @@ export function startCloud(
               body.bytes.length - batch.snapshot.length > MAX_RM
             ) return json({ error: "snapshot batch too large" }, 413);
           }
-          const result = respondToAdmission(() => store.publishSnapshot(
-            user, doc, page, body.bytes, publication,
-            () => storageGuard(user, body.bytes.length + (publication ? saveReceiptBytes(user, doc, page) : 0), doc),
-            batch, req.method === "PUT" ? req.headers.get("x-base-revision") ?? "" : "",
-            checkRetainedCheckpointQuota(user),
-          ));
+          const checkStorage = () => storageGuard(user, body.bytes.length + (publication ? saveReceiptBytes(user, doc, page) : 0), doc);
+          const checkCheckpointStorage = checkRetainedCheckpointQuota(user);
+          const baseRevision = req.method === "PUT" ? req.headers.get("x-base-revision") ?? "" : "";
+          const result = respondToAdmission(() => nativeTextConvergence && accountSession && req.method === "PUT"
+            ? store.publishLegacySnapshotWithRecovery(user, doc, page, body.bytes, baseRevision, checkStorage, checkCheckpointStorage)
+            : store.publishSnapshot(user, doc, page, body.bytes, publication, checkStorage, batch, baseRevision, checkCheckpointStorage));
           const receiptHeaders = {
             "x-weft-snapshot-authority": snapshotAuthority,
             ...(publication && { "x-snapshot-publication-id": publicationId! }),
           };
           if (result instanceof Response) return result;
+          if (result.kind === "account-fenced") return json({ error: "account-closed" }, 410, deletionHeaders);
+          if (result.kind === "retained-refusal") {
+            return json({ error: result.reason, recoveryId: result.id }, 422, {
+              "cache-control": "private, no-store", "x-weft-snapshot-recovery-id": result.id,
+            });
+          }
           if (publication && !admitPublication && result.kind !== "accepted") return guardedSaveUnavailable();
           if (result.kind === "blocked") return result.response;
           if (result.kind === "wrong-epoch") return refusedAuthority();
@@ -2361,6 +2391,8 @@ export function startCloud(
           // console error on every page open (owner-reported noise)
           const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Accept-Encoding",
             "x-weft-snapshot-authority": snapshotAuthority,
+            // Previously retained drafts remain browsable when capture is paused.
+            ...(accountSession && { "x-weft-snapshot-recovery": "1" }),
             ...(admitGuardedSaves ? { "x-weft-guarded-save": "1" } : {}) };
           const nativeTextHeaders = nativeTextConvergence ? {
             ...(admitGuardedSaves && { "x-weft-native-text-convergence": "1" }),
