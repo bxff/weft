@@ -595,6 +595,7 @@ function startPhotoTestRelay(options: { db?: string; port?: string } = {}) {
 
 test('adopting a departed tab must not report synced after an exact send fails', async ({ context, page }) => {
     const server = await startPhotoTestRelay()
+    const releaseRetry = Promise.withResolvers<void>()
     try {
         const n = await notebook(context, server.origin)
         await ready(page, n.here)
@@ -612,33 +613,36 @@ test('adopting a departed tab must not report synced after an exact send fails',
         expect(await n.read()).toEqual({ images: 0, lines: 0 })
 
         const reopened = await context.newPage()
-        let failure = true
         const attempted: string[] = []
         await reopened.route(`${n.api}/snapshot-once`, async route => {
             attempted.push(route.request().headers()['x-weft-publication-id']!)
-            if (failure) return route.fulfill({ status: 502 })
+            if (attempted.length === 1) return route.fulfill({ status: 502 })
+            await releaseRetry.promise
             return route.continue()
         })
         await reopened.goto(n.here)
-        await expect.poll(() => attempted.length).toBeGreaterThan(0)
-        const session = await reopened.evaluateHandle(() => (window as any).__weftController.session)
-        await session.evaluate(s => s.inflight)
+        await expect(reopened.getByTestId('sync-status')).toHaveText('offline')
         expect(attempted[0]).toBe(firstId)
-        const state = await session.evaluate(async s => ({
-            pending: s.pendingCount,
-            records: (await s.storage.keys('image-publication-v1/')).length,
-            quickRetry: !!s.quickRetryTimer,
-        }))
-        const status = await reopened.getByTestId('sync-status').textContent()
-        expect(state.records).toBe(1)
-        expect(status).toBe('offline')
-        expect(state.pending).toBe(1)
-        expect(state.quickRetry).toBe(true)
-        failure = false
+        const state = await reopened.evaluate(async () => {
+            const session = (window as any).__weftController.session
+            return {
+                pending: session.pendingCount,
+                records: (await session.storage.keys('image-publication-v1/')).length,
+            }
+        })
+        expect(state).toEqual({ pending: 1, records: 1 })
+        // The timer can already have fired. Observe the exact request while
+        // the response is held instead of sampling its internal timer handle.
+        await expect.poll(() => attempted.length).toBeGreaterThan(1)
+        expect(attempted[1]).toBe(firstId)
+        releaseRetry.resolve()
         await expect.poll(n.read).toEqual({ images: 1, lines: 0 })
         expect(attempted.every(id => id === firstId)).toBe(true)
         await expect(reopened.getByTestId('sync-status')).toHaveText('synced')
-    } finally { await server.stopAndWait() }
+    } finally {
+        releaseRetry.resolve()
+        await server.stopAndWait()
+    }
 })
 
 test('a usable cached editor can stage a photo while the authority request is still running', async ({ context, page }) => {

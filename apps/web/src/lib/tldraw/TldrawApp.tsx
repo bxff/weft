@@ -3,6 +3,7 @@
  * (border, reMarkable template underlay, PDF underlay, sync status).
  */
 
+import type { LabelDraftState } from './label-drafts'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type React from 'react'
 import { env } from '$env/dynamic/public'
@@ -834,6 +835,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         detail?: string
         at: number
     }>({ state: 'connecting', ops: 0, at: Date.now() })
+    const [labelDrafts, setLabelDrafts] = useState<LabelDraftState>('none')
     const [syncOpen, setSyncOpen] = useState(false)
     useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
     const [fatal, setFatal] = useState<{ controller: StudioController; detail: string } | null>(null)
@@ -873,6 +875,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                         setSyncOpen(false)
                     }
                 },
+                onLabelDrafts: setLabelDrafts,
                 onStatus: (s) => {
                     const detail = (s as { detail?: string }).detail
                     const ops = (s as { ops?: number }).ops ?? 0
@@ -961,6 +964,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         const prior = editor.getCurrentPageShapeIds()
         if (prior.size) editor.run(() => editor.deleteShapes([...prior]), { history: 'ignore' })
         setFatal(null)
+        setLabelDrafts('none')
         setDraftDownloadFailed(false)
         setSyncDetail({ state: 'connecting', ops: 0, at: Date.now() })
         setGeo(null)
@@ -1247,8 +1251,8 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                                   : 'var(--gray-7)',
                     }}
                 />
-                {!conflictDraft && status === 'synced' && 'Cloud '}
-                <span data-testid="sync-status">{conflictDraft ? 'text needs review' : status}</span>
+                {!conflictDraft && labelDrafts === 'none' && status === 'synced' && 'Cloud '}
+                <span data-testid="sync-status">{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
                 {!conflictDraft && localSnapshotIds.length > 0 && <>
                     <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
                 </>}
@@ -1267,7 +1271,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                 <div data-testid="sync-panel" className="wf-panel">
                     <div className="wf-panel-head">sync</div>
                     <div className="wf-panel-body" style={panelProse}>
-                        {syncDetail.state === 'synced' && (
+                        {syncDetail.state === 'synced' && labelDrafts === 'none' && (
                             <>
                                 This browser has no edits waiting to upload. This does
                                 not confirm which edits are saved on a tablet.
@@ -1323,6 +1327,22 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                                     Syncing hit a problem: {syncDetail.detail ?? 'unknown'}.
                                 </>
                             )}
+                        {labelDrafts !== 'none' && (
+                            <p>
+                                {labelDrafts === 'failed' ? 'Some labels could not be saved or read. Download a copy before closing this tab.'
+                                    : labelDrafts === 'saving' ? 'Saving the label in this browser. Keep this tab open.'
+                                    : 'This browser has a copy of a label that was waiting for its font or layout.'}{' '}
+                                <button type="button" onClick={() => {
+                                    setDraftDownloadFailed(false)
+                                    void controller.exportLabelDrafts().then(bytes => {
+                                        if (!controller.canDownloadLabelDrafts) return
+                                        if (bytes) downloadBytes(bytes, `${pageId}-label-drafts.json`, 'application/json')
+                                        else setDraftDownloadFailed(true)
+                                    }, () => { if (controller.canDownloadLabelDrafts) setDraftDownloadFailed(true) })
+                                }}>Download label drafts</button>
+                                {draftDownloadFailed && <span role="alert"> The saved label could not be read.</span>}
+                            </p>
+                        )}
                         {controller.hasGuardedOutbox && (
                             <p>
                                 <button type="button" onClick={() => {
