@@ -255,7 +255,7 @@ export function pairedFormatRanges(sequence: CrdtSequence<string | number>, ids:
 }
 
 export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }): TextParagraph[] {
-    const { sequence: expanded } = expandRootTextItems(text.items.allItems())
+    const { sequence: expanded, tails } = expandRootTextItems(text.items.allItems())
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
 
@@ -290,6 +290,10 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
             }
             i++
         }
+        // A previous Weft release could address a style with a code-point
+        // clock. In native UTF-16 that key can name a visible character
+        // inside the paragraph, including the second half of a scalar.
+        let entry = styleEntryOf(startId)
         const spans: TextSpan[] = []
         while (i < ids.length) {
             const item = expanded.getItem(ids[i]!)!
@@ -311,6 +315,11 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
                 i++
                 continue
             }
+            if (!entry && text.styles.size) {
+                const id = ids[i]!
+                const tail = tails.get(crdtIdKey(id))
+                entry = styleEntryOf(id) ?? (tail && styleEntryOf(tail))
+            }
             const bold = boldDepth > 0
             const italic = italicDepth > 0
             const last = spans[spans.length - 1]
@@ -321,7 +330,6 @@ export function linearizeRootText(text: Text, options?: { stockPaint?: boolean }
             }
             i++
         }
-        const entry = styleEntryOf(startId)
         const props = parseStyleExtra(entry?.extra)
         const sizeCode = props.get(2) ?? 0
         const indentLevel = props.get(3)
@@ -396,8 +404,8 @@ export function rootTextCharPositions(text: Text): CharPosition[] {
 }
 
 /**
- * Style-map keys at the first paragraph's head (offset <= 0) that carry a
- * style, excluding END_MARKER: xochitl keys the first paragraph's style to
+ * Additional style-map keys addressed to the first paragraph, excluding
+ * END_MARKER: xochitl keys the first paragraph's style to
  * its persistent first-char id, which may be a tombstoned char (restyle then
  * retype leaves the old style on the dead first char), falling back to
  * END_MARKER only if no shadow carries a style. A stale shadow style
@@ -410,7 +418,8 @@ export function firstParagraphStyleShadows(text: Text): string[] {
 
 /**
  * Per-paragraph shadow anchors: paragraphIndex -> style-map keys the device
- * may read that paragraph's style from instead of the anchor the web writes.
+ * may read instead of the canonical paragraph anchor. A live character ID
+ * belongs to its paragraph, including the trailing UTF‑16 clock of a scalar.
  * xochitl keys a paragraph's style to its opener id, which can be a
  * tombstoned char (restyle-then-retype leaves the old style on the dead
  * opener). A styled tombstone at a paragraph's head (offset <= 0) anchors
@@ -431,8 +440,12 @@ export function paragraphStyleShadows(text: Text): Map<number, string[]> {
         }
     }
     for (const c of rootTextCharPositions(text)) {
-        if (!c.deleted) continue
-        add(c.offset <= 0 ? c.paragraphIndex : c.paragraphIndex + 1, crdtIdKey(c.id))
+        if (c.deleted) {
+            add(c.offset <= 0 ? c.paragraphIndex : c.paragraphIndex + 1, crdtIdKey(c.id))
+        } else if (c.offset >= 0) {
+            add(c.paragraphIndex, crdtIdKey(c.id))
+            if (c.surrogateTail) add(c.paragraphIndex, crdtIdKey(c.surrogateTail))
+        }
     }
     return out
 }
