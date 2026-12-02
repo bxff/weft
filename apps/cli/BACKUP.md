@@ -5,30 +5,6 @@ factory-resets the tablet. This command needs no Weft account, Connect,
 Developer Mode, SSH or relay. It doesn't change files on the tablet or start
 the Weft installer.
 
-## Local setup wizard
-
-From a source checkout with Bun installed, run `bun install` and then
-`bun apps/cli/src/desktop.ts`. The wizard opens in your normal browser and
-talks only to a local helper. Scan the tablet, review the inventory and free
-space, and save the archives to a new backup folder. Use **Verify saved backup**
-to recheck its manifest and archive checksums, including after restarting the
-wizard. This checks only the saved copy and can guide a manual import after
-the tablet has already reset. Make a fresh USB backup to get pre-reset
-guidance. Use **Quit** in the wizard to stop the helper.
-
-The guided setup pauses on missing, unverifiable, or unsupported archives.
-It can guide manual stock USB import for native notebooks, PDFs, and EPUBs
-whose archives fit the USB import limit. Review unlisted data separately
-before manually enabling Developer Mode. After the tablet resets, import
-and open each archive on the tablet before continuing to the existing Weft
-installer. The local helper does not change tablet settings, perform the
-reset or import, or receive your pairing token or SSH password.
-
-To build an unsigned local executable for your current OS and architecture,
-run `bun build apps/cli/src/desktop.ts --compile --outfile /path/to/weft-backup`.
-This is a source preview. Signed distribution and physical tablet and Windows
-compatibility still need validation.
-
 ## Terminal backup
 
 1. Connect a USB data cable, unlock the tablet, and enable **USB web interface**

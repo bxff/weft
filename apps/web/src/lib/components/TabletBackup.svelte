@@ -3,8 +3,8 @@
     let makeBackup = $state(true)
 </script>
 
-<section class="my-4" aria-labelledby="backup-heading">
-    <h2 id="backup-heading" style="color: var(--gray-f)">2. Back up your notebooks over USB.</h2>
+<section aria-labelledby="backup-heading">
+    <h2 id="backup-heading" style="color: var(--gray-f)">2. Back up your notebooks over USB</h2>
     <p class="my-2">
         Enabling Developer Mode on Paper Pro <strong>factory-resets the tablet</strong>.
         Anything you haven’t backed up can be lost.
@@ -28,28 +28,18 @@
 
     {#if makeBackup}
         <p class="my-2">
-            Connect a USB data cable, unlock the tablet, and
+            Connect a USB data cable and unlock the tablet. Download any cloud-only files you
+            want to keep onto the tablet first. USB backup does not need a Weft account or Connect.
+        </p>
+        <p class="my-3 break-words">
+            <span class="block text-[13px] text-[var(--gray-9)]">On your tablet</span>
+            <strong>Settings › General settings › Storage › USB web interface</strong>
+            <br />
             <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files"
-                class="wf-link" target="_blank" rel="noreferrer">turn on the stock USB web interface</a>.
-            On the tablet, find it under <strong>Settings › General settings › Storage</strong>.
-            Download any cloud-only files you want to keep onto the tablet first.
-            USB backup does not need a Weft account or Connect.
+                class="wf-link" target="_blank" rel="noreferrer">reMarkable’s USB export instructions</a>
         </p>
         <p class="my-2">
-            In a current <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a>
-            with Bun installed, run <code class="wf-icode">bun install</code>. To open the desktop
-            backup wizard, run <code class="wf-icode">bun apps/cli/src/desktop.ts</code>. For the terminal workflow:
-        </p>
-        <div class="my-2">
-            <code class="wf-code"><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
-        </div>
-        <p class="my-2">
-            The scan shows tablet-reported sizes where available, not final archive sizes.
-            Replace <code class="wf-icode">"$HOME/reMarkable backup"</code> with a new folder on your
-            chosen drive, outside the source checkout. This website can’t see its free space, but the CLI can check it.
-        </p>
-        <p class="my-2">
-            Without the CLI, open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">http://10.11.99.1</a>
+            On your computer, open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">http://10.11.99.1</a>
             and export editable <code class="wf-icode">.rmdoc</code> files. PDFs alone aren’t
             editable backups of handwritten notes. Without Connect, notebooks outside the
             <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription"
@@ -62,6 +52,23 @@
             archives. If you have a separate disposable tablet, you can test an import there.
             After the reset, import and check your documents on the tablet before installing Weft.
         </p>
+        <details class="my-3">
+            <summary class="cursor-pointer">Back up multiple notebooks from Terminal</summary>
+            <p class="my-2">
+                On your computer, use a <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a>
+                with Bun installed and run <code class="wf-icode">bun install</code>. Use the first command
+                to check what the tablet can export, then run the second to save the archives.
+            </p>
+            <div class="my-2">
+                <code class="wf-code"><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
+            </div>
+            <p class="my-2">
+                The scan shows tablet-reported sizes where available. The CLI checks destination free space
+                when possible. Choose a new folder on the drive where you want to keep your backup, outside
+                the source checkout. See the <a href="https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md"
+                    class="wf-link">terminal backup instructions</a> for how to check your archives.
+            </p>
+        </details>
     {:else}
         <p class="my-2">
             Skip only if you already have a backup you’ve checked you can restore, or the
