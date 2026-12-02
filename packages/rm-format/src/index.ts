@@ -105,6 +105,7 @@ export {
     RootTextIdentityConflict,
     RootTextWireConflict,
     rootTextUnresolvedMergeSlots,
+    verifyOpaqueRootText,
     rootTextStateKey,
     diffCodePoints,
     type FormatPlan,

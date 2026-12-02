@@ -36,42 +36,40 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
     mkdirSync(templates)
     writeFileSync(config, JSON.stringify({ url: origin, token }))
     let child: Subprocess | undefined
+    let log = ''
     return {
         dir, native: join(dir, DOC, `${PAGE}.rm`),
+        get log() { return log },
         asset: (uuid: string) => join(dir, DOC, PAGE, `${uuid}.png`),
         start() {
+            log = ''
             // Longer than the assertion timeout: no fallback full sweep can
             // accidentally stand in for the asset wake from a live connection.
             child = spawn([DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', dir,
                 '--templates-dir', templates, '--cloud-config', config], {
                 env: { ...process.env, CLOUD_PULL_SECS: '60', WEFT_TABLET_RECOVERY: '0' },
-                stdout: 'ignore', stderr: 'ignore',
+                stdout: 'ignore', stderr: 'pipe',
             })
+            const reader = (child.stderr as ReadableStream<Uint8Array>).getReader()
+            void (async () => {
+                const decoder = new TextDecoder()
+                for (;;) {
+                    const { value, done } = await reader.read()
+                    if (done) return
+                    log += decoder.decode(value, { stream: true })
+                }
+            })()
         },
-        async stop() {
+        async stop(signal?: number) {
             if (!child) return
-            child.kill()
+            child.kill(signal)
             await child.exited
             child = undefined
         },
     }
 }
 
-;(hasDaemon ? test : test.skip)('late and replaced assets reach a second tablet without changing native page bytes', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'weft-late-assets-'))
-    process.env.CLOUD_DEV_USER = '1'
-    const cloud = startCloud({ port: 0, db: join(root, 'relay.db') })
-    const origin = `http://localhost:${cloud.port}`
-    const pair = async () => {
-        const r = await fetch(origin + '/api/pair', { method: 'POST', headers: auth, body: '{}' })
-        expect(r.ok).toBe(true)
-        return (await r.json() as { token: string }).token
-    }
-    const sourceToken = await pair()
-    const a = spawnDevice(root, 'source', origin, sourceToken)
-    const b = spawnDevice(root, 'sibling', origin, await pair())
-    const page = origin + `/api/documents/${DOC}/pages/${PAGE}`
-    const png = readFileSync(join(ROOT, 'fixtures/test-photo.png'))
+function imagePageBytes() {
     const image = RmDocument.empty(AUTHOR)
     image.blocks.push({
         type: 'sceneImageInfo',
@@ -88,6 +86,25 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
             vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
         }, { authorUuid: AUTHOR })
     }
+    return image.serialize()
+}
+
+;(hasDaemon ? test : test.skip)('a first tablet pull waits for every required image and installed pages still accept asset wakes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-late-assets-'))
+    process.env.CLOUD_DEV_USER = '1'
+    const cloud = startCloud({ port: 0, db: join(root, 'relay.db') })
+    const origin = `http://localhost:${cloud.port}`
+    const pair = async () => {
+        const r = await fetch(origin + '/api/pair', { method: 'POST', headers: auth, body: '{}' })
+        expect(r.ok).toBe(true)
+        return (await r.json() as { token: string }).token
+    }
+    const sourceToken = await pair()
+    const a = spawnDevice(root, 'source', origin, sourceToken)
+    const siblingToken = await pair()
+    const b = spawnDevice(root, 'sibling', origin, siblingToken)
+    const page = origin + `/api/documents/${DOC}/pages/${PAGE}`
+    const png = readFileSync(join(ROOT, 'fixtures/test-photo.png'))
     try {
         writeFileSync(join(a.dir, `${DOC}.metadata`), JSON.stringify({
             visibleName: 'Synthetic image notebook', parent: '', type: 'DocumentType', lastModified: '1750000000000',
@@ -95,14 +112,11 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         writeFileSync(join(a.dir, `${DOC}.content`), JSON.stringify({
             fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: PAGE }] },
         }))
-        writeFileSync(a.native, image.serialize())
+        writeFileSync(a.native, imagePageBytes())
         a.start()
         await until(async () => (await fetch(page + '/rm', { headers: auth })).ok)
         await a.stop()
         b.start()
-        await until(() => existsSync(b.native) && existsSync(join(b.dir, `${DOC}.metadata`)))
-        const native = readFileSync(b.native)
-        expect(RmDocument.parse(native).blocks.filter(block => block.type === 'sceneImageItem')).toHaveLength(2)
         const upload = async (uuid: string, bytes = png, predecessor?: Buffer) => {
             const headers: Record<string, string> = { 'x-device-token': sourceToken }
             if (predecessor) headers['if-match'] = `"${new Bun.CryptoHasher('sha256').update(predecessor).digest('hex')}"`
@@ -112,19 +126,49 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
             expect(response.ok).toBe(true)
         }
         const [live, missed] = ASSETS as [string, string]
+        const key = `${DOC}/${PAGE}`
+        const snapshot = await fetch(page + '/rm', { headers: auth })
+        const reference = Buffer.from(await snapshot.arrayBuffer())
+        const revision = snapshot.headers.get('x-rm-revision')!
+        const nativeSha256 = new Bun.CryptoHasher('sha256').update(reference).digest('hex')
+        const initialAssets = (revision: string) => fetch(`${page}/assets?for-rm-revision=${encodeURIComponent(revision)}`, {
+            headers: { 'x-device-token': siblingToken, connection: 'close' },
+        })
+        const stateFile = join(b.dir, '..', 'cloud-state.json')
+        const syncState = () => JSON.parse(readFileSync(stateFile, 'utf8'))
+        const readyToObserve = () => b.log.includes('ws connected') && (existsSync(b.native) ||
+            (existsSync(stateFile) && b.log.includes('leaving cursor to retry')))
+        await until(readyToObserve)
+        expect(existsSync(b.native)).toBe(false)
         expect(existsSync(b.asset(live))).toBe(false)
-        await upload(live)
-        await until(() => existsSync(b.asset(live)))
-        expect(readFileSync(b.asset(live))).toEqual(png)
-        expect(readFileSync(b.native)).toEqual(native)
+        expect(syncState().revisions?.[key]).toBeUndefined()
+        const cursor = syncState().since
+        const changes = cloud.store.changesSince('late-tablet-assets', 0)
+        const missing = await initialAssets(revision)
+        expect(missing.headers.get('x-weft-initial-assets')).toBe('1')
+        expect(await missing.json()).toEqual({ revision, nativeSha256, status: 'verified', assets: [],
+            missingAssets: ASSETS.map(uuid => `${uuid}.png`),
+        })
+        const stale = await initialAssets('ops:0+0')
+        expect(stale.status).toBe(412)
+        expect(await stale.json()).toEqual({ reason: 'initial-page-revision-changed' })
 
         await b.stop()
         await upload(missed)
         expect(existsSync(b.asset(missed))).toBe(false)
         b.start()
-        await until(() => existsSync(b.asset(missed)))
+        await until(readyToObserve)
+        expect(existsSync(b.native)).toBe(false)
+        expect(syncState().revisions?.[key]).toBeUndefined()
+        await upload(live)
+        await until(() => existsSync(b.native) && syncState().revisions?.[key] === revision)
+        const native = readFileSync(b.native)
+        expect(native).toEqual(reference)
+        expect(RmDocument.parse(native).blocks.filter(block => block.type === 'sceneImageItem')).toHaveLength(2)
+        expect(readFileSync(b.asset(live))).toEqual(png)
         expect(readFileSync(b.asset(missed))).toEqual(png)
-        expect(readFileSync(b.native)).toEqual(native)
+        expect(cloud.store.changesSince('late-tablet-assets', 0)).toEqual(changes)
+        expect(syncState().since).toBe(cursor)
 
         // A confirmed replacement changes the bytes under the existing name.
         const replacement = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX9sAAAAASUVORK5CYII=', 'base64')
@@ -147,13 +191,12 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         await until(() => readFileSync(file).equals(png))
 
         // A restored timestamp after an offline edit still uploads new bytes.
-        const stateFile = join(b.dir, '..', 'cloud-state.json')
-        const key = `${DOC}/${PAGE}/${live}.png`
+        const assetKey = `${key}/${live}.png`
         const acceptedTime = Math.floor(statSync(file).mtimeMs)
         const acceptedHash = new Bun.CryptoHasher('sha256').update(png).digest('hex')
         await until(() => {
             const data = JSON.parse(readFileSync(stateFile, 'utf8'))
-            return data.assets?.[key] === acceptedTime && data.asset_digests?.[key] === acceptedHash
+            return data.assets?.[assetKey] === acceptedTime && data.asset_digests?.[assetKey] === acceptedHash
         })
         await b.stop()
         writeFileSync(file, replacement)
@@ -168,7 +211,7 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
 
         const nextTime = Math.floor(statSync(file).mtimeMs)
         const nextHash = new Bun.CryptoHasher('sha256').update(replacement).digest('hex')
-        await until(() => JSON.parse(readFileSync(stateFile, 'utf8')).asset_digests?.[key] === nextHash)
+        await until(() => syncState().asset_digests?.[assetKey] === nextHash)
         await b.stop()
         writeFileSync(file, png)
         utimesSync(file, new Date(nextTime), new Date(nextTime))
@@ -194,6 +237,195 @@ function spawnDevice(root: string, name: string, origin: string, token: string) 
         rmSync(root, { force: true, recursive: true })
     }
 }, 30_000)
+
+for (const [crash, dirty, relink] of [
+    [false, false, false], [false, true, false], [true, false, false], [true, true, false], [true, false, true],
+]) (hasDaemon ? test : test.skip)(
+  `a partial first pull retries after restart (crash: ${crash}, local image edited: ${dirty}, relink: ${relink})`, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-partial-first-assets-'))
+    const cloud = startCloud({ port: 0, db: join(root, 'relay.db') })
+    const account = 'partial-first-assets'
+    const origin = `http://localhost:${cloud.port}`
+    const page = `${origin}/api/documents/${DOC}/pages/${PAGE}`
+    const [first, second] = ASSETS as [string, string]
+    let blockSecond = true
+    let secondRequested = false
+    const releaseSecond = Promise.withResolvers<void>()
+    const proxy = crash ? Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === '/ws') return new Response(null, { status: 404 })
+        if (blockSecond && req.method === 'GET' && url.pathname.endsWith(`/assets/${second}.png`)) {
+            secondRequested = true
+            await releaseSecond.promise
+            return new Response(null, { status: 503 })
+        }
+        const headers = new Headers(req.headers)
+        headers.set('connection', 'close')
+        return fetch(`${origin}${url.pathname}${url.search}`, {
+            method: req.method, headers,
+            body: req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.arrayBuffer(),
+        })
+    } }) : undefined
+    const linkedUrl = proxy ? `http://127.0.0.1:${proxy.port}` : origin
+    const linkedToken = cloud.store.mintDeviceToken(account, 'first pull')
+    const b = spawnDevice(root, 'sibling', linkedUrl, linkedToken)
+    const digest = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const prior = Buffer.from('confirmed first image')
+    const replacement = Buffer.from('new relay first image')
+    const supporting = Buffer.from('second required image')
+    const local = Buffer.from('independent local image')
+    const native = imagePageBytes()
+    const revision = digest(native)
+    const pageKey = `${DOC}/${PAGE}`
+    const assetKey = `${pageKey}/${first}.png`
+    const statePath = join(b.dir, '..', 'cloud-state.json')
+    const syncState = () => existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {}
+    const scopedDirectory = digest(Buffer.from(digest(Buffer.from(`${linkedUrl}|${linkedToken}`))))
+    const firstIntent = join(b.dir, '..', 'initial-asset-installs-v1', scopedDirectory, `${digest(Buffer.from(assetKey))}.json`)
+    try {
+        const name = 'Partially installed images'
+        cloud.store.putDocuments(account, JSON.stringify({ documents: [{
+            id: DOC, parent: '', name, type: 'notebook', pages: [{ id: PAGE }],
+        }] }))
+        cloud.store.putPage(account, DOC, PAGE, '', native, 'first-source')
+        cloud.store.putAsset(account, DOC, PAGE, `${first}.png`, prior)
+        cloud.store.putAsset(account, DOC, PAGE, `${second}.png`, supporting)
+        const getAsset = cloud.store.getAsset.bind(cloud.store)
+        // The catalogue has both digests. Fail only the second binary GET,
+        // or hold that request across SIGKILL before any ordinary state save.
+        if (!crash) cloud.store.getAsset = (...args) => blockSecond && args[3] === `${second}.png` ? null : getAsset(...args)
+        b.start()
+        if (crash) {
+            await until(() => secondRequested && existsSync(b.asset(first)))
+            expect(syncState().asset_digests?.[assetKey]).toBeUndefined()
+            expect(JSON.parse(readFileSync(firstIntent, 'utf8'))).toMatchObject({ key: assetKey, before: null, after: digest(prior) })
+        } else {
+            await until(() => b.log.includes('leaving cursor to retry') && syncState().asset_digests?.[assetKey] === digest(prior))
+        }
+        expect(readFileSync(b.asset(first))).toEqual(prior)
+        expect(existsSync(b.asset(second))).toBe(false)
+        expect(existsSync(b.native)).toBe(false)
+        expect(syncState().revisions?.[pageKey]).toBeUndefined()
+        await b.stop(crash ? 9 : undefined)
+        releaseSecond.resolve()
+
+        if (relink) {
+            const config = join(b.dir, '..', 'cloud.json')
+            const otherToken = cloud.store.mintDeviceToken('separate-first-asset-pairing', 'different pairing')
+            writeFileSync(config, JSON.stringify({ url: linkedUrl, token: otherToken }))
+            b.start()
+            await until(() => syncState().cloud_identity === digest(Buffer.from(`${linkedUrl}|${otherToken}`)))
+            await b.stop()
+            expect(existsSync(firstIntent)).toBe(true)
+            writeFileSync(config, JSON.stringify({ url: linkedUrl, token: linkedToken }))
+        }
+
+        if (dirty) writeFileSync(b.asset(first), local)
+        const source = cloud.store.mintDeviceToken(account, 'relay replacement')
+        const update = await fetch(`${page}/assets/${first}.png/replace`, {
+            method: 'PUT', headers: { 'x-device-token': source, 'if-match': `"${digest(prior)}"`, connection: 'close' },
+            body: replacement as BodyInit,
+        })
+        expect(update.status).toBe(200)
+        await update.text()
+        blockSecond = false
+        b.start()
+        if (dirty) {
+            await until(() => b.log.includes('leaving cursor to retry') &&
+                syncState().asset_digests?.[`${pageKey}/${second}.png`] === digest(supporting))
+            expect(readFileSync(b.asset(first))).toEqual(local)
+            expect(syncState().asset_digests?.[assetKey]).toBe(crash ? undefined : digest(prior))
+            expect(existsSync(b.native)).toBe(false)
+            expect(syncState().revisions?.[pageKey]).toBeUndefined()
+        } else {
+            await until(() => existsSync(b.asset(second)))
+            expect(readFileSync(b.asset(first))).toEqual(replacement)
+            await until(() => existsSync(b.native) && syncState().revisions?.[pageKey] === revision)
+            expect(readFileSync(b.native)).toEqual(Buffer.from(native))
+            await until(() => !existsSync(firstIntent))
+            expect(syncState().asset_digests?.[assetKey]).toBe(digest(replacement))
+        }
+        expect(readFileSync(b.asset(second))).toEqual(supporting)
+        expect(Buffer.from(getAsset(account, DOC, PAGE, `${first}.png`)!)).toEqual(replacement)
+    } finally {
+        releaseSecond.resolve()
+        await b.stop()
+        proxy?.stop(true)
+        cloud.stop()
+        cloud.store.db.close()
+        rmSync(root, { force: true, recursive: true })
+    }
+}, 30_000)
+
+test('the initial image manifest leaves historical opaque .rm files importable', async () => {
+    const cloud = startCloud({ port: 0, db: ':memory:' })
+    const account = 'opaque-native-page'
+    const token = cloud.store.mintDeviceToken(account, 'first pull')
+    const bytes = new TextEncoder().encode('reMarkable .lines file, version=5          ')
+    const revision = new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    try {
+        expect(cloud.store.putPage(account, DOC, PAGE, '', bytes, 'legacy')).toEqual({ revision })
+        const url = `http://localhost:${cloud.port}/api/documents/${DOC}/pages/${PAGE}/assets?for-rm-revision=${revision}`
+        const response = await fetch(url, { headers: { 'x-device-token': token, connection: 'close' } })
+        expect(response.status).toBe(200)
+        expect(response.headers.get('x-weft-initial-assets')).toBe('1')
+        expect(await response.json()).toEqual({
+            revision, nativeSha256: revision, status: 'unsupported', files: [], digests: {},
+        })
+    } finally {
+        cloud.stop()
+        cloud.store.db.close()
+    }
+})
+
+test('a live image without a registry entry waits for native file repair', async () => {
+    const cloud = startCloud({ port: 0, db: ':memory:' })
+    const account = 'unresolved-native-image'
+    const headers = { 'x-device-token': cloud.store.mintDeviceToken(account, 'first pull'), connection: 'close' }
+    const native = RmDocument.empty(AUTHOR)
+    const uuid = ASSETS[0]!
+    const filename = `${uuid}.png`
+    const stamp = crdtId(1, 11)
+    native.appendImage({
+        kind: 'image', uuid: lww(stamp, uuidToBytesLE(uuid)), timestamp: crdtId(0, 0),
+        vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
+    }, { authorUuid: AUTHOR })
+    const img = readFileSync(join(ROOT, 'fixtures/test-photo.png'))
+    const digest = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const page = `http://localhost:${cloud.port}/api/documents/${DOC}/pages/${PAGE}`
+    const manifest = (revision: string) => fetch(`${page}/assets?for-rm-revision=${revision}`, { headers })
+    try {
+        const incomplete = native.serialize()
+        const first = digest(incomplete)
+        cloud.store.putPage(account, DOC, PAGE, '', incomplete, 'tablet')
+        const upload = await fetch(`${page}/assets/${filename}/replace`, {
+            method: 'PUT', headers: { ...headers, 'if-none-match': '*' }, body: img as BodyInit,
+        })
+        expect(upload.status).toBe(200)
+        await upload.text()
+        expect(await (await manifest(first)).json()).toEqual({
+            revision: first, nativeSha256: first, status: 'verified', assets: [], missingAssets: ['<unresolved image>'],
+        })
+
+        native.blocks.push({
+            type: 'sceneImageInfo', version: { min: 1, current: 1 }, extraData: new Uint8Array(),
+            images: [{ uuid, filename: lww(stamp, filename), flags: lww(stamp, new Uint8Array([17, 0])) }],
+        })
+        const repair = native.serialize()
+        const fixed = digest(repair)
+        cloud.store.putPage(account, DOC, PAGE, first, repair, 'tablet')
+        const stale = await manifest(first)
+        expect(stale.status).toBe(412)
+        await stale.text()
+        expect(await (await manifest(fixed)).json()).toEqual({
+            revision: fixed, nativeSha256: fixed, status: 'verified', assets: [{ name: filename, sha256: digest(img) }],
+            missingAssets: [],
+        })
+    } finally {
+        cloud.stop()
+        cloud.store.db.close()
+    }
+})
 
 test('asset creation and replacement are conditional and an unknown reply can safely retry', async () => {
     process.env.CLOUD_DEV_USER = '1'
