@@ -108,6 +108,7 @@ test('a browser retires an accepted native snapshot after the relay pauses new g
         source.getSnapshot = (doc, page, since, observe) => read(doc, page, since, (_authority, scope, guarded) => {
             observe?.(epoch, scope, guarded)
         })
+        storage.setStrict = async () => { throw new Error('New exact save storage is unavailable') }
         editor = await open()
         await editor.reconcile()
         const mismatchedAttempts = resumed.length

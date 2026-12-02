@@ -55,6 +55,9 @@ export class MemoryStorage implements KeyValueStorage {
     async set(key: string, value: Uint8Array): Promise<void> {
         this.map.set(key, value.slice())
     }
+    setStrict(key: string, value: Uint8Array): Promise<void> {
+        return this.set(key, value)
+    }
     async getPair(first: string, second: string): Promise<StoragePair> {
         return [this.map.get(first)?.slice() ?? null, this.map.get(second)?.slice() ?? null]
     }

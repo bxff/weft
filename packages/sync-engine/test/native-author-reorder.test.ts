@@ -127,6 +127,45 @@ test('a true missing target is never replaced with the current occupant of its n
     }
 })
 
+test('a failed strict write leaves the draft queued without sending a save request', async () => {
+    class FailingStorage extends MemoryStorage {
+        strictAttempts = 0
+        fail = true
+
+        override async setStrict(key: string, value: Uint8Array): Promise<void> {
+            this.strictAttempts++
+            if (this.fail) throw new Error('Strict write aborted')
+            await super.setStrict(key, value)
+        }
+    }
+    const daemon = new GuardedDaemon(), storage = new FailingStorage()
+    await seed(daemon, native(A, 'A'))
+    let session = await open(daemon, storage)
+    try {
+        await session.reconcile()
+        await session.apply([{ type: 'edit-root-text', inserts: [{ afterKey: firstKey(session.document), text: 'B' }] }], undefined, 60_000)
+        const pendingKey = `page/d/p/pending/${C}`
+        const raw = await storage.get(pendingKey)
+        expect(raw).not.toBeNull()
+        await session.reconcile()
+        expect(storage.strictAttempts).toBeGreaterThan(0)
+        expect(await storage.get(pendingKey)).toEqual(raw)
+        expect(session.pendingCount).toBe(1)
+        expect(daemon.requests).toHaveLength(0)
+        expect(await relayText(daemon)).toBe('A')
+
+        await session.disposeAndDrainLocalWrites()
+        storage.fail = false
+        session = await open(daemon, storage)
+        await session.reconcile()
+        expect(daemon.requests).toHaveLength(1)
+        expect(await relayText(daemon)).toBe('AB')
+        expect(session.pendingCount).toBe(0)
+    } finally {
+        session.dispose()
+    }
+})
+
 test('an edit dependent on a pending character survives lost reply and reopens after exact replay', async () => {
     const daemon = new GuardedDaemon(), storage = new MemoryStorage()
     await seed(daemon, native(A, 'A'))
