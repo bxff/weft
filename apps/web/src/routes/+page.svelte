@@ -81,7 +81,7 @@
 
                 <div class="pricing-stack">
                     <article class="plan free">
-                        <div>
+                        <div class="plan-heading">
                             <h3>Weft</h3>
                             <p class="price">Free</p>
                             <p class="price-note">No card required</p>
@@ -92,7 +92,7 @@
                         </div>
                     </article>
                     <article class="plan plus">
-                        <div>
+                        <div class="plan-heading">
                             <h3>Weft+</h3>
                             <p class="price">$3.99<span> / month</span></p>
                             <p class="price-note">or $39.99/year, billed upfront</p>
@@ -102,7 +102,7 @@
                         </div>
                     </article>
                     <article class="plan enterprise">
-                        <div>
+                        <div class="plan-heading">
                             <h3>Enterprise</h3>
                             <p class="price">Custom</p>
                         </div>
@@ -127,53 +127,53 @@
 
 <style>
     .pricing-stack {
+        --overlap: .875rem;
+        --drop: .5rem;
         position: relative;
         isolation: isolate;
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        overflow: hidden;
-        padding: clamp(.875rem, 2.5vw, 2.25rem);
-        border: 1px solid #243246;
-        border-radius: 12px;
-        background: linear-gradient(142deg, #010309, #0d1420 48%, #3c516d);
+        display: flex;
+        margin-block: 1.5rem 0;
+        padding-bottom: calc(2 * var(--drop));
     }
-    .pricing-stack::before {
+    .plan {
+        --inset: clamp(1.25rem, 2.6vw, 2rem);
+        position: relative;
+        isolation: isolate;
+        display: flex;
+        flex: 0 0 calc((100% + 2 * var(--overlap)) / 3);
+        flex-direction: column;
+        overflow: hidden;
+        min-width: 0;
+        border: 1px solid #343a43;
+        border-radius: 14px;
+        background: linear-gradient(146deg, #263144, #1b212c 62%);
+        color: #c1c7d0;
+        box-shadow: 6px 2px 15px #0005;
+    }
+    .plan + .plan {
+        margin-inline-start: calc(-1 * var(--overlap));
+    }
+    .free { z-index: 2; }
+    .plus { z-index: 1; top: var(--drop); }
+    .enterprise { top: calc(2 * var(--drop)); }
+    .plan::before {
         position: absolute;
         z-index: -1;
         inset: 0;
         background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.56' numOctaves='2' seed='17' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath d='M0 0h180v180H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
-        mix-blend-mode: overlay;
-        opacity: .17;
+        mix-blend-mode: soft-light;
+        opacity: .18;
         pointer-events: none;
         content: '';
     }
-    .plan {
-        position: relative;
-        display: flex;
-        flex-direction: column;
-        gap: 1.125rem;
-        padding: clamp(1.125rem, 2.6vw, 2rem);
-        border: 1px solid #46546a;
-        border-radius: 13px;
-        background: #121b28;
-        color: #b8c3d3;
-        box-shadow: inset 0 0 0 3px #829bb117, 4px 8px 18px #01030952;
+    .plan-heading {
+        min-block-size: calc(var(--inset) + 7.4rem);
+        padding: var(--inset) var(--inset) 1.2rem calc(var(--inset) + var(--overlap));
     }
-    .plan + .plan {
-        margin-left: -.75rem;
-        padding-left: calc(clamp(1.125rem, 2.6vw, 2rem) + .75rem);
-    }
-    .free { z-index: 2; }
-    .plus {
-        z-index: 1;
-        margin-top: .75rem;
-        border-color: #657e9c;
-        background: #19263a;
-    }
-    .enterprise { margin-top: 1.5rem; background: #152031; }
-    .plan h3 { color: #e1e9f4; }
-    .price { margin-top: .45rem; font-size: 1.9rem; line-height: 1.2; color: var(--gray-f); }
-    .price span, .price-note { font-size: .875rem; color: #aebcd0; }
+    .plan h3 { color: #e5ebf4; font-weight: 600; }
+    .price { margin-top: .4rem; font-size: 2rem; line-height: 1.15; color: var(--gray-f); }
+    .price span, .price-note { font-size: .875rem; color: #b9c2d0; }
+    .price span { margin-left: .25rem; }
     .price-note { margin-top: .4rem; }
     .plan-description {
         display: flex;
@@ -181,20 +181,29 @@
         flex-direction: column;
         align-items: flex-start;
         gap: 1rem;
+        margin-inline-start: var(--overlap);
+        padding: 1rem var(--inset) var(--inset);
+        border: 1px solid #ffffff0d;
+        border-right: 0;
+        border-bottom: 0;
+        border-radius: 10px 0 0;
+        background: #171b22;
     }
     .plan a {
         margin-top: auto;
         color: #93bdff;
     }
     @media (max-width: 790px) {
-        .pricing-stack { grid-template-columns: minmax(0, 1fr); }
-        .plan + .plan {
-            margin-top: -.35rem;
-            margin-left: 0;
-            padding-left: clamp(1.125rem, 2.6vw, 2rem);
+        .pricing-stack {
+            display: grid;
+            grid-auto-rows: 1fr;
+            padding: 0 .625rem 0 0;
         }
-        .free { margin-right: .75rem; }
-        .plan.plus { margin-inline: .375rem; }
-        .plan.enterprise { margin-left: .75rem; }
+        .plan { --inset: 1.125rem; top: auto; }
+        .plan + .plan {
+            margin-inline-start: 0;
+        }
+        .plus { top: -.25rem; left: .3125rem; }
+        .enterprise { top: -.5rem; left: .625rem; }
     }
 </style>
