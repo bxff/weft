@@ -15,6 +15,7 @@ import {
   NativeBranchConflict,
   saveReceiptBytes,
   SnapshotUnavailable,
+  type NativeBranchProof,
   type SnapshotPublication,
   type StorageClass,
   type StoredFailureReport,
@@ -854,9 +855,10 @@ export function startCloud(
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay|native-branch)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay|native-branch|native-branch-v2)$/.exec(path);
+      const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
-      if (pageMatch?.[3] === "native-branch" && !experimentalNativeBranch) {
+      if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
         return json({ error: "native-branch-disabled" }, 403);
       }
 
@@ -2499,10 +2501,15 @@ export function startCloud(
       if (pageMatch?.[3]) {
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
-        const uploadBranch = kind === "native-branch";
+        const uploadBranch = kind === "native-branch" || scopedNative;
         if (kind === "rm" || uploadBranch) {
-          if (req.method === "GET" && !uploadBranch) {
-            if (req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
+          if (req.method === "GET" && (!uploadBranch || scopedNative)) {
+            if (scopedNative) {
+              if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
+              const excluded = excludedUpload(user, doc);
+              if (excluded) return excluded;
+            }
+            if (!scopedNative && req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
               const recovery = store.readRecoveryPage(user, doc, page,
                 req.headers.get("x-weft-native-sha256"), req.headers.get("if-none-match"));
               if (!recovery) return json({ error: "page not found" }, 404);
@@ -2532,12 +2539,16 @@ export function startCloud(
             }
             // op-mode page (#45): materialize .rm from the op log for
             // the codec-dumb daemon; legacy pages serve the blob.
+            const observation = scopedNative ? {
+              "x-weft-snapshot-authority": snapshotAuthority, "cache-control": "private, no-store",
+            } : {};
             if (store.isOpModePage(user, doc, page)) {
               const recon = store.reconstructDevicePage(user, doc, page);
               return new Response(recon.bytes as unknown as BodyInit, {
                 headers: {
                   "content-type": "application/octet-stream",
                   "x-rm-revision": recon.revision,
+                  ...observation,
                   ...CORS,
                 },
               });
@@ -2549,6 +2560,7 @@ export function startCloud(
               headers: {
                 "content-type": "application/octet-stream",
                 "x-rm-revision": stored.revision,
+                ...observation,
                 ...CORS,
               },
             });
@@ -2557,7 +2569,7 @@ export function startCloud(
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
             const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
-            let proof: { head: string; baseSha256: string; deviceDigest: string } | undefined;
+            let proof: NativeBranchProof | undefined;
             if (uploadBranch) {
               if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
               const head = /^"(ops:\d+\+\d+)"$/.exec(req.headers.get("if-match") ?? "")?.[1];
@@ -2567,6 +2579,11 @@ export function startCloud(
                 return json({ error: "Invalid native branch proof" }, 400);
               }
               proof = { head, baseSha256, deviceDigest: new Bun.CryptoHasher("sha256").update(branchToken).digest("hex") };
+              if (scopedNative) {
+                const expected = req.headers.get("x-weft-snapshot-authority");
+                if (!isAuthority(expected)) return json({ error: "Invalid native branch authority" }, 400);
+                proof.authority = { expected, current: snapshotAuthority };
+              }
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
@@ -2633,7 +2650,9 @@ export function startCloud(
               // lack (server-side union of concurrent web edits) — the
               // daemon pulls right back so the tablet converges now.
               if ("branchSha256" in result) {
-                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256 });
+                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256,
+                  ...(proof?.authority ? { authority: proof.authority.expected } : {}),
+                });
               }
               return json({ revision: result.revision, merged: result.merged });
             }
@@ -2709,6 +2728,7 @@ export function startCloud(
         return json({ error: "unresolved-checkpoint-fold" }, 422);
       }
       if (err instanceof NativeBranchConflict) {
+        if (err.reason === "native-authority-changed") return json({ error: err.reason }, 409);
         return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);
       }
       const textRefusal = rootTextRefusalReason(err);
