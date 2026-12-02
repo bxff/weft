@@ -291,7 +291,7 @@ export class OfflineSession {
     private blockedOrdinarySuffix: BrowserPublication | undefined
     private ordinarySnapshotBasis: OrdinarySnapshotBasis | undefined
     private ordinarySnapshotOffered = false
-    private ordinaryReadAuthority: string | undefined
+    private ordinaryReadAuthority: { authority: string; scope: string | undefined } | undefined
     private checkpointRelayAuthority: string | null = null
     private admittingRelayAuthority: string | null = null
     private pendingRelayAuthority: string | null | undefined
@@ -2164,7 +2164,7 @@ export class OfflineSession {
         if (!complete && !recovery && ops.some(op => op.type === 'edit-root-text')) {
             const scope = this.opts.ordinarySnapshotScope?.() ?? undefined
             if (this.opts.ordinarySnapshotScope && !scope) throw this.heldForRelayAuthority()
-            const basisAuthority = this.ordinaryReadAuthority
+            const basisAuthority = this.ordinaryReadAuthority?.authority
             const bytes = encodeSnapshot(doc.serialize(), overlay)
             const draft = { id: newPublicationId(), count: ops.length, payload: encodePublicationBytes(bytes), baseRevision, scope }
             const maySend = () => active() && this.canReadOrdinarySnapshot(draft)
@@ -2513,8 +2513,8 @@ export class OfflineSession {
         verifyAuthority()
 
         const inkAuthority = snapshotAuthority === tailAuthority ? snapshotAuthority : undefined
-        this.ordinaryReadAuthority = isImagePublicationAuthority(inkAuthority) && snapshotScope === tailScope
-            ? inkAuthority : undefined
+        const ordinaryReadAuthority = isImagePublicationAuthority(inkAuthority) && snapshotScope === tailScope
+            ? { authority: inkAuthority, scope: snapshotScope } : undefined
         // Earlier photo relays can prove an empty numeric range separately.
         // Their unstamped operations must never become part of a photo.
         const checkpointAlone = skipTail || (legacyPhotoTail && records.length === 0)
@@ -2543,6 +2543,12 @@ export class OfflineSession {
                 op?.op === 'upsert-object' || op?.op === 'delete-object')
         const freshOrdinarySnapshot = stampedOrdinaryTail && checkpoint?.kind === 'snapshot' && !!snap &&
             checkpoint.seq === snap.seq && checkpoint.opSeq === snap.opSeq
+        // A verified checkpoint can qualify an exact save without replacing
+        // local ink repairs made from this same account and relay authority.
+        // A receipt fold still needs the actual accepted overlay.
+        const canonicalOrdinaryOverlay = freshOrdinarySnapshot && (receiptFold !== undefined ||
+            this.ordinaryReadAuthority?.scope !== ordinaryScope ||
+            this.ordinaryReadAuthority?.authority !== snapshotAuthority)
         const freshOrdinaryEmpty = stampedOrdinaryTail && checkpoint?.kind === 'empty' && !snap && replayedFromStart
         const renewedOrdinaryBasis = stampedOrdinaryTail && !snap && !reset && !!previousOrdinary &&
             previousOrdinary.authority === snapshotAuthority && previousOrdinary.snapshotSeq === checkpoint?.seq &&
@@ -2582,10 +2588,15 @@ export class OfflineSession {
             candidateSnapshot === this.lastSnapshotSeq && candidateCursor === this.opCursor
         const replacement = snap ? decodeSnapshot(snap.bytes) : null
         let replace = !!snap
-        if (verifyLegacySnapshot && !reset && !freshExactSnapshot && !freshOrdinarySnapshot &&
+        const checkSnapshotEcho = freshOrdinarySnapshot ? !canonicalOrdinaryOverlay : verifyLegacySnapshot
+        if (checkSnapshotEcho && !reset && !freshExactSnapshot &&
             snap && replacement && snap.seq === this.lastSnapshotSeq && !snap.revert) {
             const local = this.baseDoc.serialize()
-            const observedOverlay = mergeOverlayDocuments(this.overlay, replacement.overlay)
+            // A full read can verify an already accepted local checkpoint
+            // without rounding the visible pose again. For an exact basis
+            // compare the remote overlay itself, before any local merge.
+            const observedOverlay = freshOrdinarySnapshot
+                ? replacement.overlay : mergeOverlayDocuments(this.overlay, replacement.overlay)
             replace = replacement.rm.length !== local.length || replacement.rm.some((byte, index) => byte !== local[index]) ||
                 JSON.stringify(observedOverlay.shapes) !== JSON.stringify(this.overlay.shapes) ||
                 JSON.stringify(observedOverlay.tombstones ?? {}) !== JSON.stringify(this.overlay.tombstones ?? {})
@@ -2664,7 +2675,7 @@ export class OfflineSession {
                     nativeBytes = rm
                     // The explicit revert can rewind versions. Ordinary checkpoints merge
                     // with the existing overlay to retain already-known newer records.
-                    this.overlay = snap.revert || reset || freshExactSnapshot || freshOrdinarySnapshot
+                    this.overlay = snap.revert || reset || freshExactSnapshot || canonicalOrdinaryOverlay
                         ? overlay : mergeOverlayDocuments(this.overlay, overlay)
                     this.overlayVersion++
                 }
@@ -2713,6 +2724,7 @@ export class OfflineSession {
             }
             throw error
         }
+        this.ordinaryReadAuthority = ordinaryReadAuthority
         if (snap || this.lastSnapshotSeq === 0) this.observedSnapshotSeq = this.lastSnapshotSeq
         this.inkEraseEvidence = scope && inkAuthority && this.recentInkErases.size && this.confirmedEraseCheckpoint(inkAuthority)
             ? { scope, authority: inkAuthority, snapshotSeq: this.lastSnapshotSeq, opCursor: this.opCursor, keys: [...this.recentInkErases] }
