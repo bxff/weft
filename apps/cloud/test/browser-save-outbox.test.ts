@@ -1,6 +1,10 @@
 import { expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { crdtId, linearizeRootText, Pen, PenColor, RmDocument } from '@weft/rm-format'
 import { diffToOps, encodeOp, encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession, type ImageIntent, type LocalOp, type StorageEntry } from '@weft/sync-engine'
+import { SNAPSHOT_BATCH_CONTENT_TYPE } from '../../../packages/sync-engine/src/snapshot'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { startCloud } from '../src/server'
 
@@ -15,6 +19,158 @@ function visible(session: OfflineSession) {
     const root = session.document.tree().rootText
     return root ? linearizeRootText(root).flatMap(paragraph => paragraph.spans.map(span => span.text)).join('') : ''
 }
+
+test('a browser retires an accepted native snapshot after the relay pauses new guarded saves', async () => {
+    const oldDevAuth = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const dir = mkdtempSync(join(tmpdir(), 'weft-paused-snapshot-'))
+    const db = join(dir, 'relay.sqlite')
+    const epoch = crypto.randomUUID()
+    let relay = startCloud({ port: 0, db, guardedSaveEpoch: epoch })
+    const port = relay.port
+    const baseUrl = `http://127.0.0.1:${port}`
+    const pageUrl = `${baseUrl}/api/documents/${DOC}/pages/${PAGE}`
+    const pendingKey = `page/${DOC}/${PAGE}/pending/${AUTHOR}`
+    const storage = new MemoryStorage()
+    const transport = () => {
+        const source = new HttpTransport({ baseUrl, getAuthToken: () => `dev:${USER}` })
+        source.subscribe = () => () => {}
+        return source
+    }
+    let source = transport()
+    let editor: OfflineSession | undefined
+    const open = () => OfflineSession.open(storage, source, DOC, PAGE, {
+        authorUuid: AUTHOR, clientId: AUTHOR, guardedSaves: true, onPatch() {}, retryIntervalMs: 100_000,
+    })
+    const authorization = `Bearer dev:${USER}`
+    try {
+        relay.store.putSnapshot(USER, DOC, PAGE, encodeSnapshot(RmDocument.empty(AUTHOR).serialize(), { shapes: [] }))
+        const send = source.publishBrowserSave.bind(source)
+        const attempts: Parameters<HttpTransport['publishBrowserSave']>[2][] = []
+        source.publishBrowserSave = async (...args) => {
+            const receipt = await send(...args)
+            attempts.push(args[2])
+            expect(receipt.kind).toBe('snapshot')
+            throw new Error('Accepted snapshot reply lost')
+        }
+        editor = await open()
+        await editor.reconcile()
+        await editor.apply([{ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text }] }])
+        await editor.reconcile()
+        const first = attempts[0]!
+        expect(first).toBeDefined()
+        expect(await storage.get(pendingKey)).not.toBeNull()
+        const revision = relay.store.reconstructDevicePage(USER, DOC, PAGE)
+        const changes = relay.store.changesSince(USER, 0)
+
+        editor.dispose()
+        editor = undefined
+        source.close()
+        relay.stop()
+        relay = startCloud({ port, db, guardedSaveEpoch: '' })
+        source = transport()
+        const health = await fetch(baseUrl + '/api/health')
+        expect(await health.json()).not.toHaveProperty('guardedSaveEpoch')
+        const snapshot = await fetch(pageUrl + '/snapshot', { headers: { authorization } })
+        expect(snapshot.headers.get('x-weft-guarded-save')).toBeNull()
+        const pausedAuthority = snapshot.headers.get('x-weft-snapshot-authority')!
+        expect(pausedAuthority).not.toBe(epoch)
+        await snapshot.arrayBuffer()
+
+        expect(await source.publishBrowserSave(DOC, PAGE, first)).toMatchObject({
+            kind: 'snapshot', authority: pausedAuthority,
+        })
+        const frozen = Buffer.from(first.payload, 'base64')
+        const changed = Buffer.concat([frozen, Buffer.from(' ')])
+        const rawRequest = (headers: Record<string, string>, body = frozen) => fetch(pageUrl + '/snapshot-batch', {
+            method: 'POST',
+            headers: {
+                authorization, 'content-type': SNAPSHOT_BATCH_CONTENT_TYPE, 'x-weft-save-epoch': epoch,
+                'x-snapshot-base-seq': String(first.baseSeq), 'x-snapshot-publication-id': first.id, ...headers,
+            },
+            body,
+        })
+        expect((await rawRequest({}, changed)).status).toBe(404)
+        expect((await rawRequest({ authorization: 'Bearer dev:unrelated' })).status).toBe(404)
+        expect((await rawRequest({ authorization: '' })).status).toBe(401)
+        expect((await rawRequest({
+            'x-weft-save-epoch': pausedAuthority, 'x-snapshot-publication-id': crypto.randomUUID(),
+            'x-snapshot-base-seq': String(relay.store.latestSnapshotSeq(USER, DOC, PAGE)),
+        })).status).toBe(404)
+
+        const reopen = source.publishBrowserSave.bind(source)
+        const resumed: typeof attempts = []
+        source.publishBrowserSave = (...args) => {
+            resumed.push(args[2])
+            return reopen(...args)
+        }
+        const read = source.getSnapshot.bind(source)
+        source.getSnapshot = (doc, page, since, observe) => read(doc, page, since, (_authority, scope, guarded) => {
+            observe?.(epoch, scope, guarded)
+        })
+        editor = await open()
+        await editor.reconcile()
+        const mismatchedAttempts = resumed.length
+        expect(mismatchedAttempts).toBeGreaterThan(0)
+        expect(resumed).toEqual(Array(mismatchedAttempts).fill(first))
+        expect(await storage.get(pendingKey)).not.toBeNull()
+        expect(editor.pendingCount).toBe(1)
+        source.getSnapshot = read
+        await editor.reconcile()
+        expect(resumed).toEqual(Array(mismatchedAttempts + 1).fill(first))
+        expect(await storage.get(pendingKey)).toBeNull()
+        expect(editor.pendingCount).toBe(0)
+        expect(visible(editor)).toBe(text)
+        expect(relay.store.reconstructDevicePage(USER, DOC, PAGE)).toEqual(revision)
+        expect(relay.store.changesSince(USER, 0)).toEqual(changes)
+
+        const legacy = RmDocument.parse(revision.bytes)
+        legacy.createLayer('Legacy writer while paused', { authorUuid: AUTHOR })
+        expect(await source.putSnapshot(DOC, PAGE, encodeSnapshot(legacy.serialize(), { shapes: [] })))
+            .toMatchObject({ seq: expect.any(Number) })
+        const later = relay.store.reconstructDevicePage(USER, DOC, PAGE)
+        const ordinaryLayer = expect.objectContaining({
+            type: 'treeNode', label: expect.objectContaining({ value: 'Legacy writer while paused' }),
+        })
+        expect(RmDocument.parse(later.bytes).blocks).toContainEqual(ordinaryLayer)
+        await editor.reconcile()
+        expect(editor.document.blocks).toContainEqual(ordinaryLayer)
+        expect(editor.pendingCount).toBe(0)
+
+        const startedTail = Promise.withResolvers<void>()
+        const resumeTail = Promise.withResolvers<void>()
+        const readTail = source.opsSince.bind(source)
+        source.opsSince = async (...args) => {
+            startedTail.resolve()
+            await resumeTail.promise
+            return readTail(...args)
+        }
+        const refreshing = editor.reconcile()
+        try {
+            await startedTail.promise
+            // A clean read can start before a new local edit reaches the queue.
+            await editor.apply([{ type: 'create-layer', label: 'Held while paused' }])
+        } finally {
+            resumeTail.resolve()
+            source.opsSince = readTail
+        }
+        await refreshing
+        await editor.reconcile()
+        expect(resumed).toHaveLength(mismatchedAttempts + 1)
+        expect(editor.pendingCount).toBe(1)
+        const held = await storage.get(pendingKey)
+        expect(held).not.toBeNull()
+        expect(JSON.parse(new TextDecoder().decode(held!))).not.toHaveProperty('publication')
+        expect(relay.store.reconstructDevicePage(USER, DOC, PAGE)).toEqual(later)
+    } finally {
+        editor?.dispose()
+        source.close()
+        relay.stop()
+        rmSync(dir, { recursive: true, force: true })
+        if (oldDevAuth === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = oldDevAuth
+    }
+})
 
 test.each(['lost general receipt', 'general edit staged while a photo upload was waiting'] as const)(
     'general and photo publications retain independent receipts (%s)', async fault => {
