@@ -179,6 +179,11 @@ function opMarker(opSeq: number, snapSeq: number): string {
   return `ops:${opSeq}+${snapSeq}`;
 }
 
+/** Stable ordering across equivalent restored schemas with different column order. */
+function retainedFields(row: Record<string, unknown>, except?: string) {
+  return Object.keys(row).filter(key => key !== except).sort().map(key => [key, row[key]]);
+}
+
 function parseTextLineage(encoded: string | null | undefined): RootTextLineage | undefined {
   if (!encoded) return;
   try {
@@ -829,6 +834,122 @@ export class CloudStore {
       .query("SELECT bytes FROM user_usage WHERE user_id=? AND class=?")
       .get(user, cls) as { bytes: number } | null;
     return row?.bytes ?? 0;
+  }
+
+  /** Read-only cohort accounting using the same logical byte rules as admission. */
+  documentUsage(user: string): Map<string, Record<StorageClass, number> & { payload: number }> {
+    const usage = new Map<string, Record<StorageClass, number> & { payload: number }>();
+    for (const [table, column, storageClass] of USAGE_TABLES) {
+      if (table === "templates") continue; // account-wide, never charged to an individual document
+      const size = this.usageSize(table, column);
+      const payload = table === "page_ops" ? `length(${this.opColumn})`
+        : column === "size" ? size : column ? `length(CAST(${column} AS BLOB))` : "0";
+      for (const row of this.db.query<{ doc: string; bytes: number; payload: number }, [string]>(
+        `SELECT doc, SUM(${size}) AS bytes, SUM(${payload}) AS payload FROM ${table} WHERE user_id=? GROUP BY doc`,
+      ).iterate(user)) {
+        const total = usage.get(row.doc) ?? { created: 0, sources: 0, payload: 0 };
+        total[storageClass] += row.bytes;
+        total.payload += row.payload;
+        usage.set(row.doc, total);
+      }
+    }
+    return usage;
+  }
+
+  documentStoredPages(user: string): Map<string, Set<string>> {
+    const ranges = USAGE_TABLES.flatMap(([table]) => table === "templates" || table === "files"
+      ? [] : [`SELECT doc, page FROM ${table} WHERE user_id=?1`]);
+    const result = new Map<string, Set<string>>();
+    for (const { doc, page } of this.db.query<{ doc: string; page: string }, [string]>(
+      ranges.join(" UNION "),
+    ).iterate(user)) {
+      const pages = result.get(doc) ?? new Set<string>();
+      pages.add(page);
+      result.set(doc, pages);
+    }
+    return result;
+  }
+
+  /** Hash payloads one at a time. The tablet can confirm image bytes while
+   * only another relay copy can confirm the write state for that filename. */
+  *retainedAssets(user: string, doc: string, page: string) {
+    type Asset = Record<string, unknown> & { file: string; bytes: Uint8Array; etag: string | null };
+    for (const row of this.db.query<Asset, [string, string, string]>(
+      "SELECT * FROM assets WHERE user_id=? AND doc=? AND page=? ORDER BY file",
+    ).iterate(user, doc, page)) {
+      const sha256 = sha256hex(row.bytes);
+      if (row.etag !== null && row.etag !== sha256) throw new Error("Page asset integrity mismatch");
+      yield { name: row.file, sha256, metadata: retainedFields(row, "bytes") };
+    }
+  }
+
+  /** Exact editable history of a captured document. Absolute blob names do
+   * not belong to the fingerprint because a restore can relocate them. */
+  documentHistoryDigest(user: string, doc: string): string {
+    const hash = new Bun.CryptoHasher("sha256");
+    const include = (value: unknown) => hash.update(JSON.stringify(value) + "\n");
+    for (const row of this.db.query<StoredOp & { page: string; seq: number; author: string | null; ts: number }, [string, string]>(
+      `SELECT page, seq, author, ts, ${storedOpSelect(this.opColumn)}
+       FROM page_ops WHERE user_id=? AND doc=? ORDER BY seq`,
+    ).iterate(user, doc)) {
+      include(["op", row.page, row.seq, row.author, row.ts, sha256hex(readStoredOp(row))]);
+    }
+    type Checkpoint = Record<string, unknown> & { page: string; seq: number; unmatched_ink_erases: string | null };
+    for (const row of this.db.query<Checkpoint, [string, string]>(
+      "SELECT * FROM page_snapshots WHERE user_id=? AND doc=? ORDER BY seq",
+    ).iterate(user, doc)) {
+      const bytes = this.getSnapshotBytes(user, doc, row.page, row.seq, true);
+      if (!bytes) throw new CheckpointUnavailableError();
+      storedUnmatchedErases(row.unmatched_ink_erases);
+      // Future checkpoint fields can change replay without changing the blob.
+      // Only the on-disk location is specific to this copy.
+      include(["snapshot", retainedFields(row, "path"), sha256hex(bytes)]);
+    }
+    // These rows govern which historical heads may be published, retried or
+    // pulled, and whether a tablet may retire pages during reconciliation.
+    for (const [table, order] of [
+      ["page_floors", "page"],
+      ["changes", "seq"],
+      ["device_doc_manifests", "device"],
+      ["sync_exclusions", "doc"],
+      ["device_excluded_present", "device"],
+      ["web_opens", "doc"],
+      ["page_native_branch_receipts", "page, capture_id"],
+      ["page_snapshot_receipts", "page, publication_id"],
+      ["page_op_batch_receipts", "page, batch_id"],
+      ["duplicate_recoveries", "doc"],
+    ] as const) {
+      for (const row of this.db.query<Record<string, unknown>, [string, string]>(
+        `SELECT * FROM ${table} WHERE user_id=? AND doc=? ORDER BY ${order}`,
+      ).iterate(user, doc)) {
+        include([table, retainedFields(row)]);
+      }
+    }
+    const retired = this.db.query<{ pages: string }, [string]>(
+      "SELECT retired_notebook_pages AS pages FROM documents WHERE user_id=?",
+    ).get(user);
+    include(["retired", JSON.parse(retired?.pages ?? "{}")[doc] ?? []]);
+    // A checkpoint may supersede a legacy page or overlay in the current
+    // projection. The report still counts their retained bytes as reclaimable.
+    for (const table of ["pages", "thumbnails"] as const) {
+      for (const row of this.db.query<Record<string, unknown> & { bytes: Uint8Array; etag?: string | null }, [string, string]>(
+        `SELECT * FROM ${table} WHERE user_id=? AND doc=? ORDER BY page`,
+      ).iterate(user, doc)) {
+        const content = sha256hex(row.bytes);
+        const expected = table === "pages" ? row.revision : row.etag;
+        if (expected != null && expected !== content) throw new Error("Retained page data integrity mismatch");
+        include([table, retainedFields(row, "bytes"), content]);
+      }
+    }
+    for (const row of this.db.query<{ page: string; json: string }, [string, string]>(
+      "SELECT page, json FROM overlays WHERE user_id=? AND doc=? ORDER BY page",
+    ).iterate(user, doc)) include(["overlay", row.page, row.json]);
+    return hash.digest("hex");
+  }
+
+  /** The same source-rotation order used by the live quota path, without writing. */
+  previewSourceRotation(user: string, incomingDoc: string, needed: number, eligible?: ReadonlySet<string>) {
+    return this.colderSources(user, incomingDoc, needed, eligible)?.map(({ doc, size }) => ({ doc, size })) ?? null;
   }
 
   /** Bytes a user stores across both classes (admin stats, new-user capacity
@@ -3034,13 +3155,13 @@ export class CloudStore {
   }
 
   /** Plan enough strictly colder removals, or return null without taking any. */
-  private colderSources(user: string, incomingDoc: string, needed: number) {
+  private colderSources(user: string, incomingDoc: string, needed: number, eligible?: ReadonlySet<string>) {
     const incomingLastOpened = this.docLastOpened(user, incomingDoc);
     const colder = this.db.query<{ doc: string; path: string; size: number }, [string, string]>(
       "SELECT doc, path, size FROM files WHERE user_id=? AND doc!=? ORDER BY doc",
     ).all(user, incomingDoc)
       .map(row => ({ ...row, lastOpened: this.docLastOpened(user, row.doc) }))
-      .filter(row => row.lastOpened < incomingLastOpened)
+      .filter(row => row.lastOpened < incomingLastOpened && (!eligible || eligible.has(row.doc)))
       .sort((a, b) => a.lastOpened - b.lastOpened);
     for (let i = 0; i < colder.length; i++) {
       needed -= colder[i]!.size;
