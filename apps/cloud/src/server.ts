@@ -112,6 +112,8 @@ const envInt = (name: string, dflt: number): number => {
 
 export interface CloudServer {
   port: number;
+  /** In-process request dispatch for exercising the same HTTP routes in tests. */
+  fetch(request: Request): Response | Promise<Response>;
   /** Backing store, exposed so tests can drive compaction/retention against
    *  the same store the routes read. */
   store: CloudStore;
@@ -2844,7 +2846,7 @@ export function startCloud(
     server.stop(true);
   };
   if (deletionConfig) deletion = startAccountDeletion(store, deletionConfig, opts.testAccountDeletionRetryMs);
-  return { port, store, stop };
+  return { port, store, stop, fetch: (request) => server.fetch(request) };
 }
 
 if (import.meta.main) {

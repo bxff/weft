@@ -141,6 +141,84 @@ test('an ordinary Clerk notebook keeps its journal and requests in the selected 
     }
 })
 
+test('a verified scoped layer save reuses its exact receipt after a lost response', async ({ page, context }) => {
+    test.skip(process.env.PUBLIC_SCOPED_EXACT_SAVES !== '1', 'Requires the scoped exact-save build')
+    const relay = await startTestRelay({ WEFT_ENABLE_GUARDED_SAVES: '1', WEFT_GUARDED_SAVES_ACCOUNT: original })
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const path = `/app/${doc}/${sheet}`
+    const endpoint = `/api/documents/${doc}/pages/${sheet}`
+    const legacyKey = `page/${doc}/${sheet}/pending/${crypto.randomUUID()}`
+    const legacy = JSON.stringify([{ type: 'create-layer', label: 'Old unassigned layer' }])
+    const reads: string[] = []
+    const writes: string[] = []
+    const attempts: Array<{ id: string | undefined, authority: string | undefined, body: string | undefined }> = []
+    let committed = false
+    let firstSnapshot: number | undefined
+    let replay: number | undefined
+    try {
+        await context.route(relay.origin + '/api/**', async route => {
+            const request = route.request()
+            const headers = request.headers()
+            if (!headers.authorization?.startsWith('Bearer fixture.')) return route.continue()
+            const { sub } = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64url').toString())
+            const pathname = new URL(request.url()).pathname
+            const authorized = { ...headers, authorization: 'Bearer dev:' + sub }
+            if (pathname === '/api/ws-ticket') return route.abort()
+            if (!pathname.startsWith(endpoint + '/')) return route.continue({ headers: authorized })
+            const resource = pathname.slice(endpoint.length)
+            if (request.method() === 'GET') {
+                reads.push(resource)
+                return route.continue({ headers: authorized })
+            }
+            writes.push(request.method() + ' ' + resource)
+            if (resource !== '/snapshot-batch') return route.continue({ headers: authorized })
+            attempts.push({
+                id: headers['x-snapshot-publication-id'],
+                authority: headers['x-weft-save-epoch'],
+                body: request.postDataBuffer()?.toString('base64'),
+            })
+            if (committed && new URL(request.frame().url()).search !== '?reopen') return route.abort()
+            const response = await route.fetch({ headers: authorized })
+            const { seq } = await response.json() as { seq?: number }
+            if (!committed) {
+                committed = response.ok()
+                firstSnapshot = seq
+                return route.abort()
+            }
+            replay = seq
+            return route.fulfill({ response })
+        })
+        await mockClerk(page, relay.origin, original)
+        await page.goto('/api/health')
+        await legacyDraft(page, legacyKey, legacy)
+        await page.goto(path)
+        await page.waitForFunction(() => (window as any).notebookTokenRequested)
+        await page.evaluate(() => (window as any).releaseNotebookToken())
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await page.waitForFunction(() => (window as any).__weftController?.session.canStageExactLayer)
+        expect(reads).toEqual(['/snapshot', '/ops'])
+
+        await page.evaluate(() => (window as any).__weftController.createLayer('Exact layer'))
+        await expect.poll(() => committed).toBe(true)
+        expect(firstSnapshot).toBeGreaterThan(0)
+        expect(attempts[0]?.id).toBeTruthy()
+        expect(attempts[0]?.authority).toBeTruthy()
+        expect(attempts[0]?.body).toBeTruthy()
+
+        await page.goto(path + '?reopen')
+        await expect.poll(() => replay).toBe(firstSnapshot)
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        expect(attempts.length).toBeGreaterThanOrEqual(2)
+        expect(attempts).toEqual(Array(attempts.length).fill(attempts[0]))
+        expect(writes).toEqual(Array(attempts.length).fill('POST /snapshot-batch'))
+        expect(await page.evaluate(() => (window as any).__weftController.listLayers()
+            .filter((layer: { label: string }) => layer.label === 'Exact layer').length)).toBe(1)
+        expect(await legacyDraft(page, legacyKey)).toBe(legacy)
+    } finally {
+        await relay.stopAndWait()
+    }
+})
+
 for (const change of ['owner', 'provider'] as const) {
     test(`changing the Clerk ${change} before the initial token returns fences the notebook`, async ({ page, baseURL }) => {
         const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
