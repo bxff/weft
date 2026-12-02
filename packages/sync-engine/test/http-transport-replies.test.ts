@@ -222,13 +222,16 @@ test('native text aliases belong to the verified snapshot sequence and authority
     const authority = 'aaf4b381-4137-4e1e-bd81-a8ee74634d19'
     const other = 'ded85967-98de-4e87-9551-0cb0869df9de'
     const aliases = { [`${authority}@11`]: `${authority}@7` }
-    const headers = { 'x-weft-snapshot-authority': authority, 'x-weft-guarded-save': '1', connection: 'close' }
+    const paused = { 'x-weft-snapshot-authority': authority, connection: 'close' }
+    const headers = { ...paused, 'x-weft-guarded-save': '1' }
     await withReplies('GET', 'snapshot', [
         Response.json({ seq: 20, aliases }, { headers }),
         Response.json({ seq: 19, aliases }, { headers }),
         Response.json({ seq: 20, aliases: { [`${authority}@11`]: `${other}@7` } }, { headers }),
         Response.json({ seq: 20, aliases }, { headers: { ...headers, 'x-weft-snapshot-authority': other } }),
         new Response(bytes, { headers: { ...headers, 'content-type': 'application/octet-stream', 'x-snapshot-seq': '20' } }),
+        Response.json({ seq: 20, aliases }, { headers: paused }),
+        new Response(bytes, { headers: { ...paused, 'content-type': 'application/octet-stream', 'x-snapshot-seq': '20' } }),
     ], async (client) => {
         const read = () => client.guardedTextAliases(doc, page, 20, authority)
         expect(await read()).toEqual(aliases)
@@ -236,5 +239,7 @@ test('native text aliases belong to the verified snapshot sequence and authority
         await expect(read()).rejects.toMatchObject(invalid)
         await expect(read()).rejects.toMatchObject({ error: { _tag: 'GuardedSaveHeld' } })
         expect(await read()).toBeUndefined()
+        expect(await read()).toEqual(aliases)
+        await expect(read()).rejects.toMatchObject({ error: { _tag: 'GuardedSaveHeld' } })
     })
 })
