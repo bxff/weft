@@ -135,7 +135,9 @@ function hasNativeTextAnchors(op: LocalOp): boolean {
 }
 
 function isSingleTypedAction(op: RootTextEdit, base: RmDocument): boolean {
-    return !!op.textIntentId && op.expectedTextBasis === undefined &&
+    // A recoverable relay may attach an ordinary fallback fence to a captured
+    // edit. It still qualifies for scoped exact publication on that same basis.
+    return !!op.textIntentId && (op.expectedTextBasis === undefined || op.expectedTextBasis === nativeTextPlanBasis(base)) &&
         (hasNativeTextAnchors(op) ? !op.create && !!base.rootTextBlock : !!op.create && !base.rootTextBlock)
 }
 
