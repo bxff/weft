@@ -33,6 +33,12 @@ test('signed-in Settings starts the selected Creem checkout and returns without 
     })
     await page.route('https://checkout.creem.io/ch_fixture', route => route.fulfill({ body: 'Synthetic Creem checkout' }))
     await page.route('https://creem.io/portal/fixture', route => route.fulfill({ body: 'Synthetic Creem customer portal' }))
+    await page.route('**/api/documents', route => route.fulfill({ json: { documents: [] } }))
+    await page.route('**/api/sync-exclusions', route => route.fulfill({ json: { docs: [] } }))
+    await page.route('**/api/usage/breakdown?*', route => route.fulfill({ json: {
+        docs: [], created: { bytes: 0, limit: 0 }, availableSources: [],
+        sources: { bytes: 25 * 1024 ** 2, limit: (state === 'active' || state === 'ending' ? 1024 : 256) * 1024 ** 2 },
+    } }))
     await page.goto('/settings')
     const plan = page.getByRole('region', { name: 'Weft+ billing' })
     const upgrade = plan.getByRole('button', { name: 'Upgrade to Weft+' })
@@ -41,7 +47,11 @@ test('signed-in Settings starts the selected Creem checkout and returns without 
     const monthly = chooser.getByRole('radio', { name: /Monthly/ })
     const annual = chooser.getByRole('radio', { name: /Annual/ })
     await expect(plan.getByRole('heading', { name: 'Plan' })).toBeVisible()
+    await expect(page.getByTestId('billing-preview')).toHaveCount(0)
     await expect(plan.getByText('Free', { exact: true })).toBeVisible()
+    await expect(plan.getByText('25 MB of 256 MB used')).toBeVisible()
+    await expect(plan.getByRole('progressbar', { name: 'PDFs and books storage used' }))
+        .toHaveAttribute('max', String(256 * 1024 ** 2))
     await expect(refresh).toHaveCount(0)
     await expect(chooser).toHaveCount(0)
 
@@ -73,6 +83,7 @@ test('signed-in Settings starts the selected Creem checkout and returns without 
     state = 'active'
     await refresh.click()
     await expect(plan.getByText('Weft+ · Annual', { exact: true })).toBeVisible()
+    await expect(plan.getByText('25 MB of 1 GB used')).toBeVisible()
     await expect(plan.getByText('Current period ends', { exact: false })).toBeVisible()
     await expect(plan.locator('time')).toHaveAttribute('datetime', /^\d{4}-\d{2}-\d{2}T/)
     await expect(refresh).toHaveCount(0)
