@@ -79,7 +79,12 @@ test('editing preserves fractional glyph origins across a body line', async ({ p
         const origin = svg.getStartPositionOfChar(0).x
         return Array.from(svg.textContent!, (_, i) => svg.getStartPositionOfChar(i).x - origin)
     })
-    await page.evaluate(() => window.__weftEditor.setEditingShape('shape:device-text' as TLShapeId))
+    await page.waitForFunction(() => {
+        const editor = window.__weftEditor
+        if (!editor) return false
+        if (editor.getEditingShapeId() !== 'shape:device-text') editor.setEditingShape('shape:device-text' as TLShapeId)
+        return !!document.querySelector('[data-shape-type="device-text"] .ProseMirror')?.getClientRects().length
+    })
     const paragraph = column.locator('.ProseMirror p').first()
     await expect(paragraph).toHaveText(text)
     await page.evaluate(() => document.fonts.ready)
