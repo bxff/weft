@@ -5,6 +5,7 @@
 mod ab_survival;
 mod cloud;
 mod dbus;
+mod native_capture;
 mod recovery;
 mod server;
 mod store;
@@ -111,6 +112,28 @@ async fn main() {
         arg("--xochitl-dir")
             .unwrap_or_else(|| "/home/root/.local/share/remarkable/xochitl".to_string()),
     );
+    if flag("--receive-native-capture") {
+        let (Some(manifest), Some(spool)) = (arg("--receive-native-capture"), arg("--capture-spool")) else {
+            eprintln!("Usage: rmsyncd --receive-native-capture MANIFEST --capture-spool DIRECTORY --xochitl-dir DIRECTORY");
+            std::process::exit(2);
+        };
+        if flag("--publish-native-branch") {
+            eprintln!("Native capture recovery and branch publication are separate commands");
+            std::process::exit(2);
+        }
+        match native_capture::receive(Path::new(&manifest), Path::new(&spool), &xochitl_dir) {
+            Ok(directory) => println!("{}", serde_json::json!({
+                "status": "held",
+                "reason": "unverified-producer-base",
+                "directory": directory.display().to_string(),
+            })),
+            Err(error) => {
+                eprintln!("native capture: could not retain the page versions: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if flag("--publish-native-branch") {
         let (Some(manifest), Some(config)) =
             (arg("--publish-native-branch"), arg("--cloud-config"))
