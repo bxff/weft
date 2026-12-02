@@ -294,7 +294,7 @@ test.describe('navigation with unavailable resources', () => {
             : route.fulfill({ status: 503, body: '' }))
         await page.goto(DOC1)
         await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30000 })
-        const id = 'shape:departure-label'
+        const id = `shape:departure-label-${crypto.randomUUID()}`
         await page.evaluate((id) => {
             const editor = (window as any).__weftEditor
             editor.createShape({ id, type: 'geo', props: {

@@ -1984,6 +1984,10 @@ export class StudioController {
                 if (this.deviceTextDraft) await this.queueDeviceTextDraft(this.deviceTextDraft)
                 if (this.deviceTextConflict && !this.deviceTextConflict.saved) throw new Error('Copy your text draft before leaving')
                 await Promise.all([...this.pendingCommands])
+                // Background projection can defer a missing face. On an
+                // explicit navigation retry, let that face finish loading
+                // before deciding whether the editor can leave.
+                await Promise.all([...this.missingProjectionFonts()].map(key => this.ensureFont(key)))
                 await this.flush()
                 if (this.disposed) return
                 const missingFont = this.missingProjectionFonts().size > 0

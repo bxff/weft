@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { ProjectionFontLoader, projectionFontKey, type ProjectionFamily } from './projection-fonts'
 
 const originalFetch = globalThis.fetch
@@ -114,4 +114,31 @@ test('reuses a loaded browser WOFF2 face without registering another', async () 
     expect(await new ProjectionFontLoader().ensure('mono:bold', doc)).not.toBeNull()
     expect(loads()).toBe(0)
     expect(faces.size).toBe(1)
+})
+
+test('a timed out font request can be retried', async () => {
+    const { doc } = browserFaceHarness()
+    const stalled = new AbortController()
+    const deadline = spyOn(AbortSignal, 'timeout').mockReturnValueOnce(stalled.signal)
+    let usedSignal: AbortSignal | null | undefined
+    globalThis.fetch = (async (_path, options) => {
+        const signal = options?.signal
+        usedSignal = signal
+        if (!signal) return new Response(null, { status: 503 })
+        return new Promise<Response>((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+    }) as typeof fetch
+
+    try {
+        const loader = new ProjectionFontLoader()
+        const pending = loader.ensure('draw', doc)
+        expect(usedSignal).toBe(stalled.signal)
+        stalled.abort()
+        expect(await pending).toBeNull()
+        globalThis.fetch = localFetch as typeof fetch
+        expect(await loader.ensure('draw', doc)).not.toBeNull()
+    } finally {
+        deadline.mockRestore()
+    }
 })

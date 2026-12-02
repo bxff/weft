@@ -73,7 +73,9 @@ export class ProjectionFontLoader {
 
     private async load(key: ProjectionFontKey, face: Face, doc: Document): Promise<Font | null> {
         try {
-            const response = await fetch(key === 'draw' ? this.drawFontUrl : face.url)
+            const response = await fetch(key === 'draw' ? this.drawFontUrl : face.url, {
+                signal: AbortSignal.timeout(15_000),
+            })
             if (!response.ok) return null
             const bytes = await response.arrayBuffer()
             const font = parse(bytes)
