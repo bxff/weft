@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import type { Editor } from 'tldraw'
+import type { Editor, TLShapeId } from 'tldraw'
 import { useCloudMode } from './cloud-mode'
 
 useCloudMode()
@@ -68,6 +68,35 @@ for (const kind of ['text', 'geo', 'note'] as const) {
         await expect(shape).toHaveText('wxyz')
     })
 }
+
+test('entry restores focus from the same canvas before the SDK retry', async ({ page }) => {
+    await openPage(page)
+    await page.evaluate(() => {
+        const win = window as Window & { __weftEditor: Editor; labelEntryRestored?: boolean }
+        const editor = win.__weftEditor
+        const id = 'shape:entry-focus-bounce' as TLShapeId
+        editor.createShape({ id, type: 'text', x: 200, y: 200 })
+        const setRichTextEditor = editor.setRichTextEditor
+        editor.setRichTextEditor = function (text) {
+            setRichTextEditor.call(this, text)
+            if (!text) return
+            this.setRichTextEditor = setRichTextEditor
+            // Model the entry click moving focus after TipTap mounts, within
+            // the frame and before the SDK's 100 ms workaround takes effect.
+            queueMicrotask(() => {
+                const view = text.view.dom
+                const canvas = view.closest<HTMLElement>('.tl-container')!
+                canvas.focus()
+                const bounced = document.activeElement === canvas
+                queueMicrotask(() => { win.labelEntryRestored = bounced && document.activeElement === view })
+            })
+        }
+        editor.setEditingShape(id)
+    })
+    await expect.poll(() => page.evaluate(() =>
+        (window as Window & { labelEntryRestored?: boolean }).labelEntryRestored,
+    )).toBe(true)
+})
 
 test('fast typing and a deliberate caret move keep their positions', async ({ page }) => {
     await openPage(page)
