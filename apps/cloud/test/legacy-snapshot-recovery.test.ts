@@ -331,8 +331,8 @@ test('a stale legacy layer removal cannot move a newer native stroke to another 
     }
 })
 
-test.each(['overlay-only', 'text-only', 'malformed operation'] as const)(
-    'a stale legacy save cannot pin a checkpoint past an opaque accepted operation (%s)', async mode => {
+test.each(['overlay-only', 'text-only', 'malformed operation', 'matching base'] as const)(
+    'a strict legacy save cannot pin a checkpoint past an opaque accepted operation (%s)', async mode => {
         const previous = process.env.CLOUD_DEV_USER
         process.env.CLOUD_DEV_USER = '1'
         const directory = mkdtempSync(join(tmpdir(), 'weft-refused-opaque-tail-'))
@@ -360,7 +360,8 @@ test.each(['overlay-only', 'text-only', 'malformed operation'] as const)(
 
             const overlayEdit = { shapes: [], tombstones: { 'old-shape': { ts: 1, actor: clone } } }
             const body = mode === 'text-only' ? fork(bytes, '[TEXT]') : encodeSnapshot(bytes, overlayEdit)
-            const response = await put(relay, body, base)
+            const revision = mode === 'matching base' ? relay.store.deviceRevision(owner, doc, page) : base
+            const response = await put(relay, body, revision)
             expect(response.status).toBe(422)
             const id = response.headers.get('x-weft-snapshot-recovery-id')!
             expect(await response.json()).toEqual({ error: 'unresolved-checkpoint-fold', recoveryId: id })

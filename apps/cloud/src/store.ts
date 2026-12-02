@@ -2910,12 +2910,12 @@ export class CloudStore {
     let merged: boolean;
     let unmatchedErases: OpRef[] | undefined;
     let savedLineage: RootTextLineage | undefined;
-    const staleLegacy = this.nativeTextConvergence && !requireMerge &&
-      baseRevision !== this.deviceRevision(user, doc, page);
+    const strictLegacy = this.nativeTextConvergence && !requireMerge;
+    const staleLegacy = strictLegacy && baseRevision !== this.deviceRevision(user, doc, page);
     try {
-      // These checkpoints advance past operations the sender has not seen.
-      // Verify the entire accepted tail before folding it into the checkpoint.
-      const acceptedOverlay = requireMerge || staleLegacy ? this.overlayAtHead(user, doc, page, true) : undefined;
+      // A matching marker does not prove the sender understood every accepted
+      // operation. Verify the tail before folding it into the checkpoint.
+      const acceptedOverlay = requireMerge || strictLegacy ? this.overlayAtHead(user, doc, page, true) : undefined;
       // Validate the committed storage basis before attempting the optional
       // format merge: an opaque incoming container must not hide storage loss.
       const current = this.reconstructDevicePage(user, doc, page, true);
@@ -2995,8 +2995,8 @@ export class CloudStore {
     } catch (error) {
       if (requireMerge || snapshotRefusalReason(error) || error instanceof SceneEraseAuthorConflict
           || error instanceof InkIdentityConflict || error instanceof CheckpointUnavailableError) throw error;
-      if (staleLegacy && error instanceof UnsupportedEraseFold) {
-        throw new LegacySnapshotFoldConflict("Cannot fold the accepted tail into a stale snapshot", { cause: error });
+      if (strictLegacy && error instanceof UnsupportedEraseFold) {
+        throw new LegacySnapshotFoldConflict("Cannot fold the accepted tail into a legacy snapshot", { cause: error });
       }
       if (this.nativeTextConvergence &&
           this.checkpointTextLineage(user, doc, page, this.deviceRevision(user, doc, page))) {
