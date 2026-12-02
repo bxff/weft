@@ -2124,11 +2124,10 @@ export function startCloud(
               );
               if (g) return g;
             }
-            // The experimental ordinary path checks the whole publication below.
             const range = store.appendBrowserOps(user, doc, page, ops, author, () => {
               const guard = storageGuard(user, receiptStorage, doc);
               if (guard) throw guard;
-            }, guarded || !nativeTextConvergence);
+            });
             if (ops.length > 0) {
               // record a change row so the codec-dumb daemon pulls these
               // ops down to the tablet (it GETs /rm = reconstructed).
