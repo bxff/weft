@@ -14,7 +14,7 @@
 
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { cpSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, renameSync, statSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
@@ -390,6 +390,90 @@ itDaemon('an oversized new source cannot block a resident PDF replacement at quo
         rmSync(root, { recursive: true, force: true })
     }
 }, 30_000)
+
+itDaemon('the daemon uploads a tablet edit while remote page wakes keep arriving', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'weft-page-wake-')))
+    const tabletStore = join(root, 'xochitl')
+    const config = join(root, 'cloud.json')
+    const path = join(tabletStore, DOC, `${PAGE}.rm`)
+    const ink = `/api/documents/${DOC}/pages/${PAGE}/rm`
+    const original = pageWith([[10, 10, 40, 40]])
+    const changed = pageWith([[10, 10, 40, 40], [50, 50, 90, 90]])
+    mkdirSync(join(tabletStore, DOC), { recursive: true })
+    writeFileSync(join(tabletStore, `${DOC}.metadata`), JSON.stringify({
+        visibleName: 'Tablet edit during remote wakes', parent: '', type: 'DocumentType',
+    }))
+    writeFileSync(join(tabletStore, `${DOC}.content`), JSON.stringify({
+        fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: PAGE }] },
+    }))
+    writeFileSync(path, original)
+
+    const headers = { authorization: 'Bearer dev:tablet-edit-during-page-wakes' }
+    const pair = await fetch(`${cloudUrl}/api/pair`, { method: 'POST', headers, body: '{}' })
+    expect(pair.ok).toBe(true)
+    const { token } = (await pair.json()) as { token: string }
+    const wake = JSON.stringify({ type: 'page.changed' })
+    let sendWake: (() => void) | undefined
+    let initialPoll = false
+    let sustainWakes = false
+    let remotePulls = 0
+    let uploaded = false
+    let firstProgress: 'tablet upload' | 'fourth remote pull' | undefined
+    const gate = Bun.serve({
+        port: 0,
+        hostname: '127.0.0.1',
+        async fetch(request, server) {
+            const { pathname, search } = new URL(request.url)
+            if (pathname === '/ws' && server.upgrade(request)) return
+            if (pathname === '/api/changes') {
+                initialPoll = true
+                if (sustainWakes) {
+                    // Each pull requests another wake before ending. The
+                    // previous scheduler never left this burst to handle edits.
+                    if (++remotePulls === 4) firstProgress ??= 'fourth remote pull'
+                    sendWake?.()
+                }
+                return Response.json({ changes: [] })
+            }
+            const editedPage = request.method === 'PUT' && pathname === ink &&
+                bytesEqual(new Uint8Array(await request.clone().arrayBuffer()), changed)
+            const response = await fetch(new Request(cloudUrl + pathname + search, request))
+            if (editedPage && response.ok) {
+                uploaded = true
+                firstProgress ??= 'tablet upload'
+            }
+            return response
+        },
+        websocket: {
+            open(socket) { sendWake = () => { socket.send(wake) } },
+            message() {},
+        },
+    })
+    writeFileSync(config, JSON.stringify({ url: `http://127.0.0.1:${gate.port}`, token }))
+    const child = spawn([DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', tabletStore,
+        '--templates-dir', join(root, 'templates'), '--cloud-config', config],
+    { env: { ...process.env, CLOUD_PULL_SECS: '600' }, stderr: 'ignore' })
+    try {
+        await until(async () => sendWake && initialPoll ? true : null, 8_000)
+        sustainWakes = true
+        sendWake!()
+        await until(async () => remotePulls > 0 ? true : null, 5_000)
+        const staged = join(tabletStore, DOC, 'staged-page')
+        writeFileSync(staged, changed)
+        renameSync(staged, path)
+        const winner = await until(async () => firstProgress ?? null, 8_000)
+        sustainWakes = false
+        // On the old scheduler the same watched edit uploads after the burst,
+        // so the result cannot be explained by a missed filesystem event.
+        await until(async () => uploaded ? true : null, 8_000)
+        expect(winner).toBe('tablet upload')
+    } finally {
+        child.kill()
+        await child.exited
+        gate.stop(true)
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 35_000)
 
 itDaemon('daemon -> cloud: the local store (page + asset) is mirrored up', async () => {
     const expected = new Uint8Array(readFileSync(pagePath))
