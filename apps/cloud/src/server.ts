@@ -17,6 +17,7 @@ import {
   SnapshotUnavailable,
   type NativeBranchProof,
   validAssetFilename,
+  type AssetLineageRequest,
   type SnapshotPublication,
   type StorageClass,
   type StoredFailureReport,
@@ -392,6 +393,16 @@ export function startCloud(
     "x-weft-native-sync-proof": "1", "cache-control": "private, no-store",
   };
   const nativeHistoryHeaders = { ...nativeSyncProofHeaders, "x-weft-native-history": "1" };
+  const assetLineageHeader = "x-weft-asset-lineage";
+  const parseAssetLineage = (req: Request): AssetLineageRequest | null => {
+    const predecessor = req.headers.get("x-weft-asset-base");
+    const fingerprint = req.headers.get("x-weft-asset-fingerprint");
+    const deviceToken = req.headers.get("x-device-token");
+    if (!deviceToken || (predecessor !== null && !isAuthority(predecessor)) ||
+        (fingerprint !== null && !/^[0-9a-f]{64}$/.test(fingerprint)) ||
+        (predecessor !== null && fingerprint !== null)) return null;
+    return { predecessor, fingerprint, deviceToken };
+  };
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
@@ -1744,21 +1755,26 @@ export function startCloud(
           string,
         ];
         const revision = url.searchParams.get("for-rm-revision");
+        const wantsLineage = auth.via === "device" && req.headers.get(assetLineageHeader) === "1";
+        const lineage = wantsLineage ? parseAssetLineage(req) : undefined;
+        const lineageHeaders = wantsLineage ? { [assetLineageHeader]: "1" } : {};
+        if (lineage === null) return json({ reason: "invalid-asset-lineage" }, 400, lineageHeaders);
         if (revision && auth.via === "device") {
-          const headers = { "x-weft-initial-assets": "1", "cache-control": "private, no-store" };
-          const manifest = store.readInitialAssetManifest(user, doc, page, revision);
+          const headers = { "x-weft-initial-assets": "1", "cache-control": "private, no-store", ...lineageHeaders };
+          const manifest = store.readInitialAssetManifest(user, doc, page, revision, lineage);
           return manifest ? json(manifest, 200, headers)
             : json({ reason: "initial-page-revision-changed" }, 412, headers);
         }
         if (url.searchParams.get("live-rm-proof") === "1" && auth.via === "device") {
+          const headers = { ...nativeSyncProofHeaders, ...lineageHeaders };
           const baseRevision = req.headers.get("x-base-revision");
           const baseSha256 = req.headers.get("x-weft-native-base-sha256");
           if (!baseRevision || !baseSha256 || !/^[0-9a-f]{64}$/.test(baseSha256)) {
-            return json({ reason: "missing-native-asset-basis" }, 428, nativeSyncProofHeaders);
+            return json({ reason: "missing-native-asset-basis" }, 428, headers);
           }
-          const catalogue = store.readNativeAssetCatalogue(user, doc, page, baseRevision, baseSha256);
-          return catalogue ? json(catalogue, 200, nativeSyncProofHeaders)
-            : json({ reason: "native-asset-basis-changed" }, 412, nativeSyncProofHeaders);
+          const catalogue = store.readNativeAssetCatalogue(user, doc, page, baseRevision, baseSha256, lineage);
+          return catalogue ? json(catalogue, 200, headers)
+            : json({ reason: "native-asset-basis-changed" }, 412, headers);
         }
         return json(store.assetCatalogue(user, doc, page));
       }
@@ -1786,7 +1802,7 @@ export function startCloud(
         return json({ ok: true }, 200, { etag: quoteEtag(saved.digest) });
       }
 
-      const conditionalAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)\/replace$/.exec(path);
+      const conditionalAsset = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/assets\/([^/]+)\/(replace|replace-with-lineage)$/.exec(path);
       if (conditionalAsset && req.method === "PUT") {
         const { doc, page } = pageParams(conditionalAsset);
         const file = conditionalAsset[3]!;
@@ -1794,6 +1810,10 @@ export function startCloud(
           return json({ error: "bad asset filename" }, 400);
         }
         if (auth.via !== "device") return json({ error: "Device session required" }, 403);
+        const wantsLineage = conditionalAsset[4] === "replace-with-lineage" || req.headers.get(assetLineageHeader) === "1";
+        const lineage = wantsLineage ? parseAssetLineage(req) : undefined;
+        const lineageHeaders = wantsLineage ? { [assetLineageHeader]: "1" } : {};
+        if (lineage === null) return json({ reason: "invalid-asset-lineage" }, 400, lineageHeaders);
         const ifMatch = req.headers.get("if-match");
         const ifNoneMatch = req.headers.get("if-none-match");
         const predecessor = ifMatch === null ? undefined : /^"([a-f0-9]{64})"$/.exec(ifMatch)?.[1];
@@ -1804,12 +1824,18 @@ export function startCloud(
         if (denied) return denied;
         const body = await readBytes(req, 20 * 1024 * 1024, touchDevice);
         if ("error" in body) return body.error;
+        if (lineage && predecessor && !lineage.predecessor && !lineage.fingerprint) {
+          return json({ reason: "missing-asset-lineage" }, 428, lineageHeaders);
+        }
         const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, predecessor ?? null,
-          growth => storageGuard(user, growth, doc));
+          growth => storageGuard(user, growth, doc), lineage);
         if (saved.kind === "blocked") return saved.response;
-        if (saved.kind === "stale") return json({ error: "asset predecessor changed", reason: "asset-predecessor" }, 412);
+        if (saved.kind === "stale") {
+          return json({ error: "asset predecessor changed", reason: "asset-predecessor" }, 412, lineageHeaders);
+        }
         if (saved.changed) emit(user, { type: "page.asset.changed", doc, page, file });
-        return json({ ok: true }, 200, { etag: quoteEtag(saved.digest) });
+        return json({ ok: true, ...(lineage && { assetHead: saved.assetHead }) }, 200,
+          { etag: quoteEtag(saved.digest), ...lineageHeaders });
       }
 
       const assetMatch =
