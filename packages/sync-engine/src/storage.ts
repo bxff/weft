@@ -68,6 +68,14 @@ export class MemoryStorage implements KeyValueStorage {
         this.map.set(first[0], firstValue)
         this.map.set(second[0], secondValue)
     }
+    async setPairStrict(first: StorageEntry, second: readonly [string, Uint8Array | null], mayWrite?: () => boolean): Promise<void> {
+        if (mayWrite && !mayWrite()) return
+        const firstValue = first[1].slice()
+        const secondValue = second[1]?.slice()
+        this.map.set(first[0], firstValue)
+        if (secondValue) this.map.set(second[0], secondValue)
+        else this.map.delete(second[0])
+    }
     async commitSave(commit: SaveCommit): Promise<SaveResult> {
         validateSave(commit)
         const { checkpoint, expected, queue, mayWrite } = commit

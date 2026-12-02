@@ -148,11 +148,11 @@ describe('OfflineSession op-mode', () => {
         const append = spyOn(daemon, 'appendOps')
         const pendingKey = `page/${DOC}/${PAGE}/pending/${AUTHOR_A}`
         const storage = new MemoryStorage()
-        const seal = storage.setStrict.bind(storage)
+        const seal = storage.setPairStrict.bind(storage)
         let failSeal = true
-        storage.setStrict = async (key, bytes) => {
-            if (key === pendingKey && failSeal) throw new Error('Local snapshot journal could not be sealed')
-            return seal(key, bytes)
+        storage.setPairStrict = async (first, second, mayWrite) => {
+            if (second[0] === pendingKey && failSeal) throw new Error('Local snapshot journal could not be sealed')
+            return seal(first, second, mayWrite)
         }
         const fault = Promise.withResolvers<void>()
         const session = await OfflineSession.open(storage, daemon, DOC, PAGE, {
