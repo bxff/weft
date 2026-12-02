@@ -246,12 +246,16 @@ test('orphan and sparse bullets keep their stock x positions and markers through
             return {
                 text: paragraph.textContent!,
                 glyph: JSON.parse(marker.content) as string,
+                markerBaselineInset: parseFloat(marker.top) / rmScale,
                 textX: (firstChar.getBoundingClientRect().left - frame.left) / zoom / rmScale,
                 markerX: ((li.getBoundingClientRect().left - frame.left) / zoom + parseFloat(marker.left)) / rmScale,
             }
         })
     }, RM_SCALE)
     expectLayout(editLayout)
+    for (const { markerBaselineInset } of editLayout) {
+        expect(markerBaselineInset).toBeCloseTo(34, 3)
+    }
 
     await moveCaretToEnd(page)
     await page.keyboard.type(' edit')

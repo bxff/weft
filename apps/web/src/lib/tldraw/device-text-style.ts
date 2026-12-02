@@ -12,7 +12,7 @@
  */
 
 import { RM_SCALE } from '@weft/rm-ink'
-import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor, nativeBulletGlyph } from './text-metrics'
+import { DEVICE_TEXT_LEFT_MARGIN_INK, MARKER_BASELINE_DROP_INK, metricsFor, nativeBulletGlyph } from './text-metrics'
 
 const S = RM_SCALE
 const px = (ink: number) => `${(ink * S).toFixed(3)}px`
@@ -136,6 +136,15 @@ ${SCOPE} .tl-rich-text ul > li::before {
     position: absolute;
     left: calc(${px(bullet.marker!.xInk)} + var(--weft-list-indent-delta));
     top: 0;
+}
+@supports (text-box: trim-both text alphabetic) {
+    /* The trimmed box ends at the marker's alphabetic baseline. */
+    ${SCOPE} .tl-rich-text ul > li::before {
+        top: ${px(body.baselineInk + MARKER_BASELINE_DROP_INK)};
+        transform: translateY(-100%);
+        line-height: 1;
+        text-box: trim-both text alphabetic;
+    }
 }
 ${SCOPE} .tl-rich-text ul ul > li {
     padding-left: calc(${px(bulletStep)} + var(--weft-list-indent-delta));
