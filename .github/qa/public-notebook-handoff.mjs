@@ -67,7 +67,16 @@ try {
             assert.equal(await inventory(tab,'A',first.node),oldMode==='staged')
             active=second
             await tab.evaluate(async()=>{await (await navigator.serviceWorker.getRegistration()).update()})
-            await tab.waitForFunction(async()=>!!(await navigator.serviceWorker.getRegistration())?.waiting)
+            const snapshot=()=>tab.evaluate(async()=>{
+                const reg=await navigator.serviceWorker.getRegistration()
+                const result={}
+                for(const name of await caches.keys()) result[name]=(await (await caches.open(name)).keys()).map(req=>new URL(req.url).pathname)
+                return {active:reg?.active?.state,installing:reg?.installing?.state,waiting:reg?.waiting?.state,cache:result}
+            })
+            const immediate=await snapshot()
+            console.log('Update returned',oldMode,JSON.stringify(immediate))
+            await tab.waitForFunction(async()=>(await navigator.serviceWorker.getRegistration())?.waiting?.state==='installed')
+            console.log('Worker installed',oldMode,JSON.stringify(await snapshot()))
             assert.equal(await inventory(tab,'B',second.node),true)
             const protocol=await context.newCDPSession(tab)
             await protocol.send('Network.clearBrowserCache')
