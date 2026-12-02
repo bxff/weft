@@ -114,35 +114,45 @@
 </script>
 
 {#if enabled}
-    <div class="mt-5">
-        <button class="wf-link cursor-pointer" onclick={() => void download()} disabled={busy}>
+    <div class="setting-row">
+        <div>
+            <h3 class="setting-label">Notebook export</h3>
+            <p class="setting-detail">
+                Download your synced library, including browser shapes, available files, and templates.
+                Excludes trash, edit history, and unsynced files.
+            </p>
+            {#if status}<p class="setting-detail mt-2" role="status">{status}</p>{/if}
+            {#if error}<p class="setting-detail mt-2" role="alert">{error}</p>{/if}
+        </div>
+        <button type="button" class="setting-action" onclick={() => void download()} disabled={busy}>
             Download synced notebooks
         </button>
-        <p class="mt-2 text-[13px]" style="color: var(--gray-7)">
-            Exports the visible synced library, including editable browser shapes, available source files, and synced templates. It does not include excluded or trashed notebooks, edit history, or tablet-only files.
-        </p>
-        {#if status}<p class="mt-2 text-[13px]" role="status">{status}</p>{/if}
-        {#if error}<p class="mt-2 text-[13px]" role="alert">{error}</p>{/if}
     </div>
 {/if}
 
 {#if canDelete}
-    <div class="mt-5">
+    <div class="setting-row">
         {#if confirmationOwner}
-            <label class="block text-[14px]">
-                Permanently delete your hosted account and synced notebooks? Copies on your tablet, in browsers,
-                and in backups may remain. Type DELETE to confirm.
-                <input aria-label="Type DELETE to confirm" class="mt-2 block border p-1" bind:value={phrase} disabled={deleting} autocomplete="off" />
-            </label>
-            <div class="mt-2 flex gap-4">
-                <button class="wf-link cursor-pointer" onclick={() => void deleteConfirmed()} disabled={deleting || phrase !== 'DELETE'}>
-                    Delete account
-                </button>
-                <button class="wf-link cursor-pointer" onclick={() => { confirmationOwner = phrase = '' }} disabled={deleting}>Cancel</button>
+            <div class="col-span-full">
+                <label class="block text-[14px]">
+                    Permanently delete your hosted account and synced notebooks? Copies on your tablet, in browsers,
+                    and in backups may remain. Type DELETE to confirm.
+                    <input aria-label="Type DELETE to confirm" class="mt-2 block border p-1" bind:value={phrase} disabled={deleting} autocomplete="off" />
+                </label>
+                <div class="mt-2 flex gap-4">
+                    <button class="setting-action" onclick={() => void deleteConfirmed()} disabled={deleting || phrase !== 'DELETE'}>
+                        Delete account
+                    </button>
+                    <button class="setting-action" onclick={() => { confirmationOwner = phrase = '' }} disabled={deleting}>Cancel</button>
+                </div>
             </div>
         {:else}
-            <button class="wf-link cursor-pointer" onclick={beginDeletion}>Delete account…</button>
+            <div>
+                <h3 class="setting-label">Account deletion</h3>
+                <p class="setting-detail">Permanently delete your hosted account and synced notebooks.</p>
+            </div>
+            <button type="button" class="setting-action" onclick={beginDeletion}>Delete account…</button>
         {/if}
-        {#if deletionMessage}<p class="mt-2 text-[13px]" role="status">{deletionMessage}</p>{/if}
+        {#if deletionMessage}<p class="setting-detail col-span-full" role="status">{deletionMessage}</p>{/if}
     </div>
 {/if}

@@ -3,7 +3,9 @@ import { expect, test } from '@playwright/test'
 test('signed-in Settings starts the selected Creem checkout and returns without trusting URL parameters', async ({ page }) => {
     let purchases = 0
     let manage = 0
+    let checkoutConflict = false
     let state: 'free' | 'pending' | 'active' | 'ending' | 'error' = 'free'
+    await page.route('https://**', route => route.abort())
     await page.addInitScript(() => {
         localStorage.setItem('weft-clerk-pk', 'pk_test_fixture')
         const claims = { sub: 'user_creem_fixture', iss: 'https://clerk.example', exp: Date.now() / 1000 + 3600 }
@@ -18,6 +20,7 @@ test('signed-in Settings starts the selected Creem checkout and returns without 
         if (route.request().url().endsWith('/checkout')) {
             purchases++
             expect(route.request().postDataJSON()).toEqual({ period: 'annual' })
+            if (checkoutConflict) return route.fulfill({ status: 409, json: {} })
             return route.fulfill({ json: { url: 'https://checkout.creem.io/ch_fixture' } })
         }
         if (route.request().url().endsWith('/portal')) {
@@ -43,31 +46,50 @@ test('signed-in Settings starts the selected Creem checkout and returns without 
     const plan = page.getByRole('region', { name: 'Weft+ billing' })
     const upgrade = plan.getByRole('button', { name: 'Upgrade to Weft+' })
     const refresh = plan.getByRole('button', { name: 'Refresh billing status' })
-    const chooser = plan.getByRole('group', { name: 'Choose a billing period' })
+    const dialog = page.getByRole('dialog', { name: 'Upgrade to Weft+' })
+    const chooser = dialog.getByRole('group', { name: 'Choose a billing period' })
     const monthly = chooser.getByRole('radio', { name: /Monthly/ })
     const annual = chooser.getByRole('radio', { name: /Annual/ })
-    await expect(plan.getByRole('heading', { name: 'Plan' })).toBeVisible()
+    const storage = page.getByTestId('storage-section')
+    const meter = storage.getByRole('progressbar', { name: 'PDFs and books storage used' })
+    await expect(plan.getByRole('heading', { name: 'Membership' })).toBeVisible()
     await expect(page.getByTestId('billing-preview')).toHaveCount(0)
     await expect(plan.getByText('Free', { exact: true })).toBeVisible()
-    await expect(plan.getByText('25 MB of 256 MB used')).toBeVisible()
-    await expect(plan.getByRole('progressbar', { name: 'PDFs and books storage used' }))
-        .toHaveAttribute('max', String(256 * 1024 ** 2))
+    await expect(storage.getByText('25 MB of 256 MB used')).toBeVisible()
+    await expect(meter).toHaveAttribute('max', String(256 * 1024 ** 2))
+    await expect(page.getByRole('progressbar')).toHaveCount(1)
     await expect(refresh).toHaveCount(0)
-    await expect(chooser).toHaveCount(0)
+    await expect(dialog).toHaveCount(0)
 
     await upgrade.click()
     await expect(monthly).toBeChecked()
     await expect(monthly).toBeFocused()
-    await plan.getByRole('button', { name: 'Cancel' }).click()
-    await expect(chooser).toHaveCount(0)
+    await monthly.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    await expect(upgrade).toBeFocused()
+    await upgrade.press('Enter')
+    const cancel = dialog.getByRole('button', { name: 'Cancel' })
+    await monthly.press('Tab')
+    await expect(cancel).toBeFocused()
+    await cancel.press('Enter')
+    await expect(dialog).toHaveCount(0)
     await expect(upgrade).toBeFocused()
 
+    checkoutConflict = true
     await upgrade.click()
     await monthly.press('ArrowDown')
     await expect(annual).toBeChecked()
-    await plan.getByRole('button', { name: 'Continue to checkout' }).click()
+    const checkout = dialog.getByRole('button', { name: 'Continue to checkout' })
+    await checkout.click()
+    await expect(dialog.getByRole('alert')).toContainText('Refresh billing status before trying again')
+    await dialog.getByRole('button', { name: 'Refresh billing status' }).click()
+    await expect(dialog.getByRole('alert')).toHaveCount(0)
+    await expect(annual).toBeChecked()
+
+    checkoutConflict = false
+    await checkout.click()
     await expect(page).toHaveURL('https://checkout.creem.io/ch_fixture')
-    expect(purchases).toBe(1)
+    expect(purchases).toBe(2)
 
     await page.goto('/billing/return.html?checkout_id=untrusted&signature=untrusted')
     await expect(page).toHaveURL(/\/settings$/)
@@ -82,8 +104,8 @@ test('signed-in Settings starts the selected Creem checkout and returns without 
 
     state = 'active'
     await refresh.click()
-    await expect(plan.getByText('Weft+ · Annual', { exact: true })).toBeVisible()
-    await expect(plan.getByText('25 MB of 1 GB used')).toBeVisible()
+    await expect(plan.getByText('Weft+ (annual)', { exact: true })).toBeVisible()
+    await expect(storage.getByText('25 MB of 1 GB used')).toBeVisible()
     await expect(plan.getByText('Current period ends', { exact: false })).toBeVisible()
     await expect(plan.locator('time')).toHaveAttribute('datetime', /^\d{4}-\d{2}-\d{2}T/)
     await expect(refresh).toHaveCount(0)

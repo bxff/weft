@@ -2,7 +2,7 @@
     import { onMount } from 'svelte'
     import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange, clerkPublishableKey } from '$lib/settings'
     import { libraryCacheScope } from '$lib/library-cache'
-    import { clerkEnabled, currentUserLabel, ensureClerk, guardedPageScope, signIn, signOut } from '$lib/auth'
+    import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import AccountDataControls from '$lib/components/AccountDataControls.svelte'
@@ -77,7 +77,6 @@
         availableSources?: string[]
     }
     let usage = $state<UsageBreakdown | null>(null)
-    let billingStorage = $state<(ClassUsage & { scope: string })>()
     let syncLoad = $state<'loading' | 'ready' | 'error'>('loading')
     let syncLoadAttempt = $state(0)
     let reports = $state<{ tag: string; message: string; source: string }[]>([])
@@ -169,11 +168,6 @@
         else next.add(id)
         expanded = next
     }
-    const pct = (bytes: number, limit: number) => {
-        const p = (bytes / limit) * 100
-        return p > 0 && p < 1 ? '<1%' : `${Math.round(p)}%`
-    }
-
     async function toggleExcluded(event: MouseEvent, id: string) {
         // Show the last acknowledged preference, not the browser's default toggle.
         event.preventDefault()
@@ -204,8 +198,10 @@
             else refreshSyncScope()
         }
     }
-    const gb = (n: number) =>
-        n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`
+    const storageFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
+    const formatSize = (bytes: number) => bytes >= 1024 ** 3
+        ? `${storageFormat.format(bytes / 1024 ** 3)} GB`
+        : `${storageFormat.format(bytes / 1024 ** 2)} MB`
 
     $effect(() => {
         if (!userLabel) return
@@ -225,7 +221,6 @@
     async function loadSyncSettings(context: SyncContext) {
         syncLoad = 'loading'
         usage = null
-        billingStorage = undefined
         reports = []
         exclusionsBusy = false
         exclusionSaveFailed = false
@@ -236,8 +231,6 @@
             // A cold Clerk session can establish its scope during this token read.
             if (!syncContextCurrent(context)) return refreshSyncScope()
             if (!context.scope) throw new Error('No active sync session')
-            const bearer = headers.authorization?.slice('Bearer '.length)
-            const billingScope = bearer && libraryCacheScope(bearer) === context.scope ? guardedPageScope()?.key : undefined
             async function request<T>(path: string): Promise<T> {
                 const response = await fetch(relay + path, {
                     headers,
@@ -257,9 +250,6 @@
             }
             optional<UsageBreakdown>('/api/usage/breakdown?include=source-availability', body => {
                 usage = body
-                if (billingScope && billingScope === guardedPageScope()?.key && body.sources) {
-                    billingStorage = { scope: billingScope, bytes: body.sources.bytes, limit: body.sources.limit }
-                }
             })
             optional<{ reports: typeof reports }>('/api/telemetry/failures', body => { reports = body.reports ?? [] })
 
@@ -303,23 +293,23 @@
     }
 </script>
 
-<div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
+<div class="mx-auto grid min-h-screen max-w-[1280px] grid-cols-1 grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
-  <main class="mx-auto w-full max-w-[50rem]">
-    <h1 class="mt-4 mb-7" style="color: var(--gray-f); font-size: 2rem; font-weight: 400; line-height: 1.1">Settings</h1>
+  <main class="settings">
+    <h1>Settings</h1>
 
-    <!-- Account -->
-    <section>
-        <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
+    <section class="settings-section" aria-labelledby="account-heading">
+        <h2 id="account-heading">Account</h2>
         {#if clerkEnabled()}
             {#if userLabel}
-                <div class="mt-1.5 flex flex-wrap items-baseline gap-x-5 gap-y-1 text-[14px]">
-                    <p class="min-w-0 [overflow-wrap:anywhere]" style="color: var(--gray-b)">
-                        Signed in as <span style="color: var(--gray-f)">{userLabel}</span>
-                    </p>
-                    <button onclick={() => void signOut().then(refreshUser)} class="wf-link shrink-0 cursor-pointer">
-                        Sign out →
+                <div class="setting-row compact-row">
+                    <div>
+                        <h3 class="setting-label">Signed in as</h3>
+                        <p class="setting-detail [overflow-wrap:anywhere]">{userLabel}</p>
+                    </div>
+                    <button type="button" class="setting-action" onclick={() => void signOut().then(refreshUser)}>
+                        Sign out
                     </button>
                 </div>
                 {#if loadBillingPreview && clerkPublishableKey().startsWith('pk_test_')}
@@ -327,88 +317,85 @@
                         <BillingPreview />
                     {/await}
                 {:else}
-                    <CreemBilling storage={billingStorage} onPlanChange={() => { syncLoadAttempt++ }} />
+                    <CreemBilling onPlanChange={() => { syncLoadAttempt++ }} />
                 {/if}
                 <AccountDataControls />
             {:else}
-                <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-                    Sign in and your reMarkable notebooks sync to your account, free, from
-                    any browser.
-                </p>
-                <button onclick={() => void signIn()} class="wf-link mt-4 cursor-pointer">
-                    Sign in with Google →
-                </button>
+                <div class="setting-row">
+                    <p class="setting-detail">Sign in to sync your reMarkable notebooks and open them in any browser.</p>
+                    <button type="button" class="setting-action" onclick={() => void signIn()}>Sign in with Google</button>
+                </div>
             {/if}
         {:else}
             <!-- Self-host: shared-password session (no Clerk). -->
             {#if userLabel}
-                <p class="mt-2 text-[14px]" style="color: var(--gray-b)">
-                    Signed in to your <span style="color: var(--gray-f)">self-hosted</span> server.
-                </p>
-                <button onclick={() => void signOut().then(refreshUser)} class="wf-link mt-4 cursor-pointer">
-                    Sign out →
-                </button>
+                <div class="setting-row">
+                    <p class="setting-detail">Signed in to your self-hosted server.</p>
+                    <button type="button" class="setting-action" onclick={() => void signOut().then(refreshUser)}>Sign out</button>
+                </div>
             {:else}
-                <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-                    This is a self-hosted weft server. Log in with the shared password set in your
-                    server's <code class="wf-icode">WEFT_PASSWORD</code>.
-                </p>
-                <a href="/login" class="wf-link mt-4 inline-block">Log in →</a>
+                <div class="setting-row">
+                    <p class="setting-detail">Log in with the shared password set on your Weft server.</p>
+                    <a href="/login" class="setting-action">Log in</a>
+                </div>
             {/if}
         {/if}
     </section>
 
-    <!-- Your tablet -->
-    <section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)">
-        <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Your tablet</h2>
-        <p class="mt-1.5 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-            Pair your reMarkable once and its notebooks sync to your account. The one command
-            and full steps are in <a href="/install" class="wf-link">setup</a>. Manage paired
-            devices (and revoke a lost one) under
-            <a href="/settings/keys" class="wf-link">Devices &amp; API keys</a>.
-        </p>
+    <section class="settings-section" aria-labelledby="tablet-heading">
+        <h2 id="tablet-heading">Your tablet</h2>
+        <div class="setting-row compact-row">
+            <div>
+                <h3 class="setting-label">Pair a tablet</h3>
+                <p class="setting-detail">Sync your reMarkable notebooks with Weft.</p>
+            </div>
+            <a href="/install" class="setting-action">View setup</a>
+        </div>
+        <div class="setting-row compact-row">
+            <div>
+                <h3 class="setting-label">Paired devices</h3>
+                <p class="setting-detail">View tablets or revoke access.</p>
+            </div>
+            <a href="/settings/keys" class="setting-action">Manage devices</a>
+        </div>
     </section>
 
     <!-- Signed-out users have no storage or sync settings. -->
     {#if connection().mode === 'cloud' && userLabel}
-        <section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)" data-testid="storage-section">
-            <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Storage &amp; sync</h2>
-            <!-- Only the sources (PDFs & books) meter: notes & ink have no
-                 meaningful cap, so that meter is omitted. -->
-            {#if syncLoad === 'ready' && usage}
-                <div class="mt-3 grid gap-2 text-[13px]" style="color: var(--gray-b)" data-testid="storage-meters">
-                    <div class="flex items-baseline gap-3">
-                        <span class="w-36 shrink-0">PDFs &amp; books</span>
-                        {#if usage.sources.limit > 0}
-                            <span>{gb(usage.sources.bytes)} of {gb(usage.sources.limit)} ({pct(usage.sources.bytes, usage.sources.limit)})</span>
-                        {:else}
-                            <span>{gb(usage.sources.bytes)} (no limit)</span>
-                        {/if}
+        <section class="settings-section" aria-labelledby="storage-heading" data-testid="storage-section">
+            <h2 id="storage-heading">Storage &amp; sync</h2>
+            {#if syncLoad === 'ready' && usage?.sources}
+                {@const { bytes, limit } = usage.sources}
+                <div class="storage-usage" data-testid="storage-meters">
+                    <div class="storage-label">
+                        <h3 class="setting-label">PDFs &amp; books</h3>
+                        <p class="setting-detail">
+                            {formatSize(bytes)}{limit > 0 ? ` of ${formatSize(limit)} used` : ' used (no limit)'}
+                        </p>
                     </div>
+                    {#if limit > 0}
+                        <progress aria-label="PDFs and books storage used" max={limit} value={Math.min(bytes, limit)}></progress>
+                    {/if}
+                    <p class="setting-detail">Weft may remove older files from the server to make room.</p>
                 </div>
             {/if}
-            <p class="mt-3 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-                These statuses show which files Weft's server had at the last check, not
-                whether tablet sync is complete. Books use a converted preview, not the original
-                EPUB. Weft may remove older files from the server to make room.
-            </p>
-            <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-                Uncheck an item to exclude it from sync. Excluding a folder covers its contents.
-                Unchecking doesn't remove existing server copies. Sizes include edit history.
-            </p>
-            {#if syncLoad !== 'error'}
-                <div class="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[13px]">
+            <div class="setting-row sync-row">
+                <div>
+                    <h3 class="setting-label">Sync selection</h3>
+                    <p class="setting-detail">Uncheck a notebook or folder to stop syncing it. Existing server copies stay.</p>
                     {#if syncLoad === 'ready' && availableSources && selectedPdfs.length}
-                        <p style="color: var(--gray-b)" data-testid="pdf-availability-summary">
+                        <p class="setting-detail" data-testid="pdf-availability-summary">
                             {availablePdfs} of {selectedPdfs.length} selected PDFs available on the web
                         </p>
                     {/if}
-                    <button class="wf-link cursor-pointer disabled:opacity-50" type="button"
+                </div>
+                {#if syncLoad !== 'error'}
+                    <button class="setting-action" type="button"
                         disabled={syncLoad === 'loading' || exclusionsBusy} onclick={() => syncLoadAttempt++}>
                         {syncLoad === 'loading' ? 'Checking…' : 'Check again'}
                     </button>
-                </div>
-            {/if}
+                {/if}
+            </div>
             {#snippet syncNode(items: typeof allDocs, depth: number)}
                 {#each items as d (d.id)}
                     {@const source = sourceLabel(d)}
@@ -439,7 +426,7 @@
                                 class="accent-[var(--blue)]"
                                 data-testid={`sync-toggle-${d.id}`}
                             />
-                            <span class="truncate">
+                            <span class="min-w-0 [overflow-wrap:anywhere]">
                                 {d.type === 'folder' ? `${d.name}/` : d.name}
                             </span>
                             {#if source}
@@ -455,7 +442,7 @@
                                     class="shrink-0 {source ? '' : 'ml-auto'}"
                                     style="color: var(--gray-6); font-size: 11px"
                                 >
-                                    {gb(treeSize(d.id))}
+                                    {formatSize(treeSize(d.id))}
                                 </span>
                             {/if}
                         </label>
@@ -466,7 +453,7 @@
                 {/each}
             {/snippet}
             <div
-                class="mt-4 flex max-h-96 flex-col overflow-y-auto text-[13px]"
+                class="flex max-h-96 flex-col overflow-y-auto text-[13px]"
                 style="color: var(--gray-b)"
             >
                 {#if syncLoad === 'loading'}
@@ -484,6 +471,11 @@
                     {@render syncNode(childrenOf.get('') ?? [], 0)}
                 {/if}
             </div>
+            {#if syncLoad === 'ready' && allDocs.length > 0}
+                <p class="setting-detail mt-2">
+                    Availability reflects the last server check. EPUBs use converted previews. Sizes include edit history.
+                </p>
+            {/if}
             {#if exclusionSaveFailed}
                 <p role="alert" class="mt-3 text-[13px]" style="color: var(--red)">
                     Could not confirm the sync change. Try again.
@@ -498,25 +490,17 @@
         </section>
     {/if}
 
-    <section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)">
-        <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Developer</h2>
-        <p class="mt-1.5 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-            Build your own app on your notes with the weft API. (Pairing and revoking your
-            tablet lives under Your tablet above.)
-        </p>
-        <div class="mt-4 flex gap-6">
-            <a href="/settings/keys" class="wf-link" data-testid="manage-keys">API keys →</a>
-            <a href={docsUrl()} class="wf-link">API reference →</a>
+    <section class="settings-section" aria-labelledby="developer-heading">
+        <h2 id="developer-heading">Developer</h2>
+        <div class="setting-row">
+            <p class="setting-detail">Build apps that use your notes with the <a href={docsUrl()} class="wf-link">Weft API</a>.</p>
+            <a href="/settings/keys" class="setting-action" data-testid="manage-keys">API keys</a>
         </div>
     </section>
 
-    <!-- Server -->
-    <section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)">
-        <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Server</h2>
-        <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
-            By default weft uses the hosted service. Self-host by running your own weft
-            server and pointing the app at it.
-        </p>
+    <section class="settings-section" aria-labelledby="server-heading">
+        <h2 id="server-heading">Server</h2>
+        <p class="setting-detail mt-2">Use Weft’s hosted service or connect to your own server.</p>
 
         <div class="mt-5 space-y-3">
             <label class="flex items-start gap-3">
@@ -541,11 +525,138 @@
             </label>
         </div>
 
-        <button onclick={save} class="wf-link mt-6 cursor-pointer" data-testid="save-connection">
-            {saved ? 'Saved, reloading…' : 'Save & reload →'}
+        <button type="button" onclick={save} class="setting-action mt-5" data-testid="save-connection">
+            {saved ? 'Saved, reloading…' : 'Save & reload'}
         </button>
     </section>
   </main>
 
   <SiteFooter />
 </div>
+
+<style>
+    .settings {
+        width: 100%;
+        max-width: 45rem;
+        margin-inline: auto;
+        padding-top: clamp(1.25rem, 3vw, 2.625rem);
+    }
+
+    h1 {
+        margin-bottom: 1.75rem;
+        color: var(--gray-f);
+        font-size: 2rem;
+        line-height: 1.2;
+    }
+
+    h2 {
+        color: var(--gray-e);
+        font-size: 1.125rem;
+        font-weight: 600;
+        line-height: 1.4;
+    }
+
+    .settings-section + .settings-section {
+        margin-top: 1.375rem;
+        padding-top: 1.5rem;
+        border-top: 1px solid var(--gray-2);
+    }
+
+    .settings-section :global(.setting-row) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        gap: .5rem 1rem;
+        padding-block: .75rem;
+    }
+
+    .settings-section :global(.setting-row + .setting-row),
+    .storage-usage + .sync-row {
+        border-top: 1px solid var(--gray-2);
+    }
+
+    .settings-section :global(.setting-label) {
+        color: var(--gray-e);
+        font-size: .875rem;
+        font-weight: 500;
+    }
+
+    .settings-section :global(.setting-detail) {
+        max-width: 66ch;
+        color: var(--gray-9);
+        font-size: .8125rem;
+        line-height: 1.55;
+    }
+
+    .settings-section :global(.setting-label + .setting-detail) {
+        margin-top: .2rem;
+    }
+
+    .settings-section :global(.setting-action) {
+        justify-self: start;
+        padding: .35rem .65rem;
+        border: 1px solid var(--gray-3);
+        border-radius: .3rem;
+        background: var(--gray-1);
+        color: var(--gray-e);
+        font-size: .8125rem;
+        line-height: 1.4;
+        text-align: center;
+        cursor: pointer;
+    }
+
+    .settings-section :global(.setting-action:hover:not(:disabled)) {
+        border-color: var(--gray-5);
+        background: var(--gray-2);
+    }
+
+    .settings-section :global(.setting-action:focus-visible) {
+        outline: 2px solid var(--blue);
+        outline-offset: 2px;
+    }
+
+    .settings-section :global(.setting-action:disabled) {
+        opacity: .55;
+        cursor: default;
+    }
+
+    .storage-usage {
+        display: grid;
+        gap: .5rem;
+        padding-block: .75rem;
+    }
+
+    .storage-label {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: .15rem 1rem;
+    }
+
+    progress {
+        width: 100%;
+        height: .3125rem;
+        appearance: none;
+        border: 0;
+        border-radius: 1rem;
+        background: var(--gray-2);
+        color: var(--blue);
+    }
+
+    progress::-webkit-progress-bar { border-radius: inherit; background: var(--gray-2); }
+    progress::-webkit-progress-value { border-radius: inherit; background: var(--blue); }
+    progress::-moz-progress-bar { border-radius: inherit; background: var(--blue); }
+
+    @media (max-width: 28rem) {
+        .settings-section :global(.setting-row:not(.compact-row)) {
+            grid-template-columns: minmax(0, 1fr);
+        }
+    }
+
+    @media (max-width: 22rem) {
+        .settings-section :global(.compact-row) {
+            grid-template-columns: minmax(0, 1fr);
+        }
+    }
+</style>
