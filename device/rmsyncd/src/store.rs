@@ -355,7 +355,7 @@ impl Store {
         file: &str,
         bytes: &[u8],
     ) -> std::io::Result<()> {
-        self.write_asset_if(doc, page, file, bytes, || true).map(|_| ())
+        self.write_asset_if(doc, page, file, bytes, false, || true).map(|_| ())
     }
 
     /// Install an image only while the expected resource remains unchanged.
@@ -365,6 +365,7 @@ impl Store {
         page: &str,
         file: &str,
         bytes: &[u8],
+        durable: bool,
         still_current: impl FnOnce() -> bool,
     ) -> std::io::Result<Option<u64>> {
         // Traversal guard: doc/page/file come from cloud JSON and are joined
@@ -375,16 +376,72 @@ impl Store {
                 "unsafe asset path",
             ));
         }
-        let dir = self.xochitl_dir.join(doc).join(page);
-        std::fs::create_dir_all(&dir)?;
-        atomic_write_checked(&dir.join(file), bytes, |staged| {
+        let dir = if durable {
+            std::fs::create_dir_all(&self.xochitl_dir)?;
+            self.initial_asset_directory(doc, page, true)?
+        } else {
+            let path = self.xochitl_dir.join(doc).join(page);
+            std::fs::create_dir_all(&path)?;
+            path
+        };
+        let mtime = atomic_write_checked(&dir.join(file), bytes, durable, |staged| {
             if !still_current() {
                 return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "asset changed during download"));
             }
             Ok(staged.metadata()?.modified().ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|time| time.as_millis() as u64))
-        })
+        })?;
+        if durable {
+            // The file's directory was flushed by the durable rename. Its
+            // parent links may also have been created for this first page.
+            sync_directory(&self.xochitl_dir.join(doc))?;
+            sync_directory(&self.xochitl_dir)?;
+        }
+        Ok(mtime)
+    }
+
+    fn initial_asset_directory(&self, doc: &str, page: &str, create: bool) -> std::io::Result<PathBuf> {
+        let document = self.xochitl_dir.join(doc);
+        let directory = document.join(page);
+        for path in [&document, &directory] {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Err(std::io::Error::other("invalid first-page asset directory")),
+                Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(path)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(directory)
+    }
+
+    pub(crate) fn certify_initial_asset(
+        &self, doc: &str, page: &str, file: &Path,
+    ) -> std::io::Result<()> {
+        let directory = self.initial_asset_directory(doc, page, false)?;
+        let parent = file.parent().ok_or_else(|| std::io::Error::other("asset has no directory"))?;
+        let nested = if parent == directory {
+            None
+        } else {
+            let root = directory.canonicalize()?;
+            if !parent.starts_with(&root) {
+                return Err(std::io::Error::other("initial asset is outside the page directory"));
+            }
+            Some(root)
+        };
+        std::fs::File::open(file)?.sync_all()?;
+        if let Some(root) = nested {
+            // A local asset link can resolve to a nested file. Flush every
+            // directory entry on the target path, as well as the link below.
+            for ancestor in parent.ancestors().take_while(|path| *path != root) {
+                sync_directory(ancestor)?;
+            }
+        }
+        sync_directory(&directory)?;
+        sync_directory(&self.xochitl_dir.join(doc))?;
+        sync_directory(&self.xochitl_dir)
     }
 
     /// Materialize a complete notebook catalogue before making it visible.
@@ -1086,17 +1143,55 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Write via temp file + fsync + atomic rename in the target directory.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    atomic_write_checked(path, bytes, |_| Ok(()))
+    atomic_write_checked(path, bytes, false, |_| Ok(()))
+}
+
+pub(crate) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_checked(path, bytes, true, |_| Ok(()))
+}
+
+pub(crate) const DURABLE_TEMP_PREFIX: &str = ".weft-durable-";
+
+#[cfg(test)]
+static DIRECTORY_SYNC_FAILURES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn fail_directory_sync_once(dir: &Path) {
+    DIRECTORY_SYNC_FAILURES.lock().unwrap().push(dir.to_path_buf());
+}
+
+pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut failures = DIRECTORY_SYNC_FAILURES.lock().unwrap();
+        if let Some(index) = failures.iter().position(|path| path == dir) {
+            failures.swap_remove(index);
+            return Err(std::io::Error::other("injected asset directory sync failure"));
+        }
+    }
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    std::fs::File::open(dir)?.sync_all()
 }
 
 fn atomic_write_checked<T>(
     path: &Path,
     bytes: &[u8],
+    durable_directory: bool,
     check: impl FnOnce(&std::fs::File) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
+    if durable_directory {
+        let directory = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let mut temp = tempfile::Builder::new().prefix(DURABLE_TEMP_PREFIX).tempfile_in(directory)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        let result = check(temp.as_file())?;
+        temp.persist(path).map_err(|error| error.error)?;
+        sync_directory(directory)?;
+        return Ok(result);
+    }
     let tmp = dir.join(format!(
         ".weft-tmp-{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("x")
