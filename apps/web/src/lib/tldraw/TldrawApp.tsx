@@ -842,7 +842,10 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
     const [draftDownloadFailed, setDraftDownloadFailed] = useState(false)
-    const [snapshotDrafts, setSnapshotDrafts] = useState<{ controller: StudioController; ids: string[] } | null>(null)
+    const [snapshotDrafts, setSnapshotDrafts] = useState<{
+        controller: StudioController
+        drafts: Awaited<ReturnType<StudioController['localSnapshotDrafts']>>
+    } | null>(null)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [readyController, setReadyController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
@@ -903,17 +906,19 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         [docId, pageId, replica],
     )
 
+    const refreshSnapshotDrafts = (replica?.account.clerkAccount && !replica.guardedSaves) ||
+        syncDetail.state === 'held' ? syncDetail.at : 0
     useEffect(() => {
         if (readyController !== controller || !controller.canRecoverLocalSnapshots) return
         let current = true
-        void controller.localSnapshotDraftIds().then(ids => {
-            if (current) setSnapshotDrafts({ controller, ids })
+        void controller.localSnapshotDrafts().then(drafts => {
+            if (current) setSnapshotDrafts({ controller, drafts })
         }).catch(() => {})
         return () => { current = false }
-    }, [controller, syncDetail.at, readyController])
+    }, [controller, refreshSnapshotDrafts, readyController])
 
-    const localSnapshotIds = snapshotDrafts?.controller === controller && controller.canRecoverLocalSnapshots
-        ? snapshotDrafts.ids : []
+    const localSnapshots = snapshotDrafts?.controller === controller && controller.canRecoverLocalSnapshots
+        ? snapshotDrafts.drafts : []
 
     // The session can certify its data before the controller has drawn it,
     // placed the camera, and installed editing listeners.
@@ -1253,7 +1258,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                 />
                 {!conflictDraft && labelDrafts === 'none' && status === 'synced' && 'Cloud '}
                 <span data-testid="sync-status">{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
-                {!conflictDraft && localSnapshotIds.length > 0 && <>
+                {!conflictDraft && localSnapshots.length > 0 && <>
                     <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
                 </>}
             </button>
@@ -1304,8 +1309,8 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                             </>
                         )}
                         {syncDetail.state === 'held' && (
-                            <p>These changes are saved in this browser. The relay cannot confirm them.
-                                Later edits on this page also stay here until the earlier changes are confirmed.</p>
+                            <p>{syncDetail.detail ?? 'These changes are saved in this browser. The relay cannot confirm them. ' +
+                                'Later edits on this page also stay here until the earlier changes are confirmed.'}</p>
                         )}
                         {syncDetail.state === 'offline' && (
                             <>
@@ -1358,10 +1363,10 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                                 {draftDownloadFailed && <span role="alert"> The saved changes could not be read.</span>}
                             </p>
                         )}
-                        {localSnapshotIds.length > 0 && (
+                        {localSnapshots.length > 0 && (
                             <div>
                                 <p>Local snapshot drafts are available to download. The relay may already have received these edits.</p>
-                                {localSnapshotIds.map(id => (
+                                {localSnapshots.map(({ id, queued }) => (
                                     <p key={id}><button type="button" onClick={() => {
                                         setDraftDownloadFailed(false)
                                         void controller.exportLocalSnapshotDraft(id).then(bytes => {
@@ -1371,7 +1376,17 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                                         }, () => {
                                             if (controller.canRecoverLocalSnapshots) setDraftDownloadFailed(true)
                                         })
-                                    }}>Download snapshot draft</button></p>
+                                    }}>Download snapshot draft</button>
+                                    {queued && <button type="button" onClick={() => {
+                                        setDraftDownloadFailed(false)
+                                        void controller.exportLocalSnapshotDraftQueue(id).then(bytes => {
+                                            if (!controller.canRecoverLocalSnapshots) return
+                                            if (bytes) downloadBytes(bytes, `${pageId}-${id}-queued-changes.json`, 'application/json')
+                                            else setDraftDownloadFailed(true)
+                                        }, () => {
+                                            if (controller.canRecoverLocalSnapshots) setDraftDownloadFailed(true)
+                                        })
+                                    }}>Download queued changes</button>}</p>
                                 ))}
                                 {draftDownloadFailed && <span role="alert"> The saved draft could not be read.</span>}
                             </div>
