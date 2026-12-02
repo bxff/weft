@@ -1205,10 +1205,10 @@ export class OfflineSession {
             )
         } catch (e) {
             if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
+            const relayUnavailable = e instanceof EngineFailure && e.error._tag === 'DeviceUnreachable'
             if (e instanceof EngineFailure && e.error._tag === 'GuardedSaveHeld' && this.pendingOps.length) {
                 this.status({ state: 'held', ops: this.pendingOps.length })
-            } else if (e instanceof EngineFailure &&
-                (e.error._tag === 'DeviceUnreachable' || e.error._tag === 'GuardedSaveHeld')) {
+            } else if (relayUnavailable || (e instanceof EngineFailure && e.error._tag === 'GuardedSaveHeld')) {
                 this.status({ state: 'offline', ops: this.pendingCount })
             } else {
                 this.status({ state: 'error', detail: String(e) })
@@ -1216,9 +1216,9 @@ export class OfflineSession {
                 const kind = e instanceof EngineFailure ? 'engine' : 'codec'
                 this.reportFailure(kind, tag, errorMessage(e), { pendingOps: this.pendingOps.length })
             }
-            // Un-pushed local edits must not sit out the full 15s retry tick;
-            // retry on a short exponential fuse instead. Success resets it above.
-            if (this.pendingCount > 0) this.scheduleQuickRetry()
+            // A page without a local checkpoint and edits waiting to be sent
+            // can both use the bounded retry ahead of the regular poll.
+            if (this.pendingCount > 0 || (!this.bootstrapped && relayUnavailable)) this.scheduleQuickRetry()
         }
     }
 

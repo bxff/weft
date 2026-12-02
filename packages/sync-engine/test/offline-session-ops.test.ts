@@ -9,7 +9,7 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { OfflineSession } from '../src/offline-session'
 import { MemoryStorage, type StorageEntry } from '../src/storage'
 import { FakeDaemon } from '../src/fake-daemon'
-import type { ViewPatch } from '../src/types'
+import { EngineFailure, type ViewPatch } from '../src/types'
 import type { Transport } from '../src/transport'
 import { applyOps, type LocalOp } from '../src/apply-ops'
 import { applyInkDeltas, encodeOp, idToOpRef, lineBlockToAddOp, OP_END, type AddItemOp } from '../src/ops'
@@ -610,6 +610,31 @@ describe('OfflineSession op-mode', () => {
         expect(c.currentOverlay.shapes.map((s) => s.shapeId).sort()).toEqual(['shape:a', 'shape:a2'])
         a.dispose()
         c.dispose()
+    })
+
+    test('a transient first read retries before the regular poll', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const readSnapshot = daemon.getSnapshot.bind(daemon)
+        let reads = 0
+        daemon.getSnapshot = async (...args) => {
+            if (++reads === 1) throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'first read failed' })
+            return readSnapshot(...args)
+        }
+        let available = false
+        const session = await OfflineSession.open(new MemoryStorage(), daemon, DOC, PAGE, {
+            clientId: 'client-A', authorUuid: AUTHOR_A, retryIntervalMs: 100_000,
+            onPatch() {}, onPageAvailable() { available = true },
+        })
+        try {
+            const deadline = Date.now() + 2500
+            while (!available && Date.now() < deadline) await Bun.sleep(20)
+            expect(available).toBe(true)
+            expect(reads).toBe(2)
+            expect(session.pendingCount).toBe(0)
+        } finally {
+            session.dispose()
+        }
     })
 
     test('an incomplete (image) op publishes a snapshot the peer re-bootstraps from', async () => {
