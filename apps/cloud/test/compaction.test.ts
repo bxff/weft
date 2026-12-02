@@ -16,13 +16,14 @@
  * truncation.test.ts) so the contract is explicit, not implied.
  */
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   BelowFloorError,
   CloudStore,
+  UnsupportedEraseFold,
   RETENTION_KEEP_ALL,
   COMPACT_EVERY_N_OPS,
 } from "../src/store";
@@ -41,6 +42,8 @@ const U = "u";
 const D = "doc1";
 const P = "page1";
 const WEB_AUTHOR = "aaaaaaaa-0000-4000-a000-000000000001";
+const FOLDABLE = encodeOp({ op: "delete-object", id: "shape:gone", version: { ts: 1, actor: "web" } });
+const OPAQUE = new TextEncoder().encode('{"op":"future-page-property","value":"rotated"}');
 
 function freshStore(): CloudStore {
   return new CloudStore(
@@ -302,28 +305,67 @@ test("retention window snapshot-bound clamp: window wider than the log truncates
 });
 
 test("auto-trigger: crossing a COMPACT_EVERY_N_OPS boundary creates a checkpoint", () => {
-  // Drive appendOps past one COMPACT_EVERY_N_OPS boundary. This test is about
-  // the TRIGGER firing, so use valid-JSON ops with an UNKNOWN op type: they
-  // decode cleanly (stateAt won't throw) and both materializers ignore them
-  // (same contract as the revert marker), so the folded checkpoint is cheap.
   if (COMPACT_EVERY_N_OPS <= 0) return;
   const s = freshStore();
   expect(s.latestSnapshot(U, D, P)).toBeNull();
 
-  const opaque = (i: number) =>
-    new TextEncoder().encode(JSON.stringify({ type: "x-noop", i }));
   // just below the boundary: no compaction yet
   for (let i = 0; i < COMPACT_EVERY_N_OPS - 1; i++)
-    s.appendOps(U, D, P, [opaque(i)], "web");
+    s.appendOps(U, D, P, [FOLDABLE], "web");
   expect(s.latestSnapshot(U, D, P)).toBeNull();
 
   // the op that crosses the boundary fires auto-compaction
-  s.appendOps(U, D, P, [opaque(COMPACT_EVERY_N_OPS - 1)], "web");
+  s.appendOps(U, D, P, [FOLDABLE], "web");
   const snap = s.latestSnapshot(U, D, P);
   expect(snap).not.toBeNull();
   expect(snap!.opSeq).toBe(COMPACT_EVERY_N_OPS); // pinned at the boundary head
+  expect(decodeSnapshot(snap!.bytes).overlay.tombstones).toEqual({
+    "shape:gone": { ts: 1, actor: "web" },
+  });
   // keep-all: every op retained despite the auto-compaction.
   expect(s.opsSince(U, D, P, 0).length).toBe(COMPACT_EVERY_N_OPS);
+});
+
+test("automatic compaction leaves an unknown operation visible in the live tail", () => {
+  if (COMPACT_EVERY_N_OPS <= 0) return;
+  const s = freshStore();
+  s.putSnapshot(U, D, P, encodeSnapshot(RmDocument.empty(WEB_AUTHOR).serialize(), { shapes: [] }));
+  const base = s.latestSnapshot(U, D, P)!;
+  const { firstSeq } = s.appendOps(U, D, P, [OPAQUE], "web");
+  const compact = spyOn(s, "compact");
+  const { lastSeq } = s.appendOps(U, D, P, Array(COMPACT_EVERY_N_OPS - 1).fill(FOLDABLE), "web");
+  expect(s.latestOpSeq(U, D, P)).toBe(lastSeq);
+  const current = s.latestSnapshot(U, D, P)!;
+  expect(current).toEqual(base);
+  const tail = s.opsSince(U, D, P, current.opSeq);
+  expect(tail).toHaveLength(COMPACT_EVERY_N_OPS);
+  expect(tail[0]).toMatchObject({ seq: firstSeq, op: OPAQUE });
+  const extra = s.appendOps(U, D, P, [FOLDABLE], "web");
+  expect(s.latestOpSeq(U, D, P)).toBe(extra.lastSeq);
+  expect(s.latestSnapshot(U, D, P)).toEqual(base);
+  expect(compact).toHaveBeenCalledTimes(1);
+  const recovered = s.putSnapshot(U, D, P, base.bytes);
+  const afterRecovery = s.appendOps(U, D, P, Array(COMPACT_EVERY_N_OPS).fill(FOLDABLE), "web");
+  expect(s.latestSnapshot(U, D, P)?.seq).toBeGreaterThan(recovered);
+  expect(s.latestSnapshot(U, D, P)?.opSeq).toBe(afterRecovery.lastSeq);
+  expect(compact).toHaveBeenCalledTimes(2);
+  compact.mockRestore();
+});
+
+test("clearing history keeps an unknown operation needed by the retention boundary", () => {
+  const s = freshStore();
+  const rm = RmDocument.empty(WEB_AUTHOR).serialize();
+  s.putSnapshot(U, D, P, encodeSnapshot(rm, { shapes: [] }));
+  s.appendOps(U, D, P, [OPAQUE, FOLDABLE, FOLDABLE], "web");
+  // The publisher supplied the current checkpoint. The relay would still
+  // have to interpret the opaque operation to create a checkpoint just before it.
+  const publisherCheckpoint = s.putSnapshot(U, D, P, encodeSnapshot(rm, {
+    shapes: [], tombstones: { "shape:gone": { ts: 1, actor: "web" } },
+  }));
+  expect(() => s.clearPageHistory(U, D, P)).toThrow(UnsupportedEraseFold);
+  expect(s.truncationFloor(U, D, P)).toBe(0);
+  expect(s.latestSnapshotSeq(U, D, P)).toBe(publisherCheckpoint);
+  expect(s.opsSince(U, D, P, 0).map(row => row.op)).toEqual([OPAQUE, FOLDABLE, FOLDABLE]);
 });
 
 test("auto-trigger is a PER-PAGE op count, not the global op-log seq", () => {
@@ -334,25 +376,23 @@ test("auto-trigger is a PER-PAGE op count, not the global op-log seq", () => {
   const s = freshStore();
   const PA = "pageA";
   const PB = "pageB";
-  const opaque = (i: number) =>
-    new TextEncoder().encode(JSON.stringify({ type: "x-noop", i }));
 
   // Push page A right up to (but not over) its own per-page threshold, so the
   // GLOBAL seq is now COMPACT_EVERY_N_OPS - 1. Neither page has compacted.
   for (let i = 0; i < COMPACT_EVERY_N_OPS - 1; i++)
-    s.appendOps(U, D, PA, [opaque(i)], WEB_AUTHOR);
+    s.appendOps(U, D, PA, [FOLDABLE], WEB_AUTHOR);
   expect(s.latestSnapshot(U, D, PA)).toBeNull();
   expect(s.latestSnapshot(U, D, PB)).toBeNull();
 
   // ONE op to page B lands at global seq == COMPACT_EVERY_N_OPS. Under the fixed
   // per-page trigger, page B has only 1 of its OWN ops, so it must NOT compact —
   // even though the global seq just crossed a multiple.
-  s.appendOps(U, D, PB, [opaque(0)], WEB_AUTHOR);
+  s.appendOps(U, D, PB, [FOLDABLE], WEB_AUTHOR);
   expect(s.latestSnapshot(U, D, PB)).toBeNull(); // 1 own op -> no compaction
 
   // One more op to page A takes A to COMPACT_EVERY_N_OPS of its OWN ops -> A
   // compacts (pinned at A's real head), B still hasn't.
-  s.appendOps(U, D, PA, [opaque(COMPACT_EVERY_N_OPS)], WEB_AUTHOR);
+  s.appendOps(U, D, PA, [FOLDABLE], WEB_AUTHOR);
   const snapA = s.latestSnapshot(U, D, PA);
   expect(snapA).not.toBeNull();
   expect(snapA!.opSeq).toBe(s.latestOpSeq(U, D, PA)); // pinned at A's real head
