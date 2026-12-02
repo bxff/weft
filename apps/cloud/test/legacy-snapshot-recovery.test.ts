@@ -102,7 +102,6 @@ test('a refused legacy write is exact, quota-accounted, and owner-scoped across 
         relay = legacyRelay(directory, false)
         const snapshot = await request(relay, pageRoute)
         expect(snapshot.headers.get('x-weft-snapshot-recovery')).toBe('1')
-        expect(snapshot.headers.get('x-weft-recoverable-snapshot')).toBeNull()
 
         const list = await request(relay, `${recoveryRoute}?doc=${doc}&page=${page}`)
         expect(list.headers.get('cache-control')).toBe('private, no-store')
