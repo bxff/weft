@@ -284,11 +284,18 @@ export const richTextConfig = {
     extensions: [...stockExtensions, DeviceStyleAttr, DeviceInput, PreserveLabelCaret],
     onBeforeCreate({ editor }: { editor: TextEditor }) {
         if (isDeviceColumn(editor)) {
-            editor.setOptions({ enableInputRules: deviceRules, enablePasteRules: deviceRules })
-            // Native toolbar entry has no click position or select-all event.
-            // Preserve changes made before the SDK's delayed focus('end') retry.
+            const initializeText = editor.options.onCreate
+            editor.setOptions({ autofocus: 'end', enableInputRules: deviceRules, enablePasteRules: deviceRules })
             queueMicrotask(() => {
-                if (!editor.isDestroyed) entryFocusState.set(editor, editor.state)
+                if (editor.isDestroyed) return
+                // Start at the toolbar's default caret. Apply any SDK entry hint
+                // before typing and prevent TipTap from refocusing on a later frame.
+                editor.setOptions({ autofocus: false })
+                editor.off('create', initializeText)
+                if (editor.view.dom.isConnected) editor.view.focus()
+                initializeText({ editor })
+                // The SDK still retries focus after entry. Keep any intervening edits or moves.
+                entryFocusState.set(editor, editor.state)
             })
             return
         }
