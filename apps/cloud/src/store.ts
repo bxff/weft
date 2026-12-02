@@ -623,6 +623,20 @@ export class CloudStore {
                 DELETE FROM page_native_branch_receipts
                 WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
             END;
+            -- Keep the confirmed tablet base and the most recently offered
+            -- head independently of checkpoint retention.
+            CREATE TABLE IF NOT EXISTS page_native_observations (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
+                confirmed_revision TEXT, confirmed_sha256 TEXT,
+                offered_revision TEXT NOT NULL, offered_sha256 TEXT NOT NULL,
+                PRIMARY KEY (user_id, doc, page, device)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS page_native_observations_device
+                ON page_native_observations(user_id, device);
+            CREATE TRIGGER IF NOT EXISTS page_native_observations_revoked
+              AFTER DELETE ON device_tokens BEGIN
+                DELETE FROM page_native_observations WHERE user_id=OLD.user_id AND device=OLD.id;
+              END;
             -- Truncation floor: the highest op seq retention deleted for a page
             -- (absent/0 = nothing truncated). Persisted explicitly, never derived
             -- from MIN(page_ops.seq), which cannot distinguish "truncated below X"
@@ -1904,6 +1918,88 @@ export class CloudStore {
     return reconstructRm(snapRm, ops, DEVICE_BRIDGE_AUTHOR, checkpointErases);
   }
 
+  private nativeCausalBase(
+    user: string, doc: string, page: string, current: CloudPage, marker: string, allowOpOnly: boolean,
+  ): Uint8Array | null {
+    if (!marker) return null;
+    if (marker === current.revision) return current.bytes;
+    if (/^[0-9a-f]{64}$/.test(marker) && sha256hex(current.bytes) === marker) return current.bytes;
+    const claimed = allowOpOnly ? parseOpMarker(marker) : null;
+    if (claimed && claimed.snapSeq === undefined &&
+        claimed.opSeq === parseOpMarker(current.revision)?.opSeq) return current.bytes;
+    return this.reconstructAtMarker(user, doc, page, marker);
+  }
+
+  private nativeObservationDevice(user: string, token: string) {
+    const row = this.db.query<{ id: string | null }, [string, string]>(
+      "SELECT id FROM device_tokens WHERE user_id=? AND token=?",
+    ).get(user, token);
+    if (!row) return null;
+    if (row.id) return row.id;
+    const id = crypto.randomUUID();
+    this.db.run("UPDATE device_tokens SET id=? WHERE user_id=? AND token=?", [id, user, token]);
+    return id;
+  }
+
+  private offerNativeObservation(
+    user: string, doc: string, page: string, device: string,
+    offered: { revision: string; sha256: string }, confirmed?: { revision: string; sha256: string },
+  ) {
+    this.db.run(`INSERT INTO page_native_observations
+      (user_id,doc,page,device,confirmed_revision,confirmed_sha256,offered_revision,offered_sha256)
+      VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT(user_id,doc,page,device) DO UPDATE SET
+        confirmed_revision=COALESCE(excluded.confirmed_revision,confirmed_revision),
+        confirmed_sha256=COALESCE(excluded.confirmed_sha256,confirmed_sha256),
+        offered_revision=excluded.offered_revision, offered_sha256=excluded.offered_sha256
+      WHERE offered_revision<>excluded.offered_revision OR offered_sha256<>excluded.offered_sha256
+        OR (excluded.confirmed_revision IS NOT NULL AND
+            (confirmed_revision IS NOT excluded.confirmed_revision OR confirmed_sha256 IS NOT excluded.confirmed_sha256))`,
+      [user, doc, page, device, confirmed?.revision ?? null, confirmed?.sha256 ?? null, offered.revision, offered.sha256]);
+  }
+
+  /** Verify a tablet's retained base and issue the next observation in one view.
+   * A receipt survives normal pruning. It cannot override a contradictory base.
+   */
+  readNativeHistory(user: string, doc: string, page: string, token: string, basis?: { revision: string; sha256: string }) {
+    return this.db.transaction(() => {
+      const device = this.nativeObservationDevice(user, token);
+      if (!device) return { status: "unauthorized" } as const;
+      const current = this.isOpModePage(user, doc, page)
+        ? this.reconstructDevicePage(user, doc, page) : this.getPage(user, doc, page);
+      if (!current) {
+        return basis ? { status: "basis-changed" } as const : { status: "ok", page: null } as const;
+      }
+      if (basis && !this.confirmsNativeObservation(user, doc, page, device, current, basis)) {
+        return { status: "basis-changed" } as const;
+      }
+      this.offerNativeObservation(user, doc, page, device, { revision: current.revision, sha256: sha256hex(current.bytes) }, basis);
+      return { status: "ok", page: current } as const;
+    }).immediate();
+  }
+
+  private confirmsNativeObservation(
+    user: string, doc: string, page: string, device: string,
+    current: CloudPage, basis: { revision: string; sha256: string },
+  ) {
+    const legacy = /^[a-f0-9]{64}$/.test(basis.revision) && basis.sha256 === basis.revision;
+    if (!legacy) {
+      const known = parseOpMarker(basis.revision);
+      const head = parseOpMarker(current.revision);
+      if (!known || !head || known.opSeq > head.opSeq ||
+          (known.snapSeq !== undefined && known.snapSeq > head.snapSeq!)) return false;
+    }
+    const retained = this.nativeCausalBase(user, doc, page, current, basis.revision, true);
+    if (retained) return sha256hex(retained) === basis.sha256;
+    if (legacy && this.db.query(
+      "SELECT 1 FROM changes WHERE user_id=? AND doc=? AND page=? AND revision=? LIMIT 1",
+    ).get(user, doc, page, basis.revision)) return true;
+    return this.db.query(
+      `SELECT 1 FROM page_native_observations WHERE user_id=?1 AND doc=?2 AND page=?3 AND device=?4
+        AND ((confirmed_revision=?5 AND confirmed_sha256=?6) OR (offered_revision=?5 AND offered_sha256=?6))`,
+    ).get(user, doc, page, device, basis.revision, basis.sha256) !== null;
+  }
+
   /** A reconstructable state isn't always a state ever published for this page. */
   private hasPublishedNativeBase(user: string, doc: string, page: string, marker: string): boolean {
     if (/^[0-9a-f]{64}$/.test(marker)) {
@@ -2091,9 +2187,12 @@ export class CloudStore {
     originClient = "rmsyncd",
     checkStorage?: (before: number, after: number) => void,
     sharedTablet = false,
-    nativeProof?: { baseSha256: string | null },
+    nativeProof?: { baseSha256: string | null; historyToken?: string },
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const publish = () => this.publishPage(user, doc, page, () => {
+      const historyToken = nativeProof?.historyToken;
+      const historyDevice = historyToken ? this.nativeObservationDevice(user, historyToken) : null;
+      if (historyToken && !historyDevice) throw new SharedTabletBaseUnavailable();
       const before = checkStorage ? this.usageBytes(user, "created") : 0;
       const stagedCount = this.stagedPageFiles!.length;
       let promoted = false;
@@ -2119,6 +2218,13 @@ export class CloudStore {
         promoted = true;
       }
       const result = this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof);
+      if (historyDevice && result.nativeSha256) {
+        const baseSha256 = nativeProof?.baseSha256;
+        const basis = baseSha256 && parseOpMarker(baseRevision) ? { revision: baseRevision, sha256: baseSha256 } : undefined;
+        this.offerNativeObservation(user, doc, page, historyDevice, {
+          revision: result.revision, sha256: result.nativeSha256,
+        }, basis);
+      }
       if (promoted && !result.changed) {
         this.recordOpChange(user, doc, page, originClient);
         result.changed = true; // invalidate revision ETags on mode change
@@ -2162,16 +2268,10 @@ export class CloudStore {
     }
     const unchanged = Buffer.compare(prev, bytes) === 0;
     if (unchanged && !nativeProof) return { revision, changed: false, merged: false };
-    const legacyBase = /^[0-9a-f]{64}$/.test(baseRevision);
-    const matchingOpHead = nativeProof && claimed && current &&
-      claimed.snapSeq === undefined && claimed.opSeq === current.opSeq;
-    const causalBase = baseRevision === revision || matchingOpHead ||
-        (legacyBase && sha256hex(prev) === baseRevision)
-      ? prev
-      : baseRevision ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
+    const causalBase = this.nativeCausalBase(user, doc, page, before, baseRevision, nativeProof !== undefined);
     // A restored relay can reuse both counters for different bytes. Bind the
     // claimed base before using it to infer removals or acknowledging a retry.
-    const baseSha = legacyBase ? baseRevision : nativeProof?.baseSha256;
+    const baseSha = /^[0-9a-f]{64}$/.test(baseRevision) ? baseRevision : nativeProof?.baseSha256;
     if (nativeProof && baseRevision && (!causalBase || sha256hex(causalBase) !== baseSha)) {
       throw new SharedTabletBaseUnavailable();
     }

@@ -232,9 +232,10 @@ for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'invalid-so
             hostname: '127.0.0.1', port: 0,
             async fetch(req) {
                 const { pathname, search } = new URL(req.url)
+                const file = pathname === ink + '-with-history' ? ink : pathname
                 if (pathname === '/api/changes') ticks++
-                if (req.method === 'PUT' && (pathname === ink || pathname === pdf)) {
-                    attempts.push({ file: pathname, afterInventory: accepted })
+                if (req.method === 'PUT' && (file === ink || file === pdf)) {
+                    attempts.push({ file, afterInventory: accepted })
                 }
                 // With the temporary failure the tablet starts before the relay
                 // is reachable. Restore service when its normal poll begins.
@@ -244,8 +245,8 @@ for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'invalid-so
                     return new Response(null, { status: 503 })
                 }
                 if (req.method === 'PUT') {
-                    if (failure === 'temporary' && (pathname === ink || pathname === pdf) &&
-                        attempts.filter((a) => a.file === pathname && a.afterInventory).length === 1) {
+                    if (failure === 'temporary' && (file === ink || file === pdf) &&
+                        attempts.filter((a) => a.file === file && a.afterInventory).length === 1) {
                         return new Response(null, { status: 503 })
                     }
                     if (pathname === pdf && failure === 'edge-timeout' &&
@@ -266,7 +267,7 @@ for (const failure of ['temporary', 'edge-timeout', 'truncated-ack', 'invalid-so
                 }
                 const response = await fetch(new Request(cloudUrl + pathname + search, req))
                 if (pathname === '/api/documents' && req.method === 'PUT' && response.ok) accepted = true
-                if (failure === 'truncated-ack' && pathname === ink && req.method === 'PUT' &&
+                if (failure === 'truncated-ack' && file === ink && req.method === 'PUT' &&
                     response.ok && attempts.filter((a) => a.file === ink).length === 1) {
                     // The relay committed the page; the tablet did not receive
                     // a usable acknowledgment and must safely replay it.
@@ -435,7 +436,7 @@ itDaemon('the daemon uploads a tablet edit while remote page wakes keep arriving
                 }
                 return Response.json({ changes: [] })
             }
-            const editedPage = request.method === 'PUT' && pathname === ink &&
+            const editedPage = request.method === 'PUT' && (pathname === ink || pathname === ink + '-with-history') &&
                 bytesEqual(new Uint8Array(await request.clone().arrayBuffer()), changed)
             const response = await fetch(new Request(cloudUrl + pathname + search, request))
             if (editedPage && response.ok) {
