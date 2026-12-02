@@ -16,7 +16,7 @@ function entry(id: string, name: string, extra = {}) {
 }
 
 // Tiny synthetic deflated stock-shaped ZIPs; no user's notes or OS ZIP tool.
-function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc = false) {
+function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc = false, page = '{}') {
     const local: Buffer[] = []
     const central: Buffer[] = []
     let offset = 0
@@ -26,7 +26,7 @@ function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc 
         const filename = Buffer.from(name)
         const data = Buffer.from(name.endsWith('.metadata') ? '{"type":"DocumentType"}'
             : name.endsWith('.content') ? JSON.stringify({ fileType: original === 'missing-pdf' ? 'pdf' : original ?? 'notebook' })
-            : '{}')
+            : name.endsWith('.rm') ? page : '{}')
         const compressed = deflateRawSync(data)
         const header = Buffer.alloc(30)
         header.writeUInt32LE(0x04034b50)
@@ -422,5 +422,30 @@ test('desktop backup requires its loopback origin and session and verifies saved
                 expect(verified.report.documents[0].error).toContain('checksum')
                 expect(requests).toEqual(['/documents/', `/download/${journal}/rmdoc`, '/documents/'])
             } finally { wizard.stop(true) }
+        })
+})
+
+test('saved verification rejects an archive replaced between the checksum and ZIP checks', async () => {
+    const note = archive(journal)
+    const replacement = archive(journal, undefined, false, '[]')
+    expect(replacement).toHaveLength(note.length)
+    await withTablet(path => path === '/documents/' ? Response.json([entry(journal, 'Notebook')]) : new Response(note),
+        async (origin, output) => {
+            expect(await backupLibrary({ output }, origin)).toBe('complete')
+            const archivePath = join(output, 'library/Notebook.rmdoc')
+            const replacementPath = join(output, 'replacement.rmdoc')
+            await writeFile(replacementPath, replacement)
+            const result = Bun.spawn([
+                process.execPath, '--preload', join(import.meta.dir, 'backup-fixture-preload.ts'), '--eval',
+                `import { verifyStockBackup } from ${JSON.stringify(join(import.meta.dir, '../src/backup.ts'))};
+                console.log(JSON.stringify(await verifyStockBackup(${JSON.stringify(output)})));`,
+            ], {
+                env: { ...process.env, WEFT_TEST_REPLACE_SAVED_ARCHIVE: replacementPath }, stdout: 'pipe', stderr: 'inherit',
+            })
+            const report = await new Response(result.stdout).json()
+            expect(await result.exited).toBe(0)
+            expect(await readFile(archivePath)).toEqual(replacement)
+            expect(report.downloadComplete).toBe(false)
+            expect(report.documents[0].error).toContain('changed while it was being checked')
         })
 })

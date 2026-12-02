@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
 import { get, type IncomingMessage } from 'node:http'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { addAbortSignal, Transform } from 'node:stream'
@@ -468,15 +468,26 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             if (canonical !== filename || isAbsolute(local) || !local.startsWith('library' + sep)) {
                 throw Error('The archive is outside the backup folder')
             }
-            const info = await stat(filename)
-            if (!info.isFile() || info.size !== prior.archiveBytes) throw Error('The saved archive size changed')
+            const info = await lstat(filename, { bigint: true })
+            const archiveBytes = Number(info.size)
+            if (!info.isFile() || !Number.isSafeInteger(archiveBytes) || archiveBytes !== prior.archiveBytes) {
+                throw Error('The saved archive size changed')
+            }
             const hash = createHash('sha256')
             for await (const chunk of createReadStream(filename, { signal })) hash.update(chunk)
             if (hash.digest('hex') !== prior.archiveSha256) throw Error('The saved archive checksum no longer matches')
             const archiveType = await verifyArchive(filename, document, signal)
+            // The checksum and ZIP reader open the path separately. Confirm
+            // they checked the file that still occupies this backup slot.
+            const currentPath = await realpath(filename)
+            const current = await lstat(filename, { bigint: true })
+            if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino || current.size !== info.size ||
+                current.mtimeNs !== info.mtimeNs || current.ctimeNs !== info.ctimeNs || currentPath !== filename) {
+                throw Error('The saved archive changed while it was being checked')
+            }
             signal?.throwIfAborted()
-            totalArchiveBytes += info.size
-            documents.push({ ...prior, archiveType, overUsbImportLimit: info.size > USB_IMPORT_LIMIT })
+            totalArchiveBytes += archiveBytes
+            documents.push({ ...prior, archiveType, overUsbImportLimit: archiveBytes > USB_IMPORT_LIMIT })
         } catch (error) {
             documents.push({ document, error: describe(error) })
         }
