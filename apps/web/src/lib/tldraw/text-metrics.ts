@@ -232,7 +232,7 @@ export function canvasMeasure(): MeasureFn {
     }
     measure.japaneseFontReady = () => japaneseReady ??= !getContext() ||
         (document.fonts?.check("16px 'RM Noto Japanese'", '日') ?? false)
-    measure.emojiFontReady = (family) => {
+    if (typeof document !== 'undefined' && document.fonts) measure.emojiFontReady = (family) => {
         const cached = emojiReadiness.get(family)
         if (cached !== undefined) return cached
         const sample = family === EMOJI_FONT ? '😀' : '♥︎'
@@ -362,8 +362,9 @@ function isHiddenBreak(text: string): boolean {
 
 function availableEmojiParts(text: string, measure?: MeasureFn, italic = false): EmojiPart[] | undefined {
     if (!measure?.emojiFontReady) return undefined
-    const parts = emojiParts(text, italic)
-    if (parts?.every(part => !part.family || measure.emojiFontReady!(part.family))) return parts
+    // A custom measurer can supply its own emoji geometry. The device
+    // renderer owns these advances before the browser paints the face.
+    return emojiParts(text, italic)
 }
 
 export function positionedEmojiParts(
@@ -607,7 +608,7 @@ export function glyphAdvanceInk(
         if (ticks !== undefined) return ticks / 64
     }
     const japanese = japaneseAdvances.get(ch)?.ink[m.emInk]
-    if (japanese !== undefined && (!measure || measure.japaneseFontReady?.())) return japanese
+    if (japanese !== undefined && (!measure || measure.japaneseFontReady)) return japanese
     const missing = missingGlyph(ch, m.emInk, nativeTextWeight(m.emInk, span), span?.italic)
     if (missing) return missing.widthInk
     if (measure) return measure(ch, canvasFont(m, span, undefined, measure.nativeSize)) *
@@ -637,7 +638,7 @@ function pairKernInk(m: StyleMetrics, span: SpanStyle | undefined, previous: str
     if (!previous) return 0
     // In …*⃣ the base stays in the preceding primary face run. The FE0F
     // of …*️⃣ breaks that kerning pair before the emoji combining mark.
-    if (measure?.emojiFontReady?.(EMOJI_FONT)) next = emojiKerningBase(next) ?? next
+    if (measure?.emojiFontReady) next = emojiKerningBase(next) ?? next
     const face = spanFontKey(m, span)
     const forms = openLigatures(face)
     const primary = OPEN_FONT_ADVANCES[face]
@@ -895,8 +896,8 @@ export function textPaintSpans(source: readonly TextSpan[]): readonly TextSpan[]
 
 /** The live editor shapes Noto JP at its design advance. Apply the same
  * FreeType advance rounding as the saved layout between whole graphemes. */
-export function japaneseEditorSpacing(spans: readonly TextSpan[], style: StyleMetrics) {
-    const ranges: { from: number; to: number; spacingInk: number }[] = []
+export function japaneseEditorSpacing(spans: readonly TextSpan[], style: StyleMetrics, paintReady = true) {
+    const ranges: { from: number; to: number; spacingInk: number; widthInk?: number }[] = []
     let offset = 0
     for (const span of scriptFontSpans(textPaintSpans(spans), style)) {
         if (span.family) {
@@ -911,6 +912,12 @@ export function japaneseEditorSpacing(spans: readonly TextSpan[], style: StyleMe
             if (!advances || primary?.[segment] !== undefined) continue
             const ink = advances.ink[style.emInk]
             if (ink === undefined) continue
+            // A system fallback face can have a different advance. Give each
+            // unloaded glyph its native width without stretching its outline.
+            if (!paintReady) {
+                ranges.push({ from, to: offset, spacingInk: 0, widthInk: ink })
+                continue
+            }
             const spacingInk = ink - advances.designEm * style.emInk
             if (!spacingInk) continue
             const last = ranges.at(-1)
@@ -1128,6 +1135,51 @@ function measureShapedText(spans: readonly TextSpan[], m: StyleMetrics, measure:
     }
 }
 
+/** Only the fonts that can affect a Canvas advance. Table-backed glyphs
+ * still lay out without waiting for their paint faces. */
+export function contextualFontLoads(paragraphs: readonly LayoutParagraph[]): { font: string; text: string }[] {
+    const requests = new Map<string, Set<string>>()
+    const add = (font: string, text: string) => {
+        const sample = requests.get(font) ?? new Set<string>()
+        for (const char of text) if (!/^[\p{Default_Ignorable_Code_Point}\p{Control}]$/u.test(char)) sample.add(char)
+        if (sample.size) requests.set(font, sample)
+    }
+    for (const paragraph of paragraphs) {
+        const text = paragraph.spans.map(span => span.text).join('')
+        if (!/[^\x00-\x7f]/.test(text)) continue
+        const m = metricsFor(paragraph.style, paragraph.sizeCode, paragraph.indentLevel)
+        const direction = paragraphDirection(text)
+        const sized = (name: string) => "'Weft " + name + ' ' + m.emInk + "'"
+        for (const span of scriptFontSpans(textPaintSpans(paragraph.spans), m)) {
+            const primary = OPEN_FONT_ADVANCES[spanFontKey(m, span)]
+            const capture: MeasureFn = (value, font) => {
+                if (!font.includes(',')) {
+                    add(font, value)
+                    return 0
+                }
+                for (const char of value.normalize('NFC')) {
+                    const family = primary?.[char] !== undefined ? sized('Text')
+                        : openFallbackWidths.has(char) ? sized('Fallback')
+                        : devanagariWidths.has(char) ? sized('Devanagari')
+                        : /\p{Script_Extensions=Arabic}/u.test(char) ? sized('Arabic')
+                        : /\p{Script_Extensions=Hebrew}/u.test(char) ? sized('Hebrew')
+                        : japaneseAdvances.has(char) ? "'RM Noto Japanese'"
+                        : m.fontKey === 'serifSmall' ? "'RM Noto Serif'" : "'RM Noto Sans'"
+                    add(canvasFont(m, span, family, true), char)
+                }
+                return 0
+            }
+            capture.nativeSize = true
+            capture.supportsShaping = () => true
+            capture.emojiFontReady = () => true
+            capture.japaneseFontReady = () => true
+            if (direction) measureShapedText([span], m, capture, direction)(0, span.text.length)
+            else penPositions(span.text, m, span, capture)
+        }
+    }
+    return Array.from(requests, ([font, chars]) => ({ font, text: Array.from(chars).join('') }))
+}
+
 type WrapBreak = { next: number; paintEnd: number; hyphenInk?: number }
 
 interface MeasuredUnit {
@@ -1340,7 +1392,7 @@ function openFallbackRuns(spans: readonly TextSpan[], m: StyleMetrics, measure?:
         const primary = OPEN_FONT_ADVANCES[spanFontKey(m, span)]
         const usesFallback = (ch: string) => primary?.[ch] === undefined && openFallbackWidths.has(ch) &&
             (ch === ZERO_WIDTH_SPACE || !IGNORABLE.test(ch))
-        const modifier = /\p{Emoji_Modifier}/u.test(span.text) && measure?.emojiFontReady?.(EMOJI_FONT)
+        const modifier = /\p{Emoji_Modifier}/u.test(span.text) && !!measure?.emojiFontReady
         if (modifier || Array.from(span.text.normalize('NFC')).some(ch => usesFallback(ch) || devanagariWidths.has(ch) || garamondGlyph(ch, span.italic))) {
             let start = offset
             let generic = false

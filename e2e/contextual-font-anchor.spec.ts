@@ -1,0 +1,144 @@
+import { expect, test, type Page } from '@playwright/test'
+import type { Editor, TLShapeId } from 'tldraw'
+import type { StudioController } from '../apps/web/src/lib/tldraw/controller'
+import { deleteText, insertText, linearizeRootText, RmDocument, rootTextCharPositions, writeBlocks } from '../packages/rm-format/src/index'
+import { anchoredReflowPushes } from './device-blob'
+import { useCloudMode } from './cloud-mode'
+
+useCloudMode({ managedHosted: true })
+test.use({ serviceWorkers: 'block' })
+
+const AUTHOR = 'aaaaaaaa-0000-4000-a000-000000000001'
+const DOC = '11111111-1111-4111-a111-111111111111'
+const source = 'A سلام سلام سلام Z'
+const arabicFont = '/fonts/weft-fallback/WeftArabic-32-400.woff2'
+const inkSelector = '.tl-shape[data-shape-type="draw"]'
+
+function endpoint(id: string) {
+    return '/api/documents/' + DOC + '/pages/' + id + '/rm'
+}
+
+async function anchoredText(text: string) {
+    const { first } = await anchoredReflowPushes()
+    const doc = RmDocument.parse(first)
+    const root = doc.rootTextBlock!.text
+    deleteText(doc, rootTextCharPositions(root).map(char => char.id))
+    root.width = 224
+    root.posX = -360
+    root.posY = 240
+    insertText(doc, null, text, { authorUuid: AUTHOR })
+    const target = rootTextCharPositions(root).find(char => !char.deleted && char.offset === text.lastIndexOf('سلام'))
+    const group = doc.blocks.find(block => block.type === 'treeNode' && block.anchorId)
+    if (target && group?.type === 'treeNode' && group.anchorId) group.anchorId.value = target.id
+    return doc
+}
+
+async function holdArabic(page: Page) {
+    let release!: () => void
+    const ready = new Promise<void>(resolve => { release = resolve })
+    await page.route('**' + arabicFont, async route => {
+        await ready
+        await route.continue().catch(() => {})
+    })
+    return { release, started: page.waitForRequest(request => new URL(request.url()).pathname === arabicFont) }
+}
+
+async function projection(page: Page) {
+    return page.evaluate(() => {
+        const { __weftEditor: editor, __weftController: controller } = window as unknown as {
+            __weftEditor?: Editor
+            __weftController?: StudioController
+        }
+        const column = editor?.getCurrentPageShapes().find(shape => shape.type === 'device-text')
+        const stroke = editor?.getCurrentPageShapes().find(shape => shape.type === 'draw')
+        if (!column || !stroke) return null
+        const rows = Array.from(document.querySelectorAll(
+            '.tl-shape[data-shape-type="device-text"] g[text-rendering="geometricPrecision"] > g',
+        ), item => item.textContent!.trimEnd())
+        return { rows, offset: stroke.meta.weftAnchorY, editable: controller?.canEditDeviceText }
+    })
+}
+
+const paint = (doc: RmDocument) => writeBlocks(doc.blocks.filter(block =>
+    block.type === 'sceneLineItem' || (block.type === 'treeNode' && block.anchorId),
+))
+
+test('cold contextual text projects its native wrap and anchor only after its local face is ready', async ({ page, request }) => {
+    const initial = await anchoredText(source)
+    const id = crypto.randomUUID()
+    expect((await request.put(endpoint(id), { data: Buffer.from(initial.serialize()) })).ok()).toBe(true)
+    const held = await holdArabic(page)
+    try {
+        await page.goto('/app/' + DOC + '/' + id, { waitUntil: 'domcontentloaded' })
+        await held.started
+        await expect(page.locator(inkSelector)).toHaveCount(0)
+        expect(await projection(page)).toBeNull()
+        held.release()
+
+        await expect.poll(() => projection(page)).toEqual({
+            rows: ['A سلام سلام', 'سلام Z'], offset: 363.5, editable: true,
+        })
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await expect.poll(() => projection(page)).toEqual({
+            rows: ['A سلام سلام', 'سلام Z'], offset: 363.5, editable: true,
+        })
+        expect(paint(RmDocument.parse(await (await request.get(endpoint(id))).body()))).toEqual(paint(initial))
+    } finally {
+        held.release()
+    }
+})
+
+for (const change of ['local edit', 'remote resync'] as const) {
+    test('Latin remains available while Arabic loads for a ' + change, async ({ page, request }) => {
+        const initial = await anchoredText('A')
+        const id = crypto.randomUUID()
+        expect((await request.put(endpoint(id), { data: Buffer.from(initial.serialize()) })).ok()).toBe(true)
+        const held = await holdArabic(page)
+        const read = async () => RmDocument.parse(await (await request.get(endpoint(id))).body())
+        const content = (doc: RmDocument) => linearizeRootText(doc.tree().rootText!)
+            .flatMap(p => p.spans.map(span => span.text)).join('')
+        try {
+            await page.goto('/app/' + DOC + '/' + id, { waitUntil: 'domcontentloaded' })
+            await held.started
+            await expect.poll(async () => (await projection(page))?.rows).toEqual(['A'])
+            const accepted = (await projection(page))!
+            if (change === 'local edit') {
+                await page.evaluate(() => {
+                    const editor = (window as unknown as { __weftEditor: Editor }).__weftEditor
+                    editor.setEditingShape('shape:device-text' as TLShapeId)
+                })
+                const paragraph = page.locator('.ProseMirror p')
+                await expect(paragraph).toHaveText('A')
+                await paragraph.evaluate(el => {
+                    const range = document.createRange()
+                    range.selectNodeContents(el)
+                    range.collapse(false)
+                    const selection = document.getSelection()!
+                    selection.removeAllRanges()
+                    selection.addRange(range)
+                })
+                await page.keyboard.insertText(source.slice(1))
+                await expect(paragraph).toHaveText(source)
+                await page.keyboard.press('Escape')
+                await expect(paragraph).toHaveCount(0)
+            } else {
+                const incoming = await anchoredText(source)
+                expect((await request.put(endpoint(id), { data: Buffer.from(incoming.serialize()) })).ok()).toBe(true)
+                await page.evaluate(async () => {
+                    const controller = (window as unknown as {
+                        __weftController: { session: { reconcile(): Promise<void> } }
+                    }).__weftController
+                    await controller.session.reconcile()
+                })
+            }
+            await expect.poll(() => projection(page)).toEqual({ ...accepted, editable: false })
+            if (change === 'local edit') expect(content(await read())).toBe('A')
+            held.release()
+            await expect.poll(async () => (await projection(page))?.rows).toEqual(['A سلام سلام', 'سلام Z'])
+            await expect.poll(async () => content(await read())).toBe(source)
+            if (change === 'local edit') expect(paint(await read())).toEqual(paint(initial))
+        } finally {
+            held.release()
+        }
+    })
+}

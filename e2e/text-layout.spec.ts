@@ -41,8 +41,11 @@ async function delayDeviceFonts(page: Page, fakeGlyph?: string, reject = false) 
             const measureText = CanvasRenderingContext2D.prototype.measureText
             CanvasRenderingContext2D.prototype.measureText = function (text) {
                 const metrics = measureText.call(this, text)
-                if (text === fakeGlyph && this.font.includes('RM Noto Sans')) {
-                    Object.defineProperty(metrics, 'width', { value: settled ? 320 : 5 })
+                // Shaped scripts reach Canvas in runs. Give each matching
+                // source glyph the injected advance even when the run grows.
+                const count = text.split(fakeGlyph).length - 1
+                if (count && (this.font.includes('RM Noto Sans') || this.font.includes('Weft Arabic'))) {
+                    Object.defineProperty(metrics, 'width', { value: count * (settled ? 320 : 5) })
                 }
                 return metrics
             }
@@ -338,10 +341,10 @@ test('changed fallback glyph widths reflow visible text, hitboxes and anchored i
     const { first } = await anchoredReflowPushes()
     const { RmDocument, insertText } = await import('../packages/rm-format/src/index')
     const doc = RmDocument.parse(first as never)
-    insertText(doc, null, '漢漢漢漢漢漢', { authorUuid: DEVICE_AUTHOR })
+    insertText(doc, null, 'ب ب ب ب ب ب ', { authorUuid: DEVICE_AUTHOR })
     const id = crypto.randomUUID()
     expect((await request.put(`/api/documents/${DOC}/pages/${id}/rm`, { data: Buffer.from(doc.serialize()) })).ok()).toBe(true)
-    await delayDeviceFonts(page, '漢')
+    await delayDeviceFonts(page, 'ب')
     await page.goto(`/app/${DOC}/${id}`)
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     const stroke = () => page.evaluate(() => {
@@ -1326,19 +1329,100 @@ test('an offline Latin notebook can introduce a Japanese glyph and preserve its 
     await expect(paragraph).toHaveText('Q日Q')
     await page.keyboard.press('Escape')
     await expect(text).toHaveText('Q日Q')
-    async function origins() {
-        return text.evaluate(async element => {
-            const fonts = await document.fonts.load("32px 'RM Noto Japanese'", '日')
-            if (!fonts.length) throw new Error('The offline Japanese drawing font is unavailable')
-            const line = element as unknown as SVGTextContentElement
-            return Array.from({ length: line.getNumberOfChars() }, (_, i) => line.getStartPositionOfChar(i).x)
-        })
-    }
-    const before = await origins()
-    expect(before).toHaveLength(3)
-    expect(before[2]! - before[1]!).toBeGreaterThan(0)
+    const origins = () => text.evaluate(element => {
+        const line = element as unknown as SVGTextContentElement
+        return Array.from({ length: line.getNumberOfChars() }, (_, i) => line.getStartPositionOfChar(i).x)
+    })
+    // Body inset 4, primary Q advance 23.671875, and one 32-ink-unit
+    // square for 日. Both positions must hold before the paint face settles.
+    const expected = [4, 27.671875, 59.671875]
+    expect(await origins()).toEqual(expected)
+    expect(await page.evaluate(async () => (await document.fonts.load("32px 'RM Noto Japanese'", '日')).length)).toBeGreaterThan(0)
+    expect(await origins()).toEqual(expected)
     await page.evaluate(() => (window as unknown as { __weftController: StudioController }).__weftController.flush())
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(text).toHaveText('Q日Q')
-    expect(await origins()).toEqual(before)
+    expect(await origins()).toEqual(expected)
+})
+
+test.describe('table-backed glyph positions before first paint', () => {
+    test.use({ serviceWorkers: 'block' })
+    for (const reject of [false, true]) {
+        test(`Japanese and emoji origins stay fixed when their drawing fonts ${reject ? 'fail' : 'load'}`, async ({ page, request }) => {
+            const { createRootText, insertText, RmDocument } = await import('../packages/rm-format/src/index')
+            const id = crypto.randomUUID()
+            const doc = RmDocument.empty(DEVICE_AUTHOR)
+            createRootText(doc)
+            insertText(doc, null, 'Q🏽Q\nQ日Q', { authorUuid: DEVICE_AUTHOR })
+            expect((await request.put(`/api/documents/${DOC}/pages/${id}/rm`, { data: Buffer.from(doc.serialize()) })).ok()).toBe(true)
+            let release!: () => void
+            const gate = new Promise<void>(resolve => { release = resolve })
+            const requested = new Set<string>()
+            await page.route(/\/fonts\/rm\/Noto(?:Emoji|SansJP)\.woff2$/, async route => {
+                requested.add(route.request().url())
+                await gate
+                if (reject) await route.abort('failed')
+                else await route.continue()
+            })
+            try {
+                await page.goto(`/app/${DOC}/${id}`, { waitUntil: 'domcontentloaded' })
+                const column = page.locator('[data-shape-type="device-text"]')
+                const lines = column.locator('g[text-rendering="geometricPrecision"] > g')
+                await expect(lines).toHaveText(['Q🏽Q', 'Q日Q'])
+                const origins = () => lines.evaluateAll(groups => groups.map(group =>
+                    [...group.querySelectorAll('text')].flatMap(el => {
+                        let offset = 0
+                        return Array.from(el.textContent!, char => {
+                            const x = el.getStartPositionOfChar(offset).x
+                            offset += char.length
+                            return x
+                        })
+                    })))
+                await expect.poll(() => requested.size).toBe(2)
+                // From the 4-ink-unit inset, Q advances 23.671875, the
+                // standalone modifier 40.625, and 日 one 32-unit em.
+                const expected = [[4, 27.671875, 68.296875], [4, 27.671875, 59.671875]]
+                const liveOrigins = async () => {
+                    await page.evaluate(() => (window as unknown as { __weftEditor: Editor }).__weftEditor
+                        .setEditingShape('shape:device-text' as TLShapeId))
+                    const blocks = column.locator('.ProseMirror p')
+                    await expect(blocks).toHaveCount(2)
+                    const x = await blocks.evaluateAll(nodes => nodes.map(node => {
+                        const scale = (window as unknown as { __weftEditor: Editor }).__weftEditor.getZoomLevel() * 144 / 226
+                        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+                        const range = document.createRange()
+                        const points: number[] = []
+                        for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+                            let i = 0
+                            for (const c of n.textContent!) {
+                                range.setStart(n, i)
+                                i += c.length
+                                range.setEnd(n, i)
+                                points.push(range.getBoundingClientRect().left)
+                            }
+                        }
+                        return points.map(x => 4 + (x - points[0]!) / scale)
+                    }))
+                    await page.keyboard.press('Escape')
+                    await expect(lines).toHaveText(['Q🏽Q', 'Q日Q'])
+                    return x
+                }
+                expect(await origins()).toEqual(expected)
+                const checkLive = async () => {
+                    const actual = await liveOrigins()
+                    for (const [index, row] of actual.entries()) {
+                        expect(row).toHaveLength(expected[index]!.length)
+                        for (const [i, x] of row.entries()) expect(x).toBeCloseTo(expected[index]![i]!, 3)
+                    }
+                }
+                await checkLive()
+                release()
+                await page.evaluate(async () => { await document.fonts.ready })
+                expect(await origins()).toEqual(expected)
+                await checkLive()
+            } finally {
+                release()
+            }
+        })
+    }
 })

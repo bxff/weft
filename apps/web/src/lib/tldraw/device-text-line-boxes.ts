@@ -1,3 +1,4 @@
+import { EMOJI_FONT, JAPANESE_SYMBOL_FONT } from './device-text-emoji'
 import { loadWrapShaping } from './device-wrap-shaping'
 import type { Node } from '@tiptap/pm/model'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
@@ -54,7 +55,9 @@ function lineBoxes(doc: Node, widthInk: number): DecorationSet {
                 const end = start + segment.length
                 const first = parts[0]!
                 if (parts.length === 1 && !first.replacement) {
-                    const width = first.advanceEm !== undefined && first.widthInk !== first.advanceEm * style.emInk
+                    const pending = (first.family === EMOJI_FONT || first.family === JAPANESE_SYMBOL_FONT) &&
+                        !measure.emojiFontReady?.(first.family)
+                    const width = first.advanceEm !== undefined && (pending || first.widthInk !== first.advanceEm * style.emInk)
                         ? ';display:inline-block;width:' + first.widthInk * RM_SCALE + 'px' : ''
                     decorations.push(Decoration.inline(start, end, {
                         style: "font-family:'" + first.family + "';font-style:normal;font-weight:" +
@@ -111,10 +114,11 @@ function lineBoxes(doc: Node, widthInk: number): DecorationSet {
             }
             spanStart += span.text.length
         }
-        if (!layout.direction && measure.japaneseFontReady?.()) {
-            for (const { from, to, spacingInk } of japaneseEditorSpacing(paragraph.spans, style)) {
+        if (!layout.direction) {
+            for (const { from, to, spacingInk, widthInk } of japaneseEditorSpacing(paragraph.spans, style, measure.japaneseFontReady?.())) {
                 decorations.push(Decoration.inline(pos + 1 + from, pos + 1 + to, {
-                    style: `letter-spacing:${spacingInk * RM_SCALE}px`,
+                    style: widthInk === undefined ? `letter-spacing:${spacingInk * RM_SCALE}px` :
+                        `display:inline-block;width:${widthInk * RM_SCALE}px`,
                 }))
             }
         }

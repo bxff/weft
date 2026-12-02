@@ -80,6 +80,7 @@ import {
     nodeKindForParagraph,
     paragraphsToRichText,
     richTextToLines,
+    richLineToParagraph,
     styleForNodeKind,
     isNativeIndentedPlain,
     listDepthForParagraph,
@@ -91,6 +92,8 @@ import {
     TEXT_FONT_PRELOADS,
     SCRIPT_FONT_PRELOADS,
     canvasMeasure,
+    contextualFontLoads,
+    type LayoutParagraph,
     layoutText,
     metricsFor,
     DEVICE_TEXT_LEFT_MARGIN_INK,
@@ -356,6 +359,7 @@ export class StudioController {
     private disposed = false
     private flushing: Promise<void> | null = null
     private sceneRebuildPending = false
+    private initialTextLayoutReady = false
     private pendingWrapReconcile = false
     private loadingWrapReconcile = false
     private saveFailure: symbol | null = null
@@ -637,15 +641,16 @@ export class StudioController {
             session.dispose()
             return false
         }
-        const shaping = this.wrapShapingForPage()
-        if (shaping) {
-            await shaping
+        const layout = this.nativeLayoutForPage()
+        if (layout) {
+            await layout
             if (this.disposed) return false
             if (!this.replicaScopeCurrent()) {
                 session.dispose()
                 return false
             }
         }
+        this.initialTextLayoutReady = true
         this.registerImageDrop()
         if (typeof document !== 'undefined') document.fonts?.addEventListener('loadingdone', this.onScriptFontLoaded)
         this.renderInitial()
@@ -1167,6 +1172,39 @@ export class StudioController {
         })
     }
 
+    private nativeLayoutForPage(draft: readonly LayoutParagraph[] = []): Promise<void> | undefined {
+        if (typeof document === 'undefined' || !document.fonts || this.disposed || !this.replicaScopeCurrent()) return
+        const inserted = draft.flatMap(paragraph => paragraph.spans.map(span => span.text)).join('')
+        const shaper = this.wrapShapingForPage(inserted)
+        if (shaper) return shaper.then(() => this.nativeLayoutForPage(draft))
+        const root = this.session?.document.tree().rootText
+        const paragraphs = root ? linearizeRootText(root, { stockPaint: true }) : []
+        const fonts = document.fonts
+        const pending = contextualFontLoads([...paragraphs, ...draft]).filter(({ font, text }) => !fonts.check(font, text))
+        if (!pending.length) return
+        return Promise.all(pending.map(({ font, text }) => fonts.load(font, text))).then(() => {
+            if (this.disposed || !this.replicaScopeCurrent()) return
+            if (pending.some(({ font, text }) => !fonts.check(font, text))) {
+                throw new Error('A measured font did not become ready')
+            }
+            this.opts.onTextLayoutError?.(null)
+        }).catch(cause => {
+            const error = new Error('Native text layout fonts are unavailable. Reload this page to retry.', { cause })
+            if (!this.disposed && this.replicaScopeCurrent()) this.opts.onTextLayoutError?.(error.message)
+            throw error
+        }).then(() => this.nativeLayoutForPage(draft))
+    }
+
+    private deferTextProjection(layout: Promise<void>): void {
+        if (this.loadingWrapReconcile) return
+        this.pendingWrapReconcile = this.loadingWrapReconcile = true
+        void layout.then(() => {
+            this.loadingWrapReconcile = false
+            // Reconcile the latest state, including updates received while the face loaded.
+            this.onPatches([{ type: 'document-replaced' }])
+        }, () => { this.loadingWrapReconcile = false })
+    }
+
     private invalidateTextFontLayout(): void {
         if (this.disposed || !this.session || !this.replicaScopeCurrent()) return
         if (!this.session.document.tree().rootText) return // nothing to re-lay out
@@ -1176,11 +1214,21 @@ export class StudioController {
 
     private requestSceneRebuild(): void {
         this.sceneRebuildPending = true
+        if (this.loadingWrapReconcile) return
+        const layout = this.nativeLayoutForPage()
+        if (layout) {
+            this.deferTextProjection(layout)
+            return
+        }
+        if (this.pendingWrapReconcile) {
+            this.onPatches([{ type: 'document-replaced' }])
+            return
+        }
         if (!this.rebuildSceneWhenIdle()) this.syncDeviceTextShape()
     }
 
     private rebuildSceneWhenIdle(): boolean {
-        if (!this.sceneRebuildPending || this.disposed || this.flushing || this.saveFailure) return false
+        if (!this.sceneRebuildPending || this.disposed || this.flushing || this.saveFailure || this.pendingWrapReconcile) return false
         // The SDK hasn't necessarily delivered changes made in this frame.
         // Drain its listeners now, and don't yield between this check and the
         // wipe: moves/deletes still need their original native ink bindings.
@@ -1193,6 +1241,7 @@ export class StudioController {
     }
 
     private refreshTextLayout(): void {
+        if (this.pendingWrapReconcile) return
         this.remote(() => this.renderInkItems(this.ownedItemKeys()))
         this.applyLayerVisibility()
     }
@@ -1211,6 +1260,7 @@ export class StudioController {
      *  creates new/changed shapes; at first open the editor is empty so this is
      *  a full create. */
     private reconcileToSessionState(): void {
+        if (this.pendingWrapReconcile) return
         const overlay = this.session.currentOverlay
         const unreadable = new Set(overlay.shapes.filter(s => !this.canRenderOverlayShape(s)).map(s => s.shapeId))
         const wantOverlay = new Set(overlay.shapes.filter(s => !unreadable.has(s.shapeId)).map(s => s.shapeId))
@@ -2108,7 +2158,7 @@ export class StudioController {
             if (this.disposed) return
         }
         if (this.pendingInkTransforms.size || this.pendingImageMoves.size) {
-            const shaping = this.wrapShapingForPage()
+            const shaping = this.nativeLayoutForPage()
             if (shaping) {
                 await shaping
                 if (this.disposed || !this.replicaScopeCurrent()) return
@@ -2298,13 +2348,21 @@ export class StudioController {
         return this.trackCommand(this.applyRootText(edit))
     }
 
-    private async prepareRootTextEdit(inserted: string): Promise<void> {
+    private async prepareRootTextEdit(draft: readonly LayoutParagraph[]): Promise<void> {
         // Project edits against their original anchor offsets before
         // applying the text change that will reflow the scene.
         if (this.debounce) clearTimeout(this.debounce)
-        const shaping = this.wrapShapingForPage(inserted)
-        if (shaping) {
-            await shaping
+        const layout = this.nativeLayoutForPage(draft)
+        if (layout) {
+            // TipTap already placed its draft in the shape props. On exit,
+            // keep the previously measured projection visible until the new
+            // text is ready. The draft remains available for commit/retry.
+            const accepted = this.deviceTextDraft?.base?.richText
+            const id = 'shape:device-text' as TLShapeId
+            if (accepted && this.editor.getShape(id)) {
+                this.remote(() => this.editor.updateShape({ id, type: 'device-text', props: { richText: accepted } }))
+            }
+            await layout
             if (this.disposed || !this.replicaScopeCurrent()) return
         }
         await this.ensureFont()
@@ -2317,11 +2375,13 @@ export class StudioController {
         edit: Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>,
         basis?: Extract<LocalOp, { type: 'edit-root-text' }>,
         beforeEnqueue?: () => void,
+        draft?: readonly LayoutParagraph[],
     ): Promise<void> {
         if (this.disposed) return
         const op = this.session.captureRootTextEdit({ type: 'edit-root-text', ...edit }, basis)
         try {
-            await this.prepareRootTextEdit(edit.inserts?.map(insert => insert.text ?? '').join('') ?? '')
+            const inserted = edit.inserts?.map(insert => insert.text ?? '').join('') ?? ''
+            await this.prepareRootTextEdit(draft ?? (inserted ? [{ style: 1, spans: [{ text: inserted, bold: false, italic: false }] }] : []))
             if (this.disposed || !this.replicaScopeCurrent()) return
             await this.applyLocal([op], () => {
                 this.requestSceneRebuild()
@@ -2347,6 +2407,7 @@ export class StudioController {
      *  per page, pinned at the column rect, sized by the shared layout (the
      *  same math the ink anchors use). */
     syncDeviceTextShape(): void {
+        if (!this.initialTextLayoutReady || this.pendingWrapReconcile) return
         const id = 'shape:device-text' as TLShapeId
         // NEVER rewrite the shape while the user is typing in it: replacing
         // richText mid-edit resets the TipTap caret to the document start, so
@@ -2448,7 +2509,8 @@ export class StudioController {
     }
 
     get canEditDeviceText(): boolean {
-        return !this.deviceTextDraft && !this.deviceTextWork && !this.deviceTextConflict
+        return this.initialTextLayoutReady && !this.pendingWrapReconcile &&
+            !this.deviceTextDraft && !this.deviceTextWork && !this.deviceTextConflict
     }
 
     private ownsDeviceTextConflicts(): boolean {
@@ -2562,7 +2624,7 @@ export class StudioController {
             if (draft.guardedBasis) {
                 await this.commitGuardedDeviceText(lines, draft.guardedBasis)
             } else {
-                await this.prepareRootTextEdit(lines.map(line => line.text).join('\n'))
+                await this.prepareRootTextEdit(lines.map(richLineToParagraph))
                 if (this.disposed || !this.replicaScopeCurrent()) return
                 const conflict = await this.session.applyStableLocalBatch((stage) => {
                     if (this.disposed) return false
@@ -2731,7 +2793,7 @@ export class StudioController {
         // A compatible plain change doesn't replace tablet paragraph or
         // inline styles, and needs no extra planning clone.
         if (compatible) {
-            if (edit) await this.applyRootText(edit, basis.anchorBasis)
+            if (edit) await this.applyRootText(edit, basis.anchorBasis, undefined, lines.map(richLineToParagraph))
             return
         }
         const fence = this.nativeTextFence()
@@ -2748,7 +2810,7 @@ export class StudioController {
         }, basis.anchorBasis)
         if (!plan.length) return
         try {
-            await this.prepareRootTextEdit(lines.map(line => line.text).join('\n'))
+            await this.prepareRootTextEdit(lines.map(richLineToParagraph))
             if (this.disposed || !this.replicaScopeCurrent()) return
             await this.applyLocal(plan, () => {
                 this.requestSceneRebuild()
@@ -3943,15 +4005,9 @@ export class StudioController {
         if (this.disposed || !this.replicaScopeCurrent()) return
         if (this.loadingWrapReconcile) return
         if (this.pendingWrapReconcile || patches.some(patch => patch.type === 'document-replaced')) {
-            const shaping = this.wrapShapingForPage()
-            if (shaping) {
-                this.pendingWrapReconcile = this.loadingWrapReconcile = true
-                void shaping.then(() => {
-                    this.pendingWrapReconcile = this.loadingWrapReconcile = false
-                    // Reflect the latest state, including patches received
-                    // while loading. No deferred incremental patch is replayed.
-                    this.onPatches([{ type: 'document-replaced' }])
-                }, () => { this.loadingWrapReconcile = false })
+            const layout = this.nativeLayoutForPage()
+            if (layout) {
+                this.deferTextProjection(layout)
                 return
             }
             if (this.pendingWrapReconcile) {
