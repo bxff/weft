@@ -11,6 +11,8 @@ export interface BrowserPublication {
     payload: string
     /** Local journal only: independent layer additions before an ordinary suffix. */
     scopedLayers?: true
+    /** Verified bearer scope of a typed snapshot. Also selects strict native text admission. */
+    scopedText?: { bearerScope: string; owner: string }
     /** Local journal only: publish-time resolution of provisional native text items. */
     textRefs?: Record<string, string>
 }

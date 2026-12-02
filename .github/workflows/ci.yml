@@ -214,7 +214,7 @@ jobs:
             --workers=1 --reporter=line,json --output="$RUNNER_TEMP/scoped-notebook-test-results"
           node --input-type=commonjs - "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'JS'
           const { stats } = require(process.argv[2])
-          if (stats.expected < 9 || stats.skipped || stats.unexpected || stats.flaky) {
+          if (stats.expected < 11 || stats.skipped || stats.unexpected || stats.flaky) {
             console.error('Scoped ordinary notebook cases must run without skips:', stats)
             process.exit(1)
           }
