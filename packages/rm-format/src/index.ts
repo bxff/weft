@@ -92,6 +92,7 @@ export {
 } from './text-doc'
 export { RmDocument } from './document'
 export {
+    assertNoOpaqueRootText,
     createRootText,
     insertText,
     insertFormatCode,
