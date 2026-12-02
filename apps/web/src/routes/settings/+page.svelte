@@ -2,7 +2,7 @@
     import { onMount } from 'svelte'
     import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange, clerkPublishableKey } from '$lib/settings'
     import { libraryCacheScope } from '$lib/library-cache'
-    import { clerkEnabled, currentUserLabel, ensureClerk, guardedPageScope, signIn, signOut } from '$lib/auth'
+    import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import AccountDataControls from '$lib/components/AccountDataControls.svelte'
@@ -70,14 +70,14 @@
         bytes: number
         limit: number
     }
-    interface UsageBreakdown {
+    let usage = $state<{
         docs: DocUsage[]
         created: ClassUsage
         sources: ClassUsage
         availableSources?: string[]
-    }
-    let usage = $state<UsageBreakdown | null>(null)
-    let billingStorage = $state<(ClassUsage & { scope: string })>()
+    } | null>(
+        null,
+    )
     let syncLoad = $state<'loading' | 'ready' | 'error'>('loading')
     let syncLoadAttempt = $state(0)
     let reports = $state<{ tag: string; message: string; source: string }[]>([])
@@ -225,7 +225,6 @@
     async function loadSyncSettings(context: SyncContext) {
         syncLoad = 'loading'
         usage = null
-        billingStorage = undefined
         reports = []
         exclusionsBusy = false
         exclusionSaveFailed = false
@@ -236,8 +235,6 @@
             // A cold Clerk session can establish its scope during this token read.
             if (!syncContextCurrent(context)) return refreshSyncScope()
             if (!context.scope) throw new Error('No active sync session')
-            const bearer = headers.authorization?.slice('Bearer '.length)
-            const billingScope = bearer && libraryCacheScope(bearer) === context.scope ? guardedPageScope()?.key : undefined
             async function request<T>(path: string): Promise<T> {
                 const response = await fetch(relay + path, {
                     headers,
@@ -255,12 +252,7 @@
                     if (syncContextCurrent(context)) apply(body)
                 }).catch(() => {})
             }
-            optional<UsageBreakdown>('/api/usage/breakdown?include=source-availability', body => {
-                usage = body
-                if (billingScope && billingScope === guardedPageScope()?.key && body.sources) {
-                    billingStorage = { scope: billingScope, bytes: body.sources.bytes, limit: body.sources.limit }
-                }
-            })
+            optional<NonNullable<typeof usage>>('/api/usage/breakdown?include=source-availability', body => { usage = body })
             optional<{ reports: typeof reports }>('/api/telemetry/failures', body => { reports = body.reports ?? [] })
 
             const [{ documents }, exclusions] = await Promise.all([
@@ -306,30 +298,29 @@
 <div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
-  <main class="mx-auto w-full max-w-[50rem]">
-    <h1 class="mt-4 mb-7" style="color: var(--gray-f); font-size: 2rem; font-weight: 400; line-height: 1.1">Settings</h1>
+  <main>
+    <p class="mt-4 text-gray-7">Configuration</p>
+    <h1 class="mt-1 mb-10" style="color: var(--gray-f); font-size: 2rem; font-weight: 400; line-height: 1.1">Settings</h1>
 
     <!-- Account -->
     <section>
         <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
         {#if clerkEnabled()}
             {#if userLabel}
-                <div class="mt-1.5 flex flex-wrap items-baseline gap-x-5 gap-y-1 text-[14px]">
-                    <p class="min-w-0 [overflow-wrap:anywhere]" style="color: var(--gray-b)">
-                        Signed in as <span style="color: var(--gray-f)">{userLabel}</span>
-                    </p>
-                    <button onclick={() => void signOut().then(refreshUser)} class="wf-link shrink-0 cursor-pointer">
-                        Sign out →
-                    </button>
-                </div>
+                <p class="mt-2 text-[14px]" style="color: var(--gray-b)">
+                    Signed in as <span style="color: var(--gray-f)">{userLabel}</span>
+                </p>
+                <button onclick={() => void signOut().then(refreshUser)} class="wf-link mt-4 cursor-pointer">
+                    Sign out →
+                </button>
+                <AccountDataControls />
                 {#if loadBillingPreview && clerkPublishableKey().startsWith('pk_test_')}
                     {#await loadBillingPreview() then { default: BillingPreview }}
                         <BillingPreview />
                     {/await}
                 {:else}
-                    <CreemBilling storage={billingStorage} onPlanChange={() => { syncLoadAttempt++ }} />
+                    <CreemBilling onPlanChange={() => { syncLoadAttempt++ }} />
                 {/if}
-                <AccountDataControls />
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
                     Sign in and your reMarkable notebooks sync to your account, free, from
