@@ -112,6 +112,24 @@ async fn main() {
         arg("--xochitl-dir")
             .unwrap_or_else(|| "/home/root/.local/share/remarkable/xochitl".to_string()),
     );
+    if flag("--watch-native-captures") {
+        if flag("--receive-native-capture") || flag("--publish-native-branch") {
+            eprintln!("Native capture watch, one-shot recovery and branch publication are separate commands");
+            std::process::exit(2);
+        }
+        let (Some(inbox), Some(spool)) = (arg("--watch-native-captures"), arg("--capture-spool"))
+        else {
+            eprintln!("Usage: rmsyncd --watch-native-captures INBOX --capture-spool DIRECTORY [--xochitl-dir DIRECTORY]");
+            std::process::exit(2);
+        };
+        if let Err(error) =
+            native_capture::watch_inbox(Path::new(&inbox), Path::new(&spool), &xochitl_dir)
+        {
+            eprintln!("native capture inbox: could not run inbox watcher: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if flag("--receive-native-capture") {
         let (Some(manifest), Some(spool)) = (arg("--receive-native-capture"), arg("--capture-spool")) else {
             eprintln!("Usage: rmsyncd --receive-native-capture MANIFEST --capture-spool DIRECTORY --xochitl-dir DIRECTORY");
