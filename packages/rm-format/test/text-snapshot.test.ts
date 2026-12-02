@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import {
     createRootText, crdtId, crdtIdKey, insertFormatCode, insertText, linearizeRootText,
-    planFormatEdits, RmDocument, rootTextCharPositions,
+    mergeLegacyRootTextInto, mergeRootTextInto, planFormatEdits, RmDocument, rootTextCharPositions, rootTextStateKey,
 } from '../src/index'
 import type { TextItem } from '../src/blocks'
 
@@ -71,4 +71,46 @@ test('an insertion in a packed run preserves native character IDs and dormant se
         .toEqual(crdtId(inserted.part1, inserted.part2 + 1))
     const endpoints = restored.rootTextBlock!.textItems.filter(i => i.itemId.part2 === 100 || i.itemId.part2 === 101)
     expect(endpoints).toEqual(select)
+})
+
+test('an old packed snapshot merges adjacent text and formatting without moving either to the end', () => {
+    const base = page(...words, ...select, record(140, null, 41), record(139, null, 41))
+    const incoming = RmDocument.parse(base.serialize())
+    const added = insertText(incoming, crdtId(1, 20), 'Q', { authorUuid: b })
+    insertFormatCode(incoming, added, 3, { authorUuid: b })
+    insertFormatCode(incoming, crdtId(1, 21), 4, { authorUuid: b })
+    function visible(doc: RmDocument) {
+        return linearizeRootText(doc.tree().rootText!, { stockPaint: true }).flatMap(p => p.spans)
+    }
+    for (const merge of [mergeRootTextInto, mergeLegacyRootTextInto]) {
+        const received = RmDocument.parse(base.serialize())
+        merge(received, incoming)
+        const saved = RmDocument.parse(received.serialize())
+        expect(visible(saved)).toEqual(visible(incoming))
+        expect(rootTextCharPositions(saved.tree().rootText!).filter(p => !p.deleted && p.id.part1 === 1))
+            .toEqual(rootTextCharPositions(incoming.tree().rootText!).filter(p => !p.deleted && p.id.part1 === 1))
+        const unchanged = received.serialize()
+        merge(received, incoming)
+        expect(received.serialize()).toEqual(unchanged)
+    }
+    const log = page(...words, ...select, record(139, null, 41), record(140, null, 41))
+    expect(rootTextStateKey(log)).not.toBe(rootTextStateKey(base))
+})
+
+test('concurrent inserts in the same packed gap retain their order on both replicas', () => {
+    const ancestor = page(...words, ...select, record(140, null, 41), record(139, null, 41))
+    const left = RmDocument.parse(ancestor.serialize())
+    const right = RmDocument.parse(ancestor.serialize())
+    insertText(left, crdtId(1, 20), 'xy', { authorUuid: b })
+    insertText(right, crdtId(1, 20), 'uv', { authorUuid: '02000002-1234-4090-a000-000000000000' })
+    const previousLeft = RmDocument.parse(left.serialize())
+    const previousRight = RmDocument.parse(right.serialize())
+    mergeRootTextInto(left, previousRight, { ancestor })
+    mergeRootTextInto(right, previousLeft, { ancestor })
+    const content = (doc: RmDocument) => linearizeRootText(doc.tree().rootText!, { stockPaint: true })
+        .flatMap(p => p.spans.map(s => s.text)).join('')
+    expect(content(left)).toBe(content(right))
+    expect(content(left)).toMatch(/^A(?:xyuv|uvxy)ABBCC$/)
+    expect(marked(left)).toBe('')
+    expect(marked(right)).toBe('')
 })

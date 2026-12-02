@@ -469,11 +469,16 @@ function runsWithOriginsFirst(items: readonly TextItem[], compact: ReadonlySet<T
  * keeps its own column position.
  */
 export function mergeRootTextInto(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage): void {
+    mergeCheckedRootText(base, other, lineage)
+}
+
+function mergeCheckedRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage, legacy = false): void {
     const current = base.rootTextBlock
     const needsDraft = (block: RootTextBlock | null) => block &&
         (block.textItems.some(item => item.valueWire) || compactTextRuns(block.textItems).size > 0)
-    if (!needsDraft(current) && !needsDraft(other.rootTextBlock)) {
-        mergeRootText(base, other, lineage)
+    if (!(current && isTextSnapshot(current.textItems, current.text.authors)) &&
+        (legacy || (!needsDraft(current) && !needsDraft(other.rootTextBlock)))) {
+        mergeRootText(base, other, lineage, legacy)
         return
     }
     // Keep the original complete if a protected value or a compact run
@@ -483,13 +488,13 @@ export function mergeRootTextInto(base: RmDocument, other: RmDocument, lineage?:
         ...current, textItems: [...current.textItems],
         text: { ...current.text, styles: new Map(current.text.styles) },
     }
-    mergeRootText(draft, other, lineage)
+    mergeRootText(draft, other, lineage, legacy)
     for (const [index, block] of draft.blocks.entries()) base.blocks[index] = block
 }
 
 /** Keep the unnegotiated relay on its original native text merge policy. */
 export function mergeLegacyRootTextInto(base: RmDocument, other: RmDocument): void {
-    mergeRootText(base, other, undefined, true)
+    mergeCheckedRootText(base, other, undefined, true)
 }
 
 export function verifyOpaqueRootText(base: RmDocument, other: RmDocument, exact = false): void {
@@ -631,10 +636,15 @@ function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMe
     // The native editor integrates runs with references into implicit
     // character IDs. Keep contiguous spans and use the native split
     // convention for partially shared runs and deletions.
+    const packedBase = isTextSnapshot(bb.textItems, baseAuthors)
+        ? nativeWireOrder(bb.textItems, baseAuthors) : undefined
     const follow = legacy
         ? mergeLegacyTextRuns(base, bb, ob, remapItem, remap)
         : mergeTextRuns(base, bb, ob, baseAuthors, otherAuthors, remap, other.maxClock(), lineage)
     if (!legacy) mergeExistingTextAnchors(base, other, follow, reserved)
+    if (packedBase) {
+        mergeSnapshotOrder(bb, packedBase, nativeWireOrder(ob.textItems, otherAuthors).map(follow), base.authorTable())
+    }
     const mergedAuthors = base.authorTable()
     for (const [rawKey, style] of ob.text.styles) {
         const [kp1, kp2] = rawKey.split(':').map(Number)
@@ -871,6 +881,7 @@ export function rootTextStateKey(doc: RmDocument, lineage?: RootTextLineage): st
     ).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
     return JSON.stringify([
         textWireKey(block.blockId, authors), block.version, block.extraData, items, styles, emptyItems, protectedValues,
+        nativeWireOrder(block.textItems, authors).map(identify),
         block.text.posX, block.text.posY, block.text.width,
         block.widthData?.legacy, block.widthData?.extraData, width,
         doc.anchoredGroups().map(group => identify(group.anchorId)),
@@ -1008,6 +1019,7 @@ function mergeTextRuns(
         }
     }
 
+    const packed = isTextSnapshot(base.textItems, baseAuthors)
     const destination = new Map<string, CrdtId>()
     const additions: { chars: TextCharacter[]; first: CrdtId; item: TextItem }[] = []
     const baseClock = doc.maxClock()
@@ -1118,7 +1130,7 @@ function mergeTextRuns(
         }
     }
     checkCompactProjection(merged)
-    if (additions.length > 0) {
+    if (additions.length > 0 && !packed) {
         const logicalGraph = merged.map(c => {
             const original = logicalOrigins.get(currentIdentity(c.itemId))!
             return {
@@ -1172,9 +1184,49 @@ function mergeTextRuns(
     return follow
 }
 
+/** Merge uses individual native clock units, including an astral tail. */
+function nativeWireOrder(items: TextItem[], authors: ReadonlyMap<number, string>): CrdtId[] {
+    const { nativeIds, tails } = expandRootTextItems(items, authors)
+    return nativeIds.flatMap(id => {
+        const tail = tails.get(crdtIdKey(id))
+        return tail ? [id, tail] : [id]
+    })
+}
+
+/** Keep both snapshots' established order. Each resident successor has
+ * a left edge, each incoming predecessor a right edge. Concurrent additions
+ * in the same gap use stable author identities. */
+function mergeSnapshotOrder(
+    block: RootTextBlock, resident: CrdtId[], incoming: CrdtId[], authors: ReadonlyMap<number, string>,
+): void {
+    const graph = new Map(resident.map((id, i) => [crdtIdKey(id), {
+        itemId: id, leftId: resident[i - 1] ?? ZERO, rightId: ZERO, deletedLength: 0, value: '',
+    }]))
+    if (incoming.every(id => graph.has(crdtIdKey(id)))) return
+    for (const [i, id] of incoming.entries()) {
+        const key = crdtIdKey(id)
+        const item = graph.get(key) ?? { itemId: id, leftId: ZERO, rightId: ZERO, deletedLength: 0, value: '' }
+        item.rightId = incoming[i + 1] ?? ZERO
+        graph.set(key, item)
+    }
+    const order = toposortItems([...graph.values()], (a, b) => {
+        const first = textActor(a, authors)
+        const second = textActor(b, authors)
+        return first === second ? a.part2 < b.part2 : first < second
+    })
+    const rank = new Map(order.map((id, i) => [crdtIdKey(id), i]))
+    const preserves = (ids: CrdtId[]) => ids.every((id, i) =>
+        i === 0 || rank.get(crdtIdKey(ids[i - 1]!))! < rank.get(crdtIdKey(id))!,
+    )
+    if (!preserves(resident) || !preserves(incoming)) {
+        throw new RootTextIdentityConflict('The native snapshots disagree on the order of shared text')
+    }
+    projectTextOrder(block, order, true)
+}
+
 /** Express stable sibling order as native origins, leaving spans intact
  *  wherever their characters remain contiguous. */
-function projectTextOrder(block: RootTextBlock, order: CrdtId[]): void {
+function projectTextOrder(block: RootTextBlock, order: CrdtId[], packed = false): void {
     const rank = new Map(order.map((id, i) => [crdtIdKey(id), i]))
     const at = (id: CrdtId) => rank.get(crdtIdKey(id))
     const starts = new Map<number, { item: TextItem; last: CrdtId; end: number }>()
@@ -1183,7 +1235,7 @@ function projectTextOrder(block: RootTextBlock, order: CrdtId[]): void {
         const chars = charsIn(item, compact.has(item))
         if (chars.length === 0) return [item]
         const right = at(item.rightId)
-        if (right !== undefined && right <= at(chars[chars.length - 1]!.itemId)!) {
+        if (!packed && right !== undefined && right <= at(chars[chars.length - 1]!.itemId)!) {
             throw new RootTextIdentityConflict('Cannot preserve the native root text ordering constraints')
         }
         const runs: TextItem[] = []
@@ -1209,6 +1261,13 @@ function projectTextOrder(block: RootTextBlock, order: CrdtId[]): void {
         }
         return runs
     })
+    if (packed) {
+        // Empty opaque items carry no character IDs. Keep their array slots.
+        const sorted = [...starts].sort(([a], [b]) => a - b).map(([, entry]) => entry.item)
+        let next = 0
+        block.textItems = block.textItems.map(item => emptyTextItem(item) ? item : sorted[next++]!)
+        return
+    }
     for (const left of starts.values()) {
         const right = starts.get(left.end)?.item
         if (!right || crdtIdEquals(right.leftId, left.last) || crdtIdEquals(left.item.rightId, right.itemId)) continue
