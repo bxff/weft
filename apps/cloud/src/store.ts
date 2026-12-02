@@ -2604,7 +2604,8 @@ export class CloudStore {
   }
 
   private proveStaleRootText(
-    user: string, doc: string, page: string, baseSeq: number, currentSeq: number, batch: SnapshotBatch,
+    user: string, doc: string, page: string, baseSeq: number, currentSeq: number,
+    batch: Pick<SnapshotBatch, "snapshot" | "deltas">,
   ): StaleRootText | null {
     if (baseSeq <= 0 || baseSeq > currentSeq || batch.deltas.length > 0) return null;
     if (this.db.query(
@@ -2635,6 +2636,19 @@ export class CloudStore {
     const text = RmDocument.parse(writeBlocks(branch.blocks.filter(block =>
       block.type === "rootText" || block.type === "authorIds")));
     return { ancestor, text, lineage: this.readCheckpointTextLineage(user, doc, page, baseSeq) };
+  }
+
+  private provePinnedRootText(
+    user: string, doc: string, page: string, baseRevision: string, currentSeq: number,
+    batch: Pick<SnapshotBatch, "snapshot" | "deltas">,
+  ): StaleRootText | null {
+    const marker = parseOpMarker(baseRevision);
+    if (!marker?.snapSeq) return null;
+    const retained = this.db.query<{ op_seq: number }, [string, string, string, number]>(
+      "SELECT op_seq FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
+    ).get(user, doc, page, marker.snapSeq);
+    if (retained?.op_seq !== marker.opSeq) return null;
+    return this.proveStaleRootText(user, doc, page, marker.snapSeq, currentSeq, batch);
   }
 
   private putStaleRootText(user: string, doc: string, page: string, branch: StaleRootText):
@@ -2708,12 +2722,7 @@ export class CloudStore {
             // A stale whole-page batch could replace native layers or images
             // even when it safely merges the text. The only stale snapshot we
             // can apply is a proved text-only branch of a retained checkpoint.
-            const retained = this.db.query<{ op_seq: number }, [string, string, string, number]>(
-              "SELECT op_seq FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=?",
-            ).get(user, doc, page, publication.baseSeq);
-            if (retained?.op_seq === marker.opSeq) {
-              staleText = this.proveStaleRootText(user, doc, page, publication.baseSeq, currentSeq, batch);
-            }
+            staleText = this.provePinnedRootText(user, doc, page, ordinaryBase, currentSeq, batch);
             if (!staleText) return { kind: "unproven-basis" };
           } else if (publication.baseSeq === 0 && this.hasLegacyPage(user, doc, page)) {
             return { kind: "unproven-basis" };
@@ -2803,6 +2812,20 @@ export class CloudStore {
       // format merge: an opaque incoming container must not hide storage loss.
       const current = this.reconstructDevicePage(user, doc, page, true);
       const { bytes: prev, revision } = current;
+      if (this.nativeTextConvergence && !requireMerge && baseRevision && baseRevision !== revision) {
+        const baseSeq = parseOpMarker(baseRevision)?.snapSeq;
+        const currentSeq = parseOpMarker(revision)?.snapSeq ?? 0;
+        const stale = baseSeq && baseSeq < currentSeq
+          ? this.provePinnedRootText(user, doc, page, baseRevision, currentSeq, { snapshot: container, deltas: [] })
+          : null;
+        if (stale && !sameNonTextWire(stale.ancestor, RmDocument.parse(prev))) {
+          // A proved text-only legacy write carries no scene changes.
+          // Apply its text atop the current native page.
+          const saved = this.putStaleRootText(user, doc, page, stale);
+          if (!saved) throw new RootTextIdentityConflict("Current checkpoint cannot adopt the stale text edit");
+          return saved;
+        }
+      }
       unmatchedErases = current.unmatchedErases;
       const snap = decodeSnapshot(container);
       if (requireMerge && (!prev || Buffer.compare(snap.rm, prev) === 0)) {
