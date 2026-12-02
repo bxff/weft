@@ -391,6 +391,21 @@ or at localhost. Remote plaintext browser sessions still upload photos
 through the original path. If Weft cannot confirm an image save, check the
 notebook before re-adding it. Do not clear browser site data while an image save is unresolved.
 
+Older browsers and tablets can still create images, retry identical bytes and
+replace images saved through the legacy route after this upgrade or in a
+database that predates guarded image publication. Later relay databases did
+not record how each filename was uploaded. Those existing images, guarded
+browser placements and conditional tablet uploads require a matching
+predecessor for replacement.
+
+If an older tablet already contains different bytes for a protected filename,
+copy `<doc>/<page>/<filename>` from its xochitl backup to a separate folder.
+Save a second copy of the relay image using an authorized
+`GET /api/documents/<doc>/pages/<page>/assets/<filename>`. Import the saved
+tablet image into a separate notebook in the browser as a new image. The relay
+version stays in the original notebook and the tablet edit gets a new filename.
+Keep the separate files until you have checked both notebooks.
+
 ### Optional tablet recovery checkpoints
 
 Normal tablet sync does not write recovery checkpoints. To capture editable
@@ -490,6 +505,31 @@ device link. The relay returns the original acceptance even if newer edits
 have changed the page. To see what is on the page now, read its current
 revision. If the relay refuses the request because the head changed, keep
 both files and inspect the relay page before preparing a new capture.
+
+For a destination-bound capture, start with the authenticated `GET
+/api/documents/{doc}/pages/{page}/native-branch-v2` using the paired device
+credential. Save the returned base bytes with the `x-rm-revision` and
+`x-weft-snapshot-authority` from that same response. Read the publication
+head from the same route and verify its authority still matches the base.
+Wrap the capture fields from the table above in this manifest:
+
+```json
+{
+  "version": 2,
+  "destination": {
+    "url": "https://relay.example.org",
+    "deviceSha256": "SHA-256 of the exact link token, without a newline",
+    "authority": "x-weft-snapshot-authority recorded with the base"
+  },
+  "capture": { "doc": "…", "page": "…", "head": "…", "baseRevision": "…", "baseFile": "…", "branchFile": "…", "baseSha256": "…", "branchSha256": "…" }
+}
+```
+
+Use the same `rmsyncd` command and a relay that supports the v2 route. A changed
+link, unsupported route, or changed relay authority holds the capture. After a
+restart, the exact original request can recover a retained acceptance. If the
+relay has no matching acceptance, keep both files for review. The unversioned
+manifest remains available for the original manual workflow.
 
 ### Explicit GitHub release install
 

@@ -41,8 +41,8 @@ test('tablet recovery pins overlay, native content and mutable asset versions', 
         const other = { 'x-device-token': cloud.store.mintDeviceToken('other-user', 'other tablet') }
         const get = (path: string, headers: Record<string, string> = {}) =>
             fetch(path, { headers: { ...device, ...headers } })
-        const putAsset = (body: string) => fetch(url + '/assets/' + filename, {
-            method: 'PUT', headers: device, body,
+        const putAsset = (body: string, previous?: string) => fetch(url + '/assets/' + filename + (previous ? '/replace' : ''), {
+            method: 'PUT', headers: { ...device, ...(previous ? { 'if-match': `"${hash(previous)}"` } : {}) }, body,
         })
         const nativeDocument = RmDocument.empty(author)
         const native = nativeDocument.serialize()
@@ -110,7 +110,7 @@ test('tablet recovery pins overlay, native content and mutable asset versions', 
             assetRevision: secondSweepData.assets[doc + '/' + page],
             assets: [{ name: filename, sha256: hash('image v1') }],
         })
-        expect((await putAsset('image v2')).status).toBe(200)
+        expect((await putAsset('image v2', 'image v1')).status).toBe(200)
         const newer = await get(url + '/rm', { ...photoNative, 'if-none-match': assetTag, 'accept-encoding': 'gzip' })
         expect(newer.headers.get('content-encoding')).toBe('gzip')
         expect(await newer.json()).toMatchObject({

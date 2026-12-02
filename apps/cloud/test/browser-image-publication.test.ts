@@ -63,6 +63,11 @@ test('scoped exact snapshot retry never duplicates, survives pruning safely, and
         expect((await probe(probeHeaders, new Uint8Array([13]))).status).toBe(409)
         expect((await call(`${basePath}/assets/${probeName}`, { headers: user })).status).toBe(404)
         expect((await probe()).status).toBe(200)
+        const rawReplace = await call(`${basePath}/assets/${probeName}`, {
+            method: 'PUT', headers: device, body: Uint8Array.of(99),
+        })
+        expect(rawReplace.status).toBe(409)
+        expect(await rawReplace.json()).toMatchObject({ reason: 'asset-exists' })
         cloud.store.setUserQuota('image-publisher', 'created', cloud.store.usageBytes('image-publisher', 'created'))
         expect((await probe()).status).toBe(200)
         const competingBytes = new Uint8Array([1])
