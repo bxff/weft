@@ -1,11 +1,14 @@
 <script lang="ts">
-    import { onMount } from 'svelte'
+    import { onMount, tick } from 'svelte'
     import { getAuthToken, guardedBearer, guardedPageScope, watchGuardedPageScope, type GuardedPageScope } from '$lib/auth'
 
     type Period = 'month' | 'annual'
     type State = { plan: 'free'; checkout: boolean; pendingPeriod?: Period; manage: boolean } |
         { plan: 'plus'; period: Period; paidThrough: number; ending: boolean; manage: boolean }
-    let { onPlanChange }: { onPlanChange?: () => void } = $props()
+    let { storage, onPlanChange }: {
+        storage?: { scope: string; bytes: number; limit: number }
+        onPlanChange?: () => void
+    } = $props()
 
     let account: GuardedPageScope | undefined
     let billingState = $state<State>()
@@ -13,12 +16,17 @@
     let busy = $state(false)
     let choosing = $state(false)
     let choice = $state<Period>('month')
-    let dialog = $state<HTMLDialogElement>()
     let upgradeButton = $state<HTMLButtonElement>()
     let firstChoice = $state<HTMLInputElement>()
     let life: AbortController
     let request: AbortController | undefined
     let generation = 0
+
+    const currentStorage = $derived(billingState && storage && account?.key === storage.scope &&
+        Number.isFinite(storage.bytes) && storage.bytes >= 0 && Number.isFinite(storage.limit) ? storage : undefined)
+    const sizeFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
+    const size = (bytes: number) => bytes >= 1024 ** 3
+        ? `${sizeFormat.format(bytes / 1024 ** 3)} GB` : `${sizeFormat.format(bytes / 1024 ** 2)} MB`
 
     const trustedRelay = () => (import.meta.env.PUBLIC_CLOUD_URL || window.location.origin).trim().replace(/\/$/, '')
     const current = (scope: GuardedPageScope) => !life.signal.aborted && scope.relay === trustedRelay() &&
@@ -32,8 +40,8 @@
                 generation++
                 busy = false
                 account = undefined
-                closePlans()
                 billingState = undefined
+                choosing = false
                 message = ''
                 if (guardedPageScope()) void call('status')
             }
@@ -66,7 +74,7 @@
                 redirect: 'error',
             })
             if (mine !== generation || !current(scope)) return
-            if (response.status === 404) { closePlans(); billingState = undefined; return }
+            if (response.status === 404) { billingState = undefined; choosing = false; return }
             if (response.status === 409 && operation === 'checkout') {
                 message = 'An existing checkout or subscription is still being processed. Refresh billing status before trying again.'
                 return
@@ -77,7 +85,7 @@
             if (operation === 'status') {
                 const planChanged = billingState && billingState.plan !== value.plan
                 billingState = value
-                if (value.plan !== 'free' || !value.checkout || value.pendingPeriod) closePlans()
+                if (value.plan !== 'free' || !value.checkout || value.pendingPeriod) choosing = false
                 if (planChanged) onPlanChange?.()
             } else {
                 const url = new URL(value.url)
@@ -93,260 +101,221 @@
         }
     }
 
-    function showPlans() {
+    async function showPlans() {
         choice = 'month'
         choosing = true
-        dialog?.showModal()
+        await tick()
         firstChoice?.focus()
     }
 
-    function closePlans() {
-        if (!dialog?.open) return
+    async function hidePlans() {
         choosing = false
-        dialog.close()
+        await tick()
         upgradeButton?.focus()
     }
 </script>
 
-{#snippet billingFeedback()}
-    {#if message}<p class="billing-error" role="alert">{message}</p>{/if}
-    <button type="button" class="wf-link cursor-pointer" disabled={busy} onclick={() => void call('status')}>
-        Refresh billing status
-    </button>
-{/snippet}
-
 {#if billingState || message}
-    <section id="weft-plus-billing" class="setting-row compact-row" aria-label="Weft+ billing">
-        <div>
-            <h3 class="setting-label">Membership</h3>
-            {#if billingState?.plan === 'free'}
-                <p class="setting-detail">Free</p>
-                {#if billingState.pendingPeriod}
-                    <p class="setting-detail">Your checkout is pending.</p>
+    <section id="weft-plus-billing" class="plan-settings" aria-label="Weft+ billing" aria-busy={busy}>
+        <div class="plan-header">
+            <div class="plan-summary">
+                <h3>Plan</h3>
+                {#if billingState?.plan === 'free'}
+                    <p class="plan-title">Free</p>
+                {:else if billingState?.plan === 'plus'}
+                    <p class="plan-title">Weft+<span>{' · '}{billingState.period === 'month' ? 'Monthly' : 'Annual'}</span></p>
                 {/if}
-            {:else if billingState?.plan === 'plus'}
-                <p class="setting-detail">Weft+ ({billingState.period === 'month' ? 'monthly' : 'annual'})</p>
-                {@const date = new Date(billingState.paidThrough)}
-                {#if Number.isFinite(date.getTime())}
-                    <p class="setting-detail">
-                        {billingState.ending ? 'Your Plus access ends' : 'Current period ends'}
-                        <time datetime={date.toISOString()}>{date.toLocaleDateString(undefined, { dateStyle: 'medium' })}</time>.
-                    </p>
+                {#if billingState?.plan === 'plus'}
+                    {@const date = new Date(billingState.paidThrough)}
+                    {#if Number.isFinite(date.getTime())}
+                        <p class="plan-detail">
+                            {billingState.ending ? 'Your Plus access ends' : 'Current period ends'}
+                            <time datetime={date.toISOString()}>{date.toLocaleDateString(undefined, { dateStyle: 'medium' })}</time>.
+                        </p>
+                    {/if}
+                {:else if billingState?.pendingPeriod}
+                    <p class="plan-detail">Your checkout is pending.</p>
                 {/if}
-            {/if}
-        </div>
-        {#if (billingState?.plan === 'free' && billingState.checkout) || billingState?.manage}
-            <div class="membership-actions">
-                {#if billingState?.plan === 'free' && billingState.checkout}
-                    {#if billingState.pendingPeriod}
-                        {@const pendingPeriod = billingState.pendingPeriod}
-                        <button type="button" class="setting-action" disabled={busy} onclick={() => void call('checkout', pendingPeriod)}>
-                            Resume checkout
-                        </button>
-                    {:else}
-                        <button type="button" class="setting-action" aria-haspopup="dialog" bind:this={upgradeButton} disabled={busy} onclick={showPlans}>
-                            Upgrade to Weft+
+            </div>
+
+            {#if (billingState?.plan === 'free' && billingState.checkout && !choosing) || billingState?.manage}
+                <div class="plan-actions header-actions">
+                    {#if billingState?.plan === 'free' && billingState.checkout}
+                        {#if billingState.pendingPeriod}
+                            {@const pendingPeriod = billingState.pendingPeriod}
+                            <button type="button" class="plan-action primary" disabled={busy} onclick={() => void call('checkout', pendingPeriod)}>
+                                Resume checkout
+                            </button>
+                        {:else if !choosing}
+                            <button type="button" class="plan-action primary" bind:this={upgradeButton} disabled={busy} onclick={() => void showPlans()}>
+                                Upgrade to Weft+
+                            </button>
+                        {/if}
+                    {/if}
+                    {#if billingState?.manage}
+                        <button type="button" class="plan-action" class:primary={billingState.plan === 'plus' || !billingState.checkout}
+                            disabled={busy} onclick={() => void call('portal')}>
+                            Manage subscription
                         </button>
                     {/if}
-                {/if}
-                {#if billingState?.manage}
-                    <button type="button" class="setting-action" disabled={busy} onclick={() => void call('portal')}>
-                        Manage subscription
-                    </button>
+                </div>
+            {/if}
+        </div>
+
+        {#if currentStorage}
+            <div class="plan-storage">
+                <div class="storage-label">
+                    <span>PDFs &amp; books storage</span>
+                    <span>{size(currentStorage.bytes)}{currentStorage.limit > 0 ? ` of ${size(currentStorage.limit)}` : ''} used</span>
+                </div>
+                {#if currentStorage.limit > 0}
+                    <progress aria-label="PDFs and books storage used" max={currentStorage.limit}
+                        value={Math.min(currentStorage.bytes, currentStorage.limit)}></progress>
                 {/if}
             </div>
         {/if}
-        {#if !choosing && (message || (billingState?.plan === 'free' && billingState.pendingPeriod))}
-            <div class="billing-feedback">{@render billingFeedback()}</div>
-        {/if}
 
-        <dialog class="billing-dialog" bind:this={dialog} aria-labelledby="billing-dialog-title"
-            oncancel={(event) => { event.preventDefault(); if (!busy) closePlans() }}>
-            <h2 id="billing-dialog-title">Upgrade to Weft+</h2>
-            <form onsubmit={(event) => { event.preventDefault(); void call('checkout', choice) }}>
+        {#if choosing && billingState?.plan === 'free' && billingState.checkout && !billingState.pendingPeriod}
+            <form class="plan-chooser" onsubmit={(event) => { event.preventDefault(); void call('checkout', choice) }}>
                 <fieldset disabled={busy}>
                     <legend>Choose a billing period</legend>
-                    <div class="billing-options">
+                    <div class="plan-options">
                         <label>
                             <input type="radio" name="weft-plus-period" value="month" bind:group={choice} bind:this={firstChoice} />
-                            <span>Monthly</span>
-                            <span class="billing-price"><strong>$3.99</strong> / month</span>
+                            <span class="option-label">
+                                <span>Monthly</span>
+                                <span><strong>$3.99</strong><span class="option-unit">{' / month'}</span></span>
+                            </span>
                         </label>
                         <label>
                             <input type="radio" name="weft-plus-period" value="annual" bind:group={choice} />
-                            <span>Annual <small>Billed upfront</small></span>
-                            <span class="billing-price"><strong>$39.99</strong> / year</span>
+                            <span class="option-label">
+                                <span>Annual</span>
+                                <span><strong>$39.99</strong><span class="option-unit">{' / year'}</span></span>
+                                <span class="option-unit">Billed upfront</span>
+                            </span>
                         </label>
                     </div>
                 </fieldset>
-                <p class="checkout-note">Prices in USD. Checkout opens in Creem.</p>
-                {#if choosing && message}
-                    <div class="billing-feedback">{@render billingFeedback()}</div>
-                {/if}
-                <div class="dialog-actions">
-                    <button type="button" class="dialog-button cancel" disabled={busy} onclick={closePlans}>Cancel</button>
-                    <button type="submit" class="dialog-button checkout" disabled={busy}>
-                        {busy ? 'Please wait…' : 'Continue to checkout'}
-                    </button>
+                <div class="chooser-footer">
+                    <p class="plan-detail">Prices in USD. Checkout opens in Creem.</p>
+                    <div class="plan-actions">
+                        <button type="button" class="plan-action secondary" disabled={busy} onclick={() => void hidePlans()}>Cancel</button>
+                        <button type="submit" class="plan-action primary" disabled={busy}>Continue to checkout</button>
+                    </div>
                 </div>
             </form>
-        </dialog>
+        {/if}
+        {#if message || (billingState?.plan === 'free' && billingState.pendingPeriod)}
+            <div class="plan-feedback">
+                {#if message}<p class="plan-error" role="alert">{message}</p>{/if}
+                <button type="button" class="wf-link plan-action-text" disabled={busy} onclick={() => void call('status')}>
+                    Refresh billing status
+                </button>
+            </div>
+        {/if}
     </section>
 {/if}
 
 <style>
-    .membership-actions {
-        display: flex;
-        flex-wrap: wrap;
-        gap: .5rem;
-    }
-
-    .billing-feedback {
-        grid-column: 1 / -1;
-        font-size: .8125rem;
-        line-height: 1.55;
-    }
-
-    .billing-error {
-        margin-bottom: .25rem;
-        color: var(--yellow);
-    }
-
-    .billing-dialog {
-        position: fixed;
-        inset: 0;
-        width: min(28rem, calc(100% - 2rem));
-        max-height: calc(100% - 2rem);
-        margin: auto;
-        padding: clamp(1rem, 5vw, 1.5rem);
-        overflow: auto;
-        border: 1px solid var(--gray-4);
-        border-radius: .65rem;
-        background: var(--gray-1);
-        color: var(--gray-e);
-        box-shadow: 0 .75rem 3rem rgb(0 0 0 / 55%);
+    .plan-settings {
+        display: grid;
+        gap: 1rem;
+        margin-top: 1.125rem;
+        padding: clamp(.875rem, 3vw, 1.25rem);
+        border: 1px solid #343943;
+        border-radius: .625rem;
+        background: linear-gradient(145deg, #191c23, #111217 65%);
+        color: var(--gray-d);
         font-size: .875rem;
-        line-height: 1.5;
     }
 
-    .billing-dialog::backdrop {
-        background: rgb(0 0 0 / 72%);
-    }
-
-    h2 {
-        color: var(--gray-f);
-        font-size: 1.25rem;
-        font-weight: 600;
-    }
-
-    fieldset {
-        min-width: 0;
-        margin-top: .35rem;
-    }
-
-    legend, .billing-price, small, .checkout-note {
-        color: var(--gray-a);
-        font-size: .8125rem;
-    }
-
-    .billing-options {
-        display: grid;
-        gap: .5rem;
-        margin-top: .875rem;
-    }
-
-    .billing-options label {
-        display: grid;
-        grid-template-columns: auto minmax(0, 1fr) auto;
-        align-items: center;
-        gap: .5rem;
-        min-height: 3.25rem;
-        padding: .5rem .75rem;
-        border: 1px solid var(--gray-3);
-        border-radius: .375rem;
-        cursor: pointer;
-    }
-
-    .billing-options label:hover {
-        border-color: var(--gray-5);
-    }
-
-    .billing-options label:has(input:checked) {
-        border-color: #52627a;
-        background: #1a2330;
-    }
-
-    .billing-options label:has(input:focus-visible), .dialog-button:focus-visible {
-        outline: 2px solid var(--blue);
-        outline-offset: 2px;
-    }
-
-    .billing-options input {
-        accent-color: var(--blue);
-        cursor: inherit;
-    }
-
-    small {
-        display: block;
-        font-size: .75rem;
-    }
-
-    .billing-price {
-        text-align: right;
-    }
-
-    .billing-price strong {
-        color: var(--gray-f);
-        font-size: .9375rem;
-        font-weight: 600;
-    }
-
-    .checkout-note {
-        margin: .7rem 0 .9rem;
-    }
-
-    .dialog-actions {
+    .plan-header, .plan-actions, .storage-label, .chooser-footer {
         display: flex;
         flex-wrap: wrap;
-        justify-content: flex-end;
-        gap: .5rem;
-        margin-top: 1rem;
+        justify-content: space-between;
+        align-items: center;
+        column-gap: .85rem;
+        row-gap: .65rem;
     }
 
-    .dialog-button {
-        padding: .5rem .7rem;
-        border: 1px solid transparent;
-        border-radius: .3rem;
-        font-size: .8125rem;
-        line-height: 1.35;
+    .plan-summary { min-width: 0; }
+    .plan-summary h3, .plan-detail, .option-unit { color: var(--gray-b); font-size: .75rem; }
+    .plan-title { color: var(--gray-f); font-size: 1.5rem; font-weight: 600; line-height: 1.27; }
+    .plan-title span { color: #c1cce2; font-size: .875rem; font-weight: 500; }
+    .plan-detail { margin-top: .25rem; line-height: 1.5; }
+    .plan-detail time { color: var(--gray-e); }
+    .plan-actions { justify-content: flex-end; }
+
+    .plan-action, .plan-action-text { min-height: 2.75rem; }
+    .plan-action {
+        padding: .5rem .85rem;
+        border: 1px solid #4b5363;
+        border-radius: .375rem;
+        color: #ebf0fc;
+        font-weight: 550;
         cursor: pointer;
     }
 
-    .cancel {
-        color: var(--gray-c);
+    .plan-action:hover { background: #252d3a; }
+    .plan-action.primary { border-color: #cfd9ed; background: #dbe6fc; color: #151e30; }
+    .plan-action.primary:hover { background: #f1f6ff; }
+    .plan-action.secondary { border-color: transparent; }
+    .plan-action-text { color: #a8c7ff; text-align: left; cursor: pointer; }
+
+    .plan-storage, .plan-chooser, .plan-feedback {
+        padding-top: .85rem;
+        border-top: 1px solid #343943;
     }
 
-    .cancel:hover:not(:disabled) {
-        background: var(--gray-2);
+    .storage-label { align-items: baseline; row-gap: .25rem; font-size: .75rem; }
+    .storage-label span + span { color: #c1cce2; }
+    .plan-storage progress {
+        display: block;
+        width: 100%;
+        height: .34rem;
+        margin-top: .5rem;
+        appearance: none;
+        overflow: hidden;
+        border: 0;
+        border-radius: 1rem;
+        background: #303847;
+        accent-color: #a6bbef;
     }
 
-    .checkout {
-        border-color: #465d7e;
-        background: #314765;
-        color: var(--gray-f);
-        font-weight: 600;
+    .plan-storage progress::-webkit-progress-bar { border-radius: inherit; background: #303847; }
+    .plan-storage progress::-webkit-progress-value { border-radius: inherit; background: #a6bbef; }
+    .plan-storage progress::-moz-progress-bar { border-radius: inherit; background: #a6bbef; }
+
+    .plan-chooser legend { margin-bottom: .55rem; color: var(--gray-f); font-weight: 550; }
+    .plan-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem; }
+    .plan-options label {
+        display: flex;
+        align-items: flex-start;
+        gap: .55rem;
+        padding: .68rem;
+        border: 1px solid #404759;
+        border-radius: .375rem;
+        background: #141821;
+        cursor: pointer;
     }
 
-    .checkout:hover:not(:disabled) {
-        background: #3c5373;
-    }
+    .plan-options label:hover { border-color: #73829e; }
+    .plan-options label:has(input:checked) { border-color: #9cb5e9; background: #222a3b; }
+    .plan-options label:has(input:focus-visible) { outline: 2px solid #a6bbef; outline-offset: 2px; }
+    .plan-options input { flex: none; margin-top: .2em; accent-color: #a6bbef; }
+    .option-label { display: grid; gap: .2rem; min-width: 0; }
+    .option-label strong { color: var(--gray-f); font-size: 1.125rem; }
+    .chooser-footer { margin-top: .7rem; }
+    .chooser-footer .plan-detail { margin: 0; }
 
-    button:disabled, fieldset:disabled {
-        opacity: .55;
-        cursor: default;
-    }
+    button:focus-visible { outline: 2px solid #a6bbef; outline-offset: 3px; }
+    button:disabled, fieldset:disabled label { opacity: .65; cursor: default; }
+    .plan-error { color: #f3cd89; }
 
-    fieldset:disabled label {
-        cursor: default;
+    @media (max-width: 420px) {
+        .plan-options { grid-template-columns: minmax(0, 1fr); }
+        .header-actions { width: 100%; }
+        .header-actions .plan-action { flex: 1 1 auto; }
     }
 </style>
