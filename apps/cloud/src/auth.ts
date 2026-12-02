@@ -12,6 +12,7 @@ export interface AuthContext {
     userId: string
     clerkIssuer?: string
     clerkAuthorizedParty?: string
+    clerkDelegated?: boolean
     clerkSession?: { issued: number; expires: number; firstFactorAgeMinutes: number }
     // 'ticket' = browser WS authed by a single-use /api/ws-ticket nonce (resolved
     // in server.ts), keeping the session JWT out of the WS URL.
@@ -149,6 +150,7 @@ export async function authenticate(
         return {
             userId: payload.sub,
             via: 'clerk',
+            ...(payload.act !== undefined && { clerkDelegated: true }),
             ...(typeof payload.iss === 'string' && { clerkIssuer: payload.iss }),
             ...(typeof payload.azp === 'string' && { clerkAuthorizedParty: payload.azp }),
             ...(clerkSession && { clerkSession }),

@@ -7,6 +7,7 @@
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import AccountDataControls from '$lib/components/AccountDataControls.svelte'
     import WeftPlusBilling from '$lib/components/WeftPlusBilling.svelte'
+    import CreemBilling from '$lib/components/CreemBilling.svelte'
 
     let selfHost = $state(false)
     let serverUrl = $state('')
@@ -313,6 +314,8 @@
                 <AccountDataControls />
                 {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
                     <WeftPlusBilling />
+                {:else}
+                    <CreemBilling />
                 {/if}
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">

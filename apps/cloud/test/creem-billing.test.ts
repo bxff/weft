@@ -1,0 +1,239 @@
+import { expect, test } from "bun:test";
+import { createHmac, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startCloud } from "../src/server";
+import type { CreemProvider } from "../src/creem-billing";
+
+const origin = "https://weft-fixture.example";
+const issuer = "https://clerk-fixture.example";
+const secret = "fixture-webhook-verifier";
+const owner = "user_own";
+const stranger = "user_stranger";
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+
+function auth(sub = owner, claims: Record<string, string> = {}) {
+  const encode = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const iat = Math.floor(Date.now() / 1000);
+  const token = encode({ alg: "RS256", typ: "JWT", kid: "fixture" }) + "." +
+    encode({ sub, sid: "sess_fixture", iat, nbf: iat - 10, exp: iat + 90, iss: issuer, azp: origin, ...claims });
+  return "Bearer " + token + "." + sign("RSA-SHA256", Buffer.from(token), privateKey).toString("base64url");
+}
+
+function fixture(flags: NodeJS.ProcessEnv = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "weft-creem-test-"));
+  const rawEnv: NodeJS.ProcessEnv = {
+    HOST: "127.0.0.1", WEFT_PASSWORD: undefined, CLERK_SECRET_KEY: "sk_test_fixture",
+    WEFT_ACCOUNT_AUTHORIZED_ORIGIN: origin, WEFT_ACCOUNT_PROVIDER_ISSUER: issuer,
+    WEFT_BILLING_PREVIEW: "0", WEFT_CREEM_ENABLED: "1", WEFT_CREEM_CHECKOUT_ENABLED: "1",
+    WEFT_CREEM_MODE: "test", WEFT_CREEM_API_KEY: "fixture-api-token", WEFT_CREEM_WEBHOOK_SECRET: secret,
+    WEFT_CREEM_MONTHLY_PRODUCT_ID: "prod_monthly", WEFT_CREEM_ANNUAL_PRODUCT_ID: "prod_annual",
+    ...flags,
+  };
+  const savedEnv = { ...process.env };
+  const set = (k: string, v: string | undefined) => { if (v === undefined) delete process.env[k]; else process.env[k] = v; };
+  for (const [k, v] of Object.entries(rawEnv)) set(k, v);
+  type Data = Record<string, unknown>;
+  const checkouts = new Map<string, Data>();
+  const requests = new Map<string, string>();
+  const calls: { path: string; body?: Data }[] = [];
+  const from = Date.now() - 60_000;
+  const end = Date.now() + 86400_000;
+  const sub: Data = {
+    id: "sub_fixture", product: "prod_monthly", customer: "cust_fixture", mode: "test",
+    status: "active", current_period_end_date: new Date(end).toISOString(),
+    last_transaction_id: "tran_fixture", updated_at: new Date().toISOString(),
+  };
+  const tx: Data = {
+    id: "tran_fixture", subscription: "sub_fixture", customer: "cust_fixture", mode: "test",
+    currency: "USD", amount: 399, type: "invoice", status: "paid", period_start: from, period_end: end,
+  };
+  const faults = { wrongPrice: false, lostCheckout: false, providerDown: false, outbound: false };
+  const fakeProvider: CreemProvider = async (path, body) => {
+    calls.push({ path, body });
+    if (faults.providerDown) throw new Error("fixture provider is offline");
+    if (path.startsWith("products?")) {
+      const id = path.split("=")[1];
+      const monthly = id === "prod_monthly";
+      return { id, mode: "test", status: "active", currency: "USD", price: faults.wrongPrice ? 1 : monthly ? 399 : 3999,
+        billing_type: "recurring", billing_period: monthly ? "every-month" : "every-year" };
+    }
+    if (path === "checkouts") {
+      const request = body!.request_id as string;
+      let id = requests.get(request);
+      if (!id) {
+        id = (body!.product_id === "prod_annual" ? "chk" : "ch") + "_fixture_" + (requests.size + 1);
+        requests.set(request, id);
+        checkouts.set(id, { id, request_id: request, product: body!.product_id, mode: "test", status: "pending",
+          checkout_url: faults.outbound ? "https://checkout.creem.io.example.invalid/" : "https://checkout.creem.io/" + id, });
+      }
+      if (faults.lostCheckout) { faults.lostCheckout = false; throw new Error("fixture lost checkout response"); }
+      return checkouts.get(id)!;
+    }
+    if (path.startsWith("checkouts?")) return checkouts.get(path.split("=")[1]!);
+    if (path.startsWith("subscriptions?")) return { ...sub };
+    if (path.startsWith("transactions?")) return { ...tx };
+    if (path === "customers/billing") return { customer_portal_link: "https://creem.io/portal/fixture-only" };
+    throw new Error("Unexpected fixture call");
+  };
+  const start = () => startCloud({ port: 0, db: join(dir, "relay.db"), testClerkJwtKey: publicPem, testCreemProvider: fakeProvider });
+  let relay = start();
+  function request(path: string, payload?: unknown, bearer = auth(), from = origin) {
+    return fetch("http://127.0.0.1:" + relay.port + "/api/account/creem/" + path, {
+      method: "POST", body: payload === undefined ? undefined : JSON.stringify(payload),
+      headers: { origin: from, authorization: bearer },
+    });
+  }
+  function event(type: string, payload: unknown, valid = true, id = "evt_fixture") {
+    const body = JSON.stringify({ id, eventType: type, object: payload });
+    const signature = createHmac("sha256", valid ? secret : "wrong-fixture-secret").update(body).digest("hex");
+    return fetch("http://127.0.0.1:" + relay.port + "/api/creem/webhook", {
+      method: "POST", body, headers: { "creem-signature": signature },
+    });
+  }
+  function complete(id = [...checkouts.keys()].at(-1)!) {
+    const checkout = checkouts.get(id)!;
+    checkout.status = "completed";
+    checkout.subscription = sub.id;
+    sub.metadata = { referenceId: checkout.request_id };
+    sub.product = checkout.product;
+    tx.amount = checkout.product === "prod_annual" ? 3999 : 399;
+    return { id, request_id: checkout.request_id };
+  }
+  return { request, event, complete, sub, tx, calls, faults, checkouts, requests, end,
+    raw(path: string, method = "GET", body?: string) {
+      return fetch("http://127.0.0.1:" + relay.port + path, {
+        method, ...(body === undefined ? {} : { body }), headers: { authorization: auth() },
+      });
+    },
+    restart() { relay.stop(); relay.store.close(); relay = start(); },
+    close() { relay.stop(); relay.store.close(); rmSync(dir, { recursive: true, force: true }); for (const k of Object.keys(rawEnv)) set(k, savedEnv[k]); },
+  };
+}
+
+test("disabled billing neither contacts Creem nor exposes UI authority", async () => {
+  const f = fixture({ WEFT_CREEM_ENABLED: "0" });
+  try {
+    expect((await f.request("status")).status).toBe(404);
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(404);
+    expect(f.calls).toHaveLength(0);
+  } finally { f.close(); }
+});
+
+test("checkout requires Clerk origin and exact planned product; retry is one durable checkout", async () => {
+  const f = fixture();
+  try {
+    for (const [token, from, status] of [
+      [auth(), "https://other.example", 404],
+      [auth(owner, { iss: "https://other-issuer.example" }), origin, 404],
+      [auth(owner, { azp: "https://other.example" }), origin, 404],
+      [auth(owner, { act: "fixture-delegated" }), origin, 404],
+      ["Bearer dev:someone", origin, 401],
+    ] as const) expect((await f.request("checkout", { period: "month" }, token, from)).status).toBe(status);
+    expect((await f.request("checkout", { period: "bogus" })).status).toBe(400);
+    expect(f.calls).toHaveLength(0);
+    f.faults.wrongPrice = true;
+    expect((await f.request("checkout", { period: "month" })).status).toBe(503);
+    expect(f.requests.size).toBe(0);
+    f.faults.wrongPrice = false;
+    f.faults.lostCheckout = true;
+    expect((await f.request("checkout", { period: "month" })).status).toBe(503);
+    f.restart();
+    expect(await (await f.request("checkout", { period: "annual" })).json()).toMatchObject({ period: "month" });
+    const repeats = f.calls.filter(c => c.path === "checkouts").map(c => c.body);
+    expect(repeats).toHaveLength(2);
+    expect(repeats[0]).toEqual(repeats[1]);
+    expect(f.requests.size).toBe(1);
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(200);
+    expect(f.requests.size).toBe(1);
+    const checkout = f.checkouts.get("ch_fixture_1")!;
+    checkout.status = "expired";
+    expect(await (await f.request("checkout", { period: "annual" })).json()).toMatchObject({ period: "annual" });
+    expect(f.requests.size).toBe(2);
+  } finally { f.close(); }
+});
+
+test("signed announcements resolve only linked payments, renewals, scheduled cancellation and revoked periods", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "month" });
+    const completed = f.complete();
+    expect((await f.event("checkout.completed", completed, false)).status).toBe(401);
+    expect((await f.event("subscription.paid", { id: "sub_wrong", metadata: { referenceId: "arbitrary" } })).status).toBe(204);
+    expect(f.calls.filter(c => c.path.startsWith("subscriptions?"))).toHaveLength(0);
+    f.sub.status = "trialing";
+    expect((await f.event("checkout.completed", completed)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: false });
+    f.sub.status = "active";
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", period: "month", paidThrough: f.end });
+    expect(await (await f.request("status", undefined, auth(stranger))).json()).toMatchObject({ plan: "free", manage: false });
+    expect(await (await f.request("portal", undefined, auth(stranger))).json()).toEqual({});
+    expect(await (await f.request("portal")).json()).toMatchObject({ url: "https://creem.io/portal/fixture-only" });
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(409);
+    f.sub.status = "scheduled_cancel";
+    const renewal = f.end + 86400_000;
+    f.sub.current_period_end_date = new Date(renewal).toISOString();
+    f.tx.period_end = renewal;
+    expect((await f.event("subscription.scheduled_cancel", f.sub)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", paidThrough: renewal, ending: true });
+    f.tx.status = "refunded";
+    expect((await f.event("refund.created", { subscription: { id: f.sub.id } })).status).toBe(204);
+    // Manual resend has a new event ID and may carry an old paid snapshot.
+    expect((await f.event("subscription.paid", { ...f.sub, status: "active" }, true, "evt_manual_resend")).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: false });
+    f.sub.status = "canceled";
+    expect((await f.event("subscription.canceled", f.sub)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: true });
+  } finally { f.close(); }
+});
+
+test("a webhook arriving before checkout.completed binds annual billing and persists across restart", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "annual" });
+    f.complete();
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+    f.restart();
+    f.faults.providerDown = true;
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(503);
+    expect((await f.request("status")).status).toBe(503);
+    f.faults.providerDown = false;
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", period: "annual" });
+  } finally { f.close(); }
+});
+
+test("checkout enable switch and provider link allowlist block unsafe browser redirects", async () => {
+  const f = fixture({ WEFT_CREEM_CHECKOUT_ENABLED: "0" });
+  try {
+    expect((await f.request("checkout", { period: "month" })).status).toBe(409);
+    expect(f.calls).toHaveLength(0);
+  } finally { f.close(); }
+  const enabled = fixture();
+  try {
+    enabled.faults.outbound = true;
+    expect((await enabled.request("checkout", { period: "month" })).status).toBe(503);
+  } finally { enabled.close(); }
+});
+
+test("paid storage limits revert after expiry without evicting existing over-limit source files", async () => {
+  const f = fixture({
+    WEFT_QUOTA_SOURCES_BYTES: "15", WEFT_CREEM_PLUS_CREATED_BYTES: "200", WEFT_CREEM_PLUS_SOURCES_BYTES: "60",
+  });
+  try {
+    expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit: 15 } });
+    await f.request("checkout", { period: "month" });
+    await f.event("checkout.completed", f.complete());
+    expect(await (await f.raw("/api/usage")).json()).toMatchObject({ created: { limit: 200 }, sources: { limit: 60 } });
+    const first = "/api/documents/first/file";
+    const source = "0123456789".repeat(2);
+    expect((await f.raw(first, "PUT", source)).status).toBe(200);
+    f.sub.status = "expired";
+    expect((await f.event("subscription.expired", f.sub)).status).toBe(204);
+    expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit: 15, bytes: 20 } });
+    expect((await f.raw("/api/documents/second/file", "PUT", "new")).status).toBe(507);
+    expect(await (await f.raw(first)).text()).toBe(source);
+  } finally { f.close(); }
+});

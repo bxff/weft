@@ -4,6 +4,7 @@
  */
 
 import { Database } from "bun:sqlite";
+import { creemLedger } from "./creem-billing";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
 import { mergeNotebookCatalogue, notebookPageIds } from "./notebook-catalogue";
@@ -407,6 +408,7 @@ export class CloudStore {
   private readonly hasAssetLineage: boolean;
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
+  readonly creem: ReturnType<typeof creemLedger>;
   private readonly opColumn: OpStorageColumn;
   private stagedPageFiles: string[] | null = null;
   private retiredPageFiles: string[] | null = null;
@@ -416,6 +418,7 @@ export class CloudStore {
   constructor(path = ":memory:", { readOnly = false, nativeTextConvergence = false } = {}) {
     if (readOnly && path === ":memory:") throw new Error("Export snapshot requires a file-backed database");
     this.db = new Database(path, readOnly ? { readonly: true } : undefined);
+    this.creem = creemLedger(this.db);
     this.nativeTextConvergence = nativeTextConvergence;
     this.opColumn = opStorageColumn(this.db);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
@@ -789,6 +792,7 @@ export class CloudStore {
       }
     }
     this.initUsageTracking();
+    this.creem.initialize();
     initAccountPurge(this.db);
     this.reclaimOrphanSources();
   }
