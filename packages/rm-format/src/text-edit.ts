@@ -431,10 +431,10 @@ export function mergeLegacyRootTextInto(base: RmDocument, other: RmDocument): vo
     mergeRootText(base, other, undefined, true)
 }
 
-function verifyOpaqueRootText(base: RmDocument, other: RmDocument): void {
+export function verifyOpaqueRootText(base: RmDocument, other: RmDocument, exact = false): void {
     const baseRaw = base.blocks.filter(isOpaqueRootText)
     const otherRaw = other.blocks.filter(isOpaqueRootText)
-    if (otherRaw.length || (baseRaw.length && other.rootTextBlock)) {
+    if (otherRaw.length || (baseRaw.length && (exact || other.rootTextBlock))) {
         if (baseRaw.length !== otherRaw.length || baseRaw.some((block, i) => {
             const peer = otherRaw[i]!
             return block.version.current !== peer.version.current || block.version.min !== peer.version.min
