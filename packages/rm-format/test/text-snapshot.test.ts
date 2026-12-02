@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import {
-    createRootText, crdtId, linearizeRootText, RmDocument,
+    createRootText, crdtId, crdtIdKey, insertFormatCode, insertText, linearizeRootText,
+    planFormatEdits, RmDocument, rootTextCharPositions,
 } from '../src/index'
 import type { TextItem } from '../src/blocks'
 
@@ -48,4 +49,26 @@ test('chronological selections resolve against records available at insertion ti
     expect(marked(page(words[0]!, words[1]!, future, words[2]!, select[0]!, record(101, 4, 31, 39)))).toBe('BBCC')
     expect(marked(page(...words, select[0]!, record(101, 4, 31)))).toBe('BBCC')
     expect(marked(page(...words, record(100, 3, 58, 30), select[1]!))).toBe('BB')
+})
+
+
+test('an insertion in a packed run preserves native character IDs and dormant selections', () => {
+    const source = page(...words, ...select, record(140, null, 41), record(139, null, 41))
+    const old = source.serialize()
+    const text = source.tree().rootText!
+    const original = rootTextCharPositions(text).filter(p => !p.deleted).map(p => crdtIdKey(p.id))
+    expect(planFormatEdits(text, Array(6).fill({ bold: false, italic: false }), { stockPaint: true }))
+        .toEqual({ inserts: [], deleteIds: [] })
+    expect(source.serialize()).toEqual(old)
+    const inserted = insertText(source, crdtId(1, 20), '😀', { authorUuid: b })
+    insertFormatCode(source, crdtId(inserted.part1, inserted.part2 + 1), 3, { authorUuid: b })
+    insertFormatCode(source, crdtId(1, 21), 4, { authorUuid: b })
+    const restored = RmDocument.parse(source.serialize())
+    expect(marked(restored)).toBe('A')
+    const after = rootTextCharPositions(restored.tree().rootText!).filter(p => !p.deleted)
+    expect(after.filter(p => crdtIdKey(p.id) !== crdtIdKey(inserted)).map(p => crdtIdKey(p.id))).toEqual(original)
+    expect(after.find(p => crdtIdKey(p.id) === crdtIdKey(inserted))?.surrogateTail)
+        .toEqual(crdtId(inserted.part1, inserted.part2 + 1))
+    const endpoints = restored.rootTextBlock!.textItems.filter(i => i.itemId.part2 === 100 || i.itemId.part2 === 101)
+    expect(endpoints).toEqual(select)
 })

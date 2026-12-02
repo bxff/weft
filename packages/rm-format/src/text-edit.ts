@@ -9,9 +9,9 @@
 import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id'
 import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence'
 import type { Text } from './scene-items'
-import { compactTextRuns, expandItem, expandRootTextItems, pairedFormatRanges, paragraphStyleWriteExtra, textItemClockSpan } from './text-doc'
+import { compactTextRuns, expandItem, expandRootTextItems, isTextSnapshot, pairedFormatRanges, paragraphStyleWriteExtra, textItemClockSpan } from './text-doc'
 import type { RmDocument } from './document'
-import { BlockType, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks'
+import { BlockType, compareWireUuids, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks'
 
 const ZERO = crdtId(0, 0)
 const EMPTY = new Uint8Array(0)
@@ -106,8 +106,7 @@ function insertTextItem(
     const itemId = crdtId(author, doc.maxClock(author) + 1)
     let leftId = ZERO
     let rightId = ZERO
-    const { sequence, tails, leads } = expandRootTextItems(block.textItems)
-    const ids = sequence.orderedIds()
+    const { tails, leads, nativeIds: ids } = expandRootTextItems(block.textItems, block.text.authors)
     if (afterId) {
         const leading = leads.get(crdtIdKey(afterId)) ?? afterId
         const i = ids.findIndex((id) => crdtIdEquals(id, leading))
@@ -117,9 +116,42 @@ function insertTextItem(
     } else {
         rightId = ids[0] ?? ZERO
     }
-    block.textItems.push({ itemId, leftId, rightId, deletedLength: 0, value })
+    const inserted = { itemId, leftId, rightId, deletedLength: 0, value }
+    if (!isTextSnapshot(block.textItems, block.text.authors) || crdtIdEquals(rightId, ZERO)) {
+        block.textItems.push(inserted)
+    } else {
+        insertIntoSnapshot(block.textItems, inserted)
+    }
     reindex(block)
     return itemId
+}
+
+/** A packed snapshot is already in display order. Split only the run
+ * containing the insertion point, preserving the original implicit IDs. */
+function insertIntoSnapshot(items: TextItem[], inserted: TextItem): void {
+    const compact = compactTextRuns(items)
+    for (const [index, item] of items.entries()) {
+        if (item.itemId.part1 !== inserted.rightId.part1) continue
+        const offset = inserted.rightId.part2 - item.itemId.part2
+        if (offset === 0) {
+            items.splice(index, 0, inserted)
+            return
+        }
+        if (offset < 0 || offset >= textItemClockSpan(item)) continue
+        const legacy = compact.has(item)
+        if (legacy && typeof item.value === 'string' && offset >= [...item.value].length) continue
+        if (item.valueWire) throw new RootTextWireConflict('Inserting here would split an opaque native text value')
+        const value = item.value
+        if (typeof value === 'number') break
+        const split = legacy && value ? [...value].slice(0, offset).join('').length : offset
+        const left = { ...item, rightId: ZERO, value: value?.slice(0, split) ?? null,
+            deletedLength: item.deletedLength ? offset : 0 }
+        const right = { ...item, itemId: inserted.rightId, leftId: crdtId(item.itemId.part1, inserted.rightId.part2 - 1),
+            value: value?.slice(split) ?? null, deletedLength: item.deletedLength ? item.deletedLength - offset : 0 }
+        items.splice(index, 1, left, inserted, right)
+        return
+    }
+    throw new RootTextWireConflict('The insertion point is missing from the native text snapshot')
 }
 
 /**
@@ -230,8 +262,7 @@ export function planFormatEdits(
     target: { bold: boolean; italic: boolean }[],
     options?: { stockPaint?: boolean },
 ): FormatPlan | null {
-    const { sequence } = expandRootTextItems(text.items.allItems())
-    const ordered = sequence.orderedIds()
+    const { sequence, nativeIds: ordered } = expandRootTextItems(text.items.allItems(), text.authors)
     const chars: { id: CrdtId; before: CrdtId | null; startsParagraph: boolean }[] = []
     const boundary = new Uint32Array(ordered.length + 1)
     let startsParagraph = true
@@ -331,12 +362,7 @@ function textRegisterWins(
     const currentUuid = current.part1 === 0 ? SYSTEM_UUID : currentAuthors.get(current.part1)
     if (!incomingUuid) return !currentUuid && incoming.part1 > current.part1
     if (!currentUuid) return true
-    const incomingWire = uuidToBytesLE(incomingUuid)
-    const currentWire = uuidToBytesLE(currentUuid)
-    for (let i = 0; i < incomingWire.length; i++) {
-        if (incomingWire[i] !== currentWire[i]) return incomingWire[i]! < currentWire[i]!
-    }
-    return true
+    return compareWireUuids(incomingUuid, currentUuid) <= 0
 }
 
 export class RootTextAuthorConflict extends Error {}
