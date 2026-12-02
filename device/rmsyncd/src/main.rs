@@ -137,6 +137,7 @@ async fn main() {
             Ok(receipt) => println!("{}", serde_json::json!({
                 "status": receipt.status,
                 "directory": receipt.directory.display().to_string(),
+                "manifestSha256": receipt.manifest_sha256,
             })),
             Err(error) => {
                 eprintln!("native capture: could not stage the page versions: {error}");

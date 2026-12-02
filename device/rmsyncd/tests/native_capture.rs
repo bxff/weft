@@ -213,18 +213,34 @@ fn frozen_sources_flow_through_concurrent_staging_and_the_inbox_watcher() {
     let retained = inbox.join(format!("retained-{CAPTURE}"));
     let archive = fixture.spool.join(format!("capture-{CAPTURE}"));
     let mut worker = Worker(fixture.watch(&inbox).spawn().unwrap());
-    std::thread::scope(|scope| {
+    let first_receipts = std::thread::scope(|scope| {
         let first = scope.spawn(|| fixture.stage(&inbox, &sources).output().unwrap());
         let second = scope.spawn(|| fixture.stage(&inbox, &sources).output().unwrap());
-        assert_success(first.join().unwrap());
-        assert_success(second.join().unwrap());
+        [first.join().unwrap(), second.join().unwrap()]
     });
     worker.wait_for(&retained);
-    assert_success(fixture.stage(&inbox, &sources).output().unwrap());
+    let read_receipt = |output: Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let retry_receipt = read_receipt(fixture.stage(&inbox, &sources).output().unwrap());
+    assert_eq!(retry_receipt["status"], "retained");
+    assert_eq!(
+        retry_receipt["directory"],
+        retained.canonicalize().unwrap().display().to_string()
+    );
     assert_eq!(fs::read_dir(&fixture.spool).unwrap().count(), 1);
     assert!(!inbox.join(format!("ready-{CAPTURE}")).exists());
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(archive.join("capture.json")).unwrap()).unwrap();
+    let manifest_bytes = fs::read(archive.join("capture.json")).unwrap();
+    let manifest_sha = digest(&manifest_bytes);
+    for receipt in first_receipts.into_iter().map(read_receipt).chain([retry_receipt]) {
+        assert_eq!(receipt["manifestSha256"], manifest_sha);
+    }
+    let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
     assert_eq!(manifest["captureId"], CAPTURE);
     assert_eq!(manifest["doc"], DOC);
     assert_eq!(manifest["page"], PAGE);
