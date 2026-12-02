@@ -1028,3 +1028,17 @@ test('a default relay rolls back an exact batch that retains more data than its 
         store.close()
     }
 })
+
+test('a legacy text-only snapshot preserves a newer native layer on a strict relay', () => {
+    const { store, initial } = fixture()
+    const browser = fork(initial.bytes, web, '[BROWSER]').doc
+    const device = fork(initial.bytes, tablet, '[TABLET]').doc
+    device.createLayer('New native layer', { authorUuid: tablet })
+    native(store, device, initial.revision)
+
+    const saved = publish(store, browser, initial.revision)
+    const accepted = RmDocument.parse(head(store).bytes)
+    expect(rendered(accepted)).toBe('A[TABLET][BROWSER]🪶Z')
+    expect(accepted.layers().some(layer => layer.label === 'New native layer')).toBe(true)
+    expect(saved.merged).toBe(true)
+})
