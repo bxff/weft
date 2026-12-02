@@ -172,6 +172,10 @@ struct CloudState {
     live_asset_revisions: HashMap<String, String>,
     #[serde(skip)]
     live_assets_pending: bool,
+    /// A failed head check also holds asset reconciliation until a native
+    /// read verifies this page again.
+    #[serde(skip)]
+    pages_needing_revision_check: HashSet<String>,
     /// Durable recovery/asset generations observed this run; populated lazily.
     #[serde(skip)]
     protected: HashMap<String, (String, String)>,
@@ -755,14 +759,34 @@ struct PageUploadAck {
     merged: Option<bool>,
 }
 
-fn valid_ops_revision(revision: &str) -> bool {
-    let Some(marker) = revision.strip_prefix("ops:") else {
-        return false;
+fn ops_revision(revision: &str) -> Option<(u64, Option<u64>)> {
+    let marker = revision.strip_prefix("ops:")?;
+    let seq = |value: &str| {
+        if value.bytes().all(|b| b.is_ascii_digit()) { value.parse::<u64>().ok() } else { None }
     };
-    let is_seq = |value: &str| value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok();
     match marker.split_once('+') {
-        Some((ops, snapshot)) => is_seq(ops) && is_seq(snapshot),
-        None => is_seq(marker),
+        Some((ops, snapshot)) => Some((seq(ops)?, Some(seq(snapshot)?))),
+        None => Some((seq(marker)?, None)),
+    }
+}
+
+fn valid_ops_revision(revision: &str) -> bool {
+    ops_revision(revision).is_some()
+}
+
+fn regressed_revision(known: Option<&str>, incoming: &str) -> bool {
+    let Some((known_ops, known_snapshot)) = known.and_then(ops_revision) else {
+        return false; // content-addressed legacy revisions have no ordering
+    };
+    let Some((ops, snapshot)) = ops_revision(incoming) else {
+        // A page that has reached the op protocol cannot return to a blob
+        // without losing history. Keep the last known basis in that case.
+        return true;
+    };
+    ops < known_ops || match (known_snapshot, snapshot) {
+        (Some(known), Some(next)) => next < known,
+        (Some(known), None) => known > 0,
+        _ => false,
     }
 }
 
@@ -1051,6 +1075,13 @@ async fn push_page(
                     return false;
                 }
             };
+            if regressed_revision(Some(&base), &ack.revision) {
+                if cloud.pages_needing_revision_check.insert(key) {
+                    eprintln!("cloud: upload for {doc}/{page} returned an older revision; keeping the tablet page");
+                }
+                cloud.live_assets_pending = true;
+                return false;
+            }
             let merged = ack.merged.unwrap_or(false);
             // Keep the old causal base when the server merged peer changes.
             // pull_page adopts the union only after writing it to the tablet.
@@ -1597,7 +1628,11 @@ async fn reconcile_pulls(
     // Use the existing asset-aware inventory independently of whether
     // recovery sidecars are enabled. It contains markers, not asset bytes.
     let include_assets = sync_live_assets || recovery_enabled;
-    let inventory = read_revisions(client, config, etag.as_deref(), include_assets).await;
+    let recheck = !cloud.pages_needing_revision_check.is_empty() && docs.iter().any(|doc| {
+        doc.pages.iter().any(|page| cloud.pages_needing_revision_check.contains(&format!("{}/{}", doc.id, page.id)))
+    });
+    let validator = if recheck { None } else { etag.as_deref() };
+    let inventory = read_revisions(client, config, validator, include_assets).await;
     let (fresh_etag, body) = match inventory {
         Some((tag, Some(body))) => (tag, body),
         Some((_, None)) => return, // unchanged
@@ -1624,6 +1659,18 @@ async fn reconcile_pulls(
             let Some(cloud_rev) = pages.get(&key).and_then(|v| v.as_str()) else {
                 continue; // cloud has never seen this page: push-only territory
             };
+            if cloud_rev.is_empty() {
+                continue;
+            }
+            let remembered = cloud.revisions.get(&key).map(String::as_str);
+            if regressed_revision(remembered, cloud_rev) {
+                if cloud.pages_needing_revision_check.insert(key) {
+                    eprintln!("cloud: older revision in inventory for {}/{}; keeping the tablet page", doc.id, page.id);
+                }
+                all_ok = false;
+                live_assets_pending = true;
+                continue;
+            }
             let asset_marker = asset_markers.map(|markers| {
                 markers
                     .get(&key)
@@ -1631,11 +1678,13 @@ async fn reconcile_pulls(
                     .unwrap_or_default()
             });
             let pending_install = cloud.page_install_intents.as_ref().is_some_and(|intents| intents.is_pending(&key));
-            if (needs_pull(cloud.revisions.get(&key).map(String::as_str), cloud_rev)
-                || (pending_install && !cloud_rev.is_empty()))
+            if (needs_pull(remembered, cloud_rev) || pending_install || cloud.pages_needing_revision_check.contains(&key))
                 && !pull_page(state, client, config, cloud, &doc.id, &page.id).await
             {
                 all_ok = false;
+                // When the native read fails, leave its assets pending too.
+                live_assets_pending = true;
+                continue;
             }
             if let Some(marker) = asset_marker.filter(|marker| sync_live_assets && !marker.is_empty()) {
                 if cloud.live_asset_revisions.get(&key).map(String::as_str) != Some(marker) {
@@ -2496,6 +2545,13 @@ async fn pull_page_inner(
             request = request.header("if-none-match", &saved.etag);
         }
     }
+    // Until a required native read returns a complete response, a later
+    // inventory carrying the remembered head cannot clear its asset hold.
+    let prior_assets_pending = cloud.live_assets_pending;
+    let new_check = !capture && cloud.pages_needing_revision_check.insert(key.clone());
+    if !capture {
+        cloud.live_assets_pending = true;
+    }
     let Ok(r) = request.send().await else {
         return false;
     };
@@ -2584,11 +2640,21 @@ async fn pull_page_inner(
             .headers()
             .get("x-rm-revision")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
+            .filter(|v| !v.is_empty());
+        let Some(revision) = revision.filter(|head| {
+            !regressed_revision(cloud.revisions.get(&key).map(String::as_str), head)
+        }) else {
+            if new_check {
+                eprintln!("cloud: no current revision for {doc}/{page}; keeping the tablet page");
+            }
+            return false;
+        };
+        let revision = revision.to_string();
         let Ok(bytes) = r.bytes().await else {
             return false;
         };
+        cloud.pages_needing_revision_check.remove(&key);
+        cloud.live_assets_pending = prior_assets_pending;
         (
             revision,
             crate::store::sha256_hex(&bytes),
@@ -3306,6 +3372,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unverified_native_head_keeps_the_page_assets_and_cursor_pending() {
+        use axum::{http::{HeaderMap, HeaderValue, StatusCode}, response::IntoResponse, routing::get, Json, Router};
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+
+        let mode = Arc::new(AtomicUsize::new(0));
+        let read_mode = mode.clone();
+        let inventory_mode = mode.clone();
+        let asset_reads = Arc::new(AtomicUsize::new(0));
+        let count_assets = asset_reads.clone();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let inventory_key = key.clone();
+        let relay = Router::new()
+            .route("/api/changes", get(|| async {
+                Json(serde_json::json!({"changes": [{"seq": 3, "doc": STAMP_DOC,
+                    "page": STAMP_PAGE, "revision": "ops:0+1"}]}))
+            }))
+            .route("/api/revisions", get(move || {
+                let key = inventory_key.clone();
+                let revision = if inventory_mode.load(Ordering::Relaxed) == 4 { "ops:0+2" } else { "ops:1+3" };
+                async move {
+                    Json(serde_json::json!({"pages": {(&key): revision}, "assets": {(key): "photos"}}))
+                }
+            }))
+            .route("/api/documents/{doc}/pages/{page}/rm",
+                get(move || {
+                    let mode = read_mode.load(Ordering::Relaxed);
+                    async move {
+                        if mode == 2 || mode == 4 {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        let revision = match mode {
+                            0 => Some("ops:0+1"),
+                            1 => None,
+                            _ => Some("ops:1+3"),
+                        };
+                        let mut headers = HeaderMap::new();
+                        if let Some(revision) = revision {
+                            headers.insert("x-rm-revision", HeaderValue::from_static(revision));
+                        }
+                        (headers, "earlier native bytes").into_response()
+                    }
+                }).put(|| async { Json(serde_json::json!({"revision": "ops:9+2", "merged": false})) }))
+            .route("/api/documents/{doc}/pages/{page}/assets", get(move || {
+                count_assets.fetch_add(1, Ordering::Relaxed);
+                async { Json(serde_json::json!({"files": []})) }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let (dir, store) = stamped_store();
+        let disk = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir(disk.parent().unwrap()).unwrap();
+        let local = b"newer native bytes";
+        std::fs::write(&disk, local).unwrap();
+        let docs = store.list_documents();
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: dir.path().to_path_buf(),
+        };
+        let state_path = dir.path().join("cloud-state.json");
+        let client = reqwest::Client::new();
+        let local_digest = crate::store::sha256_hex(local);
+        let mut cloud = CloudState { since: 2, ..CloudState::default() };
+        cloud.revisions.insert(key.clone(), "ops:0+2".into());
+        cloud.pushed.insert(key.clone(), local_digest.clone());
+
+        pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
+        assert_eq!(cloud.since, 2);
+        assert!(cloud.pages_needing_revision_check.contains(&key));
+        let mut etag = None;
+        // The inventory claims a newer head, but the direct read is unmarked.
+        mode.store(1, Ordering::Relaxed);
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, true).await;
+        assert_eq!(cloud.revisions[&key], "ops:0+2");
+        assert_eq!(cloud.pushed[&key], local_digest);
+        assert_eq!(std::fs::read(&disk).unwrap(), local);
+        assert_eq!(asset_reads.load(Ordering::Relaxed), 0);
+
+        // A transient native read failure holds assets even before any
+        // missing or regressed marker has been observed in this process.
+        cloud.pages_needing_revision_check.clear();
+        mode.store(2, Ordering::Relaxed);
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, true).await;
+        assert_eq!(asset_reads.load(Ordering::Relaxed), 0);
+        assert!(cloud.live_assets_pending);
+
+        // A feed failure also holds a later asset sweep whose inventory
+        // still advertises the saved native head.
+        cloud.pages_needing_revision_check.clear();
+        mode.store(4, Ordering::Relaxed);
+        pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, true).await;
+        assert!(cloud.pages_needing_revision_check.contains(&key));
+        assert_eq!(cloud.since, 2);
+        assert_eq!(asset_reads.load(Ordering::Relaxed), 0);
+
+        // A deliberate rewind can contain older bytes under a newer head.
+        mode.store(3, Ordering::Relaxed);
+        reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, true).await;
+        assert_eq!(cloud.revisions[&key], "ops:1+3");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"earlier native bytes");
+        assert!(!cloud.pages_needing_revision_check.contains(&key));
+        assert!(!cloud.live_assets_pending);
+
+        // An older relay can reply with more operations but a lower snapshot.
+        let last_pushed = cloud.pushed[&key].clone();
+        std::fs::write(&disk, b"new local edit").unwrap();
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(cloud.revisions[&key], "ops:1+3");
+        assert_eq!(cloud.pushed[&key], last_pushed);
+        assert_eq!(std::fs::read(&disk).unwrap(), b"new local edit");
+        assert!(cloud.pages_needing_revision_check.contains(&key));
+        assert!(cloud.live_assets_pending);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn divergent_legacy_page_stays_pending_after_one_conflicted_upload() {
         use axum::{http::StatusCode, routing::put, Router};
         use std::sync::{
@@ -3915,6 +4098,7 @@ mod tests {
         const SECOND: &str = "second.png";
         const DIRTY: &[u8] = b"independent local photo";
         const REVISION: &str = "ops:5+1";
+        const LATER_REVISION: &str = "ops:6+2";
         let disk = tempfile::tempdir().unwrap();
         let path = disk.path().join(STAMP_DOC).join(STAMP_PAGE).join(ASSET);
         let retarget = path.clone();
@@ -3930,8 +4114,11 @@ mod tests {
             .route(&format!("{URL}/rm"), get(move || {
                 let step = page_step.load(Ordering::SeqCst);
                 async move {
-                    if step == 5 { ([("x-rm-revision", "ops:6+1")], EDIT) }
-                    else { ([("x-rm-revision", REVISION)], NATIVE) }
+                    match step {
+                        5 => ([("x-rm-revision", "ops:6+1")], EDIT),
+                        6 | 7 | 9 => ([("x-rm-revision", LATER_REVISION)], NATIVE),
+                        _ => ([("x-rm-revision", REVISION)], NATIVE),
+                    }
                 }
             }))
             .route(&format!("{URL}/assets"), get(move |Query(query): Query<HashMap<String, String>>| {
@@ -3941,14 +4128,15 @@ mod tests {
                         assert!(query.is_empty(), "existing pages use the legacy catalogue unchanged");
                         return Json(serde_json::json!({ "files": [ASSET] })).into_response();
                     }
-                    assert_eq!(query.get("for-rm-revision").map(String::as_str), Some(REVISION));
+                    let current = if matches!(step, 6 | 7 | 9) { LATER_REVISION } else { REVISION };
+                    assert_eq!(query.get("for-rm-revision").map(String::as_str), Some(current));
                     if step == 6 {
                         return ([("x-weft-initial-assets", "1")], Json(serde_json::json!({
-                            "revision": REVISION, "nativeSha256": crate::store::sha256_hex(NATIVE.as_bytes()),
+                            "revision": current, "nativeSha256": crate::store::sha256_hex(NATIVE.as_bytes()),
                             "status": "unsupported", "files": [ASSET],
                         }))).into_response();
                     }
-                    let revision = if step == 0 { "ops:3+1" } else { REVISION };
+                    let revision = if step == 0 { "ops:3+1" } else { current };
                     let native = if step == 1 { EDIT } else { NATIVE };
                     let sha = crate::store::sha256_hex(if step == 8 { DIRTY } else { PHOTO });
                     let mut assets = vec![serde_json::json!({ "name": ASSET, "sha256": sha })];
@@ -4075,7 +4263,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), DIRTY, "unsupported native formats retain legacy behavior");
         assert_eq!(asset_gets.load(Ordering::SeqCst), 2);
 
-        step.store(4, Ordering::SeqCst);
+        step.store(9, Ordering::SeqCst);
         std::fs::remove_file(state.store.page_path(STAMP_DOC, STAMP_PAGE)).unwrap();
         std::fs::remove_file(&path).unwrap();
         let nested = path.parent().unwrap().join("originals");
@@ -4818,6 +5006,19 @@ mod tests {
             !should_skip_push(base, last_pushed_missing, local_rev),
             "without the recorded hash the daemon would spuriously re-PUT",
         );
+    }
+
+    #[test]
+    fn compares_known_operation_and_snapshot_sequences_independently() {
+        let legacy = "a".repeat(64);
+        assert!(regressed_revision(Some("ops:9+5"), "ops:10+4"));
+        assert!(regressed_revision(Some("ops:9+5"), "ops:8+6"));
+        assert!(regressed_revision(Some("ops:9+5"), "ops:9"));
+        assert!(regressed_revision(Some("ops:9+5"), &legacy));
+        assert!(regressed_revision(Some("ops:9"), "ops:8"));
+        assert!(!regressed_revision(Some("ops:9"), "ops:9+1"));
+        assert!(!regressed_revision(Some("ops:9+5"), "ops:10+5"));
+        assert!(!regressed_revision(Some(&legacy), "ops:0+1"));
     }
 
     #[test]
