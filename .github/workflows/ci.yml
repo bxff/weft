@@ -197,6 +197,28 @@ jobs:
           if-no-files-found: ignore
           retention-days: 2
 
+      - name: Verify account-scoped notebooks with ordinary saves
+        if: ${{ !cancelled() && (steps.default-e2e.outcome == 'success' || steps.default-e2e.outcome == 'failure') }}
+        env:
+          PUBLIC_CLOUD_URL: ""
+          PUBLIC_CLERK_PUBLISHABLE_KEY: ""
+          PUBLIC_DOCS_URL: ""
+          PUBLIC_TLDRAW_LICENSE_KEY: ""
+          PUBLIC_GUARDED_SAVES: "0"
+          PUBLIC_CLERK_SCOPED_NOTEBOOKS: "1"
+        run: |
+          bun run --cwd apps/web build
+          export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/scoped-notebook-e2e.json"
+          node node_modules/@playwright/test/cli.js test e2e/scoped-ordinary-notebook.spec.ts \
+            --workers=1 --reporter=line,json --output="$RUNNER_TEMP/scoped-notebook-test-results"
+          node --input-type=commonjs - "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'JS'
+          const { stats } = require(process.argv[2])
+          if (stats.expected < 6 || stats.skipped || stats.unexpected || stats.flaky) {
+            console.error('Scoped ordinary notebook cases must run without skips:', stats)
+            process.exit(1)
+          }
+          JS
+
       # These two cases use the same current relay and a simulated managed
       # frontend on another origin. Production flags are independent.
       - name: Verify managed photo rollout defaults
