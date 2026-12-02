@@ -5,6 +5,7 @@ Keep the relay opt-in and `PUBLIC_GUARDED_SAVES` off in production.
 - The relay has one in-memory `snapshotAuthority` per process. Native image placement and guarded browser saves share that value, not two separately generated epochs. The extra `x-weft-guarded-save` response header signals generic guarded support; image support alone is not enough.
 - A publication remains bound to the scoped account, notebook, page, process authority, original request ID, and exact bytes. A new process can confirm an older request only if the corresponding exact receipt survived. It cannot create or advance history with an unknown old request, even when a restored checkpoint has the same numeric sequence.
 - Pausing guarded admission stops advertising the capability and blocks fresh guarded writes. A browser with a retained exact receipt can still establish the matching checkpoint and tail, then retire its saved request. A clean editor can keep reading that same verified relay while new guarded drafts stay local.
+- With `WEFT_ENABLE_GUARDED_SAVES=1`, set `WEFT_GUARDED_SAVES_ACCOUNT` on a shared relay to the exact authenticated account ID. Only that account sees the `x-weft-guarded-save` header and can start new guarded writes. The public health response omits the capability in this mode. Replacing or removing the account's admission leaves its exact receipts readable. Unsetting the filter restores relay-wide admission if the relay switch is still on.
 - The local guarded checkpoint and unsent edit queue record the authority that actually supplied the edited view. A browser can still read using an older relay without generic guarded support. Its queued text is not sent through the unguarded endpoint or silently rebased after restore. A held draft is not marked synced; recovery is local to its original account and relay.
 - This is not a rollout or migration solution. Already-open pre-guard browsers still run the old queue-retirement code and can lose a pending native edit before their first rejected write. Existing unstamped drafts remain held. The sync panel can download the exact committed outbox for the current page and account. The JSON preserves the saved bytes for manual recovery. Legacy migration, rollback, tab cutover, and real hosted/device verification remain separate.
 
@@ -51,9 +52,9 @@ not the worker's state alone. Use the same measurements on any staging deploymen
 1. Rehearse the upgrade on an isolated staging origin/relay and fresh test account.
    Keep legacy writes available. Check the actual shell and write protocol, including a
    direct self-host deep link, before treating new tab opens as an upgrade signal.
-2. Before sharing the relay with a pilot account, make admission and capability specific
-   to an authenticated account and relay. The editor should decide which journal to use
-   before it mounts. Verify a non-pilot account cannot submit a fresh guarded request.
+2. Before sharing the relay with a pilot account, set its exact account ID on the relay.
+   The editor should decide which journal to use before it mounts. Verify a non-pilot
+   account cannot submit a fresh guarded request.
    Start with fresh pilot accounts; existing accounts need a path for their legacy drafts.
 3. Release the same receipt protocol to the allowed accounts, leaving legacy PUTs and
    operation writes available while old sessions drain, including returning offline tabs.
@@ -63,8 +64,7 @@ not the worker's state alone. Use the same measurements on any staging deploymen
    request to the legacy route. In the original selected account, make held drafts
    reviewable and copyable/exportable before allowing an explicit reapply to a new base.
 
-The current compile-time and relay switches are global. The test uses an isolated local
-relay, and confirms an unrelated synthetic account still receives the capability when the
-relay flag is on. Even a single disposable hosted account is not isolated by these flags on a
-shared relay. This draft does not implement pilot controls or an existing-account
-recovery and migration UI. Keep both flags off in production.
+The browser switch is still build-wide. Use a separate staging browser build to give the pilot
+access without holding new drafts for other accounts. The two-build test uses an unscoped
+isolated relay. The account admission test covers the scope on a shared relay with two
+synthetic accounts. Existing-account recovery and migration still need a release path.
