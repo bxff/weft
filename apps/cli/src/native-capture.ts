@@ -3,7 +3,7 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync,
     readSync, readdirSync, realpathSync, type BigIntStats } from 'node:fs'
 import { basename, isAbsolute, join, resolve } from 'node:path'
-import { bytesToUuidLE, crdtIdKey, RmDocument, type SceneImageItemBlock } from '../../../packages/rm-format/src'
+import { bytesToUuidLE, crdtIdKey, readBlocks, type SceneImageItemBlock } from '../../../packages/rm-format/src'
 
 const MAX_MANIFEST = 64 * 1024
 const MAX_PAGE = 32 * 1024 * 1024
@@ -106,7 +106,7 @@ function referencedImages(bytes: Uint8Array, label: string) {
         const images: SceneImageItemBlock[] = []
         const itemKey = (block: Pick<SceneImageItemBlock, 'parentId' | 'itemId'>) =>
             `${crdtIdKey(block.parentId)}/${crdtIdKey(block.itemId)}`
-        for (const block of RmDocument.parse(bytes).blocks) {
+        for (const block of readBlocks(bytes, { strictFraming: true })) {
             if (block.type === 'raw') throw Error('unrecognized or unreadable raw block')
             if ('itemId' in block && block.deletedLength > 0 && !('__wireType' in block)) {
                 deleted.add(itemKey(block))
