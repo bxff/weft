@@ -1,0 +1,90 @@
+name: QA native text reload
+
+on:
+  push:
+    branches: [codex/qa-native-text-reload-before-receipt]
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: browser / ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: base-default
+            ref: 560336b60a0e9cf6b0f85c40af78d0dcb98e39ca
+            guarded: "0"
+          - label: candidate-default
+            ref: 266e790db1be483880b9b3029398d8253f4475d6
+            guarded: "0"
+          - label: candidate-guarded
+            ref: 266e790db1be483880b9b3029398d8253f4475d6
+            guarded: "1"
+    env:
+      WEFT_E2E_FULL_CHROMIUM: "1"
+      PUBLIC_GUARDED_SAVES: ${{ matrix.guarded }}
+      WEFT_ENABLE_GUARDED_SAVES: ${{ matrix.guarded }}
+      PUBLIC_CLOUD_URL: ""
+      PUBLIC_CLERK_PUBLISHABLE_KEY: ""
+      PUBLIC_DOCS_URL: ""
+      PUBLIC_TLDRAW_LICENSE_KEY: ""
+      PUBLIC_WEFT_PAGES_ORIGIN: http://localhost:9100
+      PUBLIC_HOSTED_IMAGE_RECOVERY: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: qa
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+          path: tested
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tested/device
+          shared-key: device-release
+      - run: cargo build --release
+        working-directory: tested/device
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - run: bun install --frozen-lockfile
+        working-directory: tested
+      - run: node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
+        working-directory: tested
+      - name: Build selected product revision
+        run: bun run build
+        working-directory: tested/apps/web
+      - name: Attach only the QA fixture and matching browser config
+        run: |
+          cp qa/playwright.config.ts tested/playwright.config.ts
+          cp qa/e2e/native-text-reload-before-receipt.audit.spec.ts tested/e2e/
+      - name: Compare immediate reload with and without a receipt
+        if: matrix.guarded == '0'
+        run: >-
+          node node_modules/@playwright/test/cli.js test
+          e2e/native-text-reload-before-receipt.audit.spec.ts e2e/persistent-editor.spec.ts
+          --grep 'native device text survives hard reload|departure completes active device text'
+          --workers=2 --repeat-each=8 --reporter=line --trace=retain-on-failure
+        working-directory: tested
+      - name: Verify startup still fences account rollover
+        if: matrix.guarded == '1'
+        run: >-
+          node node_modules/@playwright/test/cli.js test e2e/guarded-clerk-rollover.spec.ts
+          --workers=1 --repeat-each=2 --reporter=line --trace=retain-on-failure
+        working-directory: tested
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: native-reload-${{ matrix.label }}
+          path: tested/test-results/
+          if-no-files-found: ignore
+          retention-days: 2
