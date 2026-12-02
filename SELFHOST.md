@@ -391,6 +391,21 @@ or at localhost. Remote plaintext browser sessions still upload photos
 through the original path. If Weft cannot confirm an image save, check the
 notebook before re-adding it. Do not clear browser site data while an image save is unresolved.
 
+Older browsers and tablets can still create images, retry identical bytes and
+replace images saved through the legacy route after this upgrade or in a
+database that predates guarded image publication. Later relay databases did
+not record how each filename was uploaded. Those existing images, guarded
+browser placements and conditional tablet uploads require a matching
+predecessor for replacement.
+
+If an older tablet already contains different bytes for a protected filename,
+copy `<doc>/<page>/<filename>` from its xochitl backup to a separate folder.
+Save a second copy of the relay image using an authorized
+`GET /api/documents/<doc>/pages/<page>/assets/<filename>`. Import the saved
+tablet image into a separate notebook in the browser as a new image. The relay
+version stays in the original notebook and the tablet edit gets a new filename.
+Keep the separate files until you have checked both notebooks.
+
 ### Optional tablet recovery checkpoints
 
 Normal tablet sync does not write recovery checkpoints. To capture editable
