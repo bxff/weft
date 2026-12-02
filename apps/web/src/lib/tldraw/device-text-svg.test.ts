@@ -139,11 +139,25 @@ test('CJK symbols inherit the regional font and its exact size and weight', () =
         .filter(run => run.cjkSymbolFace).map(run => [run.text, run.cjkSymbolFace])
     expect(regions('Q⌘①')).toEqual([['⌘①', 'Japanese']])
     expect(regions('한！Q')).toEqual([['！', 'Korean']])
+    expect(regions('あ←金←')).toEqual([['←', 'Japanese']])
+    const overlapping = [...scriptFontSpans([{ text: '한←↖︎Q', bold: false, italic: true }], body)]
+    expect(overlapping.find(run => run.text.includes('←'))?.cjkSymbolFace).toBe('Korean')
     expect(regions('ㄅ！Q')).toEqual([['ㄅ！', 'Chinese']])
     expect(regions('Q！ㄅ')).toEqual([['！', 'Japanese'], ['ㄅ', 'Chinese']])
     expect(glyphAdvanceInk('✓', body, style)).toBe(1398 / 64)
     expect(glyphAdvanceInk('✓', body, { bold: true })).toBe(1480 / 64)
     expect(glyphAdvanceInk('A⃝', body, style)).toBe(glyphAdvanceInk('A', body, style))
+})
+
+test('the native generic fallback paints Unicode hyphens between primary letters', () => {
+    const body = metricsFor(1)
+    for (const italic of [false, true]) {
+        const spans = [{ text: 'Q‐Q‑Q', bold: false, italic }]
+        const runs = [...scriptFontSpans(spans, body)]
+        expect(runs.filter(r => r.family).map(r => [r.text, r.family])).toEqual([
+            ['‐', "'Weft Fallback 32'"], ['‑', "'Weft Fallback 32'"],
+        ])
+    }
 })
 
 test('Thai and Lao variable glyphs use the native linear outline advances at each weight', () => {

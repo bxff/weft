@@ -1,5 +1,6 @@
 /** Shared layout for typed text, its hit boxes, and anchored ink. */
 
+import { textFontItems } from './device-text-items'
 import { createTerminalReserve } from './device-wrap-reserve'
 import { INHERITED_GROUPS } from './open-inherited-widths'
 import { DEVANAGARI_GROUPS } from './open-devanagari-widths'
@@ -319,6 +320,8 @@ for (const [designEm, ink, characters] of JAPANESE_ADVANCE_GROUPS) {
 
 const jpLocalized: Record<number, Record<number, Record<string, number>>> = localizedJapaneseTicks
 const localizedScalars = new Set(Object.keys(localizedJapaneseTicks[32][400]))
+const defaultCjkSymbols = new Set(cjkData.default)
+const cjkEmojiSymbols = new Set(cjkData.emoji)
 const cjkWidthKeys = new Map(cjkData.keys.map((key, i) => [key, i]))
 const cjkWidths = new Map<string, number[]>()
 for (const [widths, chars] of cjkData.groups as [number[], string][]) {
@@ -390,21 +393,36 @@ function cjkContextSpans(spans: readonly TextSpan[], m: StyleMetrics): readonly 
                 cjkSymbolFace: region, japaneseLocalized: localized })
             from = offset
         }
-        for (const ch of span.text) {
+        const select = (ch: string, segment: string, cluster: boolean) => {
             if (!neutralScript.test(ch) && (!seenStrong || !/\p{Mark}/u.test(ch))) {
                 script = ch
                 seenStrong = true
             }
-            const available = (localizedScalars.has(ch) || cjkWidths.has(ch)) &&
-                primary?.[ch] === undefined && !openFallbackWidths.has(ch) && !deviceScriptGlyph(ch, span.italic)
-            const nextLocalized = available && localizedScalars.has(ch) && localizedScript.test(script)
-            const next = available && !nextLocalized && cjkWidths.has(ch) ? cjkRegion(script) : undefined
+            const regional = /[\p{Script=Hangul}\p{Script=Bopomofo}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(script)
+            const forcedEmoji = cjkEmojiSymbols.has(ch) && (segment.endsWith('\ufe0f') ||
+                !segment.endsWith('\ufe0e') && /[\p{Emoji_Presentation}\p{Emoji_Modifier_Base}]/u.test(ch))
+            const eligible = !cluster && !forcedEmoji && primary?.[ch] === undefined
+            const defaultFace = !openFallbackWidths.has(ch) && !deviceScriptGlyph(ch, span.italic)
+            const nextLocalized = eligible && defaultFace && localizedScalars.has(ch) && localizedScript.test(script)
+            const next = eligible && !nextLocalized && cjkWidths.has(ch) &&
+                (regional || defaultCjkSymbols.has(ch) && defaultFace) ? cjkRegion(script) : undefined
             if (region !== next || localized !== nextLocalized) {
                 flush()
                 region = next
                 localized = nextLocalized
             }
-            offset += ch.length
+            offset += segment.length
+        }
+        for (const { segment } of wrapUnits(span.text)) {
+            const base = String.fromCodePoint(segment.codePointAt(0)!)
+            if (segment === base || segment === base + '\ufe0e' || segment === base + '\ufe0f') {
+                select(base, segment, false)
+            } else if (Array.from(segment.normalize('NFC')).length === 1 ||
+                /[\u200d\u20e3\p{Emoji_Modifier}\p{Regional_Indicator}]/u.test(segment)) {
+                select(base, segment, true)
+            } else {
+                for (const ch of segment) select(ch, ch, false)
+            }
         }
         flush()
     }
@@ -475,6 +493,7 @@ function primaryTextSelector(unit: string, metrics: StyleMetrics, span?: SpanSty
 
 export function positionedDeviceParts(text: string, metrics: StyleMetrics, span?: SpanStyle, measure?: MeasureFn, feature?: FractionFeature): DevicePaintPart[] | undefined {
     if (span?.missingMark) return
+    if (span?.cjkSymbolFace) return
     const emoji = positionedEmojiParts(text, metrics, span, measure)
     if (emoji) {
         const keycap = feature && unqualifiedKeycapBase(text)
@@ -634,6 +653,10 @@ export function glyphAdvanceInk(
 ): number {
     if (isHiddenBreak(ch) || ch === '\u2060') return 0
     if (span?.missingMark) return span.missingMark.widthInk
+    if (span?.cjkSymbolFace) {
+        const width = cjkSymbolWidth(presentationBase(ch) ?? ch, m, span)
+        if (width !== undefined) return width
+    }
     const emoji = positionedEmojiParts(ch, m, span, measure)
     if (emoji) return emoji.reduce((total, part) => total + part.widthInk, 0)
     const presentation = primaryPresentation(ch, m, span)
@@ -671,7 +694,7 @@ export function glyphAdvanceInk(
         const ticks = jpLocalized[m.emInk]?.[nativeTextWeight(m.emInk, span)]?.[ch]
         if (ticks !== undefined) return ticks / 64
     }
-    const cjk = cjkSymbolWidth(ch, m, span)
+    const cjk = defaultCjkSymbols.has(ch) ? cjkSymbolWidth(ch, m, span) : undefined
     if (cjk !== undefined) return cjk
     const japanese = japaneseAdvances.get(ch)?.ink[m.emInk]
     if (japanese !== undefined && (!measure || measure.japaneseFontReady)) return japanese
@@ -1010,7 +1033,10 @@ function* fallbackSpellingSpans(span: TextSpan, metrics: StyleMetrics, family: s
     let from = 0
     for (const { index, segment } of wrapUnits(span.text)) {
         const normalized = segment.normalize('NFC')
-        if (primary[normalized] !== undefined || normalized.normalize('NFD') === normalized && !/\p{Mark}/u.test(segment)) continue
+        // Browsers can draw both Unicode hyphens using the primary ASCII
+        // hyphen, including its surrounding kerning, before trying Noto.
+        const hyphen = normalized === '\u2010' || normalized === '\u2011'
+        if (primary[normalized] !== undefined || !hyphen && normalized.normalize('NFD') === normalized && !/\p{Mark}/u.test(segment)) continue
         let fallbackFrom = index
         if (!openFallbackWidths.has(normalized)) {
             const [base, ...marks] = Array.from(segment)
@@ -1464,79 +1490,69 @@ const BODY_LINE_SPACING_INK = 7.546875
 const ARABIC_SCRIPT = /(?!\p{Default_Ignorable_Code_Point})\p{Script=Arabic}/u
 const HEBREW_SCRIPT = /(?!\p{Default_Ignorable_Code_Point})\p{Script=Hebrew}/u
 
-// Qt gathers font extents across a script item before wrapping it. A
-// formatting boundary or a new strong script begins another item.
-const INDIC_SCRIPT = /\p{Script=Devanagari}/u
-const FALLBACK_SCRIPTS = [/\p{Script=Latin}/u, /\p{Script=Greek}/u, /\p{Script=Cyrillic}/u, INDIC_SCRIPT]
-const COMMON_OR_INHERITED = /[\p{Script=Common}\p{Script=Inherited}]/u
-const EMOJI_ITEM = /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u
-const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u
+const EMOJI_EXTENTS = { ascent: 1900 / 2048, descent: 500 / 2048 }
+const SECONDARY_EXTENTS = { ascent: 896 / 1000, descent: 408 / 1000 }
+type LineFace = DeviceScriptFace | 'Emoji' | 'Japanese' | 'Arabic' | 'Hebrew' | 'Fallback' | 'Devanagari'
+type ExtentItem = { start: number; end: number; faces: Set<LineFace> }
 
-interface FallbackItem { start: number; end: number; generic: boolean; secondary: boolean; garamond: boolean; emoji: boolean }
-
-function openFallbackRuns(spans: readonly TextSpan[], m: StyleMetrics, measure?: MeasureFn): FallbackItem[] {
-    const runs: FallbackItem[] = []
-    let offset = 0
-    for (const span of textPaintSpans(spans)) {
-        const primary = OPEN_FONT_ADVANCES[spanFontKey(m, span)]
-        const usesFallback = (ch: string) => primary?.[ch] === undefined && openFallbackWidths.has(ch) &&
-            (ch === ZERO_WIDTH_SPACE || !IGNORABLE.test(ch))
-        const modifier = /\p{Emoji_Modifier}/u.test(span.text) && !!measure?.emojiFontReady
-        if (modifier || Array.from(span.text.normalize('NFC')).some(ch => usesFallback(ch) || devanagariWidths.has(ch) || garamondGlyph(ch, span.italic))) {
-            let start = offset
-            let generic = false
-            let secondary = false
-            let garamond = false
-            let emoji = false
-            let script: RegExp | undefined
-            for (const { index, segment } of wrapUnits(span.text)) {
-                const chars = segment.normalize('NFC')
-                const base = String.fromCodePoint(chars.codePointAt(0)!)
-                const mark = /\p{Mark}/u.test(base)
-                const nextScript = mark ? undefined : FALLBACK_SCRIPTS.find(pattern => pattern.test(base))
-                const other = EMOJI_ITEM.test(chars) || (!nextScript && !mark && !COMMON_OR_INHERITED.test(base))
-                if (other || (script && nextScript && script !== nextScript)) {
-                    if (generic || secondary || garamond || emoji) runs.push({ start, end: offset + index, generic, secondary, garamond, emoji })
-                    start = offset + index + (other ? segment.length : 0)
-                    generic = false
-                    secondary = false
-                    garamond = false
-                    emoji = false
-                    script = undefined
-                }
-                if (other) continue
-                // A separate modifier glyph participates in the surrounding
-                // text item. Its font extents therefore apply on either side
-                // of a wrap even when the modifier itself is on another line.
-                if (modifier && /\p{Emoji_Modifier}/u.test(base)) emoji = true
-                if (nextScript) script = nextScript
-                for (const ch of chars) {
-                    if (garamondGlyph(ch, span.italic)) garamond = true
-                    if (devanagariWidths.has(ch)) secondary = true
-                    if (usesFallback(ch) || script === INDIC_SCRIPT && openFallbackWidths.has(ch)) generic = true
-                }
-            }
-            if (generic || secondary || garamond || emoji) runs.push({ start, end: offset + span.text.length, generic, secondary, garamond, emoji })
-        }
-        offset += span.text.length
+// One Qt script item can draw from several fallback fonts. All of its lines
+// use the maximum ascent and descent of the faces actually selected. Resolve
+// those faces from the same paint spans used for text and horizontal layout.
+function fontExtentItems(spans: readonly TextSpan[], text: string, m: StyleMetrics, measure?: MeasureFn): ExtentItem[] {
+    if (!/[^ -~]/.test(text)) return []
+    const painted = textPaintSpans(spans)
+    const levels = RTL_TEXT.test(text) || hasArabicNumberMark(text) ? bidi.getEmbeddingLevels(bidiSource(text)).levels : undefined
+    const items = textFontItems(text, painted, levels).map(item => ({ ...item, faces: new Set<LineFace>() }))
+    let nextItem = 0
+    function add(start: number, end: number, face: LineFace) {
+        while (nextItem < items.length && items[nextItem]!.end <= start) nextItem++
+        for (let i = nextItem; i < items.length && items[i]!.start < end; i++) items[i]!.faces.add(face)
     }
-    return runs
+    let offset = 0
+    for (const span of scriptFontSpans(painted, m)) {
+        const start = offset
+        offset += span.text.length
+        if (span.missingMark) continue
+        const family = span.family ?? ''
+        const explicit = span.cjkSymbolFace ?? (span.japaneseLocalized ? 'Japanese' : span.scriptFace)
+        if (explicit) { add(start, offset, explicit); continue }
+        if (/^'Weft (Devanagari|Indic secondary|Inherited) /.test(family)) { add(start, offset, 'Devanagari'); continue }
+        if (/^'Weft (Fallback|Indic) /.test(family)) { add(start, offset, 'Fallback'); continue }
+        if (!/[^ -~]/.test(span.text)) continue
+        const primary = OPEN_FONT_ADVANCES[spanFontKey(m, span)]
+        for (const { index, segment } of wrapUnits(span.text)) {
+            const from = start + index
+            const end = from + segment.length
+            const emoji = availableEmojiParts(segment, measure, span.italic)
+            if (emoji) {
+                for (const part of emoji) if (part.family) add(from, end, part.family === EMOJI_FONT ? 'Emoji' : 'Japanese')
+                continue
+            }
+            const presentation = measure?.emojiFontReady && emojiTextFace(segment, span.italic)
+            if (presentation) { add(from, end, presentation); continue }
+            const normalized = segment.normalize('NFC')
+            if (primary?.[normalized] !== undefined) continue
+            if (ARABIC_SCRIPT.test(segment) || hasArabicNumberMark(segment)) add(from, end, 'Arabic')
+            if (HEBREW_SCRIPT.test(segment)) add(from, end, 'Hebrew')
+            for (const ch of normalized) {
+                if (primary?.[ch] !== undefined) continue
+                if (openFallbackWidths.has(ch) && (ch === ZERO_WIDTH_SPACE || !/\p{Default_Ignorable_Code_Point}/u.test(ch))) add(from, end, 'Fallback')
+                else if (devanagariWidths.has(ch)) add(from, end, 'Devanagari')
+                else if (hasJapaneseAdvance(ch)) add(from, end, 'Japanese')
+            }
+        }
+    }
+    return items.filter(item => item.faces.size)
 }
 
-// Pinned open Noto Emoji 2.001 hhea extents. Both assets preserve their source outlines.
-const EMOJI_EXTENTS = { ascent: 1900 / 2048, descent: 500 / 2048 }
-
-type LineFace = DeviceScriptFace | 'Emoji' | 'JapaneseSymbols' | 'Fallback'
-
-function lineMetrics(text: string, style: StyleMetrics, generic: boolean, secondary: boolean, scripts: Set<LineFace>): { baseline: number; height: number } {
+function lineMetrics(text: string, style: StyleMetrics, scripts: Set<LineFace>): { baseline: number; height: number } {
     const faces = Array.from(scripts, face => {
         if (face === 'Emoji') return EMOJI_EXTENTS
-        if (face === 'JapaneseSymbols') return OPEN_SCRIPT_EXTENTS.Japanese
+        if (face === 'Japanese' || face === 'Arabic' || face === 'Hebrew') return OPEN_SCRIPT_EXTENTS[face]
         if (face === 'Fallback') return DEVICE_SCRIPT_EXTENTS.Mono
+        if (face === 'Devanagari') return SECONDARY_EXTENTS
         return DEVICE_SCRIPT_EXTENTS[face]
     }) as { ascent: number; descent: number }[]
-    if (generic) faces.push({ ascent: 1069 / 1000, descent: 293 / 1000 })
-    if (secondary) faces.push({ ascent: 896 / 1000, descent: 408 / 1000 })
     if (ARABIC_SCRIPT.test(text) || hasArabicNumberMark(text)) faces.push(OPEN_SCRIPT_EXTENTS.Arabic)
     if (HEBREW_SCRIPT.test(text)) faces.push(OPEN_SCRIPT_EXTENTS.Hebrew)
     const boxGlyphs = REQUIRES_STOCK_SHAPING.test(text)
@@ -1592,53 +1608,17 @@ export function layoutText(
             ? widthInk - inset - width
             : inset)
         const text = p.spans.map(span => span.text).join('')
-        const fallbackRuns = openFallbackRuns(p.spans, m, measure)
-        const scriptRuns: { start: number; end: number; face: LineFace }[] = []
-        if (/[^ -~]/.test(text)) {
-            let offset = 0
-            for (const span of scriptFontSpans(textPaintSpans(p.spans), m)) {
-                const end = offset + span.text.length
-                if (span.japaneseLocalized || span.cjkSymbolFace) scriptRuns.push({ start: offset, end, face: 'JapaneseSymbols' })
-                if (span.scriptFace) scriptRuns.push({ start: offset, end, face: span.scriptFace })
-                if (!span.family || measure?.emojiFontReady) {
-                    for (const { index, segment } of wrapUnits(span.text)) {
-                        const start = offset + index
-                        const end = start + segment.length
-                        if (!span.family && Array.from(segment).some(hasJapaneseAdvance) &&
-                            !emojiParts(segment, span.italic)?.some(part => part.family === EMOJI_FONT)) {
-                            scriptRuns.push({ start, end, face: 'JapaneseSymbols' })
-                        }
-                        if (!measure?.emojiFontReady) continue
-                        const face = emojiTextFace(segment, span.italic)
-                        if (face) scriptRuns.push({ start, end, face })
-                        for (const part of availableEmojiParts(segment, measure, span.italic) ?? []) {
-                            if (part.family) scriptRuns.push({
-                                start, end, face: part.family === EMOJI_FONT ? 'Emoji' : 'JapaneseSymbols',
-                            })
-                        }
-                    }
-                }
-                offset = end
-            }
-        }
-        let nextScript = 0
-        let nextFallback = 0
+        const extentItems = fontExtentItems(p.spans, text, m, measure)
+        let firstItem = 0
         let top = previousBottom === undefined ? 0 : previousBottom + m.marginTopInk
         const lineBoxes = lines.lineStarts.map((start, i) => {
             const end = lines.lineStarts[i + 1] ?? text.length
-            while (fallbackRuns[nextFallback] && fallbackRuns[nextFallback]!.end <= start) nextFallback++
-            let generic = false
-            let secondary = false
-            const scripts = new Set<LineFace>()
-            for (let j = nextFallback; fallbackRuns[j] && fallbackRuns[j]!.start < end; j++) {
-                generic ||= fallbackRuns[j]!.generic
-                secondary ||= fallbackRuns[j]!.secondary
-                if (fallbackRuns[j]!.garamond) scripts.add('Garamond')
-                if (fallbackRuns[j]!.emoji) scripts.add('Emoji')
+            while (firstItem < extentItems.length && extentItems[firstItem]!.end <= start) firstItem++
+            const faces = new Set<LineFace>()
+            for (let i = firstItem; i < extentItems.length && extentItems[i]!.start < end; i++) {
+                for (const face of extentItems[i]!.faces) faces.add(face)
             }
-            while (scriptRuns[nextScript] && scriptRuns[nextScript]!.end <= start) nextScript++
-            for (let j = nextScript; scriptRuns[j] && scriptRuns[j]!.start < end; j++) scripts.add(scriptRuns[j]!.face)
-            const extents = lineMetrics(text.slice(start, end), m, generic, secondary, scripts)
+            const extents = lineMetrics(text.slice(start, end), m, faces)
             const line = { top, baseline: top + extents.baseline, bottom: top + extents.height }
             top = line.bottom
             return line

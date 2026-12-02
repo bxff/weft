@@ -662,3 +662,16 @@ test('Arabic numeric format signs and Thai baht keep their source font extents',
         }
     }
 })
+
+test('wrapped lines use every selected fallback in their own formatted script item', () => {
+    const spans = (text: string, italic = false) => ({ text, bold: false, italic })
+    const heights = (runs: ReturnType<typeof spans>[]) => layoutText([{ style: 1, spans: runs }], 48)
+        .paras[0]!.lineBoxes.map(line => line.baseline - line.top)
+    // Primary ascent and the localized Japanese symbol's ascent at body size,
+    // with the same four-unit document inset on each native line.
+    const primary = 33.59375
+    const japanese = 41.109375
+    expect(heights([spans('Q⋯Q')])).toEqual([japanese, japanese, japanese])
+    expect(heights([spans('Q', true), spans('⋯'), spans('Q', true)])).toEqual([primary, japanese, primary])
+    expect(heights([spans('Q⋯金Q')])).toEqual([japanese, japanese, japanese, primary])
+})
