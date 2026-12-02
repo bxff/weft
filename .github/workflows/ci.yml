@@ -72,9 +72,11 @@ jobs:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
 
   e2e:
-    # Playwright 1.60 provides a Chromium build for Ubuntu 24.04.
+    # Use Playwright’s bundled Chromium in its full headless mode.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      WEFT_E2E_FULL_CHROMIUM: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,7 +98,7 @@ jobs:
           node-version: "22.22.3"
       - run: node --test scripts/pages-smoke.test.mjs scripts/selfhost-update-channel.test.mjs scripts/selfhost-upgrade.test.mjs
       - run: bun install --frozen-lockfile
-      - run: node node_modules/@playwright/test/cli.js install --with-deps chromium
+      - run: node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
       - run: bun run build
         working-directory: apps/web
         env:
