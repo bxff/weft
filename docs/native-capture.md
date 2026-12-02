@@ -55,3 +55,34 @@ has no network or editor integration. A separate integration remains
 responsible for isolating the producer and deciding how to resolve the archive.
 An interrupted process may leave a `.preparing-*` directory. Successful
 receipts always refer to a committed `capture-<uuid>` directory.
+
+## Process captures as they arrive
+
+Supervise a separate local receiver process to pick up ready captures after a
+restart and as the adapter stages them:
+
+```sh
+mkdir -m 700 /path/to/inbox /path/to/recovery
+rmsyncd --watch-native-captures /path/to/inbox \
+  --capture-spool /path/to/recovery \
+  --xochitl-dir /path/to/live/xochitl
+```
+
+Build each capture in a temporary directory directly under the private inbox.
+Write and sync every file, including the manifest named `ready.json`, then
+sync the directory. Rename it to `ready-<captureId>` and sync the inbox. Use
+a lowercase UUID in both the directory name and the manifest. Keep the ready
+directory and all of its files unchanged until acknowledged. The inbox and
+recovery spool must be separate from each other and the live notebook store.
+
+The receiver scans at startup, wakes on directory changes, and rescans
+periodically. After retaining a capture durably, it renames the original
+directory to `retained-<captureId>`. The archive uses the corresponding
+`capture-<captureId>` name inside the recovery spool. A restart between those
+steps checks the existing archive and completes the rename. A failed job
+keeps its ready directory for inspection while other captures can proceed.
+The adapter can clean up a retained input once it has observed the
+acknowledgment. The receiver preserves the archive.
+
+The watcher expects the adapter to supply coherent copies of both pages and
+their assets. A change notification alone cannot provide that guarantee.
