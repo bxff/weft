@@ -55,7 +55,7 @@ export function parseDeviceIndent(value: unknown): number | undefined {
 }
 
 export function hasNativeBulletIndent(style: number | null, indent?: number): indent is number {
-    return (style === 0 || style === 1 || style === 4) && indent !== undefined && indent >= 0
+    return (style === 0 || style === 1 || style === 4 || style === 5) && indent !== undefined && indent >= 0
 }
 
 export function nodeKindForParagraph(p: {

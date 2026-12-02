@@ -133,7 +133,7 @@ export function nativeBulletGlyph(depth: number): string {
 /** A plain paragraph with native style extra 3 is rendered as a bullet at that depth.
  * Depth k places its text at 52 + 48k and its marker at 24 + 48k. */
 export function indentMetrics(level: number): StyleMetrics {
-    const k = Math.max(1, level)
+    const k = Math.max(0, level)
     return {
         ...BODY,
         indentInk: 52 + 48 * k,
@@ -145,7 +145,7 @@ export function metricsFor(style: number, sizeCode?: number, indentLevel?: numbe
     if (sizeCode === 1) return HEADING
     if (sizeCode === 2) return BOLD_PARA
     if (sizeCode === 3) return SIZE3
-    if (indentLevel && hasNativeBulletIndent(style, indentLevel)) {
+    if (hasNativeBulletIndent(style, indentLevel)) {
         return indentMetrics(indentLevel)
     }
     switch (style) {
@@ -154,9 +154,9 @@ export function metricsFor(style: number, sizeCode?: number, indentLevel?: numbe
         case 3:
             return BOLD_PARA
         case 4:
-            return { ...BODY, indentInk: 52, marker: { glyph: '•', xInk: 24 } }
+            return indentMetrics(0)
         case 5:
-            return { ...BODY, indentInk: 100, marker: { glyph: '◦', xInk: 72 } }
+            return indentMetrics(1)
         case 6:
             return { ...BODY, indentInk: 52, checkbox: { xInk: 10.666667, checked: false } }
         case 7:
