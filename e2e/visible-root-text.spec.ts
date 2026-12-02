@@ -37,7 +37,13 @@ test('fast toolbar typing edits the displayed native text record at the caret', 
     await page.keyboard.type('!')
     await expect(input).toHaveText('Visible!')
 
-    // Move the caret before either the initial autofocus or the SDK retry can run.
+    // A real move to document start must reach ProseMirror even just after focus.
+    await page.keyboard.press('Home')
+    await expect.poll(() => page.evaluate(() => {
+        const editor = (window as Window & { __weftEditor: Editor }).__weftEditor
+        return editor.getRichTextEditor()?.state.selection.$anchor.parentOffset
+    })).toBe(0)
+    await page.keyboard.press('End')
     await page.keyboard.press('ArrowLeft')
     await page.clock.runFor(125)
     await page.keyboard.type(' edit')
