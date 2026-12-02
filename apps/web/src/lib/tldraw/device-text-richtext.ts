@@ -54,8 +54,8 @@ export function parseDeviceIndent(value: unknown): number | undefined {
     return Number.isInteger(n) && n >= 0 && n <= 0xffffffff ? n : undefined
 }
 
-export function isNativeIndentedPlain(style: number | null, indent?: number): indent is number {
-    return (style === 0 || style === 1) && indent !== undefined && indent >= 0
+export function hasNativeBulletIndent(style: number | null, indent?: number): indent is number {
+    return (style === 0 || style === 1 || style === 4) && indent !== undefined && indent >= 0
 }
 
 export function nodeKindForParagraph(p: {
@@ -68,20 +68,17 @@ export function nodeKindForParagraph(p: {
     if (p.sizeCode === 3) return 'heading2'
     if (p.sizeCode === 2) return 'heading3'
     if (p.style === 2) return 'heading1'
+    if (hasNativeBulletIndent(p.style, p.indentLevel)) return p.indentLevel > 0 ? 'bullet2' : 'bullet'
     if (p.style === 4) return 'bullet'
     if (p.style === 5) return 'bullet2'
     if (p.style === 10) return 'ordered'
     if (p.style === 11) return 'ordered2'
-    // plain + indent property renders as a bullet at that depth
-    if (isNativeIndentedPlain(p.style, p.indentLevel)) {
-        return p.indentLevel > 0 ? 'bullet2' : 'bullet'
-    }
     return 'paragraph'
 }
 
 export function listDepthForParagraph(p: TextParagraph, kind = nodeKindForParagraph(p)): number | undefined {
     if (kind === 'bullet' || kind === 'bullet2') {
-        return isNativeIndentedPlain(p.style, p.indentLevel) ? p.indentLevel : kind === 'bullet2' ? 1 : 0
+        return hasNativeBulletIndent(p.style, p.indentLevel) ? p.indentLevel : kind === 'bullet2' ? 1 : 0
     }
     if (kind === 'ordered' || kind === 'ordered2') return kind === 'ordered2' ? 1 : 0
     return undefined

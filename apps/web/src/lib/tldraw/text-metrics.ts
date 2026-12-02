@@ -2,6 +2,7 @@
 
 import type { TextParagraph } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
+import { hasNativeBulletIndent } from './device-text-richtext'
 import { OPEN_FONT_ADVANCES } from './noto-font-advances'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF } from './native-font-profile'
 
@@ -144,7 +145,7 @@ export function metricsFor(style: number, sizeCode?: number, indentLevel?: numbe
     if (sizeCode === 1) return HEADING
     if (sizeCode === 2) return BOLD_PARA
     if (sizeCode === 3) return SIZE3
-    if (indentLevel && indentLevel >= 1 && (style === 0 || style === 1)) {
+    if (indentLevel && hasNativeBulletIndent(style, indentLevel)) {
         return indentMetrics(indentLevel)
     }
     switch (style) {

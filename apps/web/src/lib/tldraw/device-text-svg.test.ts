@@ -11,7 +11,7 @@ import {
 import { paragraphsToRichText } from './device-text-richtext'
 import { buildSvgLines } from './device-text-svg'
 
-describe('native imported indentation before editing', () => {
+describe.each([1, 4])('native imported style %i indentation before editing', (style) => {
     const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
     const expected = [
         { depth: 1, glyphX: 100, markerX: 72, marker: '◦' },
@@ -27,13 +27,13 @@ describe('native imported indentation before editing', () => {
                 createRootText(original, { width: 936 })
                 const first = insertText(original, null, 'Reference\nTarget', { authorUuid })
                 setParagraphStyle(original, crdtId(0, 0), precedingBullet ? 4 : 1, { authorUuid })
-                setParagraphStyle(original, crdtId(first.part1, first.part2 + 'Reference'.length), 1, {
+                setParagraphStyle(original, crdtId(first.part1, first.part2 + 'Reference'.length), style, {
                     authorUuid,
                     extra: encodeStyleExtra({ indent: depth }),
                 })
                 const root = RmDocument.parse(original.serialize()).tree().rootText!
                 const paragraphs = linearizeRootText(root)
-                expect(paragraphs[1]).toMatchObject({ style: 1, indentLevel: depth })
+                expect(paragraphs[1]).toMatchObject({ style, indentLevel: depth })
 
                 const lines = buildSvgLines(paragraphsToRichText(paragraphs), root.width)
                 expect(lines).toHaveLength(2)

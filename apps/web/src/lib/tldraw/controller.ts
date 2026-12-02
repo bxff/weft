@@ -79,7 +79,7 @@ import {
     paragraphsToRichText,
     richTextToLines,
     styleForNodeKind,
-    isNativeIndentedPlain,
+    hasNativeBulletIndent,
     listDepthForParagraph,
     type RichLine,
 } from './device-text-richtext'
@@ -2585,7 +2585,7 @@ export class StudioController {
                 const priorDepth = listDepthForParagraph(prior, priorKind)
                 const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
                 const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
-                    isNativeIndentedPlain(prior.style, prior.indentLevel)
+                    hasNativeBulletIndent(prior.style, prior.indentLevel)
                 const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
                 const write = (sameStyle && nativeList) || deeperBullet
                     ? { value: nativeList ? prior.style : 1 }
@@ -2736,7 +2736,7 @@ export class StudioController {
             const priorDepth = listDepthForParagraph(prior, priorKind)
             const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
             const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
-                isNativeIndentedPlain(prior.style, prior.indentLevel)
+                hasNativeBulletIndent(prior.style, prior.indentLevel)
             const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
             const write = (sameStyle && nativeList) || deeperBullet
                 ? { value: nativeList ? prior.style : 1 }
