@@ -1116,14 +1116,17 @@ pub(crate) fn watch_inbox(inbox: &Path, spool: &Path, native_root: &Path) -> io:
 
 #[cfg(any(target_os = "linux", test))]
 mod mounts {
+    #[cfg(target_os = "linux")]
+    use super::{check_directory_path, directory};
     use super::{invalid, paths_overlap};
+    use std::ffi::OsString;
     #[cfg(target_os = "linux")]
     use std::fs::{self, File};
     use std::io;
     #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::{Component, Path, PathBuf};
 
     #[derive(Debug)]
     struct Mount {
@@ -1131,18 +1134,28 @@ mod mounts {
         device: Vec<u8>,
         root: PathBuf,
         point: PathBuf,
+        overlay: Option<Vec<u8>>,
     }
 
     impl Mount {
-        fn filesystem_root(&self) -> io::Result<&Path> {
+        fn origin(&self, path: &Path) -> io::Result<Origin<'_>> {
             if !self.root.is_absolute() {
                 return Err(invalid("capture mount root is not a filesystem path"));
             }
-            Ok(&self.root)
+            let relative = path
+                .strip_prefix(&self.point)
+                .map_err(|_| invalid("capture path is outside its opened mount"))?;
+            Ok(Origin {
+                device: &self.device,
+                path: self.root.join(relative),
+            })
         }
     }
 
-    pub(super) struct Table(Vec<Mount>);
+    pub(super) struct Table {
+        mounts: Vec<Mount>,
+        ambient_overlay_device: Option<Vec<u8>>,
+    }
 
     #[derive(Debug)]
     pub(super) struct Origin<'a> {
@@ -1150,7 +1163,7 @@ mod mounts {
         path: PathBuf,
     }
 
-    fn unescape_path(mut escaped: &[u8]) -> io::Result<PathBuf> {
+    fn mountinfo_bytes(mut escaped: &[u8]) -> io::Result<Vec<u8>> {
         let mut raw = Vec::with_capacity(escaped.len());
         while let Some((&first, rest)) = escaped.split_first() {
             escaped = rest;
@@ -1171,11 +1184,105 @@ mod mounts {
                 raw.push(first);
             }
         }
-        let path = Path::new(std::ffi::OsStr::from_bytes(&raw));
         if raw.is_empty() || raw.contains(&0) {
             return Err(invalid("invalid mountinfo path"));
         }
-        Ok(path.to_path_buf())
+        Ok(raw)
+    }
+
+    fn unescape_path(escaped: &[u8]) -> io::Result<PathBuf> {
+        Ok(PathBuf::from(OsString::from_vec(mountinfo_bytes(escaped)?)))
+    }
+
+    fn backing_path(raw: Vec<u8>) -> io::Result<PathBuf> {
+        let path = PathBuf::from(OsString::from_vec(raw));
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return Err(invalid(
+                "capture overlay backing path must be absolute and stable",
+            ));
+        }
+        Ok(path)
+    }
+
+    // The legacy lowerdir value has its own quoting below mountinfo's octal
+    // escapes. A single colon separates merged layers, two start data layers.
+    fn legacy_backing_paths(raw: &[u8], lower: bool) -> io::Result<Vec<PathBuf>> {
+        let mut chars = raw.iter().copied().peekable();
+        let mut paths = Vec::new();
+        let mut path = Vec::new();
+        let mut data = false;
+        while let Some(byte) = chars.next() {
+            match byte {
+                b'\\' => path.push(
+                    chars
+                        .next()
+                        .ok_or_else(|| invalid("invalid overlay path escape"))?,
+                ),
+                b':' if lower => {
+                    paths.push(backing_path(std::mem::take(&mut path))?);
+                    if chars.next_if_eq(&b':').is_some() {
+                        data = true;
+                    } else if data {
+                        return Err(invalid("invalid overlay data layer order"));
+                    }
+                }
+                _ => path.push(byte),
+            }
+        }
+        paths.push(backing_path(path)?);
+        Ok(paths)
+    }
+
+    fn overlay_backing_paths(options: &[u8]) -> io::Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        let (mut legacy, mut lower, mut data, mut upper, mut work) =
+            (false, false, false, false, false);
+        for entry in options.split(|&byte| byte == b',') {
+            let Some(equal) = entry.iter().position(|&byte| byte == b'=') else {
+                continue;
+            };
+            let value = &entry[equal + 1..];
+            match &entry[..equal] {
+                b"lowerdir" if !lower && !data => {
+                    paths.extend(legacy_backing_paths(&mountinfo_bytes(value)?, true)?);
+                    lower = true;
+                    legacy = true;
+                }
+                b"lowerdir+" if !legacy && !data => {
+                    paths.push(backing_path(mountinfo_bytes(value)?)?);
+                    lower = true;
+                }
+                b"datadir+" if !legacy && lower => {
+                    paths.push(backing_path(mountinfo_bytes(value)?)?);
+                    data = true;
+                }
+                key @ (b"upperdir" | b"workdir") => {
+                    let seen = if key == b"upperdir" {
+                        &mut upper
+                    } else {
+                        &mut work
+                    };
+                    if std::mem::replace(seen, true) {
+                        return Err(invalid("duplicate overlay backing option"));
+                    }
+                    let raw = mountinfo_bytes(value)?;
+                    if raw.contains(&b'\\') {
+                        // New kernels can render an FD's literal path under the
+                        // same option name as a backslash-escaped string path.
+                        paths.extend(legacy_backing_paths(&raw, false)?);
+                    }
+                    paths.push(backing_path(raw)?);
+                }
+                b"lowerdir" | b"lowerdir+" | b"datadir+" => {
+                    return Err(invalid("invalid overlay lower layer options"));
+                }
+                _ => {}
+            }
+        }
+        if !lower || upper != work {
+            return Err(invalid("capture overlay backing roots are unavailable"));
+        }
+        Ok(paths)
     }
 
     #[cfg(target_os = "linux")]
@@ -1199,7 +1306,19 @@ mod mounts {
     impl Table {
         #[cfg(target_os = "linux")]
         pub(super) fn open() -> io::Result<Self> {
-            Self::parse(&fs::read("/proc/self/mountinfo")?)
+            let root = mount_id(&directory(Path::new("/"))?)?;
+            Self::parse(&fs::read("/proc/self/mountinfo")?)?.with_ambient_mount(root)
+        }
+
+        fn with_ambient_mount(mut self, id: u64) -> io::Result<Self> {
+            let root = self.mount(id)?;
+            if root.point != Path::new("/") {
+                return Err(invalid("capture namespace root mount changed"));
+            }
+            if root.overlay.is_some() {
+                self.ambient_overlay_device = Some(root.device.clone());
+            }
+            Ok(self)
         }
 
         fn parse(contents: &[u8]) -> io::Result<Self> {
@@ -1221,48 +1340,99 @@ mod mounts {
                 if !point.is_absolute() {
                     return Err(invalid("invalid mountinfo mount point"));
                 }
+                fields
+                    .by_ref()
+                    .find(|&field| field == b"-")
+                    .ok_or_else(invalid_mount)?;
+                let filesystem = fields.next().ok_or_else(invalid_mount)?;
+                let super_options = fields.nth(1).ok_or_else(invalid_mount)?;
                 mounts.push(Mount {
                     id,
                     device,
                     root,
                     point,
+                    overlay: (filesystem == b"overlay").then(|| super_options.to_owned()),
                 });
             }
-            Ok(Self(mounts))
+            Ok(Self {
+                mounts,
+                ambient_overlay_device: None,
+            })
+        }
+
+        fn mount(&self, id: u64) -> io::Result<&Mount> {
+            self.mounts
+                .iter()
+                .find(|mount| mount.id == id)
+                .ok_or_else(|| invalid("capture mount changed while opening"))
         }
 
         #[cfg(target_os = "linux")]
         pub(super) fn origins(&self, path: &Path, dir: &File) -> io::Result<Vec<Origin<'_>>> {
-            self.origins_at(path, mount_id(dir)?)
+            self.origins_at(path, mount_id(dir)?, &|backing| {
+                let dir = directory(backing).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("cannot verify capture overlay backing path {backing:?}: {error}"),
+                    )
+                })?;
+                check_directory_path(&dir, backing)?;
+                mount_id(&dir)
+            })
         }
 
-        fn origins_at(&self, path: &Path, id: u64) -> io::Result<Vec<Origin<'_>>> {
-            let mount = self
-                .0
-                .iter()
-                .find(|mount| mount.id == id)
-                .ok_or_else(|| invalid("capture mount changed while opening"))?;
-            let relative = path
-                .strip_prefix(&mount.point)
-                .map_err(|_| invalid("capture path is outside its opened mount"))?;
-            let mut origins = vec![Origin {
-                device: &mount.device,
-                path: mount.filesystem_root()?.join(relative),
-            }];
+        fn origins_at(
+            &self,
+            path: &Path,
+            id: u64,
+            resolve: &impl Fn(&Path) -> io::Result<u64>,
+        ) -> io::Result<Vec<Origin<'_>>> {
+            let mount = self.mount(id)?;
+            let mut origins = vec![mount.origin(path)?];
+            self.add_backing_origins(mount, resolve, &mut Vec::new(), &mut origins)?;
 
             // The live store is a tree. Include known mounts below its root,
             // which can expose a different filesystem anywhere in that tree.
             // Namespace handles elsewhere have roots like net:[...], which
             // cannot describe a backing path in either capture tree.
-            for nested in &self.0 {
+            for nested in &self.mounts {
                 if nested.point != path && nested.point.starts_with(path) {
-                    origins.push(Origin {
-                        device: &nested.device,
-                        path: nested.filesystem_root()?.to_owned(),
-                    });
+                    origins.push(nested.origin(&nested.point)?);
+                    self.add_backing_origins(nested, resolve, &mut Vec::new(), &mut origins)?;
                 }
             }
             Ok(origins)
+        }
+
+        fn add_backing_origins<'a>(
+            &'a self,
+            mount: &'a Mount,
+            resolve: &impl Fn(&Path) -> io::Result<u64>,
+            overlays: &mut Vec<&'a [u8]>,
+            origins: &mut Vec<Origin<'a>>,
+        ) -> io::Result<()> {
+            let Some(options) = mount.overlay.as_deref() else {
+                return Ok(());
+            };
+            // A container normally starts inside an overlay whose host paths
+            // are inaccessible. Treat that filesystem and its binds as opaque.
+            let device = mount.device.as_slice();
+            if self.ambient_overlay_device.as_deref() == Some(device) {
+                return Ok(());
+            }
+            if overlays.contains(&device) {
+                return Err(invalid("capture overlay backing origins are cyclic"));
+            }
+            overlays.push(device);
+            for path in overlay_backing_paths(options)? {
+                let backing = self.mount(resolve(&path)?)?;
+                // Use the whole layer root. OverlayFS can redirect a lookup
+                // beyond the path's corresponding subdirectory of a layer.
+                origins.push(backing.origin(&path)?);
+                self.add_backing_origins(backing, resolve, overlays, origins)?;
+            }
+            overlays.pop();
+            Ok(())
         }
     }
 
@@ -1278,6 +1448,10 @@ mod mounts {
     mod tests {
         use super::*;
 
+        fn unused_backing(path: &Path) -> io::Result<u64> {
+            panic!("unexpected backing lookup for {path:?}");
+        }
+
         #[test]
         fn ignores_namespace_handles_only_outside_capture_trees() {
             let table = Table::parse(
@@ -1285,12 +1459,18 @@ mod mounts {
 12 11 0:4 net:[4026532412] /run/docker/netns/fixture rw - nsfs nsfs rw",
             )
             .unwrap();
-            let live = table.origins_at(Path::new("/data/live"), 11).unwrap();
-            let incoming = table.origins_at(Path::new("/data/incoming"), 11).unwrap();
+            let live = table
+                .origins_at(Path::new("/data/live"), 11, &unused_backing)
+                .unwrap();
+            let incoming = table
+                .origins_at(Path::new("/data/incoming"), 11, &unused_backing)
+                .unwrap();
             assert!(!overlap(&live, &incoming));
-            assert!(table.origins_at(Path::new("/run"), 11).is_err());
             assert!(table
-                .origins_at(Path::new("/run/docker/netns/fixture"), 12)
+                .origins_at(Path::new("/run"), 11, &unused_backing)
+                .is_err());
+            assert!(table
+                .origins_at(Path::new("/run/docker/netns/fixture"), 12, &unused_backing)
                 .is_err());
             assert!(Table::parse(br"11 1 8:3 / relative rw - ext4 /dev/sda3 rw").is_err());
         }
@@ -1304,12 +1484,14 @@ mod mounts {
             )
             .unwrap();
             let live = table
-                .origins_at(Path::new("/home/live library"), 11)
+                .origins_at(Path::new("/home/live library"), 11, &unused_backing)
                 .unwrap();
             let incoming = table
-                .origins_at(Path::new("/isolated input/page"), 12)
+                .origins_at(Path::new("/isolated input/page"), 12, &unused_backing)
                 .unwrap();
-            let unrelated = table.origins_at(Path::new("/elsewhere"), 13).unwrap();
+            let unrelated = table
+                .origins_at(Path::new("/elsewhere"), 13, &unused_backing)
+                .unwrap();
             assert!(overlap(&incoming, &live));
             assert!(!overlap(&unrelated, &live));
         }
@@ -1323,12 +1505,114 @@ mod mounts {
 14 11 8:5 /native /unrelated rw - ext4 /dev/sda5 rw",
             )
             .unwrap();
-            let live = table.origins_at(Path::new("/home/live"), 11).unwrap();
-            let spool = table.origins_at(Path::new("/spool"), 13).unwrap();
-            let unrelated = table.origins_at(Path::new("/unrelated"), 14).unwrap();
+            let live = table
+                .origins_at(Path::new("/home/live"), 11, &unused_backing)
+                .unwrap();
+            let spool = table
+                .origins_at(Path::new("/spool"), 13, &unused_backing)
+                .unwrap();
+            let unrelated = table
+                .origins_at(Path::new("/unrelated"), 14, &unused_backing)
+                .unwrap();
             assert!(overlap(&spool, &live));
             assert!(!overlap(&unrelated, &live));
-            assert!(table.origins_at(Path::new("/stale"), 13).is_err());
+            assert!(table
+                .origins_at(Path::new("/stale"), 13, &unused_backing)
+                .is_err());
+        }
+
+        #[test]
+        fn decodes_overlay_backing_paths_in_both_option_forms() {
+            let cases: &[(&[u8], &[&str])] = &[
+                (br"rw,lowerdir=/layer\134:colon:/layer\040space:/layer\134\134slash::/data\134:1::/data2,upperdir=/upper\040name:colon,workdir=/work\011name",
+                 &["/layer:colon", "/layer space", "/layer\\slash", "/data:1", "/data2", "/upper name:colon", "/work\tname"]),
+                (br"rw,lowerdir+=/one:layer,lowerdir+=/comma\054layer,datadir+=/literal\134data,upperdir=/upper\134\134name,workdir=/work,metacopy=on",
+                 &["/one:layer", "/comma,layer", "/literal\\data", "/upper\\name", "/upper\\\\name", "/work"]),
+            ];
+            for (options, expected) in cases {
+                assert_eq!(
+                    overlay_backing_paths(options).unwrap(),
+                    expected.iter().map(PathBuf::from).collect::<Vec<_>>()
+                );
+            }
+            for invalid in [
+                "rw",
+                "rw,lowerdir=relative",
+                "rw,lowerdir=/one/../live",
+                "rw,lowerdir=/one:::/two",
+                "rw,lowerdir=/one::/data:/two",
+                "rw,lowerdir+=/one,lowerdir=/two",
+                "rw,datadir+=/data",
+                "rw,lowerdir=/one,upperdir=/upper",
+            ] {
+                assert!(
+                    overlay_backing_paths(invalid.as_bytes()).is_err(),
+                    "{invalid}"
+                );
+            }
+        }
+
+        #[test]
+        fn checks_relevant_overlay_layers_and_bind_aliases_but_not_ambient_layers() {
+            let table = Table::parse(br"11 1 0:40 / / rw - overlay overlay rw,lowerdir=/outside
+12 11 0:40 /library /ambient-alias rw - overlay overlay rw,lowerdir=/outside
+13 11 0:41 / /view rw - overlay overlay rw,lowerdir=/ambient-alias/native,upperdir=/upper,workdir=/work
+14 11 0:41 /sub /bind-view rw - overlay overlay rw,lowerdir=/ambient-alias/native,upperdir=/upper,workdir=/work
+15 11 0:42 / /library/inside rw - overlay overlay rw,lowerdir=/other
+16 11 0:43 / /unrelated rw - overlay overlay rw,lowerdir=/unavailable")
+                .unwrap().with_ambient_mount(11).unwrap();
+            let resolve = |backing: &Path| match backing.to_str().unwrap() {
+                "/ambient-alias/native" => Ok(12),
+                "/upper" | "/work" | "/other" => Ok(11),
+                _ => Err(invalid("test backing unavailable")),
+            };
+            let live = table
+                .origins_at(Path::new("/library"), 11, &resolve)
+                .unwrap();
+            let ordinary = table
+                .origins_at(Path::new("/ordinary"), 11, &unused_backing)
+                .unwrap();
+            let ambient = table
+                .origins_at(Path::new("/ambient-alias/native"), 12, &unused_backing)
+                .unwrap();
+            let view = table.origins_at(Path::new("/view"), 13, &resolve).unwrap();
+            let alias = table
+                .origins_at(Path::new("/bind-view"), 14, &resolve)
+                .unwrap();
+            let other = table
+                .origins_at(Path::new("/other"), 11, &unused_backing)
+                .unwrap();
+            assert!(overlap(&live, &ambient));
+            assert!(overlap(&live, &view));
+            assert!(overlap(&live, &alias));
+            assert!(overlap(&live, &other));
+            assert!(!overlap(&ordinary, &view));
+            assert!(table
+                .origins_at(Path::new("/unrelated"), 16, &resolve)
+                .is_err());
+        }
+
+        #[test]
+        fn follows_stacked_overlay_paths_and_rejects_a_cycle() {
+            let table = Table::parse(
+                br"11 1 8:3 / / rw - ext4 /dev/sda3 rw
+12 11 0:41 / /inner rw - overlay overlay rw,lowerdir=/live
+13 11 0:42 / /outer rw - overlay overlay rw,lowerdir=/inner/sub
+14 11 0:43 / /cycle rw - overlay overlay rw,lowerdir=/cycle/sub",
+            )
+            .unwrap();
+            let resolve = |backing: &Path| match backing.to_str().unwrap() {
+                "/live" => Ok(11),
+                "/inner/sub" => Ok(12),
+                "/cycle/sub" => Ok(14),
+                _ => Err(invalid("test backing unavailable")),
+            };
+            let live = table
+                .origins_at(Path::new("/live"), 11, &unused_backing)
+                .unwrap();
+            let outer = table.origins_at(Path::new("/outer"), 13, &resolve).unwrap();
+            assert!(overlap(&live, &outer));
+            assert!(table.origins_at(Path::new("/cycle"), 14, &resolve).is_err());
         }
     }
 }

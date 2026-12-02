@@ -109,6 +109,20 @@ manifest branch. An absent asset directory is treated as empty. The command
 uses separate temporary storage and makes the job visible to the watcher once
 the manifest and its files are durable.
 
+On Linux, an explicit OverlayFS view must have backing directories that the
+command can open by absolute path in its mount namespace. Its lower layers,
+data-only layers, upper directory, and work directory must be separate from the
+other capture roots and the live library. Use upper and work directory names
+without backslashes so the kernel's reported mount options resolve to a single
+path. The namespace's existing root filesystem and its bind aliases are
+checked as logical directories, including when a container's root filesystem
+is itself an overlay.
+
+Keep the mount layout, backing directory names, and bindings fixed from view
+mounting through staging. The kernel remembers the backing names supplied at
+mount time. Rebinding a backing name can leave the overlay reading from a
+different directory than the current name resolves to.
+
 Reuse the capture ID when retrying the same sealed input. A conflicting retry
 leaves the original inbox entry unchanged. A successful stage means the job is
 ready for recovery processing. The watcher records its separate acknowledgment
