@@ -69,13 +69,8 @@ test('offline drawing at the bottom edge keeps growing the page', async ({ page 
     await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30_000 })
     await goOffline(page)
 
-    const heightOf = () =>
-        page.evaluate(() => {
-            const sheets = [...document.querySelectorAll('div')].filter(
-                (d) => d.style.background === 'white' && d.style.borderTop,
-            )
-            return sheets[0] ? parseFloat(sheets[0].style.height) : 0
-        })
+    const border = page.getByTestId('editor-page-border')
+    const heightOf = () => border.evaluate(element => (element as HTMLElement).offsetHeight)
     const before = await heightOf()
     expect(before).toBeGreaterThan(0)
 

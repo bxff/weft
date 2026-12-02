@@ -7,6 +7,7 @@
     import type { HeldImage } from '@weft/sync-engine'
 
     let { docId, pageId }: { docId: string; pageId: string } = $props()
+    let loadingEditor = $state(true)
     let downloadFailed = $state(false)
     // Protect the offline page as soon as its route mounts, including while
     // the editor bundle is still downloading.
@@ -173,6 +174,7 @@
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
             root.render(createElement(TldrawApp, { docId, pageId, onController }))
+            loadingEditor = false
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
         return () => {
@@ -215,7 +217,11 @@
     </details>
 {/if}
 
-{#if downloadFailed}
+{#if loadingEditor && !downloadFailed}
+    <div role="status" class="wf-editor-opening z-10">
+        <span class="sr-only">Opening this page</span>
+    </div>
+{:else if downloadFailed}
     <div role="alert" class="fixed bottom-4 left-1/2 z-[500] -translate-x-1/2 rounded bg-white px-3 py-2 text-black">
         Could not load the editor.
         <button type="button" class="underline" onclick={() => window.location.reload()}>Reload page</button>

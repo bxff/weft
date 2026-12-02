@@ -395,7 +395,10 @@ function PageChrome({
         let cancelled = false
         setPdfImage(null)
         setSourceCold(false)
-        void (async () => {
+        let retry: ReturnType<typeof setTimeout> | undefined
+        let delay = 5000
+        let waitingFor: (() => boolean) | undefined
+        const load = async () => {
             try {
                 // Resolve the source FIRST (revalidating cache access, sourceFile.ts):
                 // small files come back as whole bytes (cached, offline-capable);
@@ -410,6 +413,7 @@ function PageChrome({
                 const active = () => !cancelled && isCurrent()
                 if (!active()) return
                 if (source.kind === 'cold') {
+                    waitingFor = isCurrent
                     setSourceCold(true)
                     setPdfImage(null)
                     return
@@ -436,6 +440,8 @@ function PageChrome({
                         h: number
                     }
                     onPdfSize?.(entry.w, entry.h)
+                    waitingFor = undefined
+                    setSourceCold(false)
                     setPdfImage(entry.data)
                     return
                 }
@@ -482,6 +488,8 @@ function PageChrome({
                 } as never).promise
                 if (!active()) return
                 const data = canvas.toDataURL('image/jpeg', 0.85)
+                waitingFor = undefined
+                setSourceCold(false)
                 setPdfImage(data)
                 if (!scope) return
                 try {
@@ -499,10 +507,24 @@ function PageChrome({
                 }
             } catch (e) {
                 console.warn('pdf underlay failed:', e)
+            } finally {
+                if (waitingFor?.() && !cancelled) scheduleRetry()
             }
-        })()
+        }
+        // Source uploads do not broadcast an event. Probe only while this
+        // same account is still waiting in a visible, connected editor.
+        const scheduleRetry = () => {
+            retry = setTimeout(() => {
+                if (cancelled || !waitingFor?.()) return
+                if (document.hidden || !navigator.onLine) scheduleRetry()
+                else void load()
+            }, delay)
+            delay = Math.min(60_000, delay * 2)
+        }
+        void load()
         return () => {
             cancelled = true
+            clearTimeout(retry)
         }
     }, [meta.docType, pdfIndex, docId])
 
@@ -513,16 +535,13 @@ function PageChrome({
                 the page grows. */}
             <div
                 data-testid="editor-page-border"
+                className="wf-editor-paper"
                 style={{
                     position: 'absolute',
                     left: geo.x,
                     top: geo.y,
                     width: geo.w,
                     height: geo.h,
-                    background: 'white',
-                    border: '1.5px solid #c9c9c9',
-                    borderRadius: '2px',
-                    boxShadow: '0 2px 16px rgba(0,0,0,0.07)',
                     pointerEvents: 'none',
                 }}
             />
@@ -585,8 +604,8 @@ function PageChrome({
                             textAlign: 'center',
                         }}
                     >
-                        The PDF for this document lives on your tablet only right now. Your notes
-                        and ink still sync; open the document on the tablet to bring the PDF here.
+                        Open this document on your connected tablet. The PDF will appear here
+                        when its source finishes syncing.
                     </div>
                 </div>
             )}
@@ -809,6 +828,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     // structured sync detail for the explainer panel (the pill was
     // owner-reported as unclear: it now opens a plain-language panel)
     const [syncDetail, setSyncDetail] = useState<{
+        controller?: StudioController
         state: string
         ops: number
         detail?: string
@@ -816,11 +836,12 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     }>({ state: 'connecting', ops: 0, at: Date.now() })
     const [syncOpen, setSyncOpen] = useState(false)
     useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
-    const [fatal, setFatal] = useState<string | null>(null)
+    const [fatal, setFatal] = useState<{ controller: StudioController; detail: string } | null>(null)
     const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
     const [draftDownloadFailed, setDraftDownloadFailed] = useState(false)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
+    const [readyController, setReadyController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
     const [meta, setMeta] = useState<PageMeta | null>(null)
     // The tldraw editor is mounted ONCE and reused across page/doc switches;
@@ -854,7 +875,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 onStatus: (s) => {
                     const detail = (s as { detail?: string }).detail
                     const ops = (s as { ops?: number }).ops ?? 0
-                    setSyncDetail({ state: s.state, ops, detail, at: Date.now() })
+                    setSyncDetail({ controller, state: s.state, ops, detail, at: Date.now() })
                     setStatus(
                         s.state === 'synced'
                             ? 'synced'
@@ -878,7 +899,15 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
         [docId, pageId],
     )
 
-    const pageUnavailable = availableController !== controller
+    // The session can certify its data before the controller has drawn it,
+    // placed the camera, and installed editing listeners.
+    const pageUnavailable = availableController !== controller || readyController !== controller
+    const fatalProblem = fatal?.controller === controller ? fatal.detail : null
+    const pageBlocked = pageUnavailable || fatalProblem !== null
+    const openOffline = !fatalProblem && syncDetail.controller === controller && syncDetail.state === 'offline'
+    const openProblem = fatalProblem ?? (openOffline ? 'This page is unavailable offline.'
+        : syncDetail.controller === controller && syncDetail.state === 'error'
+          ? (syncDetail.detail ?? 'Unable to load the page.') : null)
     const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null
     async function copyConflictDraft() {
         if (!conflictDraft || !navigator.clipboard) return
@@ -967,11 +996,12 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 // switch or undo the initial render into an empty page.
                 editor.clearHistory()
                 stopWorkerRegistration = registerNotebookWorker()
+                setReadyController(controller)
             })
             .catch((e: unknown) => {
                 if (cancelled) return
                 console.error('weft: session failed', e)
-                setFatal(String(e))
+                setFatal({ controller, detail: String(e) })
             })
         return () => {
             cancelled = true
@@ -1036,18 +1066,8 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
     )
 
     return (
-        // Keep the geometry gate during session open and camera placement.
-        <div
-            style={{
-                position: 'fixed',
-                inset: 0,
-                // while settling, show the CANVAS color, not the app's black
-                // (owner: opening a note held on a black screen)
-                background: 'hsl(210, 20%, 98%)',
-            }}
-            data-testid="editor-root"
-        >
-            <div style={{ position: 'absolute', inset: 0 }} inert={pageUnavailable}>
+        <div className="wf-editor-surface fixed inset-0" data-testid="editor-root">
+            <div style={{ position: 'absolute', inset: 0 }} inert={pageBlocked}>
             {/* acceptedImage/VideoMimeTypes are TOP-LEVEL <Tldraw> props in
                 tldraw 5 (NOT `options` — that's silently ignored and the picker
                 falls back to gif/webp/svg/video). Here they gate the file
@@ -1064,9 +1084,14 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                 acceptedVideoMimeTypes={NO_VIDEO}
             />
             </div>
-            {(fatal || pageUnavailable) && (
+            {pageBlocked && (openProblem === null ? (
+                <div role="status" className="wf-editor-opening wf-editor-surface z-[10000]">
+                    <span className="sr-only">Opening this page</span>
+                </div>
+            ) : (
                 <div
-                    role="status"
+                    role="alert"
+                    className="wf-editor-surface"
                     style={{
                         position: 'fixed',
                         inset: 0,
@@ -1074,7 +1099,6 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        background: 'rgba(0,0,0,0.92)',
                     }}
                 >
                     <div
@@ -1099,7 +1123,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                 margin: 0,
                             }}
                         >
-                            {fatal || syncDetail.state === 'error' ? 'Error' : syncDetail.state === 'offline' ? 'Offline' : 'Loading'}
+                            {openOffline ? 'Offline' : 'Error'}
                         </p>
                         <strong
                             style={{
@@ -1111,8 +1135,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                 color: 'var(--gray-f)',
                             }}
                         >
-                            {fatal || syncDetail.state === 'offline' || syncDetail.state === 'error'
-                                ? "Couldn't open this page" : 'Opening this page'}
+                            Couldn't open this page
                         </strong>
                         <pre
                             style={{
@@ -1127,9 +1150,7 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                                 color: 'var(--gray-7)',
                             }}
                         >
-                            {fatal ?? (syncDetail.state === 'offline' ? 'This page is unavailable offline.'
-                                : syncDetail.state === 'error' ? (syncDetail.detail ?? 'Unable to load the page.')
-                                : 'Waiting for this page’s first download.')}
+                            {openProblem}
                         </pre>
                         <a
                             href="/library"
@@ -1144,10 +1165,10 @@ export function TldrawApp({ docId, pageId, onController }: TldrawAppProps) {
                         </a>
                     </div>
                 </div>
-            )}
+            ))}
             {/* the weft dock: every editor overlay control in ONE cluster
                 (desktop bottom-right, phones top-right — see .wf-dock) */}
-            <div className="wf-dock" inert={pageUnavailable}>
+            <div className="wf-dock" inert={pageBlocked}>
             {conflictDraft && (
                 <div data-testid="device-text-conflict" className="wf-panel">
                     <div role="alert" className="wf-panel-head">Device text changed</div>
