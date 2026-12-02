@@ -1,6 +1,7 @@
 //! Retain two isolated native page versions without assigning them ancestry.
 
 use crate::recovery::is_digest;
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -11,9 +12,13 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 const LIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const MANIFEST_NAME: &str = "capture.json";
+const READY_MANIFEST: &str = "ready.json";
+const INBOX_RESCAN: Duration = Duration::from_secs(5);
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
@@ -150,6 +155,8 @@ fn regular_file(dir: &File, name: &OsStr, limit: u64) -> io::Result<File> {
     if !info.is_file() || info.nlink() != 1 || info.len() > limit {
         return Err(invalid("invalid, aliased or oversized capture file"));
     }
+    #[cfg(target_os = "linux")]
+    mounts::require_same_mount(dir, &file)?;
     Ok(file)
 }
 
@@ -256,13 +263,19 @@ fn overlaps(first: &Path, second: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-fn check_directory_path(dir: &File, path: &Path) -> io::Result<()> {
-    let pinned = dir.metadata()?;
-    let named = directory(path)?.metadata()?;
-    if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino()) {
+fn check_directory_identity(pinned: &File, named: &File) -> io::Result<()> {
+    let pinned_info = pinned.metadata()?;
+    let named_info = named.metadata()?;
+    if (pinned_info.dev(), pinned_info.ino()) != (named_info.dev(), named_info.ino()) {
         return Err(invalid("capture directory changed while opening"));
     }
+    #[cfg(target_os = "linux")]
+    mounts::require_same_mount(pinned, named)?;
     Ok(())
+}
+
+fn check_directory_path(dir: &File, path: &Path) -> io::Result<()> {
+    check_directory_identity(dir, &directory(path)?)
 }
 
 fn verify_existing(
@@ -276,6 +289,8 @@ fn verify_existing(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
+    #[cfg(target_os = "linux")]
+    mounts::require_same_mount(spool, &capture)?;
     if manifest_bytes(&capture, OsStr::new(MANIFEST_NAME), true)? != manifest {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -364,21 +379,25 @@ fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
     }
 }
 
-/// Retain an already-frozen pair in a private spool and return its durable
-/// local path. The staged producer manifest must remain available on retries.
-pub(crate) fn receive(
-    manifest_path: &Path,
-    spool: &Path,
-    native_root: &Path,
-) -> io::Result<PathBuf> {
-    let parent = manifest_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let input_name = manifest_path
-        .file_name()
-        .ok_or_else(|| invalid("missing capture manifest filename"))?;
-    let input_root = fs::canonicalize(parent)?;
+struct CaptureRoots {
+    input_path: PathBuf,
+    input: File,
+    spool_path: PathBuf,
+    spool: File,
+    spool_parent: File,
+}
+
+fn require_private(dir: &File, error: &'static str) -> io::Result<()> {
+    let info = dir.metadata()?;
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
+        return Err(invalid(error));
+    }
+    Ok(())
+}
+
+fn open_roots(input: &Path, spool: &Path, native_root: &Path) -> io::Result<CaptureRoots> {
+    let input_root = fs::canonicalize(input)?;
     let spool_root = fs::canonicalize(spool)?;
     let source = directory(&input_root)?;
     let spool = directory(&spool_root)?;
@@ -431,30 +450,49 @@ pub(crate) fn receive(
     check_directory_path(&source, &input_root)?;
     check_directory_path(&spool, &spool_root)?;
     let spool_parent = open_at(&spool, OsStr::new(".."), libc::O_RDONLY | libc::O_DIRECTORY)?;
-    let info = spool.metadata()?;
-    // SAFETY: geteuid has no arguments and cannot fail.
-    if info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
-        return Err(invalid("capture spool must be private to the receiver"));
-    }
-    let manifest = manifest_bytes(&source, input_name, false)?;
+    require_private(&spool, "capture spool must be private to the receiver")?;
+    Ok(CaptureRoots {
+        input_path: input_root,
+        input: source,
+        spool_path: spool_root,
+        spool,
+        spool_parent,
+    })
+}
+
+fn receive_from(
+    source: &File,
+    input_name: &OsStr,
+    expected_id: Option<&str>,
+    roots: &CaptureRoots,
+) -> io::Result<PathBuf> {
+    let manifest = manifest_bytes(source, input_name, false)?;
     let capture: Capture = serde_json::from_slice(&manifest)?;
+    if let Some(id) = expected_id {
+        if capture.capture_id != id {
+            return Err(invalid(
+                "ready directory ID does not match its capture manifest",
+            ));
+        }
+    }
     let payloads = capture.payloads(input_name)?;
+    let spool = &roots.spool;
     let capture_name = format!("capture-{}", capture.capture_id.to_ascii_lowercase());
     let capture_name = OsStr::new(&capture_name);
-    let receipt = spool_root.join(capture_name);
-    if verify_existing(&spool, capture_name, &manifest, &payloads)? {
+    let receipt = roots.spool_path.join(capture_name);
+    if verify_existing(spool, capture_name, &manifest, &payloads)? {
         for payload in &payloads {
-            check_payload(&source, payload, None, false)?;
+            check_payload(source, payload, None, false)?;
         }
-        spool_parent.sync_all()?;
+        roots.spool_parent.sync_all()?;
         return Ok(receipt);
     }
 
-    let (temp_name, draft) = create_draft(&spool)?;
+    let (temp_name, draft) = create_draft(spool)?;
     let temp_name = OsStr::new(&temp_name);
     let prepare = || -> io::Result<()> {
         for payload in &payloads {
-            check_payload(&source, payload, Some(&draft), true)?;
+            check_payload(source, payload, Some(&draft), true)?;
         }
         let mut copy = open_at(
             &draft,
@@ -466,23 +504,158 @@ pub(crate) fn receive(
         draft.sync_all()
     };
     if let Err(error) = prepare() {
-        discard_draft(&spool, temp_name, &draft, &payloads);
+        discard_draft(spool, temp_name, &draft, &payloads);
         return Err(error);
     }
 
-    match rename_new(&spool, temp_name, capture_name) {
+    match rename_new(spool, temp_name, capture_name) {
         Ok(()) => spool.sync_all()?,
         Err(error) => {
-            discard_draft(&spool, temp_name, &draft, &payloads);
+            discard_draft(spool, temp_name, &draft, &payloads);
             if error.kind() != io::ErrorKind::AlreadyExists
-                || !verify_existing(&spool, capture_name, &manifest, &payloads)?
+                || !verify_existing(spool, capture_name, &manifest, &payloads)?
             {
                 return Err(error);
             }
         }
     }
-    spool_parent.sync_all()?;
+    roots.spool_parent.sync_all()?;
     Ok(receipt)
+}
+
+/// Retain an already-frozen pair in a private spool and return its durable
+/// local path. The staged producer manifest must remain available on retries.
+pub(crate) fn receive(
+    manifest_path: &Path,
+    spool: &Path,
+    native_root: &Path,
+) -> io::Result<PathBuf> {
+    let parent = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let input_name = manifest_path
+        .file_name()
+        .ok_or_else(|| invalid("missing capture manifest filename"))?;
+    let roots = open_roots(parent, spool, native_root)?;
+    receive_from(&roots.input, input_name, None, &roots)
+}
+
+fn check_inbox_entry(inbox: &File, name: &OsStr, expected: &File) -> io::Result<()> {
+    check_directory_identity(
+        expected,
+        &open_at(inbox, name, libc::O_RDONLY | libc::O_DIRECTORY)?,
+    )
+}
+
+fn retain_ready(
+    roots: &CaptureRoots,
+    name: &OsStr,
+    id: &str,
+    acknowledged: &mut bool,
+) -> io::Result<()> {
+    if !uuid(id) || id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(invalid("invalid ready directory capture ID"));
+    }
+    let inbox = &roots.input;
+    let source = open_at(inbox, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    #[cfg(target_os = "linux")]
+    mounts::require_same_mount(inbox, &source)?;
+    let retained = format!("retained-{id}");
+    let retained = OsStr::new(&retained);
+    match open_at(inbox, retained, libc::O_RDONLY | libc::O_DIRECTORY) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "retained capture path already exists",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    receive_from(&source, OsStr::new(READY_MANIFEST), Some(id), roots)?;
+    check_directory_path(inbox, &roots.input_path)?;
+    check_directory_path(&roots.spool, &roots.spool_path)?;
+    check_inbox_entry(inbox, name, &source)?;
+    // The producer must keep this directory immutable until acknowledgment.
+    // Rename is exclusive and keeps the producer's original inode and bytes.
+    rename_new(inbox, name, retained)?;
+    *acknowledged = true;
+    check_inbox_entry(inbox, retained, &source)
+}
+
+fn scan_inbox(roots: &CaptureRoots) -> io::Result<()> {
+    check_directory_path(&roots.input, &roots.input_path)?;
+    check_directory_path(&roots.spool, &roots.spool_path)?;
+    let mut acknowledged = false;
+    for entry in fs::read_dir(&roots.input_path)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!("native capture inbox: could not read an entry: {error}");
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_prefix("ready-")) else {
+            continue;
+        };
+        if let Err(error) = retain_ready(roots, &name, id, &mut acknowledged) {
+            eprintln!("native capture inbox: could not retain {name:?}: {error}");
+        }
+    }
+    if acknowledged {
+        // A failed flush after rename needs a restart, even when no other
+        // jobs arrive. Startup retries the inbox flush before scanning.
+        roots.input.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn watch_inbox(inbox: &Path, spool: &Path, native_root: &Path) -> io::Result<()> {
+    let roots = open_roots(inbox, spool, native_root)?;
+    require_private(
+        &roots.input,
+        "capture inbox must be private to the receiver",
+    )?;
+    // Certify an acknowledgment a previous process might have renamed before
+    // it stopped. An acknowledgment is written only after the durable archive.
+    roots.input.sync_all()?;
+
+    let (wake, hints) = mpsc::sync_channel(1);
+    let notify_wake = wake.clone();
+    let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        if event.map_or(true, |event| {
+            event.need_rescan()
+                || matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any | EventKind::Other
+                )
+        }) {
+            let _ = notify_wake.try_send(());
+        }
+    })
+    .and_then(|mut watcher| {
+        watcher.watch(&roots.input_path, RecursiveMode::NonRecursive)?;
+        Ok(watcher)
+    });
+    let _watcher = match watcher {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            eprintln!(
+                "native capture inbox: notifications unavailable, scanning periodically: {error}"
+            );
+            None
+        }
+    };
+    loop {
+        scan_inbox(&roots)?;
+        // Keep the sender alive even when native notifications are unavailable
+        // so a lost event cannot turn the timed scan into a busy loop.
+        let _ = &wake;
+        let _ = hints.recv_timeout(INBOX_RESCAN);
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -540,6 +713,24 @@ mod mounts {
         Ok(path.to_path_buf())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn require_same_mount(parent: &File, child: &File) -> io::Result<()> {
+        if mount_id(parent)? != mount_id(child)? {
+            return Err(invalid("capture entry is on a separate mount"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount_id(dir: &File) -> io::Result<u64> {
+        let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
+        fdinfo
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .and_then(|id| id.trim().parse().ok())
+            .ok_or_else(|| invalid("cannot identify capture directory mount"))
+    }
+
     impl Table {
         #[cfg(target_os = "linux")]
         pub(super) fn open() -> io::Result<Self> {
@@ -574,13 +765,7 @@ mod mounts {
 
         #[cfg(target_os = "linux")]
         pub(super) fn origins(&self, path: &Path, dir: &File) -> io::Result<Vec<Origin<'_>>> {
-            let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
-            let id = fdinfo
-                .lines()
-                .find_map(|line| line.strip_prefix("mnt_id:"))
-                .and_then(|id| id.trim().parse().ok())
-                .ok_or_else(|| invalid("cannot identify capture directory mount"))?;
-            self.origins_at(path, id)
+            self.origins_at(path, mount_id(dir)?)
         }
 
         fn origins_at(&self, path: &Path, id: u64) -> io::Result<Vec<Origin<'_>>> {
