@@ -290,6 +290,9 @@ Then set the web app's `PUBLIC_CLOUD_URL` to this server's public origin.
 
 ## 5. Ops runbook: storage, capacity, backup (#57)
 
+Use the [dry-run storage comparison](docs/retention-shadow.md) to compare a
+captured library without changing quota or retention.
+
 These variables are read by the relay process. The supplied Compose file does
 not forward the optional quota, rate-limit, or backup variables. Add them to
 the `cloud` service environment in an override file, and mount a backup
