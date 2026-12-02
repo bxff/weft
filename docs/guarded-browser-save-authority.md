@@ -12,6 +12,29 @@ Ordinary checkpoints lack the relay authority marker that the scoped cache sweep
 requires. The sweep retains them under storage pressure, so keep pilot use to a
 limited set of notebooks.
 
+The pilot keeps a local recovery copy when an eligible ordinary snapshot save is
+interrupted. The sync panel downloads the exact page snapshot as a
+`.weft-snapshot` file. These copies may already have reached the relay. They
+remain local even after a cloud rewind and downloading them leaves the relay
+alone. Recovery covers newly authored, asset-free text and layer snapshots in
+the selected account's scoped journal. An eligible save requires strict IndexedDB
+durability before it can leave the browser.
+
+To review a downloaded draft as a separate notebook, extract its native `.rm`
+page from the repository root with Bun, then import the resulting file in Files.
+Choose a new output filename. The command uses exclusive local file creation.
+
+```sh
+bun -e '
+    import { writeFile } from "node:fs/promises";
+    import { decodeSnapshot } from "./packages/sync-engine/src/snapshot.ts";
+    const [input, output] = process.argv.slice(1);
+    if (!input || !output) throw new Error("Supply the draft and a new .rm filename");
+    const { rm } = decodeSnapshot(await Bun.file(input).bytes());
+    await writeFile(output, rm, { flag: "wx" });
+' ./local-draft.weft-snapshot ./recovered-page.rm
+```
+
 To check the pilot with the synthetic browser fixture, build the app with those two
 settings and run `node node_modules/@playwright/test/cli.js test e2e/scoped-ordinary-notebook.spec.ts`
 with the same settings. Set `WEFT_SCOPED_NOTEBOOK_OLD_RELAY` to an installed older
