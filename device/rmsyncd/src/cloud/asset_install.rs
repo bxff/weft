@@ -1,12 +1,11 @@
-//! Write-ahead proofs for incoming pages and first-page images. The ordinary
-//! cloud state remains the settled digest index; these small files bridge the
-//! crash window before that state is saved.
+//! Write-ahead proofs for incoming pages and images. The ordinary cloud state
+//! is the digest index. These files cover interrupted installs and editor reloads.
 
 use super::read_live_asset;
 use crate::recovery::is_digest;
 use crate::store::{self, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
@@ -25,12 +24,15 @@ struct Record {
     after: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     ordinary_page: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reload: bool,
 }
 
 impl Record {
     fn valid(&self, kind: InstallKind) -> bool {
         kind.valid_key(&self.key)
             && (!self.ordinary_page || matches!(kind, InstallKind::Page))
+            && (!self.reload || matches!(kind, InstallKind::Asset))
             && is_digest(&self.after)
             && self.before.as_deref().is_none_or(is_digest)
             && self.base.as_deref().is_none_or(is_digest)
@@ -182,7 +184,8 @@ impl Intents {
         for (key, pending) in &mut self.pending {
             let record = &pending.record;
             let known = digests.get(key).map(String::as_str);
-            if known == Some(&record.after) || !record.covers(known) {
+            let saved_after = known == Some(&record.after);
+            if (saved_after && !record.reload) || (!saved_after && !record.covers(known)) {
                 // A durable state save already settled or superseded this proof.
                 pending.settled = true;
                 continue;
@@ -198,8 +201,10 @@ impl Intents {
                         read_live_asset(&path).map(|bytes| store::sha256_hex(&bytes))
                     {
                         if record.matches(&digest) && store.certify_initial_asset(doc, page, &path).is_ok() {
-                            digests.insert(key.clone(), digest);
-                            pending.settled = true;
+                            pending.settled = !record.reload || digest != record.after;
+                            if !saved_after {
+                                digests.insert(key.clone(), digest);
+                            }
                         }
                     }
                 }
@@ -224,6 +229,92 @@ impl Intents {
         self.pending.get(key).is_some_and(|pending| pending.record.ordinary_page)
     }
 
+    pub(super) fn reload_pages(&self) -> HashSet<String> {
+        self.pending
+            .iter()
+            .filter(|(_, pending)| !pending.settled && pending.record.reload)
+            .filter_map(|(key, _)| key.rsplit_once('/').map(|(page, _)| page.to_owned()))
+            .collect()
+    }
+
+    pub(super) fn prune_reloads(&mut self, store: &Store, digests: &mut HashMap<String, String>) {
+        for (key, pending) in &mut self.pending {
+            let record = &pending.record;
+            if pending.settled || !record.reload {
+                continue;
+            }
+            let known = digests.get(key).map(String::as_str);
+            let saved_after = known == Some(&record.after);
+            if !saved_after && !record.covers(known) {
+                pending.settled = true;
+                continue;
+            }
+            let Some((doc, page, file)) = asset_path(key) else {
+                continue;
+            };
+            let path = store.xochitl_dir.join(doc).join(page).join(file);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    pending.settled = true;
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    pending.settled = true;
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            let Some(bytes) = read_live_asset(&path) else {
+                continue;
+            };
+            let digest = store::sha256_hex(&bytes);
+            let removed_page = store.page_path(doc, page).try_exists().is_ok_and(|present| !present);
+            if digest == record.after && !removed_page {
+                continue;
+            }
+            if record.matches(&digest) && !saved_after && known != Some(&digest) {
+                // A vanished page needs no notification. Keep the proof until
+                // its installed bytes can safely enter the ordinary digest index.
+                if store.certify_initial_asset(doc, page, &path).is_err() {
+                    continue;
+                }
+                digests.insert(key.clone(), digest);
+            }
+            pending.settled = true;
+        }
+    }
+
+    pub(super) fn append_reloads(
+        &self, store: &Store, doc: &str, page: &str, changed: &mut Vec<String>,
+    ) -> bool {
+        if self.pending.is_empty() {
+            return true;
+        }
+        let prefix = format!("{doc}/{page}/");
+        let mut complete = true;
+        for (key, pending) in &self.pending {
+            if pending.settled || !pending.record.reload || changed.contains(key) {
+                continue;
+            }
+            let Some(file) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let path = store.xochitl_dir.join(doc).join(page).join(file);
+            let verified = fs::symlink_metadata(&path)
+                .ok()
+                .filter(|metadata| metadata.is_file())
+                .and_then(|_| read_live_asset(&path))
+                .is_some_and(|bytes| store::sha256_hex(&bytes) == pending.record.after);
+            if !verified || store.certify_initial_asset(doc, page, &path).is_err() {
+                complete = false;
+                continue;
+            }
+            changed.push(key.clone());
+        }
+        complete
+    }
+
     pub(super) fn recover_pages(&mut self, store: &Store, pushed: &HashMap<String, String>) {
         for (key, pending) in &mut self.pending {
             let Some((doc, page)) = key.split_once('/') else { continue };
@@ -246,6 +337,35 @@ impl Intents {
         after: &str,
         ordinary_page: bool,
     ) -> io::Result<()> {
+        self.record_install(key, base, before, after, ordinary_page, false)
+    }
+
+    pub(super) fn record_reload(
+        &mut self,
+        key: &str,
+        base: Option<&str>,
+        before: Option<&str>,
+        after: &str,
+    ) -> io::Result<()> {
+        if self.pending.get(key).is_some_and(|pending| {
+            !pending.settled && pending.record.reload && before == Some(&pending.record.after)
+        }) {
+            // A crash before the new rename would still leave the previous
+            // installed generation on disk with its editor reload outstanding.
+            return Err(io::Error::other("previous asset reload is still pending"));
+        }
+        self.record_install(key, base, before, after, false, true)
+    }
+
+    fn record_install(
+        &mut self,
+        key: &str,
+        base: Option<&str>,
+        before: Option<&str>,
+        after: &str,
+        ordinary_page: bool,
+        reload: bool,
+    ) -> io::Result<()> {
         let previous = self.pending.get(key);
         if previous.is_none() && self.pending.len() >= MAX_INTENTS {
             return Err(io::Error::other("initial asset intent limit reached"));
@@ -261,6 +381,7 @@ impl Intents {
             before: before.map(str::to_owned),
             after: after.to_owned(),
             ordinary_page,
+            reload,
         };
         let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
         if !record.valid(self.kind) || bytes.len() > MAX_RECORD_BYTES {
@@ -426,6 +547,92 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_image_digest_does_not_discharge_a_pending_editor_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud-state.json");
+        let assets = asset_store(dir.path());
+        let previous = store::sha256_hex(b"old image");
+        let next = store::sha256_hex(b"new image");
+        let mut intents = Intents::open(&path, "scope").unwrap();
+        intents.record_reload(KEY, Some(&previous), Some(&previous), &next).unwrap();
+        assets.write_asset("document", "page", "photo.png", b"new image").unwrap();
+        let proof = intents.intent_path(KEY);
+        drop(intents);
+
+        let mut intents = Intents::open(&path, "scope").unwrap();
+        let mut digests = HashMap::from([(KEY.to_owned(), previous)]);
+        intents.recover(&assets, &mut digests);
+        assert_eq!(digests[KEY], next);
+        let mut state = CloudState {
+            asset_digests: digests, asset_install_intents: Some(intents), ..CloudState::default()
+        };
+        // The sync loop can save the accepted digest after a failed dispatch.
+        assert!(save(&path, &mut state));
+        assert!(proof.is_file());
+        let mut state: CloudState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut intents = Intents::open(&path, "scope").unwrap();
+        intents.recover(&assets, &mut state.asset_digests);
+        let later = store::sha256_hex(b"later relay image");
+        assert!(intents.record_reload(KEY, Some(&next), Some(&next), &later).is_err());
+
+        let mut changed = vec!["document/page/other.png".to_owned()];
+        assert!(intents.append_reloads(&assets, "document", "other", &mut changed));
+        assert_eq!(changed, ["document/page/other.png"]);
+        assert!(intents.append_reloads(&assets, "document", "page", &mut changed));
+        assert!(intents.append_reloads(&assets, "document", "page", &mut changed));
+        assert_eq!(changed, ["document/page/other.png", KEY]);
+        assets.write_asset("document", "page", "photo.png", b"local edit").unwrap();
+        let mut stale = Vec::new();
+        assert!(!intents.append_reloads(&assets, "document", "page", &mut stale));
+        assert!(stale.is_empty());
+
+        intents.settle(KEY); // Successful dispatch retires the exact queued path.
+        state.asset_install_intents = Some(intents);
+        assert!(save(&path, &mut state));
+        assert!(!proof.exists());
+        assert_eq!(fs::read(assets.xochitl_dir.join(KEY)).unwrap(), b"local edit");
+    }
+
+    #[test]
+    fn obsolete_reloads_retire_and_an_uncertifiable_install_stays_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = asset_store(dir.path());
+        let previous = store::sha256_hex(b"old image");
+        let next = store::sha256_hex(b"new image");
+        let mut intents = Intents::open(&dir.path().join("cloud-state.json"), "scope").unwrap();
+        const MISSING: &str = "document/page/removed.png";
+        const DETACHED: &str = "document/gone/photo.png";
+        const UNCERTIFIED: &str = "document/alias/photo.png";
+        for key in [KEY, MISSING, DETACHED, UNCERTIFIED] {
+            intents.record_reload(key, Some(&previous), Some(&previous), &next).unwrap();
+        }
+        assets.write_asset("document", "page", "photo.png", b"independent edit").unwrap();
+        assets.write_asset("document", "gone", "photo.png", b"new image").unwrap();
+        fs::write(assets.page_path("document", "page"), b"native page").unwrap();
+        fs::write(assets.page_path("document", "alias"), b"native page").unwrap();
+        let alias_target = dir.path().join("other directory");
+        fs::create_dir(&alias_target).unwrap();
+        fs::write(alias_target.join("photo.png"), b"new image").unwrap();
+        std::os::unix::fs::symlink(&alias_target, assets.xochitl_dir.join("document/alias")).unwrap();
+        let mut digests = HashMap::from([
+            (KEY.to_owned(), next.clone()), (DETACHED.to_owned(), previous),
+            (UNCERTIFIED.to_owned(), next.clone()),
+        ]);
+        intents.recover(&assets, &mut digests);
+        intents.prune_reloads(&assets, &mut digests);
+        for key in [KEY, MISSING, DETACHED] {
+            assert!(!intents.is_pending(key));
+        }
+        assert_eq!(digests[KEY], next);
+        assert_eq!(digests[DETACHED], next);
+        assert_eq!(fs::read(assets.xochitl_dir.join(KEY)).unwrap(), b"independent edit");
+        let mut changed = Vec::new();
+        assert!(intents.is_pending(UNCERTIFIED));
+        assert!(!intents.append_reloads(&assets, "document", "alias", &mut changed));
+        assert!(changed.is_empty());
+    }
+
+    #[test]
     fn an_intent_directory_at_capacity_preserves_existing_proofs() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("cloud-state.json");
@@ -444,6 +651,7 @@ mod tests {
                         before: None,
                         after: digest.clone(),
                         ordinary_page: false,
+                        reload: false,
                     },
                     settled: false,
                 },
