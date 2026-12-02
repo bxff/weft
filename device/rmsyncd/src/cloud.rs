@@ -228,6 +228,9 @@ struct CloudState {
 enum PageMergeRefusalReason {
     MissingTabletBase,
     AmbiguousTabletInk,
+    UnresolvedTextAuthor,
+    UnresolvedTextIdentity,
+    UnsupportedNativeTextValue,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3158,13 +3161,13 @@ mod tests {
                             0 | 4 | 5 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                             1 => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
-                                    "reason": "unresolved-text-author", "currentRevision": "ops:2+1"
+                                    "reason": "unrecognized-future-reason", "currentRevision": "ops:2+1"
                                 }))).into_response(),
                             2 => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({ "reason": "ambiguous-tablet-ink" }))).into_response(),
                             _ => (StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
-                                    "reason": "ambiguous-tablet-ink", "currentRevision": "ops:2+1"
+                                    "reason": "unresolved-text-identity", "currentRevision": "ops:2+1"
                                 }))).into_response(),
                         }
                     }

@@ -155,7 +155,7 @@ for (const checkpoint of [false, true]) {
         try {
             await partial.goto(`/app/${DOC}/${pageId}`)
             await blockedTail.promise
-            await expect(partial.getByText('Opening this page', { exact: true })).toBeVisible()
+            await expect(partial.getByRole('status').filter({ hasText: 'Opening this page' })).toHaveCount(1)
             await expect(inactiveCanvas).toHaveCount(1)
         } finally {
             failTail.resolve()
@@ -186,9 +186,45 @@ for (const checkpoint of [false, true]) {
     })
 }
 
-test('only visited notebook resources enter the public shell cache', async ({ context, page, request, baseURL }) => {
+test('first offline reload works with a saturated resource timing history', async ({ context, page, baseURL }) => {
+    const path = '/app/22222222-2222-4222-a222-222222222222/bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
+    await context.addInitScript(origin => {
+        localStorage.setItem('weft-server-url', origin)
+        localStorage.setItem('weft-dev-user', 'e2e')
+        localStorage.setItem('weft-clerk-pk', '')
+    }, baseURL!)
+
+    await page.goto('/library')
+    const notebook = page.locator(`a[href="${path}"]`)
+    await expect(notebook).toBeVisible()
+    await page.evaluate(() => {
+        // A busy library can fill the buffer before the notebook registers
+        // its observer. Further requests then leave no historical entries.
+        performance.setResourceTimingBufferSize(performance.getEntriesByType('resource').length)
+    })
+    await notebook.click()
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    await page.waitForFunction(() => !!navigator.serviceWorker.controller)
+    const protocol = await context.newCDPSession(page)
+    await protocol.send('Network.clearBrowserCache')
+    await protocol.detach()
+    await context.setOffline(true)
+    try {
+        const response = await page.reload()
+        expect(response?.fromServiceWorker()).toBe(true)
+        await expect(page.getByTestId('sync-status')).toHaveText('offline')
+        await expect(page.locator('.tl-canvas')).toBeVisible()
+    } finally {
+        await context.setOffline(false)
+    }
+})
+
+test('only verified startup and visited notebook resources enter the public shell cache', async ({ context, page, request, baseURL }) => {
     const pages = [crypto.randomUUID(), crypto.randomUUID()]
     const paths = pages.map(id => `/app/${DOC}/${id}`)
+    const manifest = await request.get('/_app/offline-notebook.json')
+    expect(manifest.ok()).toBe(true)
+    const startup = new Set<string>((await manifest.json()).assets)
     const seenAssets = new Set<string>()
     const workerMisses = new Set<string>()
     context.on('request', resource => {
@@ -252,8 +288,8 @@ test('only visited notebook resources enter the public shell cache', async ({ co
     expect(publicPaths).toContain('/app/shell/shell.html')
     expect(publicPaths.some(path => path.startsWith('/_app/immutable/entry/'))).toBe(true)
     expect(publicPaths.filter(path => /^\/(?:_app\/immutable\/|fonts\/)/.test(path))
-        .every(path => seenAssets.has(path))).toBe(true)
-    expect([...workerMisses].every(path => seenAssets.has(path))).toBe(true)
+        .every(path => startup.has(path) || seenAssets.has(path))).toBe(true)
+    expect([...workerMisses].every(path => startup.has(path) || seenAssets.has(path))).toBe(true)
     for (const path of forbidden) expect(publicPaths).not.toContain(path)
 
     // Drop the normal HTTP cache to prove a new offline tab needs only the
