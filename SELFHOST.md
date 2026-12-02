@@ -91,9 +91,10 @@ empty for same-origin hosting. Clerk is optional and not self-hosted.
 The images and packages come from their public registries when building from
 scratch. The app serves its fonts and editor icons from your deployment.
 The tldraw SDK may fetch translations from its own CDN for non-English
-locales. The public Noto fonts are the default; the optional
-deployment-specific native font profile is not a dependency. Weft's own
-error reporting stays off unless you configure it.
+locales. Weft bundles Noto for notebook text in both self-hosted and hosted
+builds. Differences in character widths can change wraps and the position of
+ink anchored to later lines. Weft's own error reporting stays off unless you
+configure it.
 
 ## Upgrade a same-origin Compose installation
 

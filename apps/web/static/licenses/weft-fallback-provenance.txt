@@ -1,0 +1,21 @@
+The Weft Fallback, Arabic, Hebrew, Devanagari and Inherited faces derive from the following releases distributed by Google Fonts under SIL Open Font License 1.1. Each original license and copyright notice accompanies the release.
+
+Noto Sans — weft-fallback-ofl.txt
+https://fonts.gstatic.com/s/notosans/v42/o-0IIpQlx3QUlC5A4PNb4j5Ba_2c7A.ttf
+SHA-256 7b8cac46a1c86d2533a616b1fcf4e1926b8e39bda69034508b0df96791f56d97
+
+Noto Sans Arabic — notosansarabic.txt
+https://fonts.gstatic.com/s/notosansarabic/v33/nwpPtLGrOAZMl5nJ_wfgRg3DrWFZQML36H986K0.ttf
+SHA-256 d3877dbb0b285118ccd2ec701e595a99343f84e90d8b40e8707dca11b4ab2ca9
+
+Noto Sans Hebrew — notosanshebrew.txt
+https://fonts.gstatic.com/s/notosanshebrew/v50/or35Q7v33eiDljA1IufXTtVf7V6Rpko_aen0c78.ttf
+SHA-256 d5f42a54e852b44d62f26ea93703dac022f07a6a5036d27f0a6b470689b7a246
+
+Noto Sans Devanagari — notosansdevanagari.txt
+https://fonts.gstatic.com/s/notosansdevanagari/v30/TuGOUUFzXI5FBtUq5a8bjKYTZjtRU6Sgv2lRdRhtCC4d.ttf
+SHA-256 85a4a9f334aeaf3b9ff7ebf260b82848d8788c283fec07578a19d3fd567e0866
+
+scripts/generate-open-fallback.py verifies the input, instances default width at weights 300, 400, 500, 700 and 800, and removes hinting. FreeType evaluates unhinted nominal widths from the source outline phantom points before rounding to the native-size grid. The generator freezes OpenType pair adjustments and mark attachments at that same grid. Font shapes, substitutions, widths and attachment coordinates for these faces come from the open release.
+
+For Arabic and Hebrew the generator retains their script repertoires and shaping dependencies. For XL Arabic it offsets the very wide U+FDFD outline inside the signed TrueType coordinate range and uses OpenType positioning to restore its original ink origin. The secondary Devanagari face contains additional characters absent from generic Noto Sans and their shaping dependencies. The Inherited face contains the extra combining marks and uses GDEF mark classes for their advance under a non-Indic base.

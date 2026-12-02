@@ -1,0 +1,13 @@
+Weft Missing uses the bundled OFL 1.1 Noto Sans Regular (noto.txt).
+Drawing input apps/web/static/fonts/rm/NotoSans-Regular.ttf
+Source SHA-256 a52fdd375fb885e6ac21471b34e26e5cb6e58f1fa944519bff08d4400605bfed
+Its unhinted .notdef outline is normalized exactly from 2048 to 8192 units per em.
+Published faces contain that open outline and native-compatible horizontal advances.
+The Weft Script Box has an original outlined square with an em-sized advance.
+scripts/generate-device-missing-glyphs.py regenerates these assets and the scalar index.
+The scalar index records cmap presence from the 14 stock primary fonts, ten stock Noto
+fallbacks, and the open Noto Emoji face whose cmap matches the device's v2.001 resource.
+The stock font binaries are not inputs to the drawing outlines and are not distributed.
+Qt 5.15 script and box engine references
+https://github.com/qt/qtbase/blob/v5.15.2/src/gui/text/qfontengine_p.h#L239-L243
+https://github.com/qt/qtbase/blob/v5.15.2/src/gui/text/qfontengine.cpp#L1460-L1595

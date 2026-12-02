@@ -9,7 +9,7 @@
 import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id'
 import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence'
 import type { Text } from './scene-items'
-import { expandItem, paragraphStyleWriteExtra } from './text-doc'
+import { compactTextRuns, expandItem, expandRootTextItems, pairedFormatRanges, paragraphStyleWriteExtra, textItemClockSpan } from './text-doc'
 import type { RmDocument } from './document'
 import { BlockType, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks'
 
@@ -17,12 +17,10 @@ const ZERO = crdtId(0, 0)
 const EMPTY = new Uint8Array(0)
 const SYSTEM_UUID = '00000000-0000-0000-0000-000000000000'
 
-/** Rebuild the parsed-view sequence from the raw items after a mutation.
- *  EXPANDED to per-char items: run-level integration cannot place an item
- *  whose left id points INSIDE another run (mid-run inserts, the normal
- *  case) — the linearizer expands for the same reason. */
-function reindex(block: RootTextBlock, expand = charsIn): void {
-    block.text.items = new CrdtSequence<string | number>(block.textItems.flatMap(expand))
+/** Leave implicit UTF-16 clocks in the original runs. The scalar readers
+ * expand the whole collection so they can resolve native and compact IDs. */
+function reindex(block: RootTextBlock): void {
+    block.text.items = new CrdtSequence(block.textItems.map(item => ({ ...item, value: item.value ?? '' })))
 }
 
 function isOpaqueRootText(block: RmDocument['blocks'][number]): block is RawBlock {
@@ -63,17 +61,6 @@ export function createRootText(
         textItems: [],
     } as unknown as RootTextBlock
     doc.blocks.push(block)
-}
-
-/** Expanded (per-char) ids in document order, tombstones included. */
-function expandedIds(block: RootTextBlock): {
-    ids: CrdtId[]
-    at: Map<string, CrdtSequenceItem<string | number>>
-} {
-    const seq = new CrdtSequence<string | number>(block.textItems.flatMap(charsIn))
-    const ids = seq.orderedIds()
-    const at = new Map(ids.map((id) => [crdtIdKey(id), seq.getItem(id)!]))
-    return { ids, at }
 }
 
 /**
@@ -119,11 +106,13 @@ function insertTextItem(
     const itemId = crdtId(author, doc.maxClock(author) + 1)
     let leftId = ZERO
     let rightId = ZERO
-    const { ids } = expandedIds(block)
+    const { sequence, tails, leads } = expandRootTextItems(block.textItems)
+    const ids = sequence.orderedIds()
     if (afterId) {
-        const i = ids.findIndex((id) => crdtIdEquals(id, afterId))
+        const leading = leads.get(crdtIdKey(afterId)) ?? afterId
+        const i = ids.findIndex((id) => crdtIdEquals(id, leading))
         if (i < 0) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
-        leftId = ids[i]!
+        leftId = tails.get(crdtIdKey(ids[i]!)) ?? ids[i]!
         rightId = i + 1 < ids.length ? ids[i + 1]! : ZERO
     } else {
         rightId = ids[0] ?? ZERO
@@ -146,14 +135,19 @@ export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
 
 function deleteTextFromBlock(
     block: RootTextBlock, ids: CrdtId[], canRemoveProtected?: (item: TextItem) => boolean,
-    expand = charsIn,
 ): void {
     if (ids.length === 0) return
     const kill = new Set(ids.map(crdtIdKey))
     const out: TextItem[] = []
+    const compact = compactTextRuns(block.textItems)
     for (const item of block.textItems) {
-        const chars = expand(item)
-        const touched = chars.some((c) => kill.has(crdtIdKey(c.itemId)))
+        const legacy = compact.has(item)
+        const chars = [...expandItem(item as CrdtSequenceItem<string | number>, legacy)]
+        const shouldDelete = (char: CrdtSequenceItem<string | number>) =>
+            kill.has(crdtIdKey(char.itemId)) ||
+            (!legacy && typeof char.value === 'string' && char.value.length === 2 &&
+                kill.has(crdtIdKey(crdtId(char.itemId.part1, char.itemId.part2 + 1))))
+        const touched = chars.some(shouldDelete)
         if (!touched) {
             out.push(item)
             continue
@@ -179,7 +173,9 @@ function deleteTextFromBlock(
                 // Explicitly chained rights corrupt the device's splice when
                 // it later re-splits one of the pieces.
                 rightId: crdtIdEquals(last.rightId, item.rightId) ? item.rightId : ZERO,
-                deletedLength: nowDeleted ? seg.length : 0,
+                deletedLength: nowDeleted
+                    ? seg.reduce((n, c) => n + (legacy ? 1 : textItemClockSpan(c)), 0)
+                    : 0,
                 // xochitl writes NO value subblock for tombstones (null) —
                 // an empty-string value is a different wire shape the device
                 // mishandles when it later re-splits the run
@@ -188,7 +184,7 @@ function deleteTextFromBlock(
             seg = []
         }
         for (const c of chars) {
-            const del = kill.has(crdtIdKey(c.itemId)) || (c.deletedLength ?? 0) > 0
+            const del = shouldDelete(c) || c.deletedLength > 0
             if (typeof c.value === 'number') {
                 // format codes are single items; emit them verbatim so a
                 // kept text segment never swallows a bold/italic toggle
@@ -213,7 +209,7 @@ function deleteTextFromBlock(
         flush()
     }
     block.textItems = out
-    reindex(block, expand)
+    reindex(block)
 }
 
 export interface FormatPlan {
@@ -225,86 +221,85 @@ export interface FormatPlan {
     inserts: { afterId: CrdtId | null; codes: number[] }[]
 }
 
-/**
- * Plan the format-code edits that make the live text's bold/italic match
- * `target` (one entry per VISIBLE live char, in linearized order, '\n'
- * excluded). Returns null when target length doesn't match the live char
- * count (caller's text diff hasn't settled); an EMPTY plan when marks
- * already match (idempotence — no rewrite loops). On any mismatch the plan
- * rewrites: tombstone every live code, re-insert minimal toggles at state
- * boundaries. The linearizer's state machine renders either encoding
- * identically; rewriting keeps the code stream canonical.
- */
+/** Reconcile independent native selections. Each opening/closing pair is
+ * inserted consecutively so it receives adjacent clocks from one author.
+ * Keep ranges which still apply, including overlapping ranges, and leave
+ * unrelated native items and character anchors in place. */
 export function planFormatEdits(
     text: Text,
     target: { bold: boolean; italic: boolean }[],
+    options?: { stockPaint?: boolean },
 ): FormatPlan | null {
-    // xochitl cannot render overlapping bold+italic: a nested or crossing
-    // region silently drops the bold (no combo code; 5/6 are ignored).
-    // Sanitize to match the device's own conflict resolution: italic wins.
-    target = target.map((t) => (t.bold && t.italic ? { bold: false, italic: true } : t))
-    const seq = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
-    )
-    const ordered = seq.orderedIds()
-
-    // pass 1: does the current code stream already produce `target`?
+    const { sequence } = expandRootTextItems(text.items.allItems())
+    const ordered = sequence.orderedIds()
+    const chars: { id: CrdtId; before: CrdtId | null; startsParagraph: boolean }[] = []
+    const boundary = new Uint32Array(ordered.length + 1)
+    let startsParagraph = true
+    let previous: CrdtId | null = null
     let bold = false
     let italic = false
-    let k = 0
-    let mismatch = false
-    const liveCodes: CrdtId[] = []
-    for (const id of ordered) {
-        const item = seq.getItem(id)!
-        if ((item.deletedLength ?? 0) > 0) continue
+    let rawMatches = true
+    let exclusiveMatches = true
+    for (const [i, id] of ordered.entries()) {
+        boundary[i] = chars.length
+        const item = sequence.getItem(id)!
+        if (item.deletedLength > 0) continue
         const v = item.value
         if (typeof v === 'number') {
-            liveCodes.push(id)
-            if (v === 1) bold = true
-            else if (v === 2) bold = false
-            else if (v === 3) italic = true
-            else if (v === 4) italic = false
+            if (v === 1 || v === 2) bold = v === 1
+            if (v === 3 || v === 4) italic = v === 3
             continue
         }
-        if (v === '\n') continue
-        const want = target[k]
-        if (!want) return null // more live chars than target
-        if (bold !== want.bold || italic !== want.italic) mismatch = true
-        k++
+        if (v !== '\n') {
+            const want = target[chars.length]
+            if (!want) return null
+            if (want.bold !== bold || want.italic !== italic) rawMatches = false
+            if (want.bold !== (bold && !italic) || want.italic !== italic) exclusiveMatches = false
+            chars.push({ id, before: previous, startsParagraph })
+        }
+        startsParagraph = v === '\n'
+        previous = id
     }
-    if (k !== target.length) return null
-    if (!mismatch) return { deleteIds: [], inserts: [] }
+    boundary[ordered.length] = chars.length
+    if (chars.length !== target.length) return null
+    const plan: FormatPlan = { deleteIds: [], inserts: [] }
+    // Older callers expose raw toggles, sometimes with mutually exclusive
+    // marks. Preserve their existing byte-level no-op behavior on import.
+    if (!options?.stockPaint && (rawMatches || exclusiveMatches)) return plan
 
-    // pass 2: fresh minimal toggles (all existing codes get tombstoned, so
-    // they are neither state nor anchors here)
-    const inserts: FormatPlan['inserts'] = []
-    let b = false
-    let i2 = false
-    let prevId: CrdtId | null = null
-    k = 0
-    for (const id of ordered) {
-        const item = seq.getItem(id)!
-        if ((item.deletedLength ?? 0) > 0) continue
-        const v = item.value
-        if (typeof v === 'number') continue
-        if (v === '\n') {
-            prevId = id
-            continue
+    const ranges = pairedFormatRanges(sequence, ordered, text.styles)
+    for (const [mark, code] of [['bold', 1], ['italic', 3]] as const) {
+        const off = new Uint32Array(chars.length + 1)
+        const coverage = new Int32Array(chars.length + 1)
+        for (let j = 0; j < chars.length; j++) off[j + 1] = off[j]! + (target[j]![mark] ? 0 : 1)
+        for (const range of ranges) {
+            if (range.code !== code) continue
+            const from = boundary[range.start]!
+            const to = boundary[range.paintEnd]!
+            if (off[from] !== off[to]) {
+                plan.deleteIds.push(ordered[range.start]!, ordered[range.end]!)
+            } else {
+                coverage[from] = coverage[from]! + 1
+                coverage[to] = coverage[to]! - 1
+            }
         }
-        const want = target[k++]!
-        const codes: number[] = []
-        if (want.bold !== b) {
-            codes.push(want.bold ? 1 : 2)
-            b = want.bold
+        let depth = 0
+        let start: number | undefined
+        for (let j = 0; j <= chars.length; j++) {
+            depth += coverage[j]!
+            const needsMark = j < chars.length && target[j]![mark] && depth === 0
+            // Encode each new selection within one paragraph. Stock handles
+            // an implicit block following an empty paragraph differently for
+            // selections carried into it from an earlier block.
+            if (start !== undefined && (!needsMark || chars[j]?.startsParagraph)) {
+                plan.inserts.push({ afterId: chars[start]!.before, codes: [code] })
+                plan.inserts.push({ afterId: chars[j - 1]!.id, codes: [code + 1] })
+                start = undefined
+            }
+            if (needsMark) start ??= j
         }
-        if (want.italic !== i2) {
-            codes.push(want.italic ? 3 : 4)
-            i2 = want.italic
-        }
-        if (codes.length) inserts.push({ afterId: prevId, codes })
-        prevId = id
     }
-    return { deleteIds: liveCodes, inserts }
+    return plan
 }
 
 /** Set a paragraph's style (LWW under our author's fresh timestamp). The
@@ -402,6 +397,44 @@ export function rootTextUnresolvedMergeSlots(base: RmDocument, other: RmDocument
     return new Set([...baseSlots, ...otherSlots])
 }
 
+/** Order a peer's runs by origin dependencies before assigning new
+ * clocks. Serialized item order can group authors rather than origins. */
+function runsWithOriginsFirst(items: readonly TextItem[], compact: ReadonlySet<TextItem>): TextItem[] {
+    const owner = new Map<string, TextItem>()
+    for (const item of items) {
+        const span = compact.has(item) && typeof item.value === 'string'
+            ? [...item.value].length : textItemClockSpan(item)
+        for (let offset = 0; offset < span; offset++) {
+            const id = crdtId(item.itemId.part1, item.itemId.part2 + offset)
+            owner.set(crdtIdKey(id), item)
+        }
+    }
+
+    const visited = new Set<TextItem>()
+    const ordered: TextItem[] = []
+    const stack: { item: TextItem; originsVisited: boolean }[] = []
+    for (const start of items) {
+        stack.push({ item: start, originsVisited: false })
+        while (stack.length) {
+            const { item, originsVisited } = stack.pop()!
+            if (originsVisited) {
+                ordered.push(item)
+                continue
+            }
+            if (visited.has(item)) continue
+            visited.add(item)
+            stack.push({ item, originsVisited: true })
+            for (const origin of [item.rightId, item.leftId]) {
+                const dependency = owner.get(crdtIdKey(origin))
+                if (dependency && !visited.has(dependency)) {
+                    stack.push({ item: dependency, originsVisited: false })
+                }
+            }
+        }
+    }
+    return ordered
+}
+
 /**
  * CRDT-merge `other`'s root text INTO `base` (union per expanded char id,
  * DELETED WINS; styles LWW by timestamp). This is how concurrent tablet and
@@ -411,12 +444,14 @@ export function rootTextUnresolvedMergeSlots(base: RmDocument, other: RmDocument
  */
 export function mergeRootTextInto(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage): void {
     const current = base.rootTextBlock
-    if (!current?.textItems.some(item => item.valueWire) && !other.rootTextBlock?.textItems.some(item => item.valueWire)) {
+    const needsDraft = (block: RootTextBlock | null) => block &&
+        (block.textItems.some(item => item.valueWire) || compactTextRuns(block.textItems).size > 0)
+    if (!needsDraft(current) && !needsDraft(other.rootTextBlock)) {
         mergeRootText(base, other, lineage)
         return
     }
-    // Keep the original document complete if a protected value prevents the
-    // merge after author slots or native origins have already been mapped.
+    // Keep the original complete if a protected value or a compact run
+    // prevents a verified native projection after authors have been mapped.
     const draft = base.forkForInkEdits()
     if (current) draft.blocks[base.blocks.indexOf(current)] = {
         ...current, textItems: [...current.textItems],
@@ -547,7 +582,7 @@ function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMe
                 },
             } : {}),
         } as RootTextBlock)
-        reindex(base.rootTextBlock!, legacy ? legacyTextCharacters : charsIn)
+        reindex(base.rootTextBlock!)
         if (!legacy) mergeExistingTextAnchors(base, other, remap, reserved)
         if (lineage) lineage.result = lineage.relay
         return
@@ -583,61 +618,120 @@ function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMe
             bb.text.styles.set(key, { ...style, timestamp: remap(style.timestamp) })
         }
     }
-    reindex(bb, legacy ? legacyTextCharacters : charsIn)
+    reindex(bb)
 }
 
-function legacyTextCharacters(item: TextItem): TextCharacter[] {
-    return [...expandItem(item as TextCharacter)]
-}
-
-/** The original relay run union, retaining its wire ordering and retry behavior. */
+/** Preserve the unnegotiated relay's content-based retry behavior while
+ * remapping native and older compact wire clocks onto complete scalars. */
 function mergeLegacyTextRuns(
     base: RmDocument, destination: RootTextBlock, source: RootTextBlock,
     remapItem: (item: TextItem) => TextItem, remap: (id: CrdtId) => CrdtId,
 ): (id: CrdtId) => CrdtId {
-    const baseState = new Map<string, boolean>()
+    // RUN-PRESERVING union (device-verified requirement): xochitl integrates
+    // run items with refs into other runs' implicit ids, but a fully
+    // per-char item soup makes every character a competing sibling and the
+    // device dumps late inserts at the END. So: keep base's runs untouched,
+    // append `other`'s runs whose chars base has never seen, split down to
+    // chars only for partially-known runs, and route deletions through
+    // deleteText (which splits runs the same way the device does).
+    const baseState = new Map<string, { id: CrdtId; deleted: boolean }>()
+    const baseCompact = compactTextRuns(destination.textItems)
+    const otherCompact = compactTextRuns(source.textItems)
     for (const item of destination.textItems) {
-        for (const char of legacyTextCharacters(item)) {
-            baseState.set(crdtIdKey(char.itemId), char.deletedLength > 0)
+        const compact = baseCompact.has(item)
+        for (const c of expandItem(item as CrdtSequenceItem<string | number>, compact)) {
+            const state = { id: c.itemId, deleted: c.deletedLength > 0 }
+            const span = compact ? 1 : textItemClockSpan(c)
+            for (let offset = 0; offset < span; offset++) {
+                baseState.set(crdtIdKey(crdtId(c.itemId.part1, c.itemId.part2 + offset)), state)
+            }
         }
     }
+    // RE-CLOCK (device-verified): xochitl integrates an item at its refs
+    // only when its clock dominates the file's global max — concurrent
+    // forks mint overlapping clocks, and the loser's text lands appended at
+    // the END of the page. New items whose clock is not past the merged
+    // max are re-minted at fresh clocks; every intra-batch reference and
+    // style key follows through clockMap. Content-dedup keeps a
+    // republished identical edit from duplicating despite fresh ids.
     let clockMax = base.maxClock()
     const clockMap = new Map<string, CrdtId>()
-    const followClock = (id: CrdtId) => clockMap.get(crdtIdKey(id)) ?? id
-    const shapeOf = (item: TextItem) =>
+    const leftClockMap = new Map<string, CrdtId>()
+    const followClock = (id: CrdtId): CrdtId => clockMap.get(crdtIdKey(id)) ?? id
+    type Origins = Pick<TextItem, 'leftId' | 'rightId'>
+    const followOrigins = (origins: Origins): Origins => ({
+        leftId: leftClockMap.get(crdtIdKey(origins.leftId)) ?? followClock(origins.leftId),
+        rightId: followClock(origins.rightId),
+    })
+    const shapeOf = (item: TextItem): string =>
         `${item.itemId.part1}|${crdtIdKey(item.leftId)}|${crdtIdKey(item.rightId)}|${item.deletedLength}|${JSON.stringify(item.value ?? null)}`
-    const existingShapes = new Set(destination.textItems.map(shapeOf))
-    const toDelete: CrdtId[] = []
-    for (const rawItem of source.textItems) {
-        let item = remapItem(rawItem)
-        item = { ...item, leftId: followClock(item.leftId), rightId: followClock(item.rightId) }
-        const chars = legacyTextCharacters(item)
-        if (chars.every(char => !baseState.has(crdtIdKey(char.itemId)))) {
+    const existingShapes = new Map(destination.textItems.map(item => [shapeOf(item), item]))
+    const mapClocks = (
+        chars: CrdtSequenceItem<string | number>[],
+        fresh: CrdtId,
+        compactSource: boolean,
+        compactTarget: boolean,
+    ) => {
+        let clock = fresh.part2
+        for (const char of chars) {
+            const span = textItemClockSpan(char)
+            const lead = crdtId(fresh.part1, clock)
+            clock += compactTarget ? 1 : span
+            const key = crdtIdKey(char.itemId)
+            clockMap.set(key, lead)
+            if (span === 2) {
+                const tail = crdtId(fresh.part1, clock - 1)
+                if (compactSource) leftClockMap.set(key, tail)
+                else clockMap.set(crdtIdKey(crdtId(char.itemId.part1, char.itemId.part2 + 1)), tail)
+            }
+        }
+    }
+    const toDelete = new Map<string, CrdtId>()
+    const staged: { item: TextItem; origins: Origins }[] = []
+    for (const rawItem of runsWithOriginsFirst(source.textItems, otherCompact)) {
+        const original = remapItem(rawItem)
+        let item = { ...original, ...followOrigins(original) }
+        const legacy = otherCompact.has(rawItem)
+        const chars = [...expandItem(item as CrdtSequenceItem<string | number>, legacy)]
+        const unseen = chars.filter((c) => !baseState.has(crdtIdKey(c.itemId)))
+        if (unseen.length === chars.length) {
             const shape = shapeOf(item)
-            if (existingShapes.has(shape)) continue
-            const span = item.deletedLength > 0 ? item.deletedLength
-                : typeof item.value === 'string' ? Math.max(1, [...item.value].length) : 1
-            if (item.itemId.part2 <= clockMax) {
-                const fresh = crdtId(item.itemId.part1, clockMax + 1)
-                for (let j = 0; j < span; j++) {
-                    clockMap.set(crdtIdKey(crdtId(item.itemId.part1, item.itemId.part2 + j)), crdtId(fresh.part1, fresh.part2 + j))
-                }
+            const existing = existingShapes.get(shape)
+            if (existing) {
+                // Descendant edits still refer to the source clocks even
+                // when the same run has already been published.
+                mapClocks(chars, existing.itemId, legacy, baseCompact.has(existing))
+                continue
+            }
+            const span = textItemClockSpan(item)
+            if (legacy || item.itemId.part2 <= clockMax) {
+                const fresh = crdtId(item.itemId.part1, Math.max(item.itemId.part2, clockMax + 1))
+                mapClocks(chars, fresh, legacy, false)
                 item = { ...item, itemId: fresh }
             }
             clockMax = Math.max(clockMax, item.itemId.part2 + span - 1)
             destination.textItems.push(item)
-            existingShapes.add(shape)
+            staged.push({ item, origins: original })
+            existingShapes.set(shape, item)
             continue
         }
-        for (const char of chars) {
-            const known = baseState.get(crdtIdKey(char.itemId))
-            if (known === undefined) destination.textItems.push(char as TextItem)
-            else if (char.deletedLength > 0 && !known) toDelete.push(char.itemId)
+        for (const c of chars) {
+            const key = crdtIdKey(c.itemId)
+            const known = baseState.get(key)
+            if (known === undefined) {
+                destination.textItems.push(c as TextItem) // rare: partially-known run
+            } else if (c.deletedLength > 0 && !known.deleted) {
+                // Both units of a native astral tombstone delete the same
+                // visible scalar. Keep that single edit through run splitting.
+                toDelete.set(crdtIdKey(known.id), known.id)
+            }
         }
     }
-    if (toDelete.length) {
-        reindex(destination, legacyTextCharacters)
-        deleteTextFromBlock(destination, toDelete, undefined, legacyTextCharacters)
+    // Two sibling runs can name one another as origins. Resolve the new
+    // copies again once every destination clock is assigned.
+    for (const { item, origins } of staged) Object.assign(item, followOrigins(origins))
+    if (toDelete.size > 0) {
+        deleteTextFromBlock(destination, [...toDelete.values()])
     }
     return id => followClock(remap(id))
 }
@@ -722,7 +816,7 @@ export function rootTextStateKey(doc: RmDocument, lineage?: RootTextLineage): st
     if (!block) return ''
     const authors = doc.authorTable()
     const identify = (id: CrdtId) => textIdentity(id, authors, lineage)
-    const sequence = new CrdtSequence(block.textItems.flatMap(charsIn))
+    const sequence = new CrdtSequence(wireTextCharacters(block.textItems))
     const origins = new Map(sequence.allItems().map(c => [identify(c.itemId), {
         left: lineage?.[textWireKey(c.itemId, authors)]?.left ?? identify(c.leftId),
         right: lineage?.[textWireKey(c.itemId, authors)]?.right ?? identify(c.rightId),
@@ -757,8 +851,33 @@ export function rootTextStateKey(doc: RmDocument, lineage?: RootTextLineage): st
     ])
 }
 
-function charsIn(item: TextItem): TextCharacter[] {
-    return item.deletedLength === 0 && item.value === null ? [] : [...expandItem(item as TextCharacter)]
+/** Merge compares native wire slots. Keep surrogate halves internal to
+ * that comparison: reader/edit operations still work on whole scalars. */
+function charsIn(item: TextItem, compact = false): TextCharacter[] {
+    if (compact || item.deletedLength > 0 || typeof item.value !== 'string') {
+        return [...expandItem(item as TextCharacter, compact)]
+    }
+    const chars: TextCharacter[] = []
+    let leftId = item.leftId
+    for (let offset = 0; offset < item.value.length; offset++) {
+        const itemId = crdtId(item.itemId.part1, item.itemId.part2 + offset)
+        const rightId = offset + 1 === item.value.length ? item.rightId : crdtId(itemId.part1, itemId.part2 + 1)
+        chars.push({ itemId, leftId, rightId, deletedLength: 0, value: item.value[offset]! })
+        leftId = itemId
+    }
+    return chars
+}
+
+function wireTextCharacters(items: readonly TextItem[], compact = compactTextRuns(items)): TextCharacter[] {
+    return items.flatMap(item => charsIn(item, compact.has(item)))
+}
+
+function textRunValue(chars: readonly TextCharacter[]): string {
+    const value = chars.map(c => c.value).join('')
+    if (/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(value)) {
+        throw new RootTextIdentityConflict('Cannot split a native Unicode scalar across text runs')
+    }
+    return value
 }
 
 function sameWireText(
@@ -807,8 +926,10 @@ function mergeTextRuns(
             throw new RootTextIdentityConflict('Cannot merge an unrecognized empty root text item')
         }
     }
-    const baseCharacters = base.textItems.flatMap(charsIn)
-    const incomingCharacters = incoming.textItems.flatMap(charsIn)
+    const baseCompact = compactTextRuns(base.textItems)
+    const incomingCompact = compactTextRuns(incoming.textItems)
+    const baseCharacters = wireTextCharacters(base.textItems, baseCompact)
+    const incomingCharacters = wireTextCharacters(incoming.textItems, incomingCompact)
     const publisher = lineage?.publisher
     if (!lineage?.ancestor && lineage?.relay
         && baseCharacters.some(c => lineage.relay?.[textWireKey(c.itemId, baseAuthors)])) {
@@ -851,7 +972,7 @@ function mergeTextRuns(
         for (const item of ancestorDoc.rootTextBlock.textItems) {
             if (item.valueWire) ancestorRuns.set(textIdentity(item.itemId, authors, publisher), item)
         }
-        for (const c of ancestorDoc.rootTextBlock.textItems.flatMap(charsIn)) {
+        for (const c of wireTextCharacters(ancestorDoc.rootTextBlock.textItems)) {
             ancestor.set(textIdentity(c.itemId, authors, publisher), c)
         }
         const relay = new Set(incomingCharacters.map(c => incomingIdentity(c.itemId)))
@@ -868,7 +989,7 @@ function mergeTextRuns(
     const sourceRuns = [...incoming.textItems].sort((a, b) => a.itemId.part2 - b.itemId.part2)
     const originalRuns = new Map(base.textItems.map(item => [baseIdentity(item.itemId), item]))
     for (const item of sourceRuns) {
-        const chars = charsIn(item)
+        const chars = charsIn(item, incomingCompact.has(item))
         if (item.valueWire && chars.length) {
             const shared = chars.filter(c => logical.has(incomingIdentity(c.itemId))).length
             const key = incomingIdentity(item.itemId)
@@ -957,13 +1078,20 @@ function mergeTextRuns(
             rightId: crdtIdEquals(last.rightId, item.rightId) ? follow(item.rightId) : ZERO,
             deletedLength: item.deletedLength > 0 ? chars.length : 0,
             value: item.deletedLength > 0 ? null : typeof item.value === 'string'
-                ? chars.map(c => c.value).join('') : item.value,
+                ? textRunValue(chars) : item.value,
         })
     }
 
     const authors = doc.authorTable()
     const currentIdentity = (id: CrdtId) => identities.get(crdtIdKey(id)) ?? textIdentity(id, authors)
-    const merged = base.textItems.flatMap(charsIn)
+    const merged = wireTextCharacters(base.textItems)
+    const checkCompactProjection = (characters: TextCharacter[]) => {
+        if ((baseCompact.size || incomingCompact.size) &&
+            (characters.length !== logical.size || characters.some(c => !logicalOrigins.has(currentIdentity(c.itemId))))) {
+            throw new RootTextIdentityConflict('Cannot preserve the wire identities of a compact Unicode text run')
+        }
+    }
+    checkCompactProjection(merged)
     if (additions.length > 0) {
         const logicalGraph = merged.map(c => {
             const original = logicalOrigins.get(currentIdentity(c.itemId))!
@@ -995,6 +1123,7 @@ function mergeTextRuns(
                 }
             }
             projectTextOrder(base, order)
+            if (baseCompact.size || incomingCompact.size) checkCompactProjection(wireTextCharacters(base.textItems))
         }
     }
     if (toDelete.length) {
@@ -1002,7 +1131,7 @@ function mergeTextRuns(
     }
     if (lineage) {
         const result: Record<string, TextProjection> = {}
-        for (const c of base.textItems.flatMap(charsIn)) {
+        for (const c of wireTextCharacters(base.textItems)) {
             const identity = currentIdentity(c.itemId)
             const clock = Number(identity.split(':')[1])
             const original = logicalOrigins.get(identity)!
@@ -1023,8 +1152,9 @@ function projectTextOrder(block: RootTextBlock, order: CrdtId[]): void {
     const rank = new Map(order.map((id, i) => [crdtIdKey(id), i]))
     const at = (id: CrdtId) => rank.get(crdtIdKey(id))
     const starts = new Map<number, { item: TextItem; last: CrdtId; end: number }>()
+    const compact = compactTextRuns(block.textItems)
     block.textItems = block.textItems.flatMap(item => {
-        const chars = charsIn(item)
+        const chars = charsIn(item, compact.has(item))
         if (chars.length === 0) return [item]
         const right = at(item.rightId)
         if (right !== undefined && right <= at(chars[chars.length - 1]!.itemId)!) {
@@ -1045,7 +1175,7 @@ function projectTextOrder(block: RootTextBlock, order: CrdtId[]): void {
                 leftId: first.leftId,
                 rightId: hi === chars.length ? item.rightId : ZERO,
                 deletedLength: item.deletedLength > 0 ? hi - lo : 0,
-                value: typeof item.value === 'string' ? chars.slice(lo, hi).map(c => c.value).join('') : item.value,
+                value: typeof item.value === 'string' ? textRunValue(chars.slice(lo, hi)) : item.value,
             }
             runs.push(segment)
             starts.set(start, { item: segment, last: chars[hi - 1]!.itemId, end: start + hi - lo })

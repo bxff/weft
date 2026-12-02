@@ -225,6 +225,12 @@ test('only verified startup and visited notebook resources enter the public shel
     const manifest = await request.get('/_app/offline-notebook.json')
     expect(manifest.ok()).toBe(true)
     const startup = new Set<string>((await manifest.json()).assets)
+    expect(startup.has('/fonts/weft-shaping/WeftShaping.ttc')).toBe(true)
+    expect(startup.has('/fonts/rm/NotoEmoji.woff2')).toBe(true)
+    expect([...startup].some(path => path.startsWith('/fonts/weft-text/'))).toBe(true)
+    expect([...startup].some(path => path.startsWith('/fonts/weft-fallback/'))).toBe(true)
+    expect([...startup].some(path => path.startsWith('/fonts/weft-missing/'))).toBe(true)
+    expect([...startup].some(path => path.endsWith('.wasm'))).toBe(true)
     const seenAssets = new Set<string>()
     const workerMisses = new Set<string>()
     context.on('request', resource => {

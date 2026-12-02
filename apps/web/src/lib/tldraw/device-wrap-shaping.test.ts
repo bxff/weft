@@ -1,0 +1,35 @@
+import { beforeAll, expect, test } from 'bun:test'
+import { createTerminalReserve } from './device-wrap-reserve'
+import { fallbackGlyphReserve } from './native-glyph-bearings'
+import { metricsFor } from './text-metrics'
+import { loadWrapShaping, wrapItemGlyphs } from './device-wrap-shaping'
+
+beforeAll(async () => {
+    const collection = new URL('../../../static/fonts/weft-shaping/WeftShaping.ttc', import.meta.url)
+    await loadWrapShaping(await Bun.file(collection).arrayBuffer())
+})
+
+test('maps marks to the first logical glyph after RTL shaping', () => {
+    // Independent hb-shape output for Noto Sans Arabic 2.012, with the
+    // visual-order result reversed before taking each cluster's first glyph.
+    const text = 'ABC مُحَمَّد XYZ'
+    expect(Array.from(wrapItemGlyphs(text, 4, 12, 'Arabic', 700, 'Arab', true)!))
+        .toEqual([79, 79, 26, 26, 78, 78, 78, 29])
+})
+
+test('uses the first shaped Indic glyph even when it is reordered', () => {
+    const text = '🦊 क्ति।'
+    expect(Array.from(wrapItemGlyphs(text, 3, text.length, 'Fallback', 700, 'Deva', false)!))
+        .toEqual([4033, 4033, 4033, 4033, 3900])
+})
+
+test('an emoji modifier after a text letter uses the terminal font item for wrapping', () => {
+    const metrics = metricsFor(0)
+    for (const [index, modifier] of Array.from('🏻🏼🏽🏾🏿').entries()) {
+        const source = 'NNN Q' + modifier
+        const reserve = createTerminalReserve([{ text: source, italic: true }], metrics)
+        // Exact public Noto Emoji 2.001 cmap IDs for the five separate
+        // modifier glyphs. The Emoji face has no glyph for the preceding Q.
+        expect(reserve(0, source.length)).toBe(fallbackGlyphReserve('Emoji', 32, false, true, 492 + index))
+    }
+})

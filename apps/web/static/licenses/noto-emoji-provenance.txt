@@ -1,0 +1,6 @@
+Noto Emoji Regular 2.001, Google Fonts public release v39. SIL Open Font License 1.1. See notoemoji.txt.
+Source https://fonts.gstatic.com/s/notoemoji/v39/bMrnmSyK7YY-MEu6aWjPDs-ar6uWaGWuob-r0jwvS-FGJCMY.ttf
+Source SHA-256 65fc21f6ad86acbe43c29f89ffc0dd77621709a517a50edd1370aa80230cc8fb
+NotoEmoji.woff2 SHA-256 3ae5bda9b95e752ad42730356984e701411790d213a21837393da1ba9316ba00
+
+scripts/generate-japanese-emoji-faces.py converts the open source face to WOFF2 and adds format 14 mappings to the existing glyphs for explicit text and emoji presentation. Its outline and advance tables are preserved.

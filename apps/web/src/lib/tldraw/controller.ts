@@ -1,3 +1,4 @@
+import { loadWrapShaping, wrapShapingReady } from './device-wrap-shaping'
 /**
  * Binds a tldraw Editor to an OfflineSession. View->engine: store changes
  * project to ink and apply as LocalOps. Engine->view: ViewPatches mutate the
@@ -5,6 +6,7 @@
  */
 
 import { getAuthToken, guardedBearer, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope, type GuardedPageScope } from '../auth'
+import { deviceListMarkers } from './device-list-markers'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
 import { apiBase, connection, isManagedHosted } from '../settings'
 import {
@@ -86,7 +88,8 @@ import {
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { textFromNode, eraseRichTextGlyphs, canonicalRichText } from './richtext-plain'
 import {
-    NATIVE_FONT_PRELOADS,
+    TEXT_FONT_PRELOADS,
+    SCRIPT_FONT_PRELOADS,
     canvasMeasure,
     layoutText,
     metricsFor,
@@ -164,6 +167,7 @@ export interface ControllerOptions {
         { state: 'local-save-failed' | 'text-save-failed'; detail: string }) => void
     onPageAvailable?: () => void
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
+    onTextLayoutError?: (message: string | null) => void
 }
 
 export interface PageGeometry {
@@ -352,6 +356,8 @@ export class StudioController {
     private disposed = false
     private flushing: Promise<void> | null = null
     private sceneRebuildPending = false
+    private pendingWrapReconcile = false
+    private loadingWrapReconcile = false
     private saveFailure: symbol | null = null
     private pendingCommands = new Set<Promise<void>>()
     private renderAfterRetry = new Set<() => void>()
@@ -631,12 +637,25 @@ export class StudioController {
             session.dispose()
             return false
         }
+        const shaping = this.wrapShapingForPage()
+        if (shaping) {
+            await shaping
+            if (this.disposed) return false
+            if (!this.replicaScopeCurrent()) {
+                session.dispose()
+                return false
+            }
+        }
         this.registerImageDrop()
+        if (typeof document !== 'undefined') document.fonts?.addEventListener('loadingdone', this.onScriptFontLoaded)
         this.renderInitial()
         lap('render')
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
+        if (typeof document !== 'undefined' && document.fonts) {
+            void loadWrapShaping().then(() => this.invalidateTextFontLayout()).catch(() => {})
+        }
         this.anchorHistoryUnsub = this.editor.sideEffects.registerBeforeChangeHandler(
             'shape', (previous, next, source) => {
                 if (source !== 'user' || !isReplayingHistory(this.editor) || !previous.meta.rmBrush) return next
@@ -831,6 +850,7 @@ export class StudioController {
     dispose(): void {
         if (this.disposed) return
         this.disposed = true
+        if (typeof document !== 'undefined') document.fonts?.removeEventListener('loadingdone', this.onScriptFontLoaded)
         this.renderAfterRetry.clear()
         // editor is shared and persistent: drop the store listener so a
         // switched-away controller stops reacting to the next page's edits
@@ -1024,7 +1044,7 @@ export class StudioController {
                 const text = this.session.document.tree().rootText
                 let bottom = -Infinity
                 if (text) {
-                    const paragraphs = linearizeRootText(text)
+                    const paragraphs = linearizeRootText(text, { stockPaint: true })
                     const layout = layoutText(paragraphs, text.width, canvasMeasure())
                     bottom = text.posY + layout.bottomInk
                 }
@@ -1116,11 +1136,38 @@ export class StudioController {
     private async settleDeviceFonts(): Promise<void> {
         if (typeof document === 'undefined' || !document.fonts) return
         // the px size is irrelevant to WHICH face loads; use a nominal one
-        const specs = NATIVE_FONT_PRELOADS
-        if (specs.every((s) => document.fonts.check(s))) return // already correct
-        const loaded = await Promise.allSettled(specs.map((s) => document.fonts.load(s)))
+        const specs = [...TEXT_FONT_PRELOADS.map(font => ({ font, text: undefined })), ...SCRIPT_FONT_PRELOADS]
+        if (specs.every(({ font, text }) => document.fonts.check(font, text))) return
+        const loaded = await Promise.allSettled(specs.map(({ font, text }) => document.fonts.load(font, text)))
         if (loaded.every((r) => r.status === 'rejected')) return
-        // A missing optional face must not suppress reflow for the ones that did load.
+        this.invalidateTextFontLayout()
+    }
+
+    // This large face loads on demand. Its first use can come from a late
+    // checkpoint or an edit after the initial font-loading pass.
+    private onScriptFontLoaded = (event: FontFaceSetLoadEvent): void => {
+        if (event.fontfaces.some(face => /^(RM Noto (Japanese|Emoji)|Weft (Garamond|Fallback|Indic|Inherited|Devanagari|Arabic|Hebrew|Korean|Chinese|LaoLooped|ThaiLooped|Mono) )/.test(face.family.replace(/['"]/g, '')))) {
+            this.invalidateTextFontLayout()
+        }
+    }
+
+    // A new text snapshot may arrive after opening an empty replica. Source
+    // edits and anchors must never be projected from its provisional layout.
+    private wrapShapingForPage(inserted = ''): Promise<void> | undefined {
+        if (typeof document === 'undefined' || !document.fonts || wrapShapingReady()) return
+        const root = this.session?.document.tree().rootText
+        if (!/[^\x00-\x7f]/.test(inserted) && (!root || !linearizeRootText(root).some(p =>
+            p.spans.some(span => /[^\x00-\x7f]/.test(span.text))))) return
+        return loadWrapShaping().then(() => {
+            if (!this.disposed && this.replicaScopeCurrent()) this.opts.onTextLayoutError?.(null)
+        }).catch(cause => {
+            const error = new Error('Native text layout data is unavailable. Reload this page to retry.', { cause })
+            if (!this.disposed && this.replicaScopeCurrent()) this.opts.onTextLayoutError?.(error.message)
+            throw error
+        })
+    }
+
+    private invalidateTextFontLayout(): void {
         if (this.disposed || !this.session || !this.replicaScopeCurrent()) return
         if (!this.session.document.tree().rootText) return // nothing to re-lay out
         this.layoutGen++
@@ -2060,6 +2107,13 @@ export class StudioController {
             await this.ensureFont()
             if (this.disposed) return
         }
+        if (this.pendingInkTransforms.size || this.pendingImageMoves.size) {
+            const shaping = this.wrapShapingForPage()
+            if (shaping) {
+                await shaping
+                if (this.disposed || !this.replicaScopeCurrent()) return
+            }
+        }
         const ops: LocalOp[] = []
 
         for (const [shapeId, version] of this.pendingDeletes) {
@@ -2244,12 +2298,17 @@ export class StudioController {
         return this.trackCommand(this.applyRootText(edit))
     }
 
-    private async prepareRootTextEdit(): Promise<void> {
+    private async prepareRootTextEdit(inserted: string): Promise<void> {
         // Project edits against their original anchor offsets before
         // applying the text change that will reflow the scene.
         if (this.debounce) clearTimeout(this.debounce)
+        const shaping = this.wrapShapingForPage(inserted)
+        if (shaping) {
+            await shaping
+            if (this.disposed || !this.replicaScopeCurrent()) return
+        }
         await this.ensureFont()
-        if (this.disposed) return
+        if (this.disposed || !this.replicaScopeCurrent()) return
         this.editor.store._flushHistory()
         await this.flush()
     }
@@ -2262,8 +2321,8 @@ export class StudioController {
         if (this.disposed) return
         const op = this.session.captureRootTextEdit({ type: 'edit-root-text', ...edit }, basis)
         try {
-            await this.prepareRootTextEdit()
-            if (this.disposed) return
+            await this.prepareRootTextEdit(edit.inserts?.map(insert => insert.text ?? '').join('') ?? '')
+            if (this.disposed || !this.replicaScopeCurrent()) return
             await this.applyLocal([op], () => {
                 this.requestSceneRebuild()
                 this.onMetaChanged?.()
@@ -2306,7 +2365,7 @@ export class StudioController {
             if (existing) this.remote(() => this.editor.deleteShapes([id]))
             return
         }
-        const paragraphs = linearizeRootText(text)
+        const paragraphs = linearizeRootText(text, { stockPaint: true })
         const richText = paragraphsToRichText(paragraphs)
         if (import.meta.env.PUBLIC_GUARDED_SAVES === '1') {
             this.renderedDeviceText = {
@@ -2321,6 +2380,7 @@ export class StudioController {
         // per-LINE hit boxes (shape-space px): the shape is clickable on its
         // text and nowhere else — empty typed lines must not eat ink clicks
         const lines: { x: number; y: number; w: number; h: number }[] = []
+        const markers = deviceListMarkers(paragraphs)
         paragraphs.forEach((p, pi) => {
             const para = layout.paras[pi]!
             const m = metricsFor(p.style, p.sizeCode, p.indentLevel)
@@ -2328,21 +2388,19 @@ export class StudioController {
             para.lineStarts.forEach((start, li) => {
                 const end =
                     li + 1 < para.lineStarts.length ? para.lineStarts[li + 1]! : full.length
-                const lineText = full.slice(start, end).trimEnd()
-                if (!lineText) return
+                const lineText = full.slice(start, end).replace(/[\u00ad\u200b]/g, '').trimEnd()
+                if (!lineText && !para.lineHyphens[li]) return
                 // plain paragraphs render inset by the device text pad
-                const markerX = m.checkbox?.xInk ?? m.marker?.xInk
-                const leftInk =
-                    markerX !== undefined
-                        ? Math.min(markerX, m.indentInk)
-                        : m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
-                const textStartInk = m.indentInk || DEVICE_TEXT_LEFT_MARGIN_INK
+                const markerX = li === 0 ? m.checkbox?.xInk ?? markers[pi]?.x : undefined
+                const textStartInk = para.lineLeftInk[li]!
+                const leftInk = markerX === undefined ? textStartInk : Math.min(markerX, textStartInk)
                 const wInk = textStartInk - leftInk + para.lineWidthsInk[li]!
+                const box = para.lineBoxes[li]!
                 lines.push({
-                    x: Math.round(leftInk * RM_SCALE * 100) / 100,
-                    y: Math.round((para.topInk + li * para.lineStrideInk) * RM_SCALE * 100) / 100,
-                    w: Math.round(wInk * RM_SCALE * 100) / 100,
-                    h: Math.round(para.lineStrideInk * RM_SCALE * 100) / 100,
+                    x: leftInk * RM_SCALE,
+                    y: box.top * RM_SCALE,
+                    w: wInk * RM_SCALE,
+                    h: (box.bottom - box.top) * RM_SCALE,
                 })
             })
         })
@@ -2361,11 +2419,28 @@ export class StudioController {
                 richText,
                 lines,
             },
-            meta: { weft: true, layoutGen: this.layoutGen },
+            meta: { weft: true, layoutGen: this.layoutGen, nativeTextWidth: text.width },
         }
         this.remote(() => {
-            if (existing) this.editor.updateShape(record as never)
-            else this.editor.createShape(record as never)
+            if (existing) {
+                this.editor.updateShape(record as never)
+                return
+            }
+            // Native root text paints below scene-tree ink, even when the pen
+            // stroke predates the first character. Keep browser siblings in order.
+            const parentId = this.editor.getCurrentPageId()
+            const nativeIds = new Set(this.inkShapes.values())
+            let previous: IndexKey | undefined
+            let index: IndexKey | undefined
+            for (const child of this.editor.getSortedChildIdsForParent(parentId)) {
+                const next = this.editor.getShape(child)!.index
+                if (nativeIds.has(child)) {
+                    index = getIndicesBetween(previous === next ? undefined : previous, next, 1)[0]
+                    break
+                }
+                previous = next
+            }
+            this.editor.createShape({ ...record, parentId, ...(index && { index }) } as never)
         })
         // Pending ops can mutate the working block in place. Retain its bytes,
         // not a reference that would change under an open editor.
@@ -2487,8 +2562,8 @@ export class StudioController {
             if (draft.guardedBasis) {
                 await this.commitGuardedDeviceText(lines, draft.guardedBasis)
             } else {
-                await this.prepareRootTextEdit()
-                if (this.disposed) return
+                await this.prepareRootTextEdit(lines.map(line => line.text).join('\n'))
+                if (this.disposed || !this.replicaScopeCurrent()) return
                 const conflict = await this.session.applyStableLocalBatch((stage) => {
                     if (this.disposed) return false
                     const current = this.session.document.rootTextBlock
@@ -2673,12 +2748,8 @@ export class StudioController {
         }, basis.anchorBasis)
         if (!plan.length) return
         try {
-            if (this.debounce) clearTimeout(this.debounce)
-            await this.ensureFont()
-            if (this.disposed) return
-            this.editor.store._flushHistory()
-            await this.flush()
-            if (this.disposed) return
+            await this.prepareRootTextEdit(lines.map(line => line.text).join('\n'))
+            if (this.disposed || !this.replicaScopeCurrent()) return
             await this.applyLocal(plan, () => {
                 this.requestSceneRebuild()
                 this.onMetaChanged?.()
@@ -2791,7 +2862,7 @@ export class StudioController {
                 }
             }
         }
-        const plan = planFormatEdits(text, target)
+        const plan = planFormatEdits(text, target, { stockPaint: true })
         if (!plan) {
             if (strict) throw new Error('Could not plan native marks against the pinned edit')
             console.error('weft: mark reconcile skipped (text diff not settled)')
@@ -3870,6 +3941,24 @@ export class StudioController {
         // resolve after dispose(); the editor is shared and persistent, so a
         // dead session must never paint its page onto whatever page is shown now.
         if (this.disposed || !this.replicaScopeCurrent()) return
+        if (this.loadingWrapReconcile) return
+        if (this.pendingWrapReconcile || patches.some(patch => patch.type === 'document-replaced')) {
+            const shaping = this.wrapShapingForPage()
+            if (shaping) {
+                this.pendingWrapReconcile = this.loadingWrapReconcile = true
+                void shaping.then(() => {
+                    this.pendingWrapReconcile = this.loadingWrapReconcile = false
+                    // Reflect the latest state, including patches received
+                    // while loading. No deferred incremental patch is replayed.
+                    this.onPatches([{ type: 'document-replaced' }])
+                }, () => { this.loadingWrapReconcile = false })
+                return
+            }
+            if (this.pendingWrapReconcile) {
+                this.pendingWrapReconcile = false
+                patches = [{ type: 'document-replaced' }]
+            }
+        }
         // A peer update can land before the SDK delivers this frame's user
         // changes. Record those edits before resolving their display gaps.
         if (this.opts.replica?.guardedSaves || this.browserOrderTies.size) this.editor.store._flushHistory()

@@ -1,0 +1,7 @@
+Noto Sans JP, Google Fonts public release v56. SIL Open Font License 1.1. See notosansjp.txt.
+Source https://fonts.gstatic.com/s/notosansjp/v56/-F62fjtqLzI2JPCgQBnw7HFoxgIO2lZ9hg.ttf
+Source SHA-256 04b2ac921347b12c63bc35adda5722dd2b1860d900f668dc5050a44202464fa5
+NotoSansJP.woff2 SHA-256 59669c2f1a2acc7f6789c0449ab78455a9ea0c48ec5a074049ed3ff3edacae91
+NotoSansJP-Symbols.woff2 SHA-256 a814170e66b1c942824f89811bf85354d89f7a920a63aefbe56d06843bf5cc2c
+
+scripts/generate-japanese-emoji-faces.py retains the Japanese script repertoire, variable weight axis and layout features. The symbol face contains the 88 overlapping Japanese and full-width emoji characters. Explicit FE0E mappings select their Japanese drawings for text presentation.

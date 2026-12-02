@@ -1,0 +1,19 @@
+Weft Text uses SIL Open Font License drawings from Noto Sans and Noto Serif Display. Some letters and symbols use drawing alternates from Andada Pro, Bitter, Fraunces, IBM Plex Serif, Old Standard TT, Playfair, Roboto Serif and Zilla Slab. The pinned drawing sources are in google/fonts at revision 5026800714d07231937d92eb4cceabf06e05d74e. Each sized face records its source paths, SHA-256 digests and OpenType design axes in /fonts/weft-text/faces.json.
+
+The following files under /licenses contain the upstream copyright notices and the complete SIL Open Font License terms for the drawing inputs.
+
+- noto.txt
+- weft-text-noto-sans.txt
+- weft-text-noto-serif-display.txt
+- weft-text-andada-pro.txt
+- weft-text-bitter.txt
+- weft-text-fraunces.txt
+- weft-text-ibm-plex-serif.txt
+- weft-text-old-standard-tt.txt
+- weft-text-playfair.txt
+- weft-text-roboto-serif.txt
+- weft-text-zilla-slab.txt
+
+Horizontal advances, pair adjustments and substitution widths come from private measurements of the corresponding native face. The offline application serves the resulting numeric spacing and Weft Text drawing assets. Regenerating these derivatives requires the open inputs and build-time access to a matching numeric reference.
+
+The generator compiles spacing and substitutions with the open design's mark positioning. Selected alternates use the listed open face's contours at their intended weight, width and optical size. These drawings are centered once within the measured advance. Ligatures use open ligature drawings or composites, and substitutions retain those drawings and widths when a constituent has an alternate. The bundled Noto fraction features keep their original numerator and denominator drawings and receive the measured advances for those roles. Private-use logo slots use the open missing-character drawing with the corresponding native advance.

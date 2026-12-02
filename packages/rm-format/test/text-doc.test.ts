@@ -62,6 +62,72 @@ describe('linearizeRootText', () => {
         expect(paras[0]!.style).toBe(ParagraphStyle.PLAIN) // default
     })
 
+    test('stock paint distinguishes text authored between format codes from a later selection', () => {
+        // The visible sequence, text IDs and both kinds of links are the same
+        // in each pair. Only the on/off clocks change.
+        for (const onCode of [1, 3]) {
+            for (const later of [false, true]) {
+                const on = later ? 51 : 4
+                const off = later ? 52 : 8
+                const text = textOf([
+                    { id: [1, 1], left: [0, 0], right: [0, 0], value: 'AA ' },
+                    { id: [1, on], left: [1, 3], right: [1, 5], value: onCode },
+                    { id: [1, 5], left: [1, on], right: [0, 0], value: 'BBB' },
+                    { id: [1, off], left: [1, 7], right: [1, 9], value: onCode + 1 },
+                    { id: [1, 9], left: [1, off], right: [0, 0], value: ' CC' },
+                ])
+                const raw = linearizeRootText(text)[0]!.spans[1]!
+                const painted = linearizeRootText(text, { stockPaint: true })[0]!.spans[1]!
+                expect(raw).toEqual({ text: 'BBB', bold: onCode === 1, italic: onCode === 3 })
+                if (later) expect(painted).toEqual(raw)
+                else expect(linearizeRootText(text, { stockPaint: true })[0]!.spans).toEqual([
+                    { text: 'AA BBB CC', bold: false, italic: false },
+                ])
+            }
+        }
+    })
+
+    test('a selection pairs matching codes at consecutive clocks from the same author', () => {
+        for (const [on, off, author, applied] of [
+            [15, 16, 1, true], [51, 52, 1, true],
+            [15, 18, 1, false], [51, 55, 1, false], [52, 51, 1, false], [51, 52, 2, false],
+        ] as const) {
+            const text = textOf([
+                { id: [1, 4], left: [0, 0], right: [0, 0], value: 'A' },
+                { id: [1, on], left: [1, 4], right: [0, 0], value: 3 },
+                { id: [1, 20], left: [1, on], right: [0, 0], value: 'B' },
+                { id: [author, off], left: [1, 20], right: [0, 0], value: 4 },
+                { id: [1, 40], left: [author, off], right: [0, 0], value: 'C' },
+            ])
+            const spans = linearizeRootText(text, { stockPaint: true })[0]!.spans
+            expect(spans.filter(s => s.italic).map(s => s.text).join('')).toBe(applied ? 'B' : '')
+            expect(spans.map(s => s.text).join('')).toBe('ABC')
+        }
+    })
+
+    test('valid pairs paint their union per style while an unrelated off code is inert', () => {
+        const author = { authorUuid: 'aaaa0000-0000-4000-a000-000000000001' }
+        const doc = RmDocument.empty(author.authorUuid)
+        createRootText(doc)
+        const first = insertText(doc, null, 'ABCDEFGH', author)
+        const after = (n: number) => n ? crdtId(first.part1, first.part2 + n - 1) : null
+        const pair = (start: number, end: number, code: number) => {
+            insertFormatCode(doc, after(start), code, author)
+            insertFormatCode(doc, after(end), code + 1, author)
+        }
+        pair(0, 4, 1)
+        pair(2, 6, 1)
+        pair(3, 7, 3)
+        insertFormatCode(doc, after(1), 2, author)
+        const text = RmDocument.parse(doc.serialize()).tree().rootText!
+        expect(linearizeRootText(text, { stockPaint: true })[0]!.spans).toEqual([
+            { text: 'ABC', bold: true, italic: false },
+            { text: 'DEF', bold: true, italic: true },
+            { text: 'G', bold: false, italic: true },
+            { text: 'H', bold: false, italic: false },
+        ])
+    })
+
     test('inline bold/italic codes split spans', () => {
         // 'a' [bold-on] 'b' [italic-on] 'c' [bold-off] 'd'
         const text = textOf([

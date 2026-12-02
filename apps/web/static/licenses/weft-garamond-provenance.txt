@@ -1,0 +1,11 @@
+Weft Garamond contains the symbols from EB Garamond that remain after the earlier primary and Noto families have been considered. The regular and italic sources are version 1.000, Copyright 2017 The EB Garamond Project Authors (https://github.com/octaviopardo/EBGaramond12). Both use the SIL Open Font License 1.1, reproduced in ebgaramond.txt.
+
+Regular source
+https://fonts.gstatic.com/s/ebgaramond/v17/SlGUmQSNjdsmc35JDF1K5FRyQjgdYxPJ.ttf
+SHA-256 899c1236c4d0b0cc7eae00c45dbf34a753422dc3adc52599e64b7b283bf20017
+
+Italic source
+https://fonts.gstatic.com/s/ebgaramond/v17/SlGWmQSNjdsmc35JDF1K5GRwSDw_ZgPJtWk.ttf
+SHA-256 56db842f91d985e765bdc1d64e45c6e2336d5e03c3c9cec2328b575a2dcecd32
+
+Run scripts/generate-garamond-fallback.py with the regular and italic input paths after building the primary faces and the Noto shaping collection. The generator derives character coverage separately for each slant, selects the native weight at each size and applies the native 26.6 rounding rule to the source outline advance. All glyphs and geometry in these symbol fonts come from the public releases above.

@@ -841,6 +841,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     const [draftCopied, setDraftCopied] = useState(false)
     const [draftDownloadFailed, setDraftDownloadFailed] = useState(false)
     const [snapshotDrafts, setSnapshotDrafts] = useState<{ controller: StudioController; ids: string[] } | null>(null)
+    const [textLayoutError, setTextLayoutError] = useState<{ controller: StudioController; detail: string } | null>(null)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [readyController, setReadyController] = useState<StudioController | null>(null)
     const [geo, setGeo] = useState<PageGeometry | null>(null)
@@ -872,6 +873,11 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                         announceDockOpen('sync')
                         setSyncOpen(false)
                     }
+                },
+                onTextLayoutError: (detail) => {
+                    setTextLayoutError(current => detail === null
+                        ? (current?.controller === controller ? null : current)
+                        : { controller, detail })
                 },
                 onStatus: (s) => {
                     const detail = (s as { detail?: string }).detail
@@ -915,7 +921,8 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     // The session can certify its data before the controller has drawn it,
     // placed the camera, and installed editing listeners.
     const pageUnavailable = availableController !== controller || readyController !== controller
-    const fatalProblem = fatal?.controller === controller ? fatal.detail : null
+    const fatalProblem = fatal?.controller === controller ? fatal.detail
+        : textLayoutError?.controller === controller ? textLayoutError.detail : null
     const pageBlocked = pageUnavailable || fatalProblem !== null
     const openOffline = !fatalProblem && syncDetail.controller === controller && syncDetail.state === 'offline'
     const openProblem = fatalProblem ?? (openOffline ? 'This page is unavailable offline.'
@@ -962,6 +969,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         if (prior.size) editor.run(() => editor.deleteShapes([...prior]), { history: 'ignore' })
         setFatal(null)
         setDraftDownloadFailed(false)
+        setTextLayoutError(null)
         setSyncDetail({ state: 'connecting', ops: 0, at: Date.now() })
         setGeo(null)
         setMeta(null)

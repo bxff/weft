@@ -13,7 +13,7 @@ const stagedHeader = 'x-weft-notebook-staged'
 const activationHeader = 'x-weft-notebook-activated'
 const entryPaths = ['start', 'app'].map(name => build.find(path => path.startsWith(`${base}/_app/immutable/entry/${name}.`)))
 const immutable = new Set(build.filter((path) => path.startsWith(`${base}/_app/immutable/`)))
-const fonts = files.filter((path) => path.startsWith(`${base}/fonts/`) && /\.(?:[ot]tf|woff2?)$/.test(path))
+const fonts = files.filter((path) => path.startsWith(`${base}/fonts/`) && /\.(?:[ot]tf|ttc|woff2?)$/.test(path))
 const publicAssets = new Set([environment, ...immutable, ...fonts])
 
 async function fetchPublicFile(path: string, alreadyRequested = false, refresh = false): Promise<Response> {

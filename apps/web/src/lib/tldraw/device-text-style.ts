@@ -1,21 +1,9 @@
-/**
- * The device-text stylesheet: one set of CSS rules, derived from the metrics
- * in text-metrics.ts, applied to both the static rich-text HTML and the
- * TipTap editor (they share the .tl-rich-text DOM), so entering edit mode
- * cannot shift the text; both match layoutText(), which positions ink anchors.
- *
- * Vertical model (uniform-glyph): every line is a lineStride-tall box; each
- * block adds marginTop(size) — body 19.6, h1 89.2, h2 54.4, h3 36.2 ink.
- *
- * tldraw's label CSS centers content (built for note/geo labels); the
- * scoped overrides below pin the column to the top-left instead.
- */
-
+/** Typography and list geometry for the live device-text editor. */
 import { RM_SCALE } from '@weft/rm-ink'
-import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor, nativeBulletGlyph } from './text-metrics'
+import { DEVICE_TEXT_LEFT_MARGIN_INK, DEVICE_TEXT_RIGHT_MARGIN_INK, MARKER_BASELINE_DROP_INK, metricsFor, nativeBulletGlyph, nativeTextWeight } from './text-metrics'
 
 const S = RM_SCALE
-const px = (ink: number) => `${(ink * S).toFixed(3)}px`
+const px = (ink: number) => `${ink * S}px`
 
 
 const body = metricsFor(1)
@@ -41,6 +29,8 @@ const SCOPE = `.tl-shape[data-shape-type='device-text']`
    paragraph's line box at the column top for every size */
 const headingRule = (sel: string, m: ReturnType<typeof metricsFor>) => `
 ${SCOPE} .tl-rich-text ${sel} {
+    --weft-native-baseline: ${px(m.baselineInk)};
+    --weft-after-baseline: ${px(m.lineStrideInk - m.baselineInk)};
     font-family: ${m.css.fontFamily};
     font-size: ${m.css.fontSizePx}px;
     font-weight: ${m.css.fontWeight ?? 400};
@@ -68,7 +58,17 @@ ${SCOPE} .tl-text-label__inner > .tl-text-content {
 }
 ${SCOPE} .tl-rich-text {
     width: 100%;
+    /* RichTextLabel rounds its inherited line height to whole CSS pixels. */
+    line-height: ${px(body.lineStrideInk)};
     caret-color: #1a1a18;
+}
+
+/* The SDK input inherits its wrapper padding. Apply the document margin
+   at the text root so nested editor containers cannot duplicate it. */
+${SCOPE} .ProseMirror,
+${SCOPE} .tl-text-content > .tl-rich-text {
+    box-sizing: border-box;
+    padding-right: ${px(DEVICE_TEXT_RIGHT_MARGIN_INK)};
 }
 
 /* --- device typography: strides and margins from text-metrics.ts --- */
@@ -76,6 +76,8 @@ ${SCOPE} .tl-rich-text {
    = PAD 6.2 + LSB). List/checkbox indents are absolute from posX (numbered
    text at posX+53.5 / posX+102, no pad); their own padding-left overrides this. */
 ${SCOPE} .tl-rich-text p {
+    --weft-native-baseline: ${px(body.baselineInk)};
+    --weft-after-baseline: ${px(body.lineStrideInk - body.baselineInk)};
     margin: ${px(body.marginTopInk)} 0 0 0;
     min-height: 1lh;
     padding-left: ${px(DEVICE_TEXT_LEFT_MARGIN_INK)};
@@ -86,6 +88,13 @@ ${SCOPE} .tl-rich-text li > p {
 ${headingRule('h1', h1)}
 ${headingRule('h2', h2)}
 ${headingRule('h3', h3)}
+${SCOPE} .tl-rich-text :is(h3, p[data-device-style='3']) em {
+    font-weight: ${nativeTextWeight(h3.emInk, { italic: true })};
+}
+${SCOPE} .tl-rich-text :is(h3, p[data-device-style='3']) strong,
+${SCOPE} .tl-rich-text :is(h3, p[data-device-style='3']) strong em {
+    font-weight: ${nativeTextWeight(h3.emInk, { bold: true })};
+}
 ${SCOPE} .tl-rich-text > :first-child,
 ${SCOPE} .tl-rich-text .ProseMirror > :first-child {
     margin-top: 0;
@@ -98,7 +107,6 @@ ${SCOPE} .tl-rich-text ol {
     margin: ${px(body.marginTopInk)} 0 0 0;
     padding: 0;
     text-align: inherit;
-    counter-reset: weft-ol;
     --weft-parent-depth-offset: 0;
 }
 ${SCOPE} .tl-rich-text li {
@@ -159,36 +167,26 @@ ${SCOPE} .tl-rich-text ul ul > li${bulletOffset(1)}:not(ul ul ul > li)::before {
     content: ${bulletContent(2)};
 }
 
-/* --- numbered lists (device styles 10/11): "1." then "a." nested,
-       numbers right-aligned before the text like the device --- */
+/* Ordered labels use the native sequence and integer ink bounds. A nested
+   item inherits its ancestor's column indent from the surrounding list. */
 ${SCOPE} .tl-rich-text ol > li {
-    counter-increment: weft-ol;
-    padding-left: ${px(numbered.indentInk)};
-}
-${SCOPE} .tl-rich-text ol > li::before {
-    content: counter(weft-ol) '.';
-    position: absolute;
-    left: 0;
-    top: 0;
-    /* marker right-aligned at indent - 16.8125; static view positions it
-       per-glyph instead, this CSS is edit-mode only */
-    width: ${px(numbered.indentInk - 16.8125)};
-    text-align: right;
-    font-variant-numeric: proportional-nums;
+    --weft-ordered-inset: ${px(numbered.indentInk)};
+    padding-left: var(--weft-ordered-inset);
 }
 ${SCOPE} .tl-rich-text ol ol > li {
-    padding-left: ${px(numbered2.indentInk - numbered.indentInk)};
-}
-${SCOPE} .tl-rich-text ol ol > li::before {
-    content: counter(weft-ol, lower-alpha) '.';
-    width: ${px(numbered2.indentInk - numbered.indentInk - 17.1)};
+    --weft-ordered-inset: ${px(numbered2.indentInk - numbered.indentInk)};
 }
 ${SCOPE} .tl-rich-text ol > li[data-device-list-depth-offset='1']:has(> p[data-device-style='11']):not(li li) {
-    padding-left: ${px(numbered2.indentInk)};
+    --weft-ordered-inset: ${px(numbered2.indentInk)};
 }
-${SCOPE} .tl-rich-text ol > li[data-device-list-depth-offset='1']:has(> p[data-device-style='11']):not(li li)::before {
-    content: counter(weft-ol, lower-alpha) '.';
-    width: ${px(numbered2.indentInk - 17.1)};
+${SCOPE} .tl-rich-text ol > li::before {
+    content: var(--weft-ordered-label);
+    position: absolute;
+    left: calc(var(--weft-ordered-inset) - var(--weft-ordered-gap));
+    top: ${px(body.baselineInk + MARKER_BASELINE_DROP_INK)};
+    transform: translateY(-100%);
+    line-height: 1;
+    text-box: trim-both text alphabetic;
 }
 
 /* --- paragraph styles the editor has no node for (carried on the
@@ -196,9 +194,11 @@ ${SCOPE} .tl-rich-text ol > li[data-device-list-depth-offset='1']:has(> p[data-d
 ${SCOPE} .tl-rich-text p[data-device-style='3'] {
     /* a full-BOLD paragraph takes the medium-bold-sans metrics
        (stride 43.4, margin 36.2), not body 50/19.6 */
+    --weft-native-baseline: ${px(bold.baselineInk)};
+    --weft-after-baseline: ${px(bold.lineStrideInk - bold.baselineInk)};
     font-family: ${bold.css.fontFamily};
     font-size: ${bold.css.fontSizePx}px;
-    font-weight: 700;
+    font-weight: ${bold.css.fontWeight};
     line-height: ${px(bold.lineStrideInk)};
     min-height: 1lh;
     margin: ${px(bold.marginTopInk)} 0 0 0;
@@ -244,6 +244,36 @@ ${SCOPE} .tl-rich-text p[data-device-style='7'],
 ${SCOPE} .tl-rich-text p[data-device-style='9'] {
     text-decoration: line-through;
 }
+/* The editor uses the shared paragraph height up to its last baseline.
+   Native descent is the remaining bottom padding. */
+@supports (text-box: trim-end text alphabetic) {
+    ${SCOPE} .tl-rich-text .ProseMirror :is(p, h1, h2, h3) {
+        box-sizing: content-box;
+        text-box: trim-end text alphabetic;
+        block-size: var(--weft-content-height, auto);
+        min-block-size: var(--weft-native-baseline);
+        padding-bottom: var(--weft-after-baseline);
+        align-content: unsafe end;
+    }
+}
+
+/* A paragraph with taller script items takes its individual line boxes
+   from the same layout as native ink anchors. The inline struts set both
+   ascent and descent, independently of the browser's fallback fonts. */
+${SCOPE} .tl-rich-text .ProseMirror [data-weft-native-wrap] {
+    white-space: pre;
+}
+${SCOPE} .tl-rich-text .ProseMirror [data-weft-line-boxes] {
+    white-space: pre;
+    line-height: 0;
+    min-block-size: 0;
+    block-size: auto;
+    padding-bottom: 0;
+    text-box: normal;
+    align-content: normal;
+}
+${SCOPE} [data-weft-hyphen]::before { content: '-'; }
+
 `
 
 let injected = false
