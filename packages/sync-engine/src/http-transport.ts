@@ -477,7 +477,9 @@ export class HttpTransport implements Transport {
     async guardedTextAliases(doc: string, page: string, seq: number, authority: string):
         Promise<Readonly<Record<string, string>> | undefined> {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot?guarded-text-aliases=${seq}`)
-        if (r.headers.get('x-weft-snapshot-authority') !== authority || r.headers.get('x-weft-guarded-save') !== '1') {
+        // An already-accepted publication can need this exact checkpoint even
+        // when the relay has paused fresh guarded writes.
+        if (r.headers.get('x-weft-snapshot-authority') !== authority) {
             throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay authority changed while checking native text IDs' })
         }
         const operation = 'GET verified native text IDs'

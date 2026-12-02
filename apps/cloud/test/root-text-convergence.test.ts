@@ -662,12 +662,13 @@ test.each(['native first', 'browser first'] as const)('guarded browser and nativ
     }
 })
 
-test('an exact guarded retry resolves a dependent delete of one of two equal inserts', async () => {
+test.each([false, true])('an exact guarded retry resolves a dependent delete (paused: %s)', async (pause) => {
     const { store, path, initial } = fixture()
     const previous = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
-    const relay = startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch: 'c91eb041-dd06-4b31-b1da-554c8181bd24' })
-    const origin = `http://127.0.0.1:${relay.port}`
+    let relay = startCloud({ port: 0, nativeTextConvergence: true, db: path, guardedSaveEpoch: 'c91eb041-dd06-4b31-b1da-554c8181bd24' })
+    const port = relay.port
+    const origin = `http://127.0.0.1:${port}`
     const transport = new HttpTransport({ baseUrl: origin, getAuthToken: () => `dev:${user}` })
     transport.subscribe = () => () => {}
     const send = transport.publishBrowserSave.bind(transport)
@@ -680,6 +681,11 @@ test('an exact guarded retry resolves a dependent delete of one of two equal ins
     let deliverAliases = false
     let aliasReads = 0
     let session: OfflineSession | undefined
+    let replacement: HttpTransport | undefined
+    const open = (source: HttpTransport) => OfflineSession.open(cache, source, notebook, page, {
+        clientId: 'dependent-text-receipt', authorUuid: web, guardedSaves: true, onPatch() {},
+        retryIntervalMs: 120_000,
+    })
     transport.guardedTextAliases = async (doc, pageId, seq, authority) => {
         aliasReads++
         return readAliases(doc, pageId, seq, deliverAliases ? authority : '46b24472-72bb-4494-b710-1ac29014b633')
@@ -702,10 +708,7 @@ test('an exact guarded retry resolves a dependent delete of one of two equal ins
         return receipt
     }
     try {
-        session = await OfflineSession.open(cache, transport, notebook, page, {
-            clientId: 'dependent-text-receipt', authorUuid: web, guardedSaves: true, onPatch() {},
-            retryIntervalMs: 120_000,
-        })
+        session = await open(transport)
         await session.reconcile()
         const anchor = positions(session.document)[0]!.id
         await session.apply([{
@@ -734,6 +737,36 @@ test('an exact guarded retry resolves a dependent delete of one of two equal ins
         expect(session.pendingCount).toBe(2)
         expect(rendered(RmDocument.parse(head(store).bytes))).toBe(`A${same}${same}🪶Z`)
 
+        if (pause) {
+            const accepted = head(store)
+            const changes = store.changesSince(user, 0)
+            session.dispose()
+            transport.close()
+            relay.stop()
+            relay = startCloud({ port, nativeTextConvergence: true, db: path, guardedSaveEpoch: '' })
+            replacement = new HttpTransport({ baseUrl: origin, getAuthToken: () => `dev:${user}` })
+            replacement.subscribe = () => () => {}
+            const paused = await fetch(`${origin}/api/documents/${notebook}/pages/${page}/snapshot?guarded-text-aliases=${currentSeq}`, {
+                headers: { authorization: `Bearer dev:${user}` },
+            })
+            expect(paused.headers.get('x-weft-guarded-save')).toBeNull()
+            session = await open(replacement)
+            await session.reconcile()
+
+            // The original request is confirmed; only the later delete is held.
+            expect(session.pendingCount).toBe(1)
+            const draft = JSON.parse(new TextDecoder().decode((await cache.get(pending))!))
+            expect(draft.ops).toEqual([expect.objectContaining({ type: 'edit-root-text' })])
+            expect(draft).not.toHaveProperty('publication')
+            expect(await paused.json()).toEqual({ seq: currentSeq, aliases })
+            const visible = session.document
+            expect(rendered(visible)).toBe(`A${same}🪶Z`)
+            expect(positions(visible).slice(1, 1 + same.length).every(({ id }) => visible.authorTable().get(id.part1) === tablet)).toBe(true)
+            expect(head(relay.store)).toEqual(accepted)
+            expect(relay.store.changesSince(user, 0)).toEqual(changes)
+            return
+        }
+
         deliverAliases = true
         const settleBy = Date.now() + 4_000
         while (session.pendingCount && Date.now() < settleBy) {
@@ -753,6 +786,7 @@ test('an exact guarded retry resolves a dependent delete of one of two equal ins
     } finally {
         await session?.dispose()
         transport.close()
+        replacement?.close()
         relay.stop()
         if (previous === undefined) delete process.env.CLOUD_DEV_USER
         else process.env.CLOUD_DEV_USER = previous
