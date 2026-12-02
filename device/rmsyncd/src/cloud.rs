@@ -391,6 +391,9 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
         cloud = reconcile_state_identity(cloud, &identity);
         load_asset_install_intents(&state_path, &state.store, &mut cloud);
         load_page_install_intents(&state_path, &state.store, &mut cloud);
+        if retry_asset_reloads(&state, &mut cloud).await {
+            save(&state_path, &mut cloud);
+        }
         if std::env::var("WEFT_TABLET_RECOVERY").as_deref() == Ok("1") {
             let root = state_path.with_file_name("recovery-v1");
             match recovery::Budget::open(&root) {
@@ -513,6 +516,9 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                             sweep_etag = None;
                             startup_sweeps_left = 2;
                         }
+                    }
+                    if retry_asset_reloads(&state, &mut cloud).await {
+                        save(&state_path, &mut cloud);
                     }
                     // Fallback change pull (WS wake is the fast path).
                     pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
@@ -1967,7 +1973,7 @@ fn read_live_asset(path: &std::path::Path) -> Option<Vec<u8>> {
 enum AssetRefresh<'a> {
     MissingOnly,
     Initial { remote: &'a str },
-    VerifyExisting { remote: Option<&'a str> },
+    VerifyExisting { remote: Option<&'a str>, reload: bool },
 }
 
 #[derive(Deserialize)]
@@ -2039,11 +2045,13 @@ async fn pull_asset(
     let mut replace_if = None;
     let confirmed = cloud.asset_digests.get(&key).map(String::as_str);
     let remote_digest = match refresh {
-        AssetRefresh::VerifyExisting { remote } => remote,
+        AssetRefresh::VerifyExisting { remote, .. } => remote,
         AssetRefresh::Initial { remote } => Some(remote),
         AssetRefresh::MissingOnly => None,
     };
     let initial = matches!(refresh, AssetRefresh::Initial { .. });
+    let reload = matches!(refresh, AssetRefresh::VerifyExisting { reload: true, .. });
+    let durable = initial || reload;
     if let Some(hash) = expected {
         let (dir, staged) = sidecar.as_mut()?;
         if recovery::has_asset(dir, hash) {
@@ -2080,7 +2088,7 @@ async fn pull_asset(
                     }
                     return Some((false, mtime.map(|mtime| AssetVersion { mtime, sha256 })));
                 }
-                let proved = confirmed == Some(sha256.as_str()) || initial
+                let proved = confirmed == Some(sha256.as_str()) || durable
                     && cloud.asset_install_intents.as_ref().is_some_and(|intents| intents.proves(&key, &sha256, confirmed));
                 if !proved {
                     if confirmed.is_none() && !initial {
@@ -2089,7 +2097,9 @@ async fn pull_asset(
                     }
                     return None; // keep the catalogue pending while a local edit still needs to upload
                 }
-                if initial {
+                if initial || (reload && cloud.asset_install_intents.as_ref()
+                    .is_some_and(|intents| intents.is_pending(&key)))
+                {
                     // Before replacing the durable proof, make this exact
                     // predecessor durable. Earlier generations must no longer
                     // be able to reappear after a crash.
@@ -2146,11 +2156,16 @@ async fn pull_asset(
         // Never acknowledge a sidecar fetch as a local device asset upload.
         return Some((false, None));
     }
-    let mtime = store.write_asset_if(doc, page, name, &bytes, initial, || {
-        if initial {
+    let mtime = store.write_asset_if(doc, page, name, &bytes, durable, || {
+        if durable {
             let Some(intents) = cloud.asset_install_intents.as_mut() else { return false };
-            if let Err(error) = intents.record(&key, confirmed, replace_if.as_deref(), &digest, false) {
-                eprintln!("cloud: could not record first-page asset {key} ({error})");
+            let recorded = if reload {
+                intents.record_reload(&key, confirmed, replace_if.as_deref(), &digest)
+            } else {
+                intents.record(&key, confirmed, replace_if.as_deref(), &digest, false)
+            };
+            if let Err(error) = recorded {
+                eprintln!("cloud: could not record incoming asset {key} ({error})");
                 return false;
             }
         }
@@ -2161,8 +2176,10 @@ async fn pull_asset(
             None => matches!(std::fs::symlink_metadata(&local), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
         }
     }).ok()?;
-    if initial {
+    if durable {
         cloud.asset_digests.insert(key.clone(), digest.clone());
+    }
+    if initial {
         if let Some(intents) = cloud.asset_install_intents.as_mut() {
             intents.settle(&key);
         }
@@ -2254,6 +2271,7 @@ async fn pull_assets(
         } else if refresh_confirmed {
             AssetRefresh::VerifyExisting {
                 remote: catalog_digests.get(&asset.name).map(String::as_str).filter(|digest| recovery::is_digest(digest)),
+                reload: state.dbus.is_some(),
             }
         } else {
             AssetRefresh::MissingOnly
@@ -2321,12 +2339,48 @@ async fn reconcile_live_assets(
     let complete = pull_assets(state, client, config, cloud, doc, page, None, None, &mut changed, None, true, None)
         .await
         .is_some();
-    if let Some(conn) = &state.dbus {
-        if !changed.is_empty() {
-            crate::dbus::trigger_reload(conn, doc, &changed).await;
+    dispatch_asset_reloads(state, cloud.asset_install_intents.as_mut(), doc, page, changed).await
+        && complete
+}
+
+async fn dispatch_asset_reloads(
+    state: &AppState,
+    intents: Option<&mut asset_install::Intents>,
+    doc: &str,
+    page: &str,
+    mut changed: Vec<String>,
+) -> bool {
+    let Some(bus) = &state.dbus else { return true };
+    let complete = intents.as_deref().is_none_or(|intents| {
+        intents.append_reloads(&state.store, doc, page, &mut changed)
+    });
+    if !changed.is_empty() {
+        if !crate::dbus::trigger_reload(bus, doc, &changed).await {
+            return false;
+        }
+        if let Some(intents) = intents {
+            for path in &changed {
+                intents.settle(path);
+            }
         }
     }
     complete
+}
+
+/// Repaint installs that are already on disk, even when the relay is offline.
+async fn retry_asset_reloads(state: &AppState, cloud: &mut CloudState) -> bool {
+    if state.dbus.is_none() {
+        return false;
+    }
+    let Some(intents) = cloud.asset_install_intents.as_mut() else { return false };
+    intents.prune_reloads(&state.store, &mut cloud.asset_digests);
+    for key in intents.reload_pages() {
+        let Some((doc, page)) = key.split_once('/') else { continue };
+        if state.store.page_path(doc, page).is_file() {
+            dispatch_asset_reloads(state, Some(intents), doc, page, Vec::new()).await;
+        }
+    }
+    intents.needs_retirement()
 }
 
 /// Does the on-disk page hold content the cloud has never seen? True when
@@ -4251,7 +4305,7 @@ mod tests {
             }
             let result = pull_asset(
                 &store, &client, &config, STAMP_DOC, STAMP_PAGE, name, None,
-                AssetRefresh::VerifyExisting { remote: Some(remote) }, None, &mut cloud, None,
+                AssetRefresh::VerifyExisting { remote: Some(remote), reload: false }, None, &mut cloud, None,
             ).await;
             assert_eq!(result.is_some(), success);
             assert_eq!(std::fs::read(&local).unwrap(), expected);
@@ -4347,7 +4401,7 @@ mod tests {
         let remote = crate::store::sha256_hex(b"remote replacement");
         let linked = pull_asset(
             &state.store, &client, &config, STAMP_DOC, STAMP_PAGE, "new.png", None,
-            AssetRefresh::VerifyExisting { remote: Some(&remote) }, None, &mut cloud, None,
+            AssetRefresh::VerifyExisting { remote: Some(&remote), reload: false }, None, &mut cloud, None,
         ).await;
         assert!(matches!(linked, Some((false, None))));
         assert!(std::fs::symlink_metadata(dir.join("new.png")).unwrap().is_symlink());
