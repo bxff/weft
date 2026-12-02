@@ -393,6 +393,7 @@ function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
 }
 
 export class CloudStore {
+  private readonly revisionInventoryScope = crypto.randomUUID();
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
   private readonly opColumn: OpStorageColumn;
@@ -1394,8 +1395,12 @@ export class CloudStore {
     baseRevision: string,
     bytes: Uint8Array,
     originClient: string,
-  ): { revision: string } | { conflict: string } {
+    requireLegacyMode = false,
+  ): { revision: string } | { conflict: string; modeChanged?: true } {
     return this.publishPage(userId, doc, page, () => {
+      if (requireLegacyMode && this.isOpModePage(userId, doc, page)) {
+        return { conflict: this.deviceRevision(userId, doc, page), modeChanged: true } as const;
+      }
       const current = this.getPage(userId, doc, page);
       const currentRev = current?.revision ?? "";
       if (currentRev !== baseRevision) return { conflict: currentRev };
@@ -2086,18 +2091,24 @@ export class CloudStore {
     originClient = "rmsyncd",
     checkStorage?: (before: number, after: number) => void,
     sharedTablet = false,
-  ): { revision: string; changed: boolean; merged: boolean } {
+    nativeProof?: { baseSha256: string | null },
+  ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const publish = () => this.publishPage(user, doc, page, () => {
       const before = checkStorage ? this.usageBytes(user, "created") : 0;
       const stagedCount = this.stagedPageFiles!.length;
       let promoted = false;
       if (sharedTablet && !this.isOpModePage(user, doc, page)) {
         const blob = this.getPage(user, doc, page);
-        if (!blob) throw new SharedTabletBaseUnavailable();
+        if (!blob || (nativeProof && baseRevision && blob.revision !== baseRevision)) {
+          throw new SharedTabletBaseUnavailable();
+        }
         if (Buffer.compare(blob.bytes, bytes) === 0) {
           // Lost ACK or a replica beginning with identical bytes. No write or
           // mode change is needed to acknowledge the current legacy revision.
-          return { revision: blob.revision, changed: false, merged: false };
+          return {
+            revision: blob.revision, changed: false, merged: false,
+            ...(nativeProof && { nativeSha256: blob.revision }),
+          };
         }
         if (blob.revision !== baseRevision) throw new SharedTabletBaseUnavailable();
 
@@ -2107,7 +2118,7 @@ export class CloudStore {
         this.seedBase(user, doc, page, blob.bytes);
         promoted = true;
       }
-      const result = this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet);
+      const result = this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof);
       if (promoted && !result.changed) {
         this.recordOpChange(user, doc, page, originClient);
         result.changed = true; // invalidate revision ETags on mode change
@@ -2137,7 +2148,8 @@ export class CloudStore {
   private mergeDevicePage(
     user: string, doc: string, page: string, bytes: Uint8Array,
     baseRevision: string, originClient: string, requireExactBase: boolean,
-  ): { revision: string; changed: boolean; merged: boolean } {
+    nativeProof?: { baseSha256: string | null },
+  ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const before = this.reconstructDevicePage(user, doc, page, true);
     const { bytes: prev, revision, unmatchedErases } = before;
     const claimed = baseRevision === revision ? null : parseOpMarker(baseRevision);
@@ -2148,13 +2160,22 @@ export class CloudStore {
         (claimed.snapSeq !== undefined && current.snapSeq !== undefined && claimed.snapSeq > current.snapSeq))) {
       throw new SharedTabletBaseUnavailable();
     }
-    if (Buffer.compare(prev, bytes) === 0) {
-      return { revision, changed: false, merged: false };
-    }
-    const causalBase = baseRevision === revision ||
-        (/^[0-9a-f]{64}$/.test(baseRevision) && sha256hex(prev) === baseRevision)
+    const unchanged = Buffer.compare(prev, bytes) === 0;
+    if (unchanged && !nativeProof) return { revision, changed: false, merged: false };
+    const legacyBase = /^[0-9a-f]{64}$/.test(baseRevision);
+    const matchingOpHead = nativeProof && claimed && current &&
+      claimed.snapSeq === undefined && claimed.opSeq === current.opSeq;
+    const causalBase = baseRevision === revision || matchingOpHead ||
+        (legacyBase && sha256hex(prev) === baseRevision)
       ? prev
       : baseRevision ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
+    // A restored relay can reuse both counters for different bytes. Bind the
+    // claimed base before using it to infer removals or acknowledging a retry.
+    const baseSha = legacyBase ? baseRevision : nativeProof?.baseSha256;
+    if (nativeProof && baseRevision && (!causalBase || sha256hex(causalBase) !== baseSha)) {
+      throw new SharedTabletBaseUnavailable();
+    }
+    if (unchanged) return { revision, changed: false, merged: false, nativeSha256: sha256hex(prev) };
     if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
     const headDoc = RmDocument.parse(prev);
@@ -2310,6 +2331,7 @@ export class CloudStore {
       revision: this.deviceRevision(user, doc, page),
       changed,
       merged: repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after),
+      ...(nativeProof && { nativeSha256: sha256hex(checkpointChanged ? after : replay) }),
     };
   }
 
@@ -2836,13 +2858,23 @@ export class CloudStore {
     return withFullDurability(this.db, () => write.immediate(), "at-least-FULL");
   }
 
-  /** Existing rows may lack a hash after upgrade. Their marker changes on
-   * the first subsequent PUT, and remains stable until the bytes are replaced. */
+  /** Older asset rows may have no stored digest. Recovery still compares their bytes. */
+  private assetDigest(user: string, doc: string, page: string, { file, etag }: { file: string; etag: string | null }) {
+    if (etag) return etag;
+    const bytes = this.getAsset(user, doc, page, file);
+    if (!bytes) throw new Error("Asset disappeared from the catalogue");
+    return sha256hex(bytes);
+  }
+
   private recoveryAssetMarker(
     rows: { file: string; etag: string | null }[], legacyOverlay: string | null = null,
   ): string {
     if (!rows.length && legacyOverlay === null) return "";
-    return sha256hex(Buffer.from(JSON.stringify([rows.map(({ file, etag }) => [file, etag]), legacyOverlay])));
+    const identity = [rows.map(({ file, etag }) => [file, etag]), legacyOverlay];
+    // Legacy rows without digests cannot identify an asset across relay
+    // restarts. Recheck those pages once without hashing the whole library.
+    if (rows.some(({ etag }) => !etag)) identity.push(this.revisionInventoryScope);
+    return sha256hex(Buffer.from(JSON.stringify(identity)));
   }
 
   /** A separate marker per page lets an asset-only overwrite wake the tablet
@@ -2872,12 +2904,16 @@ export class CloudStore {
     ]));
   }
 
+  revisionInventoryEtag(user: string) {
+    return `"${this.revisionInventoryScope}-${this.latestChangeSeq(user)}"`;
+  }
+
   readRecoveryRevisions(user: string, ifNoneMatch: string | null) {
     return this.db.transaction(() => {
       const epoch = this.db.query<{ epoch: number }, [string]>(
         "SELECT epoch FROM recovery_epochs WHERE user_id=?",
       ).get(user)?.epoch ?? 0;
-      const etag = `"recovery-v1-${this.latestChangeSeq(user)}-${epoch}"`;
+      const etag = `"recovery-v1-${this.revisionInventoryScope}-${this.latestChangeSeq(user)}-${epoch}"`;
       return ifNoneMatch === etag
         ? { etag, body: null }
         : { etag, body: { pages: this.pageRevisions(user), assets: this.recoveryAssetRevisions(user) } };
@@ -2927,18 +2963,8 @@ export class CloudStore {
       if (!snapshotSeq && !opSeq && !blob) return null;
       const revision = blob?.revision ?? opMarker(opSeq, snapshotSeq);
       const legacyOverlay = blob ? this.getOverlay(user, doc, page) : null;
-      const rows = this.db.query<{ file: string; etag: string | null }, [string,string,string]>(
-        "SELECT file, etag FROM assets WHERE user_id=? AND doc=? AND page=? ORDER BY file",
-      ).all(user, doc, page);
+      const rows = this.assetCatalogueRows(user, doc, page);
       const assetRevision = this.recoveryAssetMarker(rows, legacyOverlay);
-      const etagFor = (native: string) =>
-        `"${sha256hex(Buffer.from(JSON.stringify([revision, native, assetRevision, legacyOverlay])))}"`;
-      // The client must still hold the exact native bytes for a 304. Including
-      // their digest in the validator makes the common conditional check cheap.
-      if (knownNative && /^[a-f0-9]{64}$/.test(knownNative) && ifNoneMatch === etagFor(knownNative)) {
-        return { etag: ifNoneMatch, body: null };
-      }
-
       if (this.truncationFloor(user, doc, page) > (snapshot?.op_seq ?? 0)) {
         throw new Error("Recovery checkpoint is below the retained operation floor");
       }
@@ -2950,19 +2976,26 @@ export class CloudStore {
       const overlay: OverlayDocument = checkpoint?.overlay ?? (legacyOverlay ? JSON.parse(legacyOverlay) : { shapes: [] });
       foldOverlayOps(overlay, ops);
       const nativeSha256 = sha256hex(native);
+      const hasLegacyAsset = rows.some(({ etag }) => !etag);
+      const etagFor = (digests: string[] = []) =>
+        `"${sha256hex(Buffer.from(JSON.stringify([revision, nativeSha256, assetRevision, overlay, digests])))}"`;
+      let etag = etagFor();
+      if (!hasLegacyAsset && knownNative === nativeSha256 && ifNoneMatch === etag) return { etag, body: null };
       const { required, missingAssets } = referencedImageFiles(RmDocument.parse(native));
       const assets = [];
-      for (const { file, etag } of rows) {
-        // Export preflight only needs to know whether the referenced row
-        // exists. The download reads and verifies its bytes in the snapshot.
-        if (!required.delete(file) || assetPresenceOnly) continue;
-        const bytes = etag ? null : this.getAsset(user, doc, page, file);
-        if (!etag && !bytes) throw new Error("Recovery asset disappeared");
-        assets.push({ name: file, sha256: etag ?? sha256hex(bytes!) });
+      const legacyDigests = [];
+      for (const row of rows) {
+        // Export preflight only needs to know whether the referenced row exists.
+        if (!required.delete(row.file) || assetPresenceOnly) continue;
+        const digest = this.assetDigest(user, doc, page, row);
+        if (!row.etag) legacyDigests.push(digest);
+        assets.push({ name: row.file, sha256: digest });
       }
+      if (legacyDigests.length) etag = etagFor(legacyDigests);
+      if (knownNative === nativeSha256 && ifNoneMatch === etag) return { etag, body: null };
       for (const file of required) missingAssets.add(file);
       return {
-        etag: etagFor(nativeSha256),
+        etag,
         body: {
           revision, snapshotSeq, opSeq, nativeSha256, assetRevision,
           nativeBase64: assetPresenceOnly || nativeSha256 === knownNative ? null : Buffer.from(native).toString("base64"),
@@ -2981,14 +3014,34 @@ export class CloudStore {
       .map((r) => r.file);
   }
 
-  assetCatalogue(user: string, doc: string, page: string) {
-    const rows = this.db.query<{ file: string; etag: string | null }, [string, string, string]>(
+  private assetCatalogueRows(user: string, doc: string, page: string) {
+    return this.db.query<{ file: string; etag: string | null }, [string, string, string]>(
       "SELECT file, etag FROM assets WHERE user_id=? AND doc=? AND page=? ORDER BY file",
     ).all(user, doc, page);
+  }
+
+  assetCatalogue(user: string, doc: string, page: string) {
+    const rows = this.assetCatalogueRows(user, doc, page);
     return {
       files: rows.map(({ file }) => file),
       digests: Object.fromEntries(rows.flatMap(({ file, etag }) => etag ? [[file, etag]] : [])),
     };
+  }
+
+  /** Take the page proof and the live catalogue from the same database view. */
+  readNativeAssetCatalogue(user: string, doc: string, page: string, revision: string, sha256: string) {
+    return this.db.transaction(() => {
+      const opMode = this.isOpModePage(user, doc, page);
+      if (opMode && this.deviceRevision(user, doc, page) !== revision) return null;
+      const native = opMode ? this.reconstructDevicePage(user, doc, page) : this.getPage(user, doc, page);
+      if (!native || native.revision !== revision || sha256hex(native.bytes) !== sha256) return null;
+      const rows = this.assetCatalogueRows(user, doc, page);
+      return {
+        files: rows.map(({ file }) => file),
+        digests: Object.fromEntries(rows.map(row => [row.file, this.assetDigest(user, doc, page, row)])),
+        nativeBasis: { revision, sha256 },
+      };
+    })();
   }
 
   /** Bind the first-install image list to the binary GET /rm, even across a
