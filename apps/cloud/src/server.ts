@@ -391,6 +391,7 @@ export function startCloud(
   const nativeSyncProofHeaders = {
     "x-weft-native-sync-proof": "1", "cache-control": "private, no-store",
   };
+  const nativeHistoryHeaders = { ...nativeSyncProofHeaders, "x-weft-native-history": "1" };
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
@@ -863,7 +864,7 @@ export function startCloud(
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|overlay|native-branch|native-branch-v2)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
@@ -2538,8 +2539,9 @@ export function startCloud(
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
         const uploadBranch = kind === "native-branch" || scopedNative;
-        if (kind === "rm" || uploadBranch) {
-          if (req.method === "GET" && (!uploadBranch || scopedNative)) {
+        const historyUpload = kind === "rm-with-history";
+        if (kind === "rm" || uploadBranch || historyUpload) {
+          if (req.method === "GET" && (kind === "rm" || scopedNative)) {
             if (scopedNative) {
               if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
               const excluded = excludedUpload(user, doc);
@@ -2578,6 +2580,29 @@ export function startCloud(
             const observation = scopedNative ? {
               "x-weft-snapshot-authority": snapshotAuthority, "cache-control": "private, no-store",
             } : auth.via === "device" ? nativeSyncProofHeaders : {};
+            const historyToken = !scopedNative && auth.via === "device" &&
+              req.headers.get("x-weft-native-history") === "1" ? req.headers.get("x-device-token") : null;
+            const basisRevision = historyToken ? req.headers.get("x-base-revision") : null;
+            const basisSha = basisRevision ? req.headers.get("x-weft-native-base-sha256") : null;
+            if (basisRevision && (!basisSha || !/^[a-f0-9]{64}$/.test(basisSha))) {
+              return json({ reason: "missing-native-page-basis" }, 428, nativeHistoryHeaders);
+            }
+            if (historyToken) {
+              const basis = basisRevision && basisSha ? { revision: basisRevision, sha256: basisSha } : undefined;
+              const result = store.readNativeHistory(user, doc, page, historyToken, basis);
+              if (result.status === "unauthorized") return json({ error: "unauthorized" }, 401);
+              if (result.status === "basis-changed") return json({ reason: "missing-tablet-base" }, 412, nativeHistoryHeaders);
+              if (!result.page) return new Response(null, { status: 404, headers: CORS });
+              return new Response(result.page.bytes as unknown as BodyInit, {
+                headers: {
+                  "content-type": "application/octet-stream",
+                  "x-rm-revision": result.page.revision,
+                  ...nativeHistoryHeaders,
+                  ...(basis && { "x-weft-native-base-verified": "1" }),
+                  ...CORS,
+                },
+              });
+            }
             if (store.isOpModePage(user, doc, page)) {
               const recon = store.reconstructDevicePage(user, doc, page);
               return new Response(recon.bytes as unknown as BodyInit, {
@@ -2605,10 +2630,22 @@ export function startCloud(
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
             const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
+            const historyToken = !uploadBranch && auth.via === "device" &&
+              (historyUpload || req.headers.get("x-weft-native-history") === "1")
+              ? req.headers.get("x-device-token") : null;
+            if (historyUpload && !historyToken) return json({ error: "Device credential required" }, 403);
+            if (historyUpload && !req.headers.has("x-base-revision")) {
+              return json({ reason: "missing-native-page-basis" }, 428, nativeHistoryHeaders);
+            }
             const nativeProof = !uploadBranch && auth.via === "device" &&
-                req.headers.get("x-weft-native-sync-proof") === "1"
-              ? { baseSha256: req.headers.get("x-weft-native-base-sha256") }
+                (historyUpload || req.headers.get("x-weft-native-sync-proof") === "1")
+              ? {
+                baseSha256: req.headers.get("x-weft-native-base-sha256"),
+                ...(historyToken && { historyToken }),
+              }
               : undefined;
+            const proofHeaders = nativeProof?.historyToken ? nativeHistoryHeaders
+              : nativeProof ? nativeSyncProofHeaders : undefined;
             let proof: NativeBranchProof | undefined;
             if (uploadBranch) {
               if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
@@ -2627,8 +2664,9 @@ export function startCloud(
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
-            // A staged upload can spend time reading its body after authentication.
-            if (branchToken && store.userForDeviceToken(branchToken) !== user) {
+            // A tablet upload can spend time reading its body after authentication.
+            const writeToken = branchToken ?? historyToken;
+            if (writeToken && store.userForDeviceToken(writeToken) !== user) {
               return json({ error: "unauthorized" }, 401);
             }
             const sharedTablet = auth.via === "device" &&
@@ -2666,7 +2704,7 @@ export function startCloud(
                       : "A tablet reused an ink ID for a different stroke",
                     reason: missing ? "missing-tablet-base" : "ambiguous-tablet-ink",
                     currentRevision,
-                  }, 422, nativeProof ? nativeSyncProofHeaders : undefined);
+                  }, 422, proofHeaders);
                 }
                 throw error;
               }
@@ -2697,7 +2735,7 @@ export function startCloud(
               return json({
                 revision: result.revision, merged: result.merged,
                 ...("nativeSha256" in result && { nativeSha256: result.nativeSha256 }),
-              }, 200, nativeProof ? nativeSyncProofHeaders : undefined);
+              }, 200, proofHeaders);
             }
             if (uploadBranch) return json({ error: "native-base-unproven" }, 422);
             const guard = storageGuard(user, body.bytes.length, doc);
@@ -2715,7 +2753,7 @@ export function startCloud(
               if (nativeProof && (result.modeChanged || base.startsWith("ops:"))) {
                 return json({
                   reason: "missing-tablet-base", currentRevision: result.conflict,
-                }, 422, nativeSyncProofHeaders);
+                }, 422, proofHeaders);
               }
               return json(
                 { error: "stale-revision", currentRevision: result.conflict },
@@ -2733,7 +2771,7 @@ export function startCloud(
             return json({
               revision: result.revision,
               ...(nativeProof && { nativeSha256: result.revision }),
-            }, 200, nativeProof ? nativeSyncProofHeaders : undefined);
+            }, 200, proofHeaders);
           }
         }
         if (kind === "overlay") {

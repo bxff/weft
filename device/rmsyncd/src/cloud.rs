@@ -21,6 +21,8 @@ mod asset_install;
 
 const CLIENT_ID: &str = "rmsyncd";
 const NATIVE_SYNC_PROOF: &str = "x-weft-native-sync-proof";
+const NATIVE_HISTORY: &str = "x-weft-native-history";
+const NATIVE_BASE_VERIFIED: &str = "x-weft-native-base-verified";
 
 /// Largest source file (PDF) the daemon reads + uploads. Must match the server
 /// cap (PUT /api/documents/:doc/file, 128 MiB): a larger file is 413-rejected
@@ -157,6 +159,8 @@ struct CloudState {
     accepted_native: HashMap<String, NativeBasis>,
     #[serde(default)]
     native_sync_proof: bool,
+    #[serde(default)]
+    native_history: bool,
     /// In-memory install path, derived from the configured relay identity.
     #[serde(skip)]
     recovery_root: Option<PathBuf>,
@@ -1100,12 +1104,16 @@ async fn push_page(
     if should_skip_push(&base, last_pushed, &local_rev) {
         return true; // already in sync (see should_skip_push for the two regimes)
     }
-    let url = format!("{}/api/documents/{doc}/pages/{page}/rm", config.url);
+    // An older relay ignores unknown headers on /rm. Once this pairing has
+    // confirmed history support, an old replica must reject the write itself.
+    let route = if cloud.native_history { "rm-with-history" } else { "rm" };
+    let url = format!("{}/api/documents/{doc}/pages/{page}/{route}", config.url);
     let mut request = client.put(&url)
         .header("x-device-token", &config.token)
         .header("x-base-revision", &base)
         .header("x-client-id", CLIENT_ID)
-        .header(NATIVE_SYNC_PROOF, "1");
+        .header(NATIVE_SYNC_PROOF, "1")
+        .header(NATIVE_HISTORY, "1");
     let accepted = cloud.accepted_native_sha(&key, &base);
     let archived = (accepted.is_none() && valid_ops_revision(&base))
         .then(|| recovered_native_sha(cloud, doc, page, &base)).flatten();
@@ -1123,6 +1131,13 @@ async fn push_page(
                 cloud.live_assets_pending = true;
                 return false;
             };
+            let historical = r.headers().get(NATIVE_HISTORY).is_some_and(|value| value == "1");
+            if cloud.native_history && !historical {
+                cloud.pages_needing_revision_check.insert(key);
+                cloud.live_assets_pending = true;
+                return false;
+            }
+            cloud.native_history |= historical;
             let ack = match r.json::<PageUploadAck>().await {
                 Ok(ack) if ack.is_valid_for(&local_rev) && (!proven || ack.verified_native_sha().is_some()) => ack,
                 result => {
@@ -2690,6 +2705,7 @@ async fn pull_page_inner(
     });
     let url = format!("{}/api/documents/{doc}/pages/{page}/rm", config.url);
     let mut request = client.get(&url).header("x-device-token", &config.token);
+    let mut check_native_basis = false;
     if let Some(deadline) = deadline {
         let Some(timeout) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
             return false;
@@ -2700,6 +2716,22 @@ async fn pull_page_inner(
         }
         if let Some(saved) = verified {
             request = request.header("if-none-match", &saved.etag);
+        }
+    } else {
+        request = request.header(NATIVE_HISTORY, "1");
+        if let Some(revision) = cloud.revisions.get(&key).filter(|rev| {
+            valid_ops_revision(rev) || recovery::is_digest(rev)
+        }) {
+            let accepted = cloud.accepted_native_sha(&key, revision);
+            let archived = accepted.is_none().then(|| recovered_native_sha(cloud, doc, page, revision)).flatten();
+            // An upgraded state can offer its unchanged local bytes as a
+            // candidate. The relay still verifies the exact historical hash.
+            let candidate = cloud.pushed.get(&key).filter(|sha| **sha == local_rev && recovery::is_digest(sha));
+            if let Some(sha) = accepted.or(archived.as_deref()).or(candidate.map(String::as_str)) {
+                request = request.header("x-base-revision", revision)
+                    .header("x-weft-native-base-sha256", sha);
+                check_native_basis = true;
+            }
         }
     }
     // Until a required native read returns a complete response, a later
@@ -2712,6 +2744,21 @@ async fn pull_page_inner(
     let Ok(r) = request.send().await else {
         return false;
     };
+    if !capture {
+        let historical = r.headers().get(NATIVE_HISTORY).is_some_and(|value| value == "1");
+        if cloud.native_history && !historical {
+            return false;
+        }
+        cloud.native_history |= historical;
+        if check_native_basis && historical &&
+            !r.headers().get(NATIVE_BASE_VERIFIED).is_some_and(|value| value == "1")
+        {
+            if new_check {
+                eprintln!("cloud: relay cannot confirm the accepted basis for {doc}/{page}; keeping the tablet page");
+            }
+            return false;
+        }
+    }
     if r.status().as_u16() == 304 {
         let (Some(saved), Some(dir), Some(boundary)) =
             (verified, dir.as_deref(), durable_parent.as_deref())
@@ -3544,6 +3591,72 @@ mod tests {
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:name")], 4);
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:parent")], 5);
         assert_eq!(std::fs::read(metadata).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn ordinary_pull_keeps_the_accepted_basis_until_the_relay_proves_it() {
+        use axum::{http::{HeaderMap, StatusCode}, response::IntoResponse, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const OLD: &[u8] = b"accepted native page";
+        const NEW: &str = "next native page";
+        const OLD_MARKER: &str = "ops:0+1";
+        const NEW_MARKER: &str = "ops:0+2";
+        let old_digest = crate::store::sha256_hex(OLD);
+        let wanted_digest = old_digest.clone();
+        let stage = Arc::new(AtomicUsize::new(0));
+        let relay_stage = stage.clone();
+        let relay = Router::new()
+            .route("/api/documents/{doc}/pages/{page}/rm", get(move |headers: HeaderMap| {
+                assert_eq!(headers[NATIVE_HISTORY], "1");
+                assert_eq!(headers["x-base-revision"], OLD_MARKER);
+                assert_eq!(headers["x-weft-native-base-sha256"], wanted_digest.as_str());
+                let stage = relay_stage.load(Ordering::SeqCst);
+                async move {
+                    match stage {
+                        0 => (StatusCode::PRECONDITION_FAILED, [(NATIVE_HISTORY, "1")]).into_response(),
+                        1 => ([("x-rm-revision", NEW_MARKER), (NATIVE_HISTORY, "1"), (NATIVE_SYNC_PROOF, "1")], NEW).into_response(),
+                        _ => ([("x-rm-revision", NEW_MARKER), (NATIVE_HISTORY, "1"), (NATIVE_SYNC_PROOF, "1"),
+                            (NATIVE_BASE_VERIFIED, "1")], NEW).into_response(),
+                    }
+                }
+            }))
+            .route("/api/documents/{doc}/pages/{page}/assets", get(|| async {
+                ([(NATIVE_SYNC_PROOF, "1")], Json(serde_json::json!({
+                    "files": [], "digests": {},
+                    "nativeBasis": { "revision": NEW_MARKER, "sha256": crate::store::sha256_hex(NEW.as_bytes()) },
+                })))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let (dir, store) = stamped_store();
+        let disk = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir(disk.parent().unwrap()).unwrap();
+        std::fs::write(&disk, OLD).unwrap();
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: dir.path().to_path_buf(),
+        };
+        let client = reqwest::Client::new();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let mut cloud = CloudState::default();
+        cloud.remember_native(&key, OLD_MARKER.into(), Some(old_digest.clone()));
+        cloud.pushed.insert(key.clone(), old_digest);
+
+        for phase in [0, 1] {
+            stage.store(phase, Ordering::SeqCst);
+            assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+            assert!(cloud.pages_needing_revision_check.contains(&key));
+            assert_eq!(cloud.revisions[&key], OLD_MARKER);
+            assert_eq!(std::fs::read(&disk).unwrap(), OLD);
+        }
+        stage.store(2, Ordering::SeqCst);
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(cloud.revisions[&key], NEW_MARKER);
+        assert!(!cloud.pages_needing_revision_check.contains(&key));
+        assert_eq!(std::fs::read(&disk).unwrap(), NEW.as_bytes());
+        server.abort();
     }
 
     #[tokio::test]

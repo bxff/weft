@@ -221,3 +221,133 @@ test('a native blob write holds when another writer promotes the page before the
         cloud.stop()
     }
 })
+
+test('ordinary native reads prove a newer head belongs to the accepted history', async () => {
+    const current = relay(native(10))
+    const restored = relay(native(40))
+    try {
+        const base = current.head()
+        expect(restored.head().revision).toBe(base.revision)
+        for (const target of [current, restored]) {
+            target.store.putSnapshot(...pageKey, encodeSnapshot(native(70), { shapes: [] }))
+            target.store.recordOpChange(...pageKey, 'later-edit')
+        }
+        expect(current.head().revision).toBe(restored.head().revision)
+        expect(current.head().revision).not.toBe(base.revision)
+        const headers = {
+            'x-weft-native-history': '1',
+            [proofHeader]: '1', 'x-base-revision': base.revision, 'x-weft-native-base-sha256': digest(base.bytes),
+        }
+        const refused = await restored.request(api + '/rm', { headers })
+        expect(refused.status).toBe(412)
+        expect(refused.headers.get(proofHeader)).toBe('1')
+        expect(await refused.json()).toEqual({ reason: 'missing-tablet-base' })
+        const verified = await current.request(api + '/rm', { headers })
+        expect(verified.status).toBe(200)
+        expect(verified.headers.get('x-rm-revision')).toBe(current.head().revision)
+        expect(new Uint8Array(await verified.arrayBuffer())).toEqual(current.head().bytes)
+    } finally {
+        current.stop()
+        restored.stop()
+    }
+})
+
+test('ordinary native reads keep the tablet basis through checkpoint pruning', async () => {
+    const current = relay(native(10))
+    try {
+        const base = current.head()
+        const issued = await current.request(api + '/rm', { headers: { 'x-weft-native-history': '1' } })
+        expect(issued.status).toBe(200)
+        expect(new Uint8Array(await issued.arrayBuffer())).toEqual(base.bytes)
+        for (let i = 0; i < 12; i++) {
+            current.store.putSnapshot(...pageKey, encodeSnapshot(native(70 + i), { shapes: [] }))
+            current.store.recordOpChange(...pageKey, 'later-edit')
+        }
+        const headers = {
+            'x-weft-native-history': '1',
+            [proofHeader]: '1', 'x-base-revision': base.revision, 'x-weft-native-base-sha256': digest(base.bytes),
+        }
+        const response = await current.request(api + '/rm', { headers })
+        expect(response.status).toBe(200)
+        expect(response.headers.get('x-weft-native-base-verified')).toBe('1')
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(current.head().bytes)
+    } finally {
+        current.stop()
+    }
+})
+
+test('a history-qualified upload records the acknowledged native base for a later read', async () => {
+    const current = relay(native(10))
+    try {
+        const base = current.head()
+        const missing = await current.request(api + '/rm-with-history', {
+            method: 'PUT', body: Buffer.from(native(20)),
+        })
+        expect(missing.status).toBe(428)
+        expect(current.head()).toEqual(base)
+        const upload = await current.request(api + '/rm-with-history', {
+            method: 'PUT', body: Buffer.from(native(20)),
+            headers: { 'x-base-revision': base.revision, 'x-weft-native-base-sha256': digest(base.bytes) },
+        })
+        expect(upload.status).toBe(200)
+        expect(upload.headers.get('x-weft-native-history')).toBe('1')
+        const acknowledgement = await upload.json() as { revision: string; nativeSha256: string }
+        for (let i = 0; i < 12; i++) {
+            current.store.putSnapshot(...pageKey, encodeSnapshot(native(80 + i), { shapes: [] }))
+            current.store.recordOpChange(...pageKey, 'later-edit')
+        }
+        const response = await current.request(api + '/rm', { headers: {
+            'x-weft-native-history': '1', 'x-base-revision': acknowledgement.revision,
+            'x-weft-native-base-sha256': acknowledgement.nativeSha256,
+        } })
+        expect(response.status).toBe(200)
+        expect(response.headers.get('x-weft-native-base-verified')).toBe('1')
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(current.head().bytes)
+    } finally {
+        current.stop()
+    }
+})
+
+test('a content-addressed legacy page can advance while a different relay holds a divergent copy', async () => {
+    const consistent = startCloud({ port: 0, db: ':memory:' })
+    const divergent = relay(native(40))
+    try {
+        const base = native(10)
+        const sha = digest(base)
+        expect(consistent.store.putPage(...pageKey, '', base, 'legacy')).toEqual({ revision: sha })
+        expect(consistent.store.putPage(...pageKey, sha, native(20), 'legacy')).toEqual({ revision: digest(native(20)) })
+        const token = consistent.store.mintDeviceToken(account, 'tablet')
+        const headers = {
+            'x-weft-native-history': '1', 'x-base-revision': sha, 'x-weft-native-base-sha256': sha,
+        }
+        const response = await consistent.fetch(new Request('http://localhost' + api + '/rm', {
+            headers: { ...headers, 'x-device-token': token },
+        }))
+        expect(response.status).toBe(200)
+        expect(response.headers.get('x-weft-native-base-verified')).toBe('1')
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(native(20))
+        expect((await divergent.request(api + '/rm', { headers })).status).toBe(412)
+    } finally {
+        consistent.stop()
+        divergent.stop()
+    }
+})
+
+test('revoking a device removes its retained native proof', async () => {
+    const current = relay(native(10))
+    try {
+        const base = current.head()
+        const issued = await current.request(api + '/rm', { headers: { 'x-weft-native-history': '1' } })
+        expect(issued.status).toBe(200)
+        await issued.arrayBuffer()
+        const { db } = current.store as unknown as { db: Database }
+        const witnessCount = () => db.query<{ n: number }, []>(
+            'SELECT count(*) AS n FROM page_native_observations',
+        ).get()?.n
+        expect(witnessCount()).toBe(1)
+        current.store.revokeDeviceToken(account, current.store.listDeviceTokens(account)[0]!.id)
+        expect(witnessCount()).toBe(0)
+    } finally {
+        current.stop()
+    }
+})
