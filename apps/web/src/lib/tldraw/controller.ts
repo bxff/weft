@@ -891,9 +891,8 @@ export class StudioController {
     }
 
     get hasGuardedOutbox(): boolean {
-        return !this.disposed && (this.opts.replica?.guardedSaves === true || this.session?.hasScopedLayerOutbox === true) &&
-            this.replicaScopeCurrent() &&
-            !!this.session?.pendingCount
+        return !this.disposed && this.replicaScopeCurrent() && !!this.session?.pendingCount &&
+            (this.opts.replica?.guardedSaves === true || this.session.hasScopedLayerOutbox || this.session.hasScopedTextOutbox)
     }
 
     async exportGuardedOutbox(): Promise<Uint8Array | null> {
