@@ -1,19 +1,20 @@
 {
   "name": "@bxff/weft",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "type": "module",
   "bin": {
     "weft": "./dist/cli.js"
   },
   "scripts": {
-    "build": "bun build src/cli.ts --target=bun --packages=external --outfile=dist/cli.js",
+    "build": "bun build src/cli.ts --target=node --packages=external --outfile=dist/cli.js",
     "prepack": "bun run build",
     "test:package": "node test/package-smoke.mjs"
   },
   "files": [
-    "dist"
+    "dist/cli.js"
   ],
-  "description": "Weft tooling for reMarkable: USB notebook backup, installer, and doctor. Run it with bunx.",
+  "description": "Weft tooling for reMarkable: USB notebook backup, installer, and doctor. Run it with npx or bunx.",
+  "engines": { "node": ">=22.2.0" },
   "homepage": "https://weft.page",
   "license": "MIT",
   "publishConfig": {

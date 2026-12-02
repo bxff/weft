@@ -28,6 +28,9 @@ try {
     const bin = join(consumer, 'node_modules/.bin/weft')
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
+    assert.doesNotMatch(help, /Tablet installer/)
+    assert.equal(run('npx', ['--offline', '--no-install', '@bxff/weft', '--help'], consumer), help)
+    assert.equal(run(bin, [], consumer), help, 'no-argument pipe mode must stay noninteractive')
     for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup', 'verify-native-capture']) {
         assert.ok(help.includes(subcommand))
     }
@@ -61,6 +64,15 @@ try {
         captureId, doc, page, manifestSha256: sha256(manifest),
         local: { pageSha256: sha256(native), images: [] }, incoming: { pageSha256: sha256(native), images: [] },
     })
+    const slowStdout = 'data:text/javascript,' + encodeURIComponent(`
+        const write = process.stdout.write.bind(process.stdout)
+        process.stdout.write = (...args) => {
+            setTimeout(() => write(...args), 30)
+            return false
+        }
+    `)
+    const delayedReport = run('node', ['--import', slowStdout, bin, 'verify-native-capture', archive], consumer)
+    assert.deepEqual(JSON.parse(delayedReport), verified, 'the CLI must finish writing before exiting')
     writeFileSync(join(archive, 'incoming.rm'), 'changed')
     assert.throws(() => run(bin, ['verify-native-capture', archive], consumer),
         error => error.status === 1 && !error.stdout && /Archive hash mismatch: incoming.rm/.test(error.stderr))

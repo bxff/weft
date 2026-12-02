@@ -14,7 +14,7 @@
     },
     "apps/cli": {
       "name": "@bxff/weft",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "dependencies": {
         "yauzl": "3.4.0",
       },
