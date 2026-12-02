@@ -579,8 +579,8 @@ export class StudioController {
                     this.opts.onLabelDrafts?.('none')
                 }
             }, this.replicaUse.signal)
-            this.labelDrafts = new LabelDrafts(guardedReplicaStorage(labelOwner),
-                `page/${this.opts.docId}/${this.opts.pageId}/label-drafts/`, uuidv4(),
+            const page = [this.opts.docId, this.opts.pageId].map(encodeURIComponent).join('/')
+            this.labelDrafts = new LabelDrafts(storage, `label-drafts/${labelOwner}/${page}/`, uuidv4(),
                 () => activeOwner && !this.disposed && guardedPageScope()?.key === labelOwner && this.replicaScopeCurrent(),
                 state => this.opts.onLabelDrafts?.(state))
             void this.labelDrafts.open().catch(() => { if (this.labelDrafts?.isCurrent()) this.opts.onLabelDrafts?.('failed') })
@@ -938,9 +938,8 @@ export class StudioController {
     }
 
     get hasGuardedOutbox(): boolean {
-        return !this.disposed && (this.opts.replica?.guardedSaves === true || this.session?.hasScopedLayerOutbox === true) &&
-            this.replicaScopeCurrent() &&
-            !!this.session?.pendingCount
+        return !this.disposed && this.replicaScopeCurrent() && !!this.session?.pendingCount &&
+            (this.opts.replica?.guardedSaves === true || this.session.hasScopedLayerOutbox || this.session.hasScopedTextOutbox)
     }
 
     async exportGuardedOutbox(): Promise<Uint8Array | null> {

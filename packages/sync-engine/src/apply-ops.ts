@@ -190,14 +190,32 @@ function portableTextId(authors: ReadonlyMap<number, string>, id: CrdtId): strin
 
 export function captureTextReferences(
     doc: RmDocument, edit: RootTextEdit, intent: string, minted: ReadonlyMap<string, CrdtId>,
+    committedBasis?: RmDocument,
 ): RootTextEdit {
     const authors = doc.authorTable()
     const fromView = new Map([...minted].map(([key, id]) => [crdtIdKey(id), key]))
-    return { ...mapRootTextReferences(edit, key => {
+    let committedReference: ReturnType<typeof indexTextReferences> | undefined
+    let needsBasis = false
+    const captured = mapRootTextReferences(edit, key => {
         const [slot, clock] = key.split(':').map(Number)
         if (!Number.isSafeInteger(slot) || !Number.isSafeInteger(clock)) throw new Error('Invalid native text reference')
-        return fromView.get(key) ?? portableTextId(authors, crdtId(slot!, clock!))
-    }), textIntentId: intent }
+        const provisional = fromView.get(key)
+        if (!committedBasis && provisional) return provisional
+        const portable = portableTextId(authors, crdtId(slot!, clock!))
+        if (provisional) needsBasis = true
+        else if (committedBasis && committedBasis !== doc && !needsBasis) {
+            // A legacy pending insertion has no symbolic id in the view.
+            // Its reference still needs proof if the committed text lacks it.
+            committedReference ??= indexTextReferences(committedBasis, new Map())
+            try { committedReference(portable, true) } catch (error) {
+                if (!(error instanceof NativeTextReferenceConflict)) throw error
+                needsBasis = true
+            }
+        }
+        return portable
+    })
+    if (needsBasis && captured.expectedTextBasis === undefined) captured.expectedTextBasis = nativeTextPlanBasis(doc)
+    return { ...captured, textIntentId: intent }
 }
 
 function indexTextReferences(
