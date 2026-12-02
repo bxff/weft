@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 /**
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
@@ -23,12 +23,19 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-const command = process.argv[2]
+const inputArgs = process.argv.slice(2)
+if (!inputArgs.length && process.stdin.isTTY && process.stdout.isTTY) {
+    const { installerMenu } = await import('./installer-menu')
+    const chosen = await installerMenu()
+    if (!chosen) process.exit()
+    inputArgs.push(...chosen)
+}
+const [command, ...commandArgs] = inputArgs
 const captureUsage = 'weft verify-native-capture /absolute/path/to/capture-UUID'
 if (command === 'verify-native-capture') {
     try {
         const { values, positionals } = parseArgs({
-            args: process.argv.slice(3), allowPositionals: true,
+            args: commandArgs, allowPositionals: true,
             options: { help: { type: 'boolean', short: 'h' } },
         })
         if (values.help) {
@@ -50,7 +57,7 @@ const backupUsage = 'weft backup --output NEW_FOLDER | --dry-run'
 if (command === 'backup') {
     try {
         const { values } = parseArgs({
-            args: process.argv.slice(3),
+            args: commandArgs,
             options: { output: { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
         })
         if (values.help) {
@@ -97,7 +104,7 @@ async function confirmBackup(): Promise<boolean> {
 const flags = (() => {
     try {
         return parseArgs({
-            args: process.argv.slice(3),
+            args: commandArgs,
             options: {
                 host: { type: 'string' },
                 password: { type: 'string' },
