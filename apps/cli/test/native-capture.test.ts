@@ -219,6 +219,18 @@ test('refuses unsafe paths, per-archive file aliases and symlink and hardlink pa
     expect(() => verifyNativeCapture(alias)).toThrow('canonical absolute capture directory')
 }))
 
+test('refuses a self-consistent archive that differs from the expected receipt', () => scratch(async root => {
+    const { archive, manifest, manifestPath, save } = buildArchive(root)
+    const expected = sha256(readFileSync(manifestPath))
+    expect(verifyNativeCapture(archive, expected).manifestSha256).toBe(expected)
+
+    writeFileSync(join(archive, manifest.incoming.assets[0]!.file), localPng)
+    manifest.incoming.assets[0]!.sha256 = sha256(localPng)
+    save()
+    expect(verifyNativeCapture(archive).captureId).toBe(captureId)
+    expect(() => verifyNativeCapture(archive, expected)).toThrow('does not match the staged capture receipt')
+}))
+
 test.skipIf(!binary)('verifies good archives and detects missing image bytes after real staging and retention', async () => {
     for (const complete of [true, false]) {
         await scratch(async root => {
@@ -242,6 +254,8 @@ test.skipIf(!binary)('verifies good archives and detects missing image bytes aft
                 '--capture-local', local, '--capture-incoming', incoming, '--capture-id', captureId,
                 '--capture-doc', doc, '--capture-page', page, '--xochitl-dir', live])
             expect(staged.exitCode, staged.stderr.toString()).toBe(0)
+            const receipt = JSON.parse(staged.stdout.toString())
+            expect(receipt.manifestSha256).toMatch(/^[0-9a-f]{64}$/)
             const watcher = Bun.spawn([binary!, '--watch-native-captures', inbox, '--capture-spool', spool,
                 '--xochitl-dir', live], { stdout: 'ignore', stderr: 'pipe' })
             try {
@@ -249,15 +263,16 @@ test.skipIf(!binary)('verifies good archives and detects missing image bytes aft
                 const deadline = Date.now() + 3000
                 while (!existsSync(retained) && watcher.exitCode === null && Date.now() < deadline) await Bun.sleep(10)
                 expect(existsSync(retained)).toBe(true)
+                expect(existsSync(join(inbox, 'ready-' + captureId))).toBe(false)
                 const archive = join(spool, 'capture-' + captureId)
                 if (complete) {
-                    const checked = verifyNativeCapture(archive)
+                    const checked = verifyNativeCapture(archive, receipt.manifestSha256)
                     expect(checked.local.images).toEqual([{ name: filename, sha256: sha256(localPng) }])
                     expect(checked.incoming.images).toEqual([{ name: filename, sha256: sha256(incomingPng) }])
                 } else {
                     const manifest = JSON.parse(readFileSync(join(archive, 'capture.json'), 'utf8'))
                     expect(manifest.incoming.assets).toEqual([])
-                    expect(() => verifyNativeCapture(archive)).toThrow('incoming image is missing')
+                    expect(() => verifyNativeCapture(archive, receipt.manifestSha256)).toThrow('incoming image is missing')
                 }
             } finally {
                 watcher.kill()
