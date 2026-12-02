@@ -2079,7 +2079,7 @@ export class CloudStore {
     }
     // The stroke diff cannot see opaque native text. A concurrent stroke alone
     // must never cause a different opaque value to be acknowledged and lost.
-    if (faithful && !currentNativeBase) verifyOpaqueRootText(nextDoc, headDoc);
+    if (faithful && !currentNativeBase) verifyOpaqueRootText(nextDoc, headDoc, true);
     let after = replay;
     let savedLineage: RootTextLineage | undefined;
     if (!faithful) {
