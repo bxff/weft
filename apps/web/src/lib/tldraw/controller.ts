@@ -562,6 +562,9 @@ export class StudioController {
                 // history timeline label; CRDT identity stays authorUuid
                 historyAuthor: 'web',
                 guardedSaves,
+                ...(!guardedSaves && this.opts.replica?.account.clerkAccount && {
+                    snapshotRecoveryScope: () => this.snapshotRecoveryScope(),
+                }),
                 ...(guardedSaves && { canApplyGuardedRepair: (shape: OverlayShape) => this.canApplyGuardedRepair(shape) }),
                 ...(this.interruptedImageRecovery === 'enabled' && {
                     imageStorage: storage,
@@ -882,6 +885,27 @@ export class StudioController {
         if (!this.hasGuardedOutbox) return null
         const bytes = await this.session.readGuardedOutbox()
         return this.hasGuardedOutbox ? bytes : null
+    }
+
+    private snapshotRecoveryScope(): string | null {
+        const replica = this.opts.replica
+        return replica && !replica.guardedSaves && replica.account.clerkAccount &&
+            !this.disposed && this.replicaScopeCurrent() ? replica.account.key : null
+    }
+
+    get canRecoverLocalSnapshots(): boolean {
+        return this.snapshotRecoveryScope() !== null
+    }
+
+    async localSnapshotDraftIds(): Promise<string[]> {
+        return this.snapshotRecoveryScope() && this.session ? this.session.localSnapshotDraftIds() : []
+    }
+
+    async exportLocalSnapshotDraft(id: string): Promise<Uint8Array | null> {
+        const owner = this.snapshotRecoveryScope()
+        if (!owner || !this.session) return null
+        const bytes = await this.session.readLocalSnapshotDraft(id)
+        return owner === this.snapshotRecoveryScope() ? bytes : null
     }
 
     private readonly overlayPropsChecks = new Map<TLShape['type'], (props: object) => boolean>()
