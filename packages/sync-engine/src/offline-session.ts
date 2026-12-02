@@ -5,7 +5,7 @@
  */
 
 import { encodePublicationBytes, newPublicationId, type BrowserPublication } from './browser-publication'
-import { RmDocument, type CrdtId } from '@weft/rm-format'
+import { assertNoOpaqueRootText, RmDocument, RootTextWireConflict, type CrdtId } from '@weft/rm-format'
 import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, layerRefToId, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, resolveAcceptedTextIds, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
@@ -757,7 +757,7 @@ export class OfflineSession {
         try {
             return this.buildPendingView()
         } catch (error) {
-            if (!(error instanceof NativeTextReferenceConflict)) throw error
+            if (!(error instanceof NativeTextReferenceConflict || error instanceof RootTextWireConflict)) throw error
             // Pending replay can fail after changing its private working copy.
             // Never paint that partial result or remove the durable queue.
             this.viewIncr = null
@@ -963,6 +963,12 @@ export class OfflineSession {
         }
     }
 
+    private validateRootTextCreation(op: LocalOp): void {
+        if (op.type === 'edit-root-text' && op.create && !this.baseDoc.rootTextBlock) {
+            assertNoOpaqueRootText(this.baseDoc)
+        }
+    }
+
     /** Apply local edits: instant and durable, tablet not required. */
     async apply(ops: LocalOp[], beforeEnqueue?: () => void, publishDelayMs = 0): Promise<void> {
         // Capture the basis the caller edited, not whichever process answers
@@ -973,6 +979,7 @@ export class OfflineSession {
         const authority = authorities.size === 1 ? authorities.values().next().value! : null
         try {
             await this.writePending(async () => {
+                for (const op of captured) this.validateRootTextCreation(op)
                 beforeEnqueue?.()
                 let pendingAuthority = this.pendingRelayAuthority
                 if (this.tracksRelayAuthority) {
@@ -1064,6 +1071,7 @@ export class OfflineSession {
             const wasCommitted = this.pendingLocallyCommitted
             try {
                 const result = plan((op) => {
+                    this.validateRootTextCreation(op)
                     this.pendingOps.push(op)
                     this.pendingVersion++
                 })
