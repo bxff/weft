@@ -813,6 +813,7 @@ fn serialize_stage_manifest(capture: &Capture) -> io::Result<Vec<u8>> {
 pub(crate) struct StageReceipt {
     pub(crate) status: &'static str,
     pub(crate) directory: PathBuf,
+    pub(crate) manifest_sha256: String,
 }
 
 fn sync_inbox(inbox: &File) -> io::Result<()> {
@@ -822,7 +823,8 @@ fn sync_inbox(inbox: &File) -> io::Result<()> {
 }
 
 struct ExistingStage {
-    receipt: StageReceipt,
+    status: &'static str,
+    path: PathBuf,
     directory: File,
 }
 
@@ -857,10 +859,8 @@ fn find_stage(inbox: &CaptureDirectory, id: &str) -> io::Result<Option<ExistingS
         ));
     }
     Ok(Some(ExistingStage {
-        receipt: StageReceipt {
-            status,
-            directory: inbox.path.join(name),
-        },
+        status,
+        path: inbox.path.join(name),
         directory,
     }))
 }
@@ -880,7 +880,11 @@ fn reuse_stage(
         find_stage(inbox, id)?.ok_or_else(|| invalid("staged capture was removed during retry"))?;
     check_directory_identity(original, &existing.directory)?;
     sync_inbox(&inbox.file)?;
-    Ok(existing.receipt)
+    Ok(StageReceipt {
+        status: existing.status,
+        directory: existing.path,
+        manifest_sha256: hex::encode(Sha256::digest(manifest)),
+    })
 }
 
 fn publish_stage(
@@ -906,6 +910,7 @@ fn publish_stage(
             return Ok(StageReceipt {
                 status: "ready",
                 directory: inbox.path.join(ready),
+                manifest_sha256: hex::encode(Sha256::digest(manifest)),
             });
         }
     };

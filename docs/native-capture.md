@@ -128,7 +128,10 @@ leaves the original inbox entry unchanged. A successful stage means the job is
 ready for recovery processing. The watcher records its separate acknowledgment
 after it has verified the durable archive.
 
-The staging receipt reports the directory observed as `ready` or `retained`.
+The staging receipt reports the directory observed as `ready` or `retained`
+and its exact `manifestSha256`. The digest remains the same on a successful
+retry and after the watcher archives the manifest. Persist it with the capture
+ID to identify the expected archive even after the inbox directory has moved.
 Use the capture ID to look up its current name after the watcher moves it.
 Keep retained inputs until the adapter has observed the acknowledgment and
 finished any staging retries for that ID. Before removing inputs that must
