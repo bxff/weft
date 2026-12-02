@@ -220,6 +220,8 @@ function referencedImageFiles(document: RmDocument) {
 export interface SnapshotPublication {
   /** Old process authorities can confirm an exact receipt, never publish. */
   mayPublish?: boolean;
+  /** Part of the receipt identity for a save that requires strict text merge. */
+  nativeTextRequired?: boolean;
   id: string;
   baseSeq: number;
 }
@@ -2497,7 +2499,9 @@ export class CloudStore {
     baseRevision = "",
     checkCheckpointStorage?: (before: number, after: number) => void,
   ): SnapshotPublicationResult<T> {
-    const requestHash = publication ? (batch ? "batch:" : "") + sha256hex(bytes) : null;
+    const requestHash = publication
+      ? (batch ? "batch:" : "") + (publication.nativeTextRequired ? "native-text:" : "") + sha256hex(bytes)
+      : null;
     const write = (): SnapshotPublicationResult<T> => {
       let guardedCheckpoint: ReturnType<CloudStore["latestSnapshotReference"]> = null;
       let staleText: StaleRootText | null = null;

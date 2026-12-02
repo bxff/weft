@@ -369,7 +369,7 @@ export class StudioController {
         nativeBasis: string
         anchorBasis: Extract<LocalOp, { type: 'edit-root-text' }>
     } | null = null
-    private projectedDeviceText: { native: Uint8Array; richText: TLRichText } | null = null
+    private projectedDeviceText: { native: Uint8Array; richText: TLRichText; typedBasis?: string } | null = null
     private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText']; guardedBasis: StudioController['renderedDeviceText'] } | null = null
     private deviceTextConflict: DeviceTextConflict & { key: string | null } | null = null
     private deviceTextSaveFailed = false
@@ -892,7 +892,8 @@ export class StudioController {
 
     get hasGuardedOutbox(): boolean {
         return !this.disposed && this.replicaScopeCurrent() && !!this.session?.pendingCount &&
-            (this.opts.replica?.guardedSaves === true || this.session.hasScopedLayerOutbox || this.session.hasScopedTextOutbox)
+            (this.opts.replica?.guardedSaves === true || this.session.hasScopedLayerOutbox ||
+                this.session.hasScopedTypedOutbox || this.session.hasScopedTextOutbox)
     }
 
     async exportGuardedOutbox(): Promise<Uint8Array | null> {
@@ -2380,7 +2381,9 @@ export class StudioController {
         })
         // Pending ops can mutate the working block in place. Retain its bytes,
         // not a reference that would change under an open editor.
-        this.projectedDeviceText = { native: writeBlocks([block]), richText }
+        this.projectedDeviceText = { native: writeBlocks([block]), richText,
+            ...(import.meta.env.PUBLIC_SCOPED_EXACT_SAVES === '1' && this.snapshotRecoveryScope() &&
+                { typedBasis: nativeTextPlanBasis(doc) }) }
     }
 
     get canEditDeviceText(): boolean {
@@ -2498,17 +2501,24 @@ export class StudioController {
             if (draft.guardedBasis) {
                 await this.commitGuardedDeviceText(lines, draft.guardedBasis)
             } else {
+                const renderedTextBasis = draft.base?.typedBasis
+                const exactBasis = this.session.exactTypedSaveBasis
+                const typedBasis = exactBasis && renderedTextBasis === this.nativeTextSignature() ? exactBasis : undefined
                 await this.prepareRootTextEdit()
                 if (this.disposed) return
                 const conflict = await this.session.applyStableLocalBatch((stage) => {
                     if (this.disposed) return false
                     const current = this.session.document.rootTextBlock
-                    if (!sameBytes(draft.base?.native, current ? writeBlocks([current]) : undefined)) {
+                    if (!sameBytes(draft.base?.native, current ? writeBlocks([current]) : undefined) ||
+                        (renderedTextBasis !== undefined && renderedTextBasis !== this.nativeTextSignature())) {
                         // Leaving an unchanged editor should simply show the peer edit.
                         return !draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))
                     }
                     this.stageDeviceText(lines, (edit) => stage({ type: 'edit-root-text', ...edit }))
                     return false
+                }, renderedTextBasis === undefined ? undefined : {
+                    renderedBasis: renderedTextBasis,
+                    ...(typedBasis && { exactBasis: typedBasis }),
                 })
                 if (conflict) await this.preserveDeviceTextConflict(draft.richText, lines.map((line) => line.text).join('\n'))
             }
