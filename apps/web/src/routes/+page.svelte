@@ -79,25 +79,37 @@
                 <h2 id="pricing-heading" class="text-xl text-[var(--gray-e)]">Pricing</h2>
                 <p class="mt-2 mb-4">The hosted beta is free and doesn&rsquo;t require reMarkable Connect. These plans are for launch, with prices in USD.</p>
 
-                <div class="grid gap-3 md:grid-cols-3">
-                    <article class="plan">
-                        <h3>Weft</h3>
-                        <p class="price">Free</p>
-                        <p class="price-note">No card required</p>
-                        <p>Notebooks and PDFs opened and synced in the past 50 days stay ready in your browser within your storage allowance. Bring older files back when your tablet is online.</p>
-                        <a class="wf-link" href="/install">Try the free beta &rarr;</a>
+                <div class="pricing-stack">
+                    <article class="plan free">
+                        <div>
+                            <h3>Weft</h3>
+                            <p class="price">Free</p>
+                            <p class="price-note">No card required</p>
+                        </div>
+                        <div class="plan-description">
+                            <p>Notebooks and PDFs opened and synced in the past 50 days stay ready in your browser within your storage allowance. Bring older files back when your tablet is online.</p>
+                            <a class="wf-link" href="/install">Try the free beta &rarr;</a>
+                        </div>
                     </article>
-                    <article class="plan" style="border-top-color: var(--blue)">
-                        <h3>Weft+</h3>
-                        <p class="price">$3.99<span> / month</span></p>
-                        <p class="price-note">or $39.99/year, billed upfront</p>
-                        <p>Keep your whole library ready to edit in the browser, even with your tablet off. Includes a larger storage allowance and no inactivity cutoff.</p>
+                    <article class="plan plus">
+                        <div>
+                            <h3>Weft+</h3>
+                            <p class="price">$3.99<span> / month</span></p>
+                            <p class="price-note">or $39.99/year, billed upfront</p>
+                        </div>
+                        <div class="plan-description">
+                            <p>Keep your whole library ready to edit in the browser, even with your tablet off. Includes a larger storage allowance and no inactivity cutoff.</p>
+                        </div>
                     </article>
-                    <article class="plan">
-                        <h3>Enterprise</h3>
-                        <p class="price">Custom</p>
-                        <p>Tell us about your organization and how you want to use Weft.</p>
-                        <a class="wf-link" href="mailto:musaab.khan@protonmail.com?subject=Weft%20Enterprise">Contact us &rarr;</a>
+                    <article class="plan enterprise">
+                        <div>
+                            <h3>Enterprise</h3>
+                            <p class="price">Custom</p>
+                        </div>
+                        <div class="plan-description">
+                            <p>Tell us about your organization and how you want to use Weft.</p>
+                            <a class="wf-link" href="mailto:musaab.khan@protonmail.com?subject=Weft%20Enterprise">Contact us &rarr;</a>
+                        </div>
                     </article>
                 </div>
 
@@ -114,18 +126,65 @@
 </div>
 
 <style>
-    .plan {
-        display: flex;
-        flex-direction: column;
-        align-items: flex-start;
-        gap: .9rem;
-        padding: 1.25rem;
-        border: 1px solid var(--gray-3);
-        background: var(--gray-1);
+    .pricing-stack {
+        position: relative;
+        isolation: isolate;
+        display: grid;
+        overflow: hidden;
+        padding: clamp(.875rem, 3.6vw, 2.75rem);
+        border: 1px solid #243246;
+        border-radius: 12px;
+        background: linear-gradient(142deg, #010309, #0d1420 48%, #3c516d);
     }
-    .plan h3 { color: var(--gray-e); }
-    .price { font-size: 1.9rem; line-height: 1.1; color: var(--gray-f); }
-    .price span, .price-note { font-size: .875rem; color: var(--gray-b); }
-    .price-note { margin-top: -.55rem; }
-    .plan a { margin-top: auto; padding-top: .35rem; }
+    .pricing-stack::before {
+        position: absolute;
+        z-index: -1;
+        inset: 0;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.56' numOctaves='2' seed='17' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath d='M0 0h180v180H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
+        mix-blend-mode: overlay;
+        opacity: .17;
+        pointer-events: none;
+        content: '';
+    }
+    .plan {
+        position: relative;
+        display: grid;
+        grid-template-columns: minmax(13rem, 1fr) minmax(0, 2.1fr);
+        align-items: start;
+        gap: 1rem clamp(1.5rem, 5vw, 4rem);
+        padding: clamp(1.125rem, 2.8vw, 2rem) clamp(1.125rem, 3vw, 2.5rem);
+        border: 1px solid #46546a;
+        border-radius: 9px;
+        background: #121b28;
+        color: #b8c3d3;
+        box-shadow: 0 8px 20px #01030935;
+    }
+    .plan + .plan { margin-top: -.3rem; }
+    .free { z-index: 2; margin-right: clamp(1rem, 8vw, 6.5rem); }
+    .plus {
+        z-index: 1;
+        margin-inline: clamp(.5rem, 4vw, 3.25rem);
+        border-color: #657e9c;
+        background: #19263a;
+    }
+    .enterprise { margin-left: clamp(1rem, 8vw, 6.5rem); background: #152031; }
+    .plan h3 { color: #e1e9f4; }
+    .price { margin-top: .45rem; font-size: 1.9rem; line-height: 1.2; color: var(--gray-f); }
+    .price span, .price-note { font-size: .875rem; color: #aebcd0; }
+    .price-note { margin-top: .4rem; }
+    .plan-description { max-width: 61ch; }
+    .plan a {
+        display: inline-block;
+        margin-top: .65rem;
+        color: #93bdff;
+    }
+    @media (max-width: 720px) {
+        .plan {
+            grid-template-columns: minmax(0, 1fr);
+            gap: .75rem;
+        }
+        .free { margin-right: .75rem; }
+        .plus { margin-inline: .375rem; }
+        .enterprise { margin-left: .75rem; }
+    }
 </style>
