@@ -16,6 +16,7 @@ import {
   saveReceiptBytes,
   SnapshotUnavailable,
   type NativeBranchProof,
+  validAssetFilename,
   type SnapshotPublication,
   type StorageClass,
   type StoredFailureReport,
@@ -1733,6 +1734,13 @@ export function startCloud(
           string,
           string,
         ];
+        const revision = url.searchParams.get("for-rm-revision");
+        if (revision && auth.via === "device") {
+          const headers = { "x-weft-initial-assets": "1", "cache-control": "private, no-store" };
+          const manifest = store.readInitialAssetManifest(user, doc, page, revision);
+          return manifest ? json(manifest, 200, headers)
+            : json({ reason: "initial-page-revision-changed" }, 412, headers);
+        }
         return json(store.assetCatalogue(user, doc, page));
       }
 
@@ -1763,7 +1771,7 @@ export function startCloud(
       if (conditionalAsset && req.method === "PUT") {
         const { doc, page } = pageParams(conditionalAsset);
         const file = conditionalAsset[3]!;
-        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+        if (!validAssetFilename(file)) {
           return json({ error: "bad asset filename" }, 400);
         }
         if (auth.via !== "device") return json({ error: "Device session required" }, 403);
@@ -1792,7 +1800,7 @@ export function startCloud(
       if (assetMatch?.[3]) {
         const { doc, page } = pageParams(assetMatch);
         const file = assetMatch[3];
-        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+        if (!validAssetFilename(file)) {
           return json({ error: "bad asset filename" }, 400);
         }
         if (req.method === "PUT") {
