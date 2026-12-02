@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import { startTestRelay } from './test-relay'
 
 test.skip(process.env.PUBLIC_CLERK_SCOPED_NOTEBOOKS !== '1' || process.env.PUBLIC_GUARDED_SAVES === '1',
@@ -209,6 +210,161 @@ test('a cold notebook opens when its first Clerk account is confirmed later', as
         metadataReady.resolve()
         socketReady.resolve()
     }
+})
+
+test('an interrupted ordinary snapshot remains downloadable after a rewind and reopen', async ({ page, context, request }) => {
+    const relay = await startTestRelay()
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const path = `/app/${doc}/${sheet}`
+    const api = `${relay.origin}/api/documents/${doc}/pages/${sheet}`
+    let writes = 0
+    const remap = (headers: Record<string, string>) => {
+        if (!headers.authorization?.startsWith('Bearer fixture.')) return headers
+        const { sub } = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64url').toString())
+        return { ...headers, authorization: `Bearer dev:${sub}` }
+    }
+    await context.route(relay.origin + '/api/**', route =>
+        route.continue({ headers: remap(route.request().headers()) }))
+    await mockClerk(page, relay.origin, original)
+    try {
+        await page.goto(path)
+        await page.waitForFunction(() => (window as any).notebookTokenRequested)
+        await page.evaluate(() => (window as any).releaseNotebookToken())
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+
+        const first = page.waitForResponse(response => response.url() === api + '/snapshot' && response.request().method() === 'PUT')
+        await page.evaluate(() => (window as any).__weftController.editRootText({
+            create: {}, inserts: [{ afterKey: null, text: 'Original checkpoint' }],
+        }))
+        const accepted = await first
+        expect(accepted.ok()).toBe(true)
+        const { seq } = await accepted.json()
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        const recovery = page.getByRole('button', { name: 'Download snapshot draft' })
+        await page.getByTestId('sync-status').click()
+        await expect(page.getByTestId('sync-panel')).toBeVisible()
+        await expect(recovery).toHaveCount(0)
+        await page.getByTestId('sync-status').click()
+
+        const lostReply = Promise.withResolvers<Buffer>()
+        await page.route(api + '/snapshot', async route => {
+            if (route.request().method() !== 'PUT') return route.fallback()
+            writes++
+            const payload = route.request().postDataBuffer()!
+            const response = await route.fetch({ headers: remap(route.request().headers()) })
+            expect(response.ok()).toBe(true)
+            await response.dispose()
+            await route.abort('connectionreset')
+            lostReply.resolve(payload)
+        })
+        await page.evaluate(() => (window as any).__weftController.session.apply([
+            { type: 'create-layer', label: 'Layer from interrupted save' },
+        ]))
+        const saved = await lostReply.promise
+        const rewind = await request.post(api + '/revert', {
+            headers: { authorization: `Bearer dev:${original}` },
+            data: { toSnapshot: seq },
+        })
+        expect(rewind.ok()).toBe(true)
+
+        await page.goto(path + '?reopen')
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await expect(page.getByText('Snapshot draft saved locally', { exact: true })).toBeVisible()
+        await page.getByTestId('sync-status').click()
+        await expect(recovery).toBeVisible()
+        const downloaded = page.waitForEvent('download')
+        await recovery.click()
+        const file = await downloaded
+        expect(await readFile((await file.path())!)).toEqual(saved)
+        expect(await page.evaluate(() => (window as any).__weftController.session.document.layers()
+            .map((layer: { label: string }) => layer.label))).not.toContain('Layer from interrupted save')
+        expect(writes).toBe(1)
+
+        const id = file.suggestedFilename().slice(sheet.length + 1, -'.weft-snapshot'.length)
+        await page.evaluate(id => {
+            const w = window as any
+            const controller = w.__weftController
+            const storage = controller.session.storage
+            const get = storage.get.bind(storage)
+            storage.get = async (key: string) => {
+                const bytes = await get(key)
+                if (!key.endsWith('/' + id)) return bytes
+                storage.get = get
+                await new Promise<void>(resolve => { w.finishSnapshotDraftRead = resolve })
+                return bytes
+            }
+            w.snapshotDraftRead = controller.exportLocalSnapshotDraft(id)
+        }, id)
+        await page.waitForFunction(() => !!(window as any).finishSnapshotDraftRead)
+        await page.evaluate(owner => (window as any).selectNotebookOwner(owner), replacement)
+        expect(await page.evaluate(async () => {
+            const w = window as any
+            w.finishSnapshotDraftRead()
+            return await w.snapshotDraftRead === null
+        })).toBe(true)
+        await page.goto(path + '?reopen')
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await page.getByTestId('sync-status').click()
+        await expect(page.getByTestId('sync-panel')).toBeVisible()
+        await expect(recovery).toHaveCount(0)
+        expect(writes).toBe(1)
+    } finally {
+        await relay.stopAndWait()
+    }
+})
+
+test('the strict local snapshot transaction keeps the pending edit if retirement aborts', async ({ page, baseURL }) => {
+    const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
+    const snapshot = `/api/documents/${doc}/pages/${sheet}/snapshot`
+    let writes = 0
+    page.on('request', request => {
+        if (new URL(request.url()).pathname === snapshot && request.method() === 'PUT') writes++
+    })
+    await page.route(`${baseURL}/api/**`, route => {
+        const headers = route.request().headers()
+        if (headers.authorization?.startsWith('Bearer fixture.')) headers.authorization = `Bearer dev:${original}`
+        return route.continue({ headers })
+    })
+    await mockClerk(page, baseURL!, original)
+    await page.goto(`/app/${doc}/${sheet}`)
+    await page.waitForFunction(() => (window as any).notebookTokenRequested)
+    await page.evaluate(() => (window as any).releaseNotebookToken())
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    await page.evaluate(async () => {
+        const w = window as any
+        const session = w.__weftController.session
+        const key = session.pendingKey()
+        const { put, delete: remove } = IDBObjectStore.prototype
+        IDBObjectStore.prototype.put = function (value, id) {
+            if (typeof id === 'string' && id.startsWith('snapshot-draft-v1/')) w.snapshotDraftPut = true
+            return put.call(this, value, id)
+        }
+        IDBObjectStore.prototype.delete = function (id) {
+            if (id === key && this.transaction.durability === 'strict' && w.snapshotDraftPut) {
+                w.snapshotSealFailed = true
+                throw new Error('Fixture aborts retirement inside a strict transaction')
+            }
+            return remove.call(this, id)
+        }
+        w.resumeSnapshotSeal = () => {
+            IDBObjectStore.prototype.put = put
+            IDBObjectStore.prototype.delete = remove
+        }
+        await session.apply([{ type: 'create-layer', label: 'Keep pending until sealed' }])
+    })
+    await page.waitForFunction(() => (window as any).snapshotSealFailed)
+    expect(await page.evaluate(async () => {
+        const session = (window as any).__weftController.session
+        return { raw: !!await session.storage.get(session.pendingKey()), drafts: await session.localSnapshotDraftIds() }
+    })).toEqual({ raw: true, drafts: [] })
+    expect(writes).toBe(0)
+    await page.evaluate(async () => {
+        const w = window as any
+        w.resumeSnapshotSeal()
+        await w.__weftController.session.reconcile()
+    })
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    expect(writes).toBe(1)
 })
 
 for (const mode of ['development', 'self-host password']) {
