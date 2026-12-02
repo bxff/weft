@@ -6,7 +6,7 @@ import { decodePublicationBytes, type BrowserPublication, type BrowserReceipt } 
 import { FakeDaemon } from '../src/fake-daemon'
 import { OfflineSession } from '../src/offline-session'
 import { encodeOp } from '../src/ops'
-import { decodeSnapshotBatch, encodeSnapshot } from '../src/snapshot'
+import { decodeSnapshot, decodeSnapshotBatch, encodeSnapshot } from '../src/snapshot'
 import { MemoryStorage, type StorageEntry } from '../src/storage'
 import type { ObserveOperationAuthority, ObservePageAuthority, Transport } from '../src/transport'
 import { EngineFailure } from '../src/types'
@@ -133,6 +133,49 @@ test('a lost exact receipt replays its original prefix and an ordinary text suff
         expect(session.document.rootTextBlock).toBeTruthy()
         expect(legacy).toEqual(['snapshot'])
         expect(await store.get(pending)).toBeNull()
+    } finally { session.dispose() }
+})
+
+test('a mixed suffix behind an exact layer is archived before either ordinary write', async () => {
+    const { transport, flags, attempts } = relay()
+    const store = scopedStorage()
+    const session = await open(transport, store)
+    let appendAttempts = 0
+    let snapshotAttempts = 0
+    const draftPrefix = `snapshot-draft-v1/${scope}/${doc}/${page}/`
+    const append = transport.appendOps!.bind(transport)
+    transport.appendOps = async (...args) => {
+        expect(await store.keys(draftPrefix)).toHaveLength(1)
+        appendAttempts++
+        return append(...args)
+    }
+    transport.putSnapshot = async () => {
+        expect(await store.keys(draftPrefix)).toHaveLength(1)
+        snapshotAttempts++
+        throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'test snapshot refused' })
+    }
+    try {
+        await drain(session)
+        flags.lost = true
+        await session.apply([layer('Exact layer')])
+        await session.apply([stroke('shape:suffix'),
+            { type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'Retained suffix' }] }])
+        await drain(session)
+        expect(appendAttempts).toBe(0)
+        expect(snapshotAttempts).toBe(0)
+
+        flags.lost = false
+        await drain(session)
+        expect(appendAttempts).toBe(1)
+        expect(snapshotAttempts).toBe(1)
+        expect(attempts.every(attempt => JSON.stringify(attempt) === JSON.stringify(attempts[0]))).toBe(true)
+        expect(session.document.layers().filter(x => x.label === 'Exact layer')).toHaveLength(1)
+        const ids = await session.localSnapshotDraftIds()
+        expect(ids).toHaveLength(1)
+        const recovered = decodeSnapshot((await session.readLocalSnapshotDraft(ids[0]!))!)
+        const text = RmDocument.parse(recovered.rm).rootTextBlock!.text
+        expect(linearizeRootText(text).flatMap(p => p.spans.map(s => s.text)).join('')).toBe('Retained suffix')
+        expect(recovered.overlay.shapes.map(shape => shape.shapeId)).toContain('shape:suffix')
     } finally { session.dispose() }
 })
 
