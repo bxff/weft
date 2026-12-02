@@ -2269,7 +2269,7 @@ export function startCloud(
         }
         if (!isBatch && req.method === "GET") {
           const textAliasSeq = url.searchParams.get("guarded-text-aliases");
-          if (nativeTextConvergence && guardedSaves && textAliasSeq !== null) {
+          if (nativeTextConvergence && textAliasSeq !== null) {
             const seq = Number(textAliasSeq);
             if (!/^\d+$/.test(textAliasSeq) || !Number.isSafeInteger(seq) || seq <= 0) {
               return json({ error: "Invalid text checkpoint" }, 400);
@@ -2278,7 +2278,7 @@ export function startCloud(
             if (!aliases) return json({ error: "Text checkpoint is no longer retained" }, 404);
             return json({ seq, aliases }, 200, {
               "cache-control": "private, no-store", "x-weft-snapshot-authority": snapshotAuthority,
-              "x-weft-guarded-save": "1",
+              ...(guardedSaves ? { "x-weft-guarded-save": "1" } : {}),
             });
           }
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
