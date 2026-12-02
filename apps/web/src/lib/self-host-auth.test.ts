@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { getAuthToken, selfHostLogin, signOut } from './auth'
+import { fetchBlobUrl } from './authedAsset'
+import { libraryCacheScope } from './library-cache'
 import { connection, setCloudUrl } from './settings'
 import { openSource } from './sourceFile'
 import { resetTransport, transport } from './transport'
@@ -190,6 +192,52 @@ test('a cold hosted PDF open takes its owner from the authenticated session', as
         expect(new Uint8Array(handle.data)).toEqual(new Uint8Array([42]))
         user = { id: 'different-reader' }
         expect(handle.isCurrent()).toBe(false)
+    } finally {
+        await signOut()
+        Reflect.deleteProperty(host, '__WEFT_CLERK_MOCK__')
+        mock.mockRestore()
+    }
+})
+
+test.each(['issuer', 'provider'] as const)('browser assets follow the selected Clerk %s', async boundary => {
+    const subject = 'fixture-asset-owner'
+    let bearer = ''
+    const host = Object.assign(window, {
+        __WEFT_CLERK_MOCK__: {
+            user: { id: subject },
+            session: { async getToken() { return bearer } },
+            async signOut() {},
+        },
+    })
+    const select = (provider: string, issuer: string) => {
+        localStorage.setItem('weft-clerk-pk', provider)
+        localStorage.setItem(`weft-clerk-active/${encodeURIComponent(firstRelay)}/${encodeURIComponent(provider)}`,
+            JSON.stringify(['clerk', issuer, subject]))
+        bearer = `fixture.${btoa(JSON.stringify({ sub: subject, iss: issuer, exp: Date.now() / 1000 + 600 }))}.signature`
+    }
+    const requests: string[] = []
+    const mock = mockFetch(async (_input, init) => {
+        const auth = new Headers(init?.headers).get('authorization')
+        expect(auth).toBe(`Bearer ${bearer}`)
+        requests.push(auth!)
+        return new Response(new Uint8Array([requests.length]))
+    })
+    try {
+        const issuer = 'https://first-issuer.fixture.invalid'
+        const provider = `fixture-${boundary}`
+        select(provider, issuer)
+        const originalScope = libraryCacheScope()
+        expect(originalScope).toBeTruthy()
+        const path = `/api/documents/asset-${boundary}/cover`
+        const originalUrl = await fetchBlobUrl(path)
+        expect(originalUrl).toBeTruthy()
+        select(boundary === 'provider' ? provider + '-next' : provider,
+            boundary === 'issuer' ? 'https://second-issuer.fixture.invalid' : issuer)
+        expect(libraryCacheScope()).not.toBe(originalScope)
+        const nextUrl = await fetchBlobUrl(path)
+        expect(nextUrl).toBeTruthy()
+        expect(nextUrl).not.toBe(originalUrl)
+        expect(requests).toHaveLength(2)
     } finally {
         await signOut()
         Reflect.deleteProperty(host, '__WEFT_CLERK_MOCK__')

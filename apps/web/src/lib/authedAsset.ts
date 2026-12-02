@@ -16,7 +16,14 @@ export async function authHeaders(relay = apiBase()): Promise<Record<string, str
     return token ? { authorization: `Bearer ${token}` } : {}
 }
 
-// path -> object URL, bounded LRU. Object URLs hold their Blob until revoked,
+/** An offline cache may still be read under its selected account. A bearer
+ * that arrives during a refresh must belong to that same account. */
+export function assetHeadersMatchSelection(headers: Record<string, string>, scope: string | null): boolean {
+    const bearer = headers.authorization?.slice('Bearer '.length)
+    return !bearer || (scope !== null && libraryCacheScope(bearer) === scope)
+}
+
+// Scoped path -> object URL, bounded LRU. Object URLs hold their Blob until revoked,
 // so cap the cache and revoke on eviction. (Map insertion order = LRU order;
 // re-inserting on hit moves an entry to the most-recent end.)
 const MAX_BLOBS = 256
@@ -40,23 +47,31 @@ export function clearAssetMisses(): void {
 
 /** Fetch an API binary path with auth and return a blob: URL (or null). */
 export async function fetchBlobUrl(path: string): Promise<string | null> {
-    const cached = blobCache.get(path)
-    if (cached) {
-        blobCache.delete(path)
-        blobCache.set(path, cached) // mark most-recently-used
-        return cached
-    }
-    const missedAt = missCache.get(path)
-    if (missedAt !== undefined) {
-        if (Date.now() < missedAt + MISS_TTL_MS) return null
-        missCache.delete(path)
-    }
     try {
-        const r = await fetch(`${apiBase()}${path}`, {
-            headers: await authHeaders(),
-        })
+        const relay = apiBase()
+        const initialScope = libraryCacheScope()
+        const initialHeaders = initialScope ? undefined : await authHeaders(relay)
+        const scope = libraryCacheScope()
+        if (!scope || (initialScope !== null && initialScope !== scope)) return null
+        const current = () => apiBase() === relay && libraryCacheScope() === scope
+        const key = `${scope}/${path}`
+        const cached = blobCache.get(key)
+        if (cached) {
+            blobCache.delete(key)
+            blobCache.set(key, cached) // mark most-recently-used
+            return cached
+        }
+        const missedAt = missCache.get(key)
+        if (missedAt !== undefined) {
+            if (Date.now() < missedAt + MISS_TTL_MS) return null
+            missCache.delete(key)
+        }
+        const headers = initialHeaders ?? await authHeaders(relay)
+        if (!current() || !assetHeadersMatchSelection(headers, scope)) return null
+        const r = await fetch(`${relay}${path}`, { headers })
+        if (!current()) return null
         if (r.status === 204 || r.status === 404) {
-            missCache.set(path, Date.now())
+            missCache.set(key, Date.now())
             if (missCache.size > 1024) {
                 const oldest = missCache.keys().next().value as string
                 missCache.delete(oldest)
@@ -64,8 +79,10 @@ export async function fetchBlobUrl(path: string): Promise<string | null> {
             return null
         }
         if (!r.ok) return null
-        const url = URL.createObjectURL(await r.blob())
-        blobCache.set(path, url)
+        const blob = await r.blob()
+        if (!current()) return null
+        const url = URL.createObjectURL(blob)
+        blobCache.set(key, url)
         // evict + revoke the oldest entries past the cap
         while (blobCache.size > MAX_BLOBS) {
             const oldest = blobCache.keys().next().value as string
@@ -303,7 +320,7 @@ export async function fetchDataUrl(
             // content validator so they cannot preserve a stale cache hit.
             const etag = observed && /^"[0-9a-f]{64}"$/.test(observed.etag) ? observed.etag : null
             const headers = attempt === 0 ? await firstHeaders : await authHeaders(relay)
-            if (!headers || !current()) return null
+            if (!headers || !current() || !assetHeadersMatchSelection(headers, scope)) return null
             const response = await fetch(`${relay}${path}`, {
                 cache: 'no-store',
                 signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
