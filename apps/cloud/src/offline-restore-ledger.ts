@@ -4,6 +4,7 @@ import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtemp
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { backupBlobReferences, verifyAndSyncBlob } from "./backup";
 import { drainAccountPurge, initAccountPurge, stageAccountPurge } from "./account-purge";
+import { creemLedger } from "./creem-billing";
 
 export const RESTORE_LEDGER_KEY = "restore-deletion-ledger-id";
 const inside = (path: string, tree: string) => {
@@ -195,6 +196,9 @@ export function restoreWithLedger(options: {
       if (db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(RESTORE_LEDGER_KEY)?.value !== deployment) {
         throw new Error("Wrong archive identity");
       }
+      // Older archives need the same billing schema as normal relay startup
+      // before purge can install fences on its reviewed tables.
+      creemLedger(db).initialize();
       initAccountPurge(db);
       replayDeletionFences(db, intents);
       for (const { user_id } of intents) {
