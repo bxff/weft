@@ -30,7 +30,7 @@ import { basename, dirname, join, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
-import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import {
   reconstructRm,
@@ -197,6 +197,21 @@ function sha256hex(bytes: Uint8Array): string {
   const hasher = new Bun.CryptoHasher("sha256");
   hasher.update(bytes);
   return hasher.digest("hex");
+}
+
+export function validAssetFilename(name: string): boolean {
+  return name.trim() === name && /^[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g)$/.test(name);
+}
+
+function referencedImageFiles(document: RmDocument) {
+  const required = new Set<string>();
+  const missingAssets = new Set<string>();
+  for (const [, item] of document.tree().walk()) {
+    if (item.kind !== "image") continue;
+    if (item.filename) required.add(item.filename);
+    else missingAssets.add("<unresolved image>");
+  }
+  return { required, missingAssets };
 }
 
 export interface SnapshotPublication {
@@ -2198,6 +2213,9 @@ export class CloudStore {
         }
       }
     }
+    // The stroke diff cannot see opaque native text. A concurrent stroke alone
+    // must never cause a different opaque value to be acknowledged and lost.
+    if (faithful && !currentNativeBase) verifyOpaqueRootText(nextDoc, headDoc, true);
     let after = replay;
     let savedLineage: RootTextLineage | undefined;
     if (!faithful) {
@@ -2874,13 +2892,7 @@ export class CloudStore {
       const overlay: OverlayDocument = checkpoint?.overlay ?? (legacyOverlay ? JSON.parse(legacyOverlay) : { shapes: [] });
       foldOverlayOps(overlay, ops);
       const nativeSha256 = sha256hex(native);
-      const required = new Set<string>();
-      const missingAssets = new Set<string>();
-      for (const [, item] of RmDocument.parse(native).tree().walk()) {
-        if (item.kind !== "image") continue;
-        if (item.filename) required.add(item.filename);
-        else missingAssets.add("<unresolved image>");
-      }
+      const { required, missingAssets } = referencedImageFiles(RmDocument.parse(native));
       const assets = [];
       for (const { file, etag } of rows) {
         // Export preflight only needs to know whether the referenced row
@@ -2919,6 +2931,52 @@ export class CloudStore {
       files: rows.map(({ file }) => file),
       digests: Object.fromEntries(rows.flatMap(({ file, etag }) => etag ? [[file, etag]] : [])),
     };
+  }
+
+  /** Bind the first-install image list to the binary GET /rm, even across a
+   * restore that reuses a revision number. No overlay or recovery download. */
+  readInitialAssetManifest(user: string, doc: string, page: string, revision: string) {
+    return this.db.transaction(() => {
+      const opMode = this.isOpModePage(user, doc, page);
+      if (opMode && this.deviceRevision(user, doc, page) !== revision) return null;
+      const native = opMode ? this.reconstructDevicePage(user, doc, page) : this.getPage(user, doc, page);
+      if (!native || native.revision !== revision) return null;
+      const head = { revision, nativeSha256: sha256hex(native.bytes) };
+
+      let references: ReturnType<typeof referencedImageFiles> | undefined;
+      try {
+        const document = RmDocument.parse(native.bytes);
+        // Preserve ordinary legacy sync for images the current codec cannot
+        // inspect. An opaque image or group is no proof of an empty list.
+        const opaque = document.blocks.some(block => block.type === "raw" &&
+          (block.blockType === BlockType.SceneImageItem || block.blockType === BlockType.SceneImageInfo ||
+            block.blockType === BlockType.SceneGroupItem));
+        if (!opaque) references = referencedImageFiles(document);
+      } catch {
+        // Unknown .rm formats, including pre-v6 blobs, stay importable.
+      }
+      if (!references || [...references.required].some(name => !validAssetFilename(name))) {
+        return { ...head, status: "unsupported", ...this.assetCatalogue(user, doc, page) };
+      }
+
+      const { required, missingAssets } = references;
+      const assets: { name: string; sha256: string }[] = [];
+      if (required.size) {
+        const { files, digests } = this.assetCatalogue(user, doc, page);
+        const available = new Set(files);
+        for (const name of required) {
+          if (!available.has(name)) {
+            missingAssets.add(name);
+            continue;
+          }
+          const sha256 = digests[name];
+          const legacyBytes = sha256 ? null : this.getAsset(user, doc, page, name);
+          if (!sha256 && !legacyBytes) throw new Error("Initial page asset disappeared");
+          assets.push({ name, sha256: sha256 ?? sha256hex(legacyBytes!) });
+        }
+      }
+      return { ...head, status: "verified", assets, missingAssets: [...missingAssets] };
+    })();
   }
 
   getAsset(

@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 use crate::recovery::{self, AssetDigest, Checkpoint};
 use crate::server::AppState;
 use crate::store::{Store, WriteError};
+
+mod asset_install;
 
 const CLIENT_ID: &str = "rmsyncd";
 
@@ -199,6 +201,14 @@ struct CloudState {
     /// Kept beside the old mtime map so older daemons can still read the state.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     asset_digests: HashMap<String, String>,
+    #[serde(skip)]
+    asset_install_intents: Option<asset_install::Intents>,
+    #[serde(skip)]
+    asset_install_intents_unavailable: bool,
+    #[serde(skip)]
+    page_install_intents: Option<asset_install::Intents>,
+    #[serde(skip)]
+    page_install_intents_unavailable: bool,
     /// Verified local file generations. Recheck against the digest on startup.
     #[serde(skip)]
     asset_file_stamps: HashMap<String, AssetFileStamp>,
@@ -309,6 +319,38 @@ fn reconcile_state_identity(loaded: CloudState, identity: &str) -> CloudState {
     }
 }
 
+fn load_asset_install_intents(state_path: &Path, store: &Store, cloud: &mut CloudState) {
+    match asset_install::Intents::open(state_path, &cloud.cloud_identity) {
+        Ok(mut intents) => {
+            intents.recover(store, &mut cloud.asset_digests);
+            cloud.asset_install_intents = Some(intents);
+            cloud.asset_install_intents_unavailable = false;
+        }
+        Err(error) => {
+            if !cloud.asset_install_intents_unavailable {
+                eprintln!("cloud: could not open first-page asset intents ({error}); holding asset uploads");
+            }
+            cloud.asset_install_intents_unavailable = true;
+        }
+    }
+}
+
+fn load_page_install_intents(state_path: &Path, store: &Store, cloud: &mut CloudState) {
+    match asset_install::Intents::open_pages(state_path, &cloud.cloud_identity) {
+        Ok(mut intents) => {
+            intents.recover_pages(store, &cloud.pushed);
+            cloud.page_install_intents = Some(intents);
+            cloud.page_install_intents_unavailable = false;
+        }
+        Err(error) => {
+            if !cloud.page_install_intents_unavailable {
+                eprintln!("cloud: could not open first-page intents ({error}); holding native uploads");
+            }
+            cloud.page_install_intents_unavailable = true;
+        }
+    }
+}
+
 pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
     tokio::spawn(async move {
         // Timeouts are load-bearing: suspend pauses CLOCK_MONOTONIC, so pooled
@@ -347,6 +389,8 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
             Err(_) => CloudState::default(), // genuinely absent: fresh install
         };
         cloud = reconcile_state_identity(cloud, &identity);
+        load_asset_install_intents(&state_path, &state.store, &mut cloud);
+        load_page_install_intents(&state_path, &state.store, &mut cloud);
         if std::env::var("WEFT_TABLET_RECOVERY").as_deref() == Ok("1") {
             let root = state_path.with_file_name("recovery-v1");
             match recovery::Budget::open(&root) {
@@ -405,7 +449,7 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
             .await;
             startup_sweeps_left = u8::from(cloud.transient_upload_failure);
         }
-        save(&state_path, &cloud);
+        save(&state_path, &mut cloud);
 
         let mut ticks: u64 = 0;
         loop {
@@ -421,7 +465,7 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                         // to the server's 403 backstop.
                         if !cloud.exclusions.iter().any(|e| e == &doc) {
                             push_page(&state, &client, &config, &mut cloud, &doc, &page).await;
-                            save(&state_path, &cloud);
+                            save(&state_path, &mut cloud);
                         }
                     }
                 }
@@ -433,7 +477,7 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                 // reload per window) without a fixed lead on every edit.
                 _ = wake_pages.notified() => {
                     pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
-                    save(&state_path, &cloud);
+                    save(&state_path, &mut cloud);
                     loop {
                         let mut more = false;
                         let cooldown = tokio::time::sleep(std::time::Duration::from_millis(700));
@@ -448,14 +492,14 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                             break;
                         }
                         pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
-                            save(&state_path, &cloud);
+                            save(&state_path, &mut cloud);
                     }
                 }
                 _ = wake_assets.notified() => {
                     // Assets can change without an .rm revision. Sweep their
                     // lightweight validators, never hash every local image.
                     reconcile_current_pulls(&state, &client, &config, &mut cloud, &mut sweep_etag).await;
-                    save(&state_path, &cloud);
+                    save(&state_path, &mut cloud);
                 }
                 // Remote doc-list change (rename/move/template/open): apply it to
                 // xochitl immediately instead of on the fallback tick.
@@ -468,6 +512,20 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                 }
                 _ = tick.tick() => {
                     ticks += 1;
+                    if cloud.asset_install_intents_unavailable {
+                        load_asset_install_intents(&state_path, &state.store, &mut cloud);
+                        if !cloud.asset_install_intents_unavailable {
+                            sweep_etag = None;
+                            startup_sweeps_left = 2;
+                        }
+                    }
+                    if cloud.page_install_intents_unavailable {
+                        load_page_install_intents(&state_path, &state.store, &mut cloud);
+                        if !cloud.page_install_intents_unavailable {
+                            sweep_etag = None;
+                            startup_sweeps_left = 2;
+                        }
+                    }
                     // Fallback change pull (WS wake is the fast path).
                     pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
                     // Pull cloud doc-list edits before pushing local state, so the
@@ -502,7 +560,7 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                         // Retry interrupted asset reads after ordinary sync.
                         reconcile_current_pulls(&state, &client, &config, &mut cloud, &mut sweep_etag).await;
                     }
-                    save(&state_path, &cloud);
+                    save(&state_path, &mut cloud);
                 }
             }
         }
@@ -594,15 +652,23 @@ async fn pull_last_opened(state: &AppState, client: &reqwest::Client, config: &C
     }
 }
 
-fn save(path: &PathBuf, cloud: &CloudState) -> bool {
+fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
     // The feed cursor and deferred pages must be one atomic update. Neither a
     // failed write nor a crash may save the cursor without the deferred edit.
-    let saved = serde_json::to_vec(cloud)
-        .map_err(std::io::Error::other)
-        .and_then(|json| crate::store::atomic_write(path, &json));
+    let retire = cloud.asset_install_intents.iter().chain(cloud.page_install_intents.iter())
+        .any(asset_install::Intents::needs_retirement);
+    let saved = serde_json::to_vec(cloud).map_err(std::io::Error::other).and_then(|json| {
+        if retire { crate::store::atomic_write_durable(path, &json) }
+        else { crate::store::atomic_write(path, &json) }
+    });
     if let Err(error) = saved {
         eprintln!("cloud: could not save local sync state ({error})");
         return false;
+    }
+    if retire {
+        for intents in cloud.asset_install_intents.iter_mut().chain(cloud.page_install_intents.iter_mut()) {
+            intents.retire_saved();
+        }
     }
     true
 }
@@ -956,6 +1022,13 @@ async fn push_page(
     };
     let base = cloud.revisions.get(&key).cloned().unwrap_or_default();
     let last_pushed = cloud.pushed.get(&key).map(String::as_str);
+    if cloud.page_install_intents_unavailable || cloud.page_install_intents.as_ref().is_some_and(|intents| {
+        intents.proves(&key, &local_rev, last_pushed)
+    }) {
+        // An interrupted relay download must go through the pull retry, even
+        // if its rename triggered an ordinary tablet change notification.
+        return false;
+    }
     if should_skip_push(&base, last_pushed, &local_rev) {
         return true; // already in sync (see should_skip_push for the two regimes)
     }
@@ -990,6 +1063,9 @@ async fn push_page(
             if !merged {
                 cloud.deferred_pages.remove(&key);
                 cloud.revisions.insert(key.clone(), ack.revision);
+            }
+            if let Some(intents) = cloud.page_install_intents.as_mut() {
+                intents.settle(&key);
             }
             cloud.pushed.insert(key, local_rev.clone());
             eprintln!("cloud: pushed {doc}/{page}");
@@ -1074,6 +1150,11 @@ async fn push_assets(
     doc: &str,
     page: &str,
 ) {
+    if cloud.asset_install_intents_unavailable {
+        // The local directory can contain a downloaded image whose proof is
+        // temporarily unreadable. Wait before presenting any image as local.
+        return;
+    }
     let dir = state.store.xochitl_dir.join(doc).join(page);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return; // no asset dir: nothing to push
@@ -1125,6 +1206,13 @@ async fn push_assets(
             }
             continue;
         }
+        if cloud.asset_install_intents.as_ref().is_some_and(|intents| {
+            intents.proves(&key, &digest, confirmed.as_deref())
+        }) {
+            // A pull may have renamed the image without certifying its
+            // directory. Startup pushes before it reconciles relay state.
+            continue;
+        }
         let url = format!(
             "{}/api/documents/{doc}/pages/{page}/assets/{name}",
             config.url
@@ -1155,6 +1243,9 @@ async fn push_assets(
             }
             if let Some(stamp) = stamp {
                 cloud.asset_file_stamps.insert(key.clone(), stamp);
+            }
+            if let Some(intents) = cloud.asset_install_intents.as_mut() {
+                intents.settle(&key);
             }
             cloud.asset_digests.insert(key, digest);
         }
@@ -1545,7 +1636,9 @@ async fn reconcile_pulls(
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
             });
-            if needs_pull(cloud.revisions.get(&key).map(String::as_str), cloud_rev)
+            let pending_install = cloud.page_install_intents.as_ref().is_some_and(|intents| intents.is_pending(&key));
+            if (needs_pull(cloud.revisions.get(&key).map(String::as_str), cloud_rev)
+                || (pending_install && !cloud_rev.is_empty()))
                 && !pull_page(state, client, config, cloud, &doc.id, &page.id).await
             {
                 all_ok = false;
@@ -1852,6 +1945,24 @@ fn linked_live_asset(path: &std::path::Path) -> Option<(PathBuf, std::fs::Metada
     metadata.is_file().then_some((target, metadata))
 }
 
+fn initial_link_target(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let directory = parent.canonicalize().ok()?;
+    let link = std::fs::read_link(path).ok()?;
+    let relative = if link.is_absolute() {
+        link.strip_prefix(parent).or_else(|_| link.strip_prefix(&directory)).ok()?
+    } else {
+        &link
+    };
+    if relative.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return None;
+    }
+    let (target, _) = linked_live_asset(path)?;
+    // A chained link would need its own directory proof in addition to the
+    // target's. Initial installs only reuse a single link inside this page.
+    (target == directory.join(relative)).then_some(target)
+}
+
 fn asset_response_digest(response: &reqwest::Response) -> Option<&str> {
     response.headers().get("etag")?.to_str().ok()?
         .strip_prefix('"')?.strip_suffix('"').filter(|digest| recovery::is_digest(digest))
@@ -1867,10 +1978,49 @@ fn read_live_asset(path: &std::path::Path) -> Option<Vec<u8>> {
 
 enum AssetRefresh<'a> {
     MissingOnly,
-    VerifyExisting {
-        confirmed: Option<&'a str>,
-        remote: Option<&'a str>,
+    Initial { remote: &'a str },
+    VerifyExisting { remote: Option<&'a str> },
+}
+
+#[derive(Deserialize)]
+struct AssetCatalogue {
+    files: Vec<String>,
+    #[serde(default)]
+    digests: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitialAssetManifest {
+    revision: String,
+    native_sha256: String,
+    #[serde(flatten)]
+    entries: InitialAssets,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+enum InitialAssets {
+    Verified {
+        assets: Vec<AssetDigest>,
+        #[serde(rename = "missingAssets")]
+        missing: Vec<String>,
     },
+    Unsupported(AssetCatalogue),
+}
+
+fn certify_manifest_asset(store: &Store, doc: &str, page: &str, path: &Path, remote: &str) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else { return false };
+    let target = if metadata.is_symlink() {
+        let Some(target) = initial_link_target(path) else { return false };
+        target
+    } else if metadata.is_file() {
+        path.to_path_buf()
+    } else {
+        return false;
+    };
+    read_live_asset(&target).is_some_and(|bytes| crate::store::sha256_hex(&bytes) == remote)
+        && store.certify_initial_asset(doc, page, &target).is_ok()
 }
 
 fn recovery_dir(cloud: &CloudState, doc: &str, page: &str) -> Option<PathBuf> {
@@ -1889,19 +2039,23 @@ async fn pull_asset(
     expected: Option<&str>,
     refresh: AssetRefresh<'_>,
     sidecar: Option<(&std::path::Path, &mut Vec<String>)>,
-    budget: Option<&mut recovery::Budget>,
+    cloud: &mut CloudState,
     deadline: Option<tokio::time::Instant>,
 ) -> Option<(bool, Option<AssetVersion>)> {
     if !crate::store::valid_asset_filename(name) {
         return None;
     }
     let local = store.xochitl_dir.join(doc).join(page).join(name);
+    let key = format!("{doc}/{page}/{name}");
     let mut sidecar = sidecar;
     let mut replace_if = None;
+    let confirmed = cloud.asset_digests.get(&key).map(String::as_str);
     let remote_digest = match refresh {
-        AssetRefresh::VerifyExisting { remote, .. } => remote,
+        AssetRefresh::VerifyExisting { remote } => remote,
+        AssetRefresh::Initial { remote } => Some(remote),
         AssetRefresh::MissingOnly => None,
     };
+    let initial = matches!(refresh, AssetRefresh::Initial { .. });
     if let Some(hash) = expected {
         let (dir, staged) = sidecar.as_mut()?;
         if recovery::has_asset(dir, hash) {
@@ -1911,36 +2065,49 @@ async fn pull_asset(
         // retained copy. Commit the exact verified bytes, not a hard link.
         if let Some(bytes) = read_live_asset(&local).filter(|bytes| crate::store::sha256_hex(bytes) == hash) {
             staged.push(hash.to_owned());
-            recovery::save_asset(dir, hash, &bytes, budget).ok()?;
+            recovery::save_asset(dir, hash, &bytes, cloud.recovery_budget.as_mut()).ok()?;
             return Some((false, None));
         }
     } else {
         // Links to existing resources within the page remain readable, but
         // replacement is restricted to regular files at the exact path.
         match std::fs::symlink_metadata(&local) {
+            Ok(meta) if meta.is_symlink() && initial => {
+                return certify_manifest_asset(store, doc, page, &local, remote_digest?).then_some((false, None));
+            }
             Ok(meta) if meta.is_symlink() && linked_live_asset(&local).is_some() => return Some((false, None)),
             Ok(meta) if meta.is_file() => {
-                let AssetRefresh::VerifyExisting { confirmed, remote: Some(remote) } = refresh else {
+                let Some(remote) = remote_digest else {
                     return Some((false, None));
                 };
-                if confirmed == Some(remote) {
+                if !initial && confirmed == Some(remote) {
                     return Some((false, None)); // no remote change to this filename
                 }
                 let mtime = meta.modified().ok().and_then(mtime_value_ms);
                 let bytes = read_live_asset(&local)?;
                 let sha256 = crate::store::sha256_hex(&bytes);
                 if remote == sha256 {
+                    if initial {
+                        store.certify_initial_asset(doc, page, &local).ok()?;
+                    }
                     return Some((false, mtime.map(|mtime| AssetVersion { mtime, sha256 })));
                 }
-                let Some(confirmed) = confirmed else {
-                    // Older state files only know the timestamp. A differing
-                    // asset must stay local until there is a confirmed base.
-                    return Some((false, None));
-                };
-                if confirmed != sha256 {
+                let proved = confirmed == Some(sha256.as_str()) || initial
+                    && cloud.asset_install_intents.as_ref().is_some_and(|intents| intents.proves(&key, &sha256, confirmed));
+                if !proved {
+                    if confirmed.is_none() && !initial {
+                        // Older state files only know the timestamp.
+                        return Some((false, None));
+                    }
                     return None; // keep the catalogue pending while a local edit still needs to upload
                 }
-                replace_if = Some(confirmed);
+                if initial {
+                    // Before replacing the durable proof, make this exact
+                    // predecessor durable. Earlier generations must no longer
+                    // be able to reappear after a crash.
+                    store.certify_initial_asset(doc, page, &local).ok()?;
+                }
+                replace_if = Some(sha256);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return None,
@@ -1987,20 +2154,31 @@ async fn pull_asset(
     if let Some(hash) = expected {
         let (dir, staged) = sidecar?;
         staged.push(hash.to_owned());
-        recovery::save_asset(dir, hash, &bytes, budget).ok()?;
+        recovery::save_asset(dir, hash, &bytes, cloud.recovery_budget.as_mut()).ok()?;
         // Never acknowledge a sidecar fetch as a local device asset upload.
         return Some((false, None));
     }
-    let mtime = if let Some(before) = replace_if {
-        store.write_asset_if(doc, page, name, &bytes, || {
-            std::fs::symlink_metadata(&local).is_ok_and(|metadata| metadata.is_file()) &&
-                read_live_asset(&local).is_some_and(|current| crate::store::sha256_hex(&current) == before)
-        }).ok()?
-    } else {
-        store.write_asset_if(doc, page, name, &bytes, || {
-            matches!(std::fs::symlink_metadata(&local), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        }).ok()?
-    };
+    let mtime = store.write_asset_if(doc, page, name, &bytes, initial, || {
+        if initial {
+            let Some(intents) = cloud.asset_install_intents.as_mut() else { return false };
+            if let Err(error) = intents.record(&key, confirmed, replace_if.as_deref(), &digest) {
+                eprintln!("cloud: could not record first-page asset {key} ({error})");
+                return false;
+            }
+        }
+        // Check after the intent fsync, immediately before the image rename.
+        match replace_if.as_deref() {
+            Some(before) => std::fs::symlink_metadata(&local).is_ok_and(|metadata| metadata.is_file())
+                && read_live_asset(&local).is_some_and(|current| crate::store::sha256_hex(&current) == before),
+            None => matches!(std::fs::symlink_metadata(&local), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+        }
+    }).ok()?;
+    if initial {
+        cloud.asset_digests.insert(key.clone(), digest.clone());
+        if let Some(intents) = cloud.asset_install_intents.as_mut() {
+            intents.settle(&key);
+        }
+    }
     Some((true, mtime.map(|mtime| AssetVersion { mtime, sha256: digest })))
 }
 
@@ -2016,47 +2194,64 @@ async fn pull_assets(
     changed: &mut Vec<String>,
     deadline: Option<tokio::time::Instant>,
     refresh_confirmed: bool,
+    initial_page: Option<(&str, &str)>,
 ) -> Option<()> {
-    let legacy;
+    let listed;
+    let mut initial = false;
     let mut catalog_digests = HashMap::new();
     let entries = match manifest {
         Some(assets) => assets,
         None => {
-            #[derive(Deserialize)]
-            struct Names {
-                files: Vec<String>,
-                #[serde(default)]
-                digests: HashMap<String, String>,
-            }
-            let response = client
+            let mut request = client
                 .get(format!(
                     "{}/api/documents/{doc}/pages/{page}/assets",
                     config.url
                 ))
-                .header("x-device-token", &config.token)
-                .send()
-                .await
-                .ok()?;
-            if response.status().as_u16() == 404 {
+                .header("x-device-token", &config.token);
+            if let Some((revision, _)) = initial_page {
+                request = request.query(&[("for-rm-revision", revision)]);
+            }
+            let response = request.send().await.ok()?;
+            let protocol = response.headers().get("x-weft-initial-assets");
+            if response.status().as_u16() == 404 && protocol.is_none() {
                 // Very old relay with no assets route.
                 return Some(());
             }
-            let catalog = response
-                .error_for_status()
-                .ok()?
-                .json::<Names>()
-                .await
-                .ok()?;
-            catalog_digests = catalog.digests;
-            legacy = catalog.files
-                .into_iter()
-                .filter(|name| crate::store::valid_asset_filename(name))
-                .map(|name| AssetDigest {
-                    name,
-                    sha256: String::new(),
-                })
-                .collect::<Vec<_>>();
-            &legacy
+            let catalog = if let Some(protocol) = protocol {
+                let (revision, digest) = initial_page?;
+                if protocol != "1" {
+                    return None;
+                }
+                let proof = bounded_json::<InitialAssetManifest>(response.error_for_status().ok()?, RECOVERY_RESPONSE_LIMIT).await?;
+                if proof.revision != revision || proof.native_sha256 != digest {
+                    return None;
+                }
+                proof.entries
+            } else {
+                InitialAssets::Unsupported(response.error_for_status().ok()?.json::<AssetCatalogue>().await.ok()?)
+            };
+            listed = match catalog {
+                InitialAssets::Verified { assets, missing } => {
+                    let mut seen = HashSet::with_capacity(assets.len());
+                    if !missing.is_empty() || !assets.iter().all(|asset| {
+                        crate::store::valid_asset_filename(&asset.name)
+                            && recovery::is_digest(&asset.sha256)
+                            && seen.insert(&asset.name)
+                    }) {
+                        return None;
+                    }
+                    initial = true;
+                    assets
+                }
+                InitialAssets::Unsupported(catalog) => {
+                    catalog_digests = catalog.digests;
+                    catalog.files.into_iter()
+                        .filter(|name| crate::store::valid_asset_filename(name))
+                        .map(|name| AssetDigest { name, sha256: String::new() })
+                        .collect()
+                }
+            };
+            &listed
         }
     };
     let mut complete = true;
@@ -2066,9 +2261,10 @@ async fn pull_assets(
         }
         let digest = (!asset.sha256.is_empty()).then_some(asset.sha256.as_str());
         let key = format!("{doc}/{page}/{}", asset.name);
-        let refresh = if refresh_confirmed {
+        let refresh = if initial {
+            AssetRefresh::Initial { remote: digest? }
+        } else if refresh_confirmed {
             AssetRefresh::VerifyExisting {
-                confirmed: cloud.asset_digests.get(&key).map(String::as_str),
                 remote: catalog_digests.get(&asset.name).map(String::as_str).filter(|digest| recovery::is_digest(digest)),
             }
         } else {
@@ -2081,10 +2277,10 @@ async fn pull_assets(
             doc,
             page,
             &asset.name,
-            digest,
+            if initial { None } else { digest },
             refresh,
             sidecar.as_mut().map(|(dir, staged)| (*dir, &mut **staged)),
-            cloud.recovery_budget.as_mut(),
+            cloud,
             deadline,
         )
         .await
@@ -2096,11 +2292,25 @@ async fn pull_assets(
             // Do not echo newly installed ordinary sync assets upstream.
             cloud.assets.insert(key.clone(), stamp.mtime);
             cloud.asset_file_stamps.remove(&key);
-            cloud.asset_digests.insert(key, stamp.sha256);
+            cloud.asset_digests.insert(key.clone(), stamp.sha256);
+            if initial {
+                if let Some(intents) = cloud.asset_install_intents.as_mut() {
+                    intents.settle(&key);
+                }
+            }
         }
         if replaced {
             changed.push(format!("{doc}/{page}/{}", asset.name));
         }
+    }
+    if initial && complete {
+        // A local writer could replace an earlier asset while a later one is
+        // downloading, including with identical bytes at a new inode or link.
+        // Verify and flush the current installed set before publishing the page.
+        let dir = state.store.xochitl_dir.join(doc).join(page);
+        complete = entries.iter().all(|asset| {
+            certify_manifest_asset(&state.store, doc, page, &dir.join(&asset.name), &asset.sha256)
+        });
     }
     complete.then_some(())
 }
@@ -2120,7 +2330,7 @@ async fn reconcile_live_assets(
         return false;
     }
     let mut changed = Vec::new();
-    let complete = pull_assets(state, client, config, cloud, doc, page, None, None, &mut changed, None, true)
+    let complete = pull_assets(state, client, config, cloud, doc, page, None, None, &mut changed, None, true, None)
         .await
         .is_some();
     if let Some(conn) = &state.dbus {
@@ -2367,6 +2577,7 @@ async fn pull_page_inner(
             &mut Vec::new(),
             deadline,
             false,
+            None,
         )
         .await
         .is_some();
@@ -2404,19 +2615,26 @@ async fn pull_page_inner(
         );
         return false;
     }
-    if capture {
+    if capture || cloud.page_install_intents_unavailable {
         return false;
     }
-    if !native_changed {
+    let last_pushed = cloud.pushed.get(&key).map(String::as_str);
+    let pending_install = cloud.page_install_intents.as_ref().is_some_and(|intents| {
+        intents.proves(&key, &local_rev, last_pushed)
+    });
+    if !native_changed && !pending_install {
         cloud.deferred_pages.remove(&key);
         cloud.revisions.insert(key.clone(), cloud_rev);
+        if let Some(intents) = cloud.page_install_intents.as_mut() {
+            intents.settle(&key);
+        }
         cloud.pushed.insert(key, fetched_rev);
         return true;
     }
 
     // A differing page that the tablet has not pushed cannot be overwritten.
     // Push it using the existing causal base and let the relay merge first.
-    if native_changed && has_unpushed_local(&local_rev, cloud.pushed.get(&key).map(String::as_str))
+    if !pending_install && has_unpushed_local(&local_rev, last_pushed)
     {
         if matches!(mode, PullMode::AfterUpload) {
             // Both copies stay intact and the caller keeps this change pending.
@@ -2440,6 +2658,7 @@ async fn pull_page_inner(
         &mut changed,
         None,
         false,
+        ((local_rev.is_empty() || pending_install) && !cloud_rev.is_empty()).then_some((cloud_rev.as_str(), fetched_rev.as_str())),
     )
     .await
     .is_none()
@@ -2447,7 +2666,17 @@ async fn pull_page_inner(
         // Leave the page revision pending until its listed assets can be read.
         return false;
     }
-    match state.store.write_page(doc, page, &local_rev, &bytes).await {
+    let result = if pending_install && !native_changed {
+        state.store.certify_initial_page(doc, page, &local_rev).await
+    } else if let Some(intents) = cloud.page_install_intents.as_mut().filter(|_| local_rev.is_empty() || pending_install) {
+        state.store.write_initial_page(doc, page, &local_rev, &bytes, || {
+            intents.record(&key, cloud.pushed.get(&key).map(String::as_str),
+                (!local_rev.is_empty()).then_some(local_rev.as_str()), &fetched_rev)
+        }).await
+    } else {
+        state.store.write_page(doc, page, &local_rev, &bytes).await
+    };
+    match result {
         Ok(_) => changed.push(format!("{doc}/{page}.rm")),
         Err(WriteError::StaleRevision { current }) => {
             eprintln!(
@@ -2463,6 +2692,9 @@ async fn pull_page_inner(
     }
     cloud.deferred_pages.remove(&key);
     cloud.revisions.insert(key.clone(), cloud_rev);
+    if let Some(intents) = cloud.page_install_intents.as_mut() {
+        intents.settle(&key);
+    }
     cloud.pushed.insert(key, fetched_rev);
     if let Some(conn) = &state.dbus {
         crate::dbus::trigger_reload(conn, doc, &changed).await;
@@ -3292,7 +3524,7 @@ mod tests {
             stage.store(s, Ordering::Relaxed);
             pull_changes(&state, &client, &config, &mut saved, &state_path).await;
             assert_eq!(saved.since, 500, "a new revision still needs a confirmed outcome");
-            assert!(save(&state_path, &saved));
+            assert!(save(&state_path, &mut saved));
             saved = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
             assert_eq!(saved.deferred_pages[&key].refusal.revision, "ops:2+1");
             assert_eq!(saved.revisions[&key], "ops:1+1");
@@ -3528,7 +3760,7 @@ mod tests {
                 reconcile_pulls(&state, &client, &config, &mut cloud, &docs, &mut etag, false).await;
             } else {
                 pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
-                assert!(save(&state_path, &cloud));
+                assert!(save(&state_path, &mut cloud));
                 cloud = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
             }
             let (bytes, hash) = state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap();
@@ -3623,6 +3855,286 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_install_requires_the_exact_manifest_and_preserves_existing_assets() {
+        use axum::{extract::Query, response::IntoResponse, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const URL: &str = "/api/documents/{doc}/pages/{page}";
+        const NATIVE: &str = "page referencing photo";
+        const EDIT: &str = "another edit of the installed page";
+        const ASSET: &str = "photo.png";
+        const PHOTO: &[u8] = b"confirmed photo";
+        const SECOND: &str = "second.png";
+        const DIRTY: &[u8] = b"independent local photo";
+        const REVISION: &str = "ops:5+1";
+        let disk = tempfile::tempdir().unwrap();
+        let path = disk.path().join(STAMP_DOC).join(STAMP_PAGE).join(ASSET);
+        let retarget = path.clone();
+        let step = Arc::new(AtomicUsize::new(0));
+        let asset_gets = Arc::new(AtomicUsize::new(0));
+        let asset_puts = Arc::new(AtomicUsize::new(0));
+        let page_step = step.clone();
+        let list_step = step.clone();
+        let photo_step = step.clone();
+        let downloads = asset_gets.clone();
+        let uploads = asset_puts.clone();
+        let relay = Router::new()
+            .route(&format!("{URL}/rm"), get(move || {
+                let step = page_step.load(Ordering::SeqCst);
+                async move {
+                    if step == 5 { ([("x-rm-revision", "ops:6+1")], EDIT) }
+                    else { ([("x-rm-revision", REVISION)], NATIVE) }
+                }
+            }))
+            .route(&format!("{URL}/assets"), get(move |Query(query): Query<HashMap<String, String>>| {
+                let step = list_step.load(Ordering::SeqCst);
+                async move {
+                    if step == 5 {
+                        assert!(query.is_empty(), "existing pages use the legacy catalogue unchanged");
+                        return Json(serde_json::json!({ "files": [ASSET] })).into_response();
+                    }
+                    assert_eq!(query.get("for-rm-revision").map(String::as_str), Some(REVISION));
+                    if step == 6 {
+                        return ([("x-weft-initial-assets", "1")], Json(serde_json::json!({
+                            "revision": REVISION, "nativeSha256": crate::store::sha256_hex(NATIVE.as_bytes()),
+                            "status": "unsupported", "files": [ASSET],
+                        }))).into_response();
+                    }
+                    let revision = if step == 0 { "ops:3+1" } else { REVISION };
+                    let native = if step == 1 { EDIT } else { NATIVE };
+                    let sha = crate::store::sha256_hex(if step == 8 { DIRTY } else { PHOTO });
+                    let mut assets = vec![serde_json::json!({ "name": ASSET, "sha256": sha })];
+                    if step == 2 { assets.push(assets[0].clone()); }
+                    if step == 7 {
+                        assets.push(serde_json::json!({ "name": SECOND, "sha256": sha }));
+                    }
+                    ([("x-weft-initial-assets", "1")], Json(serde_json::json!({
+                        "revision": revision, "nativeSha256": crate::store::sha256_hex(native.as_bytes()),
+                        "status": "verified", "assets": assets, "missingAssets": [],
+                    }))).into_response()
+                }
+            }))
+            .route(&format!("{URL}/assets/{ASSET}"), get(move || {
+                let step = photo_step.load(Ordering::SeqCst);
+                downloads.fetch_add(1, Ordering::SeqCst);
+                async move { if matches!(step, 3 | 8) { DIRTY } else { PHOTO } }
+            }))
+            .route(&format!("{URL}/assets/{SECOND}"), get(move || {
+                let link = retarget.clone();
+                async move {
+                    std::fs::remove_file(&link).unwrap();
+                    std::os::unix::fs::symlink(format!("alternate/{ASSET}"), link).unwrap();
+                    PHOTO
+                }
+            }))
+            .route(&format!("{URL}/assets/{{name}}/replace"), axum::routing::put(move || {
+                uploads.fetch_add(1, Ordering::SeqCst);
+                async { axum::http::StatusCode::CONFLICT }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let state = AppState {
+            store: Store::new(disk.path().to_path_buf()), dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: disk.path().to_path_buf(),
+        };
+        let client = reqwest::Client::new();
+        let mut cloud = CloudState::default();
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        for variant in 0..=3 {
+            step.store(variant, Ordering::SeqCst);
+            assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+            assert!(state.store.read_page(STAMP_DOC, STAMP_PAGE).is_none());
+            assert!(!cloud.revisions.contains_key(&key));
+            assert!(!path.exists());
+        }
+        assert_eq!(asset_gets.load(Ordering::SeqCst), 1, "only the valid wire manifest reaches the asset GET");
+
+        step.store(4, Ordering::SeqCst);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, DIRTY).unwrap();
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(std::fs::read(&path).unwrap(), DIRTY);
+        assert!(!cloud.revisions.contains_key(&key));
+        std::fs::remove_file(&path).unwrap();
+        let state_path = disk.path().join("cloud-state.json");
+        cloud.cloud_identity = "test".to_owned();
+        load_asset_install_intents(&state_path, &state.store, &mut cloud);
+        crate::store::fail_directory_sync_once(path.parent().unwrap());
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(std::fs::read(&path).unwrap(), PHOTO, "rename happened before directory failure");
+        let asset_key = format!("{key}/{ASSET}");
+        assert!(!cloud.asset_digests.contains_key(&asset_key));
+        assert!(save(&state_path, &mut cloud));
+        assert!(cloud.asset_install_intents.as_ref().unwrap().proves(
+            &asset_key, &crate::store::sha256_hex(PHOTO), None,
+        ));
+
+        step.store(8, Ordering::SeqCst);
+        crate::store::fail_directory_sync_once(path.parent().unwrap());
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(std::fs::read(&path).unwrap(), PHOTO, "do not replace the proof until its predecessor is durable");
+        assert_eq!(asset_gets.load(Ordering::SeqCst), 2);
+        step.store(4, Ordering::SeqCst);
+
+        // Startup also retries certification before its first push. If that
+        // fails, the downloaded bytes must not look like a tablet upload.
+        cloud = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let journal = state_path.with_file_name("initial-asset-installs-v1");
+        let inaccessible = journal.with_extension("offline");
+        std::fs::rename(&journal, &inaccessible).unwrap();
+        std::fs::write(&journal, b"storage unavailable").unwrap();
+        load_asset_install_intents(&state_path, &state.store, &mut cloud);
+        assert!(cloud.asset_install_intents_unavailable);
+        push_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await;
+        assert_eq!(asset_puts.load(Ordering::SeqCst), 0, "an unreadable journal must hold asset uploads");
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::rename(inaccessible, journal).unwrap();
+        crate::store::fail_directory_sync_once(path.parent().unwrap());
+        load_asset_install_intents(&state_path, &state.store, &mut cloud);
+        assert!(!cloud.asset_install_intents_unavailable);
+        assert!(!cloud.asset_digests.contains_key(&asset_key));
+        push_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await;
+        assert_eq!(asset_puts.load(Ordering::SeqCst), 0, "startup must not echo an uncertified pull");
+        let unrelated = path.with_file_name("local.png");
+        std::fs::write(&unrelated, DIRTY).unwrap();
+        push_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await;
+        assert_eq!(asset_puts.load(Ordering::SeqCst), 1, "a real local photo must still upload");
+        std::fs::remove_file(unrelated).unwrap();
+
+        // A retry that sees the exact image still needs to certify the
+        // directory before it can advance the digest or install the page.
+        crate::store::fail_directory_sync_once(path.parent().unwrap());
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(!cloud.asset_digests.contains_key(&asset_key));
+        assert!(!cloud.revisions.contains_key(&key));
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, NATIVE.as_bytes());
+        assert_eq!(cloud.revisions[&key], REVISION);
+        assert_eq!(asset_gets.load(Ordering::SeqCst), 2, "the matching cached image requires no download");
+
+        step.store(5, Ordering::SeqCst);
+        std::fs::write(&path, DIRTY).unwrap();
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, EDIT.as_bytes());
+        assert_eq!(std::fs::read(&path).unwrap(), DIRTY);
+        assert_eq!(asset_gets.load(Ordering::SeqCst), 2);
+
+        step.store(6, Ordering::SeqCst);
+        std::fs::remove_file(state.store.page_path(STAMP_DOC, STAMP_PAGE)).unwrap();
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, NATIVE.as_bytes());
+        assert_eq!(std::fs::read(&path).unwrap(), DIRTY, "unsupported native formats retain legacy behavior");
+        assert_eq!(asset_gets.load(Ordering::SeqCst), 2);
+
+        step.store(4, Ordering::SeqCst);
+        std::fs::remove_file(state.store.page_path(STAMP_DOC, STAMP_PAGE)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let nested = path.parent().unwrap().join("originals");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join(ASSET), PHOTO).unwrap();
+        std::os::unix::fs::symlink(format!("originals/{ASSET}"), &path).unwrap();
+        crate::store::fail_directory_sync_once(&nested.canonicalize().unwrap());
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(state.store.read_page(STAMP_DOC, STAMP_PAGE).is_none());
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(std::fs::read(&path).unwrap(), PHOTO);
+        assert_eq!(asset_gets.load(Ordering::SeqCst), 2, "certify matching linked bytes without downloading");
+
+        std::fs::remove_file(state.store.page_path(STAMP_DOC, STAMP_PAGE)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let alternate = path.parent().unwrap().join("staging");
+        std::fs::create_dir(&alternate).unwrap();
+        std::os::unix::fs::symlink(format!("../originals/{ASSET}"), alternate.join(ASSET)).unwrap();
+        std::os::unix::fs::symlink(format!("staging/{ASSET}"), &path).unwrap();
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(state.store.read_page(STAMP_DOC, STAMP_PAGE).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), PHOTO, "a deferred linked asset remains intact");
+
+        step.store(7, Ordering::SeqCst);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(format!("originals/{ASSET}"), &path).unwrap();
+        let alternate = path.parent().unwrap().join("alternate");
+        std::fs::create_dir(&alternate).unwrap();
+        std::fs::write(alternate.join(ASSET), PHOTO).unwrap();
+        crate::store::fail_directory_sync_once(&alternate.canonicalize().unwrap());
+        // The second download replaces the first link with identical bytes.
+        // Its target still needs to be flushed before the page is installed.
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(state.store.read_page(STAMP_DOC, STAMP_PAGE).is_none());
+        assert_eq!(std::fs::read(path.with_file_name(SECOND)).unwrap(), PHOTO);
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn first_page_rename_failure_keeps_the_pull_and_revision_pending_across_restart() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const NATIVE: &str = "downloaded native page";
+        const LATEST: &str = "new relay version of the page";
+        let advanced = Arc::new(AtomicBool::new(false));
+        let puts = Arc::new(AtomicUsize::new(0));
+        let page_version = advanced.clone();
+        let requests = puts.clone();
+        let relay = Router::new()
+            .route("/api/documents/{doc}/pages/{page}/rm", get(move || {
+                let advanced = page_version.load(Ordering::SeqCst);
+                async move {
+                    if advanced { ([("x-rm-revision", "ops:5+1")], LATEST) }
+                    else { ([("x-rm-revision", "ops:4+1")], NATIVE) }
+                }
+            }).put(move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+            }))
+            .route("/api/documents/{doc}/pages/{page}/assets", get(|| async {
+                Json(serde_json::json!({"files": []}))
+            }));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", socket.local_addr().unwrap()), token: String::new() };
+        let server = tokio::spawn(async move { axum::serve(socket, relay).await.unwrap() });
+        let disk = tempfile::tempdir().unwrap();
+        let state = AppState {
+            store: Store::new(disk.path().to_path_buf()), dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: disk.path().to_path_buf(),
+        };
+        let state_path = disk.path().join("cloud-state.json");
+        let document = disk.path().join(STAMP_DOC);
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let client = reqwest::Client::new();
+        let mut cloud = CloudState { cloud_identity: "paired relay".to_owned(), ..CloudState::default() };
+        load_page_install_intents(&state_path, &state.store, &mut cloud);
+        crate::store::fail_directory_sync_once(&document);
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, NATIVE.as_bytes());
+        assert!(!cloud.revisions.contains_key(&key));
+        assert!(save(&state_path, &mut cloud));
+
+        cloud = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        load_page_install_intents(&state_path, &state.store, &mut cloud);
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(puts.load(Ordering::SeqCst), 0);
+        crate::store::fail_directory_sync_once(&document);
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(!cloud.revisions.contains_key(&key));
+
+        advanced.store(true, Ordering::SeqCst);
+        crate::store::fail_directory_sync_once(&document);
+        assert!(!pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, NATIVE.as_bytes(),
+            "a later download must keep the predecessor while its rename is still uncertain");
+        assert!(pull_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(state.store.read_page(STAMP_DOC, STAMP_PAGE).unwrap().0, LATEST.as_bytes());
+        assert_eq!(cloud.revisions[&key], "ops:5+1");
+        assert_eq!(puts.load(Ordering::SeqCst), 0);
+        assert!(save(&state_path, &mut cloud));
+        assert!(!cloud.page_install_intents.as_ref().unwrap().needs_retirement());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn asset_replacement_requires_a_confirmed_base_and_matching_catalogue() {
         use axum::{routing::get, Router};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3653,14 +4165,18 @@ mod tests {
         let old = crate::store::sha256_hex(b"original");
         let current = crate::store::sha256_hex(b"replacement");
         let stale = crate::store::sha256_hex(b"different catalogue bytes");
+        let mut cloud = CloudState::default();
         for (confirmed, remote, success, expected) in [
             (None, current.as_str(), true, b"original".as_slice()),
             (Some(old.as_str()), stale.as_str(), false, b"original".as_slice()),
             (Some(old.as_str()), current.as_str(), false, b"local edit during fetch".as_slice()),
         ] {
+            if let Some(confirmed) = confirmed {
+                cloud.asset_digests.insert(format!("{STAMP_DOC}/{STAMP_PAGE}/{name}"), confirmed.to_owned());
+            }
             let result = pull_asset(
                 &store, &client, &config, STAMP_DOC, STAMP_PAGE, name, None,
-                AssetRefresh::VerifyExisting { confirmed, remote: Some(remote) }, None, None, None,
+                AssetRefresh::VerifyExisting { remote: Some(remote) }, None, &mut cloud, None,
             ).await;
             assert_eq!(result.is_some(), success);
             assert_eq!(std::fs::read(&local).unwrap(), expected);
@@ -3756,8 +4272,7 @@ mod tests {
         let remote = crate::store::sha256_hex(b"remote replacement");
         let linked = pull_asset(
             &state.store, &client, &config, STAMP_DOC, STAMP_PAGE, "new.png", None,
-            AssetRefresh::VerifyExisting { confirmed: Some(&old), remote: Some(&remote) },
-            None, None, None,
+            AssetRefresh::VerifyExisting { remote: Some(&remote) }, None, &mut cloud, None,
         ).await;
         assert!(matches!(linked, Some((false, None))));
         assert!(std::fs::symlink_metadata(dir.join("new.png")).unwrap().is_symlink());
@@ -4053,6 +4568,7 @@ mod tests {
             &mut changed,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -4076,6 +4592,7 @@ mod tests {
             &mut changed,
             None,
             false,
+            None,
         )
         .await
         .unwrap();

@@ -85,9 +85,24 @@ test('a second tab sweeps idle replicas and keeps an open page checkpoint', asyn
     await expect.poll(() => page.evaluate(async name =>
         (await navigator.locks.query()).held?.some(lock => lock.name === name), name)).toBe(true)
 
-    await seedPressure(page, active)
-    await page.goto('/library')
     const remaining = () => checkpointPresence(page, active)
+    const indexLock = 'weft-replica-index'
+    await editor.evaluate(lock => new Promise<void>(acquired => {
+        void navigator.locks.request(lock, () => new Promise<void>(release => {
+            window.addEventListener('release-replica-index', () => release(), { once: true })
+            acquired()
+        }))
+    }), indexLock)
+    try {
+        await seedPressure(page, active)
+        await page.goto('/library')
+        await expect.poll(() => page.evaluate(async lock =>
+            (await navigator.locks.query()).pending?.some(request => request.name === lock), indexLock,
+        )).toBe(true)
+        expect(await remaining()).toEqual([[true, true], [true, true]])
+    } finally {
+        await editor.evaluate(() => window.dispatchEvent(new Event('release-replica-index')))
+    }
     await expect.poll(remaining).toEqual([[true, true], [false, false]])
     await editor.close()
     await page.reload()

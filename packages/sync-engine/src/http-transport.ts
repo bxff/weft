@@ -477,16 +477,21 @@ export class HttpTransport implements Transport {
     async guardedTextAliases(doc: string, page: string, seq: number, authority: string):
         Promise<Readonly<Record<string, string>> | undefined> {
         const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/snapshot?guarded-text-aliases=${seq}`)
-        if (r.headers.get('x-weft-snapshot-authority') !== authority || r.headers.get('x-weft-guarded-save') !== '1') {
+        // An already-accepted publication can need this exact checkpoint even
+        // when the relay has paused fresh guarded writes.
+        if (r.headers.get('x-weft-snapshot-authority') !== authority) {
             throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'Relay authority changed while checking native text IDs' })
         }
         const operation = 'GET verified native text IDs'
         expectOkReply(r, operation)
         const contentType = r.headers.get('content-type')?.split(';')[0]
-        // The previous guarded relay responds to this query with its ordinary
-        // native checkpoint. It has no relocated logical identities.
+        // The older guarded relay may answer with its ordinary checkpoint. In
+        // paused mode that reply alone cannot prove the absence of aliases.
         if (contentType === 'application/octet-stream' && r.headers.get('x-snapshot-seq') === String(seq)) {
             await r.body?.cancel()
+            if (r.headers.get('x-weft-guarded-save') !== '1') {
+                throw new EngineFailure({ _tag: 'GuardedSaveHeld', cause: 'The paused relay did not verify native text IDs' })
+            }
             return
         }
         if (contentType !== 'application/json') throw invalidReply(operation)

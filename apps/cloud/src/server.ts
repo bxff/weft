@@ -16,6 +16,7 @@ import {
   saveReceiptBytes,
   SnapshotUnavailable,
   type NativeBranchProof,
+  validAssetFilename,
   type SnapshotPublication,
   type StorageClass,
   type StoredFailureReport,
@@ -1733,6 +1734,13 @@ export function startCloud(
           string,
           string,
         ];
+        const revision = url.searchParams.get("for-rm-revision");
+        if (revision && auth.via === "device") {
+          const headers = { "x-weft-initial-assets": "1", "cache-control": "private, no-store" };
+          const manifest = store.readInitialAssetManifest(user, doc, page, revision);
+          return manifest ? json(manifest, 200, headers)
+            : json({ reason: "initial-page-revision-changed" }, 412, headers);
+        }
         return json(store.assetCatalogue(user, doc, page));
       }
 
@@ -1763,7 +1771,7 @@ export function startCloud(
       if (conditionalAsset && req.method === "PUT") {
         const { doc, page } = pageParams(conditionalAsset);
         const file = conditionalAsset[3]!;
-        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+        if (!validAssetFilename(file)) {
           return json({ error: "bad asset filename" }, 400);
         }
         if (auth.via !== "device") return json({ error: "Device session required" }, 403);
@@ -1792,7 +1800,7 @@ export function startCloud(
       if (assetMatch?.[3]) {
         const { doc, page } = pageParams(assetMatch);
         const file = assetMatch[3];
-        if (!/^[A-Za-z0-9_-]{1,64}\.(png|jpe?g)$/.test(file)) {
+        if (!validAssetFilename(file)) {
           return json({ error: "bad asset filename" }, 400);
         }
         if (req.method === "PUT") {
@@ -2270,7 +2278,7 @@ export function startCloud(
         }
         if (!isBatch && req.method === "GET") {
           const textAliasSeq = url.searchParams.get("guarded-text-aliases");
-          if (nativeTextConvergence && guardedSaves && textAliasSeq !== null) {
+          if (nativeTextConvergence && textAliasSeq !== null) {
             const seq = Number(textAliasSeq);
             if (!/^\d+$/.test(textAliasSeq) || !Number.isSafeInteger(seq) || seq <= 0) {
               return json({ error: "Invalid text checkpoint" }, 400);
@@ -2279,7 +2287,7 @@ export function startCloud(
             if (!aliases) return json({ error: "Text checkpoint is no longer retained" }, 404);
             return json({ seq, aliases }, 200, {
               "cache-control": "private, no-store", "x-weft-snapshot-authority": snapshotAuthority,
-              "x-weft-guarded-save": "1",
+              ...(guardedSaves ? { "x-weft-guarded-save": "1" } : {}),
             });
           }
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
