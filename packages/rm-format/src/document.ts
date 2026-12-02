@@ -19,6 +19,7 @@ import {
 import { type Line, type Image } from './scene-items'
 import { lww, type LwwValue } from './crdt-id'
 import { SceneTree, buildTree, displayedRootTextBlock } from './scene-tree'
+import { textItemClockSpan } from './text-doc'
 
 export class RmDocument {
     readonly blocks: RmBlock[]
@@ -205,13 +206,7 @@ export class RmDocument {
             }
             if (block.type !== 'rootText') continue
             for (const item of block.textItems) {
-                const span =
-                    item.deletedLength > 0
-                        ? item.deletedLength
-                        : typeof item.value === 'string'
-                          ? Math.max(1, [...item.value].length)
-                          : 1
-                const tail = item.itemId.part2 + span - 1
+                const tail = item.itemId.part2 + textItemClockSpan(item) - 1
                 if (tail > max) max = tail
             }
         }
