@@ -6,7 +6,7 @@
     import { cachedDocuments, resetTransport, transport } from '$lib/transport'
     import { readCachedDocumentList } from '$lib/library-cache'
     import { getAuthToken, guardedPageScope, isKnownSignedOut, localPreferenceOwner, watchGuardedPageScope, type GuardedPageScope } from '$lib/auth'
-    import { connection, watchRelayChange } from '$lib/settings'
+    import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import type { DocumentInfo } from '@weft/sync-engine'
 
     const docId = $derived(page.params.doc!)
@@ -21,36 +21,55 @@
     })
 
     const guarded = import.meta.env.PUBLIC_GUARDED_SAVES === '1'
+    const clerkScopePilot = import.meta.env.PUBLIC_CLERK_SCOPED_NOTEBOOKS === '1'
+    let scoped = $state<boolean | null>(clerkScopePilot && !guarded ? null : guarded)
     const notebookLifetime = new AbortController()
     let notebookScope = $state.raw<GuardedPageScope | null>(null)
+    const notebookReady = $derived(scoped !== null && (!scoped || notebookScope !== null))
     const replica = $derived(notebookScope ? {
         account: notebookScope, guardedSaves: guarded, signal: notebookLifetime.signal,
     } : undefined)
-    let guardedChecked = $state(false)
-    let guardedReloadRequired = $state(false)
+    let notebookAccountChecked = $state(false)
+    let notebookReloadRequired = $state(false)
     let notebookRelay: string | null = null
+    let notebookProvider = ''
     let notebookOwner: string | null = null
     let ownerChanged = false
     let scopeChanged = $state(false)
     let reconnectRequired = $state(false)
 
+    function selectedNotebookScope(): GuardedPageScope | null {
+        const scope = guardedPageScope()
+        return guarded || scope?.clerkAccount ? scope : null
+    }
+
     function checkNotebookScope(): boolean {
-        if (!guardedReloadRequired && notebookScope && guardedPageScope()?.key !== notebookScope.key) {
-            // A mounted guarded editor never changes account in place. Preserve
-            // its journal under the original scope and require a fresh open.
-            guardedReloadRequired = true
-            notebookLifetime.abort()
-            resetTransport()
-        }
-        if (guardedReloadRequired) return true
+        if (notebookReloadRequired) return true
+        if (notebookRelay === null) return false
+        const relayChanged = notebookRelay !== connection().cloudUrl
+        const providerChanged = (scoped || clerkScopePilot) && notebookProvider !== clerkPublishableKey()
+        const selected = scoped ? selectedNotebookScope() : null
+        const owner = selected?.owner ?? localPreferenceOwner()
         if (notebookOwner !== null) {
-            const owner = localPreferenceOwner()
             if (owner !== null) ownerChanged = owner !== notebookOwner
             else if (isKnownSignedOut()) ownerChanged = true
             // When an offline token expires, keep the previous verdict until
             // the active account is known again.
         }
-        const changed = notebookRelay !== null && (notebookRelay !== connection().cloudUrl || ownerChanged)
+        if (providerChanged || (scoped && (relayChanged || ownerChanged ||
+            (notebookScope && selected?.key !== notebookScope.key)))) {
+            // Fence changes even while the first token or editor bundle is in flight.
+            notebookReloadRequired = true
+            notebookLifetime.abort()
+            resetTransport()
+            return true
+        }
+        if (scoped) {
+            // A cold or signed-out route can open when its first account is confirmed.
+            notebookOwner ??= owner
+            notebookScope ??= selected
+        }
+        const changed = relayChanged || ownerChanged
         if (changed && !scopeChanged) {
             resetTransport()
             reconnectRequired = true
@@ -75,10 +94,12 @@
 
     onMount(() => {
         notebookRelay = connection().cloudUrl
+        notebookProvider = clerkPublishableKey()
         notebookOwner = localPreferenceOwner()
-        notebookScope = guarded ? guardedPageScope() : null
+        scoped = guarded || (clerkScopePilot && notebookProvider.length > 0)
+        checkNotebookScope()
         const listener = new AbortController()
-        if (guarded) watchGuardedPageScope(checkNotebookScope, listener.signal)
+        if (scoped || clerkScopePilot) watchGuardedPageScope(checkNotebookScope, listener.signal)
         else {
             watchRelayChange(checkNotebookScope, listener.signal)
             window.addEventListener('storage', checkNotebookScope, { signal: listener.signal })
@@ -91,13 +112,11 @@
             if (link.pathname === '/settings' && link.target === '_blank') return
             if (checkNotebookScope()) event.preventDefault()
         }, { capture: true, signal: listener.signal })
-        void getAuthToken().then(() => {
-            if (listener.signal.aborted || notebookRelay !== connection().cloudUrl) return
-            notebookOwner ??= localPreferenceOwner()
-            if (guarded) notebookScope ??= guardedPageScope()
+        void getAuthToken().catch(() => {}).finally(() => {
+            if (listener.signal.aborted) return
+            if (!scoped && notebookRelay === connection().cloudUrl) notebookOwner ??= localPreferenceOwner()
             checkNotebookScope()
-        }).catch(() => {}).finally(() => {
-            if (!listener.signal.aborted) guardedChecked = true
+            notebookAccountChecked = true
         })
         return () => {
             listener.abort()
@@ -107,7 +126,8 @@
 
     let docs = $state<DocumentInfo[]>([])
     const doc = $derived(docs.find((d) => d.id === docId) ?? null)
-    onMount(() => {
+    $effect(() => {
+        if (!notebookReady || notebookReloadRequired) return
         // The header and canvas share both the cache and the fresh request.
         docs = readCachedDocumentList() ?? []
         const source = transport()
@@ -139,8 +159,8 @@
 
 <!-- top-center: tldraw owns top-left (toolbar) and top-right (style panel) -->
 <div
-    inert={scopeChanged || guardedReloadRequired || (guarded && !notebookScope)}
-    class:invisible={guarded && (!notebookScope || guardedReloadRequired)}
+    inert={scopeChanged || notebookReloadRequired || !notebookReady}
+    class:invisible={!notebookReady || notebookReloadRequired}
     class="fixed top-2 left-1/2 z-[250] flex max-w-[calc(100vw-16px)] -translate-x-1/2 flex-nowrap items-center gap-2 overflow-hidden border px-3 py-1.5 whitespace-nowrap sm:gap-3"
     style="border-color: var(--gray-3); border-radius: var(--radius); background: color-mix(in srgb, var(--gray-1) 96%, transparent)"
 >
@@ -176,26 +196,26 @@
 <!-- No {#key} here: a page/doc switch must not tear down and rebuild the tldraw
      editor (its mount is the dominant open cost). Editor persists across
      navigations and swaps only the page content on docId/pageId change. -->
-<div inert={scopeChanged || reconnectRequired || guardedReloadRequired} class:invisible={scopeChanged || reconnectRequired || guardedReloadRequired}>
-    {#if !guarded || notebookScope}
+<div inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
+    {#if notebookReady}
         <Editor {docId} {pageId} {replica} />
     {/if}
 </div>
 
-{#if scopeChanged || reconnectRequired || guardedReloadRequired || (guarded && !notebookScope)}
+{#if scopeChanged || reconnectRequired || notebookReloadRequired || !notebookReady}
     <p role="status"
         class="fixed top-14 left-1/2 z-[250] w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 border px-3 py-2 text-sm"
         style="border-color: var(--gray-3); background: var(--gray-1)"
     >
-        {#if guardedReloadRequired}
+        {#if notebookReloadRequired}
             Notebook paused because the connection changed.
             <button type="button" class="underline" onclick={() => window.location.reload()}>Reload to reopen</button>
         {:else if scopeChanged}
             Notebook paused because the connection changed.
             <a class="underline" href="/settings" target="_blank" rel="noopener">Open Settings in a new tab</a>
             to select the original relay and account.
-        {:else if guarded && !notebookScope}
-            {#if guardedChecked}
+        {:else if !notebookReady}
+            {#if notebookAccountChecked}
                 Sign in to open this notebook.
                 <a class="underline" href="/settings">Open Settings</a>
             {:else}
