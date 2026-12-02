@@ -452,6 +452,8 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
         save(&state_path, &mut cloud);
 
         let mut ticks: u64 = 0;
+        let mut page_pull_pending = false;
+        let mut next_page_pull = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 event = events.recv() => {
@@ -469,31 +471,17 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                         }
                     }
                 }
-                // Remote page edit over the WebSocket. Pull the first edit
-                // immediately (network latency only, no fixed lead), then
-                // coalesce a trailing burst: while edits keep arriving, pull at
-                // most once per cooldown window instead of per-op. Keeps
-                // pull-storm protection (continuous web drawing -> ~1 rewrite +
-                // reload per window) without a fixed lead on every edit.
+                // Pull the first remote edit immediately. Coalesce later wakes
+                // in the main select so tablet edits and other sync work can
+                // run between pulls even while remote edits keep arriving.
                 _ = wake_pages.notified() => {
+                    page_pull_pending = true;
+                }
+                _ = tokio::time::sleep_until(next_page_pull), if page_pull_pending => {
+                    page_pull_pending = false;
                     pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
                     save(&state_path, &mut cloud);
-                    loop {
-                        let mut more = false;
-                        let cooldown = tokio::time::sleep(std::time::Duration::from_millis(700));
-                        tokio::pin!(cooldown);
-                        loop {
-                            tokio::select! {
-                                _ = &mut cooldown => break,
-                                _ = wake_pages.notified() => { more = true; }
-                            }
-                        }
-                        if !more {
-                            break;
-                        }
-                        pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
-                            save(&state_path, &mut cloud);
-                    }
+                    next_page_pull = tokio::time::Instant::now() + Duration::from_millis(700);
                 }
                 _ = wake_assets.notified() => {
                     // Assets can change without an .rm revision. Sweep their
