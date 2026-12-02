@@ -157,14 +157,21 @@ test('an inserted PDF note uses the native notebook border between source pages'
     const expectSource = async (width: number, height: number) => {
         await expect(template).toHaveCount(0)
         await expect(pdf).toBeVisible()
-        await expect.poll(() => pdf.evaluate((image: HTMLImageElement) => [
-            image.naturalWidth, image.naturalHeight,
-        ])).toEqual([width * 2, height * 2])
+        // The editor can remount PageChrome as PDF metadata arrives. Wait for
+        // the expected decoded image and sample it with the live paper.
+        const sample = await page.waitForFunction(({ width, height }) => {
+            const editor = document.querySelector('[data-testid="editor-root"]')
+            const paper = editor?.querySelector<HTMLElement>('[data-testid="editor-page-border"]')
+            const image = editor?.querySelector<HTMLImageElement>('img[src^="data:image/jpeg"]')
+            if (!paper || !image || image.naturalWidth !== width * 2 || image.naturalHeight !== height * 2) return null
+            const rect = (el: HTMLElement) => ({ x: el.style.left, w: el.style.width })
+            return { paper: rect(paper), image: rect(image) }
+        }, { width, height }, { timeout: 5_000 })
+        const geometry = (await sample.jsonValue())!
         const borderWidth = width * pdfPointToInk * RM_SCALE
-        const rect = await border.evaluate(el => ({ x: el.style.left, w: el.style.width }))
         // The editor suppresses page rect updates smaller than one CSS pixel.
-        expect(Math.abs(parseFloat(rect.w) - borderWidth)).toBeLessThan(1)
-        expect(await pdf.evaluate(el => ({ x: el.style.left, w: el.style.width }))).toEqual(rect)
+        expect(Math.abs(parseFloat(geometry.paper.w) - borderWidth)).toBeLessThan(1)
+        expect(geometry.image).toEqual(geometry.paper)
     }
 
     await page.goto(`/app/${PDF}/${PDF_PAGE}`)
