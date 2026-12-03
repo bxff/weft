@@ -825,12 +825,12 @@ test("one checkpoint preserves ink erase and text lineage through truncation, re
     const device = relay.store.mintDeviceToken(account, "same capture owner");
     const other = relay.store.mintDeviceToken(account, "separate device");
     const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-    const uploadCapture = (token?: string) => relay.request(endpoint + "/native-branch", {
+    const uploadCapture = (token?: string, captureAuthority = authority) => relay.request(endpoint + "/native-branch-v2", {
       method: "PUT", body: capturedBytes,
       headers: {
         ...(token ? { "x-device-token": token } : auth), connection: "close",
         "x-base-revision": preCapture.revision, "x-weft-native-base-sha256": sha256(preCapture.bytes),
-        "if-match": `"${preCapture.revision}"`,
+        "if-match": `"${preCapture.revision}"`, "x-weft-snapshot-authority": captureAuthority,
       },
     });
     const preCaptureUsage = relay.store.usageBytes(account, "created");
@@ -850,7 +850,7 @@ test("one checkpoint preserves ink erase and text lineage through truncation, re
     relay.store.setUserQuota(account, "created", charged);
     expect(await (await save()).json()).toEqual(receipt);
     expect(await (await photo.request(relay)).json()).toEqual({ ...photo.receipt, authority: nextAuthority });
-    expect((await uploadCapture(other)).status).toBe(412);
+    expect((await uploadCapture(other, nextAuthority)).status).toBe(412);
     expect(await (await uploadCapture(device)).json()).toEqual(captureReceipt);
     expect(sidecars()).toEqual(expected);
     expect(relay.store.usageBytes(account, "created")).toBe(charged);

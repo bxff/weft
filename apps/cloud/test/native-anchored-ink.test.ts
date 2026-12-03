@@ -109,20 +109,17 @@ test.each([false, true])('a staged anchor edit preserves a concurrent page and s
         const currentOverlay = store.overlayAtHead(user, docId, pageId)
         expect(currentOverlay.shapes.map(shape => shape.shapeId)).toEqual(['concurrent'])
         const token = store.mintDeviceToken(user, 'tablet')
-        const endpoint = () => `http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch${followUp ? '-v2' : ''}`
-        let authority: string | undefined
-        if (followUp) {
-            const probe = await fetch(endpoint(), { headers: { 'x-device-token': token } })
-            expect(probe.status).toBe(200)
-            authority = probe.headers.get('x-weft-snapshot-authority') ?? undefined
-            expect(authority).toBeTruthy()
-            expect(new Uint8Array(await probe.arrayBuffer())).toEqual(current.bytes)
-        }
+        const endpoint = () => `http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v2`
+        const probe = await fetch(endpoint(), { headers: { 'x-device-token': token } })
+        expect(probe.status).toBe(200)
+        const authority = probe.headers.get('x-weft-snapshot-authority')!
+        expect(authority).toBeTruthy()
+        expect(new Uint8Array(await probe.arrayBuffer())).toEqual(current.bytes)
         const send = (bytes = branch) => fetch(endpoint(), {
             method: 'PUT', body: Buffer.from(bytes), headers: {
                 'x-device-token': token, 'x-base-revision': base.revision,
                 'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${current.revision}"`,
-                ...(authority ? { 'x-weft-snapshot-authority': authority } : {}),
+                'x-weft-snapshot-authority': authority,
             },
         })
         const changedAnchor = RmDocument.parse(branch)
@@ -155,8 +152,7 @@ test.each([false, true])('a staged anchor edit preserves a concurrent page and s
         expect(accepted.status).toBe(200)
         const merged = store.reconstructDevicePage(user, docId, pageId, true)
         const receipt = await accepted.json()
-        expect(receipt).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(branch),
-            ...(authority ? { authority } : {}) })
+        expect(receipt).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(branch), authority })
         expect(merged.revision.split('+')[0]).toBe(current.revision.split('+')[0])
         expect(merged.revision).not.toBe(current.revision)
         expect(merged.unmatchedErases).toEqual([erased])
@@ -195,7 +191,8 @@ test.each([false, true])('a staged anchor edit preserves a concurrent page and s
 })
 
 test('a staged anchor edit cannot checkpoint past an unknown live operation', async () => {
-    const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, port: 0 })
+    const authority = crypto.randomUUID()
+    const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, guardedSaveEpoch: authority, port: 0 })
     try {
         const store = relay.store
         store.putSnapshot(user, docId, pageId, encodeSnapshot(seedNotebook().serialize(), { shapes: [] }))
@@ -205,10 +202,11 @@ test('a staged anchor edit cannot checkpoint past an unknown live operation', as
         const current = store.reconstructDevicePage(user, docId, pageId)
         const changes = store.changesSince(user, 0)
         const token = store.mintDeviceToken(user, 'tablet')
-        const response = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch`, {
+        const response = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v2`, {
             method: 'PUT', body: Buffer.from(branch), headers: {
                 'x-device-token': token, 'x-base-revision': base.revision,
                 'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${current.revision}"`,
+                'x-weft-snapshot-authority': authority,
             },
         })
         expect(response.status).toBe(422)

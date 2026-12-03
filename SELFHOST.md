@@ -481,15 +481,17 @@ to append new strokes from a separately edited copy of one page. Use the
 existing link configuration for the relay account that owns the page. Keep
 the configuration private.
 
-Save the original `.rm` bytes and the `x-rm-revision` returned by the
-relay's authenticated `GET /api/documents/{doc}/pages/{page}/rm` before
-editing the copy. Put the original and edited files alongside the manifest
-in a separate directory outside the live notebook store. Use real copies
-and simple filenames. Each file can be up to 32 MiB. If the live store is
-at a custom location, pass it with `--xochitl-dir` so the command can
-exclude it.
+Before editing the copy, use the paired device credential to request
+`GET /api/documents/{doc}/pages/{page}/native-branch-v2`. Save the original
+`.rm` bytes, `x-rm-revision`, and `x-weft-snapshot-authority` from the same
+response. Read the publication head from that route and verify that the
+authority still matches the base. Put the original and edited files
+alongside the manifest in a separate directory outside the live notebook
+store. Use real copies and simple filenames. Each file can be up to 32 MiB.
+If the live store is at a custom location, pass it with `--xochitl-dir` so
+the command can exclude it.
 
-The manifest uses these fields.
+Use these fields in the manifest's `capture` object.
 
 | Field | Value |
 | --- | --- |
@@ -509,12 +511,7 @@ have changed the page. To see what is on the page now, read its current
 revision. If the relay refuses the request because the head changed, keep
 both files and inspect the relay page before preparing a new capture.
 
-For a destination-bound capture, start with the authenticated `GET
-/api/documents/{doc}/pages/{page}/native-branch-v2` using the paired device
-credential. Save the returned base bytes with the `x-rm-revision` and
-`x-weft-snapshot-authority` from that same response. Read the publication
-head from the same route and verify its authority still matches the base.
-Wrap the capture fields from the table above in this manifest:
+Wrap the capture fields and the recorded destination in the version 2 manifest.
 
 ```json
 {
@@ -532,7 +529,10 @@ Use the same `rmsyncd` command and a relay that supports the v2 route. A changed
 link, unsupported route, or changed relay authority holds the capture. After a
 restart, the exact original request can recover a retained acceptance. If the
 relay has no matching acceptance, keep both files for review. The unversioned
-manifest remains available for the original manual workflow.
+manifest can recover an exact legacy acceptance. An otherwise eligible first
+publication using it returns HTTP 422 with `native-authority-required`. Keep
+the captured files and use the version 2 procedure to record a verified
+destination before editing another copy.
 
 ### Explicit GitHub release install
 
