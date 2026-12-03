@@ -359,6 +359,11 @@ function eraseKeys(refs: readonly OpRef[]): Set<string> {
   return new Set(refs.filter(isExplicitInkRef).map(ref => `${ref.author.toLowerCase()}:${ref.clock}`));
 }
 
+function legacyCheckpoint(bytes: Uint8Array, overlayJson: string | null): Uint8Array {
+  const overlay: OverlayDocument = overlayJson ? JSON.parse(overlayJson) : { shapes: [] };
+  return encodeSnapshot(bytes, overlay);
+}
+
 function checkpointInk(bytes: Uint8Array): { rm: Uint8Array; document: RmDocument; overlay: OverlayDocument } | undefined {
   try {
     const { rm, overlay } = decodeSnapshot(bytes);
@@ -3145,10 +3150,7 @@ export class CloudStore {
    *  blob write; seedSnapshotFromBlob migrates lazily before op-mode reads. */
   private seedBase(user: string, doc: string, page: string, bytes: Uint8Array): void {
     const overlayJson = this.getOverlay(user, doc, page);
-    const overlay: OverlayDocument = overlayJson
-      ? JSON.parse(overlayJson)
-      : { shapes: [] };
-    this.putSnapshot(user, doc, page, encodeSnapshot(bytes, overlay), false, 0);
+    this.putSnapshot(user, doc, page, legacyCheckpoint(bytes, overlayJson), false, 0);
   }
 
   hasVisiblePage(user: string, doc: string, page: string): boolean {
@@ -3701,14 +3703,25 @@ export class CloudStore {
 
   /** A reviewed page includes both editable content and asset/overlay sidecars. */
   importPageHead(user: string, doc: string, page: string) {
-    const snapshot = this.latestSnapshotSeq(user, doc, page);
+    const snapshot = this.latestSnapshotRow(user, doc, page);
     const op = this.latestOpSeq(user, doc, page);
-    const native = op || snapshot ? opMarker(op, snapshot) :
-      this.db.query<{ revision: string }, [string, string, string]>(
+    const overlay = this.getOverlay(user, doc, page);
+    let native: string | null = null;
+    if (op || snapshot) {
+      native = opMarker(op, snapshot?.seq ?? 0);
+      // An editor read can seed the first checkpoint from the legacy page.
+      // Only equate it with that page after proving both ink and overlay bytes.
+      if (!op && snapshot?.sha256 && !snapshot.revert && !snapshot.unmatched_ink_erases) {
+        const blob = this.getPage(user, doc, page);
+        if (blob && snapshot.sha256 === sha256hex(legacyCheckpoint(blob.bytes, overlay))) native = blob.revision;
+      }
+    } else {
+      native = this.db.query<{ revision: string }, [string, string, string]>(
         "SELECT revision FROM pages WHERE user_id=? AND doc=? AND page=?",
       ).get(user, doc, page)?.revision ?? null;
+    }
     return { native, assets: this.exactAssetCatalogue(user, doc, page).digests,
-      overlay: sha256hex(Buffer.from(this.getOverlay(user, doc, page) ?? "")) };
+      overlay: sha256hex(Buffer.from(overlay ?? "")) };
   }
 
   importPageAssets(user: string, doc: string, page: string, required: ReadonlySet<string>) {

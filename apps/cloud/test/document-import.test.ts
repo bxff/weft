@@ -132,6 +132,29 @@ test("revision copies current native ink and folded overlay by PDF index without
   expect(docs()).toHaveLength(2);
 });
 
+test("opening the original in the editor preserves a revision plan until its editable content changes", async () => {
+  const { draft, preview, commit, store } = start();
+  const original = await draft([100, 200]);
+  const page = original.pages[1].id;
+  const bytes = store.getPage(user, original.id, page)!.bytes;
+  const overlay = { shapes: [{ shapeId: "user-note", kind: "text", x: 2, y: 6, props: { text: "review" } }] };
+  store.putOverlay(user, original.id, page, JSON.stringify(overlay));
+  const revised = pdf([200, 101, 100]);
+  const plan = await preview(original.id, revised);
+  expect(store.latestSnapshotSeq(user, original.id, page)).toBe(0);
+  const open = await server.fetch(new Request(`http://relay/api/documents/${original.id}/pages/${page}/snapshot`, {
+    headers: { authorization: "Bearer dev:" + user },
+  }));
+  expect(open.status).toBe(200);
+  expect(store.latestSnapshotSeq(user, original.id, page)).toBeGreaterThan(0);
+  expect((await preview(original.id, revised)).token).toBe(plan.token);
+  expect((await commit(original.id, revised, plan.token, plan.matches)).status).toBe(200);
+  // Changing just the snapshot's overlay must invalidate the old plan even
+  // when the legacy native bytes and sidecar still match what was reviewed.
+  store.putSnapshot(user, original.id, page, encodeSnapshot(bytes, { shapes: [] }), false, 0);
+  expect((await commit(original.id, revised, plan.token, [null, 0])).status).toBe(409);
+});
+
 test("unverified and unsynced legacy pages, stale previews, duplicate destinations and quota fail closed", async () => {
   const { draft, preview, commit, post, store, docs } = start();
   const original = await draft([100,100,200]);

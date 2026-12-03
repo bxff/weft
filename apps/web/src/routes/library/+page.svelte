@@ -26,6 +26,7 @@
     // returning lands in the same folder.
     let currentFolder = $state(page.url.searchParams.get('folder') ?? '')
     const setFolder = (id: string) => {
+        revision = null
         currentFolder = id
         const url = new URL(page.url)
         if (id) url.searchParams.set('folder', id)
@@ -89,6 +90,7 @@
         if (viewScope !== scope) {
             duplicateTarget = null
             revision = null
+            savedRevision = null
             upload?.abort()
             upload = null
             importBusy = null
@@ -383,6 +385,7 @@
     let fileDragDepth = $state(0)
     let fileTarget = $state<string | null>(null)
     let revision = $state<{ original: DocumentInfo; file: File } | null>(null)
+    let savedRevision = $state<{ source: string; id: string; name: string } | null>(null)
     let importBusy = $state<string | null>(null)
     let importErrors = $state<string[]>([])
     let upload: ReturnType<typeof importSession> | null = null
@@ -395,6 +398,7 @@
             return
         }
         importErrors = []
+        savedRevision = null
         revision = { original, file: files[0] }
     }
     async function importFiles(files: File[]) {
@@ -515,6 +519,10 @@
             default:
                 return list.sort(desc((d) => d.lastModified ?? 0))
         }
+    })
+    $effect(() => {
+        // A remote move or deletion can remove the card while its review is open.
+        if (revision && !notebooks.some(doc => doc.id === revision?.original.id && doc.pages.length)) revision = null
     })
     const breadcrumb = $derived.by(() => {
         const trail: { id: string; name: string }[] = []
@@ -748,13 +756,6 @@
                 </div>
             </div>
 
-            {#if revision}
-                {#key revision}
-                    <PdfRevision scope={viewScope} original={revision.original} file={revision.file} close={() => revision = null}
-                        saved={() => { revision = null; void loadDocuments(transport(), true) }} />
-                {/key}
-            {/if}
-
             <!-- folders: compact index tabs, not cards -->
             {#if folders.length}
                 <div class="flex flex-wrap gap-2.5 border-b py-5" style="border-color: var(--gray-2)">
@@ -864,6 +865,16 @@
                                 <span class="shrink-0 text-[10.5px]" style="color: var(--gray-7)">{sortCaption(doc)}</span>
                             </div>
                         </a>
+                        {#if revision?.original.id === doc.id}
+                            {#key revision}
+                                <PdfRevision scope={viewScope} original={revision.original} file={revision.file}
+                                    close={() => revision = null} saved={(id, name) => {
+                                        savedRevision = { source: doc.id, id, name }
+                                        revision = null
+                                        void loadDocuments(transport(), true)
+                                    }} />
+                            {/key}
+                        {:else}
                         <div class="flex flex-wrap items-baseline justify-between gap-x-2">
                             <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
                             {#if doc.type === 'pdf' && !revision && !importBusy}
@@ -891,6 +902,15 @@
                                 move…
                             </button>
                         </div>
+                        {#if savedRevision?.source === doc.id}
+                            {@const draft = docs.find(d => d.id === savedRevision?.id)}
+                            <p role="status" class="mt-1 text-[11px] text-gray-9">
+                                {#if draft?.pages[0]}
+                                    <a class="wf-nav underline" href={'/app/' + encodeURIComponent(draft.id) + '/' + encodeURIComponent(draft.pages[0].id)}>Open {savedRevision.name} ↗</a>
+                                {:else}Saved {savedRevision.name}{/if}
+                            </p>
+                        {/if}
+                        {/if}
                         </div>
                     {/if}
                 {/each}
