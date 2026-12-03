@@ -1182,12 +1182,16 @@ export class StudioController {
      *  first render after a cold open can wrap/size against wrong metrics. Await
      *  the fonts once and re-render. No-op when fonts are cached, there is no
      *  device text, or there is no FontFaceSet (tests). */
+    private settlingDeviceFonts = false
     private async settleDeviceFonts(): Promise<void> {
-        if (typeof document === 'undefined' || !document.fonts) return
+        if (this.settlingDeviceFonts || !this.session?.document.tree().rootText ||
+            typeof document === 'undefined' || !document.fonts) return
         // the px size is irrelevant to WHICH face loads; use a nominal one
         const specs = NATIVE_FONT_PRELOADS
         if (specs.every((s) => document.fonts.check(s))) return // already correct
+        this.settlingDeviceFonts = true
         const loaded = await Promise.allSettled(specs.map((s) => document.fonts.load(s)))
+        this.settlingDeviceFonts = false
         if (loaded.every((r) => r.status === 'rejected')) return
         // A missing optional face must not suppress reflow for the ones that did load.
         if (this.disposed || !this.session || !this.replicaScopeCurrent()) return
@@ -4248,6 +4252,7 @@ export class StudioController {
                     // and in renderSceneShapes); the PDF/template underlay is a
                     // separate React layer, untouched either way.
                     this.reconcileToSessionState()
+                    void this.settleDeviceFonts()
                     for (const [id, file] of this.nativeImageFiles) this.loadNativeImage(id, file, true)
                     break
                 }

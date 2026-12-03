@@ -4,6 +4,7 @@
     import { navigating } from '$app/state'
     import type { NotebookReplica, StudioController } from './tldraw/controller'
     import { replicaLockKey, useReplica } from './replicaSweep'
+    import { loadNotebookEditor } from './loadNotebookEditor'
     import type { HeldImage } from '@weft/sync-engine'
 
     let { docId, pageId, replica }: { docId: string; pageId: string; replica?: NotebookReplica } = $props()
@@ -159,11 +160,7 @@
         void (async () => {
             const nav = (window as unknown as { __weftNavAt?: number }).__weftNavAt ?? 0
             const since = () => (performance.now() - nav).toFixed(0)
-            const modules = await Promise.all([
-                import('react'),
-                import('react-dom/client'),
-                import('./tldraw/TldrawApp'),
-            ]).catch(() => {
+            const modules = await loadNotebookEditor().catch(() => {
                 if (!cancelled) downloadFailed = true
                 return null
             })

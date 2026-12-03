@@ -5,6 +5,7 @@
     import { transport, cachedDocuments, scopedDocuments, LibrarySelectionChanged } from '$lib/transport'
     import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import { readCachedDocumentList } from '$lib/library-cache'
+    import { loadNotebookEditor } from '$lib/loadNotebookEditor'
     import { clerkEnabled, signIn, signOut, ensureClerk, isKnownSignedOut, libraryViewScope, libraryUserLabel } from '$lib/auth'
     import { EngineFailure, type DocumentInfo } from '@weft/sync-engine'
     import DuplicateRecovery from '$lib/components/DuplicateRecovery.svelte'
@@ -50,6 +51,21 @@
     }
 
     let viewScope = $state<string | null>(null)
+    let editorLoadStarted = false
+    $effect(() => {
+        if (editorLoadStarted || !loaded || !viewScope || !docs.some(doc => doc.pages.length > 0)) return
+        const start = () => {
+            editorLoadStarted = true
+            void loadNotebookEditor().catch(() => {})
+        }
+        if (openingNotebook) {
+            start()
+            return
+        }
+        // Let the library paint before starting the shared editor download.
+        let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(start) })
+        return () => cancelAnimationFrame(frame)
+    })
     let duplicateTarget = $state<DocumentInfo | null>(null)
     let checkingAccount = $state(true)
     let signingOut = $state(false)

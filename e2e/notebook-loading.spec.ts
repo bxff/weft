@@ -5,6 +5,51 @@ import { onePagePdf } from './pdf-fixture'
 
 test.use({ serviceWorkers: 'block' })
 
+test('opens a notebook using the runtime already loading from the library', async ({ page, request, baseURL }) => {
+    const doc = crypto.randomUUID()
+    const sheet = crypto.randomUUID()
+    const owner = 'notebook-runtime-' + doc
+    const headers = { authorization: 'Bearer dev:' + owner }
+    const notebook = `/app/${doc}/${sheet}`
+    expect((await request.put('/api/documents', { headers, data: { documents: [{
+        id: doc, name: 'Editor warm-up', type: 'notebook', parent: '', lastModified: 1,
+        pages: [{ id: sheet, template: 'Blank' }],
+    }] } })).ok()).toBe(true)
+    await page.addInitScript(({ relay, owner }) => {
+        localStorage.setItem('weft-server-url', relay)
+        localStorage.setItem('weft-clerk-pk', '')
+        localStorage.setItem('weft-dev-user', owner)
+    }, { relay: baseURL!, owner })
+
+    const manifest = JSON.parse(await readFile('apps/web/.svelte-kit/output/client/.vite/manifest.json', 'utf8'))
+    const runtime = manifest['src/lib/tldraw/TldrawApp.tsx'].file
+    const releaseRuntime = Promise.withResolvers<void>()
+    let runtimeRequests = 0
+    let nativeFontRequests = 0
+    page.on('request', req => {
+        if (new URL(req.url()).pathname.startsWith('/fonts/rm/')) nativeFontRequests++
+    })
+    await page.route('**/' + runtime, async route => {
+        runtimeRequests++
+        await releaseRuntime.promise
+        await route.continue()
+    })
+    try {
+        await page.goto('/library')
+        const card = page.locator(`a[href="${notebook}"]`)
+        await expect(card).toBeVisible()
+        await expect.poll(() => runtimeRequests).toBe(1)
+        await card.click()
+        releaseRuntime.resolve()
+        await expect(page.getByTestId('sync-status')).toHaveText(/^\s*synced\s*$/i)
+        await expect(page.locator('[data-testid="editor-root"] .tl-canvas:not([inert] *)').first()).toBeVisible()
+        expect(runtimeRequests).toBe(1)
+        expect(nativeFontRequests).toBe(0)
+    } finally {
+        releaseRuntime.resolve()
+    }
+})
+
 for (const variant of ['small', 'medium', 'one transient failure'] as const) {
     test(`measure cold and warm library, editor and ${variant} PDF loading`, async ({ page, request, baseURL }, testInfo) => {
         const transient = variant === 'one transient failure'
