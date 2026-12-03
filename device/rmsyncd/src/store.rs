@@ -874,7 +874,7 @@ impl Store {
             value.get("lastOpened").and_then(|v| v.as_str())
                 .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
         };
-        if at_ms <= last_opened(&meta) || self.record_document_reload(doc, false).is_err() {
+        if at_ms <= last_opened(&meta) {
             return false;
         }
         let Ok(current_meta) = std::fs::read_to_string(&meta_path) else { return false };
@@ -882,16 +882,27 @@ impl Store {
         if !current.is_object() || at_ms <= last_opened(&current) {
             return false;
         }
-        // Page pointer, best-effort, only when the page exists in .content.
-        // Written before the metadata register so a crash between the two leaves
-        // lastOpened old and the update retries next tick.
+        // Write a known page pointer before the metadata register so an
+        // interrupted update keeps the original stamp eligible for retry.
         let mut last_opened_page: Option<u64> = None;
+        let mut content_replaced = false;
         if safe_id(page) {
             let content_path = self.xochitl_dir.join(format!("{doc}.content"));
-            let catalogue = std::fs::read_to_string(&content_path).ok().and_then(|raw| {
-                let content = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
-                Some((raw, content))
-            });
+            let catalogue = match std::fs::read_to_string(&content_path) {
+                Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(content) if content.is_object() => Some((raw, content)),
+                    _ => return false,
+                },
+                // A folder has no page catalogue. For notebooks, a missing
+                // file can be an interrupted native materialization.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && current["type"] == "CollectionType" =>
+                {
+                    None
+                }
+                Err(_) => return false,
+            };
             if let Some((raw, mut content)) = catalogue {
                 let index = page_index(&content, page);
                 if let Some(idx) = index {
@@ -921,15 +932,26 @@ impl Store {
                         }
                     }
                     if changed {
-                        if let Ok(json) = serde_json::to_string(&content) {
-                            let write = atomic_write_checked(&content_path, json.as_bytes(), false, |_| {
-                                verify_document_source(&meta_path, &current_meta)?;
-                                verify_document_source(&content_path, &raw)
-                            });
-                            if write.is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
-                                return false;
-                            }
+                        let Ok(json) = serde_json::to_string(&content) else {
+                            return false;
+                        };
+                        // The current editor only re-reads paths named in the
+                        // reload. Journal both files before replacing either.
+                        if self.record_document_reload(doc, true).is_err() {
+                            return false;
                         }
+                        let write = atomic_write_checked(&content_path, json.as_bytes(), false, |_| {
+                            verify_document_source(&meta_path, &current_meta)?;
+                            verify_document_source(&content_path, &raw)
+                        });
+                        if let Err(error) = write {
+                            if error.kind() != std::io::ErrorKind::WouldBlock {
+                                eprintln!("cloud: could not write last-opened page for {doc}: {error}");
+                            }
+                            // Leave lastOpened old so the same web open can retry.
+                            return false;
+                        }
+                        content_replaced = true;
                     }
                     last_opened_page = Some(idx);
                 }
@@ -951,13 +973,15 @@ impl Store {
         if at_ms <= last_opened(&fresh) {
             return false; // a newer open (device or a racing write) landed
         }
+        if !content_replaced && self.record_document_reload(doc, false).is_err() {
+            return false;
+        }
         if let Some(idx) = last_opened_page {
             fresh["lastOpenedPage"] = serde_json::Value::from(idx);
         }
         fresh["lastOpened"] = serde_json::Value::String(at_ms.to_string());
-        // Bump `version`: without it the value lands on disk but xochitl never
-        // re-reads it live (the version bump is the notify, no dbus signal).
-        // lastModified untouched (an open is a read, not an edit).
+        // Bump `version` so xochitl adopts the refreshed metadata. Leave
+        // lastModified untouched so opening the notebook does not reorder it.
         let ver = fresh.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
         fresh["version"] = serde_json::Value::from(ver + 1);
         match serde_json::to_string(&fresh) {
@@ -1382,6 +1406,178 @@ mod tests {
         assert_eq!(restarted.pending_document_reloads().unwrap(), vec![(DOC.to_owned(), true)]);
         restarted.acknowledge_document_reload(DOC).unwrap();
         assert!(restarted.pending_document_reloads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cloud_recency_journals_the_content_path_when_the_page_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = root.path().join("document-reloads");
+        let meta = root.path().join(format!("{DOC}.metadata"));
+        let content = root.path().join(format!("{DOC}.content"));
+        let previous = "cccccccc-cccc-4ccc-accc-cccccccccccc";
+        std::fs::write(&meta, br#"{"lastOpened":"1000","lastOpenedPage":0}"#).unwrap();
+        std::fs::write(
+            &content,
+            serde_json::json!({
+                "cPages": {
+                    "pages": [{"id": previous}, {"id": PAGE}],
+                    "lastOpened": {"timestamp": "1:1", "value": previous}
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = Store::new(root.path().to_owned()).with_document_reload_queue(queue.clone());
+
+        assert!(store.apply_last_opened(DOC, PAGE, 2000));
+        let native: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&content).unwrap()).unwrap();
+        assert_eq!(native["cPages"]["lastOpened"]["value"], PAGE);
+        let native_meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
+        assert_eq!(native_meta["lastOpenedPage"], 1);
+        let restarted = Store::new(root.path().to_owned()).with_document_reload_queue(queue);
+        assert!(!restarted.apply_last_opened(DOC, PAGE, 2000));
+        assert_eq!(
+            restarted.pending_document_reloads().unwrap(),
+            vec![(DOC.to_owned(), true)]
+        );
+
+        restarted.acknowledge_document_reload(DOC).unwrap();
+        assert!(restarted.apply_last_opened(DOC, PAGE, 3000));
+        assert_eq!(
+            restarted.pending_document_reloads().unwrap(),
+            vec![(DOC.to_owned(), false)]
+        );
+    }
+
+    #[test]
+    fn cloud_recency_retries_a_failed_content_replacement_at_the_same_stamp() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = root.path().join("document-reloads");
+        let meta = root.path().join(format!("{DOC}.metadata"));
+        let content = root.path().join(format!("{DOC}.content"));
+        let blocked = root.path().join(format!(".weft-tmp-{DOC}.content"));
+        let original_meta = br#"{"lastOpened":"1000","lastOpenedPage":0}"#;
+        let original_content =
+            serde_json::json!({"cPages": {"pages": [{"id": PAGE}], "lastOpened": {"value": "old"}}})
+                .to_string();
+        std::fs::write(&meta, original_meta).unwrap();
+        std::fs::write(&content, original_content.as_bytes()).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        let store = Store::new(root.path().to_owned()).with_document_reload_queue(queue);
+
+        assert!(!store.apply_last_opened(DOC, PAGE, 2000));
+        assert_eq!(std::fs::read(&meta).unwrap(), original_meta);
+        assert_eq!(std::fs::read_to_string(&content).unwrap(), original_content);
+        assert_eq!(
+            store.pending_document_reloads().unwrap(),
+            vec![(DOC.to_owned(), true)]
+        );
+
+        // Even if the first reload was dispatched, the unchanged metadata
+        // register lets an identical web-open event retry the content write.
+        store.acknowledge_document_reload(DOC).unwrap();
+        std::fs::remove_dir(blocked).unwrap();
+        assert!(store.apply_last_opened(DOC, PAGE, 2000));
+        let native: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(content).unwrap()).unwrap();
+        assert_eq!(native["cPages"]["lastOpened"]["value"], PAGE);
+        let native_meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
+        assert_eq!(native_meta["lastOpened"], "2000");
+        assert_eq!(
+            store.pending_document_reloads().unwrap(),
+            vec![(DOC.to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn cloud_recency_keeps_the_stamp_when_the_notebook_catalogue_is_unavailable() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = root.path().join("document-reloads");
+        let meta = root.path().join(format!("{DOC}.metadata"));
+        let content = root.path().join(format!("{DOC}.content"));
+        let original_meta =
+            br#"{"type":"DocumentType","lastOpened":"1000","lastOpenedPage":0}"#;
+        std::fs::write(&meta, original_meta).unwrap();
+        let store = Store::new(root.path().to_owned()).with_document_reload_queue(queue);
+        let expect_held = || {
+            assert!(!store.apply_last_opened(DOC, PAGE, 2000));
+            assert_eq!(std::fs::read(&meta).unwrap(), original_meta);
+            assert!(store.pending_document_reloads().unwrap().is_empty());
+        };
+
+        expect_held(); // missing during notebook materialization
+        std::fs::create_dir(&content).unwrap();
+        expect_held(); // IsADirectory
+        std::fs::remove_dir(&content).unwrap();
+        for invalid in [b"\xff".as_slice(), b"{", b"[]"] {
+            std::fs::write(&content, invalid).unwrap();
+            expect_held();
+        }
+
+        let restored =
+            serde_json::json!({"cPages": {"pages": [{"id": PAGE}], "lastOpened": {"value": "old"}}});
+        std::fs::write(&content, restored.to_string()).unwrap();
+        assert!(store.apply_last_opened(DOC, PAGE, 2000));
+        let native: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(content).unwrap()).unwrap();
+        assert_eq!(native["cPages"]["lastOpened"]["value"], PAGE);
+        assert_eq!(
+            store.pending_document_reloads().unwrap(),
+            vec![(DOC.to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn cloud_recency_keeps_metadata_only_updates_for_legacy_and_deleted_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = root.path().join("document-reloads");
+        let meta = root.path().join(format!("{DOC}.metadata"));
+        let content = root.path().join(format!("{DOC}.content"));
+        let folder = "bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb";
+        let folder_meta = root.path().join(format!("{folder}.metadata"));
+        std::fs::write(&meta, br#"{"type":"DocumentType","lastOpened":"1000"}"#).unwrap();
+        std::fs::write(&folder_meta, br#"{"type":"CollectionType","lastOpened":"1000"}"#)
+            .unwrap();
+        let store = Store::new(root.path().to_owned()).with_document_reload_queue(queue);
+        let legacy = serde_json::json!({"pages": ["old", PAGE]}).to_string();
+        std::fs::write(&content, &legacy).unwrap();
+
+        assert!(store.apply_last_opened(DOC, PAGE, 2000));
+        let first: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(first["lastOpenedPage"], 1);
+        assert_eq!(std::fs::read_to_string(&content).unwrap(), legacy);
+        assert_eq!(
+            store.pending_document_reloads().unwrap(),
+            vec![(DOC.to_owned(), false)]
+        );
+        store.acknowledge_document_reload(DOC).unwrap();
+
+        let deleted = serde_json::json!({
+            "cPages":{"pages":[{"id": PAGE, "deleted": {"value": 1}}]}
+        })
+        .to_string();
+        std::fs::write(&content, &deleted).unwrap();
+        assert!(store.apply_last_opened(DOC, PAGE, 3000));
+        let second: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
+        assert_eq!(second["lastOpened"], "3000");
+        assert_eq!(second["lastOpenedPage"], 1);
+        assert_eq!(std::fs::read_to_string(content).unwrap(), deleted);
+        assert_eq!(
+            store.pending_document_reloads().unwrap(),
+            vec![(DOC.to_owned(), false)]
+        );
+        store.acknowledge_document_reload(DOC).unwrap();
+
+        assert!(store.apply_last_opened(folder, PAGE, 3000));
+        assert_eq!(
+            store.pending_document_reloads().unwrap(),
+            vec![(folder.to_owned(), false)]
+        );
     }
 
     #[test]
