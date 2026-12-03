@@ -39,6 +39,7 @@ import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, v
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
+import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
 import { RmDocument } from "@weft/rm-format";
 import { createReadStream, openSync, readFileSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -1424,58 +1425,42 @@ export function startCloud(
         return json({ ok: true, notebookId: data.notebook.id }, result === "created" ? 201 : 200);
       }
 
-      // #54: create a brand-new empty notebook or folder from the web. Adds a
-      // doc-list entry stamped `create: true`; the daemon materializes the
-      // valid xochitl files (create_notebook/create_folder) on the tablet. For
-      // a notebook we also seed an empty first-page .rm so the daemon pulls a
-      // real page. Session/ticket only — a device/api-key caller must not
-      // originate docs through the cloud (containment; the tablet makes its own).
+      // The daemon materializes create-marked entries on the tablet.
       if (path === "/api/documents/new" && req.method === "POST") {
-        if (auth.via === "apikey" || auth.via === "device") {
-          return json({ error: "creating documents requires sign-in" }, 403);
+        if (auth.via === "device") return json({ error: "Account credential required" }, 403);
+        const payload = req.body ? await readJson(req, 16 * 1024) : { text: "{}" };
+        if ("error" in payload) return payload.error;
+        const body = JSON.parse(payload.text);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            (body.kind !== undefined && body.kind !== "folder" && body.kind !== "notebook") ||
+            (body.name !== undefined && typeof body.name !== "string") ||
+            (body.parent !== undefined && typeof body.parent !== "string") ||
+            (body.id !== undefined && (typeof body.id !== "string" || !isAuthority(body.id)))) {
+          return json({ error: "Invalid document details" }, 400);
         }
-        const body = (await req.json().catch(() => ({}))) as {
-          name?: unknown;
-          parent?: unknown;
-          kind?: unknown;
-        };
-        const kind = body.kind === "folder" ? "folder" : "notebook";
-        const name =
-          typeof body.name === "string" && body.name.trim()
-            ? body.name.trim().slice(0, 256)
-            : kind === "folder"
-              ? "New folder"
-              : "Untitled";
-        const parent = typeof body.parent === "string" ? body.parent : "";
-        const docId = crypto.randomUUID();
+        if (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) return json({ error: "Unauthorized" }, 401);
+        const kind = body.kind ?? "notebook";
+        const name = body.name?.trim().slice(0, 256) || (kind === "folder" ? "New folder" : "Untitled");
+        const docId: string = body.id ?? crypto.randomUUID();
+        const pageId = crypto.randomUUID();
         const now = Date.now();
-        const doc: Record<string, unknown> = {
-          id: docId,
-          type: kind,
-          name,
-          parent,
-          lastModified: now,
-          createdTime: now,
-          lastOpened: now,
-          create: true,
-          pages: [] as unknown[],
-        };
-        if (kind === "notebook") {
-          const pageId = crypto.randomUUID();
-          doc.pages = [{ id: pageId, template: "Blank" }];
-          // seed the empty first page (a valid .rm v6) so the daemon's page
-          // pull writes a real first page, not a 404
-          const bytes = RmDocument.empty(crypto.randomUUID()).serialize();
-          const gate = storageGuard(user, bytes.length);
+        const doc = { id: docId, type: kind, name, parent: body.parent ?? "",
+          lastModified: now, createdTime: now, lastOpened: now, create: true,
+          pages: kind === "notebook" ? [{ id: pageId, template: "Blank" }] : [] };
+        const saved = store.publishPage(user, docId, pageId, () => {
+          if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410);
+          if (body.id && JSON.parse(store.getDocuments(user)).documents.some((d: { id: string }) => d.id === docId)) {
+            return json({ error: "Document ID already exists", id: docId }, 409);
+          }
+          const seed = kind === "notebook" ? RmDocument.empty(crypto.randomUUID()).serialize() : null;
+          const gate = storageGuard(user, seed?.length ?? 0, docId);
           if (gate) return gate;
-          store.putPage(user, docId, pageId, "", bytes, "web-new");
-        } else {
-          const gate = atCapacity(user);
-          if (gate) return gate;
-        }
-        store.mergeDocuments(user, JSON.stringify({ documents: [doc] }), null);
-        emit(user, { type: "doc.list.changed" });
-        return json({ id: docId, doc });
+          if (seed) store.putPage(user, docId, pageId, "", seed, "web-new");
+          store.mergeDocuments(user, JSON.stringify({ documents: [doc] }), null);
+          return json({ id: docId, doc });
+        });
+        if (saved.ok) emit(user, { type: "doc.list.changed" });
+        return saved;
       }
 
       const revision = /^\/api\/documents\/([^/]+)\/revision(\/preview)?$/.exec(path);
@@ -1843,7 +1828,7 @@ export function startCloud(
         if (excluded) return excluded;
         const body = await readBytes(req, 20 * 1024 * 1024);
         if ("error" in body) return body.error;
-        if (!store.canPlaceBrowserImage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
+        if (!store.hasVisiblePage(user, doc, page)) return json({ error: "Image placement page unavailable" }, 409);
         const digest = new Bun.CryptoHasher("sha256").update(body.bytes).digest("hex");
         if (digest !== req.headers.get("x-weft-publication-asset-sha256")) return json({ error: "Image bytes do not match" }, 409);
         const saved = store.putAssetConditionally(user, doc, page, file, body.bytes, null,
@@ -2084,6 +2069,31 @@ export function startCloud(
         // /api/last-opened) instead of waiting for the fallback poll.
         emit(user, { type: "doc.list.changed" });
         return json({ ok: true });
+      }
+
+      const textMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/text$/.exec(path);
+      if (textMatch && (req.method === "GET" || req.method === "PUT")) {
+        if (auth.via === "device") return json({ error: "Account credential required" }, 403);
+        const { doc, page } = pageParams(textMatch);
+        const headers = { "cache-control": "private, no-store" };
+        if (req.method === "GET") return json(store.readPageText(user, doc, page), 200, headers);
+        const body = await readJson(req, 256 * 1024);
+        if ("error" in body) return body.error;
+        const input = JSON.parse(body.text);
+        if (typeof input?.revision !== "string" ||
+            !/^(?:[a-f0-9]{64}|ops:(?:0|[1-9]\d{0,15})\+(?:0|[1-9]\d{0,15}))\.[a-f0-9]{64}$/.test(input.revision) ||
+            typeof input.text !== "string" || !input.text.isWellFormed()) {
+          return json({ error: "Expected a revision and a Unicode text string" }, 400);
+        }
+        if (input.text.length > MAX_TEXT_UNITS) return json({ error: "Text too long" }, 413);
+        if (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) return json({ error: "Unauthorized" }, 401);
+        const saved = respondToAdmission(() => store.writePageText(user, doc, page, input.revision, input.text,
+          bytes => { const gate = storageGuard(user, bytes, doc); if (gate) throw gate; },
+          checkRetainedCheckpointQuota(user)));
+        if (saved instanceof Response) return saved;
+        if (saved.changed) emit(user, { type: "page.changed", doc, page,
+          revision: saved.state.revision.split(".")[0], origin: "client", originClientId: "api-text" });
+        return json(saved.state, 200, headers);
       }
 
       const pageMetaMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)$/.exec(
@@ -2958,6 +2968,7 @@ export function startCloud(
         if (err.reason === "native-authority-changed") return json({ error: err.reason }, 409);
         return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);
       }
+      if (err instanceof PageTextError) return json({ error: err.message }, err.status);
       const snapshotRefusal = snapshotRefusalReason(err);
       if (snapshotRefusal) return json({ error: snapshotRefusal }, 422);
       if (err instanceof SnapshotImageConflict) {
