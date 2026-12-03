@@ -5,15 +5,20 @@ import { onePagePdf } from './pdf-fixture'
 
 test.use({ serviceWorkers: 'block' })
 
-test('opens a notebook using the runtime already loading from the library', async ({ page, request, baseURL }) => {
+for (const entry of ['the library', 'a direct URL'] as const) test(`loads the template while the editor downloads from ${entry}`, async ({ page, request, baseURL }) => {
     const doc = crypto.randomUUID()
     const sheet = crypto.randomUUID()
     const owner = 'notebook-runtime-' + doc
     const headers = { authorization: 'Bearer dev:' + owner }
     const notebook = `/app/${doc}/${sheet}`
+    const template = `/api/templates/${encodeURIComponent('Test lines')}`
+    expect((await request.put(template, {
+        headers: { ...headers, 'content-type': 'image/svg+xml' },
+        data: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><path d="M0 5h10" stroke="black"/></svg>',
+    })).ok()).toBe(true)
     expect((await request.put('/api/documents', { headers, data: { documents: [{
         id: doc, name: 'Editor warm-up', type: 'notebook', parent: '', lastModified: 1,
-        pages: [{ id: sheet, template: 'Blank' }],
+        pages: [{ id: sheet, template: 'Test lines' }],
     }] } })).ok()).toBe(true)
     await page.addInitScript(({ relay, owner }) => {
         localStorage.setItem('weft-server-url', relay)
@@ -26,8 +31,11 @@ test('opens a notebook using the runtime already loading from the library', asyn
     const releaseRuntime = Promise.withResolvers<void>()
     let runtimeRequests = 0
     let nativeFontRequests = 0
+    let templateRequests = 0
     page.on('request', req => {
-        if (new URL(req.url()).pathname.startsWith('/fonts/rm/')) nativeFontRequests++
+        const path = new URL(req.url()).pathname
+        if (path.startsWith('/fonts/rm/')) nativeFontRequests++
+        if (path === template) templateRequests++
     })
     await page.route('**/' + runtime, async route => {
         runtimeRequests++
@@ -35,15 +43,24 @@ test('opens a notebook using the runtime already loading from the library', asyn
         await route.continue()
     })
     try {
-        await page.goto('/library')
-        const card = page.locator(`a[href="${notebook}"]`)
-        await expect(card).toBeVisible()
+        if (entry === 'the library') {
+            await page.goto('/library')
+            const card = page.locator(`a[href="${notebook}"]`)
+            await expect(card).toBeVisible()
+            await expect.poll(() => runtimeRequests).toBe(1)
+            await card.click()
+        } else {
+            await page.goto(notebook, { waitUntil: 'commit' })
+        }
         await expect.poll(() => runtimeRequests).toBe(1)
-        await card.click()
+        await expect.poll(() => templateRequests).toBe(1)
+        await expect(page.locator('.tl-canvas')).toHaveCount(0)
         releaseRuntime.resolve()
         await expect(page.getByTestId('sync-status')).toHaveText(/^\s*synced\s*$/i)
         await expect(page.locator('[data-testid="editor-root"] .tl-canvas:not([inert] *)').first()).toBeVisible()
+        await expect(page.getByTestId('template-underlay')).toBeVisible()
         expect(runtimeRequests).toBe(1)
+        expect(templateRequests).toBe(1)
         expect(nativeFontRequests).toBe(0)
     } finally {
         releaseRuntime.resolve()
