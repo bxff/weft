@@ -213,7 +213,7 @@ for (const variant of ['small', 'medium', 'one transient failure'] as const) {
             const coldSourceReads = sourceReads
 
             const warmLibrary = performance.now()
-            await page.getByRole('link', { name: '← Files' }).click()
+            await page.getByRole('link', { name: 'Back to Files' }).click()
             await decoded(`a[href="${notebook}"] img`)
             const warmCoverMs = elapsed(warmLibrary)
             const warmStart = performance.now()

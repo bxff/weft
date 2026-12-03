@@ -177,7 +177,7 @@ test('an inserted PDF note uses the native notebook border between source pages'
     await page.goto(`/app/${PDF}/${PDF_PAGE}`)
     await expectSource(445, 594) // redir 0 must still select the first source page
 
-    await strip.getByRole('link', { name: '›' }).click()
+    await strip.getByRole('link', { name: 'Next page' }).click()
     await expect(strip).toContainText('2 / 3')
     await waitForSynced(page)
     await expect(pdf).toHaveCount(0)
@@ -191,11 +191,11 @@ test('an inserted PDF note uses the native notebook border between source pages'
     expect(inkBox!.x).toBeGreaterThan(pageBox!.x)
     expect(inkBox!.x + inkBox!.width).toBeLessThan(pageBox!.x + pageBox!.width)
 
-    await strip.getByRole('link', { name: '›' }).click()
+    await strip.getByRole('link', { name: 'Next page' }).click()
     await expect(strip).toContainText('3 / 3')
     await expectSource(560, 400) // the second source page is rotated 90 degrees
 
-    await strip.getByRole('link', { name: '‹' }).click()
+    await strip.getByRole('link', { name: 'Previous page' }).click()
     await expect(strip).toContainText('2 / 3')
     await expect(template).toBeVisible()
     await expect(pdf).toHaveCount(0)

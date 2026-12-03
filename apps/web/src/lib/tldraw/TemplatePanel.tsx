@@ -4,6 +4,7 @@
  * it to the device's .content on its next pull. The underlay swaps
  * immediately via the optimistic onPicked callback.
  */
+import { DockPanel, DockToggle } from './DockToggle'
 import { useEffect, useState } from 'react'
 import { apiBase } from '../settings'
 import { announceDockOpen, onOtherDockOpen } from './dock'
@@ -79,23 +80,12 @@ export function TemplatePanel({
 
     return (
         <>
-            <button
-                data-testid="template-toggle"
-                className="wf-dock-item"
-                data-active={open}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setOpen((o) => {
-                        if (!o) announceDockOpen('template')
-                        return !o
-                    })
-                }
-            >
-                template
-            </button>
+            <DockToggle panel="template" label="template" open={open} onToggle={() => {
+                if (!open) announceDockOpen('template')
+                setOpen(!open)
+            }} />
             {open && (
-                <div data-testid="template-panel" className="wf-panel">
-                    <div className="wf-panel-head">page template</div>
+                <DockPanel panel="template" title="Page template">
                     <div className="wf-panel-body">
                     {error && <div style={{ color: 'var(--red)', padding: 6 }}>{error}</div>}
                     {templates === null && !error && (
@@ -126,7 +116,7 @@ export function TemplatePanel({
                             },
                         )}
                     </div>
-                </div>
+                </DockPanel>
             )}
         </>
     )

@@ -6,6 +6,7 @@
  * op-mode session re-bootstraps from the pinned checkpoint.
  */
 
+import { DockPanel, DockToggle } from './DockToggle'
 import { announceDockOpen, onOtherDockOpen } from './dock'
 import { useCallback, useEffect, useState } from 'react'
 import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
@@ -187,29 +188,14 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
         }
     }, [load, postHistory, reportError])
 
-    const badge: React.CSSProperties = {
-        cursor: 'pointer',
-    }
-
     return (
         <>
-            <button
-                data-testid="history-toggle"
-                className="wf-dock-item"
-                data-active={open}
-                style={badge}
-                onClick={() =>
-                    setOpen((v) => {
-                        if (!v) announceDockOpen('history')
-                        return !v
-                    })
-                }
-            >
-                history
-            </button>
+            <DockToggle panel="history" label="history" open={open} onToggle={() => {
+                if (!open) announceDockOpen('history')
+                setOpen(!open)
+            }} />
             {open && (
-                <div data-testid="history-panel" className="wf-panel">
-                    <div className="wf-panel-head">history</div>
+                <DockPanel panel="history" title="History">
                     <div className="wf-panel-body">
                     {error && (
                         <div style={{ color: 'var(--gray-7)', padding: 6 }}>{error}</div>
@@ -326,7 +312,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                         </div>
                     )}
                     </div>
-                </div>
+                </DockPanel>
             )}
         </>
     )

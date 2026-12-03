@@ -1,0 +1,28 @@
+.wf-device-text-icon {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    flex: none;
+}
+
+.wf-device-text-icon svg {
+    display: block;
+    width: 22px;
+    height: 22px;
+}
+
+.tlui-main-toolbar__tools,
+.tlui-main-toolbar__overflow-content {
+    outline: 1px solid var(--tl-color-divider);
+    outline-offset: -1px;
+}
+
+.tl-container .tlui-tooltip {
+    border: 1px solid var(--tl-color-divider);
+    border-radius: 6px;
+    padding: 5px 9px;
+    color: var(--tl-color-text);
+    font: 500 12px/1.4 'JetBrains Mono', ui-monospace, monospace;
+    box-shadow: var(--tl-shadow-2);
+}

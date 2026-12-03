@@ -1,5 +1,8 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import ChevronLeft from '@lucide/svelte/icons/chevron-left'
+    import ChevronRight from '@lucide/svelte/icons/chevron-right'
+    import FolderOpen from '@lucide/svelte/icons/folder-open'
     import { afterNavigate, beforeNavigate } from '$app/navigation'
     import { page } from '$app/state'
     import Editor from '$lib/Editor.svelte'
@@ -155,48 +158,42 @@
     )
 </script>
 
-<div aria-hidden="true" class="wf-editor-surface pointer-events-none fixed inset-0"></div>
+<div aria-hidden="true" class="notebook-desk wf-editor-surface pointer-events-none fixed inset-0"></div>
 
-<!-- top-center: tldraw owns top-left (toolbar) and top-right (style panel) -->
-<div
+<header
     inert={scopeChanged || notebookReloadRequired || !notebookReady}
     class:invisible={!notebookReady || notebookReloadRequired}
-    class="fixed top-2 left-1/2 z-[250] flex max-w-[calc(100vw-16px)] -translate-x-1/2 flex-nowrap items-center gap-2 overflow-hidden border px-3 py-1.5 whitespace-nowrap sm:gap-3"
-    style="border-color: var(--gray-3); border-radius: var(--radius); background: color-mix(in srgb, var(--gray-1) 96%, transparent)"
+    class="notebook-header"
 >
-    <a
-        href={backHref}
-        class="wf-nav"
-    >
-        ← Files
+    <a class="files-link" href={backHref} aria-label="Back to Files" title="Back to Files">
+        <span class="wf-wordmark">weft</span>
+        <span class="files-label"><FolderOpen size={16} aria-hidden="true" />Files</span>
     </a>
     {#if doc}
-        <span class="h-3.5 w-px" style="background: var(--gray-3)"></span>
-        <span class="max-w-24 truncate text-[13px] sm:max-w-48" style="color: var(--gray-f)">{doc.name}</span>
-        {#if doc.pages.length > 1}
-            <nav class="flex items-center gap-2" data-testid="page-strip">
+        <span class="path-separator" aria-hidden="true">/</span>
+        <span class="notebook-name" title={doc.name}>{doc.name}</span>
+        {#if doc.pages.length > 1 && pageIndex >= 0}
+            <nav class="page-controls" data-testid="page-strip" aria-label="Notebook pages">
                 {#if pageIndex > 0}
-                    <a
-                        class="wf-nav px-1 text-[15px] leading-none"
-                        href={`/app/${docId}/${doc.pages[pageIndex - 1].id}`}>‹</a
-                    >
+                    <a href={`/app/${docId}/${doc.pages[pageIndex - 1].id}`} aria-label="Previous page" title="Previous page">
+                        <ChevronLeft size={16} aria-hidden="true" />
+                    </a>
                 {/if}
-                <span class="text-[11px]" style="color: var(--gray-7)">{pageIndex + 1} / {doc.pages.length}</span>
-                {#if pageIndex >= 0 && pageIndex < doc.pages.length - 1}
-                    <a
-                        class="wf-nav px-1 text-[15px] leading-none"
-                        href={`/app/${docId}/${doc.pages[pageIndex + 1].id}`}>›</a
-                    >
+                <span aria-label={`Page ${pageIndex + 1} of ${doc.pages.length}`}>{pageIndex + 1} / {doc.pages.length}</span>
+                {#if pageIndex + 1 < doc.pages.length}
+                    <a href={`/app/${docId}/${doc.pages[pageIndex + 1].id}`} aria-label="Next page" title="Next page">
+                        <ChevronRight size={16} aria-hidden="true" />
+                    </a>
                 {/if}
             </nav>
         {/if}
     {/if}
-</div>
+</header>
 
 <!-- No {#key} here: a page/doc switch must not tear down and rebuild the tldraw
      editor (its mount is the dominant open cost). Editor persists across
      navigations and swaps only the page content on docId/pageId change. -->
-<div inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
+<div class="notebook-workspace" inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
     {#if notebookReady}
         <Editor {docId} {pageId} {replica}
             templateName={scopeChanged || reconnectRequired || notebookReloadRequired ? undefined : doc?.pages[pageIndex]?.template}
@@ -228,3 +225,97 @@
         {/if}
     </p>
 {/if}
+
+<style>
+    .notebook-desk, .notebook-workspace {
+        --wf-editor-header-height: 48px;
+    }
+    .notebook-desk::before {
+        content: '';
+        display: block;
+        height: var(--wf-editor-header-height);
+        background: var(--black);
+        border-bottom: 1px solid var(--gray-3);
+    }
+    .notebook-header {
+        position: fixed;
+        inset: 0 50% auto 0;
+        z-index: 250;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        height: 48px;
+        padding: 0 16px;
+        font-size: 13px;
+    }
+    .files-link, .files-label, .page-controls, .page-controls a {
+        display: inline-flex;
+        align-items: center;
+    }
+    .files-link {
+        flex: none;
+        gap: 16px;
+        height: 36px;
+        color: var(--gray-b);
+    }
+    .files-link:hover, .page-controls a:hover {
+        color: var(--white);
+    }
+    .files-link .wf-wordmark {
+        font-size: 22px;
+        line-height: 1;
+    }
+    .files-label {
+        gap: 7px;
+        padding-inline-start: 16px;
+        border-inline-start: 1px solid var(--gray-3);
+    }
+    .path-separator { color: var(--gray-7); }
+    .notebook-name {
+        min-width: 0;
+        color: var(--gray-e);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .page-controls {
+        flex: none;
+        gap: 2px;
+        margin-inline-start: 2px;
+        padding-inline-start: 8px;
+        border-inline-start: 1px solid var(--gray-3);
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        color: var(--gray-b);
+    }
+    .page-controls span { padding: 0 6px; }
+    .page-controls a {
+        justify-content: center;
+        width: 34px;
+        height: 34px;
+        border-radius: var(--radius);
+    }
+    .page-controls a:hover { background: var(--gray-2); }
+    .notebook-header a:focus-visible {
+        outline: 2px solid var(--blue);
+        outline-offset: 2px;
+        border-radius: var(--radius);
+    }
+    .notebook-workspace :global(.wf-editor-root),
+    .notebook-workspace :global(.wf-editor-opening.wf-editor-surface) {
+        top: var(--wf-editor-header-height);
+    }
+    @media (max-width: 1024px) {
+        .notebook-desk, .notebook-workspace { --wf-editor-header-height: 88px; }
+        .notebook-header { right: 0; }
+        .page-controls { margin-inline-start: auto; }
+    }
+    @media (max-width: 550px) {
+        .notebook-header { gap: 8px; padding: 0 10px; }
+        .files-link, .files-label { gap: 8px; }
+        .files-label { padding-inline-start: 8px; }
+        .files-label :global(svg) { display: none; }
+        .page-controls a { width: 28px; }
+        .page-controls span { padding: 0 2px; }
+    }
+</style>

@@ -29,7 +29,7 @@ export function panelRow(active = false): CSSProperties {
 
 /** Muted secondary text inside a row (timestamps, authors, orientation). */
 export const rowMeta: CSSProperties = {
-    color: 'var(--gray-6)',
+    color: 'var(--gray-9)',
     fontSize: 10,
 }
 

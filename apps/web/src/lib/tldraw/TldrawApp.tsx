@@ -3,11 +3,13 @@
  * (border, reMarkable template underlay, PDF underlay, sync status).
  */
 
+import { DockPanel, DockToggle } from './DockToggle'
 import type { LabelDraftState } from './label-drafts'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
+import './toolbar.css'
 import { registerNotebookWorker } from '../notebook-offline'
 import {
     ArrowDownToolbarItem,
@@ -82,8 +84,15 @@ const uiOverrides: TLUiOverrides = {
         // device text: the page's typed-text column, as a toolbar button.
         tools['device-text'] = {
             id: 'device-text',
-            label: 'Device text',
-            icon: 'tool-text',
+            label: 'reMarkable text',
+            icon: (
+                <div className="wf-device-text-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" focusable="false">
+                        <rect x="4" y="3.5" width="16" height="17" rx="2" />
+                        <path d="M8 8h8m-8 4h8m-8 4h5" />
+                    </svg>
+                </div>
+            ),
             readonlyOk: false,
             onSelect: () => beginDeviceTextEdit(editor, true),
         }
@@ -95,7 +104,7 @@ const uiOverrides: TLUiOverrides = {
         // device text: create the typed-text column if absent, then edit it.
         actions['insert-device-text'] = {
             id: 'insert-device-text',
-            label: 'Edit device text',
+            label: 'Edit reMarkable text',
             readonlyOk: false,
             onSelect: () => beginDeviceTextEdit(editor, false),
         }
@@ -737,9 +746,9 @@ function PageChrome({
                             marginTop: 24,
                             padding: '8px 14px',
                             borderRadius: 6,
-                            border: '1px solid #d9d4c5',
-                            background: '#faf8f2',
-                            color: '#6b6656',
+                            border: '1px solid var(--gray-3)',
+                            background: 'var(--gray-1)',
+                            color: 'var(--gray-d)',
                             fontSize: 13,
                             maxWidth: '80%',
                             textAlign: 'center',
@@ -788,26 +797,15 @@ function LayersPanel({ controller }: { controller: StudioController }) {
 
     return (
         <>
-            <button
-                data-testid="layers-toggle"
-                className="wf-dock-item"
-                data-active={open}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setOpen((v) => {
-                        if (!v) {
-                            announceDockOpen('layers')
-                            refresh()
-                        }
-                        return !v
-                    })
+            <DockToggle panel="layers" label="layers" open={open} onToggle={() => {
+                if (!open) {
+                    announceDockOpen('layers')
+                    refresh()
                 }
-            >
-                layers
-            </button>
+                setOpen(!open)
+            }} />
             {open && (
-        <div data-testid="layers-panel" className="wf-panel">
-            <div className="wf-panel-head">layers</div>
+        <DockPanel panel="layers" title="Layers">
             <div className="wf-panel-body">
             {layers.length === 0 && (
                 <div style={{ padding: 6, color: 'var(--gray-5)' }}>loading…</div>
@@ -817,19 +815,22 @@ function LayersPanel({ controller }: { controller: StudioController }) {
                     key={layer.key}
                     style={{
                         ...panelRow(layer.active),
-                        cursor: 'pointer',
-                        opacity: layer.visible ? 1 : 0.45,
+                        opacity: layer.visible ? 1 : 0.55,
                     }}
-                    onClick={() => controller.setActiveLayer(layer.ref)}
                     data-testid={`layer-row-${layer.label}`}
                 >
-                    <span>{layer.label}</span>
                     <button
+                        type="button"
+                        className="wf-layer-select"
+                        aria-pressed={layer.active}
+                        onClick={() => controller.setActiveLayer(layer.ref)}
+                    >
+                        {layer.label}
+                    </button>
+                    <button
+                        type="button"
                         data-testid={`layer-eye-${layer.label}`}
-                        onClick={(e) => {
-                            e.stopPropagation()
-                            void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})
-                        }}
+                        onClick={() => void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})}
                         style={rowAction}
                     >
                         {layer.visible ? 'hide' : 'show'}
@@ -844,7 +845,7 @@ function LayersPanel({ controller }: { controller: StudioController }) {
                 + layer
             </button>
             </div>
-        </div>
+        </DockPanel>
             )}
         </>
     )
@@ -867,61 +868,24 @@ function DetachedActions({ controller }: { controller: StudioController }) {
     )
     if (detachedIds.length === 0) return null
     return (
-        <div
-            style={{
-                position: 'fixed',
-                bottom: 64,
-                left: '50%',
-                transform: 'translateX(-50%)',
-                zIndex: 9999,
-                // the InFrontOfTheCanvas wrapper is pointer-events:none;
-                // without opting back in the buttons are visible but every
-                // click falls through to the canvas
-                pointerEvents: 'all',
-                display: 'flex',
-                gap: 10,
-                alignItems: 'center',
-                padding: '8px 14px',
-                borderRadius: 4,
-                background: 'var(--gray-1)',
-                border: '1px solid var(--gray-3)',
-                fontFamily: MONO,
-                fontSize: 13,
-            }}
-        >
-            <span style={{ color: 'var(--gray-b)', fontWeight: 600 }}>
+        <div className="wf-detached-actions">
+            <span>
                 Edited on tablet — shape detached
             </span>
             <button
-                style={btn('var(--blue)', 'var(--gray-0)', 'var(--blue)')}
+                type="button"
                 onClick={() => detachedIds.forEach((id) => void controller.reattachShape(id).catch(() => {}))}
             >
                 Re-attach (re-render)
             </button>
             <button
-                style={btn('transparent', 'var(--gray-b)', 'var(--gray-3)')}
+                type="button"
                 onClick={() => detachedIds.forEach((id) => void controller.releaseShape(id).catch(() => {}))}
             >
                 Keep as ink
             </button>
         </div>
     )
-}
-
-function btn(bg: string, color: string, border: string): React.CSSProperties {
-    return {
-        padding: '5px 12px',
-        borderRadius: 3,
-        border: `1px solid ${border}`,
-        background: bg,
-        color,
-        fontFamily: MONO,
-        fontSize: 11,
-        fontWeight: 600,
-        letterSpacing: '0.06em',
-        textTransform: 'uppercase',
-        cursor: 'pointer',
-    }
 }
 
 export interface TldrawAppProps {
@@ -987,6 +951,33 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     const [labelDrafts, setLabelDrafts] = useState<LabelDraftState>('none')
     const [syncOpen, setSyncOpen] = useState(false)
     useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
+    const dockRef = useRef<HTMLDivElement>(null)
+    useEffect(() => {
+        function openTrigger() {
+            return dockRef.current?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]:enabled')
+        }
+        function closeFromOutside(event: PointerEvent) {
+            if (event.target instanceof Node && !dockRef.current?.contains(event.target) && openTrigger()) {
+                announceDockOpen('')
+            }
+        }
+        function closeOnEscape(event: KeyboardEvent) {
+            if (event.key !== 'Escape') return
+            const trigger = openTrigger()
+            if (!trigger || trigger.closest('[inert]')) return
+            event.preventDefault()
+            event.stopPropagation()
+            announceDockOpen('')
+            trigger.focus()
+        }
+        document.addEventListener('pointerdown', closeFromOutside)
+        document.addEventListener('keydown', closeOnEscape, true)
+        return () => {
+            document.removeEventListener('pointerdown', closeFromOutside)
+            document.removeEventListener('keydown', closeOnEscape, true)
+        }
+    }, [])
+
     const [fatal, setFatal] = useState<{ controller: StudioController; detail: string } | null>(null)
     const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
@@ -1256,7 +1247,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
 
     return (
         <div
-            className={`wf-editor-surface fixed inset-0${switchingPage ? ' wf-editor-switching' : ''}`}
+            className={`wf-editor-root wf-editor-surface fixed inset-0${switchingPage ? ' wf-editor-switching' : ''}`}
             data-testid="editor-root"
         >
             <div
@@ -1292,7 +1283,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     role="alert"
                     className="wf-editor-surface"
                     style={{
-                        position: 'fixed',
+                        position: 'absolute',
                         inset: 0,
                         zIndex: 10000,
                         display: 'flex',
@@ -1365,11 +1356,15 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     </div>
                 </div>
             ))}
-            {/* the weft dock: every editor overlay control in ONE cluster
-                (desktop bottom-right, phones top-right — see .wf-dock) */}
-            <div className="wf-dock" inert={pageBlocked}>
+            <div
+                ref={dockRef}
+                className="wf-dock"
+                inert={pageBlocked}
+                role="group"
+                aria-label="Notebook controls"
+            >
             {conflictDraft && (
-                <div data-testid="device-text-conflict" className="wf-panel">
+                <div id="wf-device-text-conflict" data-testid="device-text-conflict" className="wf-panel">
                     <div role="alert" className="wf-panel-head">Device text changed</div>
                     <div className="wf-panel-body" style={panelProse}>
                         <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
@@ -1409,58 +1404,69 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 />
             )}
             <button
-                className="wf-dock-item"
-                data-active={syncOpen || !!conflictDraft}
+                type="button"
+                className="wf-dock-item wf-sync-toggle"
+                aria-expanded={syncOpen || !!conflictDraft}
+                aria-controls={conflictDraft ? 'wf-device-text-conflict' : syncOpen ? 'wf-sync-panel' : undefined}
+                aria-describedby={tabletStale ? 'wf-tablet-status' : undefined}
+                title={tabletStale ? 'Sync details · Tablet offline' : 'Sync details'}
                 disabled={!!conflictDraft}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setSyncOpen((v) => {
-                        if (!v) announceDockOpen('sync')
-                        return !v
-                    })
-                }
+                onClick={() => {
+                    if (!syncOpen) announceDockOpen('sync')
+                    setSyncOpen(!syncOpen)
+                }}
             >
                 <span
-                    style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        background:
-                            conflictDraft
-                                ? 'var(--yellow)'
-                                : status === 'synced'
-                                ? 'var(--blue)'
-                                : status.startsWith('offline')
-                                  ? 'var(--gray-5)'
-                                  : 'var(--gray-7)',
-                    }}
+                    className="wf-sync-dot"
+                    aria-hidden="true"
+                    data-tone={
+                        conflictDraft || labelDrafts === 'failed' || syncDetail.state === 'held' || status === 'sync problem'
+                            ? 'attention'
+                            : status === 'synced' && labelDrafts === 'none'
+                              ? 'synced'
+                              : status === 'offline'
+                                ? 'offline'
+                                : 'working'
+                    }
                 />
-                {!conflictDraft && labelDrafts === 'none' && status === 'synced' && 'Cloud '}
-                <span data-testid="sync-status">{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
-                {!conflictDraft && localSnapshots.length > 0 && <>
-                    <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
-                </>}
+                <span className="wf-sync-text" aria-live="polite">
+                    {!conflictDraft && labelDrafts === 'none' && status === 'synced' && 'Cloud '}
+                    <span data-testid="sync-status">{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
+                    {!conflictDraft && localSnapshots.length > 0 && (
+                        <span className="wf-draft-status">Snapshot draft saved locally</span>
+                    )}
+                </span>
+                {tabletStale && <svg className="wf-tablet-offline-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M7 14V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v11m-10 2v1a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2M3 20 21 4" />
+                </svg>}
+                {!conflictDraft && <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round">
+                    <path d="m6 9 6 6 6-6" />
+                </svg>}
             </button>
             {tabletStale !== '' && (
                 <span
+                    id="wf-tablet-status"
                     data-testid="tablet-status"
-                    className="wf-dock-item"
-                    title="A tablet has not checked in for over a minute. Cloud sync does not confirm what is saved on a tablet."
-                    style={{ color: 'var(--yellow)', cursor: 'default' }}
+                    className="wf-tablet-status"
+                    role="status"
                 >
                     {tabletStale}
                 </span>
             )}
             {syncOpen && !conflictDraft && (
-                <div data-testid="sync-panel" className="wf-panel">
-                    <div className="wf-panel-head">sync</div>
+                <DockPanel panel="sync" title="Sync details">
                     <div className="wf-panel-body" style={panelProse}>
                         {syncDetail.state === 'synced' && labelDrafts === 'none' && (
-                            <>
+                            <p>
+                                <strong className="wf-sync-detail-label">Cloud synced</strong>
                                 This browser has no edits waiting to upload. This does
                                 not confirm which edits are saved on a tablet.
-                            </>
+                            </p>
                         )}
+                        {tabletStale && <p className="wf-tablet-detail">
+                            <strong className="wf-sync-detail-label">{tabletStale === 'a tablet offline' ? 'A tablet is offline.' : 'Tablet offline.'}</strong>
+                            Last contact was over a minute ago.
+                        </p>}
                         {syncDetail.state === 'saving-locally' && (
                             <>Saving this stroke to this browser. Do not reload yet.</>
                         )}
@@ -1587,7 +1593,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                             </p>
                         )}
                     </div>
-                </div>
+                </DockPanel>
             )}
             </div>
         </div>

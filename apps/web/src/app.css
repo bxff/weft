@@ -626,7 +626,7 @@
 }
 
 .wf-editor-opening--switch {
-    inset: 3rem auto auto 50%;
+    inset: calc(var(--wf-editor-header-height, 0px) + 8px) auto auto 50%;
     transform: translateX(-50%);
     z-index: 260;
     padding: 0.3rem 0.6rem;
@@ -669,10 +669,16 @@
     --tl-color-text: var(--gray-e);
     --tl-color-text-0: var(--gray-e);
     --tl-color-text-1: var(--gray-c);
-    --tl-color-text-3: var(--gray-7);
+    --tl-color-text-3: var(--gray-8);
+    --tl-color-text-disabled: var(--gray-7);
     --tl-color-text-shadow: none;
     --tl-color-tooltip: var(--gray-2);
     --tl-color-focus: var(--blue);
+    --tl-color-primary: var(--blue);
+    --tl-color-success: var(--green);
+    --tl-color-info: var(--cyan);
+    --tl-color-warning: var(--yellow);
+    --tl-color-danger: var(--red);
     --tl-color-selected: var(--blue);
     --tl-color-selected-contrast: var(--gray-f);
     --tl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.6);
@@ -681,134 +687,264 @@
     --tl-shadow-4: 0 6px 20px rgba(0, 0, 0, 0.7);
 }
 
-/* ===== weft editor dock (#60 redesign) ====================================
-   ONE cluster for all weft chrome in the editor: layers / template / history
-   toggles + the sync pill. Desktop: above the centered toolbar, not beside
-   it, since status text and font metrics can make the two controls overlap.
-   Phones: top-right, wrapping when the full dock doesn't fit on one line. */
-.wf-dock {
-    --wf-toolbar-height: 48px;
+/* Keep dark ink visible in the inspector without changing its canvas color. */
+.tl-container [data-testid='style.color.black']::before,
+.tl-container [data-testid='mobile-styles.button']:not(:disabled)::before {
+    content: '';
+    position: absolute;
+    inset: 50% auto auto 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+}
+
+.tl-container [data-testid='style.color.black']::before {
+    width: 16px;
+    height: 16px;
+    border: 1px solid var(--gray-7);
+    border-radius: 50%;
+    z-index: 2;
+}
+
+.tl-container [data-testid='mobile-styles.button']:not(:disabled)::before {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    background: var(--gray-7);
+}
+
+.tl-container [data-testid='mobile-styles.button']:disabled {
+    color: var(--gray-7) !important;
+}
+
+/* Detached ink can be kept or reattached without selecting the shape. */
+.wf-detached-actions {
     position: fixed;
-    right: 12px;
-    /* tldraw's horizontal toolbar has 8px of bottom padding. Leave an
-       additional 8px between its upper edge and the dock. */
-    bottom: calc(var(--wf-toolbar-height) + 16px + env(safe-area-inset-bottom, 0px));
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    /* BELOW tldraw's UI layer (.tlui-layout, z 300): its menus/popovers must
-       open above weft chrome (owner-reported overlap with the main menu) */
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    left: 50%;
     z-index: 250;
-    pointer-events: all;
-}
-/* a non-interactive status pill (the sync indicator): visually distinct from
-   the buttons — no border/box, so it doesn't invite a click */
-.wf-dock-status {
-    font-family: 'JetBrains Mono', ui-monospace, monospace;
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.06em;
-    text-transform: lowercase;
-    padding: 5px 2px 5px 6px;
-    color: var(--gray-9);
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: calc(100vw - 24px);
     display: flex;
     align-items: center;
-    gap: 7px;
-}
-.wf-dock-item {
-    font-family: 'JetBrains Mono', ui-monospace, monospace;
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.06em;
-    text-transform: lowercase;
-    padding: 5px 12px;
-    border-radius: 4px;
-    background: color-mix(in srgb, var(--gray-1) 96%, transparent);
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
     border: 1px solid var(--gray-3);
-    color: var(--gray-b);
-    display: flex;
-    align-items: center;
-    gap: 7px;
+    border-radius: var(--radius);
+    background: var(--gray-1);
+    color: var(--gray-e);
+    font: 500 12px/1.4 var(--font-mono);
+    pointer-events: auto;
 }
-button.wf-dock-item {
+.wf-detached-actions button {
+    padding: 6px 8px;
+    border: 1px solid var(--gray-4);
+    border-radius: 4px;
     cursor: pointer;
 }
-button.wf-dock-item:hover {
-    color: var(--gray-c);
-    border-color: var(--gray-4);
+.wf-detached-actions button:hover { background: var(--gray-2); }
+.wf-detached-actions button:focus-visible { outline: 2px solid var(--blue); }
+@media (max-width: 840px) {
+    .wf-detached-actions { bottom: calc(112px + env(safe-area-inset-bottom, 0px)); }
 }
-.wf-dock-item[data-active='true'] {
+
+/* Notebook controls and popovers. The tldraw menus stay on the UI layer above them. */
+.wf-dock {
+    position: fixed;
+    inset: 0 12px auto auto;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+    height: 48px;
+    max-width: calc(50% - 12px);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    z-index: 251;
+}
+
+.wf-dock-item {
+    display: inline-flex;
+    min-height: 34px;
+    min-width: 36px;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 0 8px;
+    border-radius: calc(var(--radius) - 2px);
+    color: var(--gray-b);
+    line-height: 1.25;
+}
+
+.wf-dock-item svg {
+    width: 16px;
+    height: 16px;
+    flex: none;
+}
+
+.wf-dock-item:not(:disabled) {
+    cursor: pointer;
+}
+
+.wf-dock-item:not(:disabled):hover,
+.wf-dock-item[aria-expanded='true'] {
+    background: var(--gray-2);
+    color: var(--gray-f);
+}
+
+.wf-dock-item:focus-visible,
+.wf-panel button:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+}
+
+.wf-sync-toggle {
+    margin-inline-start: 2px;
+    border-inline-start: 1px solid var(--gray-3);
+}
+
+.wf-sync-text { min-width: 0; text-align: left; }
+.wf-draft-status {
+    display: block;
+    overflow: hidden;
+    font-size: 10px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.wf-sync-dot {
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border-radius: 50%;
+}
+
+.wf-sync-dot { background: var(--gray-9); }
+.wf-sync-dot[data-tone='synced'] { background: var(--green); }
+.wf-sync-dot[data-tone='attention'] { background: var(--yellow); }
+.wf-tablet-offline-icon { color: var(--yellow); }
+.wf-sync-dot[data-tone='working'] { background: var(--blue); }
+
+.wf-tablet-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+.wf-draft-status,
+.wf-tablet-detail {
+    color: var(--yellow);
+}
+
+.wf-sync-detail-label {
+    display: block;
+    margin-block-end: 3px;
     color: var(--gray-e);
-    border-color: var(--gray-5);
+    font-weight: 500;
 }
+
+.wf-tablet-detail {
+    margin-block: 8px;
+    padding-block: 8px;
+    border-block: 1px solid var(--gray-3);
+    color: var(--gray-b);
+}
+
+.wf-tablet-detail .wf-sync-detail-label {
+    color: var(--yellow);
+}
+
 .wf-panel {
     position: absolute;
-    /* Leave the desktop tldraw style rail (148px + margin) unobstructed,
-       even when selecting a shape makes it as tall as the viewport. */
+    /* Keep tldraw's 148px inspector available beside the popover. */
     right: 156px;
-    bottom: calc(100% + 8px);
-    z-index: 250;
-    width: min(280px, calc(100vw - 16px));
-    max-height: 50vh;
+    top: calc(100% + 8px);
+    width: min(308px, calc(100vw - 24px));
+    max-height: min(55dvh, calc(100dvh - var(--wf-editor-header-height, 48px) - 24px));
     display: flex;
     flex-direction: column;
-    background: color-mix(in srgb, var(--gray-1) 97%, transparent);
+    background: var(--gray-1);
     border: 1px solid var(--gray-3);
-    border-radius: 4px;
-    font-family: 'JetBrains Mono', ui-monospace, monospace;
-    font-size: 11px;
+    border-radius: var(--radius);
+    box-shadow: 0 6px 20px rgb(0 0 0 / 25%);
     color: var(--gray-b);
-    pointer-events: all;
 }
+
 .wf-panel-head {
     flex-shrink: 0;
-    padding: 8px 10px 6px;
-    font-size: 10px;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--gray-7);
+    padding: 10px 12px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--gray-e);
     border-bottom: 1px solid var(--gray-2);
 }
+
 .wf-panel-body {
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 6px;
 }
-@media (max-width: 840px) {
-    .wf-dock {
-        /* tldraw adds a second quick-actions row at its 840px breakpoint. */
-        --wf-toolbar-height: 96px;
-    }
+
+.wf-panel-body button:hover:not(:disabled) {
+    color: var(--gray-f) !important;
+    background: var(--gray-2) !important;
 }
-@media (max-width: 640px) {
+
+.wf-layer-select {
+    flex: 1;
+    min-width: 0;
+    padding-block: 3px;
+    text-align: left;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+}
+
+#wf-sync-panel .wf-panel-body button,
+#wf-device-text-conflict .wf-panel-body button {
+    padding: 2px 6px;
+    border: 1px solid var(--gray-3);
+    border-radius: 3px;
+    color: var(--gray-e);
+    cursor: pointer;
+}
+
+#wf-sync-panel .wf-panel-body p + p {
+    margin-top: 8px;
+}
+
+@media (max-width: 1024px) {
     .wf-dock {
-        bottom: auto;
-        top: 76px;
-        right: 8px;
-        max-width: calc(100% - 16px);
-        flex-wrap: wrap;
-        justify-content: flex-end;
+        inset: 48px 8px auto 8px;
+        height: 40px;
+        max-width: none;
+        justify-content: flex-start;
     }
-    .wf-panel {
-        bottom: auto;
-        top: calc(100% + 8px);
-        right: 0;
-        max-height: 55vh;
+
+    .wf-sync-toggle {
+        margin-inline-start: auto;
     }
 }
 
-/* the per-card "move…" affordance: hover-revealed with a mouse, always
-   visible on touch devices (no hover there, and no reliable drag either) */
-.wf-move-btn {
-    opacity: 0;
-    transition: opacity 120ms;
-}
-.group:hover .wf-move-btn,
-.wf-move-btn:focus-visible {
-    opacity: 1;
-}
-@media (hover: none) {
-    .wf-move-btn {
-        opacity: 1;
+@media (max-width: 640px) {
+    .wf-dock-item {
+        min-height: 38px;
+    }
+
+    .wf-dock-label {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+    }
+
+    .wf-panel {
+        right: 0;
     }
 }
 

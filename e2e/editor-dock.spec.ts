@@ -27,11 +27,16 @@ for (const width of [1440, 1280, 720, 390]) {
         await synced.click()
         await expect(page.getByTestId('sync-panel'))
             .toContainText('does not confirm which edits are saved on a tablet')
-        await synced.click()
+        await page.keyboard.press('Escape')
+        await expect(page.getByTestId('sync-panel')).toHaveCount(0)
+        await expect(synced).toBeFocused()
+        await page.getByRole('link', { name: 'Back to Files' }).click({ trial: true })
         await page.getByTestId('tools.draw').click()
 
         const dock = await page.locator('.wf-dock').boundingBox()
-        expect(dock?.x).toBeGreaterThanOrEqual(8)
+        const canvas = await page.locator('.tl-canvas').boundingBox()
+        expect(dock!.x).toBeGreaterThanOrEqual(8)
+        expect(dock!.y + dock!.height).toBeLessThanOrEqual(canvas!.y + 1)
     })
 }
 
