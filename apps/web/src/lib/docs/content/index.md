@@ -20,4 +20,4 @@ Notebook names can appear before their pages and files finish uploading.
 Read the [Privacy Notice](/privacy) to see what sync sends to the relay and
 how that data is handled. Neither applies to independently self-hosted Weft.
 
-Building your own client? [Use the API](/docs/api) to list your notebooks and download a page.
+Building your own client? [Use the API](/docs/api) to create notebooks, edit page text, and follow changes.

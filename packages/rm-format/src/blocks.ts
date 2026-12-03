@@ -11,10 +11,10 @@
  * bytes inside the value subblock).
  */
 
-import { type CrdtId, type LwwValue, crdtId, crdtIdKey } from './crdt-id'
-import { TagType } from './bytes'
-import { TaggedBlockReader, TaggedBlockWriter } from './tagged-block'
-import { type CrdtSequenceItem, CrdtSequence } from './crdt-sequence'
+import { type CrdtId, type LwwValue, crdtId, crdtIdKey } from './crdt-id.js'
+import { TagType } from './bytes.js'
+import { TaggedBlockReader, TaggedBlockWriter } from './tagged-block.js'
+import { type CrdtSequenceItem, CrdtSequence } from './crdt-sequence.js'
 import {
     type Line,
     type Text,
@@ -25,7 +25,7 @@ import {
     type ParagraphStyle,
     type PenColor,
     type Pen,
-} from './scene-items'
+} from './scene-items.js'
 
 export const BlockType = {
     MigrationInfo: 0x00,

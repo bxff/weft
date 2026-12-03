@@ -12,7 +12,7 @@
  * overlapping concurrent strokes.
  */
 
-import { type CrdtId, crdtIdKey, isEndMarker } from './crdt-id'
+import { type CrdtId, crdtIdKey, isEndMarker } from './crdt-id.js'
 
 export interface CrdtSequenceItem<T> {
     itemId: CrdtId

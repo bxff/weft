@@ -3,6 +3,7 @@
  * rmsyncd (sha256 of bytes; missing page == empty revision '').
  */
 
+import { editPageText, pageText, PageTextError, parseTextPage } from "./page-text";
 import { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
@@ -3039,7 +3040,7 @@ export class CloudStore {
   ): { seq: number; merged: boolean; duplicate: boolean } | { rejected: T } | { refused: "uncommitted" | "unknown" | "asset" | "authority" } {
     const digest = sha256hex(container);
     return this.publishPage(user, doc, page, () => {
-      if (!this.canPlaceBrowserImage(user, doc, page)) return { refused: "unknown" };
+      if (!this.hasVisiblePage(user, doc, page)) return { refused: "unknown" };
       const receipt = this.db.query<{ seq: number; publication: string }, [string, string, string, string]>(`
         SELECT seq, publication FROM page_snapshots
         WHERE user_id=? AND doc=? AND page=? AND json_extract(publication, '$[0]')=?
@@ -3135,10 +3136,71 @@ export class CloudStore {
     this.putSnapshot(user, doc, page, encodeSnapshot(bytes, overlay), false, 0);
   }
 
-  canPlaceBrowserImage(user: string, doc: string, page: string): boolean {
+  hasVisiblePage(user: string, doc: string, page: string): boolean {
     if (this.isAccountFenced(user)) return false;
-    const list = JSON.parse(this.visibleDocuments(user)) as { documents?: { id: string; deleted?: boolean; parent?: string; pages?: { id: string }[] }[] };
-    return list.documents?.some(d => d.id === doc && !d.deleted && d.parent !== "trash" && d.pages?.some(p => p.id === page)) ?? false;
+    const list = JSON.parse(this.visibleDocuments(user)) as { documents?: { id: string; deleted?: boolean; parent?: string; pages?: { id: string; deleted?: boolean }[] }[] };
+    return list.documents?.some(d => d.id === doc && !d.deleted && d.parent !== "trash" && d.pages?.some(p => p.id === page && !p.deleted)) ?? false;
+  }
+
+  readPageText(user: string, doc: string, page: string) {
+    return this.db.transaction(() => {
+      if (!this.hasVisiblePage(user, doc, page)) throw new PageTextError(404, "Page not found");
+      const current = this.isOpModePage(user, doc, page)
+        ? this.reconstructDevicePage(user, doc, page) : this.getPage(user, doc, page);
+      if (!current) throw new PageTextError(404, "Page not found");
+      return { revision: current.revision + "." + sha256hex(current.bytes), text: pageText(parseTextPage(current.bytes)) };
+    })();
+  }
+
+  writePageText(user: string, doc: string, page: string, revision: string, draft: string,
+    admit: (bytes: number) => void, checkQuota: (before: number, after: number) => void) {
+    return this.publishPage(user, doc, page, () => {
+      if (!this.hasVisiblePage(user, doc, page)) throw new PageTextError(404, "Page not found");
+      const id = "text:" + sha256hex(Buffer.from(JSON.stringify([revision, draft])));
+      const receipt = this.db.query(`SELECT 1 FROM page_snapshot_receipts
+        WHERE user_id=? AND doc=? AND page=? AND publication_id=?`).get(user, doc, page, id);
+      if (receipt) return { state: this.readPageText(user, doc, page), changed: false };
+
+      const opMode = this.isOpModePage(user, doc, page);
+      if (!opMode || revision.startsWith(this.deviceRevision(user, doc, page) + ".")) {
+        const observed = this.readPageText(user, doc, page);
+        if (revision === observed.revision && observed.text === draft) return { state: observed, changed: false };
+      }
+      const before = this.usageBytes(user, "created");
+      this.seedSnapshotFromBlob(user, doc, page);
+      const head = this.latestOpSeq(user, doc, page);
+      const current = this.stateWithErasesAt(user, doc, page, head, true);
+      const marker = this.deviceRevision(user, doc, page);
+      const [baseMarker, digest] = revision.split(".") as [string, string];
+      const baseSeq = parseOpMarker(baseMarker)?.snapSeq ?? 0;
+      if (baseMarker !== marker && this.db.query(`SELECT 1 FROM page_snapshots
+        WHERE user_id=? AND doc=? AND page=? AND revert=1 AND seq>? LIMIT 1`).get(user, doc, page, baseSeq)) {
+        throw new PageTextError(409, "Page was restored. Read the page again.");
+      }
+      const base = this.nativeCausalBase(user, doc, page, { bytes: current.rm, revision: marker }, baseMarker, false);
+      if (!base || sha256hex(base) !== digest) throw new PageTextError(409, "Base revision unavailable. Read the page again.");
+      const next = parseTextPage(current.rm);
+      const changed = editPageText(base === current.rm ? next : parseTextPage(base), next, draft,
+        this.checkpointTextLineage(user, doc, page, baseMarker), current.metadata.textLineage);
+      let seq = this.latestSnapshotSeq(user, doc, page);
+      let rm = current.rm;
+      if (changed) {
+        rm = next.serialize();
+        // Check the native wire result and size before acknowledging the edit.
+        parseTextPage(rm);
+        const snapshot = encodeSnapshot(rm, current.overlay);
+        admit(snapshot.length + saveReceiptBytes(user, doc, page));
+        seq = this.putSnapshot(user, doc, page, snapshot, false, head, current.metadata);
+        this.recordOpChange(user, doc, page, "api-text");
+      } else {
+        admit(saveReceiptBytes(user, doc, page));
+      }
+      this.db.run(`INSERT INTO page_snapshot_receipts
+        (user_id,doc,page,publication_id,request_hash,base_seq,seq,merged) VALUES (?,?,?,?,?,?,?,?)`,
+        [user, doc, page, id, id, baseSeq, seq, Number(baseMarker !== marker)]);
+      checkQuota(before, this.usageBytes(user, "created"));
+      return { state: { revision: opMarker(head, seq) + "." + sha256hex(rm), text: pageText(next) }, changed };
+    });
   }
 
   putAsset(
