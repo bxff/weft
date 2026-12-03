@@ -53,6 +53,11 @@ pages and both resource inventories. Repeating the same input returns the same
 directory. Reusing a capture ID with different bytes is an error. The receiver
 has no network or editor integration. A separate integration remains
 responsible for isolating the producer and deciding how to resolve the archive.
+Version 1 requires a page file on both sides. Version 2 records one explicitly
+absent page with `"page": null`. Both sides still list the asset files that
+were present. A missing page records only the state of the supplied view.
+It supplies no evidence of deletion, Undo, or a common revision.
+
 An interrupted process may leave a `.preparing-*` directory. Successful
 receipts always refer to a committed `capture-<uuid>` directory.
 
@@ -109,6 +114,13 @@ manifest branch. An absent asset directory is treated as empty. The command
 uses separate temporary storage and makes the job visible to the watcher once
 the manifest and its files are durable.
 
+For a frozen view where one side has no page file, pass
+`--capture-absent-side local` or `--capture-absent-side incoming`. The
+command requires the designated page file to be absent and the other page to
+be present. It accepts a missing document directory on the designated side,
+and retains any assets present there when the directory exists. With neither
+option, both files are required and the manifest stays at version 1.
+
 On Linux, an explicit OverlayFS view must have backing directories that the
 command can open by absolute path in its mount namespace. Its lower layers,
 data-only layers, upper directory, and work directory must be separate from the
@@ -151,7 +163,7 @@ weft verify-native-capture /absolute/path/to/recovery/capture-11111111-1111-4111
 ```
 
 Use the canonical path to the immutable `capture-<uuid>` directory. The
-command checks the exact v1 manifest and both branches' listed file digests.
+command checks the exact capture manifest and both branches' listed file digests.
 Every supported live image reference must resolve to a nonempty file in its
 own branch. Deleted image placements need no image file. An unreadable page,
 unsupported resource record, ambiguous filename, absent payload, or file alias
@@ -160,7 +172,9 @@ causes a nonzero exit. The archive and staged inputs are left untouched.
 On success, stdout contains one JSON object with `captureId`, `doc`, `page`,
 `manifestSha256`, and separate `local` and `incoming` results. Each branch
 reports its `pageSha256` and required `images` with their original `name` and
-verified `sha256`. Pass the stager's `manifestSha256` as
+verified `sha256`. For the absent side of a version 2 archive,
+`pageSha256` is null and `images` is empty. The verifier still checks all
+listed asset digests for that side. Pass the stager's `manifestSha256` as
 `--expect-manifest-sha256` before cleaning up the retained input. The command
 requires the exact receipt digest when that option is supplied. A raw archive
 can be useful for recovery even if this check fails. Keep the retained input for

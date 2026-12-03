@@ -277,6 +277,118 @@ fn frozen_sources_flow_through_concurrent_staging_and_the_inbox_watcher() {
 }
 
 #[test]
+fn explicitly_absent_native_page_is_retained_and_retried_without_synthesizing_bytes() {
+    for (absent, side, present) in [(0, "local", "incoming"), (1, "incoming", "local")] {
+        let fixture = Fixture::new();
+        let inbox = fixture.inbox();
+        let sources = fixture.native_sources();
+        let absent_page = sources[absent].join(DOC).join(format!("{PAGE}.rm"));
+        fs::remove_file(&absent_page).unwrap();
+        if absent == 0 {
+            let assets = sources[absent].join(DOC).join(PAGE);
+            fs::remove_file(assets.join("photo.png")).unwrap();
+            fs::remove_dir(assets).unwrap();
+            fs::remove_dir(sources[absent].join(DOC)).unwrap();
+        }
+        assert!(!fixture
+            .stage(&inbox, &sources)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let stage = || {
+            fixture
+                .stage(&inbox, &sources)
+                .args(["--capture-absent-side", side])
+                .output()
+                .unwrap()
+        };
+        let initial = stage();
+        assert!(
+            initial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initial.stderr)
+        );
+        let initial: Value = serde_json::from_slice(&initial.stdout).unwrap();
+        assert_eq!(initial["status"], "ready");
+        let ready_manifest = inbox.join(format!("ready-{CAPTURE}")).join("ready.json");
+        let retained = inbox.join(format!("retained-{CAPTURE}"));
+        let archive = fixture.spool.join(format!("capture-{CAPTURE}"));
+        // Commit the archive without acknowledging the inbox. A fresh
+        // watcher must verify it and move the existing ready job.
+        assert_success(
+            Command::new(env!("CARGO_BIN_EXE_rmsyncd"))
+                .arg("--receive-native-capture")
+                .arg(ready_manifest)
+                .arg("--capture-spool")
+                .arg(&fixture.spool)
+                .arg("--xochitl-dir")
+                .arg(&fixture.live)
+                .output()
+                .unwrap(),
+        );
+        assert!(!retained.exists());
+        assert!(archive.is_dir());
+        let mut worker = Worker(fixture.watch(&inbox).spawn().unwrap());
+        worker.wait_for(&retained);
+        let retried = stage();
+        assert!(
+            retried.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retried.stderr)
+        );
+        let retried: Value = serde_json::from_slice(&retried.stdout).unwrap();
+        let archived = fs::read(archive.join("capture.json")).unwrap();
+        let manifest: Value = serde_json::from_slice(&archived).unwrap();
+        assert_eq!(initial["manifestSha256"], digest(&archived));
+        assert_eq!(retried["manifestSha256"], initial["manifestSha256"]);
+        assert_eq!(retried["status"], "retained");
+        assert_eq!(manifest["version"], 2);
+        assert_eq!(manifest[side]["page"], Value::Null);
+        assert!(manifest[side].get("page").is_some());
+        assert!(!archive.join(format!("{side}.rm")).exists());
+        assert_eq!(
+            fs::read(archive.join(format!("{present}.rm"))).unwrap(),
+            SAMPLES[1 - absent].1
+        );
+        if absent == 1 {
+            let asset = manifest[side]["assets"][0]["file"].as_str().unwrap();
+            assert_eq!(fs::read(archive.join(asset)).unwrap(), SAMPLES[3].1);
+        }
+        fs::create_dir_all(absent_page.parent().unwrap()).unwrap();
+        fs::write(&absent_page, b"now materialized").unwrap();
+        assert!(!stage().status.success());
+        assert!(!fixture
+            .stage(&inbox, &sources)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(fs::read(archive.join("capture.json")).unwrap(), archived);
+        assert_eq!(fs::read_dir(&fixture.spool).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn receiver_checks_version_and_explicit_page_presence() {
+    let mut fixture = Fixture::new();
+    fixture.manifest["local"]["page"] = Value::Null;
+    assert!(!fixture.run(&fixture.ready, &fixture.spool).status.success());
+
+    fixture.manifest["version"] = json!(2);
+    fixture.manifest["local"]
+        .as_object_mut()
+        .unwrap()
+        .remove("page");
+    assert!(!fixture.run(&fixture.ready, &fixture.spool).status.success());
+
+    fixture.manifest["local"]["page"] = Value::Null;
+    fixture.manifest["incoming"]["page"] = Value::Null;
+    assert!(!fixture.run(&fixture.ready, &fixture.spool).status.success());
+    assert!(fs::read_dir(&fixture.spool).unwrap().next().is_none());
+}
+
+#[test]
 fn staging_rejects_active_store_and_aliased_or_unavailable_source_files() {
     let fixture = Fixture::new();
     let inbox = fixture.inbox();

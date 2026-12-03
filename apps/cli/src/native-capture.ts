@@ -16,7 +16,7 @@ type JsonObject = Record<string, unknown>
 
 type FileEntry = { file: string; sha256: string }
 type Asset = FileEntry & { name: string }
-type Branch = { page: FileEntry; assets: Asset[] }
+type Branch = { page: FileEntry | null; assets: Asset[] }
 
 function fields(value: unknown, keys: string[], label: string): JsonObject {
     if (typeof value !== 'object' || value === null || Array.isArray(value) ||
@@ -29,7 +29,7 @@ function fields(value: unknown, keys: string[], label: string): JsonObject {
 function parseManifest(bytes: Uint8Array) {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
     const value: unknown = JSON.parse(text)
-    // JSON.parse accepts duplicate fields. The v1 receiver rejects them,
+    // JSON.parse accepts duplicate fields. The receiver rejects them,
     // including two spellings of the same key using JSON escapes.
     const objects: Set<string>[] = []
     for (const match of text.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
@@ -67,7 +67,7 @@ function parseBranch(value: unknown, label: string, files: Set<string>): Branch 
         return { file, sha256 }
     }
     const branch = fields(value, ['page', 'assets'], label)
-    const page = entry(fields(branch.page, ['file', 'sha256'], label + ' page'))
+    const page = branch.page === null ? null : entry(fields(branch.page, ['file', 'sha256'], label + ' page'))
     if (!Array.isArray(branch.assets)) throw Error('Invalid ' + label + ' image inventory')
     const names = new Set<string>()
     const assets = branch.assets.map(value => {
@@ -196,7 +196,9 @@ export function verifyNativeCapture(directory: string, expectedManifestSha256?: 
             return bytes
         }
         function verifyBranch(branch: Branch, label: string) {
-            const referenced = referencedImages(matched(branch.page, MAX_PAGE), label)
+            const referenced = branch.page
+                ? referencedImages(matched(branch.page, MAX_PAGE), label)
+                : new Set<string>()
             const assets = new Map(branch.assets.map(asset => [asset.name, asset]))
             for (const name of referenced) {
                 if (!assets.has(name)) throw Error(label + ' image is missing from the archive inventory: ' + name)
@@ -206,7 +208,7 @@ export function verifyNativeCapture(directory: string, expectedManifestSha256?: 
                     throw Error(label + ' image is empty: ' + asset.name)
                 }
             }
-            return { pageSha256: branch.page.sha256,
+            return { pageSha256: branch.page?.sha256 ?? null,
                 images: [...referenced].sort().map(name => ({ name, sha256: assets.get(name)!.sha256 })) }
         }
 
@@ -216,7 +218,7 @@ export function verifyNativeCapture(directory: string, expectedManifestSha256?: 
             throw Error('Archive manifest does not match the staged capture receipt')
         }
         const parsed = parseManifest(manifest)
-        if (parsed.version !== 1 || !identifier(parsed.captureId) || !identifier(parsed.doc) ||
+        if ((parsed.version !== 1 && parsed.version !== 2) || !identifier(parsed.captureId) || !identifier(parsed.doc) ||
             !identifier(parsed.page) || basename(root) !== 'capture-' + parsed.captureId.toLowerCase()) {
             throw Error('Invalid capture version, identity or archive directory name')
         }
@@ -224,6 +226,8 @@ export function verifyNativeCapture(directory: string, expectedManifestSha256?: 
         const files = new Set([manifestFile])
         const local = parseBranch(parsed.local, 'local', files)
         const incoming = parseBranch(parsed.incoming, 'incoming', files)
+        const missingPages = Number(local.page === null) + Number(incoming.page === null)
+        if (missingPages !== parsed.version - 1) throw Error('Capture page presence does not match its version')
         const result = {
             captureId: parsed.captureId, doc: parsed.doc, page: parsed.page,
             manifestSha256, local: verifyBranch(local, 'local'),

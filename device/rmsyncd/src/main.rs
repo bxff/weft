@@ -128,11 +128,20 @@ async fn main() {
             arg("--capture-doc"),
             arg("--capture-page"),
         ) else {
-            eprintln!("Usage: rmsyncd --stage-native-capture INBOX --capture-local LOCAL_ROOT --capture-incoming INCOMING_ROOT --capture-id UUID --capture-doc UUID --capture-page UUID [--xochitl-dir DIRECTORY]");
+            eprintln!("Usage: rmsyncd --stage-native-capture INBOX --capture-local LOCAL_ROOT --capture-incoming INCOMING_ROOT --capture-id UUID --capture-doc UUID --capture-page UUID [--capture-absent-side local|incoming] [--xochitl-dir DIRECTORY]");
             std::process::exit(2);
         };
+        let absent = match arg("--capture-absent-side").as_deref() {
+            Some("local") => Some(native_capture::AbsentSide::Local),
+            Some("incoming") => Some(native_capture::AbsentSide::Incoming),
+            None if !flag("--capture-absent-side") => None,
+            _ => {
+                eprintln!("--capture-absent-side must be local or incoming");
+                std::process::exit(2);
+            }
+        };
         match native_capture::stage(
-            Path::new(&inbox), Path::new(&local), Path::new(&incoming), &xochitl_dir, &capture, &doc, &page,
+            Path::new(&inbox), Path::new(&local), Path::new(&incoming), &xochitl_dir, &capture, &doc, &page, absent,
         ) {
             Ok(receipt) => println!("{}", serde_json::json!({
                 "status": receipt.status,
