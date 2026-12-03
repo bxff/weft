@@ -3,6 +3,7 @@
  * rmsyncd (sha256 of bytes; missing page == empty revision '').
  */
 
+import { ImportError, validateImportParent, type DocumentImport } from "./document-import";
 import { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { publishBackup } from "./backup";
@@ -432,6 +433,7 @@ function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
 export class CloudStore {
   private readonly revisionInventoryScope = crypto.randomUUID();
   private readonly hasAssetLineage: boolean;
+  private readonly hasDocumentImports: boolean;
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
   private readonly opColumn: OpStorageColumn;
@@ -453,9 +455,11 @@ export class CloudStore {
         ? mkdtempSync(join(tmpdir(), "weft-files-"))
         : join(dirname(resolve(path)), `${basename(path)}-files`);
     if (readOnly) {
+      this.hasDocumentImports = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='document_imports'").get();
       this.hasAssetLineage = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='page_asset_lineage'").get();
       return;
     }
+    this.hasDocumentImports = true;
     this.hasAssetLineage = true;
     // Inspect both tables before the additive migrations erase their age.
     // Guarded image publication was introduced with both receipt columns.
@@ -514,6 +518,11 @@ export class CloudStore {
             );
             CREATE TABLE IF NOT EXISTS recovery_imports (
                 user_id TEXT PRIMARY KEY, digest TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS document_imports (
+                user_id TEXT NOT NULL, request_id TEXT NOT NULL, request_hash TEXT NOT NULL,
+                doc TEXT NOT NULL, pdf_sha256 TEXT, pdf_pages INTEGER,
+                PRIMARY KEY (user_id, request_id), UNIQUE (user_id, doc)
             );
             CREATE TABLE IF NOT EXISTS duplicate_recoveries (
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, source_doc TEXT NOT NULL,
@@ -1041,6 +1050,12 @@ export class CloudStore {
       ).iterate(user, doc)) {
         include([table, retainedFields(row)]);
       }
+    }
+    if (this.hasDocumentImports) {
+      const receipt = this.db.query<Record<string, unknown>, [string, string]>(
+        "SELECT * FROM document_imports WHERE user_id=? AND doc=?",
+      ).get(user, doc);
+      if (receipt) include(["document_imports", retainedFields(receipt)]);
     }
     const retired = this.db.query<{ pages: string }, [string]>(
       "SELECT retired_notebook_pages AS pages FROM documents WHERE user_id=?",
@@ -3622,6 +3637,111 @@ export class CloudStore {
     return { bytes, etag };
   }
 
+  /** A reviewed page includes both editable content and asset/overlay sidecars. */
+  importPageHead(user: string, doc: string, page: string) {
+    const snapshot = this.latestSnapshotSeq(user, doc, page);
+    const op = this.latestOpSeq(user, doc, page);
+    const native = op || snapshot ? opMarker(op, snapshot) :
+      this.db.query<{ revision: string }, [string, string, string]>(
+        "SELECT revision FROM pages WHERE user_id=? AND doc=? AND page=?",
+      ).get(user, doc, page)?.revision ?? null;
+    return { native, assets: this.exactAssetCatalogue(user, doc, page).digests,
+      overlay: sha256hex(Buffer.from(this.getOverlay(user, doc, page) ?? "")) };
+  }
+
+  importPageAssets(user: string, doc: string, page: string, required: ReadonlySet<string>) {
+    const assets: { name: string; bytes: Uint8Array }[] = [];
+    let total = 0;
+    for (const name of required) {
+      if (!validAssetFilename(name)) throw new ImportError("Unsupported native image filename.");
+      const meta = this.db.query<{ size: number; etag: string | null }, [string, string, string, string]>(
+        "SELECT length(bytes) AS size,etag FROM assets WHERE user_id=? AND doc=? AND page=? AND file=?",
+      ).get(user, doc, page, name);
+      if (!meta) throw new ImportError("A native image sidecar is missing. Sync it before copying this page.", 409);
+      total += meta.size;
+      if (total > 64 * 1024 * 1024) throw new ImportError("The page images exceed the revision limit.", 413);
+      const bytes = this.getAsset(user, doc, page, name)!;
+      if (meta.etag && sha256hex(bytes) !== meta.etag) throw new ImportError("The native image bytes do not match their digest.", 409);
+      assets.push({ name, bytes });
+    }
+    return assets;
+  }
+
+  importedDocument(user: string, key: string, digest: string) {
+    const receipt = this.db.query<{ doc: string; request_hash: string }, [string, string]>(
+      "SELECT doc,request_hash FROM document_imports WHERE user_id=? AND request_id=?",
+    ).get(user, key);
+    if (receipt && receipt.request_hash !== digest) throw new ImportError("This import request has already been used.", 409);
+    return receipt?.doc;
+  }
+
+  /** Create pages, sidecars, manifest, source and replay receipt under one lock.
+   * A staged source follows the same fsync/restart cleanup contract as putFile. */
+  importDocument(user: string, data: DocumentImport, check: (parent: string, bytes: number, sourceBytes: number) => void) {
+    const doc = crypto.randomUUID();
+    let staged: string | undefined;
+    try {
+      return this.publishPage(user, doc, "", () => {
+        if (this.isAccountFenced(user)) throw new ImportError("This account is closed.", 403);
+        const prior = this.importedDocument(user, data.key, data.digest);
+        if (prior) return { id: prior, created: false };
+        validateImportParent(this, user, data.parent);
+        const preparePage = data.prepare();
+        check(data.parent, 0, data.pdf?.bytes.length ?? 0);
+        const pages = [];
+        let size = 0;
+        for (let index = 0; index < data.pageCount; index++) {
+          const id = crypto.randomUUID();
+          const state = preparePage(index) ?? { native: RmDocument.empty(crypto.randomUUID()).serialize() };
+          const pageBytes = state.native.length + Buffer.byteLength(state.overlay ?? "") +
+            (state.assets?.reduce((sum, asset) => sum + asset.bytes.length, 0) ?? 0);
+          size += pageBytes;
+          if (size > 128 * 1024 * 1024) throw new ImportError("The selected notes exceed the 128 MiB revision limit.", 413);
+          check(data.parent, pageBytes, 0);
+          for (const asset of state.assets ?? []) this.putAsset(user, doc, id, asset.name, asset.bytes);
+          if (state.overlay) this.putOverlay(user, doc, id, state.overlay);
+          this.putPage(user, doc, id, "", state.native, "web-import");
+          pages.push(data.pdf ? { id, fileIndex: index } : { id, template: "Blank" });
+        }
+        const now = Date.now();
+        if (data.pdf) {
+          staged = this.stageSource(data.pdf.bytes);
+          this.db.run("INSERT INTO files (user_id,doc,path,size,mime,etag) VALUES (?,?,?,?,?,?)",
+            [user, doc, staged, data.pdf.bytes.length, "application/pdf", data.pdf.sha256]);
+        }
+        this.db.run("INSERT INTO document_imports VALUES (?,?,?,?,?,?)",
+          [user, data.key, data.digest, doc, data.pdf?.sha256 ?? null, data.pdf ? data.pageCount : null]);
+        this.mergeDocuments(user, JSON.stringify({ documents: [{
+          id: doc, type: data.pdf ? "pdf" : "notebook", name: data.name, parent: data.parent,
+          create: true, createdTime: now, lastModified: now, lastOpened: now, pages,
+          ...(data.pdf && { pdfPageMapVerified: true }),
+          ...(data.pdf?.zoom && { zoom: data.pdf.zoom }),
+          ...(data.pdf?.orientation && { orientation: data.pdf.orientation }),
+        }] }), null);
+        check(data.parent, 0, 0);
+        return { id: doc, created: true };
+      });
+    } catch (error) {
+      if (staged && this.sourceRow(user, doc)?.path !== staged) this.unlinkSource(staged);
+      throw error;
+    }
+  }
+
+  private stageSource(bytes: Uint8Array): string {
+    const path = join(this.filesDir, sha256hex(Buffer.from(crypto.randomUUID())));
+    const fd = openSync(path, "wx", 0o600);
+    try {
+      try { writeFileSync(fd, bytes); fsyncSync(fd); }
+      finally { closeSync(fd); }
+      this.syncPath(this.filesDir);
+      this.syncPath(dirname(this.filesDir));
+      return path;
+    } catch (error) {
+      this.unlinkSource(path);
+      throw error;
+    }
+  }
+
   // Document source file (PDF, or xochitl's EPUB->PDF conversion): the
   // underlay the editor renders behind the ink. One per document. The etag
   // (sha256 of the bytes — the file's REVISION; a re-imported PDF is a new
@@ -3641,6 +3761,10 @@ export class CloudStore {
         // A source admitted through HTTP before an account closes cannot stage
         // a file after the fence commits. This is inside BEGIN IMMEDIATE.
         if (this.isAccountFenced(user)) throw new Error("Account is fenced");
+        const imported = this.importedPdf(user, doc);
+        if (imported && (etag !== imported.pdf_sha256 || mime !== "application/pdf")) {
+          throw new ImportError("An imported PDF source is immutable. Import the new revision separately.", 409);
+        }
         const old = this.sourceRow(user, doc);
         const needed = this.usageBytes(user, "sources") - (old?.size ?? 0) + bytes.length - limit;
         const victims = limit > 0 && needed > 0 ? this.colderSources(user, doc, needed) : [];
@@ -3648,17 +3772,8 @@ export class CloudStore {
 
         // Do not truncate the live source (including a pre-upgrade file).
         // Put the replacement on durable storage before publishing its row.
-        const path = join(this.filesDir, sha256hex(new TextEncoder().encode(crypto.randomUUID())));
-        const fd = openSync(path, "wx", 0o600);
+        const path = this.stageSource(bytes);
         staged = path;
-        try {
-          writeFileSync(fd, bytes);
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-        this.syncPath(this.filesDir);
-        this.syncPath(dirname(this.filesDir));
         this.db.run(
           "INSERT OR REPLACE INTO files (user_id, doc, path, size, mime, etag) VALUES (?, ?, ?, ?, ?, ?)",
           [user, doc, path, bytes.length, mime, etag],
@@ -3683,6 +3798,12 @@ export class CloudStore {
       }
       throw error;
     }
+  }
+
+  private importedPdf(user: string, doc: string) {
+    return this.db.query<{ pdf_sha256: string; pdf_pages: number }, [string, string]>(
+      "SELECT pdf_sha256,pdf_pages FROM document_imports WHERE user_id=? AND doc=? AND pdf_sha256 IS NOT NULL",
+    ).get(user, doc);
   }
 
   private sourceRow(user: string, doc: string) {
@@ -3773,6 +3894,7 @@ export class CloudStore {
   deleteFile(user: string, doc: string): number {
     const ref = this.commitSources(() => {
       const row = this.sourceRow(user, doc);
+      if (this.importedPdf(user, doc)) return null;
       if (row) this.db.run("DELETE FROM files WHERE user_id=? AND doc=?", [user, doc]);
       return row;
     });
@@ -3803,7 +3925,9 @@ export class CloudStore {
   private colderSources(user: string, incomingDoc: string, needed: number, eligible?: ReadonlySet<string>) {
     const incomingLastOpened = this.docLastOpened(user, incomingDoc);
     const colder = this.db.query<{ doc: string; path: string; size: number }, [string, string]>(
-      "SELECT doc, path, size FROM files WHERE user_id=? AND doc!=? ORDER BY doc",
+      `SELECT f.doc,f.path,f.size FROM files f WHERE f.user_id=? AND f.doc!=? ${this.hasDocumentImports ?
+        "AND NOT EXISTS (SELECT 1 FROM document_imports i WHERE i.user_id=f.user_id AND i.doc=f.doc AND i.pdf_sha256 IS NOT NULL)" : ""}
+       ORDER BY f.doc`,
     ).all(user, incomingDoc)
       .map(row => ({ ...row, lastOpened: this.docLastOpened(user, row.doc) }))
       .filter(row => row.lastOpened < incomingLastOpened && (!eligible || eligible.has(row.doc)))
@@ -4166,6 +4290,9 @@ export class CloudStore {
     for (const d of stored) {
       if (isDoc(d)) merged.set(d.id, d);
     }
+    const importedPdfs = new Map(this.db.query<{ doc: string; pdf_sha256: string; pdf_pages: number }, [string]>(
+      "SELECT doc,pdf_sha256,pdf_pages FROM document_imports WHERE user_id=? AND pdf_sha256 IS NOT NULL",
+    ).all(userId).map(record => [record.doc, record]));
     const incomingIds = new Set<string>();
     for (const d of incoming) {
       incomingIds.add(d.id);
@@ -4188,6 +4315,20 @@ export class CloudStore {
           if (!(d.pages as unknown[]).length) continue;
         }
         merged.set(d.id, d);
+      }
+      // A tablet inventory does not echo web-creation provenance. Only the
+      // relay's durable import receipt authorizes installation on a new device.
+      const result = merged.get(d.id);
+      if (result) {
+        const imported = importedPdfs.get(d.id);
+        if (imported) {
+          result.create = true;
+          result.importedPdfSha256 = imported.pdf_sha256;
+          result.importedPdfPageCount = imported.pdf_pages;
+        } else {
+          delete result.importedPdfSha256;
+          delete result.importedPdfPageCount;
+        }
       }
       if (catalogue) {
         // Missing/unaccepted removals must not forget what this tablet saw.
@@ -4236,10 +4377,12 @@ export class CloudStore {
       const excludedIds = new Set(this.getSyncExclusions(userId));
       for (const [id, doc] of [...merged.entries()]) {
         if (incomingIds.has(id)) continue;
-        if ((doc as { create?: unknown }).create === true) continue;
+        // Imported PDFs retain create for sibling tablets even after the
+        // first tablet acknowledges installation. Its later deletion is real.
+        if (doc.create === true && !importedPdfs.has(id)) continue;
         if ((doc as { deleted?: unknown }).deleted === true) continue;
         if (!manifest.has(id)) continue;
-        if (excludedIds.has(id)) {
+        if (excludedIds.has(id) || (importedPdfs.has(id) && this.isDocExcluded(userId, id))) {
           merged.delete(id); // hidden, not deleted
           continue;
         }
