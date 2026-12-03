@@ -50,6 +50,60 @@ test('opens a notebook using the runtime already loading from the library', asyn
     }
 })
 
+test('reflows newly authored device text after a cold native font loads', async ({ page, request, baseURL }) => {
+    const doc = crypto.randomUUID()
+    const sheet = crypto.randomUUID()
+    const owner = 'notebook-font-' + doc
+    const headers = { authorization: 'Bearer dev:' + owner }
+    expect((await request.put('/api/documents', { headers, data: { documents: [{
+        id: doc, name: 'Native font reflow', type: 'notebook', parent: '', lastModified: 1,
+        pages: [{ id: sheet, template: 'Blank' }],
+    }] } })).ok()).toBe(true)
+    await page.addInitScript(({ relay, owner }) => {
+        localStorage.setItem('weft-server-url', relay)
+        localStorage.setItem('weft-clerk-pk', '')
+        localStorage.setItem('weft-dev-user', owner)
+    }, { relay: baseURL!, owner })
+
+    const releaseFonts = Promise.withResolvers<void>()
+    let nativeFontRequests = 0
+    await page.route('**/fonts/rm/**', async route => {
+        nativeFontRequests++
+        await releaseFonts.promise
+        await route.continue()
+    })
+    const layout = () => page.evaluate(() => {
+        const shape = Reflect.get(window, '__weftEditor')?.getShape('shape:device-text')
+        return { generation: shape?.meta.layoutGen as number, lines: shape?.props.lines as unknown[] }
+    })
+    const syncStatus = page.getByTestId('sync-status')
+    const text = page.locator('[data-shape-type="device-text"]')
+    try {
+        await page.goto(`/app/${doc}/${sheet}`)
+        await expect(syncStatus).toHaveText('synced')
+        expect(nativeFontRequests).toBe(0)
+        await page.getByTestId('tools.device-text').click()
+        await expect(text.locator('.ProseMirror')).toBeVisible()
+        await page.keyboard.insertText('Ẃ̨Ḿ̨Ǵ̨į́ǫ́ '.repeat(28))
+        await page.keyboard.press('Escape')
+        await expect(text.locator('svg text').first()).toBeVisible()
+        await expect(syncStatus).toHaveText('synced')
+        const fallback = await layout()
+        expect(fallback.lines.length).toBeGreaterThan(1)
+        await expect.poll(() => nativeFontRequests).toBeGreaterThan(0)
+
+        releaseFonts.resolve()
+        await expect.poll(async () => (await layout()).generation).toBeGreaterThan(fallback.generation)
+        const settled = await layout()
+        expect(settled.lines).not.toEqual(fallback.lines)
+        await page.reload()
+        await expect(text.locator('svg text').first()).toBeVisible()
+        await expect.poll(async () => (await layout()).lines).toEqual(settled.lines)
+    } finally {
+        releaseFonts.resolve()
+    }
+})
+
 for (const variant of ['small', 'medium', 'one transient failure'] as const) {
     test(`measure cold and warm library, editor and ${variant} PDF loading`, async ({ page, request, baseURL }, testInfo) => {
         const transient = variant === 'one transient failure'

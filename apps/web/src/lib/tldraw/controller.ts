@@ -2391,6 +2391,7 @@ export class StudioController {
             if (this.disposed) return
             await this.applyLocal([op], () => {
                 this.requestSceneRebuild()
+                void this.settleDeviceFonts()
                 this.onMetaChanged?.()
             }, beforeEnqueue)
         } finally {
@@ -2647,6 +2648,7 @@ export class StudioController {
         }
         if (!this.disposed) {
             this.requestSceneRebuild()
+            void this.settleDeviceFonts()
             this.onMetaChanged?.()
         }
     }
