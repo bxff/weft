@@ -18,6 +18,7 @@ use crate::server::AppState;
 use crate::store::{Store, WriteError};
 
 mod asset_install;
+mod pdf_import;
 use asset_install::{AssetHead, AssetLineageBasis};
 
 const ASSET_LINEAGE: &str = "x-weft-asset-lineage";
@@ -3728,7 +3729,14 @@ async fn pull_documents(
                         None => false,
                     }
                 }
-                // A source-less PDF/EPUB shell is not a usable document.
+                "pdf" => match pdf_import::materialize(&state.store, client, config, d, lm).await {
+                    Ok(created) => created,
+                    Err(error) => {
+                        eprintln!("cloud: PDF import {id} deferred: {error}");
+                        continue;
+                    }
+                },
+                // Other document types cannot be materialized from a catalogue alone.
                 _ => false,
             };
             if created {
@@ -6006,6 +6014,8 @@ mod exclusion_tests {
             parent: parent.into(),
             kind: kind.into(),
             pages: vec![],
+            pdf_page_map_verified: None,
+            orientation: None,
             native_deleted_pages: vec![],
             last_modified: None,
             created_time: None,

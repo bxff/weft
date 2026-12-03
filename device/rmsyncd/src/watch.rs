@@ -129,7 +129,7 @@ fn doc_page_of(root: &Path, path: &Path) -> Option<(String, String)> {
     Some((doc, page))
 }
 
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
         && b.iter().enumerate().all(|(i, c)| match i {

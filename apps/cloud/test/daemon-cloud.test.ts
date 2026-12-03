@@ -22,6 +22,7 @@ import { startCloud, type CloudServer } from '../src/server'
 import { RmDocument, Pen, PenColor, crdtId } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
+import { colorPagesPdf } from '../../../e2e/pdf-fixture'
 import { prepareNotebookRestore, requestDuplicateRecovery } from '../../cli/src/recovery'
 
 const ROOT = join(import.meta.dir, '../../..')
@@ -1516,3 +1517,79 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
         rmSync(root, { force: true, recursive: true })
     }
 })
+
+itDaemon('PDF revisions carry an editable native stroke through a tablet restart', async () => {
+    const request = (path: string, init: RequestInit = {}) =>
+        fetch(cloudUrl + path, { ...init, headers: auth })
+    async function post(path: string, body: BodyInit) {
+        const response = await request(path, { method: 'POST', body })
+        if (!response.ok) throw Error(`HTTP ${response.status} ${await response.text()}`)
+        return response.json()
+    }
+    type NativeCatalogue = {
+        fileType: string
+        cPages: { original: { value: number }; pages: { id: string; redir: { value: number } }[] }
+    }
+    async function tabletPages(id: string, source: Buffer, name: string, count: number) {
+        const metadata = join(storeDir, id + '.metadata')
+        await until(async () => existsSync(metadata) ? true : null)
+        expect(JSON.parse(readFileSync(metadata, 'utf8')).visibleName).toBe(name)
+        expect(readFileSync(join(storeDir, id + '.pdf'))).toEqual(source)
+        const content: NativeCatalogue = JSON.parse(readFileSync(join(storeDir, id + '.content'), 'utf8'))
+        expect(content.fileType).toBe('pdf')
+        expect(content.cPages.original.value).toBe(count)
+        expect(content.cPages.pages.map(p => p.redir.value)).toEqual(Array.from({ length: count }, (_, i) => i))
+        const pages = content.cPages.pages.map(p => ({
+            local: join(storeDir, id, p.id + '.rm'),
+            remote: `/api/documents/${id}/pages/${p.id}/rm`,
+        }))
+        await until(async () => pages.every(p => existsSync(p.local)) ? true : null)
+        return pages
+    }
+    async function relayHasPage(endpoint: string, bytes: Uint8Array) {
+        await until(async () => {
+            const response = await request(endpoint)
+            return response.ok && bytesEqual(new Uint8Array(await response.arrayBuffer()), bytes) ? true : null
+        })
+    }
+
+    const source = colorPagesPdf(['1 0 0', '0 0 1'])
+    const revised = colorPagesPdf(['0 0 1', '0 1 0', '1 0 0'])
+    const { id } = await post('/api/documents/import?format=pdf&name=First', source)
+    const first = await tabletPages(id, source, 'First', 2)
+    const note = RmDocument.parse(readFileSync(first[0]!.local))
+    const sample = RmDocument.parse(pageWith([[12, 30, 76, 98]])).blocks
+        .find(block => block.type === 'sceneLineItem')!
+    if (!sample.line) throw Error('Missing sample stroke')
+    const added = note.appendLine(sample.line, { authorUuid: crypto.randomUUID() })
+    const annotated = note.serialize()
+    writeFileSync(first[0]!.local, annotated)
+    await restartDaemon()
+    await relayHasPage(first[0]!.remote, annotated)
+
+    const endpoint = `/api/documents/${id}/revision`
+    const preview = await post(endpoint + '/preview', revised)
+    expect(preview.matches).toEqual([2, 0])
+    const body = new FormData()
+    body.set('pdf', new Blob([revised]), 'Second.pdf')
+    body.set('choices', JSON.stringify(preview.matches))
+    const result = await post(endpoint + '?name=Second&token=' + preview.token, body)
+    expect(result.id).not.toBe(id)
+    const second = await tabletPages(result.id, revised, 'Second', 3)
+    expect(readFileSync(second[2]!.local)).toEqual(Buffer.from(annotated))
+    for (const blank of second.slice(0, 2)) {
+        expect(RmDocument.parse(readFileSync(blank.local)).findLineItem(added.itemId)).toBeNull()
+    }
+
+    // Erase the carried line by its original CRDT identity, as xochitl would.
+    const edited = RmDocument.parse(readFileSync(second[2]!.local))
+    expect(edited.findLineItem(added.itemId)?.line?.points).toEqual(sample.line.points)
+    expect(edited.tombstone(added.itemId)).toBe(true)
+    const erased = edited.serialize()
+    writeFileSync(second[2]!.local, erased)
+    await restartDaemon()
+    await relayHasPage(second[2]!.remote, erased)
+    await relayHasPage(first[0]!.remote, annotated)
+    expect(readFileSync(first[0]!.local)).toEqual(Buffer.from(annotated))
+    expect(readFileSync(join(storeDir, id + '.pdf'))).toEqual(source)
+}, 90_000)
