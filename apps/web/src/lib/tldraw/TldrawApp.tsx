@@ -116,17 +116,18 @@ import { useInteracting } from './use-interacting'
 import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
 import { guardedPageScope } from '../auth'
 import { apiBase } from '../settings'
-import { assetHeadersMatchSelection, authHeaders } from '../authedAsset'
+import { authHeaders } from '../authedAsset'
 import { libraryCacheScope } from '../library-cache'
 import { idb } from '../idb'
 import { openSource, SMALL_MAX, type SourceHandle } from '../sourceFile'
 import type { PdfPreview } from '../pdf-preview'
+import type { PageTemplateSource } from '../page-template'
 import { HistoryPanel } from './HistoryPanel'
 import { RelaySnapshotRecovery } from './RelaySnapshotRecovery'
 import { announceDockOpen, onOtherDockOpen } from './dock'
 import { panelProse, panelRow, rowAction } from './panel-styles'
 import { TemplatePanel } from './TemplatePanel'
-import { renderTemplateSvg, RM_SCALE, type RmTemplate } from '@weft/rm-ink'
+import { renderTemplateSvg, RM_SCALE } from '@weft/rm-ink'
 import type { TextParagraph } from '@weft/rm-format'
 
 /** weft terminal font — JetBrains Mono everywhere in app chrome. */
@@ -347,6 +348,7 @@ function PageChrome({
     onPdfSize,
     firstPreview,
     pdfPreview,
+    loadTemplate,
 }: {
     geo: PageGeometry
     meta: PageMeta
@@ -354,6 +356,7 @@ function PageChrome({
     onPdfSize?: (w: number, h: number) => void
     firstPreview?: PdfPreview | null
     pdfPreview?: Promise<PdfPreview | null>
+    loadTemplate: PageTemplateSource
 }) {
     const pdfIndex = pdfSourcePageIndex(meta)
     const pdfSource = useMemo(() => ({ docId, docType: meta.docType, index: pdfIndex }),
@@ -364,69 +367,39 @@ function PageChrome({
     const visiblePdf = pdfImage?.source === pdfSource ? pdfImage.data : initialPdf
     // A tablet-only source has no usable PDF body on the relay yet.
     const [coldSource, setColdSource] = useState<typeof pdfSource | null>(null)
+    const [loadedPdf, setLoadedPdf] = useState<typeof pdfSource | null>(null)
+    const [failedPdf, setFailedPdf] = useState<typeof pdfSource | null>(null)
     const templateSelection = useMemo(() => ({ name: meta.template }), [meta.template])
-    const [template, setTemplate] = useState<(
-        { selection: typeof templateSelection; dsl: RmTemplate } | { selection: typeof templateSelection; url: string }
-    ) | null>(null)
+    const [template, setTemplate] = useState<{
+        selection: typeof templateSelection
+        ready: ReturnType<PageTemplateSource>['ready']
+    } | null>(null)
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         const { name } = templateSelection
         if (!name) return
-        const abort = new AbortController()
-        const relay = apiBase()
-        let selected = libraryCacheScope()
-        let objectUrl: string | undefined
-        let retry: ReturnType<typeof setTimeout> | undefined
-        let failures = 0
-        const current = () => !abort.signal.aborted && apiBase() === relay && libraryCacheScope() === selected
-        const retrySoon = () => {
-            if (current() && failures < 2) retry = setTimeout(() => void load(), 750 * 2 ** failures++)
+        const read = loadTemplate(name)
+        let active = true
+        const adopt = () => {
+            if (active && read.ready()) setTemplate({ selection: templateSelection, ready: read.ready })
         }
-        const load = async () => {
-            try {
-                const headers = await authHeaders(relay)
-                const scope = libraryCacheScope()
-                if ((selected !== null && selected !== scope) || !assetHeadersMatchSelection(headers, scope)) return
-                selected = scope
-                if (!current()) return
-                const response = await fetch(`${relay}/api/templates/${encodeURIComponent(name)}`, {
-                    headers, signal: abort.signal,
-                })
-                if (!current()) return
-                if (!response.ok) {
-                    if (response.status === 404 || response.status === 429 || response.status >= 500) retrySoon()
-                    return
-                }
-                if (response.headers.get('content-type')?.includes('json')) {
-                    const dsl = (await response.json()) as RmTemplate
-                    if (current()) setTemplate({ selection: templateSelection, dsl })
-                } else {
-                    const blob = await response.blob()
-                    if (!current()) return
-                    objectUrl = URL.createObjectURL(blob)
-                    setTemplate({ selection: templateSelection, url: objectUrl })
-                }
-            } catch (error) {
-                if (current()) console.warn('template underlay failed:', error)
-                retrySoon()
-            }
-        }
-        void load()
+        if (read.ready()) adopt()
+        else void read.promise.then(adopt)
         return () => {
-            abort.abort()
-            clearTimeout(retry)
-            if (objectUrl) URL.revokeObjectURL(objectUrl)
+            active = false
+            read.release()
         }
-    }, [templateSelection])
+    }, [loadTemplate, templateSelection])
 
     // Use the same template bytes as the sheet grows. Keep offsets anchored
     // in the native design space while filling the new geometry.
+    const background = template?.selection === templateSelection ? template.ready() : null
     const templateSrc = useMemo(() => {
-        if (!template || template.selection !== templateSelection) return null
-        if ('url' in template) return template.url
+        if (!background) return null
+        if ('url' in background) return background.url
         const pageWInk = Math.round(geo.w / RM_SCALE)
         const fillHeight = Math.ceil(geo.h / RM_SCALE)
-        const svg = renderTemplateSvg(template.dsl, {
+        const svg = renderTemplateSvg(background.dsl, {
             width: 1404,
             height: 1872,
             fillHeight,
@@ -439,7 +412,7 @@ function PageChrome({
                 : undefined,
         })
         return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
-    }, [template, geo.h, geo.w, templateSelection])
+    }, [background, geo.h, geo.w, meta.template])
 
     useEffect(() => {
         // EPUBs ride the same path: once opened on-device, xochitl writes the
@@ -453,6 +426,7 @@ function PageChrome({
         const lifetime = new AbortController()
         setPdfImage(null)
         setColdSource(null)
+        setFailedPdf(null)
         let retry: ReturnType<typeof setTimeout> | undefined
         let delay = 5000
         let failures = 0
@@ -654,7 +628,10 @@ function PageChrome({
                     await load(preferRanges, false)
                     return
                 }
-                if (!cancelled) console.warn('pdf underlay failed:', e)
+                if (!cancelled) {
+                    setFailedPdf(pdfSource)
+                    console.warn('pdf underlay failed:', e)
+                }
             } finally {
                 closePartial?.()
                 cancelReadAhead?.()
@@ -678,6 +655,12 @@ function PageChrome({
             clearTimeout(retry)
         }
     }, [pdfSource, onPdfSize, pdfPreview])
+
+    const pdfNotice = pdfIndex === null ? null
+        : coldSource === pdfSource ? 'Open this document on your connected tablet. The PDF will appear here when its source finishes syncing.'
+        : failedPdf === pdfSource ? 'Could not display this PDF page.'
+        : !visiblePdf || loadedPdf !== pdfSource ? 'Loading PDF page…'
+        : null
 
     return (
         <>
@@ -720,6 +703,11 @@ function PageChrome({
                     alt=""
                     data-testid="pdf-underlay"
                     draggable={false}
+                    onLoad={() => {
+                        setLoadedPdf(pdfSource)
+                        setFailedPdf(null)
+                    }}
+                    onError={() => setFailedPdf(pdfSource)}
                     style={{
                         position: 'absolute',
                         left: geo.x,
@@ -730,9 +718,10 @@ function PageChrome({
                     }}
                 />
             )}
-            {coldSource === pdfSource && (
+            {pdfNotice && (
                 <div
-                    data-testid="cold-source-banner"
+                    role="status"
+                    data-testid={coldSource === pdfSource ? 'cold-source-banner' : 'pdf-page-status'}
                     style={{
                         position: 'absolute',
                         left: geo.x,
@@ -756,8 +745,7 @@ function PageChrome({
                             textAlign: 'center',
                         }}
                     >
-                        Open this document on your connected tablet. The PDF will appear here
-                        when its source finishes syncing.
+                        {pdfNotice}
                     </div>
                 </div>
             )}
@@ -942,9 +930,10 @@ export interface TldrawAppProps {
     replica?: NotebookReplica
     onController?: (controller: StudioController | null) => void
     pdfPreview?: Promise<PdfPreview | null>
+    loadTemplate: PageTemplateSource
 }
 
-export function TldrawApp({ docId, pageId, replica, onController, pdfPreview }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -1262,8 +1251,8 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview }: 
             ? { ...prev, geo } : prev)
     }, [controller])
     const underlay = useMemo(() => canvasPage?.controller === controller
-        ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview, pdfPreview }
-        : null, [canvasPage, controller, docId, onPdfSize, pdfPreview])
+        ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview, pdfPreview, loadTemplate }
+        : null, [canvasPage, controller, docId, onPdfSize, pdfPreview, loadTemplate])
 
     return (
         <div
