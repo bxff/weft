@@ -9,7 +9,7 @@
     import { EngineFailure, type DocumentInfo } from '@weft/sync-engine'
     import DuplicateRecovery from '$lib/components/DuplicateRecovery.svelte'
     import AuthImg from '$lib/components/AuthImg.svelte'
-    import { clearAssetMisses } from '$lib/authedAsset'
+    import { clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
 
     let docs = $state<DocumentInfo[]>([])
@@ -54,6 +54,14 @@
     let signingOut = $state(false)
     let leaving = () => {}
     let rejectedScope: string | null = null
+
+    function watchThumbnail(path: string, onChange: () => void) {
+        return transport().subscribeThumbnail(path, scope => {
+            if (signingOut || viewScope !== scope || libraryViewScope() !== scope) return
+            clearThumbnailMiss(path, scope)
+            onChange()
+        })
+    }
 
     function paintSelectedAccount() {
         const scope = libraryViewScope()
@@ -756,6 +764,7 @@
                                         paths={thumbPaths}
                                         refreshKey={thumbnailRefresh}
                                         beforeRevalidate={beforeCoverRevalidate}
+                                        {watchThumbnail}
                                         alt=""
                                         class="absolute inset-0 h-full w-full object-cover object-top"
                                         placeholder={doc.name}
