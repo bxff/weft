@@ -1277,13 +1277,16 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
     const db = join(root, 'relay.db')
     let relay = startCloud({ experimentalNativeBranch: true, port: 0, db })
     let originalReceipt: unknown
+    let publicationAttempts = 0
     const proxy = Bun.serve({
         port: 0, hostname: '127.0.0.1',
         async fetch(request) {
+            const isPublication = request.url.endsWith('/native-branch')
+            if (isPublication) publicationAttempts++
             const response = await fetch(`http://127.0.0.1:${relay.port}` + new URL(request.url).pathname, {
                 method: request.method, headers: request.headers, body: request.body,
             })
-            if (!originalReceipt && request.url.endsWith('/native-branch') && response.ok) {
+            if (!originalReceipt && isPublication && response.ok) {
                 originalReceipt = await response.json()
                 return new Response(null, { status: 502 })
             }
@@ -1335,8 +1338,17 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
         const wrongLocation = join(live, 'capture.json')
         writeFileSync(wrongLocation, data)
         expect(await run(wrongLocation)).toMatchObject({
-            exit: 1, err: expect.stringContaining('outside the live notebook store'),
+            exit: 1, err: expect.stringContaining('outside the live store'),
         })
+        const containingLocation = join(root, 'capture.json')
+        writeFileSync(containingLocation, data)
+        writeFileSync(join(root, 'base.rm'), base)
+        writeFileSync(join(root, 'branch.rm'), branch)
+        expect(await run(containingLocation)).toMatchObject({
+            exit: 1, err: expect.stringContaining('outside the live store'),
+        })
+        expect(publicationAttempts).toBe(0)
+        expect(relay.store.deviceRevision(user, DOC, PAGE)).toBe(head)
         writeFileSync(join(capture, 'branch.rm'), base)
         expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('staged file digest changed') })
         expect(relay.store.deviceRevision(user, DOC, PAGE)).toBe(head)

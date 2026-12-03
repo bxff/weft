@@ -149,7 +149,13 @@ fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn regular_file(dir: &File, name: &OsStr, limit: u64) -> io::Result<File> {
+pub(crate) fn regular_file(dir: &File, name: &OsStr, limit: u64) -> io::Result<File> {
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(part)) if part == name)
+        || components.next().is_some()
+    {
+        return Err(invalid("invalid capture file name"));
+    }
     let file = open_at(dir, name, libc::O_RDONLY)?;
     let info = file.metadata()?;
     if !info.is_file() || info.nlink() != 1 || info.len() > limit {
@@ -516,6 +522,12 @@ fn check_roots(directories: &[&CaptureDirectory], native_root: &Path) -> io::Res
         dir.check_path()?;
     }
     Ok(())
+}
+
+pub(crate) fn open_separate_capture_directory(path: &Path, native_root: &Path) -> io::Result<File> {
+    let directory = CaptureDirectory::open(path)?;
+    check_roots(&[&directory], native_root)?;
+    Ok(directory.file)
 }
 
 fn open_roots(input: &Path, spool: &Path, native_root: &Path) -> io::Result<CaptureRoots> {
