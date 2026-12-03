@@ -51,6 +51,12 @@ pub struct DocEntry {
     #[serde(rename = "type")]
     pub kind: String, // "notebook" | "pdf" | "epub" | "folder"
     pub pages: Vec<PageEntry>,
+    /// Older daemons reported display positions for v1 PDFs even when a
+    /// redirectionPageMap existed. Only verified reports can match revisions.
+    #[serde(rename = "pdfPageMapVerified", skip_serializing_if = "Option::is_none")]
+    pub pdf_page_map_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<Orientation>,
     /// Positive evidence of native page removal; missing entries alone cannot
     /// stand for deletion (older clients skipped unreadable .content entries).
     #[serde(skip)]
@@ -78,8 +84,18 @@ pub struct DocEntry {
     pub zoom: Option<ZoomInfo>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Orientation {
+    #[default]
+    Portrait,
+    Landscape,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
 pub struct ZoomInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<Orientation>,
     pub mode: String,
     pub scale: f64,
     #[serde(rename = "centerX")]
@@ -180,7 +196,7 @@ impl Store {
         self.document_reloads.as_ref().map_or(Ok(()), |queue| queue.acknowledge(doc))
     }
 
-    fn record_document_reload(&self, doc: &str, content: bool) -> std::io::Result<()> {
+    pub(crate) fn record_document_reload(&self, doc: &str, content: bool) -> std::io::Result<()> {
         let Some(queue) = &self.document_reloads else { return Ok(()) };
         queue.record(doc, content).inspect_err(|error| {
             eprintln!("cloud: could not record editor reload for {doc}: {error}");
@@ -271,6 +287,8 @@ impl Store {
                     parent,
                     kind: "folder".into(),
                     pages: vec![],
+                    pdf_page_map_verified: None,
+                    orientation: None,
                     native_deleted_pages: vec![],
                     last_modified,
                     created_time,
@@ -295,7 +313,7 @@ impl Store {
             }
             .to_string();
 
-            let pages = list_pages(&content, &self.xochitl_dir, &id);
+            let (pages, mut pdf_page_map_verified) = list_pages(&content, &self.xochitl_dir, &id);
             let last_opened_page = content
                 .pointer("/cPages/lastOpened/value")
                 .and_then(|v| v.as_str())
@@ -306,7 +324,17 @@ impl Store {
                 Some(n) if n >= 0 => pages.get(n as usize).map(|p| p.id.clone()),
                 _ => last_opened_page.clone(),
             };
+            let read_orientation = |key: &str| -> Result<Option<Orientation>, serde_json::Error> {
+                content.get(key).map(|value| Orientation::deserialize(value)).transpose()
+            };
+            let orientation = read_orientation("orientation");
+            let zoom_orientation = read_orientation("customZoomOrientation");
+            if orientation.is_err() || zoom_orientation.is_err() {
+                pdf_page_map_verified = None;
+            }
+            let orientation = (kind == "pdf").then(|| orientation.ok().flatten().unwrap_or_default());
             let zoom = content.get("customZoomPageWidth").map(|_| ZoomInfo {
+                orientation: zoom_orientation.ok().flatten(),
                 mode: content
                     .get("zoomMode")
                     .and_then(|v| v.as_str())
@@ -344,6 +372,8 @@ impl Store {
                 parent,
                 kind,
                 pages,
+                pdf_page_map_verified,
+                orientation,
                 native_deleted_pages,
                 last_modified,
                 created_time,
@@ -639,12 +669,42 @@ impl Store {
         if meta_path.exists() {
             return false;
         }
+        let Some((metadata, content)) = Self::document_catalogue(name, parent, last_modified, pages, None) else {
+            return false;
+        };
+        if self.record_document_reload(doc, false).is_err()
+            || meta_path.exists()
+            || std::fs::create_dir_all(self.xochitl_dir.join(doc)).is_err()
+        {
+            return false;
+        }
+        let content_path = self.xochitl_dir.join(format!("{doc}.content"));
+        // A failed .content write must not expose an empty local catalogue
+        // that a subsequent inventory push could publish as authoritative.
+        if atomic_write(&content_path, content.to_string().as_bytes()).is_err() {
+            return false;
+        }
+        atomic_write(&meta_path, metadata.to_string().as_bytes()).is_ok()
+    }
+
+    /// Make one complete native catalogue. Page position keys are shared by PDF
+    /// and notebook pages. A PDF source page carries a redirection in place of a template.
+    pub(crate) fn document_catalogue(
+        name: &str,
+        parent: &str,
+        last_modified: u64,
+        pages: &[PageEntry],
+        pdf: Option<PdfCatalogue<'_>>,
+    ) -> Option<(serde_json::Value, serde_json::Value)> {
+        if pages.is_empty() {
+            return None;
+        }
         let mut seen = HashSet::new();
         if pages
             .iter()
             .any(|page| !safe_id(&page.id) || !seen.insert(&page.id))
         {
-            return false;
+            return None;
         }
 
         let positions: Option<Vec<_>> = pages
@@ -660,7 +720,7 @@ impl Store {
             // Old relay catalogues carry page order but no native positions.
             // Only use the known two-letter key range ba–zz. Do not invent a
             // native encoding or silently drop the remaining pages.
-            return false;
+            return None;
         }
         let entries: Vec<_> = pages
             .iter()
@@ -676,11 +736,16 @@ impl Store {
                     .as_deref()
                     .filter(|name| !name.is_empty())
                     .unwrap_or("Blank");
-                serde_json::json!({
+                let mut entry = serde_json::json!({
                     "id": page.id,
                     "idx": { "timestamp": "1:2", "value": position },
-                    "template": { "timestamp": "1:1", "value": template },
-                })
+                });
+                if let Some(source_index) = pdf.as_ref().and(page.file_index) {
+                    entry["redir"] = serde_json::json!({ "timestamp": "1:1", "value": source_index });
+                } else {
+                    entry["template"] = serde_json::json!({ "timestamp": "1:1", "value": template });
+                }
+                entry
             })
             .collect();
         let first = &pages[0].id;
@@ -704,7 +769,7 @@ impl Store {
             "type": "DocumentType",
             "visibleName": name,
         });
-        let content = serde_json::json!({
+        let mut content = serde_json::json!({
             "fileType": "notebook",
             "formatVersion": 2,
             "coverPageNumber": 0,
@@ -725,19 +790,30 @@ impl Store {
             }
         });
 
-        if self.record_document_reload(doc, false).is_err()
-            || meta_path.exists()
-            || std::fs::create_dir_all(self.xochitl_dir.join(doc)).is_err()
+        if let Some(PdfCatalogue {
+            page_count,
+            orientation,
+            zoom,
+        }) = pdf
         {
-            return false;
+            content["fileType"] = "pdf".into();
+            content["orientation"] = serde_json::json!(orientation);
+            content["originalPageCount"] = page_count.into();
+            content["cPages"]["original"] =
+                serde_json::json!({ "timestamp": "1:1", "value": page_count });
+            if let Some(zoom) = zoom {
+                if let Some(orientation) = zoom.orientation {
+                    content["customZoomOrientation"] = serde_json::json!(orientation);
+                }
+                content["zoomMode"] = zoom.mode.clone().into();
+                content["customZoomCenterX"] = zoom.center_x.into();
+                content["customZoomCenterY"] = zoom.center_y.into();
+                content["customZoomPageWidth"] = zoom.page_width.into();
+                content["customZoomPageHeight"] = zoom.page_height.into();
+                content["customZoomScale"] = zoom.scale.into();
+            }
         }
-        let content_path = self.xochitl_dir.join(format!("{doc}.content"));
-        // A failed .content write must not expose an empty local catalogue
-        // that a subsequent inventory push could publish as authoritative.
-        if atomic_write(&content_path, content.to_string().as_bytes()).is_err() {
-            return false;
-        }
-        atomic_write(&meta_path, metadata.to_string().as_bytes()).is_ok()
+        Some((metadata, content))
     }
 
     /// Materialize a new folder: a `CollectionType` `.metadata`, no `.content`,
@@ -1297,17 +1373,34 @@ fn deleted_notebook_pages(content: &serde_json::Value) -> Vec<String> {
     deleted
 }
 
-fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<PageEntry> {
+pub(crate) struct PdfCatalogue<'a> {
+    pub page_count: u64,
+    pub orientation: Orientation,
+    pub zoom: Option<&'a ZoomInfo>,
+}
+
+fn list_pages(
+    content: &serde_json::Value,
+    dir: &Path,
+    doc_id: &str,
+) -> (Vec<PageEntry>, Option<bool>) {
+    let is_pdf = content["fileType"] == "pdf";
+    let mut verified = is_pdf;
+    let mut ids = HashSet::new();
     let mut pages = Vec::new();
     let is_notebook = content.get("fileType").and_then(|v| v.as_str()) == Some("notebook");
     // Format v2: cPages.pages = [{id, template: {value}, redir: {value}, deleted?}]
-    if let Some(arr) = content
-        .pointer("/cPages/pages")
-        .and_then(|v| v.as_array())
-    {
+    if let Some(arr) = content.pointer("/cPages/pages").and_then(|v| v.as_array()) {
         for p in arr {
-            if p.get("deleted").is_some() {
-                continue;
+            if let Some(deleted) = p.get("deleted") {
+                match deleted["value"].as_i64() {
+                    Some(1) => continue,
+                    Some(0) => {}
+                    _ => {
+                        verified = false;
+                        continue;
+                    }
+                }
             }
             if let Some(id) = p.get("id").and_then(|v| v.as_str()) {
                 let template = p
@@ -1315,9 +1408,18 @@ fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<Page
                     .and_then(|v| v.as_str())
                     .filter(|t| !t.is_empty() && *t != "Blank")
                     .map(String::from);
-                let file_index = p.pointer("/redir/value").and_then(|v| v.as_u64());
+                let redir = p.pointer("/redir/value").and_then(|v| v.as_i64());
+                if !safe_id(id)
+                    || !ids.insert(id)
+                    || p.get("redir").is_some() && !matches!(redir, Some(-1..))
+                {
+                    verified = false;
+                }
+                let file_index = redir.and_then(|index| u64::try_from(index).ok());
                 let native_index = if is_notebook {
-                    p.pointer("/idx/value").and_then(|v| v.as_str()).map(String::from)
+                    p.pointer("/idx/value")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
                 } else {
                     None
                 };
@@ -1329,26 +1431,57 @@ fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<Page
                     file_index,
                     native_index,
                 });
+            } else {
+                verified = false;
             }
         }
-        return pages;
+        return (pages, verified.then_some(true));
     }
     // Format v1: pages = ["uuid", ...]
     if let Some(arr) = content.get("pages").and_then(|v| v.as_array()) {
+        // A v1 PDF with an inserted note or moved page has a display-to-source
+        // redirection array. -1 denotes a notebook page with no PDF background.
+        let redirections = content
+            .get("redirectionPageMap")
+            .filter(|map| !map.is_null());
+        if content.get("cPages").is_some_and(|v| !v.is_null())
+            || redirections
+                .is_some_and(|map| map.as_array().is_none_or(|map| map.len() != arr.len()))
+        {
+            verified = false;
+        }
         for (i, p) in arr.iter().enumerate() {
             if let Some(id) = p.as_str() {
+                if !safe_id(id) || !ids.insert(id) {
+                    verified = false;
+                }
+                let file_index = match redirections {
+                    None => Some(i as u64),
+                    Some(map) => match map.get(i).and_then(|value| value.as_i64()) {
+                        Some(-1) => None,
+                        Some(index @ 0..) => Some(index as u64),
+                        _ => {
+                            verified = false;
+                            None
+                        }
+                    },
+                };
                 pages.push(PageEntry {
                     id: id.to_string(),
                     last_modified: modified_since_epoch(&dir.join(doc_id).join(format!("{id}.rm")))
                         .map(|d| d.as_secs()),
                     template: None,
-                    file_index: Some(i as u64),
+                    file_index,
                     native_index: None,
                 });
+            } else {
+                verified = false;
             }
         }
+    } else {
+        verified = false;
     }
-    pages
+    (pages, verified.then_some(true))
 }
 
 /// Index of a live page id in the doc's content (v2 cPages or v1 pages array),
@@ -1358,7 +1491,7 @@ fn page_index(content: &serde_json::Value, page: &str) -> Option<u64> {
     if let Some(arr) = content.pointer("/cPages/pages").and_then(|v| v.as_array()) {
         let mut idx: u64 = 0;
         for p in arr {
-            if p.get("deleted").is_some() {
+            if p.get("deleted").is_some_and(|reg| reg["value"].as_i64() != Some(0)) {
                 continue;
             }
             if p.get("id").and_then(|v| v.as_str()) == Some(page) {
@@ -2106,6 +2239,45 @@ mod tests {
         assert!(!valid_asset_filename(".png"));
         assert!(!valid_asset_filename("noext"));
         assert!(!valid_asset_filename(&format!("{}.png", "a".repeat(65))));
+    }
+
+    #[test]
+    fn only_interpretable_pdf_catalogues_prove_the_native_source_indexes() {
+        let (dir, _) = store();
+        let pages = |value: serde_json::Value| {
+            let (pages, verified) = list_pages(&value, dir.path(), "doc");
+            (
+                pages.into_iter().map(|p| p.file_index).collect::<Vec<_>>(),
+                verified,
+            )
+        };
+        let legacy = serde_json::json!({"fileType":"pdf","pages":["p1","note","p2"]});
+        let mut source = legacy.clone();
+        source["redirectionPageMap"] = serde_json::json!([1, -1, 0]);
+        assert_eq!(
+            pages(source.clone()),
+            (vec![Some(1), None, Some(0)], Some(true))
+        );
+        assert_eq!(pages(legacy), (vec![Some(0), Some(1), Some(2)], Some(true)));
+        for map in [
+            serde_json::json!([1, null, 0]),
+            serde_json::json!([1, -3]),
+            serde_json::json!("bad"),
+        ] {
+            source["redirectionPageMap"] = map;
+            let (mapped, verified) = pages(source.clone());
+            assert_eq!(verified, None);
+            assert_eq!(mapped[1], None);
+        }
+        let mut current = serde_json::json!({"fileType":"pdf","cPages":{"pages":[
+            {"id":"b","redir":{"value":2},"deleted":{"value":0}},{"id":"gone","deleted":{"value":1}},{"id":"insert"}
+        ]}});
+        assert_eq!(pages(current.clone()), (vec![Some(2), None], Some(true)));
+        current["cPages"]["pages"][0]["redir"] = serde_json::json!({});
+        assert_eq!(pages(current.clone()), (vec![None, None], None));
+        current["cPages"]["pages"][0]["redir"] = serde_json::json!({"value":0});
+        current["cPages"]["pages"][2]["id"] = "b".into();
+        assert_eq!(pages(current).1, None);
     }
 
     #[test]

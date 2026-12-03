@@ -45,3 +45,5 @@ apps/web/static/fonts/native-profile/
 
 # Self-host upgrade staging, locks and private database backups.
 /.weft-upgrade/
+
+/apps/cloud/.pdf-venv/
