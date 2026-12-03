@@ -13,6 +13,7 @@
         style = '',
         placeholder = '',
         refreshKey = 0,
+        paused = false,
         beforeRevalidate,
         watchThumbnail,
     }: {
@@ -22,6 +23,7 @@
         style?: string
         placeholder?: string
         refreshKey?: number
+        paused?: boolean
         beforeRevalidate?: Promise<void>
         watchThumbnail?: (path: string, onChange: () => void) => () => void
     } = $props()
@@ -44,6 +46,10 @@
     let retryTick = $state(0)
     $effect(() => {
         void retryTick // retrying re-runs the resolver
+        if (paused) {
+            lastKey = ''
+            return
+        }
         const key = requestKey
         if (key === lastKey) return
         lastKey = key

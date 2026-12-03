@@ -121,6 +121,42 @@ export interface ThumbnailResult {
 const MAX_THUMB_URLS = 4096
 const thumbUrls = new Map<string, { etag: string; url: string }>()
 
+// Keep large libraries from submitting every cover request at once.
+const MAX_THUMB_REQUESTS = 6
+const pendingThumbRequests = new Set<() => void>()
+let activeThumbRequests = 0
+
+async function withThumbRequest<T>(load: () => Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+    if (signal?.aborted) return
+    const acquired = await new Promise<boolean>((resolve) => {
+        const cancel = () => {
+            pendingThumbRequests.delete(start)
+            resolve(false)
+        }
+        const start = () => {
+            signal?.removeEventListener('abort', cancel)
+            activeThumbRequests++
+            resolve(true)
+        }
+        if (activeThumbRequests < MAX_THUMB_REQUESTS) start()
+        else {
+            pendingThumbRequests.add(start)
+            signal?.addEventListener('abort', cancel, { once: true })
+        }
+    })
+    if (!acquired) return
+    try {
+        if (!signal?.aborted) return await load()
+    } finally {
+        activeThumbRequests--
+        const next = pendingThumbRequests.values().next()
+        if (!next.done) {
+            pendingThumbRequests.delete(next.value)
+            next.value()
+        }
+    }
+}
+
 function thumbUrlFor(path: string, etag: string, bytes: Uint8Array): string {
     const hit = thumbUrls.get(path)
     if (hit && hit.etag === etag) {
@@ -181,7 +217,8 @@ export async function fetchThumbnail(
     if (!scope) return { url: null, fresh: Promise.resolve(undefined) }
     const key = `${scope}/${path}`
     const generation = thumbnailGeneration
-    const stillSelected = () => !signal?.aborted && scope === libraryViewScope() && generation === thumbnailGeneration
+    const stillSelected = () => !signal?.aborted && relay === apiBase() &&
+        scope === libraryViewScope() && generation === thumbnailGeneration
     const thumbHeaders = async () => {
         const token = await getAuthToken()
         return token && stillSelected() && scope === libraryViewScope(token)
@@ -189,58 +226,44 @@ export async function fetchThumbnail(
     }
     const cached = await readThumbCache(key)
     if (!stillSelected()) return { url: null, fresh: Promise.resolve(undefined) }
-    if (cached) {
-        const url = thumbUrlFor(key, cached.etag, cached.bytes)
-        const fresh = (async (): Promise<string | null | undefined> => {
-            try {
-                if (beforeRevalidate) await beforeRevalidate
-                if (!stillSelected()) return undefined
-                const headers = await thumbHeaders()
-                if (!headers) return undefined
-                if (cached.etag) headers['if-none-match'] = cached.etag
-                const r = await fetch(`${relay}${path}`, { headers, signal })
-                if (!stillSelected()) return undefined
-                if (r.status === 304) return undefined
-                if (r.status === 204 || r.status === 404) {
-                    await dropThumbCache(key)
+    const missedRecently = () => {
+        const missedAt = missCache.get(key)
+        return missedAt !== undefined && Date.now() - missedAt < MISS_TTL_MS
+    }
+    if (!cached && missedRecently()) return { url: null, fresh: Promise.resolve(undefined) }
+    const load = async () => {
+        try {
+            if (cached && beforeRevalidate) await beforeRevalidate
+            if (!stillSelected()) return
+            const headers = await thumbHeaders()
+            if (!headers) return
+            if (cached?.etag) headers['if-none-match'] = cached.etag
+            return await withThumbRequest(async () => {
+                if (!stillSelected()) return
+                if (!cached) {
+                    if (missedRecently()) return null
+                    missCache.delete(key)
+                }
+                const response = await fetch(`${relay}${path}`, { headers, signal })
+                if (!stillSelected() || !response.ok || response.status === 204) {
+                    await response.body?.cancel()
+                    if (!stillSelected() || (response.status !== 204 && response.status !== 404)) return
+                    if (cached) await dropThumbCache(key)
+                    else missCache.set(key, Date.now())
                     return null
                 }
-                if (!r.ok) return undefined // transient: keep the cache
-                const bytes = new Uint8Array(await r.arrayBuffer())
-                if (!stillSelected()) return undefined
-                const etag = r.headers.get('etag') ?? ''
+                const bytes = new Uint8Array(await response.arrayBuffer())
+                if (!stillSelected()) return
+                const etag = response.headers.get('etag') ?? ''
                 await writeThumbCache(key, bytes, etag, stillSelected)
-                return stillSelected() ? thumbUrlFor(key, etag, bytes) : undefined
-            } catch {
-                return undefined // offline: the cache stands
-            }
-        })()
-        return { url, fresh }
-    }
-    // no cache: one plain fetch (with the shared negative cache)
-    const missedAt = missCache.get(key)
-    if (missedAt !== undefined && Date.now() < missedAt + MISS_TTL_MS) {
-        return { url: null, fresh: Promise.resolve(undefined) }
-    }
-    missCache.delete(key)
-    try {
-        const headers = await thumbHeaders()
-        if (!headers) return { url: null, fresh: Promise.resolve(undefined) }
-        const r = await fetch(`${relay}${path}`, { headers, signal })
-        if (!stillSelected()) return { url: null, fresh: Promise.resolve(undefined) }
-        if (r.status === 204 || r.status === 404) {
-            missCache.set(key, Date.now())
-            return { url: null, fresh: Promise.resolve(undefined) }
+                if (stillSelected()) return thumbUrlFor(key, etag, bytes)
+            }, signal)
+        } catch {
+            return // Offline or aborted. Keep the cache.
         }
-        if (!r.ok) return { url: null, fresh: Promise.resolve(undefined) }
-        const bytes = new Uint8Array(await r.arrayBuffer())
-        if (!stillSelected()) return { url: null, fresh: Promise.resolve(undefined) }
-        const etag = r.headers.get('etag') ?? ''
-        await writeThumbCache(key, bytes, etag, stillSelected)
-        return { url: stillSelected() ? thumbUrlFor(key, etag, bytes) : null, fresh: Promise.resolve(undefined) }
-    } catch {
-        return { url: null, fresh: Promise.resolve(undefined) }
     }
+    if (cached) return { url: thumbUrlFor(key, cached.etag, cached.bytes), fresh: load() }
+    return { url: await load() ?? null, fresh: Promise.resolve(undefined) }
 }
 
 // Data-URL variant for tldraw image assets: tldraw rejects the blob: protocol
