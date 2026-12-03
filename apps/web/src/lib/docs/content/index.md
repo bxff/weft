@@ -21,3 +21,23 @@ Read the [Privacy Notice](/privacy) to see what sync sends to the relay and
 how that data is handled. Neither applies to independently self-hosted Weft.
 
 Building your own client? [Use the API](/docs/api) to list your notebooks and download a page.
+
+## Carry handwritten notes into a revised PDF
+
+In the library, choose **Import files** or drop a PDF into the current folder.
+You can also import a standalone reMarkable v6 `.rm` page as a one-page
+notebook. A page that references separate image files needs those files and
+cannot be imported on its own.
+
+Once your annotated PDF has synced, drop the next draft onto its library card
+or choose **New revision…**. Weft pairs pages that match exactly once in both
+PDFs, even when their order changes. Changed pages, duplicate pages, and
+inserted notebook pages are left out until you choose a destination. Compare
+the two drafts side by side and use **Open original with handwriting** to see
+the notes in context.
+
+Choose **Save new draft** to create a separate document. Copied strokes keep
+their native coordinates and remain editable. A manually chosen destination
+may need repositioning when the layout has changed. PDF imports accept up to
+32 MiB and 650 pages. Syncing a new PDF to the tablet requires a Weft daemon
+with PDF import support.

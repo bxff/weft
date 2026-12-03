@@ -11,6 +11,8 @@
     import DuplicateRecovery from '$lib/components/DuplicateRecovery.svelte'
     import AuthImg from '$lib/components/AuthImg.svelte'
     import { clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
+    import PdfRevision from '$lib/components/PdfRevision.svelte'
+    import { importName, importSession } from '$lib/document-import'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
 
     let docs = $state<DocumentInfo[]>([])
@@ -86,6 +88,11 @@
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
             duplicateTarget = null
+            revision = null
+            upload?.abort()
+            upload = null
+            importBusy = null
+            importErrors = []
             viewScope = scope
             setupState = 'checking'
             const cached = readCachedDocumentList(scope)
@@ -128,6 +135,7 @@
     onMount(() => {
         const relayWatcher = new AbortController()
         const reopen = () => {
+            upload?.abort()
             relayWatcher.abort()
             cancelAnimationFrame(accountFrame)
             docs = []
@@ -135,7 +143,10 @@
             userLabel = null
             location.reload()
         }
-        leaving = () => relayWatcher.abort()
+        leaving = () => {
+            upload?.abort()
+            relayWatcher.abort()
+        }
         watchRelayChange(reopen, relayWatcher.signal)
         const source = transport()
         const signal = relayWatcher.signal
@@ -232,6 +243,7 @@
             if (setupFlow && !docs.length && !document.hidden) void refreshLibrary()
         }, { signal })
         return () => {
+            upload?.abort()
             relayWatcher.abort()
             cancelAnimationFrame(accountFrame)
             window.clearInterval(setupTimer)
@@ -368,47 +380,53 @@
             creatingBusy = false
         }
     }
-    // Import: drop .rm files on the library to create one notebook per file in
-    // the current folder. Reacts only to OS file drags; the move drag carries
-    // text/plain (never Files), so the paths can't collide. Depth counter
-    // because dragleave fires on every child.
     let fileDragDepth = $state(0)
+    let fileTarget = $state<string | null>(null)
+    let revision = $state<{ original: DocumentInfo; file: File } | null>(null)
     let importBusy = $state<string | null>(null)
     let importErrors = $state<string[]>([])
+    let upload: ReturnType<typeof importSession> | null = null
     const isFileDrag = (e: DragEvent) =>
         !dragId && !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')
-    async function importFiles(files: File[]) {
-        importErrors = []
-        const rm = files.filter((f) => f.name.toLowerCase().endsWith('.rm'))
-        if (rm.length < files.length) {
-            const n = files.length - rm.length
-            importErrors = [...importErrors, `${n} file${n === 1 ? '' : 's'} skipped, only .rm files import`]
+    function startRevision(original: DocumentInfo, files: File[]) {
+        if (upload || revision || !viewScope) return
+        if (files.length !== 1 || !/\.pdf$/i.test(files[0].name)) {
+            importErrors = ['Choose one revised PDF to compare with ' + original.name + '.']
+            return
         }
-        if (!rm.length) return
-        const { apiBase } = await import('$lib/settings')
-        const { authHeaders } = await import('$lib/authedAsset')
-        for (const f of rm) {
-            importBusy = f.name
-            try {
-                const q = new URLSearchParams({
-                    name: f.name.replace(/\.rm$/i, ''),
-                    parent: currentFolder,
-                })
-                const r = await fetch(`${apiBase()}/api/documents/import?${q}`, {
-                    method: 'POST',
-                    headers: { ...(await authHeaders()), 'content-type': 'application/octet-stream' },
-                    body: await f.arrayBuffer(),
-                })
-                if (!r.ok) {
-                    const msg = ((await r.json().catch(() => null)) as { error?: string } | null)?.error
-                    importErrors = [...importErrors, `${f.name}: ${msg ?? `import failed (${r.status})`}`]
+        importErrors = []
+        revision = { original, file: files[0] }
+    }
+    async function importFiles(files: File[]) {
+        if (!viewScope || upload || revision || !files.length) return
+        const session = importSession(viewScope)
+        const parent = currentFolder
+        upload = session
+        importErrors = []
+        try {
+            for (const file of files) {
+                if (!session.current()) break
+                const format = /\.(rm|pdf)$/i.exec(file.name)?.[1].toLowerCase()
+                if (!format) {
+                    importErrors.push(file.name + ' was skipped. Choose an .rm or .pdf file.')
+                    continue
                 }
-            } catch {
-                importErrors = [...importErrors, `${f.name}: import failed`]
+                importBusy = file.name
+                try {
+                    const q = new URLSearchParams({ name: importName(file), format, parent })
+                    if (crypto.randomUUID) q.set('requestId', crypto.randomUUID())
+                    await session.request('/api/documents/import?' + q, { method: 'POST', body: file })
+                } catch (error) {
+                    if (session.current()) importErrors.push(file.name + ': ' + (error instanceof Error ? error.message : 'Import failed.'))
+                }
+            }
+            if (session.current()) await loadDocuments(transport(), true)
+        } finally {
+            if (upload === session) {
+                upload = null
+                importBusy = null
             }
         }
-        importBusy = null
-        docs = await cachedDocuments(transport(), true).catch(() => docs)
     }
 
     async function moveDoc(id: string, parent: string) {
@@ -554,20 +572,24 @@
         if (viewScope && isFileDrag(e)) e.preventDefault()
     }}
     ondragleave={(e) => {
-        if (viewScope && isFileDrag(e)) fileDragDepth = Math.max(0, fileDragDepth - 1)
+        if (viewScope && isFileDrag(e)) {
+            fileDragDepth = Math.max(0, fileDragDepth - 1)
+            if (!fileDragDepth) fileTarget = null
+        }
     }}
     ondrop={(e) => {
         if (!viewScope || !isFileDrag(e)) return
         e.preventDefault()
         fileDragDepth = 0
+        fileTarget = null
         const files = Array.from(e.dataTransfer?.files ?? [])
         if (files.length) void importFiles(files)
     }}
 >
     {#if fileDragDepth > 0}
-        <div class="pointer-events-none fixed inset-0 z-[400] flex items-center justify-center" style="background: rgba(0,0,0,0.55)">
+        <div class="pointer-events-none fixed inset-x-0 bottom-4 z-[400] flex justify-center">
             <div class="border px-8 py-6 text-[15px]" style="background: var(--gray-1); border-color: var(--blue); border-radius: var(--radius); color: var(--gray-f)">
-                Drop to import{breadcrumb.length ? ` into ${breadcrumb[breadcrumb.length - 1].name}` : ''}
+                {fileTarget ? 'Drop to compare PDF revisions' : 'Drop to import · Drop a revised PDF on its original to carry notes forward'}
             </div>
         </div>
     {/if}
@@ -595,10 +617,17 @@
 
     {#if viewScope}<StorageBanner />{/if}
 
+    {#snippet importPicker()}
+        <label class="wf-nav cursor-pointer focus-within:underline">
+            Import files<input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy}
+                onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
+        </label>
+    {/snippet}
+
     {#if viewScope && (importBusy || importErrors.length)}
         <div class="mx-auto max-w-[1280px] px-4 pt-4 text-[13px]">
             {#if importBusy}<p style="color: var(--gray-7)">Importing {importBusy}…</p>{/if}
-            {#each importErrors as err (err)}
+            {#each importErrors as err}
                 <p style="color: var(--red)">{err}</p>
             {/each}
         </div>
@@ -635,6 +664,7 @@
                         <button onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
                     </div>
                 {/if}
+                <div class="mt-4">{@render importPicker()}</div>
             </div>
         {:else if viewScope}
             {#if setupFlow}
@@ -644,7 +674,7 @@
                 </div>
             {/if}
             <!-- title row -->
-            <div class="flex items-baseline justify-between border-b py-8" style="border-color: var(--gray-2)">
+            <div class="flex flex-wrap items-baseline justify-between gap-4 border-b py-8" style="border-color: var(--gray-2)">
                 <div class="flex items-baseline gap-4">
                     <h1 class="text-[28px] font-bold" style="color: var(--gray-f); letter-spacing: -0.01em">
                         {breadcrumb.length ? breadcrumb[breadcrumb.length - 1].name : 'Library'}
@@ -676,7 +706,7 @@
                         {/if}
                     </nav>
                 </div>
-                <div class="flex items-center gap-4 text-[13px]">
+                <div class="flex flex-wrap items-center gap-4 text-[13px]">
                     {#if creating}
                         <!-- svelte-ignore a11y_autofocus -->
                         <input
@@ -696,6 +726,7 @@
                         </button>
                         <button class="wf-nav cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
                     {:else}
+                        {@render importPicker()}
                         <button class="wf-nav cursor-pointer" onclick={() => startCreate('notebook')}>New notebook</button>
                         <button class="wf-nav cursor-pointer" onclick={() => startCreate('folder')}>New folder</button>
                     {/if}
@@ -766,7 +797,26 @@
                         {@const thumbPaths = [
                             `/api/documents/${doc.id}/pages/${coverPageId}/thumbnail`,
                         ]}
-                        <div class="group">
+                        <!-- svelte-ignore a11y_no_static_element_interactions -->
+                        <div class="group" class:outline={fileTarget === doc.id}
+                            ondragover={e => {
+                                if (!isFileDrag(e)) return
+                                fileTarget = doc.type === 'pdf' ? doc.id : null
+                                e.preventDefault()
+                            }}
+                            ondragleave={e => {
+                                if (fileTarget === doc.id && !e.currentTarget.contains(e.relatedTarget as Node | null)) fileTarget = null
+                            }}
+                            ondrop={e => {
+                                if (!isFileDrag(e) || doc.type !== 'pdf') return
+                                const files = Array.from(e.dataTransfer?.files ?? [])
+                                if (!files.some(f => /\.pdf$/i.test(f.name))) return
+                                e.preventDefault()
+                                e.stopPropagation()
+                                fileTarget = null
+                                fileDragDepth = 0
+                                startRevision(doc, files)
+                            }}>
                         <a
                             href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
                             draggable={true}
@@ -809,6 +859,12 @@
                         </a>
                         <div class="flex flex-wrap items-baseline justify-between gap-x-2">
                             <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
+                            {#if doc.type === 'pdf'}
+                                <label class="cursor-pointer text-[10.5px] text-gray-7 hover:underline focus-within:underline">
+                                    New revision…<input class="sr-only" type="file" accept=".pdf" aria-label={'Choose revised PDF for ' + doc.name}
+                                        onchange={e => { const input = e.currentTarget; if (input.files?.length) startRevision(doc, Array.from(input.files)); input.value = '' }} />
+                                </label>
+                            {/if}
                             {#if doc.type === 'notebook' && doc.pages.length <= 32}
                                 <button
                                     class="text-[10.5px] text-gray-7 hover:underline"
@@ -835,6 +891,12 @@
         {/if}
     </main>
 
+    {#if viewScope && revision}
+        {#key revision}
+            <PdfRevision scope={viewScope} original={revision.original} file={revision.file} close={() => revision = null}
+                saved={() => { revision = null; void loadDocuments(transport(), true) }} />
+        {/key}
+    {/if}
     {#if viewScope && duplicateTarget}
         {#key duplicateTarget}
             <DuplicateRecovery scope={viewScope} target={duplicateTarget} documents={docs} close={() => (duplicateTarget = null)} />
