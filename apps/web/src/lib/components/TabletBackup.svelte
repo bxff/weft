@@ -1,83 +1,103 @@
 <script lang="ts">
-    let { acknowledged = $bindable(false) }: { acknowledged: boolean } = $props()
-    let makeBackup = $state(true)
+    let { acknowledged = $bindable(false), copy, copied }: {
+        acknowledged: boolean
+        copy: (kind: 'backup', text: string) => Promise<void>
+        copied: boolean
+    } = $props()
+    let method = $state<'usb' | 'cloud' | 'empty'>('usb')
+
+    const backupCommand = [
+        'git clone --depth 1 https://github.com/bxff/weft.git weft-backup &&',
+        'cd weft-backup &&',
+        'bun install --filter @bxff/weft --frozen-lockfile &&',
+        'bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"',
+    ]
 </script>
 
 <section aria-labelledby="backup-heading">
-    <h2 id="backup-heading" style="color: var(--gray-f)">2. Back up your notebooks over USB</h2>
-    <p class="my-2">
+    <h2 id="backup-heading">2. Back up your notebooks</h2>
+    <p>
         Enabling Developer Mode on Paper Pro <strong>factory-resets the tablet</strong>.
-        Anything you haven’t backed up can be lost.
+        Back up over USB before resetting if any files or recent edits exist only on your tablet.
     </p>
 
     <fieldset class="my-3">
-        <legend style="color: var(--gray-b)">Make a USB backup first?</legend>
-        <div class="mt-2 flex flex-wrap gap-x-5 gap-y-2 text-[14px]">
+        <legend style="color: var(--gray-b)">Where will you restore your notebooks from?</legend>
+        <div class="mt-2 flex flex-wrap gap-x-5 gap-y-2">
             <label class="flex items-center gap-2">
-                <input type="radio" bind:group={makeBackup} value={true}
+                <input type="radio" bind:group={method} value="usb"
                     onchange={() => (acknowledged = false)} class="accent-[var(--blue)]" />
-                Yes (recommended)
+                USB backup (recommended)
             </label>
             <label class="flex items-center gap-2">
-                <input type="radio" bind:group={makeBackup} value={false}
+                <input type="radio" bind:group={method} value="cloud"
                     onchange={() => (acknowledged = false)} class="accent-[var(--blue)]" />
-                No
+                Verified reMarkable Cloud copy
+            </label>
+            <label class="flex items-center gap-2">
+                <input type="radio" bind:group={method} value="empty"
+                    onchange={() => (acknowledged = false)} class="accent-[var(--blue)]" />
+                Empty tablet
             </label>
         </div>
     </fieldset>
 
-    {#if makeBackup}
-        <p class="my-2">
-            Connect a USB data cable and unlock the tablet. Download any cloud-only files you
-            want to keep onto the tablet first. USB backup does not need a Weft account or Connect.
+    {#if method === 'usb'}
+        <p>
+            The Terminal command scans My files and saves every document the tablet can export as editable
+            <code class="wf-icode">.rmdoc</code> archives. Download any cloud-only files you need onto
+            the tablet first. You can do this before creating a Weft account or enabling Developer Mode.
         </p>
-        <p class="my-3 break-words">
-            <span class="block text-[13px] text-[var(--gray-9)]">On your tablet</span>
-            <strong>Settings › General settings › Storage › USB web interface</strong>
-            <br />
-            <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files"
-                class="wf-link" target="_blank" rel="noreferrer">reMarkable’s USB export instructions</a>
+        <p>
+            With the USB web interface on, open Terminal on your computer. With Git and
+            <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a> installed, run these lines
+            from a folder where you can create a new <code class="wf-icode">weft-backup</code> checkout. The archives go in a new folder in your home directory.
+            Press Enter when the CLI asks whether to start the backup.
         </p>
-        <p class="my-2">
-            On your computer, open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">http://10.11.99.1</a>
-            and export editable <code class="wf-icode">.rmdoc</code> files. PDFs alone aren’t
-            editable backups of handwritten notes. Without Connect, notebooks outside the
-            <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription"
-                class="wf-link" target="_blank" rel="noreferrer">50-day sync window</a>
-            may exist only on the tablet.
+        <div class="my-3">
+            <code id="backup-command" class="wf-code">
+                {#each backupCommand as line}<span class="line">{line}</span>{/each}
+            </code>
+            <button type="button" class="wf-cta mt-2" onclick={() => copy('backup', backupCommand.join('\n'))}>
+                {copied ? 'Copied' : 'Copy backup command'}
+            </button>
+        </div>
+        <p>
+            Wait for the backup report. If files are missing, resolve the failure before you reset. To retry,
+            run the last command again from the checkout with a new output folder.
+            Stock USB import supports archives up to <strong>100 MB per file</strong>. Verify another restore path
+            for anything larger. See the
+            <a href="https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md" class="wf-link">Terminal backup guide</a>.
         </p>
-        <p class="my-2">
-            Check for missing files before changing the tablet. Stock USB import allows up to
-            <strong>100 MB per file</strong>. Verify a separate restore path for larger or unsupported
-            archives. If you have a separate disposable tablet, you can test an import there.
-            After the reset, import and check your documents on the tablet before installing Weft.
+    {:else if method === 'cloud'}
+        <p>
+            reMarkable Connect includes unlimited cloud sync. You can skip the USB backup once you’ve verified
+            that all the files and latest edits you need are in the same reMarkable account.
         </p>
-        <details class="my-3">
-            <summary class="cursor-pointer">Back up multiple notebooks from Terminal</summary>
-            <p class="my-2">
-                On your computer, use a <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a>
-                with Bun installed and run <code class="wf-icode">bun install</code>. Use the first command
-                to check what the tablet can export, then run the second to save the archives.
-            </p>
-            <div class="my-2">
-                <code class="wf-code"><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
-            </div>
-            <p class="my-2">
-                The scan shows tablet-reported sizes where available. The CLI checks destination free space
-                when possible. Choose a new folder on the drive where you want to keep your backup, outside
-                the source checkout. See the <a href="https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md"
-                    class="wf-link">terminal backup instructions</a> for how to check your archives.
-            </p>
-        </details>
+        <p>
+            On your tablet, run <strong>Settings › Cloud › Check sync</strong>, then compare your library with
+            <a href="https://my.remarkable.com/myfiles" class="wf-link" target="_blank" rel="noreferrer">reMarkable My files</a>.
+            Make a USB backup if anything is missing or out of date. Without Connect, older documents may only
+            be available on the tablet.
+        </p>
     {:else}
-        <p class="my-2">
-            Skip only if you already have a backup you’ve checked you can restore, or the
-            tablet is empty. Resetting will erase its local files.
-        </p>
+        <p>Check My files before resetting. The reset erases any files stored on the tablet.</p>
     {/if}
 
-    <label class="my-3 flex items-start gap-2 text-[14px]">
+    <label class="my-3 flex items-start gap-2">
         <input type="checkbox" bind:checked={acknowledged} class="mt-1 accent-[var(--blue)]" />
-        <span>{makeBackup ? 'I’ve reviewed the backup coverage and protected the files I need.' : 'I have a backup I can restore, or my tablet is empty.'}</span>
+        <span>
+            {#if method === 'usb'}I’ve confirmed that I can restore the files I need from my backup.
+            {:else if method === 'cloud'}I’ve verified the files and latest edits I need in reMarkable Cloud.
+            {:else}I’ve confirmed the tablet has no files I need to keep.
+            {/if}
+        </span>
     </label>
 </section>
+
+<style>
+    .wf-code .line {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+</style>

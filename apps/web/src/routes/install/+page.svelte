@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { onMount } from 'svelte'
+    import { onMount, tick } from 'svelte'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import TabletBackup from '$lib/components/TabletBackup.svelte'
@@ -10,8 +10,9 @@
     // Browsers can't SSH. This page prepares one command that installs the daemon
     // and connects the tablet to the account (no separate pair step).
     let host = $state('10.11.99.1')
-    let copied = $state(false)
+    let copied = $state<'backup' | 'install' | null>(null)
     let backupConfirmed = $state(false)
+    let copySetupButton = $state<HTMLButtonElement>()
     // Setup parameters (map 1:1 to weft CLI flags).
     let autoUpdate = $state(true) //   --no-auto-reinstall when off: boot-guard self-heal after OTA
     // --store-timeout -> XOCHITL_STORE_TIMEOUT (xochitl.service drop-in): how
@@ -70,6 +71,8 @@
                 throw new Error('Weft did not return a valid tablet token. Try again.')
             }
             token = received
+            await tick()
+            copySetupButton?.focus()
         } catch (e) {
             mintError = String(e instanceof Error ? e.message : e)
         } finally {
@@ -83,14 +86,14 @@
             (autoUpdate ? '' : ' --no-auto-reinstall'),
     )
 
-    async function copy() {
+    async function copy(kind: 'backup' | 'install', text: string) {
         try {
-            await navigator.clipboard.writeText(command)
-            copied = true
-            setTimeout(() => (copied = false), 1500)
+            await navigator.clipboard.writeText(text)
+            copied = kind
+            setTimeout(() => (copied = null), 1500)
         } catch {
             const range = document.createRange()
-            const el = document.querySelector('code.installer-cmd')
+            const el = document.getElementById(`${kind}-command`)
             if (el) {
                 range.selectNodeContents(el)
                 getSelection()?.removeAllRanges()
@@ -105,11 +108,11 @@
 
     <main class="mt-4 setup-guide" aria-labelledby="setup-title">
         <header>
-            <h1 id="setup-title" class="my-4" style="color: var(--gray-f)">Set up your reMarkable</h1>
+            <h1 id="setup-title" class="my-4">Set up your reMarkable</h1>
             <p class="my-4">
                 This installs the Weft sync agent on your tablet so its notebooks sync to your
-                Weft account. The app itself runs here on the website. Sign in first, then run the
-                setup command over USB. Weft replaces reMarkable Cloud sync while installed.
+                Weft account. The editor runs in your browser. You’ll use Terminal on your computer
+                to back up and install over USB. Weft replaces reMarkable Cloud sync while installed.
             </p>
             <p class="my-4">
                 <span style="color: var(--gray-b)">Supported today: reMarkable Paper Pro.</span>
@@ -119,80 +122,28 @@
             </p>
         </header>
 
-        <section class="setup-step" aria-labelledby="setup-prepare">
-            <h2 id="setup-prepare">1. Get ready on your computer</h2>
-            <p class="my-4">
-                Check that <code class="wf-icode">bunx --version</code> and <code class="wf-icode">ssh -V</code>
-                work in your terminal. You'll need <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
-                and the OpenSSH client. Sign in and generate your setup command before changing anything on the tablet.
+        <section class="setup-step" aria-labelledby="setup-connect">
+            <h2 id="setup-connect">1. Connect your tablet over USB</h2>
+            <p>Connect a USB data cable to your computer, then wake and unlock the tablet.</p>
+            <p class="tablet-path">
+                <span class="tablet-path-label">On your tablet</span>
+                <strong>Settings › General settings › Storage › USB web interface</strong>
             </p>
-
-            <p class="setup-hint text-[13px]">
-                Syncing to <span style="color: var(--gray-b)">{server || 'no server set'}</span>.
-                Self-hosting? Point at your own server in
-                <a href="/settings" class="wf-link">Settings → Server</a>.
-                {#if !hostedPairing}
-                    See the <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md#install-the-tablet" class="wf-link">self-hosted tablet instructions</a>
-                    if your relay does not serve a tablet binary.
-                {/if}
-            </p>
-
-            <p class="my-4">
-                If you connect to hosted Weft, the tablet sends synced notebooks and related files
-                to the weft.page relay. Hosted sync is not end-to-end encrypted.
-                Read the <a href="/privacy" class="wf-link">Privacy Notice</a> before connecting.
-            </p>
-
-            {#if !ready}
-                <p class="setup-hint text-[13px]">Checking whether you're signed in…</p>
-            {:else if !token && !userLabel && clerkEnabled()}
-                <div class="my-3 flex flex-wrap items-center gap-3">
-                    <button type="button" class="wf-cta" onclick={() => void signIn('/install')}>Sign in or sign up</button>
-                    <span class="text-[13px]" style="color: var(--gray-7)">
-                        to prepare your setup command.
-                    </span>
-                </div>
-            {:else if !token && !userLabel}
-                <div class="my-3 flex flex-wrap items-center gap-3">
-                    <a href="/login?next=/install" class="wf-cta">Log in</a>
-                    <span class="text-[13px]" style="color: var(--gray-7)">
-                        to your self-hosted server to prepare your setup command.
-                    </span>
-                </div>
-            {:else if !token}
-                {#if hostedPairing}
-                    <div class="my-3">
-                        <input id="accept-hosted-terms" type="checkbox" bind:checked={acceptTerms} />
-                        <label for="accept-hosted-terms">I agree to the Hosted Terms.</label>
-                        <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a>
-                        ·
-                        <a href="/privacy" class="wf-link">Privacy Notice</a>
-                    </div>
-                {/if}
-                <button
-                    type="button"
-                    class="my-2 wf-cta disabled:opacity-50"
-                    onclick={generate}
-                    disabled={minting || (hostedPairing && !acceptTerms)}
-                    data-testid="generate-setup"
-                >{minting ? 'Generating…' : 'Generate setup command'}</button>
-                {#if mintError}<p role="alert" class="my-2 text-[13px]" style="color: var(--red)">{mintError}</p>{/if}
-            {:else}
-                <p class="setup-hint text-[13px]" role="status">
-                    Command ready. Back up your notebooks, then run the installer in step 7.
-                </p>
-            {/if}
+            <p>Turn on the USB web interface if you’re backing up over USB.</p>
         </section>
 
         <div class="setup-step">
-            <TabletBackup bind:acknowledged={backupConfirmed} />
+            <TabletBackup bind:acknowledged={backupConfirmed} {copy} copied={copied === 'backup'} />
+            {#if !backupConfirmed}
+                <p class="setup-hint">Confirm your backup to see the reset and restore steps.</p>
+            {/if}
         </div>
 
-        {#if token && backupConfirmed}
+        {#if backupConfirmed}
             <section class="setup-step" aria-labelledby="setup-dev-mode">
                 <h2 id="setup-dev-mode">3. Enable Developer mode on Paper Pro</h2>
                 <p class="tablet-path">
-                    <span>On your tablet</span>
+                    <span class="tablet-path-label">On your tablet</span>
                     <strong>Settings › General › Software</strong>
                 </p>
                 <p>
@@ -209,29 +160,25 @@
             <section class="setup-step" aria-labelledby="setup-restore">
                 <h2 id="setup-restore">4. Restore and check your notebooks</h2>
                 <p>
-                    To restore a USB backup, reconnect USB and enable <strong>USB web interface</strong>
-                    again. On your computer, open <a href="http://10.11.99.1" class="wf-link" target="_blank"
-                        rel="noreferrer">the tablet’s USB page</a> and drop in the saved
-                    <code class="wf-icode">.rmdoc</code> files.
-                </p>
-                <p>
-                    If you synced files to reMarkable Cloud, <a
+                    If you use reMarkable Cloud, <a
                         href="https://support.remarkable.com/articles/Knowledge/Pair-your-reMarkable-with-the-cloud"
                         class="wf-link" target="_blank" rel="noreferrer">re-pair with the same reMarkable account</a>
-                    and let them download. Open your restored files in <strong>My files</strong> and
-                    check their pages, editable ink, and annotations before installing Weft.
+                    and let your files download.
                 </p>
+                <p>
+                    For files still missing, reconnect USB and turn on <strong>USB web interface</strong>.
+                    Open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">the tablet’s USB page</a>
+                    and import those <code class="wf-icode">.rmdoc</code> archives from the backup’s
+                    <code class="wf-icode">library</code> folder.
+                </p>
+                <p>Open your restored files in <strong>My files</strong> and check their pages and editable notes before installing Weft.</p>
             </section>
-        {:else if backupConfirmed}
-            <p class="setup-hint">Generate the setup command above to see the Developer mode steps.</p>
-        {:else}
-            <p class="setup-hint">Confirm your backup and prepare the setup command to see the reset and restore steps.</p>
         {/if}
 
         <section class="setup-step" aria-labelledby="setup-ssh">
             <h2 id="setup-ssh">5. Get the SSH password</h2>
             <p class="tablet-path">
-                <span>On your tablet</span>
+                <span class="tablet-path-label">On your tablet</span>
                 <strong>Settings › General › Help › About › Copyrights and licenses</strong>
             </p>
             <p>
@@ -244,62 +191,99 @@
             </p>
         </section>
 
-        <section class="setup-step" aria-labelledby="setup-connect">
-            <h2 id="setup-connect">6. Connect it to this computer</h2>
-            <p class="my-4">
-                Start with USB (<code class="wf-icode">10.11.99.1</code>). Only use the tablet's
-                Wi-Fi IP if SSH over Wi-Fi is already enabled. It is off by default on Paper Pro.
-            </p>
-
-            <label class="my-4 block">
-                <span>Tablet address</span>
-                <input
-                    class="mt-1 block w-56 border px-3 py-1.5 text-sm"
-                    style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
-                    bind:value={host}
-                />
-                <span class="mt-1 block text-[12px] setup-hint">Keep the default address for USB.</span>
-            </label>
-        </section>
-
         <section class="setup-step" aria-labelledby="setup-install">
-            <h2 id="setup-install">7. Run the installer</h2>
+            <h2 id="setup-install">6. Run the installer</h2>
             <p>
-                Once you’ve checked your restored files, keep the tablet awake and connected by USB.
-                On your computer, open <strong>Terminal</strong> on macOS or a terminal on Linux.
-                Copy the setup command, paste it there, and press Enter.
+                After checking your restored notebooks, keep your tablet awake and connected over USB.
+                On your computer, open Terminal and make sure <code class="wf-icode">bunx --version</code>
+                and <code class="wf-icode">ssh -V</code> work. You’ll need
+                <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a> and OpenSSH.
             </p>
 
-            <div class="setup-command">
-                <code class="installer-cmd wf-code"><span class="line">{command}</span></code>
-                <button type="button" class="wf-cta disabled:cursor-default disabled:opacity-40" onclick={copy} disabled={!token}>
-                    {copied ? 'Copied' : 'Copy setup command'}
-                </button>
-            </div>
+            <p class="setup-hint">
+                Syncing to <span style="color: var(--gray-b)">{server || 'no server set'}</span>.
+                To use a different server, open <a href="/settings" class="wf-link">Settings → Server</a>.
+                {#if !hostedPairing}
+                    See the <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md#install-the-tablet" class="wf-link">self-hosted tablet instructions</a>
+                    if your relay does not serve a tablet binary.
+                {/if}
+            </p>
+
+            {#if hostedPairing}
+                <p>
+                    Hosted Weft sends synced notebooks and related files to the weft.page relay.
+                    Hosted sync is not end-to-end encrypted. Read the <a href="/privacy" class="wf-link">Privacy Notice</a>.
+                </p>
+            {/if}
+
+            {#if !ready}
+                <p class="setup-hint">Checking whether you’re signed in…</p>
+            {:else if !token && !userLabel && clerkEnabled()}
+                <button type="button" class="wf-cta" onclick={() => void signIn('/install')}>Sign in to get your setup command</button>
+            {:else if !token && !userLabel}
+                <a href="/login?next=/install" class="wf-cta">Log in to get your setup command</a>
+            {:else if !token}
+                {#if hostedPairing}
+                    <div class="my-3">
+                        <input id="accept-hosted-terms" type="checkbox" bind:checked={acceptTerms} />
+                        <label for="accept-hosted-terms">I agree to the Hosted Terms.</label>
+                        <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a>
+                    </div>
+                {/if}
+                <button
+                    type="button"
+                    class="wf-cta disabled:opacity-50"
+                    onclick={generate}
+                    disabled={minting || (hostedPairing && !acceptTerms)}
+                    data-testid="generate-setup"
+                >{minting ? 'Generating…' : 'Generate setup command'}</button>
+                {#if mintError}<p role="alert" style="color: var(--red)">{mintError}</p>{/if}
+            {:else}
+                <p role="status">Copy this command into Terminal and press Enter.</p>
+                <div class="setup-command">
+                    <code id="install-command" class="installer-cmd wf-code"><span class="line">{command}</span></code>
+                    <button type="button" class="wf-cta" bind:this={copySetupButton} onclick={() => copy('install', command)}>
+                        {copied === 'install' ? 'Copied' : 'Copy setup command'}
+                    </button>
+                </div>
+            {/if}
+
             <p>
-                When SSH asks for a password, type the tablet’s SSH password from step 5 and press Enter.
-                Terminal hides the characters as you type. Keep the setup command private.
+                When SSH prompts you, enter the tablet password from step 5. Terminal hides your typing.
+                Keep the setup command private.
             </p>
             <details class="my-3">
                 <summary>Advanced options and SSH help</summary>
-                <div class="my-4 flex flex-col gap-3 text-[14px]">
-                    <label class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
-                        <span>Survive firmware updates</span>
-                        <span class="setup-hint text-[12px]">Reinstalls after a reMarkable update.</span>
-                    </label>
-                    <label class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <span>Tablet → web delay</span>
+                <div class="my-4 flex flex-col gap-4">
+                    <label class="block">
+                        <span>Tablet address</span>
                         <input
-                            type="number"
-                            bind:value={storeTimeout}
-                            min="500"
-                            step="100"
-                            class="w-20 border px-2 py-1 text-sm"
+                            class="mt-1 block w-56 border px-3 py-1.5 text-sm"
                             style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
+                            bind:value={host}
                         />
-                        <span>ms</span>
-                        <span class="setup-hint text-[12px]">Lower values write to the tablet more often.</span>
+                        <span class="mt-1 block setup-hint">Keep 10.11.99.1 for USB. Use a Wi-Fi IP only if you’ve enabled SSH over Wi-Fi.</span>
+                    </label>
+                    <label class="block">
+                        <span class="flex items-center gap-2.5">
+                            <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
+                            Reinstall after firmware updates
+                        </span>
+                    </label>
+                    <label class="block">
+                        <span class="flex flex-wrap items-center gap-2.5">
+                            Tablet → web delay
+                            <input
+                                type="number"
+                                bind:value={storeTimeout}
+                                min="500"
+                                step="100"
+                                class="w-20 border px-2 py-1 text-sm"
+                                style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
+                            />
+                            ms
+                        </span>
+                        <span class="mt-1 block setup-hint">Lower values write to the tablet more often.</span>
                     </label>
                 </div>
                 <p class="my-3">
@@ -311,7 +295,7 @@
         </section>
 
         <section class="setup-step" aria-labelledby="setup-first-sync">
-            <h2 id="setup-first-sync">8. Check your first sync</h2>
+            <h2 id="setup-first-sync">7. Check your first sync</h2>
             <p class="my-4">
                 When the installer finishes, keep the tablet awake and connected to Wi-Fi.
                 <a href="/library?setup=1" class="wf-link">Check your library</a> for notebooks.
@@ -330,24 +314,32 @@
 </div>
 
 <style>
-    .setup-step > p {
-        margin-block: 1rem;
+    h1 {
+        color: var(--gray-f);
+        font-size: 2rem;
+        line-height: 1.2;
+    }
+
+    .setup-step :global(p) {
+        margin-block: .75rem;
     }
 
     .setup-step :global(h2) {
         color: var(--gray-f);
-        font-size: inherit;
-        font-weight: inherit;
+        font-size: 1.125rem;
+        font-weight: 500;
         margin-block: 1rem .5rem;
     }
 
-    .setup-hint {
+    .setup-guide :global(.setup-hint),
+    .tablet-path-label {
         color: var(--gray-9);
+        font-size: .875rem;
     }
 
     .setup-step {
         min-width: 0;
-        margin-block: 1.25rem;
+        margin-block: 1.75rem;
     }
 
     .tablet-path {
@@ -355,10 +347,8 @@
         overflow-wrap: anywhere;
     }
 
-    .tablet-path span {
+    .tablet-path-label {
         display: block;
-        color: var(--gray-9);
-        font-size: 0.8125rem;
     }
 
     summary {
