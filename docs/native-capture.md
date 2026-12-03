@@ -81,8 +81,8 @@ directory to `retained-<captureId>`. The archive uses the corresponding
 `capture-<captureId>` name inside the recovery spool. A restart between those
 steps checks the existing archive and completes the rename. A failed job
 keeps its ready directory for inspection while other captures can proceed.
-The adapter can clean up a retained input once it has observed the
-acknowledgment. The receiver preserves the archive.
+The acknowledgment certifies raw retention. Before relying on the archive as
+a complete copy of supported image resources, run the verification below.
 
 The watcher expects the adapter to supply coherent copies of both pages and
 their assets. A change notification alone cannot provide that guarantee.
@@ -131,11 +131,36 @@ after it has verified the durable archive.
 The staging receipt reports the directory observed as `ready` or `retained`.
 Use the capture ID to look up its current name after the watcher moves it.
 Keep retained inputs until the adapter has observed the acknowledgment and
-finished any staging retries for that ID. The archive remains the durable
-record after the adapter removes a retained input.
+finished any staging retries for that ID. Before removing inputs that must
+preserve their supported images, verify the archive as described below.
 
 Supply views whose application-level writes have completed. The command
 captures the files present in those views and checks them during staging. It
 cannot recover a missing image from a partially written source, infer the
 remote edit's starting revision, or make a shared writable directory a
 snapshot.
+
+## Verify the retained archive before cleanup
+
+```sh
+weft verify-native-capture /absolute/path/to/recovery/capture-11111111-1111-4111-a111-111111111111
+```
+
+Use the canonical path to the immutable `capture-<uuid>` directory. The
+command checks the exact v1 manifest and both branches' listed file digests.
+Every supported live image reference must resolve to a nonempty file in its
+own branch. Deleted image placements need no image file. An unreadable page,
+unsupported resource record, ambiguous filename, absent payload, or file alias
+causes a nonzero exit. The archive and staged inputs are left untouched.
+
+On success, stdout contains one JSON object with `captureId`, `doc`, `page`,
+`manifestSha256`, and separate `local` and `incoming` results. Each branch
+reports its `pageSha256` and required `images` with their original `name` and
+verified `sha256`. A supervisor can compare the manifest digest with the
+capture it staged before cleaning up the retained input. A raw archive can be
+useful for recovery even if this check fails. Keep the retained input for
+inspection in that case.
+
+The check covers the presence and hashes of supported native image resources.
+Producer identity, common ancestry, a completed stock write, and whether an
+image decodes remain separate checks.
