@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+mod document_reload;
+
 #[derive(Clone)]
 pub struct Store {
     pub xochitl_dir: PathBuf,
@@ -21,6 +23,7 @@ pub struct Store {
     /// .tree and the second clobbers the first's hash patch. Always taken AFTER
     /// the page lock (order page -> tree, no deadlock).
     tree_lock: Arc<Mutex<()>>,
+    document_reloads: Option<document_reload::Queue>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -132,7 +135,39 @@ impl Store {
             xochitl_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
             tree_lock: Arc::new(Mutex::new(())),
+            document_reloads: None,
         }
+    }
+
+    pub(crate) fn with_document_reload_queue(mut self, path: PathBuf) -> Self {
+        self.document_reloads = Some(document_reload::Queue(path));
+        self
+    }
+
+    pub(crate) fn pending_document_reloads(&self) -> std::io::Result<Vec<(String, bool)>> {
+        self.document_reloads.as_ref().map_or_else(|| Ok(Vec::new()), |queue| queue.pending())
+    }
+
+    pub(crate) fn acknowledge_document_reload(&self, doc: &str) -> std::io::Result<()> {
+        self.document_reloads.as_ref().map_or(Ok(()), |queue| queue.acknowledge(doc))
+    }
+
+    fn record_document_reload(&self, doc: &str, content: bool) -> std::io::Result<()> {
+        let Some(queue) = &self.document_reloads else { return Ok(()) };
+        queue.record(doc, content).inspect_err(|error| {
+            eprintln!("cloud: could not record editor reload for {doc}: {error}");
+        })
+    }
+
+    fn write_cloud_metadata(
+        &self,
+        doc: &str,
+        path: &Path,
+        bytes: &[u8],
+        original: &str,
+    ) -> std::io::Result<()> {
+        self.record_document_reload(doc, false)?;
+        replace_document_file(path, bytes, original)
     }
 
     pub fn page_path(&self, doc: &str, page: &str) -> PathBuf {
@@ -619,7 +654,10 @@ impl Store {
             }
         });
 
-        if std::fs::create_dir_all(self.xochitl_dir.join(doc)).is_err() {
+        if self.record_document_reload(doc, false).is_err()
+            || meta_path.exists()
+            || std::fs::create_dir_all(self.xochitl_dir.join(doc)).is_err()
+        {
             return false;
         }
         let content_path = self.xochitl_dir.join(format!("{doc}.content"));
@@ -660,7 +698,9 @@ impl Store {
         let Ok(meta_json) = serde_json::to_string(&metadata) else {
             return false;
         };
-        atomic_write(&meta_path, meta_json.as_bytes()).is_ok()
+        self.record_document_reload(doc, false).is_ok()
+            && !meta_path.exists()
+            && atomic_write(&meta_path, meta_json.as_bytes()).is_ok()
     }
 
     /// Apply a cloud rename/move to `.metadata` by per-doc LWW: only when the
@@ -708,7 +748,7 @@ impl Store {
         let ver = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
         value["version"] = serde_json::Value::from(ver + 1);
         match serde_json::to_string(&value) {
-            Ok(json) => atomic_write(&path, json.as_bytes()).is_ok(),
+            Ok(json) => self.write_cloud_metadata(doc, &path, json.as_bytes(), &raw).is_ok(),
             Err(_) => false,
         }
     }
@@ -731,8 +771,8 @@ impl Store {
         }
         // freshness guard on .metadata (same rules as apply_doc_meta)
         let meta_path = self.xochitl_dir.join(format!("{doc}.metadata"));
-        let meta: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&meta_path)?)?;
+        let meta_raw = std::fs::read_to_string(&meta_path)?;
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw)?;
         if !meta.is_object() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata is not an object"));
         }
@@ -746,7 +786,8 @@ impl Store {
             }
         }
         let content_path = self.xochitl_dir.join(format!("{doc}.content"));
-        let mut value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&content_path)?)?;
+        let content_raw = std::fs::read_to_string(&content_path)?;
+        let mut value: serde_json::Value = serde_json::from_str(&content_raw)?;
         let Some(pages) = value
             .pointer_mut("/cPages/pages")
             .and_then(|v| v.as_array_mut())
@@ -762,6 +803,10 @@ impl Store {
             .pointer("/template/value")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        if cur == template && !stamped {
+            return Ok(false);
+        }
+        self.record_document_reload(doc, true)?;
         if cur != template {
             match entry.get_mut("template") {
                 Some(serde_json::Value::Object(obj)) => {
@@ -774,16 +819,17 @@ impl Store {
                     entry["template"] = serde_json::json!({ "value": template });
                 }
             }
-            atomic_write(&content_path, &serde_json::to_vec(&value)?)?;
-        } else if !stamped {
-            return Ok(false);
+            if !stamped && std::fs::read_to_string(&meta_path)? != meta_raw {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "document metadata changed while applying template"));
+            }
+            replace_document_file(&content_path, &serde_json::to_vec(&value)?, &content_raw)?;
         }
         if stamped {
             // The content may already match because a previous attempt wrote
             // it but failed to publish the reload marker. Complete publication
             // before acknowledging this stamp, without changing recency.
-            let mut latest: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&meta_path)?)?;
+            let latest_raw = std::fs::read_to_string(&meta_path)?;
+            let mut latest: serde_json::Value = serde_json::from_str(&latest_raw)?;
             if !latest.is_object() {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata is not an object"));
             }
@@ -791,7 +837,7 @@ impl Store {
             latest["version"] = serde_json::Value::from(version.checked_add(1).ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata version overflow")
             })?);
-            atomic_write(&meta_path, &serde_json::to_vec(&latest)?)?;
+            replace_document_file(&meta_path, &serde_json::to_vec(&latest)?, &latest_raw)?;
         } else {
             self.touch_metadata(doc);
         }
@@ -824,12 +870,16 @@ impl Store {
         };
         // max-register merge: absent/garbage local lastOpened = 0, so any real
         // web open wins; otherwise strictly-newer only (equal keeps local).
-        let local = meta
-            .get("lastOpened")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        if at_ms <= local {
+        let last_opened = |value: &serde_json::Value| {
+            value.get("lastOpened").and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+        };
+        if at_ms <= last_opened(&meta) || self.record_document_reload(doc, false).is_err() {
+            return false;
+        }
+        let Ok(current_meta) = std::fs::read_to_string(&meta_path) else { return false };
+        let Ok(current) = serde_json::from_str::<serde_json::Value>(&current_meta) else { return false };
+        if !current.is_object() || at_ms <= last_opened(&current) {
             return false;
         }
         // Page pointer, best-effort, only when the page exists in .content.
@@ -838,10 +888,11 @@ impl Store {
         let mut last_opened_page: Option<u64> = None;
         if safe_id(page) {
             let content_path = self.xochitl_dir.join(format!("{doc}.content"));
-            if let Some(mut content) = std::fs::read_to_string(&content_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            {
+            let catalogue = std::fs::read_to_string(&content_path).ok().and_then(|raw| {
+                let content = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+                Some((raw, content))
+            });
+            if let Some((raw, mut content)) = catalogue {
                 let index = page_index(&content, page);
                 if let Some(idx) = index {
                     let mut changed = false;
@@ -871,7 +922,13 @@ impl Store {
                     }
                     if changed {
                         if let Ok(json) = serde_json::to_string(&content) {
-                            let _ = atomic_write(&content_path, json.as_bytes());
+                            let write = atomic_write_checked(&content_path, json.as_bytes(), false, |_| {
+                                verify_document_source(&meta_path, &current_meta)?;
+                                verify_document_source(&content_path, &raw)
+                            });
+                            if write.is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
+                                return false;
+                            }
                         }
                     }
                     last_opened_page = Some(idx);
@@ -891,12 +948,7 @@ impl Store {
         if !fresh.is_object() {
             return false; // non-object metadata: indexing would panic
         }
-        let fresh_local = fresh
-            .get("lastOpened")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        if at_ms <= fresh_local {
+        if at_ms <= last_opened(&fresh) {
             return false; // a newer open (device or a racing write) landed
         }
         if let Some(idx) = last_opened_page {
@@ -909,7 +961,7 @@ impl Store {
         let ver = fresh.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
         fresh["version"] = serde_json::Value::from(ver + 1);
         match serde_json::to_string(&fresh) {
-            Ok(json) => atomic_write(&meta_path, json.as_bytes()).is_ok(),
+            Ok(json) => replace_document_file(&meta_path, json.as_bytes(), &fresh_raw).is_ok(),
             Err(_) => false,
         }
     }
@@ -929,7 +981,8 @@ impl Store {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe document ID"));
         }
         let path = self.xochitl_dir.join(format!("{doc}.metadata"));
-        let mut value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        let raw = std::fs::read_to_string(&path)?;
+        let mut value: serde_json::Value = serde_json::from_str(&raw)?;
         if !value.is_object() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata is not an object"));
         }
@@ -953,7 +1006,7 @@ impl Store {
         value["version"] = serde_json::Value::from(ver.checked_add(1).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata version overflow")
         })?);
-        atomic_write(&path, &serde_json::to_vec(&value)?)?;
+        self.write_cloud_metadata(doc, &path, &serde_json::to_vec(&value)?, &raw)?;
         Ok(true)
     }
 
@@ -964,6 +1017,9 @@ impl Store {
     /// delete: recoverable, matches xochitl's own delete flow. Unknown local
     /// freshness refuses.
     pub fn apply_doc_trash(&self, doc: &str, last_modified: u64) -> bool {
+        if !safe_id(doc) {
+            return false;
+        }
         let path = self.xochitl_dir.join(format!("{doc}.metadata"));
         let Ok(raw) = std::fs::read_to_string(&path) else { return false };
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -988,7 +1044,7 @@ impl Store {
         let ver = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
         value["version"] = serde_json::Value::from(ver + 1);
         match serde_json::to_string(&value) {
-            Ok(json) => atomic_write(&path, json.as_bytes()).is_ok(),
+            Ok(json) => self.write_cloud_metadata(doc, &path, json.as_bytes(), &raw).is_ok(),
             Err(_) => false,
         }
     }
@@ -1217,6 +1273,21 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     atomic_write_checked(path, bytes, false, |_| Ok(()))
 }
 
+fn replace_document_file(path: &Path, bytes: &[u8], original: &str) -> std::io::Result<()> {
+    atomic_write_checked(path, bytes, false, |_| {
+        // Read after both the reload marker and the prepared replacement have
+        // been written. Keep a newer live edit if the source bytes changed.
+        verify_document_source(path, original)
+    })
+}
+
+fn verify_document_source(path: &Path, original: &str) -> std::io::Result<()> {
+    if std::fs::read_to_string(path)? != original {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "native document changed during update"));
+    }
+    Ok(())
+}
+
 pub(crate) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     atomic_write_checked(path, bytes, true, |_| Ok(()))
 }
@@ -1284,6 +1355,77 @@ fn atomic_write_checked<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_document_refresh_survives_restart_and_coalesces_changed_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let native = root.path().join("native");
+        let queue = root.path().join("document-reloads");
+        std::fs::create_dir(&native).unwrap();
+        let meta = native.join(format!("{DOC}.metadata"));
+        let content = native.join(format!("{DOC}.content"));
+        std::fs::write(&meta, br#"{"visibleName":"Old","lastModified":"1000"}"#).unwrap();
+        std::fs::write(&content, serde_json::to_vec(&serde_json::json!({
+            "cPages": {"pages": [{"id": PAGE, "template": {"value": "Blank"}}]},
+        })).unwrap()).unwrap();
+        let store = Store::new(native.clone()).with_document_reload_queue(queue.clone());
+        assert!(store.apply_page_template(DOC, PAGE, "P Grid large", u64::MAX).unwrap());
+        assert!(store.apply_doc_meta(DOC, "New", "", 2000));
+        assert!(store.apply_last_opened(DOC, PAGE, 3000));
+        drop(store);
+
+        let restarted = Store::new(native).with_document_reload_queue(queue);
+        let saved = std::fs::read(&meta).unwrap();
+        assert!(!restarted.apply_doc_meta(DOC, "New", "", 2000));
+        assert!(!restarted.apply_last_opened(DOC, PAGE, 3000));
+        assert_eq!(std::fs::read(meta).unwrap(), saved);
+        assert_eq!(restarted.pending_document_reloads().unwrap(), vec![(DOC.to_owned(), true)]);
+        restarted.acknowledge_document_reload(DOC).unwrap();
+        assert!(restarted.pending_document_reloads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cloud_document_metadata_does_not_commit_without_its_refresh_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = root.path().join("blocked");
+        std::fs::write(&queue, b"not a directory").unwrap();
+        let meta = root.path().join(format!("{DOC}.metadata"));
+        let content = root.path().join(format!("{DOC}.content"));
+        let original = br#"{"visibleName":"Old","lastModified":"1000"}"#;
+        std::fs::write(&meta, original).unwrap();
+        let original_content = serde_json::json!({
+            "cPages": {"pages": [{"id": PAGE}], "lastOpened": {"value": "earlier"}},
+        }).to_string();
+        std::fs::write(&content, &original_content).unwrap();
+        let store = Store::new(root.path().to_owned()).with_document_reload_queue(queue);
+
+        assert!(!store.apply_doc_meta(DOC, "New", "", 2000));
+        assert!(!store.apply_last_opened(DOC, PAGE, 3000));
+        let new_doc = "bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb";
+        let page = PageEntry {
+            id: PAGE.to_owned(),
+            last_modified: None,
+            template: None,
+            file_index: None,
+            native_index: None,
+        };
+        assert!(!store.create_notebook(new_doc, "New", "", 2000, &[page]));
+        assert_eq!(std::fs::read(meta).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(content).unwrap(), original_content);
+        assert!(!root.path().join(new_doc).exists());
+        assert!(!root.path().join(format!("{new_doc}.content")).exists());
+    }
+
+    #[test]
+    fn cloud_document_publish_leaves_newer_native_bytes_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("document.metadata");
+        std::fs::write(&path, "newer native write").unwrap();
+
+        let error = replace_document_file(&path, b"relay write", "old native bytes").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "newer native write");
+    }
 
     #[test]
     fn native_deleted_pages_need_explicit_registers_in_a_complete_v2_catalogue() {
