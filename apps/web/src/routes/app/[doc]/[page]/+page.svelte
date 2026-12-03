@@ -198,7 +198,9 @@
      navigations and swaps only the page content on docId/pageId change. -->
 <div inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
     {#if notebookReady}
-        <Editor {docId} {pageId} {replica} />
+        <Editor {docId} {pageId} {replica}
+            templateName={scopeChanged || reconnectRequired || notebookReloadRequired ? undefined : doc?.pages[pageIndex]?.template}
+        />
     {/if}
 </div>
 

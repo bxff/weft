@@ -6,11 +6,19 @@
     import { replicaLockKey, useReplica } from './replicaSweep'
     import { loadNotebookEditor } from './loadNotebookEditor'
     import { readCachedDocumentList } from './library-cache'
+    import { createPageTemplateSource } from './page-template'
     import type { PdfPreview } from './pdf-preview'
     import { openRemotePdfPreview, type RemotePdfPreview } from './remote-pdf-preview'
     import type { HeldImage } from '@weft/sync-engine'
 
-    let { docId, pageId, replica }: { docId: string; pageId: string; replica?: NotebookReplica } = $props()
+    let { docId, pageId, replica, templateName }: {
+        docId: string; pageId: string; replica?: NotebookReplica; templateName?: string
+    } = $props()
+    const loadTemplate = createPageTemplateSource()
+    $effect(() => {
+        if (downloadFailed || !templateName || templateName === 'Blank') return
+        return loadTemplate(templateName).release
+    })
     let loadingEditor = $state(true)
     let downloadFailed = $state(false)
     // Protect the offline page as soon as its route mounts, including while
@@ -227,7 +235,7 @@
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
             const { preview: pdfPreview, remotePdf } = openPdfPreview(docId, pageId)
-            root.render(createElement(TldrawApp, { docId, pageId, replica, onController, pdfPreview, remotePdf }))
+            root.render(createElement(TldrawApp, { docId, pageId, replica, onController, loadTemplate, pdfPreview, remotePdf }))
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
         return () => {
@@ -250,7 +258,7 @@
         const current = replica
         const { preview: pdfPreview, remotePdf } = openPdfPreview(d, p)
         if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController, pdfPreview, remotePdf }))
+            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController, loadTemplate, pdfPreview, remotePdf }))
         }
     })
 </script>
