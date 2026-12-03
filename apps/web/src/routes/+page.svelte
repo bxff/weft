@@ -147,7 +147,7 @@
         padding: var(--inset) var(--inset) var(--inset) calc(var(--inset) + var(--overlap));
         border: 1px solid #2b2d31;
         border-radius: 12px;
-        background: radial-gradient(ellipse at 95% 0%, #171a20, #131416 68%);
+        background: #171719;
         color: var(--gray-b);
         box-shadow: 4px 0 8px #0003;
     }
@@ -164,9 +164,8 @@
         inset: 0;
         background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='144' height='144'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.43' numOctaves='3' seed='17' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath d='M0 0h144v144H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
         filter: grayscale(1) contrast(1.65);
-        mask-image: linear-gradient(to top right, transparent 7%, #0004 34%, #000c 68%, black 100%);
         mix-blend-mode: soft-light;
-        opacity: .32;
+        opacity: .22;
         pointer-events: none;
         content: '';
     }
@@ -186,22 +185,50 @@
         gap: 1rem;
     }
     .plan a {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-block-size: 2.75rem;
+        inline-size: 100%;
         margin-top: auto;
-        color: #93bdff;
+        padding: .5rem .75rem;
+        border: 1px solid #343438;
+        border-radius: 6px;
+        background: #202023;
+        color: var(--gray-e);
+        text-align: center;
+        text-decoration: none;
+    }
+    .plus a {
+        border-color: #40516a;
+        background: #253248;
+        color: #d9e7ff;
+    }
+    .plan a:hover, .plan a:focus-visible {
+        border-color: #7a9acd;
+        color: var(--gray-f);
+    }
+    .plan a:focus-visible {
+        outline: 2px solid #93bdff;
+        outline-offset: 2px;
     }
     @media (max-width: 790px) {
         .pricing-stack {
             display: grid;
-            grid-auto-rows: 1fr;
-            padding: 0 .625rem 0 0;
+            grid-template-columns: minmax(0, 1fr);
         }
-        .plan { --inset: 1.125rem; top: auto; }
+        .plan {
+            --inset: 1.125rem;
+            padding: var(--inset);
+            box-shadow: 0 4px 8px #0003;
+        }
         .plan + .plan {
+            margin-block-start: calc(-1 * var(--overlap));
             margin-inline-start: 0;
-            border-start-start-radius: 12px;
+            padding-block-start: calc(var(--inset) + var(--overlap));
+            border-start-end-radius: 0;
             border-end-start-radius: 12px;
         }
-        .plus { top: -.25rem; left: .3125rem; }
-        .enterprise { top: -.5rem; left: .625rem; }
+        .plan-heading { min-block-size: 0; }
     }
 </style>
