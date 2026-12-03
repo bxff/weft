@@ -1259,7 +1259,21 @@ export function startCloud(
           documents?: { deleted?: unknown }[];
         };
         const docs = Array.isArray(parsed.documents) ? parsed.documents : [];
-        return json({ documents: docs.filter((d) => d.deleted !== true) });
+        const body = JSON.stringify({ documents: docs.filter((d) => d.deleted !== true) });
+        const etag = `W/"${new Bun.CryptoHasher("sha256").update(body).digest("hex")}"`;
+        const headers = { ...CORS, etag, vary: "Accept-Encoding, Authorization",
+          "cache-control": "private, no-store", "content-type": "application/json" };
+        if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
+        const [encoding] = acceptedEncodings(req, ["br", "gzip", "identity"], ["br", "gzip"]);
+        if (!encoding) return new Response(null, { status: 406, headers });
+        if (encoding === "identity") return new Response(body, { headers });
+        const compressor = encoding === "br"
+          ? createBrotliCompress({ params: { [zlib.BROTLI_PARAM_QUALITY]: 3 } })
+          : createGzip({ level: zlib.Z_BEST_SPEED });
+        const stream = Readable.from([body]).pipe(compressor);
+        return new Response(Readable.toWeb(stream) as unknown as BodyInit, {
+          headers: { ...headers, "content-encoding": encoding },
+        });
       }
       if (path === "/api/documents" && req.method === "PUT") {
         const body = await readJson(req, MAX_JSON, touchDevice);

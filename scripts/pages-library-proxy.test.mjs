@@ -15,6 +15,7 @@ test('same-origin manifest forwards only the bearer to a fixed destination and n
             authorization: 'Bearer fixture',
             accept: 'application/json',
             'cache-control': 'no-store',
+            'accept-encoding': 'identity',
         })
         return Response.json({ documents: [{ id: 'fixture' }] }, { headers: {
             'access-control-allow-origin': '*', 'cache-control': 'public, max-age=3600',
@@ -30,6 +31,24 @@ test('same-origin manifest forwards only the bearer to a fixed destination and n
     assert.equal(response.headers.get('access-control-allow-origin'), null)
     assert.equal(response.headers.get('set-cookie'), null)
     assert.deepEqual(await response.json(), { documents: [{ id: 'fixture' }] })
+})
+
+test('a private catalogue validator makes a round trip through the hosted gateway', async () => {
+    const etag = 'W/"fixture-revision"'
+    const proxy = libraryProxy(relay, (_, { headers }) => headers['if-none-match'] === etag
+        ? new Response(null, { status: 304, headers: { etag } })
+        : Response.json({ documents: [] }, { headers: { etag } }))
+    const request = headers => proxy.fetch(new Request(front + '/api/documents', { headers: {
+        authorization: 'Bearer fixture', ...headers,
+    } }), assets)
+    const first = await request({})
+    assert.equal(first.status, 200)
+    assert.equal(first.headers.get('etag'), etag)
+    const next = await request({ 'if-none-match': etag })
+    assert.equal(next.status, 304)
+    assert.equal(next.headers.get('etag'), etag)
+    assert.equal(next.headers.get('cache-control'), 'private, no-store')
+    assert.equal(await next.text(), '')
 })
 
 test('outside the exact authenticated GET, no credentials or writes reach the upstream', async () => {

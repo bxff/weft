@@ -239,15 +239,29 @@ export class HttpTransport implements Transport {
         return null
     }
 
+    private catalogue: { scope: string; etag: string; json: string } | null = null
+
     async listDocuments(canSend?: (token: string | null | undefined) => boolean): Promise<DocumentInfo[]> {
-        const r = await this.fetchOk('/api/documents', {
+        const init: RequestInit = {
             cache: 'no-store',
             ...(this.opts.documentListBaseUrl !== undefined && { credentials: 'omit' }),
-        }, this.opts.documentListBaseUrl, canSend)
-        if (!r.ok) {
+        }
+        const read = { scope: null as string | null, cached: null as typeof this.catalogue }
+        const r = await this.fetchOk('/api/documents', init, this.opts.documentListBaseUrl, canSend, scope => {
+            read.scope = scope
+            if (scope !== null && this.catalogue?.scope === scope) {
+                read.cached = this.catalogue
+                init.headers = { 'if-none-match': this.catalogue.etag }
+            }
+        })
+        const etag = r.headers.get('etag')
+        const validated = r.status === 304 && read.cached?.etag === etag ? read.cached : null
+        if (!r.ok && !validated) {
             throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: `GET /api/documents ${r.status}` })
         }
-        const body = (await r.json()) as { documents: DocumentInfo[] }
+        const json = validated?.json ?? await r.text()
+        const body = JSON.parse(json) as { documents: DocumentInfo[] }
+        if (!validated && read.scope !== null) this.catalogue = etag ? { scope: read.scope, etag, json } : null
         return body.documents ?? []
     }
 
