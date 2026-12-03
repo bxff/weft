@@ -44,6 +44,8 @@ test('install, tablet contact, empty list, and arriving notebook are distinct', 
 })
 
 test('a cached empty list cannot hide a failed request; retry restores setup', async ({ page }) => {
+    // Isolate the manual Retry path from automatic refresh on socket reconnect.
+    await page.routeWebSocket('**/ws?*', ws => ws.close())
     const setup = page.getByRole('heading', { name: 'Set up your tablet to sync' })
     await page.goto('/library')
     await expect(setup).toBeVisible()
