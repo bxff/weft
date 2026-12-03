@@ -8,6 +8,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { startCloud, type CloudServer } from '../src/server'
 import { RmDocument } from '@weft/rm-format'
+import { HttpTransport } from '@weft/sync-engine'
 
 let server: CloudServer
 let base: string
@@ -20,6 +21,48 @@ beforeAll(() => {
 afterAll(() => server.stop())
 
 const SESSION = { authorization: 'Bearer dev:creator', 'content-type': 'application/json' }
+
+test('browser catalogues compress and revalidate within the selected account', async () => {
+    let user = 'catalogue-a'
+    const session = () => ({ authorization: 'Bearer dev:' + user })
+    const create = async (name: string) => {
+        const r = await fetch(`${base}/api/documents/new`, {
+            method: 'POST', headers: { ...session(), 'content-type': 'application/json' },
+            body: JSON.stringify({ name, kind: 'notebook' }),
+        })
+        expect(r.ok).toBe(true)
+    }
+    const client = new HttpTransport({ baseUrl: base, getAuthToken: async () => 'dev:' + user, scopeForBearer: bearer => bearer })
+    try {
+        await create('First notebook')
+        const listing = `${base}/api/documents`
+        const first = await fetch(listing, { headers: { ...session(), 'accept-encoding': 'gzip' } })
+        const etag = first.headers.get('etag')!
+        expect(first.headers.get('content-encoding')).toBe('gzip')
+        expect(etag).toMatch(/^W\/"[a-f0-9]{64}"$/)
+        expect((await first.json()).documents[0].name).toBe('First notebook')
+        const unchanged = await fetch(listing, { headers: { ...session(), 'if-none-match': etag } })
+        expect(unchanged.status).toBe(304)
+        expect(await unchanged.text()).toBe('')
+        const original = await client.listDocuments()
+        expect(original.map(doc => doc.name)).toEqual(['First notebook'])
+        original[0]!.name = 'Local draft name'
+        expect((await client.listDocuments()).map(doc => doc.name)).toEqual(['First notebook'])
+
+        user = 'catalogue-b'
+        await create('Other account')
+        const other = await fetch(listing, { headers: { ...session(), 'if-none-match': etag } })
+        expect(other.status).toBe(200)
+        expect((await other.json()).documents[0].name).toBe('Other account')
+        expect((await client.listDocuments()).map(doc => doc.name)).toEqual(['Other account'])
+
+        user = 'catalogue-a'
+        await create('New notebook')
+        expect((await client.listDocuments()).map(doc => doc.name)).toEqual(['First notebook', 'New notebook'])
+    } finally {
+        client.close()
+    }
+})
 
 async function listDocs(): Promise<Record<string, unknown>[]> {
     const r = await fetch(`${base}/api/documents`, { headers: { authorization: 'Bearer dev:creator' } })

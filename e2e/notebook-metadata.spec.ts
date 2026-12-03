@@ -193,7 +193,7 @@ test('an uncached list error offers retry and a transient refresh keeps a good l
         fail = false
         await retry.click()
         await expect(page.getByText('Recovered notebook', { exact: true })).toBeVisible()
-        const connected = page.waitForResponse((response) => response.url().endsWith('/api/documents') && response.ok())
+        const connected = page.waitForResponse((response) => response.url().endsWith('/api/documents') && response.status() === 304)
         socket.resolve()
         await connected
         fail = true
