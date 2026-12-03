@@ -3,7 +3,7 @@ title: Hosted Terms
 description: Terms for using Weft’s hosted editor and notebook sync service.
 ---
 
-Version: 27 November 2026.
+Version: 4 December 2026.
 
 ## What these terms cover
 
@@ -16,6 +16,14 @@ Your content stays yours. You give me permission to store, process, transmit, an
 ## Using the beta
 
 Hosted Weft is for personal notebooks. Do not use it to store clinical records or regulated client files. Do not access another account without permission, use Weft to upload unlawful content, or deliberately disrupt the service.
+
+## Weft+ subscriptions
+
+When Weft+ is available, you can purchase a monthly or annual subscription. Creem (Armitage Labs OÜ) is the merchant of record for the purchase and handles payment, taxes and invoices under the [Creem Buyer Terms](https://www.creem.io/buyer-terms). Weft provides the editor, sync and plan features. The billing period and total price are shown before you confirm payment.
+
+Subscriptions renew automatically at the selected interval until cancelled. Open **Manage subscription** in Weft Settings to cancel through Creem’s customer portal before the next renewal. If you turn off renewal, you keep Weft+ through the paid period and your account then returns to the Free plan. Resolve any pending checkout or active subscription before closing your hosted account.
+
+For a refund request, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com) or use the support details on your receipt. Creem processes refunds under its Buyer Terms and applicable law. A refund or payment reversal can affect when paid access ends. See the [Privacy Notice](/privacy) for how Weft handles billing information.
 
 ## Keeping a copy and leaving
 

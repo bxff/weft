@@ -107,6 +107,15 @@
     }
 </script>
 
+{#snippet paymentTerms()}
+    <p class="plan-detail">
+        Creem is the merchant of record.
+        <a class="wf-link" href="/terms" target="_blank" rel="noopener noreferrer">Hosted Terms</a>,
+        <a class="wf-link" href="/privacy" target="_blank" rel="noopener noreferrer">Privacy Notice</a>,
+        and <a class="wf-link" href="https://www.creem.io/buyer-terms" target="_blank" rel="noopener noreferrer">Creem Buyer Terms</a>.
+    </p>
+{/snippet}
+
 {#if billingState || message}
     <section id="weft-plus-billing" class="plan-settings" aria-label="Weft+ billing" aria-busy={busy}>
         <div class="plan-row">
@@ -151,6 +160,10 @@
             {/if}
         </div>
 
+        {#if billingState?.plan === 'free' && billingState.checkout && billingState.pendingPeriod}
+            {@render paymentTerms()}
+        {/if}
+
         {#if choosing && billingState?.plan === 'free' && billingState.checkout && !billingState.pendingPeriod}
             <form class="plan-chooser" onsubmit={(event) => { event.preventDefault(); void call('checkout', choice) }}>
                 <fieldset disabled={busy}>
@@ -165,6 +178,7 @@
                     </label>
                 </fieldset>
                 <p class="plan-detail">Prices in USD.</p>
+                {@render paymentTerms()}
                 <div class="plan-actions">
                     <button type="submit" class="wf-cta plan-action" disabled={busy}>Continue to checkout</button>
                     <button type="button" class="wf-link plan-action-text" disabled={busy} onclick={() => void hidePlans()}>Cancel</button>
