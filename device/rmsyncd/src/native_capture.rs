@@ -37,7 +37,8 @@ struct Capture {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Branch {
-    page: Page,
+    #[serde(deserialize_with = "Option::deserialize")]
+    page: Option<Page>,
     assets: Vec<Asset>,
 }
 
@@ -86,8 +87,17 @@ fn safe_basename(name: &str) -> bool {
 
 impl Capture {
     fn payloads(&self, manifest_name: &OsStr) -> io::Result<Vec<Payload<'_>>> {
-        if self.version != 1 || !uuid(&self.capture_id) || !uuid(&self.doc) || !uuid(&self.page) {
+        if !matches!(self.version, 1 | 2)
+            || !uuid(&self.capture_id)
+            || !uuid(&self.doc)
+            || !uuid(&self.page)
+        {
             return Err(invalid("invalid capture version or UUID"));
+        }
+        let missing_pages =
+            u8::from(self.local.page.is_none()) + u8::from(self.incoming.page.is_none());
+        if missing_pages != self.version - 1 {
+            return Err(invalid("capture page presence does not match its version"));
         }
         let mut filenames = HashSet::from([MANIFEST_NAME.to_owned()]);
         if let Some(name) = manifest_name.to_str() {
@@ -96,12 +106,14 @@ impl Capture {
 
         let mut payloads = Vec::new();
         for branch in [&self.local, &self.incoming] {
-            payloads.push(Payload {
-                file: &branch.page.file,
-                sha256: &branch.page.sha256,
-                limit: MAX_PAGE_BYTES,
-                allow_empty: false,
-            });
+            if let Some(page) = &branch.page {
+                payloads.push(Payload {
+                    file: &page.file,
+                    sha256: &page.sha256,
+                    limit: MAX_PAGE_BYTES,
+                    allow_empty: false,
+                });
+            }
             let mut asset_names = HashSet::new();
             for asset in &branch.assets {
                 if !safe_basename(&asset.name)
@@ -659,30 +671,76 @@ impl Drop for InboxLock<'_> {
     }
 }
 
-struct FrozenPage {
-    document: CaptureDirectory,
+pub(crate) enum AbsentSide {
+    Local,
+    Incoming,
+}
+
+struct FrozenPage<'a> {
+    root: &'a CaptureDirectory,
+    doc: &'a str,
+    document: Option<CaptureDirectory>,
     page_name: String,
+    absent: bool,
     asset_directory: Option<CaptureDirectory>,
 }
 
-impl FrozenPage {
-    fn open(root: &CaptureDirectory, doc: &str, page: &str) -> io::Result<Self> {
-        let document = CaptureDirectory {
-            path: root.path.join(doc),
-            file: optional_directory(&root.file, OsStr::new(doc))?.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "capture document is absent")
-            })?,
-        };
-        let asset_directory =
-            optional_directory(&document.file, OsStr::new(page))?.map(|file| CaptureDirectory {
-                path: document.path.join(page),
+impl<'a> FrozenPage<'a> {
+    fn open(
+        root: &'a CaptureDirectory,
+        doc: &'a str,
+        page: &str,
+        absent: bool,
+    ) -> io::Result<Self> {
+        let document =
+            optional_directory(&root.file, OsStr::new(doc))?.map(|file| CaptureDirectory {
+                path: root.path.join(doc),
                 file,
             });
-        Ok(Self {
+        if document.is_none() && !absent {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "capture document is absent",
+            ));
+        }
+        let asset_directory = match &document {
+            Some(directory) => optional_directory(&directory.file, OsStr::new(page))?.map(|file| {
+                CaptureDirectory {
+                    path: directory.path.join(page),
+                    file,
+                }
+            }),
+            None => None,
+        };
+        let view = Self {
+            root,
+            doc,
             document,
             page_name: format!("{page}.rm"),
+            absent,
             asset_directory,
-        })
+        };
+        view.check_absent_page()?;
+        Ok(view)
+    }
+
+    fn check_absent_page(&self) -> io::Result<()> {
+        if !self.absent {
+            return Ok(());
+        }
+        self.root.check_path()?;
+        let Some(document) = &self.document else {
+            if optional_directory(&self.root.file, OsStr::new(self.doc))?.is_some() {
+                return Err(invalid("native document appeared while staging"));
+            }
+            return Ok(());
+        };
+        document.check_path()?;
+        match regular_file(&document.file, OsStr::new(&self.page_name), MAX_PAGE_BYTES) {
+            Ok(_) => Err(invalid("page declared absent exists in the capture view")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn asset_names(&self) -> io::Result<Vec<String>> {
@@ -719,42 +777,47 @@ impl FrozenPage {
             })
             .collect();
         Ok(Branch {
-            page: Page {
+            page: (!self.absent).then(|| Page {
                 file: format!("{side}.rm"),
                 sha256: "0".repeat(64),
-            },
+            }),
             assets,
         })
     }
 
-    fn resolve_payloads<'a>(
-        &'a self,
-        branch: &'a Branch,
-    ) -> impl Iterator<Item = (&'a File, &'a str, Payload<'a>)> {
-        std::iter::once((
-            &self.document.file,
-            self.page_name.as_str(),
-            Payload {
-                file: &branch.page.file,
-                sha256: &branch.page.sha256,
-                limit: MAX_PAGE_BYTES,
-                allow_empty: false,
-            },
-        ))
-        .chain(self.asset_directory.iter().flat_map(|assets| {
-            branch.assets.iter().map(|asset| {
+    fn resolve_payloads<'b>(
+        &'b self,
+        branch: &'b Branch,
+    ) -> impl Iterator<Item = (&'b File, &'b str, Payload<'b>)> {
+        self.document
+            .iter()
+            .zip(branch.page.iter())
+            .map(|(document, page)| {
                 (
-                    &assets.file,
-                    asset.name.as_str(),
+                    &document.file,
+                    self.page_name.as_str(),
                     Payload {
-                        file: &asset.file,
-                        sha256: &asset.sha256,
-                        limit: MAX_ASSET_BYTES,
-                        allow_empty: true,
+                        file: &page.file,
+                        sha256: &page.sha256,
+                        limit: MAX_PAGE_BYTES,
+                        allow_empty: false,
                     },
                 )
             })
-        }))
+            .chain(self.asset_directory.iter().flat_map(|assets| {
+                branch.assets.iter().map(|asset| {
+                    (
+                        &assets.file,
+                        asset.name.as_str(),
+                        Payload {
+                            file: &asset.file,
+                            sha256: &asset.sha256,
+                            limit: MAX_ASSET_BYTES,
+                            allow_empty: true,
+                        },
+                    )
+                })
+            }))
     }
 
     fn hash(&self, branch: &mut Branch) -> io::Result<()> {
@@ -766,9 +829,11 @@ impl FrozenPage {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let mut digests = digests.into_iter();
-        branch.page.sha256 = digests
-            .next()
-            .ok_or_else(|| invalid("missing staged page digest"))?;
+        if let Some(page) = &mut branch.page {
+            page.sha256 = digests
+                .next()
+                .ok_or_else(|| invalid("missing staged page digest"))?;
+        }
         for (asset, digest) in branch.assets.iter_mut().zip(digests) {
             asset.sha256 = digest;
         }
@@ -794,8 +859,12 @@ impl FrozenPage {
     }
 
     fn verify_inventory(&self, page: &str, branch: &Branch) -> io::Result<()> {
-        self.document.check_path()?;
-        let current = optional_directory(&self.document.file, OsStr::new(page))?;
+        self.check_absent_page()?;
+        let Some(document) = &self.document else {
+            return Ok(());
+        };
+        document.check_path()?;
+        let current = optional_directory(&document.file, OsStr::new(page))?;
         if self.asset_directory.is_some() != current.is_some() {
             return Err(invalid("native asset directory changed while staging"));
         }
@@ -883,6 +952,7 @@ fn reuse_stage(
     original: &File,
     manifest: &[u8],
     payloads: &[Payload<'_>],
+    check_absence: &impl Fn() -> io::Result<()>,
 ) -> io::Result<StageReceipt> {
     // Hash without locking the whole inbox. A ready job may move to retained,
     // but a cooperating adapter leaves all of its contents unchanged.
@@ -891,6 +961,7 @@ fn reuse_stage(
     let existing =
         find_stage(inbox, id)?.ok_or_else(|| invalid("staged capture was removed during retry"))?;
     check_directory_identity(original, &existing.directory)?;
+    check_absence()?;
     sync_inbox(&inbox.file)?;
     Ok(StageReceipt {
         status: existing.status,
@@ -906,6 +977,7 @@ fn publish_stage(
     id: &str,
     manifest: &[u8],
     payloads: &[Payload<'_>],
+    check_absence: &impl Fn() -> io::Result<()>,
     published: &mut bool,
 ) -> io::Result<StageReceipt> {
     let existing = {
@@ -915,6 +987,7 @@ fn publish_stage(
         } else {
             let ready = format!("ready-{id}");
             check_inbox_entry(&inbox.file, draft_name, draft)?;
+            check_absence()?;
             rename_new(&inbox.file, draft_name, OsStr::new(&ready))?;
             *published = true;
             check_inbox_entry(&inbox.file, OsStr::new(&ready), draft)?;
@@ -926,7 +999,14 @@ fn publish_stage(
             });
         }
     };
-    reuse_stage(inbox, id, &existing.directory, manifest, payloads)
+    reuse_stage(
+        inbox,
+        id,
+        &existing.directory,
+        manifest,
+        payloads,
+        check_absence,
+    )
 }
 
 /// Stage two isolated, already quiescent views without opening the live store
@@ -939,6 +1019,7 @@ pub(crate) fn stage(
     capture_id: &str,
     doc: &str,
     page: &str,
+    absent: Option<AbsentSide>,
 ) -> io::Result<StageReceipt> {
     if !uuid(capture_id) || !uuid(doc) || !uuid(page) {
         return Err(invalid("invalid capture UUID"));
@@ -948,15 +1029,25 @@ pub(crate) fn stage(
     let incoming = CaptureDirectory::open(incoming)?;
     check_roots(&[&inbox, &local, &incoming], native_root)?;
     require_private(&inbox.file, "capture inbox must be private to the receiver")?;
-    let local = FrozenPage::open(&local, doc, page)?;
-    let incoming = FrozenPage::open(&incoming, doc, page)?;
+    let local = FrozenPage::open(&local, doc, page, matches!(absent, Some(AbsentSide::Local)))?;
+    let incoming = FrozenPage::open(
+        &incoming,
+        doc,
+        page,
+        matches!(absent, Some(AbsentSide::Incoming)),
+    )?;
     let mut capture = Capture {
-        version: 1,
+        version: if absent.is_some() { 2 } else { 1 },
         capture_id: capture_id.to_ascii_lowercase(),
         doc: doc.to_owned(),
         page: page.to_owned(),
         local: local.inventory("local")?,
         incoming: incoming.inventory("incoming")?,
+    };
+    let check_absence = || match absent {
+        Some(AbsentSide::Local) => local.check_absent_page(),
+        Some(AbsentSide::Incoming) => incoming.check_absent_page(),
+        None => Ok(()),
     };
     capture.payloads(OsStr::new(READY_MANIFEST))?;
     // Digest strings have fixed lengths. Refuse a large inventory before
@@ -979,6 +1070,7 @@ pub(crate) fn stage(
             &existing.directory,
             &manifest,
             &payloads,
+            &check_absence,
         );
     }
 
@@ -998,6 +1090,7 @@ pub(crate) fn stage(
             &capture.capture_id,
             &manifest,
             &payloads,
+            &check_absence,
             &mut published,
         )
     })();

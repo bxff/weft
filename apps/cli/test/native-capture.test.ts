@@ -78,6 +78,22 @@ test('verifies exact separate assets with the same native image name', () => scr
     })
 }))
 
+test('requires both v1 pages and exactly one explicit null page in v2', () => scratch(async root => {
+    const { archive, manifest, manifestPath } = buildArchive(root)
+    const local = { ...manifest.local, page: null }
+    const incoming = { ...manifest.incoming, page: null }
+    for (const shape of [
+        { ...manifest, local },
+        { ...manifest, version: 2 },
+        { ...manifest, version: 2, local, incoming },
+    ]) {
+        writeFileSync(manifestPath, JSON.stringify(shape))
+        expect(() => verifyNativeCapture(archive)).toThrow('page presence does not match')
+    }
+    writeFileSync(manifestPath, JSON.stringify({ ...manifest, version: 2, local: { assets: local.assets } }))
+    expect(() => verifyNativeCapture(archive)).toThrow('Invalid local fields')
+}))
+
 test('rejects an omitted live image and never borrows the other branch asset', () => scratch(async root => {
     const { archive, manifest, save } = buildArchive(root)
     manifest.incoming.assets = []
@@ -231,8 +247,8 @@ test('refuses a self-consistent archive that differs from the expected receipt',
     expect(() => verifyNativeCapture(archive, expected)).toThrow('does not match the staged capture receipt')
 }))
 
-test.skipIf(!binary)('verifies good archives and detects missing image bytes after real staging and retention', async () => {
-    for (const complete of [true, false]) {
+test.skipIf(!binary)('verifies staged archives, including an absent page or missing image bytes', async () => {
+    for (const mode of ['complete', 'missing image', 'absent page']) {
         await scratch(async root => {
             const live = join(root, 'live')
             const inbox = join(root, 'inbox')
@@ -249,10 +265,16 @@ test.skipIf(!binary)('verifies good archives and detects missing image bytes aft
                 }
             }
             writeView(local, 10, localPng)
-            writeView(incoming, 11, complete ? incomingPng : undefined)
+            if (mode === 'absent page') {
+                mkdirSync(join(incoming, doc, page), { recursive: true })
+                writeFileSync(join(incoming, doc, page, filename), incomingPng)
+            } else {
+                writeView(incoming, 11, mode === 'complete' ? incomingPng : undefined)
+            }
+            const absent = mode === 'absent page' ? ['--capture-absent-side', 'incoming'] : []
             const staged = Bun.spawnSync([binary!, '--stage-native-capture', inbox,
                 '--capture-local', local, '--capture-incoming', incoming, '--capture-id', captureId,
-                '--capture-doc', doc, '--capture-page', page, '--xochitl-dir', live])
+                '--capture-doc', doc, '--capture-page', page, '--xochitl-dir', live, ...absent])
             expect(staged.exitCode, staged.stderr.toString()).toBe(0)
             const receipt = JSON.parse(staged.stdout.toString())
             expect(receipt.manifestSha256).toMatch(/^[0-9a-f]{64}$/)
@@ -265,14 +287,23 @@ test.skipIf(!binary)('verifies good archives and detects missing image bytes aft
                 expect(existsSync(retained)).toBe(true)
                 expect(existsSync(join(inbox, 'ready-' + captureId))).toBe(false)
                 const archive = join(spool, 'capture-' + captureId)
-                if (complete) {
-                    const checked = verifyNativeCapture(archive, receipt.manifestSha256)
-                    expect(checked.local.images).toEqual([{ name: filename, sha256: sha256(localPng) }])
-                    expect(checked.incoming.images).toEqual([{ name: filename, sha256: sha256(incomingPng) }])
-                } else {
-                    const manifest = JSON.parse(readFileSync(join(archive, 'capture.json'), 'utf8'))
+                const manifest = JSON.parse(readFileSync(join(archive, 'capture.json'), 'utf8'))
+                if (mode === 'missing image') {
                     expect(manifest.incoming.assets).toEqual([])
                     expect(() => verifyNativeCapture(archive, receipt.manifestSha256)).toThrow('incoming image is missing')
+                } else {
+                    const checked = verifyNativeCapture(archive, receipt.manifestSha256)
+                    expect(checked.local.images).toEqual([{ name: filename, sha256: sha256(localPng) }])
+                    if (mode === 'absent page') {
+                        expect(checked.incoming).toEqual({ pageSha256: null, images: [] })
+                        expect(manifest.version).toBe(2)
+                        const asset = join(archive, manifest.incoming.assets[0].file)
+                        expect(readFileSync(asset)).toEqual(incomingPng)
+                        writeFileSync(asset, localPng)
+                        expect(() => verifyNativeCapture(archive, receipt.manifestSha256)).toThrow('Archive hash mismatch')
+                    } else {
+                        expect(checked.incoming.images).toEqual([{ name: filename, sha256: sha256(incomingPng) }])
+                    }
                 }
             } finally {
                 watcher.kill()
