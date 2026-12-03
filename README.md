@@ -29,9 +29,10 @@ To release a version, bump the codec version, merge to main, and run **Publish
 the page codec**. The workflow publishes the tested npm tarball to GitHub
 Releases and prints the installation command in the release notes.
 
-For registry distribution, first publish the built package from an npm
-account with access to the scope. Run `npm run build:package --workspace
-@weft/rm-format` followed by `npm publish ./packages/rm-format/dist/npm
---access public`. In the package’s npm settings, add `bxff/weft` and
-`release-codec.yml` as a trusted publisher with **Allow npm publish**.
-Select **Also publish to npm** on subsequent runs.
+For the first npm release, download the tested tarball from GitHub Releases.
+From an npm account with publish access to the scope, run
+`npm publish ./weft-rm-format-<version>.tgz --access public` with its filename.
+In the package’s npm settings, add `bxff/weft` and `release-codec.yml` as a
+[trusted publisher](https://docs.npmjs.com/trusted-publishers/) with **Allow npm publish**.
+Release the next unpublished version within two days to activate that trust.
+Select **Also publish to npm** for that release and subsequent registry releases.
