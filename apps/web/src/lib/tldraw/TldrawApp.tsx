@@ -448,6 +448,7 @@ function PageChrome({
             let retrying = false
             let retryWhole: (() => boolean) | undefined
             let closePartial: (() => void) | undefined
+            let cancelReadAhead: (() => void) | undefined
             try {
                 // Resolve the source FIRST (revalidating cache access, sourceFile.ts):
                 // small files come back as whole bytes (cached, offline-capable);
@@ -489,7 +490,10 @@ function PageChrome({
                     setPdfImage(null)
                     return
                 }
-                if (source.kind === 'partial') retryWhole = active
+                if (source.kind === 'partial') {
+                    retryWhole = active
+                    cancelReadAhead = source.cancelReadAhead
+                }
 
                 // rendered-page cache keyed by the source ETAG (revision), so a
                 // re-import never shows the old page image. Falls back to a
@@ -589,6 +593,7 @@ function PageChrome({
                     // A failed or revised range must never share its old bytes
                     // or cache key with the whole-file retry.
                     closePartial?.()
+                    cancelReadAhead?.()
                     retrying = true
                     await load(false)
                     return
@@ -596,6 +601,7 @@ function PageChrome({
                 if (!cancelled) console.warn('pdf underlay failed:', e)
             } finally {
                 closePartial?.()
+                cancelReadAhead?.()
                 if (!retrying && waitingFor?.() && !cancelled) scheduleRetry()
             }
         }
