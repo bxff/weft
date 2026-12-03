@@ -157,7 +157,7 @@ test('a cold editor protects its checkpoint while the SDK is downloading', async
             .toBe(2)
         expect(await checkpointPresence(page, active)).toEqual([[true, true], [false, false]])
         expect(await editor.evaluate(() => '__weftEditor' in window)).toBe(false)
-        await editor.getByRole('link', { name: /Files/ }).click()
+        await editor.getByRole('link', { name: 'Back to Library', exact: true }).click()
         await editor.waitForURL('**/library')
         await expect.poll(() => page.evaluate(async name =>
             (await navigator.locks.query()).held?.some(lock => lock.name === name + '/use'), name)).toBe(false)
