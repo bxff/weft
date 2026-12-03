@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { RmDocument } from '../packages/rm-format/src/index'
 import { onePagePdf } from './pdf-fixture'
 
 test.use({ serviceWorkers: 'block' })
@@ -26,10 +27,25 @@ async function seedSource(page: Page, request: APIRequestContext, relay: string,
         localStorage.setItem('weft-clerk-pk', '')
         localStorage.setItem('weft-dev-user', user)
     }, { relay, user })
-    return { source, path: `/app/${doc}/${sheet}`, upload }
+    const liveInkCount = async () => {
+        const response = await request.get(`/api/documents/${doc}/pages/${sheet}/rm`, { headers })
+        if (response.status() === 404) return null
+        expect(response.ok()).toBe(true)
+        const native = RmDocument.parse(new Uint8Array(await response.body()))
+        let count = 0
+        for (const [, item] of native.tree().walk()) if (item.kind === 'line') count++
+        return count
+    }
+    const savedLabel = async (text: string) => {
+        const response = await request.get(`/api/documents/${doc}/pages/${sheet}/overlay`, { headers })
+        expect(response.ok()).toBe(true)
+        const overlay = await response.json() as { shapes: { kind: string; props: unknown }[] }
+        return overlay.shapes.some(shape => shape.kind === 'text' && JSON.stringify(shape.props).includes(text))
+    }
+    return { source, path: `/app/${doc}/${sheet}`, upload, liveInkCount, savedLabel }
 }
 
-test('a cold PDF renders from a few ranges while the whole offline copy is pending', async ({ page, request, baseURL }) => {
+test('a cold PDF renders and accepts annotations while the whole offline copy is pending', async ({ page, request, baseURL }) => {
     const bytes = onePagePdf(640, 320, 0, 1_350_000)
     const fixture = await seedSource(page, request, baseURL!, bytes)
     const releaseFull = Promise.withResolvers<void>()
@@ -58,6 +74,32 @@ test('a cold PDF renders from a few ranges while the whole offline copy is pendi
         }, 0)
         expect(receivedBytes).toBeLessThan(bytes.byteLength / 2)
         await expect.poll(() => fullReads).toBe(1)
+
+        // The full-file response is still blocked. A range-rendered page must
+        // accept the same edits as a page with a finished offline copy.
+        const sync = page.getByTestId('sync-status')
+        await expect(sync).toHaveText('synced')
+        const sheet = await page.getByTestId('editor-page-border').boundingBox()
+        expect(sheet).not.toBeNull()
+        const x = sheet!.x + sheet!.width / 2
+        const y = sheet!.y + sheet!.height / 2
+        await page.keyboard.press('d')
+        await page.mouse.move(x - 30, y - 20)
+        await page.mouse.down()
+        await page.mouse.move(x + 30, y + 20, { steps: 8 })
+        await page.mouse.up()
+        await expect.poll(fixture.liveInkCount).toBe(1)
+        await page.keyboard.press('ControlOrMeta+z')
+        await expect.poll(fixture.liveInkCount).toBe(0)
+        await expect(sync).toHaveText('synced')
+        await expect(image).toBeVisible()
+
+        await page.keyboard.press('t')
+        await page.mouse.click(x - 60, y + 20)
+        await page.keyboard.type('Editable annotation')
+        await page.keyboard.press('Escape')
+        await expect.poll(() => fixture.savedLabel('Editable annotation')).toBe(true)
+
         releaseFull.resolve()
 
         const digest = createHash('sha256').update(bytes).digest('hex')
@@ -72,6 +114,7 @@ test('a cold PDF renders from a few ranges while the whole offline copy is pendi
         offline = true
         await page.reload()
         await expect(image).toBeVisible()
+        await expect(page.locator('.tl-shape[data-shape-type="text"]')).toHaveText('Editable annotation')
     } finally {
         releaseFull.resolve()
     }
