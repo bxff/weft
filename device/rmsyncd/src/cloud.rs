@@ -416,7 +416,10 @@ fn load_page_install_intents(state_path: &Path, store: &Store, cloud: &mut Cloud
     }
 }
 
-pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
+pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
+    if state.dbus.is_some() {
+        state.store = state.store.with_document_reload_queue(state_path.with_file_name("document-reloads-v1"));
+    }
     tokio::spawn(async move {
         // Timeouts are load-bearing: suspend pauses CLOCK_MONOTONIC, so pooled
         // pre-suspend connections look fresh on wake; an untimed request into
@@ -459,6 +462,7 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
         if retry_asset_reloads(&state, &mut cloud).await {
             save(&state_path, &mut cloud);
         }
+        retry_document_reloads(&state).await;
         if std::env::var("WEFT_TABLET_RECOVERY").as_deref() == Ok("1") {
             let root = state_path.with_file_name("recovery-v1");
             match recovery::Budget::open(&root) {
@@ -568,6 +572,7 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
                 }
                 _ = tick.tick() => {
                     ticks += 1;
+                    retry_document_reloads(&state).await;
                     if cloud.asset_install_intents_unavailable {
                         load_asset_install_intents(&state_path, &state.store, &mut cloud);
                         if !cloud.asset_install_intents_unavailable {
@@ -703,12 +708,30 @@ async fn pull_last_opened(state: &AppState, client: &reqwest::Client, config: &C
         let at = v.get("at").and_then(|a| a.as_u64()).unwrap_or(0);
         if state.store.apply_last_opened(doc, page, at) {
             eprintln!("cloud: folded web open into {doc} (lastOpened {at})");
-            // Writing .metadata is inert until xochitl re-reads it, which it
-            // only does on a documentFinished dbus signal carrying that doc's
-            // .metadata path. The reload makes the web open surface in the home
-            // screen's Last-opened sort.
-            if let Some(conn) = &state.dbus {
-                crate::dbus::trigger_reload(conn, doc, &[format!("{doc}.metadata")]).await;
+        }
+    }
+    retry_document_reloads(state).await;
+}
+
+async fn retry_document_reloads(state: &AppState) {
+    let Some(bus) = &state.dbus else { return };
+    let pending = match state.store.pending_document_reloads() {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("cloud: could not check pending editor reloads: {error}");
+            return;
+        }
+    };
+    for (doc, content) in pending {
+        // xochitl re-reads only the paths named in the completion signal.
+        // Template changes also need the .content path.
+        let mut paths = vec![format!("{doc}.metadata")];
+        if content {
+            paths.push(format!("{doc}.content"));
+        }
+        if crate::dbus::trigger_reload(bus, &doc, &paths).await {
+            if let Err(error) = state.store.acknowledge_document_reload(&doc) {
+                eprintln!("cloud: could not clear editor reload for {doc}: {error}");
             }
         }
     }
@@ -3715,13 +3738,6 @@ async fn pull_documents(
         if id.is_empty() || name.is_empty() || lm == 0 {
             continue;
         }
-        // A metadata change (rename/move OR a page-template edit below) only
-        // reflects on the tablet once xochitl re-reads the doc's .metadata,
-        // which it does on a documentFinished signal carrying that path
-        // (DEVICE-VERIFIED via the lastOpened work — a bare file write is
-        // inert until the reload). Coalesce both applies into ONE reload per
-        // doc at the end.
-        let mut meta_changed = false;
         // MULTI-TABLET: a sibling device deleted this doc; the cloud carries
         // it as a tombstone (deleted:true). Move OUR copy to xochitl's trash
         // (recoverable, exactly the device's own delete flow) under LWW, and
@@ -3729,9 +3745,6 @@ async fn pull_documents(
         if d.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
             if state.store.apply_doc_trash(id, lm) {
                 eprintln!("cloud: trashed {id} ({name}) - deleted on a sibling device");
-                if let Some(conn) = &state.dbus {
-                    crate::dbus::trigger_reload(conn, id, &[format!("{id}.metadata")]).await;
-                }
             }
             continue;
         }
@@ -3763,17 +3776,14 @@ async fn pull_documents(
             if created {
                 created_any = true;
                 eprintln!("cloud: created {kind} {id} ({name})");
-                meta_changed = true;
             }
         }
         if state.store.apply_doc_meta(id, name, parent, lm) {
             eprintln!("cloud: applied doc meta {id} ({name})");
-            meta_changed = true;
         }
         // Page templates (#60/C): the web picker PATCHes them into the cloud
         // doc list; apply device-ward under the same per-doc LWW. Empty =
         // untouched (the daemon's own pushes omit template for Blank pages).
-        let mut content_changed = false;
         if let Some(pages) = d.get("pages").and_then(|v| v.as_array()) {
             for p in pages {
                 let pid = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
@@ -3795,26 +3805,12 @@ async fn pull_documents(
                 }
                 if matches!(state.store.apply_page_template(id, pid, tpl, lm), Ok(true)) {
                     eprintln!("cloud: applied page template {id}/{pid} -> {tpl}");
-                    content_changed = true;
                 }
             }
         }
-        let (stamped_meta, stamped_content) =
-            apply_stamped_metadata(&state.store, cloud, d, id, name, parent);
-        meta_changed |= stamped_meta;
-        content_changed |= stamped_content;
-        if meta_changed || content_changed {
-            if let Some(conn) = &state.dbus {
-                // templates live in .content: naming only .metadata left a
-                // web-side template pick inert until the doc was reopened
-                let mut files = vec![format!("{id}.metadata")];
-                if content_changed {
-                    files.push(format!("{id}.content"));
-                }
-                crate::dbus::trigger_reload(conn, id, &files).await;
-            }
-        }
+        apply_stamped_metadata(&state.store, cloud, d, id, name, parent);
     }
+    retry_document_reloads(state).await;
     created_any
 }
 
