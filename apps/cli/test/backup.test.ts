@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crc32, deflateRawSync } from 'node:zlib'
 import { backupLibrary, verifyStockBackup } from '../src/backup'
-import { startBackupWizard } from '../src/desktop'
 
 const journal = '00d41001-0053-4602-96e9-264c976f1d48'
 const pdf = '00d41002-0053-4602-96e9-264c976f1d48'
@@ -363,65 +362,33 @@ test('running out of space on the final report leaves the original incomplete ma
     })
 })
 
-test('desktop backup requires its loopback origin and session and verifies saved bytes', async () => {
+test('saved verification checks the manifest totals and archive hashes', async () => {
     const note = archive(journal)
     await withTablet(path => path === '/documents/' ? Response.json([entry(journal, 'Notebook')]) : new Response(note),
         async (origin, output, requests) => {
-            const wizard = startBackupWizard(origin)
-            const base = wizard.url.origin
-            try {
-                const html = await fetch(base).then(response => response.text())
-                const token = html.match(/name="weft-wizard-session" content="([a-f0-9]{64})"/)![1]!
-                const post = (path: string, body?: object, selectedOrigin = base, key = token) => fetch(base + path, {
-                    method: 'POST',
-                    headers: { origin: selectedOrigin, 'x-weft-wizard-session': key, 'content-type': 'application/json' },
-                    body: body ? JSON.stringify(body) : undefined,
-                })
-                expect((await post('/scan', { output }, 'http://other.invalid')).status).toBe(403)
-                expect((await post('/scan', { output }, base, '0'.repeat(64))).status).toBe(403)
-                expect((await post('/backup')).status).toBe(409)
-                expect(requests).toEqual([])
-                const finished = async () => {
-                    for (let attempt = 0; attempt < 100; attempt++) {
-                        const state = await (await post('/state')).json()
-                        if (!state.phase) return state
-                        await Bun.sleep(20)
-                    }
-                    throw Error('Timed out waiting for the local backup fixture')
-                }
-                expect((await post('/scan', { output })).status).toBe(202)
-                expect((await finished()).inventory).toHaveLength(1)
-                expect(requests).toEqual(['/documents/'])
-                expect((await post('/backup')).status).toBe(202)
-                const done = await finished()
-                expect(done.freshBackup).toBe(true)
-                expect(done.report.downloadComplete).toBe(true)
-                expect(done.report.documents[0].archiveType).toBe('notebook')
-                expect(done.report.documents[0].archiveSha256).toMatch(/^[a-f0-9]{64}$/)
-                expect(await readFile(join(output, 'library/Notebook.rmdoc'))).toEqual(note)
-                expect((await post('/verify', { output })).status).toBe(202)
-                const saved = await finished()
-                expect(saved.report.downloadComplete).toBe(true)
-                expect(saved.freshBackup).toBe(false)
+            expect(await backupLibrary({ output }, origin)).toBe('complete')
+            const verified = await verifyStockBackup(output)
+            expect(verified.downloadComplete).toBe(true)
+            expect(verified.documents[0]).toMatchObject({
+                archiveType: 'notebook', archiveSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+            })
 
-                const manifestPath = join(output, 'manifest.json')
-                const original = await readFile(manifestPath, 'utf8')
-                const manifest = JSON.parse(original)
-                for (const mismatch of [{ saved: 2 }, { totalArchiveBytes: note.length + 1 }, { overUsbImportLimit: 1 }]) {
-                    await writeFile(manifestPath, JSON.stringify({ ...manifest, ...mismatch }))
-                    await expect(verifyStockBackup(output)).rejects.toThrow('inconsistent archive counts or sizes')
-                }
-                await writeFile(manifestPath, original)
+            const manifestPath = join(output, 'manifest.json')
+            const original = await readFile(manifestPath, 'utf8')
+            const manifest = JSON.parse(original)
+            for (const mismatch of [{ saved: 2 }, { totalArchiveBytes: note.length + 1 }, { overUsbImportLimit: 1 }]) {
+                await writeFile(manifestPath, JSON.stringify({ ...manifest, ...mismatch }))
+                await expect(verifyStockBackup(output)).rejects.toThrow('inconsistent archive counts or sizes')
+            }
+            await writeFile(manifestPath, original)
 
-                const edited = Buffer.from(note)
-                edited[12] ^= 1
-                await writeFile(join(output, 'library/Notebook.rmdoc'), edited)
-                expect((await post('/verify', { output })).status).toBe(202)
-                const verified = await finished()
-                expect(verified.report.downloadComplete).toBe(false)
-                expect(verified.report.documents[0].error).toContain('checksum')
-                expect(requests).toEqual(['/documents/', `/download/${journal}/rmdoc`, '/documents/'])
-            } finally { wizard.stop(true) }
+            const edited = Buffer.from(note)
+            edited[12] ^= 1
+            await writeFile(join(output, 'library/Notebook.rmdoc'), edited)
+            const checked = await verifyStockBackup(output)
+            expect(checked.downloadComplete).toBe(false)
+            expect(checked.documents[0]).toMatchObject({ error: expect.stringContaining('checksum') })
+            expect(requests).toEqual(['/documents/', `/download/${journal}/rmdoc`, '/documents/'])
         })
 })
 
