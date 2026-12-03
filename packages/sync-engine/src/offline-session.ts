@@ -1700,9 +1700,13 @@ export class OfflineSession {
                     return
                 }
                 // Catch up before publishing a snapshot for an incomplete op.
-                const skippedTail = await this.pullOps(gen)
+                const tail = await this.pullOps(gen)
                 await this.pendingWrites
-                if (skippedTail && this.pendingOps.length && gen === this.generation && !this.disposed) {
+                // The first view may use a coherent tail fetched while the
+                // checkpoint streamed. Close that observation window before
+                // publishing local work or reporting the page as synced.
+                if ((tail === 'early' || (tail === 'live' && this.pendingOps.length)) &&
+                    gen === this.generation && !this.disposed) {
                     await this.pullOps(gen)
                     await this.pendingWrites
                 }
@@ -2358,7 +2362,7 @@ export class OfflineSession {
             complete?: (snapshotOpSeq: number) => void
         },
         persistCheckpoint = true,
-    ): Promise<boolean> {
+    ): Promise<false | 'live' | 'early'> {
         const active = () => gen === this.generation && !this.disposed && receiptFold?.active?.() !== false
         const connection = this.transport.pageEventsConnection
         const imageScope = this.imagePrefix()
@@ -2502,11 +2506,13 @@ export class OfflineSession {
             connection !== undefined && connection === this.transport.pageEventsConnection &&
             this.pendingOps.length === 0
         let records: OpRecord[]
+        let earlyTail = false
         try {
             const tailAuthorityExpected = expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined)
             if (skipTail) records = []
             else if (snap && coldTail?.seq === snap.seq && coldTail.opSeq === snap.opSeq && tailAuthorityExpected === undefined) {
                 records = await coldTail.take()
+                earlyTail = true
             } else {
                 records = await this.transport.opsSince!(this.docId, this.pageId,
                     snap?.opSeq ?? (replayedFromStart ? 0 : this.opCursor), snap?.seq ?? (replayedFromStart ? 0 : this.lastSnapshotSeq),
@@ -2837,7 +2843,7 @@ export class OfflineSession {
                 ? this.opts.onPatchBatch([patch])
                 : this.opts.onPatch(patch))
         }
-        return skipTail
+        return earlyTail ? 'early' : skipTail ? 'live' : false
     }
 
     /** Apply a decoded op batch: ink via the proven differ/reconcile path

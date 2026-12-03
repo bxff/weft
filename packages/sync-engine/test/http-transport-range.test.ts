@@ -17,6 +17,7 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
         const tailRequested = Promise.withResolvers<void>()
         const verifiedLegacy = Promise.withResolvers<void>()
         const available = Promise.withResolvers<void>()
+        const synced = Promise.withResolvers<void>()
         const reads: string[] = []
         const operation = (seq: number, id: string) => ({ seq, author: null, ts: 0, op: Buffer.from(encodeOp({
             op: 'upsert-object', id, objType: 'text', props: {}, transform: { x: 0, y: 0, rotation: 0 },
@@ -57,6 +58,9 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
                 if (scenario === 'replacement') return Response.json({
                     head: 9, snapshotSeq: 3, ops: [operation(9, 'replacement-tail')],
                 })
+                if (since === '5') return Response.json({
+                    head: 6, snapshotSeq: 2, ops: [operation(6, 'late-tail')],
+                })
                 return Response.json({ head: 5, ops: [operation(5, 'first-tail')],
                     ...(scenario === 'stamped' && { snapshotSeq: 2 }) })
             },
@@ -65,6 +69,7 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
         try {
             const session = await OfflineSession.open(new MemoryStorage(), transport, 'doc', 'page', {
                 clientId: 'client', authorUuid, onPatch() {}, onPageAvailable: available.resolve,
+                onStatus: status => { if (status.state === 'synced') synced.resolve() },
             })
             try {
                 // The server blocks the checkpoint's body while the real HTTP
@@ -79,8 +84,15 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
                 expect(session.currentOverlay.shapes.map(shape => shape.shapeId)).toEqual(
                     [scenario === 'replacement' ? 'replacement-tail' : 'first-tail'],
                 )
-                expect(reads).toEqual(scenario === 'replacement' ? ['snapshot 1', 'ops 4', 'snapshot 2', 'ops 8']
-                    : scenario === 'legacy' ? ['snapshot 1', 'ops 4', 'confirm 2'] : ['snapshot 1', 'ops 4'])
+                await synced.promise
+                if (scenario === 'replacement') {
+                    expect(reads).toEqual(['snapshot 1', 'ops 4', 'snapshot 2', 'ops 8'])
+                } else {
+                    expect(session.currentOverlay.shapes.map(shape => shape.shapeId)).toEqual(['first-tail', 'late-tail'])
+                    expect(reads).toEqual(scenario === 'legacy'
+                        ? ['snapshot 1', 'ops 4', 'confirm 2', 'confirm 2', 'ops 5']
+                        : ['snapshot 1', 'ops 4', 'confirm 2', 'ops 5'])
+                }
             } finally {
                 session.dispose()
             }
