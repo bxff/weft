@@ -586,10 +586,10 @@
         if (files.length) void importFiles(files)
     }}
 >
-    {#if fileDragDepth > 0}
+    {#if fileDragDepth > 0 && !revision && !importBusy}
         <div class="pointer-events-none fixed inset-x-0 bottom-4 z-[400] flex justify-center">
             <div class="border px-8 py-6 text-[15px]" style="background: var(--gray-1); border-color: var(--blue); border-radius: var(--radius); color: var(--gray-f)">
-                {fileTarget ? 'Drop to compare PDF revisions' : 'Drop to import · Drop a revised PDF on its original to carry notes forward'}
+                {fileTarget ? 'Drop to revise this PDF' : 'Drop to import'}
             </div>
         </div>
     {/if}
@@ -619,7 +619,7 @@
 
     {#snippet importPicker()}
         <label class="wf-nav cursor-pointer focus-within:underline">
-            Import files<input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy}
+            Import files<input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision}
                 onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
         </label>
     {/snippet}
@@ -748,6 +748,13 @@
                 </div>
             </div>
 
+            {#if revision}
+                {#key revision}
+                    <PdfRevision scope={viewScope} original={revision.original} file={revision.file} close={() => revision = null}
+                        saved={() => { revision = null; void loadDocuments(transport(), true) }} />
+                {/key}
+            {/if}
+
             <!-- folders: compact index tabs, not cards -->
             {#if folders.length}
                 <div class="flex flex-wrap gap-2.5 border-b py-5" style="border-color: var(--gray-2)">
@@ -801,7 +808,7 @@
                         <div class="group" class:outline={fileTarget === doc.id}
                             ondragover={e => {
                                 if (!isFileDrag(e)) return
-                                fileTarget = doc.type === 'pdf' ? doc.id : null
+                                fileTarget = !revision && !importBusy && doc.type === 'pdf' ? doc.id : null
                                 e.preventDefault()
                             }}
                             ondragleave={e => {
@@ -859,9 +866,9 @@
                         </a>
                         <div class="flex flex-wrap items-baseline justify-between gap-x-2">
                             <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
-                            {#if doc.type === 'pdf'}
+                            {#if doc.type === 'pdf' && !revision && !importBusy}
                                 <label class="cursor-pointer text-[10.5px] text-gray-7 hover:underline focus-within:underline">
-                                    New revision…<input class="sr-only" type="file" accept=".pdf" aria-label={'Choose revised PDF for ' + doc.name}
+                                    Revise…<input class="sr-only" type="file" accept=".pdf" aria-label={'Choose revised PDF for ' + doc.name}
                                         onchange={e => { const input = e.currentTarget; if (input.files?.length) startRevision(doc, Array.from(input.files)); input.value = '' }} />
                                 </label>
                             {/if}
@@ -891,12 +898,6 @@
         {/if}
     </main>
 
-    {#if viewScope && revision}
-        {#key revision}
-            <PdfRevision scope={viewScope} original={revision.original} file={revision.file} close={() => revision = null}
-                saved={() => { revision = null; void loadDocuments(transport(), true) }} />
-        {/key}
-    {/if}
     {#if viewScope && duplicateTarget}
         {#key duplicateTarget}
             <DuplicateRecovery scope={viewScope} target={duplicateTarget} documents={docs} close={() => (duplicateTarget = null)} />

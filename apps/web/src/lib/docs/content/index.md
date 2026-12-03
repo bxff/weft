@@ -30,10 +30,10 @@ notebook. A page that references separate image files needs those files and
 cannot be imported on its own.
 
 Once your annotated PDF has synced, drop the next draft onto its library card
-or choose **New revision…**. Weft pairs pages that match exactly once in both
+or choose **Revise…**. Weft pairs pages that match exactly once in both
 PDFs, even when their order changes. Changed pages, duplicate pages, and
 inserted notebook pages are left out until you choose a destination. Compare
-the two drafts side by side and use **Open original with handwriting** to see
+the two drafts side by side and use **View ink** to see
 the notes in context.
 
 Choose **Save new draft** to create a separate document. Copied strokes keep
