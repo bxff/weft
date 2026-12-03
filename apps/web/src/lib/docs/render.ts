@@ -1,5 +1,5 @@
 /** Docs renderer (build-time). Markdown -> HTML with Shiki syntax highlighting
- *  in the weft terminal palette, plus a heading TOC. */
+ *  in the Weft paper palette, plus a heading TOC. */
 import { Marked } from 'marked'
 import matter from 'gray-matter'
 import { createHighlighter, type Highlighter } from 'shiki'
@@ -60,7 +60,7 @@ let hlPromise: Promise<Highlighter> | null = null
 function highlighter() {
     hlPromise ??= createHighlighter({
         themes: [weftPaper],
-        langs: ['typescript', 'javascript', 'json', 'bash', 'http'],
+        langs: ['typescript', 'javascript', 'json', 'bash', 'http', 'python'],
     })
     return hlPromise
 }

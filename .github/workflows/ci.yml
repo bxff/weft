@@ -31,6 +31,8 @@ jobs:
       - name: Smoke test the packed npm installer
         run: npm run test:package --workspace @bxff/weft
       - run: bun install --frozen-lockfile
+      - name: Install and use the packed page codec
+        run: npm run test:package --workspace @weft/rm-format
       - name: Reject deployment-local font data in Git
         run: |
           test "$(cat apps/web/src/lib/tldraw/native-font-profile.generated.json)" = null

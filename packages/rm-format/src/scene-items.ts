@@ -2,8 +2,8 @@
  * Scene item model: lines (strokes), groups (layers), text, glyph highlights.
  */
 
-import type { CrdtId, LwwValue } from './crdt-id'
-import type { CrdtSequence, CrdtSequenceItem } from './crdt-sequence'
+import type { CrdtId, LwwValue } from './crdt-id.js'
+import type { CrdtSequence, CrdtSequenceItem } from './crdt-sequence.js'
 
 export enum PenColor {
     BLACK = 0,

@@ -17,15 +17,15 @@ export {
     lww,
     ANCHOR_TEXT_START,
     ANCHOR_TEXT_END,
-} from './crdt-id'
+} from './crdt-id.js'
 
-export { DataStream, TagType, HEADER_V6, UnexpectedTagError, EofError } from './bytes'
+export { DataStream, TagType, HEADER_V6, UnexpectedTagError, EofError } from './bytes.js'
 
 export {
     type CrdtSequenceItem,
     CrdtSequence,
     toposortItems,
-} from './crdt-sequence'
+} from './crdt-sequence.js'
 
 export {
     Pen,
@@ -45,9 +45,9 @@ export {
     isText,
     isGlyphRange,
     isImage,
-} from './scene-items'
+} from './scene-items.js'
 
-export { TaggedBlockReader, TaggedBlockWriter, BlockOverflowError } from './tagged-block'
+export { TaggedBlockReader, TaggedBlockWriter, BlockOverflowError } from './tagged-block.js'
 
 export {
     BlockType,
@@ -75,9 +75,9 @@ export {
     toSequenceItem,
     bytesToUuidLE,
     uuidToBytesLE,
-} from './blocks'
+} from './blocks.js'
 
-export { SceneTree, buildTree, ROOT_ID } from './scene-tree'
+export { SceneTree, buildTree, ROOT_ID } from './scene-tree.js'
 export {
     linearizeRootText,
     rootTextCharPositions,
@@ -89,8 +89,8 @@ export {
     type CharPosition,
     type TextParagraph,
     type TextSpan,
-} from './text-doc'
-export { RmDocument } from './document'
+} from './text-doc.js'
+export { RmDocument } from './document.js'
 export {
     assertNoOpaqueRootText,
     createRootText,
@@ -112,4 +112,4 @@ export {
     type CodePointDiff,
     type RootTextLineage,
     type RootTextMergeLineage,
-} from './text-edit'
+} from './text-edit.js'
