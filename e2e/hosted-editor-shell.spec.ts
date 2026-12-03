@@ -75,7 +75,10 @@ test('opening a notebook through the static SPA fallback does not throw', async 
     expect(fallback.ok()).toBe(true)
     // Cloudflare serves index.html for a direct notebook URL, unlike the relay.
     await page.route(new URL(path, baseURL).href, (route) => route.fulfill({ response: fallback }))
+    await page.goto('/')
+    expect(await page.locator('link[data-weft-editor-preload]').count()).toBe(0)
     await page.goto(path)
+    await expect(page.locator('link[data-weft-editor-preload]').first()).toBeAttached()
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     expect(errors).toEqual([])
 })
@@ -85,7 +88,9 @@ test('library navigation keeps the workspace light while the notebook opens', as
     // JavaScript runs. The homepage still has its own layout.
     const shell = await request.get('/app/shell/shell.html')
     expect(shell.ok()).toBe(true)
-    expect(await shell.text()).toContain('Opening this page')
+    const html = await shell.text()
+    expect(html).toContain('Opening this page')
+    expect(html).toContain('<link data-weft-editor-preload rel="modulepreload"')
 
     await page.addInitScript((origin) => {
         localStorage.setItem('weft-server-url', origin)
