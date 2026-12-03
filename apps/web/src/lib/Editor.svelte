@@ -32,12 +32,29 @@
     let imageAction = $state(false)
     let unwatchImages: (() => void) | undefined
     let frozen: { docId: string; pageId: string; focus: HTMLElement | null } | null = null
+    let focusObserver: MutationObserver | undefined
+    function restoreCanvasInput() {
+        const canvas = container.querySelector('.tl-canvas')
+        if (!focusObserver || !controller || !canvas || canvas.closest('[inert]')) return
+        focusObserver.disconnect()
+        focusObserver = undefined
+        controller.restoreNavigationFocus()
+    }
     function resumeEditor(restoreFocus = false) {
         if (!frozen) return
         const focus = frozen.focus
         frozen = null
         container.inert = false
-        if (restoreFocus && focus?.isConnected) focus.focus({ preventScroll: true })
+        if (restoreFocus && focus?.isConnected && document.activeElement === document.body) {
+            focus.focus({ preventScroll: true })
+        }
+        // The React editor can still be inert while its next controller opens.
+        // Resume SDK input only after that canvas is ready for editing.
+        if (!focusObserver) {
+            focusObserver = new MutationObserver(restoreCanvasInput)
+            focusObserver.observe(container, { attributes: true, attributeFilter: ['inert'], subtree: true })
+        }
+        restoreCanvasInput()
     }
     function watchNavigation(completion: Promise<void>, outgoing: NonNullable<typeof frozen>) {
         void completion.catch(() => {
@@ -62,6 +79,7 @@
         unwatchImages = next?.watchHeldImages((jobs, legacy) => { held = jobs; legacyHeld = legacy })
         // React can swap the persistent editor after SvelteKit has committed.
         if (next && frozen && (frozen.docId !== docId || frozen.pageId !== pageId)) resumeEditor()
+        else if (next && focusObserver) restoreCanvasInput()
     }
     let saving = $state(false)
     let saveError = $state('')
@@ -155,6 +173,16 @@
 
     onMount(() => {
         let cancelled = false
+        // The full-screen notebook includes controls and loading surfaces
+        // outside the SDK canvas. Their pinch must not zoom the entire tab.
+        const gestures = new AbortController()
+        const gestureOptions = { capture: true, passive: false, signal: gestures.signal }
+        window.addEventListener('wheel', event => {
+            if (event.ctrlKey || event.metaKey) event.preventDefault()
+        }, gestureOptions)
+        for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
+            window.addEventListener(type, event => event.preventDefault(), gestureOptions)
+        }
         // Lazy-load React + tldraw so landing stays light. Root is created once
         // and reused; page/doc switches re-render TldrawApp instead of remounting.
         void (async () => {
@@ -176,6 +204,9 @@
         })()
         return () => {
             cancelled = true
+            gestures.abort()
+            focusObserver?.disconnect()
+            focusObserver = undefined
             unwatchImages?.()
             root?.unmount()
             root = null
