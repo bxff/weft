@@ -79,6 +79,8 @@ export interface ObservedCheckpoint {
     kind: 'snapshot' | 'empty' | 'unchanged'
     seq: number
     opSeq: number
+    /** A 204 that proves there is no checkpoint, operation, or retained gap. */
+    emptyComplete?: true
     nativeTextConvergence?: true
     recoverableSnapshot?: true
 }
@@ -112,6 +114,7 @@ export interface Transport {
     putPlacementAsset?(doc: string, page: string, filename: string, bytes: Uint8Array,
         authority: string, sha256: string, canSend: ImageSnapshotIdentity['canSend']): Promise<void>
     readonly pageEventsConnection?: object | undefined
+    readonly pageEventsScope?: string | undefined
     subscribe(handler: (event: PageEvent) => void, onConnected?: () => void): () => void
 
     // ----- op + snapshot channel -----

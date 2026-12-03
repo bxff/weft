@@ -2457,11 +2457,11 @@ export class OfflineSession {
             }, readScope)
         // Account binding and exact-save admission need their original
         // checkpoint read, followed by its fully scoped operation proof.
-        const overlapColdTail = !this.bootstrapped && !connection && !forceTail && !receiptFold && !exactScope &&
+        const cleanColdRead = !this.bootstrapped && !forceTail && !receiptFold && !exactScope &&
             (!this.opts.eraseEvidenceScope || !!scopeAtStart) &&
             !this.opts.guardedSaves && !this.publication && !this.ordinarySnapshot &&
             !this.imagePublication && !this.pendingOps.length
-        let snap = await readSnapshot(sinceSnapshot, overlapColdTail)
+        let snap = await readSnapshot(sinceSnapshot, cleanColdRead && !connection)
         if (!active()) return false
         if (wantsOrdinaryBasis && checkpoint?.recoverableSnapshot && checkpoint.kind === 'unchanged' &&
             sinceSnapshot !== undefined && (!previousOrdinary ||
@@ -2512,15 +2512,25 @@ export class OfflineSession {
             checkpoint.kind === 'empty' && !snap &&
             (!previousOrdinary || previousOrdinary.snapshotSeq !== 0 || previousOrdinary.authority !== snapshotAuthority)
         let replayedFromStart = !this.bootstrapped || reset || reverifyEmpty || !!reverifyOrdinaryEmpty
+        const stampedEmpty = cleanColdRead && !snap && checkpoint?.kind === 'empty' && checkpoint.emptyComplete === true &&
+            isImagePublicationAuthority(snapshotAuthority) && !!scopeAtStart && scopeAtStart === snapshotScope &&
+            scopeAtStart === this.transport.pageEventsScope
         // A live socket covers edits accepted after this checkpoint was read.
-        const skipTail = !forceTail && !reset && !verifyWarmExactCheckpoint && sinceSnapshot === undefined && snap?.complete === true &&
+        const skipTail = !forceTail && !reset && !verifyWarmExactCheckpoint && sinceSnapshot === undefined &&
+            (snap?.complete === true || stampedEmpty) &&
             connection !== undefined && connection === this.transport.pageEventsConnection &&
             this.pendingOps.length === 0
         let records: OpRecord[]
         let earlyTail = false
         try {
             const tailAuthorityExpected = expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined)
-            if (skipTail) records = []
+            if (skipTail) {
+                if (stampedEmpty) {
+                    readScope = scopeAtStart ?? readScope
+                    this.verifyPullScope(readScope)
+                }
+                records = []
+            }
             else if (snap && coldTail?.seq === snap.seq && coldTail.opSeq === snap.opSeq && tailAuthorityExpected === undefined) {
                 readScope = scopeAtStart ?? readScope
                 records = await coldTail.take()

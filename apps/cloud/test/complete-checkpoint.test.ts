@@ -85,6 +85,95 @@ for (const scenario of ['complete', 'tail', 'older relay', 'edit during read', '
     })
 }
 
+test.each(['empty', 'ops only', 'older relay', 'socket disconnected', 'different socket account', 'pending edit'] as const)(
+    'initial empty checkpoint does not skip a required operation read (%s)',
+    async scenario => {
+        const env = { host: process.env.HOST, dev: process.env.CLOUD_DEV_USER }
+        process.env.HOST = '127.0.0.1'
+        process.env.CLOUD_DEV_USER = '1'
+        const cloud = startCloud({ port: 0, db: ':memory:' })
+        const origin = 'http://127.0.0.1:' + cloud.port
+        const token = 'dev:' + user
+        let authCalls = 0
+        const wire = new HttpTransport({
+            baseUrl: origin,
+            getAuthToken: () => authCalls++ === 0 && scenario === 'different socket account' ? 'dev:other' : token,
+            scopeForBearer: bearer => bearer,
+        })
+        const connected = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const synced = Promise.withResolvers<void>()
+        const peerVisible = Promise.withResolvers<void>()
+        const unsubscribe = wire.subscribeDocList(connected.resolve)
+        const getSnapshot = wire.getSnapshot.bind(wire)
+        const readOps = wire.opsSince.bind(wire)
+        let complete: boolean | undefined
+        let tailReads = 0
+        let session: OfflineSession | undefined
+        const append = async () => {
+            const response = await fetch(origin + `/api/documents/${doc}/pages/${page}/ops`, {
+                method: 'POST',
+                headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+                body: JSON.stringify({ ops: [Buffer.from(shape).toString('base64')], author: 'peer' }),
+            })
+            expect(response.status).toBe(200)
+        }
+        wire.getSnapshot = async (d, p, since, observe, scope) => {
+            await release.promise
+            const value = await getSnapshot(d, p, since, (authority, owner, guarded, checkpoint) => {
+                complete ??= checkpoint?.emptyComplete === true
+                if (checkpoint && scenario === 'older relay') delete checkpoint.emptyComplete
+                observe?.(authority, owner, guarded, checkpoint)
+            }, scope)
+            if (scenario === 'socket disconnected' && wire.pageEventsConnection) {
+                const socket = wire.pageEventsConnection
+                const closed = new Promise<void>(resolve => socket.addEventListener('close', () => resolve(), { once: true }))
+                socket.close()
+                await closed
+                await append()
+            }
+            return value
+        }
+        wire.opsSince = (...args) => {
+            tailReads++
+            return readOps(...args)
+        }
+        try {
+            if (scenario === 'ops only') cloud.store.appendOps(user, doc, page, [shape], 'peer')
+            await connected.promise
+            session = await OfflineSession.open(new MemoryStorage(), wire, doc, page, {
+                clientId: 'reader', authorUuid: author, eraseEvidenceScope: () => token,
+                retryIntervalMs: 100_000,
+                onStatus(status) { if (status.state === 'synced') synced.resolve() },
+                onPatch(patch) {
+                    if (patch.type === 'shape-upserted' && patch.shape.shapeId === 'shape:remote') peerVisible.resolve()
+                },
+            })
+            if (scenario === 'pending edit') await session.apply([{ type: 'create-layer', label: 'browser' }])
+            release.resolve()
+            await synced.promise
+            expect(complete).toBe(scenario !== 'ops only')
+            if (scenario === 'empty') {
+                expect(tailReads).toBe(0)
+                await append()
+                await peerVisible.promise
+            } else expect(tailReads).toBeGreaterThan(0)
+            if (scenario === 'empty' || scenario === 'ops only' || scenario === 'socket disconnected') {
+                expect(session.currentOverlay.shapes.map(item => item.shapeId)).toContain('shape:remote')
+            }
+            if (scenario === 'pending edit') expect(session.document.layers().map(layer => layer.label)).toContain('browser')
+        } finally {
+            release.resolve()
+            unsubscribe()
+            await session?.dispose()
+            wire.close()
+            cloud.stop()
+            if (env.host === undefined) delete process.env.HOST; else process.env.HOST = env.host
+            if (env.dev === undefined) delete process.env.CLOUD_DEV_USER; else process.env.CLOUD_DEV_USER = env.dev
+        }
+    },
+)
+
 test.each([{}, {'x-snapshot-seq': '2'}, {'x-snapshot-seq': '2', 'x-snapshot-op-seq': 'NaN'},
     {'x-snapshot-seq': '-1', 'x-snapshot-op-seq': '0'}])('a complete response needs both valid cursors (%o)', async extra => {
     const headers = new Headers({'x-snapshot-complete': '1'})

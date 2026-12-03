@@ -74,6 +74,7 @@ export class HttpTransport implements Transport {
     private docListHandlers = new Set<() => void>()
     private thumbnailHandlers = new Map<string, Set<(scope: string) => void>>()
     private ws: WebSocket | null = null
+    private wsScope: string | null = null
     private wsBackoff = 500
     private readonly lifetime = new AbortController()
 
@@ -88,6 +89,10 @@ export class HttpTransport implements Transport {
 
     get pageEventsConnection(): WebSocket | undefined {
         return this.ws?.readyState === WebSocket.OPEN ? this.ws : undefined
+    }
+
+    get pageEventsScope(): string | undefined {
+        return this.pageEventsConnection ? this.wsScope ?? undefined : undefined
     }
 
     close(): void {
@@ -133,6 +138,7 @@ export class HttpTransport implements Transport {
         if (this.lifetime.signal.aborted) return
         const ws = new WebSocket(wsUrl)
         this.ws = ws
+        this.wsScope = ticketScope
         ws.onmessage = (e) => {
             try {
                 const event = JSON.parse(String(e.data)) as PageEvent | PageAssetChange |
@@ -498,7 +504,8 @@ export class HttpTransport implements Transport {
             const validHeader = (raw: string | null, min: number) => raw !== null && /^\d+$/.test(raw) &&
                 isSequence(Number(raw), min)
             const checkpoint = r.status === 204 && (seq === null && opSeq === null || seq === '0' && opSeq === '0')
-                ? { kind: 'empty' as const, seq: 0, opSeq: 0 }
+                ? { kind: 'empty' as const, seq: 0, opSeq: 0,
+                    ...(r.headers.get('x-snapshot-complete') === '1' && { emptyComplete: true as const }) }
                 : (r.status === 200 || r.status === 304) && validHeader(seq, 1) && validHeader(opSeq, 0)
                     ? { kind: r.status === 304 ? 'unchanged' as const : 'snapshot' as const, seq: Number(seq), opSeq: Number(opSeq) }
                     : undefined
