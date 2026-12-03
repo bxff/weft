@@ -205,7 +205,7 @@ test('an inserted PDF note uses the native notebook border between source pages'
     await page.setViewportSize({ width: 320, height: 740 })
     const nav = (await page.getByRole('navigation', { name: 'Notebook navigation' }).boundingBox())!
     const next = (await strip.getByRole('link', { name: 'Next page' }).boundingBox())!
-    const sync = (await page.getByTestId('sync-status').boundingBox())!
+    const sync = (await page.getByRole('button', { name: 'Cloud synced', exact: true }).boundingBox())!
     expect(next.x + next.width).toBeLessThanOrEqual(nav.x + nav.width)
     expect(sync.x - (nav.x + nav.width)).toBeGreaterThanOrEqual(8)
 })

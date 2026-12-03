@@ -197,7 +197,7 @@
                         <ChevronLeft size={16} aria-hidden="true" />
                     </a>
                 {/if}
-                <span class="page-count" class:long-count={doc.pages.length > 99} aria-label={`Page ${pageIndex + 1} of ${doc.pages.length}`}>{pageIndex + 1}<span class="page-total"> / {doc.pages.length}</span></span>
+                <span class="page-count" class:long-count={doc.pages.length > 99} aria-label={`Page ${pageIndex + 1} of ${doc.pages.length}`}>{pageIndex + 1}<span class="page-total">{` / ${doc.pages.length}`}</span></span>
                 {#if pageIndex + 1 < doc.pages.length}
                     <a href={`/app/${docId}/${doc.pages[pageIndex + 1].id}`} aria-label="Next page" title="Next page">
                         <ChevronRight size={16} aria-hidden="true" />
