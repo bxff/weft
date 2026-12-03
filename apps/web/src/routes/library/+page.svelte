@@ -670,7 +670,7 @@
             </section>
         {:else if error && docs.length === 0}
             <section class="library-state">
-                <h1>Couldn’t load your notebooks</h1>
+                <h1>Couldn’t load your notebooks.</h1>
                 <button type="button" onclick={() => checkAgain()} class="wf-cta">Retry</button>
             </section>
         {:else if viewScope && docs.length === 0}
