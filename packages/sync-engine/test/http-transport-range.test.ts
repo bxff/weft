@@ -129,10 +129,10 @@ test('a scoped early tail cannot verify the checkpoint under a different account
     try {
         await expect(transport.opsSince('doc', 'page', 0, 1, undefined, undefined, 'original'))
             .rejects.toMatchObject({ error: { _tag: 'Unauthorized' } })
-        expect(reads).toBe(2)
+        expect(reads).toBe(1)
         await expect(transport.opsSince('doc', 'page', 0, 1, undefined, undefined, 'original'))
             .rejects.toMatchObject({ error: { _tag: 'Unauthorized' } })
-        expect(reads).toBe(2)
+        expect(reads).toBe(1)
     } finally {
         transport.close()
         keepSocketOffline.resolve('original')
