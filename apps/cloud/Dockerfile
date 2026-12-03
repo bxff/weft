@@ -15,9 +15,10 @@ FROM oven/bun:1-slim
 WORKDIR /app
 
 # --- dependency layer (cached unless manifests change) -----------------------
-# Copy root manifest + lockfile and every workspace package.json so the
-# dependency graph resolves before we copy source.
+# Bun validates root lockfile patches during a filtered install, even when
+# the patched dependency belongs to a workspace outside the filter.
 COPY package.json bun.lock ./
+COPY patches/ ./patches/
 COPY apps/cloud/package.json ./apps/cloud/
 COPY packages/rm-format/package.json ./packages/rm-format/
 COPY packages/rm-ink/package.json ./packages/rm-ink/

@@ -2,6 +2,7 @@
 *
 !package.json
 !bun.lock
+!patches/*.patch
 !apps/cloud/package.json
 !apps/cloud/src/**
 !packages/rm-format/package.json

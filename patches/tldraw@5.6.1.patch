@@ -1,0 +1,94 @@
+diff --git a/dist-cjs/lib/Tldraw.js b/dist-cjs/lib/Tldraw.js
+index 58605f711f1d2c31a1a87e0d8d00df13f788555b..27ad0d69f1309c208f2f92a1b958fe683d93aac5 100644
+--- a/dist-cjs/lib/Tldraw.js
++++ b/dist-cjs/lib/Tldraw.js
+@@ -47,6 +47,7 @@ var import_TldrawUi = require("./ui/TldrawUi");
+ var import_assetUrls2 = require("./utils/static-assets/assetUrls");
+ var import_richText = require("./utils/text/richText");
+ const allDefaultTools = [...import_defaultTools.defaultTools, ...import_defaultShapeTools.defaultShapeTools];
++const defaultFontAssetUrls = new Set(import_defaultFonts.allDefaultFontFaces.map((face) => face.src.url));
+ function configureDefaultAssetUtils(assetUtils, overrides) {
+   const { maxImageDimension, acceptedImageMimeTypes, acceptedVideoMimeTypes } = overrides;
+   const needsImageConfig = maxImageDimension !== void 0 || acceptedImageMimeTypes !== void 0;
+@@ -226,13 +227,12 @@ function InsideOfEditorAndUiContext({
+   (0, import_editor.useOnMount)(() => {
+     const unsubs = [];
+     unsubs.push((0, import_defaultSideEffects.registerDefaultSideEffects)(editor));
+-    editor.fonts.requestFonts(import_defaultFonts.allDefaultFontFaces);
+     const themes = editor.getThemes();
+     for (const theme of Object.values(themes)) {
+       for (const key of Object.keys(theme.fonts)) {
+-        const font = theme.fonts[key];
+-        if (font.faces?.length) {
+-          editor.fonts.requestFonts(font.faces);
++        const customFaces = theme.fonts[key].faces?.filter((face) => !defaultFontAssetUrls.has(face.src.url));
++        if (customFaces?.length) {
++          editor.fonts.requestFonts(customFaces);
+         }
+       }
+     }
+diff --git a/dist-esm/lib/Tldraw.mjs b/dist-esm/lib/Tldraw.mjs
+index 407907a5343f2dbd5547721cfe10f3c7e90d39d6..403a59ba7f908472fac56c189718ba014bac5ead 100644
+--- a/dist-esm/lib/Tldraw.mjs
++++ b/dist-esm/lib/Tldraw.mjs
+@@ -41,6 +41,7 @@ import { TldrawUi, TldrawUiInFrontOfTheCanvas } from "./ui/TldrawUi.mjs";
+ import { useDefaultEditorAssetsWithOverrides } from "./utils/static-assets/assetUrls.mjs";
+ import { defaultAddFontsFromNode, tipTapDefaultExtensions } from "./utils/text/richText.mjs";
+ const allDefaultTools = [...defaultTools, ...defaultShapeTools];
++const defaultFontAssetUrls = new Set(allDefaultFontFaces.map((face) => face.src.url));
+ function configureDefaultAssetUtils(assetUtils, overrides) {
+   const { maxImageDimension, acceptedImageMimeTypes, acceptedVideoMimeTypes } = overrides;
+   const needsImageConfig = maxImageDimension !== void 0 || acceptedImageMimeTypes !== void 0;
+@@ -223,13 +224,12 @@ function InsideOfEditorAndUiContext({
+   useOnMount(() => {
+     const unsubs = [];
+     unsubs.push(registerDefaultSideEffects(editor));
+-    editor.fonts.requestFonts(allDefaultFontFaces);
+     const themes = editor.getThemes();
+     for (const theme of Object.values(themes)) {
+       for (const key of Object.keys(theme.fonts)) {
+-        const font = theme.fonts[key];
+-        if (font.faces?.length) {
+-          editor.fonts.requestFonts(font.faces);
++        const customFaces = theme.fonts[key].faces?.filter((face) => !defaultFontAssetUrls.has(face.src.url));
++        if (customFaces?.length) {
++          editor.fonts.requestFonts(customFaces);
+         }
+       }
+     }
+diff --git a/src/lib/Tldraw.tsx b/src/lib/Tldraw.tsx
+index aaa1705e9e3ef19232014da69fddbce64023132c..bc6cf3fe04c63d3b40680749e75d001da1a289f7 100644
+--- a/src/lib/Tldraw.tsx
++++ b/src/lib/Tldraw.tsx
+@@ -117,6 +117,7 @@ export interface TldrawBaseProps
+ export type TldrawProps = TldrawBaseProps & TldrawEditorStoreProps
+ 
+ const allDefaultTools = [...defaultTools, ...defaultShapeTools]
++const defaultFontAssetUrls = new Set(allDefaultFontFaces.map((face) => face.src.url))
+ 
+ function configureDefaultAssetUtils(
+ 	assetUtils: readonly TLAnyAssetUtilConstructor[],
+@@ -332,19 +333,14 @@ function InsideOfEditorAndUiContext({
+ 
+ 		unsubs.push(registerDefaultSideEffects(editor))
+ 
+-		// now that the editor has mounted (and presumably pre-loaded the fonts actually in use in
+-		// the document), we want to preload the other default font faces in the background. These
+-		// won't be directly used, but mean that when adding text the user can switch between fonts
+-		// quickly, without having to wait for them to load in.
+-		editor.fonts.requestFonts(allDefaultFontFaces)
+-
+-		// Also preload any custom font faces defined in themes
++		// Load built-in faces when used. A custom theme can include built-in asset URLs.
+ 		const themes = editor.getThemes()
+ 		for (const theme of Object.values(themes)) {
+ 			for (const key of Object.keys(theme.fonts)) {
+ 				const font = theme.fonts[key as keyof typeof theme.fonts]
+-				if (font.faces?.length) {
+-					editor.fonts.requestFonts(font.faces)
++				const customFaces = font.faces?.filter((face) => !defaultFontAssetUrls.has(face.src.url))
++				if (customFaces?.length) {
++					editor.fonts.requestFonts(customFaces)
+ 				}
+ 			}
+ 		}
