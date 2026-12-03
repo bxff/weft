@@ -13,6 +13,11 @@ export interface DocumentInfo {
     availability?: 'on-tablet' | 'fetching'
     type: 'notebook' | 'pdf' | 'epub' | 'folder'
     pages: { id: string; name?: string; lastModified?: number; template?: string; fileIndex?: number }[]
+    /** Tag assignments from the tablet catalogue, keyed by native page ID. */
+    nativeTags?: {
+        document?: string[]
+        pages?: Record<string, string[]>
+    }
     lastModified?: number
     /** .metadata createdTime (epoch ms) — the tablet's "Date created" sort. */
     createdTime?: number

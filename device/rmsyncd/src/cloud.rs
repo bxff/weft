@@ -6096,6 +6096,7 @@ mod exclusion_tests {
             pages: vec![],
             pdf_page_map_verified: None,
             orientation: None,
+            native_tags: None,
             native_deleted_pages: vec![],
             last_modified: None,
             created_time: None,

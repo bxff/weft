@@ -5168,6 +5168,8 @@ export class CloudStore {
       const s = stampsOf(d);
       return s?.[f] ?? lm(d);
     };
+    const hasNativeTags = (d: Doc): boolean =>
+      d.nativeTags !== null && typeof d.nativeTags === "object" && !Array.isArray(d.nativeTags);
     const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
       const nextWins = lm(next) >= lm(prev);
@@ -5238,6 +5240,19 @@ export class CloudStore {
       }
       const basePages = pagesOf(out);
       const allStamps = stamps as unknown as Record<string, number>;
+      // Tag assignments belong to tablet reports, independently of web
+      // renames/moves. An older agent omitting the field has no tag update.
+      const previousTagStamp = rawStamps(prev).nativeTags;
+      const tagStamp = typeof previousTagStamp === "number" ? previousTagStamp : lm(prev);
+      if (deviceKey && hasNativeTags(next) && (!hasNativeTags(prev) || lm(next) >= tagStamp)) {
+        out.nativeTags = next.nativeTags;
+        allStamps.nativeTags = lm(next);
+      } else if (hasNativeTags(prev)) {
+        out.nativeTags = prev.nativeTags;
+        allStamps.nativeTags = tagStamp;
+      } else {
+        delete out.nativeTags;
+      }
       for (const [pid, basePage] of basePages) {
         // Page labels are Weft metadata. Device catalogues carry no labels.
         const name = prevPages.get(pid)?.name;
@@ -5294,6 +5309,7 @@ export class CloudStore {
           d.pages = (d.pages as { id: string }[]).filter(p => !retiredPages.has(p.id));
           if (!(d.pages as unknown[]).length) continue;
         }
+        if (!deviceKey || !hasNativeTags(d)) delete d.nativeTags;
         merged.set(d.id, d);
       }
       // A tablet inventory does not echo web-creation provenance. Only the

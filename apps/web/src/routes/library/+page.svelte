@@ -20,8 +20,14 @@
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import { importName, importSession } from '$lib/document-import'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
+    import LibrarySearch from '$lib/components/LibrarySearch.svelte'
+    import { notebookHref } from '$lib/library-search'
+    import type { Snapshot } from './$types'
 
     let docs = $state<DocumentInfo[]>([])
+    let query = $state('')
+    let selectedTag = $state('')
+    const searching = $derived(Boolean(query.trim() || selectedTag))
     let error = $state<string | null>(null)
     let unauthorized = $state(false)
     let loaded = $state(false)
@@ -60,6 +66,15 @@
     }
 
     let viewScope = $state<string | null>(null)
+    export const snapshot: Snapshot<{ scope: string | null; query: string; selectedTag: string }> = {
+        capture: () => ({ scope: viewScope, query, selectedTag }),
+        restore: (saved) => {
+            if (saved.scope && saved.scope === libraryViewScope()) {
+                query = saved.query
+                selectedTag = saved.selectedTag
+            }
+        },
+    }
     let editorLoadStarted = false
     $effect(() => {
         if (editorLoadStarted || !loaded || !viewScope || !docs.some(doc => doc.pages.length > 0)) return
@@ -97,6 +112,10 @@
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
             closeCardDialog()
+            if (viewScope !== null) {
+                query = ''
+                selectedTag = ''
+            }
             duplicateTarget = null
             pdfDownloadError = null
             revision = null
@@ -136,6 +155,8 @@
             if (wasUnauthorized) {
                 closeCardDialog()
                 rejectedScope = libraryViewScope()
+                query = ''
+                selectedTag = ''
                 docs = []
                 viewScope = null
                 userLabel = null
@@ -847,6 +868,11 @@
                 </div>
             </div>
 
+            {#if docs.length || searching}
+                <LibrarySearch documents={docs} bind:query bind:selectedTag openFolder={setFolder} />
+            {/if}
+
+            {#if !searching}
             {#if docs.length === 0}
                 <!-- A successful empty list is the setup state. -->
                 <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
@@ -940,7 +966,7 @@
                             }}>
                         <a
                             class="wf-library-card-link block"
-                            href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
+                            href={notebookHref(doc)}
                             draggable={true}
                             ondragstart={(e) => {
                                 dragId = doc.id
@@ -1061,6 +1087,7 @@
                     {/if}
                 {/each}
             </div>
+            {/if}
         {/if}
     </main>
 

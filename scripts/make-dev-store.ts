@@ -57,10 +57,15 @@ function metadata(name: string, parent = ''): string {
     })
 }
 
-function contentV2(pages: { id: string; template?: string; redir?: number }[], fileType = 'notebook'): string {
+function contentV2(
+    pages: { id: string; template?: string; redir?: number }[],
+    fileType = 'notebook',
+    tags: { tags?: { name: string }[]; pageTags?: { name: string; pageId: string }[] } = {},
+): string {
     return JSON.stringify({
         fileType: fileType === 'notebook' ? '' : fileType,
         formatVersion: 2,
+        ...tags,
         cPages: {
             pages: pages.map((p) => ({
                 id: p.id,
@@ -79,7 +84,7 @@ function contentV2(pages: { id: string; template?: string; redir?: number }[], f
     writeFileSync(join(STORE, `${docId}.metadata`), metadata('Dev Notebook'))
     writeFileSync(
         join(STORE, `${docId}.content`),
-        contentV2([{ id: pageId, template: 'P Lines small' }]),
+        contentV2([{ id: pageId, template: 'P Lines small' }], 'notebook', { tags: [{ name: 'Travel plans' }] }),
     )
     writeFileSync(
         join(STORE, docId, `${pageId}.rm`),
@@ -170,7 +175,7 @@ function contentV2(pages: { id: string; template?: string; redir?: number }[], f
             { id: pageId, redir: 0 },
             { id: noteId, redir: -1, template: 'P Lines small' },
             { id: rotatedId, redir: 1 },
-        ], 'pdf'),
+        ], 'pdf', { pageTags: [{ name: 'Exam review', pageId: noteId }] }),
     )
     const pdf = `%PDF-1.4
 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
