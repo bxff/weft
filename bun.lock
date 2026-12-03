@@ -86,7 +86,7 @@
     },
     "packages/rm-format": {
       "name": "@weft/rm-format",
-      "version": "0.0.1",
+      "version": "0.0.2",
     },
     "packages/rm-ink": {
       "name": "@weft/rm-ink",

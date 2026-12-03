@@ -66,9 +66,17 @@ jobs:
               status=$?
               [[ "$status" == 2 ]] || exit "$status"
             fi
+            cat > notes.md <<EOF
+            Install the codec from your project directory. Keep the tarball with your lockfile for clean installs.
+
+            ~~~sh
+            curl -fLO https://github.com/$GH_REPO/releases/download/$tag/$file
+            npm install ./$file
+            ~~~
+            EOF
             gh release create "$tag" --target "$GITHUB_SHA" --draft --latest=false \
               --title "Page codec $version" \
-              --notes "Install with npm install https://github.com/$GH_REPO/releases/download/$tag/$file"
+              --notes-file notes.md
             gh release view "$tag" --json isDraft,targetCommitish,assets > release.json
           fi
           if jq -e '.isDraft' release.json >/dev/null; then
