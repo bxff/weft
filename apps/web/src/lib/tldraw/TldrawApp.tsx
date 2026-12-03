@@ -119,7 +119,7 @@ import { apiBase } from '../settings'
 import { assetHeadersMatchSelection, authHeaders } from '../authedAsset'
 import { libraryCacheScope } from '../library-cache'
 import { idb } from '../idb'
-import { openSource } from '../sourceFile'
+import { openSource, type SourceHandle } from '../sourceFile'
 import { HistoryPanel } from './HistoryPanel'
 import { RelaySnapshotRecovery } from './RelaySnapshotRecovery'
 import { announceDockOpen, onOtherDockOpen } from './dock'
@@ -140,6 +140,40 @@ const MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, mon
 type PdfProxy = import('pdfjs-dist').PDFDocumentProxy
 const pdfDocCache = new Map<string, Promise<PdfProxy>>()
 const PDF_DOC_CACHE_MAX = 2
+
+function openPartialPdf(
+    pdfjs: typeof import('pdfjs-dist'),
+    source: Extract<SourceHandle, { kind: 'partial' }>,
+    lifetime: AbortSignal,
+) {
+    const abort = new AbortController()
+    const failure = Promise.withResolvers<never>()
+    const range = new pdfjs.PDFDataRangeTransport(source.size, source.initialData, true)
+    let closed = false
+    const stop = () => {
+        if (closed) return
+        closed = true
+        lifetime.removeEventListener('abort', stop)
+        abort.abort()
+        void task.destroy().catch(() => {})
+    }
+    range.requestDataRange = (begin, end) => {
+        const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(20_000)])
+        void source.readRange(begin, end, signal).then(bytes => {
+            if (!abort.signal.aborted) range.onDataRange(begin, bytes)
+        }).catch(error => {
+            if (abort.signal.aborted) return
+            failure.reject(error)
+            stop()
+        })
+    }
+    range.abort = () => abort.abort()
+    const task = pdfjs.getDocument({
+        range, disableAutoFetch: true, disableStream: true, rangeChunkSize: source.initialData.byteLength,
+    })
+    lifetime.addEventListener('abort', stop, { once: true })
+    return { document: task.promise, failed: failure.promise, stop }
+}
 
 function getCachedPdf(key: string, open: () => Promise<PdfProxy>): Promise<PdfProxy> {
     const hit = pdfDocCache.get(key)
@@ -403,14 +437,17 @@ function PageChrome({
         const { docId, index: pdfIndex } = pdfSource
         if (pdfIndex === null) return
         let cancelled = false
+        const lifetime = new AbortController()
         setPdfImage(null)
         setColdSource(null)
         let retry: ReturnType<typeof setTimeout> | undefined
         let delay = 5000
         let failures = 0
         let waitingFor: (() => boolean) | undefined
-        const load = async () => {
+        const load = async (allowPartial = true) => {
             let retrying = false
+            let retryWhole: (() => boolean) | undefined
+            let closePartial: (() => void) | undefined
             try {
                 // Resolve the source FIRST (revalidating cache access, sourceFile.ts):
                 // small files come back as whole bytes (cached, offline-capable);
@@ -428,7 +465,7 @@ function PageChrome({
                 ])
                 const source = await openSource(docId, () => {
                     if (!cancelled) void loadRuntime().catch(() => {})
-                })
+                }, { preferRanges: allowPartial, signal: lifetime.signal })
                 if (cancelled) return
                 if (source.kind === 'error') {
                     if (source.retryable && failures < 2) {
@@ -436,7 +473,7 @@ function PageChrome({
                         const scope = libraryCacheScope()
                         retrying = true
                         retry = setTimeout(() => {
-                            if (!cancelled && apiBase() === relay && libraryCacheScope() === scope) void load()
+                            if (!cancelled && apiBase() === relay && libraryCacheScope() === scope) void load(allowPartial)
                         }, 750 * 2 ** failures++)
                         return
                     }
@@ -452,6 +489,7 @@ function PageChrome({
                     setPdfImage(null)
                     return
                 }
+                if (source.kind === 'partial') retryWhole = active
 
                 // rendered-page cache keyed by the source ETAG (revision), so a
                 // re-import never shows the old page image. Falls back to a
@@ -477,36 +515,41 @@ function PageChrome({
                     waitingFor = undefined
                     setColdSource(null)
                     setPdfImage({ source: pdfSource, data: entry.data })
+                    if (source.kind === 'partial') source.fillOfflineCache()
                     return
                 }
                 const [pdfjs, worker] = await loadRuntime()
                 if (!active()) return
                 pdfjs.GlobalWorkerOptions.workerSrc = worker.default
                 const docKey = scope ? `${scope}/${docId}/${rev}` : crypto.randomUUID()
-                const openDoc = async () =>
-                    source.kind === 'data'
-                        ? pdfjs.getDocument({ data: source.data }).promise
-                        : pdfjs.getDocument({
-                              url: source.url,
-                              // fresh bearer per (re-)open so the retry below
-                              // recovers from a mid-session token expiry (#71 C1)
-                              httpHeaders: await source.getHeaders(),
-                              // range mode: fetch only what the page render needs
-                              disableAutoFetch: true,
-                              rangeChunkSize: 262144,
-                          }).promise
                 // reuse the opened document across pages; on a failure (stale
                 // range header, torn-down worker) drop THIS proxy (by identity,
                 // so a concurrent page's re-open isn't clobbered) and re-open ONCE.
                 let page
-                const proxy = getCachedPdf(docKey, openDoc)
-                try {
-                    page = await proxy.then((d) => d.getPage(pdfIndex + 1))
-                } catch {
-                    evictCachedPdfIf(docKey, proxy)
-                    page = await getCachedPdf(docKey, openDoc).then((d) =>
-                        d.getPage(pdfIndex + 1),
-                    )
+                let rangeFailure: Promise<never> | undefined
+                if (source.kind === 'partial') {
+                    const partial = openPartialPdf(pdfjs, source, lifetime.signal)
+                    closePartial = partial.stop
+                    rangeFailure = partial.failed
+                    page = await Promise.race([partial.document.then(doc => doc.getPage(pdfIndex + 1)), rangeFailure])
+                } else {
+                    const openDoc = async () =>
+                        source.kind === 'data'
+                            ? pdfjs.getDocument({ data: source.data }).promise
+                            : pdfjs.getDocument({
+                                  url: source.url,
+                                  // Refresh the bearer each time the proxy is opened.
+                                  httpHeaders: await source.getHeaders(),
+                                  disableAutoFetch: true,
+                                  rangeChunkSize: 262144,
+                              }).promise
+                    const proxy = getCachedPdf(docKey, openDoc)
+                    try {
+                        page = await proxy.then(doc => doc.getPage(pdfIndex + 1))
+                    } catch {
+                        evictCachedPdfIf(docKey, proxy)
+                        page = await getCachedPdf(docKey, openDoc).then(doc => doc.getPage(pdfIndex + 1))
+                    }
                 }
                 if (!active()) return
                 const vp1 = page.getViewport({ scale: 1 })
@@ -515,16 +558,18 @@ function PageChrome({
                 const canvas = document.createElement('canvas')
                 canvas.width = viewport.width
                 canvas.height = viewport.height
-                await page.render({
+                const paint = page.render({
                     canvasContext: canvas.getContext('2d')!,
                     viewport,
                     canvas,
                 } as never).promise
+                await (rangeFailure ? Promise.race([paint, rangeFailure]) : paint)
                 if (!active()) return
                 const data = canvas.toDataURL('image/jpeg', 0.85)
                 waitingFor = undefined
                 setColdSource(null)
                 setPdfImage({ source: pdfSource, data })
+                if (source.kind === 'partial') source.fillOfflineCache()
                 if (!scope) return
                 try {
                     // drop any older-revision image for this page before caching
@@ -540,8 +585,17 @@ function PageChrome({
                     console.warn('pdf image cache write failed:', e)
                 }
             } catch (e) {
-                console.warn('pdf underlay failed:', e)
+                if (retryWhole?.()) {
+                    // A failed or revised range must never share its old bytes
+                    // or cache key with the whole-file retry.
+                    closePartial?.()
+                    retrying = true
+                    await load(false)
+                    return
+                }
+                if (!cancelled) console.warn('pdf underlay failed:', e)
             } finally {
+                closePartial?.()
                 if (!retrying && waitingFor?.() && !cancelled) scheduleRetry()
             }
         }
@@ -558,6 +612,7 @@ function PageChrome({
         void load()
         return () => {
             cancelled = true
+            lifetime.abort()
             clearTimeout(retry)
         }
     }, [pdfSource, onPdfSize])

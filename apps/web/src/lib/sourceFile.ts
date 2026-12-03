@@ -16,9 +16,11 @@ export const SOURCE_CACHE = 'weft-files'
 /** cache whole files up to this size; larger ones range-stream */
 export const SMALL_MAX = 20 * 1024 * 1024
 const COLD_PREFIX_BYTES = 64 * 1024
+const INTERACTIVE_RANGE_MIN = 1024 * 1024
 /** total bucket budget; least-recently-used entries evict past it */
 export const CACHE_MAX = 300 * 1024 * 1024
 const INDEX_KEY = 'weft-files-index'
+const offlineFills = new Map<string, { etag: string; abort: AbortController }>()
 
 interface SourceOwner {
     scope: string | null
@@ -29,6 +31,14 @@ export type SourceHandle = { kind: 'error'; detail: string; retryable?: boolean 
     /** full bytes in hand (small, cached, or offline fallback). `etag` is the
      *  source revision for keying a rendered-page cache; '' when unknown. */
     | { kind: 'data'; data: ArrayBuffer; etag: string }
+    | {
+          kind: 'partial'
+          initialData: Uint8Array
+          size: number
+          etag: string
+          readRange(begin: number, end: number, signal: AbortSignal): Promise<Uint8Array>
+          fillOfflineCache(): void
+      }
     /** hand pdf.js the URL: it Range-streams just the pages it renders */
     | {
           kind: 'range'
@@ -129,7 +139,11 @@ async function putCache(
 }
 
 /** Resolve how to read a document's source file right now. */
-export async function openSource(docId: string, prepareDecoder?: () => void): Promise<SourceHandle> {
+export async function openSource(
+    docId: string,
+    prepareDecoder?: () => void,
+    { preferRanges = false, signal }: { preferRanges?: boolean; signal?: AbortSignal } = {},
+): Promise<SourceHandle> {
     const relay = apiBase()
     const startingScope = libraryCacheScope()
     const retryableStatus = (status: number) => status === 429 || status >= 500
@@ -149,6 +163,7 @@ export async function openSource(docId: string, prepareDecoder?: () => void): Pr
         scope,
         isCurrent: () => apiBase() === relay && libraryCacheScope() === scope,
     }
+    const activeOpen = () => owner.isCurrent() && !signal?.aborted
     const getHeaders = async () => {
         if (!owner.isCurrent()) throw new Error('The account or relay changed')
         const next = await authHeaders(relay)
@@ -163,19 +178,20 @@ export async function openSource(docId: string, prepareDecoder?: () => void): Pr
     const cached = bucket ? await bucket.match(key).catch(() => null) : null
     const cachedEtag = cached?.headers.get('etag') ?? null
     const readCached = async (): Promise<SourceHandle> => {
-        if (!cached || !owner.isCurrent()) return changed
+        if (!cached || !activeOpen()) return changed
         const data = await cached.arrayBuffer()
-        if (!owner.isCurrent()) return changed
+        if (!activeOpen()) return changed
         touchIndex(key)
         return { ...owner, kind: 'data', data, etag: cachedEtag ?? '' }
     }
-    if (!owner.isCurrent()) return changed
+    if (!activeOpen()) return changed
 
     // Validate the cache or take the first read of a cold source.
     let probe: Response
     try {
         probe = await fetch(url, {
             cache: 'no-store',
+            signal,
             headers: {
                 ...headers,
                 range: cached ? 'bytes=0-0' : `bytes=0-${COLD_PREFIX_BYTES - 1}`,
@@ -183,36 +199,54 @@ export async function openSource(docId: string, prepareDecoder?: () => void): Pr
             },
         })
     } catch (e) {
-        if (!owner.isCurrent()) return changed
+        if (!activeOpen()) return changed
         if (cached) return readCached()
         return { kind: 'error', detail: String(e), retryable: true }
     }
 
-    if (!owner.isCurrent()) return changed
+    if (!activeOpen()) {
+        void probe.body?.cancel()
+        return changed
+    }
+    const filling = offlineFills.get(key)
+    if (filling && (probe.status === 204 || ((probe.status === 200 || probe.status === 206) &&
+        probe.headers.get('etag') !== filling.etag))) {
+        filling.abort.abort()
+        offlineFills.delete(key)
+    }
 
     const readSource = async (response: Response, etag: string, expectedSize?: number): Promise<SourceHandle> => {
         const data = await response.arrayBuffer().catch(() => null)
-        if (!owner.isCurrent()) return changed
+        if (!activeOpen()) return changed
         if (!data || (expectedSize !== undefined && data.byteLength !== expectedSize)) {
             return { kind: 'error', detail: 'Incomplete source response', retryable: true }
         }
         if (bucket && etag && data.byteLength <= SMALL_MAX) {
             await putCache(bucket, key, data, etag, response.headers.get('content-type'))
         }
-        return owner.isCurrent() ? { ...owner, kind: 'data', data, etag } : changed
+        return activeOpen() ? { ...owner, kind: 'data', data, etag } : changed
     }
 
     // Download a cacheable source whose prefix did not cover the file.
-    const fullFetch = async (etagHint: string): Promise<SourceHandle> => {
+    const fullFetch = async (etagHint: string, expectedSize?: number): Promise<SourceHandle> => {
         try {
             prepareDecoder?.()
-            const full = await fetch(url, { headers: await getHeaders(), cache: 'no-store' })
-            if (!owner.isCurrent()) return changed
+            const full = await fetch(url, { headers: await getHeaders(), cache: 'no-store', signal })
+            if (!activeOpen()) {
+                void full.body?.cancel()
+                return changed
+            }
             if (full.status === 204) return coldResult()
-            if (!full.ok) return { kind: 'error', detail: `file fetch ${full.status}`, retryable: retryableStatus(full.status) }
-            return await readSource(full, full.headers.get('etag') ?? etagHint)
+            if (full.status !== 200) {
+                void full.body?.cancel()
+                return { kind: 'error', detail: `file fetch ${full.status}`, retryable: retryableStatus(full.status) }
+            }
+            // An intervening upload can replace the probe revision before
+            // this GET. Use validators from the response carrying the bytes.
+            const etag = full.headers.get('etag') ?? ''
+            return await readSource(full, etag, etag && etag === etagHint ? expectedSize : undefined)
         } catch (e) {
-            return owner.isCurrent() ? { kind: 'error', detail: String(e), retryable: true } : changed
+            return activeOpen() ? { kind: 'error', detail: String(e), retryable: true } : changed
         }
     }
     const coldResult = async (): Promise<SourceHandle> => {
@@ -222,7 +256,7 @@ export async function openSource(docId: string, prepareDecoder?: () => void): Pr
             await bucket.delete(key)
             dropIndex(key)
         }
-        return owner.isCurrent() ? { ...owner, kind: 'cold' } : changed
+        return activeOpen() ? { ...owner, kind: 'cold' } : changed
     }
 
     if (probe.status === 304 && cached) return readCached()
@@ -241,7 +275,7 @@ export async function openSource(docId: string, prepareDecoder?: () => void): Pr
             await bucket.delete(key)
             dropIndex(key)
         }
-        if (!owner.isCurrent()) {
+        if (!activeOpen()) {
             void probe.body?.cancel()
             return changed
         }
@@ -249,9 +283,53 @@ export async function openSource(docId: string, prepareDecoder?: () => void): Pr
             prepareDecoder?.()
             return readSource(probe, etag, total)
         }
+        if (preferRanges && !cached && bucket && total >= INTERACTIVE_RANGE_MIN && total <= SMALL_MAX &&
+            end === COLD_PREFIX_BYTES - 1 && /^"[a-f0-9]{64}"$/.test(etag)) {
+            prepareDecoder?.()
+            const prefix = await probe.arrayBuffer().catch(() => null)
+            if (!activeOpen()) return changed
+            if (!prefix || prefix.byteLength !== COLD_PREFIX_BYTES) return fullFetch(etag, total)
+            const readRange = async (begin: number, end: number, signal: AbortSignal) => {
+                const response = await fetch(url, {
+                    headers: { ...await getHeaders(), range: `bytes=${begin}-${end - 1}` },
+                    cache: 'no-store', signal,
+                })
+                if (!owner.isCurrent() || response.status !== 206 || response.headers.get('etag') !== etag ||
+                    response.headers.get('content-range') !== `bytes ${begin}-${end - 1}/${total}`) {
+                    void response.body?.cancel()
+                    throw new Error('Source range is unavailable for the original revision')
+                }
+                const data = await response.arrayBuffer()
+                if (!owner.isCurrent() || data.byteLength !== end - begin) throw new Error('Incomplete source range')
+                return new Uint8Array(data)
+            }
+            const fillOfflineCache = () => {
+                if (!owner.isCurrent() || offlineFills.has(key)) return
+                const fill = { etag, abort: new AbortController() }
+                const current = () => owner.isCurrent() && offlineFills.get(key) === fill
+                offlineFills.set(key, fill)
+                void (async () => {
+                    const response = await fetch(url, {
+                        headers: await getHeaders(), cache: 'no-store',
+                        signal: AbortSignal.any([fill.abort.signal, AbortSignal.timeout(300_000)]),
+                    })
+                    if (!current() || response.status !== 200 || response.headers.get('etag') !== etag) {
+                        void response.body?.cancel()
+                        return
+                    }
+                    const data = await response.arrayBuffer()
+                    if (!current() || data.byteLength !== total || await bucket.match(key) || !current()) return
+                    await putCache(bucket, key, data, etag, response.headers.get('content-type'))
+                })().catch(() => {}).finally(() => {
+                    if (offlineFills.get(key) === fill) offlineFills.delete(key)
+                })
+            }
+            return { ...owner, kind: 'partial', initialData: new Uint8Array(prefix), size: total, etag,
+                readRange, fillOfflineCache }
+        }
         void probe.body?.cancel()
         // With no usable Content-Range, fall back to the whole-file path.
-        if (total === 0 || total <= SMALL_MAX) return fullFetch(etag)
+        if (total === 0 || total <= SMALL_MAX) return fullFetch(etag, total || undefined)
         return { ...owner, kind: 'range', url, getHeaders, size: total, etag }
     }
     if (cached && probe.status >= 500) return readCached()
