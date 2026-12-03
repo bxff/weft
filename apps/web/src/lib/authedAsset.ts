@@ -45,6 +45,10 @@ export function clearAssetMisses(): void {
     missCache.clear()
 }
 
+export function clearThumbnailMiss(path: string, scope: string): void {
+    missCache.delete(`${scope}/${path}`)
+}
+
 /** Fetch an API binary path with auth and return a blob: URL (or null). */
 export async function fetchBlobUrl(path: string): Promise<string | null> {
     try {
@@ -167,13 +171,17 @@ async function dropThumbCache(path: string): Promise<void> {
 }
 
 /** Fetch a thumbnail path: cached copy now, background revalidation behind. */
-export async function fetchThumbnail(path: string, beforeRevalidate?: Promise<void>): Promise<ThumbnailResult> {
+export async function fetchThumbnail(
+    path: string,
+    beforeRevalidate?: Promise<void>,
+    signal?: AbortSignal,
+): Promise<ThumbnailResult> {
     const relay = apiBase()
     const scope = libraryViewScope()
     if (!scope) return { url: null, fresh: Promise.resolve(undefined) }
     const key = `${scope}/${path}`
     const generation = thumbnailGeneration
-    const stillSelected = () => scope === libraryViewScope() && generation === thumbnailGeneration
+    const stillSelected = () => !signal?.aborted && scope === libraryViewScope() && generation === thumbnailGeneration
     const thumbHeaders = async () => {
         const token = await getAuthToken()
         return token && stillSelected() && scope === libraryViewScope(token)
@@ -190,7 +198,7 @@ export async function fetchThumbnail(path: string, beforeRevalidate?: Promise<vo
                 const headers = await thumbHeaders()
                 if (!headers) return undefined
                 if (cached.etag) headers['if-none-match'] = cached.etag
-                const r = await fetch(`${relay}${path}`, { headers })
+                const r = await fetch(`${relay}${path}`, { headers, signal })
                 if (!stillSelected()) return undefined
                 if (r.status === 304) return undefined
                 if (r.status === 204 || r.status === 404) {
@@ -218,7 +226,7 @@ export async function fetchThumbnail(path: string, beforeRevalidate?: Promise<vo
     try {
         const headers = await thumbHeaders()
         if (!headers) return { url: null, fresh: Promise.resolve(undefined) }
-        const r = await fetch(`${relay}${path}`, { headers })
+        const r = await fetch(`${relay}${path}`, { headers, signal })
         if (!stillSelected()) return { url: null, fresh: Promise.resolve(undefined) }
         if (r.status === 204 || r.status === 404) {
             missCache.set(key, Date.now())

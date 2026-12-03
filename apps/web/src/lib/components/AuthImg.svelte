@@ -14,6 +14,7 @@
         placeholder = '',
         refreshKey = 0,
         beforeRevalidate,
+        watchThumbnail,
     }: {
         paths: string[]
         alt?: string
@@ -22,6 +23,7 @@
         placeholder?: string
         refreshKey?: number
         beforeRevalidate?: Promise<void>
+        watchThumbnail?: (path: string, onChange: () => void) => () => void
     } = $props()
 
     let url = $state<string | null>(null)
@@ -30,7 +32,13 @@
 
     // `paths` is rebuilt inline on every refresh, so dedupe by value (not
     // identity) and never null `url` while re-resolving, to avoid flashing.
-    const requestKey = $derived(JSON.stringify([refreshKey, ...paths]))
+    let thumbnailRefresh = $state(0)
+    $effect(() => {
+        const unsubscribe = paths.filter(isThumbnail).map(path =>
+            watchThumbnail?.(path, () => { thumbnailRefresh++ }))
+        return () => { for (const stop of unsubscribe) stop?.() }
+    })
+    const requestKey = $derived(JSON.stringify([refreshKey, thumbnailRefresh, ...paths]))
     let lastKey = ''
     let attempt = 0
     let retryTick = $state(0)
@@ -39,18 +47,20 @@
         const key = requestKey
         if (key === lastKey) return
         lastKey = key
-        let cancelled = false
+        const controller = new AbortController()
+        const { signal } = controller
+        let retryTimer: ReturnType<typeof setTimeout> | undefined
         const candidates = untrack(() => paths)
         void (async () => {
             for (const p of candidates) {
                 if (isThumbnail(p)) {
-                    const result = await fetchThumbnail(p, beforeRevalidate)
-                    if (cancelled) return
+                    const result = await fetchThumbnail(p, beforeRevalidate, signal)
+                    if (signal.aborted) return
                     if (result.url) {
                         url = result.url
                         // swap when newer bytes land; null (thumbnail gone) keeps last known image
                         void result.fresh.then((freshUrl) => {
-                            if (cancelled || freshUrl === undefined) return
+                            if (signal.aborted || freshUrl === undefined) return
                             if (freshUrl) url = freshUrl
                         })
                         return
@@ -58,33 +68,34 @@
                     continue
                 }
                 const u = await fetchBlobUrl(p)
-                if (cancelled) return
+                if (signal.aborted) return
                 if (u) {
                     url = u
                     return
                 }
             }
             // fall back to placeholder only if nothing to show; stale beats a flash to empty
-            if (!cancelled && url === null) {
+            if (!signal.aborted && url === null) {
                 // failure may be transient (401/5xx); retry with backoff. Genuine
                 // absences stay cheap since the negative cache serves retries from memory
                 lastKey = ''
                 if (attempt < 3) {
                     const delay = 1500 * 2 ** attempt
                     attempt++
-                    setTimeout(() => {
-                        if (!cancelled) lastKey = ''
+                    retryTimer = setTimeout(() => {
+                        lastKey = ''
                         retryTick++
                     }, delay)
                 } else {
                     attempt = 0
                 }
-            } else if (!cancelled) {
+            } else if (!signal.aborted) {
                 attempt = 0
             }
         })()
         return () => {
-            cancelled = true
+            controller.abort()
+            clearTimeout(retryTimer)
         }
     })
 </script>
