@@ -537,9 +537,11 @@ test('an interrupted ordinary snapshot remains downloadable after a rewind and r
 test('the strict local snapshot transaction keeps the pending edit if retirement aborts', async ({ page, baseURL }) => {
     const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
     const snapshot = `/api/documents/${doc}/pages/${sheet}/snapshot`
-    let writes = 0
+    const writes: string[] = []
     page.on('request', request => {
-        if (new URL(request.url()).pathname === snapshot && request.method() === 'PUT') writes++
+        const path = new URL(request.url()).pathname
+        if (path === snapshot && request.method() === 'PUT') writes.push('snapshot')
+        if (path === snapshot + '-batch' && request.method() === 'POST') writes.push('snapshot-batch')
     })
     await page.route(`${baseURL}/api/**`, route => {
         const headers = route.request().headers()
@@ -571,21 +573,28 @@ test('the strict local snapshot transaction keeps the pending edit if retirement
             IDBObjectStore.prototype.put = put
             IDBObjectStore.prototype.delete = remove
         }
-        await session.apply([{ type: 'create-layer', label: 'Keep pending until sealed' }])
+        // Layer creation uses the current relay's exact receipt path. Use a
+        // visibility change to exercise the ordinary snapshot draft transaction.
+        const layer = session.document.layers()[0]
+        if (!layer?.visible) throw new Error('Expected a visible default layer')
+        const { part1, part2 } = layer.nodeId
+        const authorUuid = session.document.authorTable().get(part1)?.toLowerCase() ?? null
+        await session.apply([{ type: 'set-layer-visible', layer: { authorUuid, clock: part2 }, visible: false }])
     })
     await page.waitForFunction(() => (window as any).snapshotSealFailed)
     expect(await page.evaluate(async () => {
         const session = (window as any).__weftController.session
         return { raw: !!await session.storage.get(session.pendingKey()), drafts: await session.localSnapshotDraftIds() }
     })).toEqual({ raw: true, drafts: [] })
-    expect(writes).toBe(0)
+    expect(writes).toEqual([])
     await page.evaluate(async () => {
         const w = window as any
         w.resumeSnapshotSeal()
         await w.__weftController.session.reconcile()
     })
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
-    expect(writes).toBe(1)
+    expect(writes).toEqual(['snapshot'])
+    expect(await page.evaluate(() => (window as any).__weftController.session.document.layers()[0]?.visible)).toBe(false)
 })
 
 for (const mode of ['development', 'self-host password']) {
