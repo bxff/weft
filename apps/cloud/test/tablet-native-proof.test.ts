@@ -1,5 +1,8 @@
 import { expect, test } from 'bun:test'
 import type { Database } from 'bun:sqlite'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Pen, PenColor, RmDocument, crdtId } from '@weft/rm-format'
 import { encodeSnapshot } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
@@ -330,6 +333,63 @@ test('a content-addressed legacy page can advance while a different relay holds 
     } finally {
         consistent.stop()
         divergent.stop()
+    }
+})
+
+test.each(['first upload', 'identical shared copy', 'CAS predecessor'] as const)('a legacy upload keeps its acknowledged tablet proof through feed pruning and restart (%s)', async (scenario) => {
+    const directory = mkdtempSync(join(tmpdir(), 'weft-legacy-native-proof-'))
+    const path = join(directory, 'relay.db')
+    let cloud = startCloud({ port: 0, db: path })
+    const request = (endpoint: string, token: string, init: RequestInit = {}) => {
+        const headers = new Headers(init.headers)
+        headers.set('x-device-token', token)
+        return cloud.fetch(new Request('http://localhost' + endpoint, { ...init, headers }))
+    }
+    try {
+        const token = cloud.store.mintDeviceToken(account, 'tablet')
+        const base = native(10)
+        const offered = scenario === 'CAS predecessor' ? native(20) : base
+        const next = native(30)
+        const sha = digest(base)
+        const offeredSha = digest(offered)
+        const identical = scenario === 'identical shared copy'
+        if (scenario !== 'first upload') {
+            expect(cloud.store.putPage(...pageKey, '', base, 'legacy-browser')).toEqual({ revision: sha })
+        }
+        if (identical) {
+            const existing = cloud.store.mintDeviceToken(account, 'existing tablet')
+            const observed = await request(api + '/rm', existing)
+            expect(observed.status).toBe(200)
+            await observed.arrayBuffer()
+        }
+        const before = cloud.store.changesSince(account, 0)
+        const uploaded = await request(api + '/rm-with-history', token, {
+            method: 'PUT', headers: { 'x-base-revision': scenario === 'first upload' ? '' : sha }, body: Buffer.from(offered),
+        })
+        expect(uploaded.status).toBe(200)
+        expect(uploaded.headers.get('x-weft-native-history')).toBe('1')
+        expect(await uploaded.json()).toEqual({ revision: offeredSha, nativeSha256: offeredSha, ...(identical && { merged: false }) })
+        if (identical) expect(cloud.store.changesSince(account, 0)).toEqual(before)
+        expect(cloud.store.putPage(...pageKey, offeredSha, next, 'legacy-browser')).toEqual({ revision: digest(next) })
+
+        const { db } = cloud.store as unknown as { db: Database }
+        db.run('UPDATE changes SET created_at=0 WHERE user_id=? AND doc=? AND page=? AND revision=?', [...pageKey, sha])
+        expect(cloud.store.pruneChanges(30 * 24 * 60 * 60_000)).toBe(1)
+        cloud.stop()
+        cloud.store.close()
+        cloud = startCloud({ port: 0, db: path })
+
+        const headers = { 'x-weft-native-history': '1', 'x-base-revision': sha, 'x-weft-native-base-sha256': sha }
+        const sibling = cloud.store.mintDeviceToken(account, 'other tablet')
+        expect((await request(api + '/rm', sibling, { headers })).status).toBe(412)
+        const response = await request(api + '/rm', token, { headers })
+        expect(response.status).toBe(200)
+        expect(response.headers.get('x-weft-native-base-verified')).toBe('1')
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(next)
+    } finally {
+        cloud.stop()
+        cloud.store.close()
+        rmSync(directory, { recursive: true, force: true })
     }
 })
 

@@ -1477,8 +1477,11 @@ export class CloudStore {
     bytes: Uint8Array,
     originClient: string,
     requireLegacyMode = false,
-  ): { revision: string } | { conflict: string; modeChanged?: true } {
+    historyToken?: string,
+  ): { revision: string } | { conflict: string; modeChanged?: true; authorizationChanged?: true } {
     return this.publishPage(userId, doc, page, () => {
+      const historyDevice = historyToken ? this.observationDevice(userId, historyToken) : null;
+      if (historyToken && !historyDevice) return { conflict: "", authorizationChanged: true } as const;
       if (requireLegacyMode && this.isOpModePage(userId, doc, page)) {
         return { conflict: this.deviceRevision(userId, doc, page), modeChanged: true } as const;
       }
@@ -1509,6 +1512,12 @@ export class CloudStore {
         this.latestSnapshot(userId, doc, page) !== null
       ) {
         this.seedBase(userId, doc, page, bytes);
+      }
+      if (historyDevice) {
+        // The acknowledged blob and its CAS predecessor can outlive the feed rows.
+        this.offerNativeObservation(userId, doc, page, historyDevice,
+          { revision, sha256: revision },
+          currentRev ? { revision: currentRev, sha256: currentRev } : undefined);
       }
       return { revision };
     });
@@ -2269,8 +2278,12 @@ export class CloudStore {
           throw new SharedTabletBaseUnavailable();
         }
         if (Buffer.compare(blob.bytes, bytes) === 0) {
-          // Lost ACK or a replica beginning with identical bytes. No write or
-          // mode change is needed to acknowledge the current legacy revision.
+          // Lost ACK or a replica beginning with identical bytes. Acknowledge
+          // the current legacy revision without publishing a new page version.
+          if (historyDevice) {
+            this.offerNativeObservation(user, doc, page, historyDevice,
+              { revision: blob.revision, sha256: blob.revision });
+          }
           return {
             revision: blob.revision, changed: false, merged: false,
             ...(nativeProof && { nativeSha256: blob.revision }),
