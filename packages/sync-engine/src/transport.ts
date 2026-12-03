@@ -135,6 +135,7 @@ export interface Transport {
         snapshotSeq?: number,
         observeAuthority?: ObserveOperationAuthority,
         expectedAuthority?: string,
+        expectedReadScope?: string,
     ): Promise<OpRecord[]>
     /** Latest whole-page snapshot, or null. `opSeq` is the op-log head folded
      *  into it: reconstruct = these bytes + opsSince(opSeq). `ifSeqGt` makes
@@ -147,6 +148,7 @@ export interface Transport {
         page: string,
         ifSeqGt?: number,
         observeAuthority?: ObservePageAuthority,
+        expectedReadScope?: string,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Send a previously staged publication, with no legacy fallback. */
     readonly usesRelayIncarnation?: boolean

@@ -25,7 +25,7 @@ import { decodeSnapshot, decodeSnapshotBatch, encodeSnapshot, encodeSnapshotBatc
 import { applyMoveRewrites, auditOverlay, reconcile as reconcilePolicy } from './reconciler'
 import { isImagePublicationAuthority, decodeImagePublication, encodeImagePublication, type ImagePublication, decodeImageIntent, encodeImageIntent, type ImageIntent, ImagePublicationRefused, holdImage, type HeldImage } from './image-publication'
 import { sameBytes, type KeyValueStorage, type StoragePair } from './storage'
-import type { ObservedCheckpoint, OpRecord, PageEvent, Transport } from './transport'
+import type { ObservedCheckpoint, ObserveOperationAuthority, OpRecord, PageEvent, Transport } from './transport'
 import {
     EngineFailure,
     type FailureReport,
@@ -1700,11 +1700,16 @@ export class OfflineSession {
                     return
                 }
                 // Catch up before publishing a snapshot for an incomplete op.
-                const skippedTail = await this.pullOps(gen)
+                const tail = await this.pullOps(gen)
                 await this.pendingWrites
-                if (skippedTail && this.pendingOps.length && gen === this.generation && !this.disposed) {
-                    await this.pullOps(gen)
+                // The first view may use a coherent tail fetched while the
+                // checkpoint streamed. Close that observation window before
+                // publishing local work or reporting the page as synced.
+                if (tail && (tail !== 'live' || this.pendingOps.length) && gen === this.generation && !this.disposed) {
+                    const scope = tail === 'live' ? undefined : tail.scope
+                    await this.pullOps(gen, false, undefined, true, scope)
                     await this.pendingWrites
+                    this.verifyPullScope(scope)
                 }
                 if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
                 // Cache-primary promotion can adopt a guarded queue during the pull.
@@ -2344,6 +2349,10 @@ export class OfflineSession {
         this.parkedRepairs.delete(patch.shapeId)
     }
 
+    private verifyPullScope(scope?: string): void {
+        if (scope !== undefined && this.opts.eraseEvidenceScope?.() !== scope) throw this.heldForRelayAuthority()
+    }
+
     /** Stage the snapshot and its operation tail before replacing the current page. */
     private async pullOps(
         gen: number,
@@ -2358,7 +2367,9 @@ export class OfflineSession {
             complete?: (snapshotOpSeq: number) => void
         },
         persistCheckpoint = true,
-    ): Promise<boolean> {
+        readScope?: string,
+    ): Promise<false | 'live' | { scope: string | undefined }> {
+        this.verifyPullScope(readScope)
         const active = () => gen === this.generation && !this.disposed && receiptFold?.active?.() !== false
         const connection = this.transport.pageEventsConnection
         const imageScope = this.imagePrefix()
@@ -2424,8 +2435,33 @@ export class OfflineSession {
         const verifyWarmExactCheckpoint = !!exactScope && !this.readScopedExactCheckpoint && !previousExact &&
             this.bootstrapped && !this.pendingOps.length && this.lastSnapshotSeq > 0
         if (verifyWarmExactCheckpoint) sinceSnapshot = undefined
-        const readSnapshot = (since?: number) => this.transport.getSnapshot!(this.docId, this.pageId, since, observeSnapshot)
-        let snap = await readSnapshot(sinceSnapshot)
+        // On a clean first open without a live socket, the snapshot's headers
+        // identify the required tail before the potentially large body arrives.
+        // Stage its records and proof together until we can accept both reads.
+        let coldTail: { seq: number; opSeq: number; take: () => Promise<OpRecord[]> } | undefined
+        const readSnapshot = (since?: number, overlapTail = false) => this.transport.getSnapshot!(
+            this.docId, this.pageId, since, (stamp, scope, guardedSave, basis) => {
+                observeSnapshot(stamp, scope, guardedSave, basis)
+                if (!overlapTail || !active() || coldTail || basis?.kind !== 'snapshot' ||
+                    (this.opts.eraseEvidenceScope && scope !== scopeAtStart)) return
+                let evidence: Parameters<ObserveOperationAuthority> | undefined
+                const tail = this.transport.opsSince!(this.docId, this.pageId, basis.opSeq, basis.seq,
+                    (...proof) => { evidence = proof }, undefined, scopeAtStart ?? undefined)
+                // The download can fail before the snapshot body is ready.
+                void tail.catch(() => {})
+                coldTail = { seq: basis.seq, opSeq: basis.opSeq, take: async () => {
+                    const records = await tail
+                    if (evidence) observeTail(...evidence)
+                    return records
+                } }
+            }, readScope)
+        // Account binding and exact-save admission need their original
+        // checkpoint read, followed by its fully scoped operation proof.
+        const overlapColdTail = !this.bootstrapped && !connection && !forceTail && !receiptFold && !exactScope &&
+            (!this.opts.eraseEvidenceScope || !!scopeAtStart) &&
+            !this.opts.guardedSaves && !this.publication && !this.ordinarySnapshot &&
+            !this.imagePublication && !this.pendingOps.length
+        let snap = await readSnapshot(sinceSnapshot, overlapColdTail)
         if (!active()) return false
         if (wantsOrdinaryBasis && checkpoint?.recoverableSnapshot && checkpoint.kind === 'unchanged' &&
             sinceSnapshot !== undefined && (!previousOrdinary ||
@@ -2481,12 +2517,23 @@ export class OfflineSession {
             connection !== undefined && connection === this.transport.pageEventsConnection &&
             this.pendingOps.length === 0
         let records: OpRecord[]
+        let earlyTail = false
         try {
-            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId,
-                snap?.opSeq ?? (replayedFromStart ? 0 : this.opCursor), snap?.seq ?? (replayedFromStart ? 0 : this.lastSnapshotSeq),
-                observeTail, expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined))
+            const tailAuthorityExpected = expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined)
+            if (skipTail) records = []
+            else if (snap && coldTail?.seq === snap.seq && coldTail.opSeq === snap.opSeq && tailAuthorityExpected === undefined) {
+                readScope = scopeAtStart ?? readScope
+                records = await coldTail.take()
+                this.verifyPullScope(readScope)
+                earlyTail = true
+            } else {
+                records = await this.transport.opsSince!(this.docId, this.pageId,
+                    snap?.opSeq ?? (replayedFromStart ? 0 : this.opCursor), snap?.seq ?? (replayedFromStart ? 0 : this.lastSnapshotSeq),
+                    observeTail, tailAuthorityExpected, readScope)
+            }
         } catch (e) {
             if (!active()) return false
+            this.verifyPullScope(readScope)
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
             resetInkHistory = true
@@ -2500,10 +2547,11 @@ export class OfflineSession {
             resetExactAuthority ||= belongsToNewExactAuthority()
             reset ||= this.bootstrapped && (belongsToNewImageAuthority() || resetExactAuthority)
             records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0,
-                observeTail, expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined))
+                observeTail, expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined), readScope)
         }
         while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
+        this.verifyPullScope(readScope)
         if (forcePhotoCheckpoint && !this.imagePublication && !this.photoReady(gen)) return false
         if (receiptFold?.scope && (snapshotScope !== receiptFold.scope || tailScope !== receiptFold.scope ||
             snapshotAuthority !== tailAuthority ||
@@ -2810,7 +2858,8 @@ export class OfflineSession {
                 ? this.opts.onPatchBatch([patch])
                 : this.opts.onPatch(patch))
         }
-        return skipTail
+        this.verifyPullScope(readScope)
+        return earlyTail ? { scope: readScope } : skipTail ? 'live' : false
     }
 
     /** Apply a decoded op batch: ink via the proven differ/reconcile path

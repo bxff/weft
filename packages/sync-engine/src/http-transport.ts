@@ -372,6 +372,10 @@ export class HttpTransport implements Transport {
         return { firstSeq, lastSeq }
     }
 
+    private verifyReadScope(actual: string | null, expected?: string): void {
+        if (expected !== undefined && actual !== expected) throw new EngineFailure({ _tag: 'Unauthorized' })
+    }
+
     async opsSince(
         doc: string,
         page: string,
@@ -379,6 +383,7 @@ export class HttpTransport implements Transport {
         snapshotSeq?: number,
         observeAuthority?: ObserveOperationAuthority,
         expectedAuthority?: string,
+        expectedReadScope?: string,
     ): Promise<OpRecord[]> {
         const records: OpRecord[] = []
         let cursor = sinceSeq
@@ -390,7 +395,8 @@ export class HttpTransport implements Transport {
         let scope: string | null | undefined
         for (;;) {
             const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`, {}, this.base, undefined,
-                observeAuthority ? (actual) => {
+                observeAuthority || expectedReadScope !== undefined ? (actual) => {
+                    this.verifyReadScope(actual, expectedReadScope)
                     scope = scope === undefined || scope === actual ? actual : null
                 } : undefined)
             const replyAuthority = r.headers.get('x-weft-snapshot-authority') || null
@@ -457,7 +463,7 @@ export class HttpTransport implements Transport {
         // Older relays have no generation stamp. Recheck before returning a
         // range, even when it was empty and local edits are waiting to publish.
         if (unstamped && snapshotSeq !== undefined) {
-            const latest = await this.getSnapshot(doc, page, snapshotSeq)
+            const latest = await this.getSnapshot(doc, page, snapshotSeq, undefined, expectedReadScope)
             if (latest && latest.seq > snapshotSeq) {
                 throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: latest.seq })
             }
@@ -473,6 +479,7 @@ export class HttpTransport implements Transport {
         page: string,
         ifSeqGt?: number,
         observeAuthority?: ObservePageAuthority,
+        expectedReadScope?: string,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
         let scope: string | null = null
         const r = await this.fetchOk(
@@ -480,7 +487,10 @@ export class HttpTransport implements Transport {
             ifSeqGt !== undefined
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
-            this.base, undefined, observeAuthority ? (actual) => { scope = actual } : undefined,
+            this.base, undefined, observeAuthority || expectedReadScope !== undefined ? actual => {
+                this.verifyReadScope(actual, expectedReadScope)
+                scope = actual
+            } : undefined,
         )
         if (observeAuthority && (r.ok || r.status === 304)) {
             const seq = r.headers.get('x-snapshot-seq')
