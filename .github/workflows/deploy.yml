@@ -6,11 +6,18 @@ on:
       - 'scripts/deploy-vps-ci.sh'
       - 'scripts/deploy-vps.sh'
       - 'scripts/test-deploy.sh'
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
+
+env:
+  DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 concurrency:
   group: deploy-vps-production
@@ -18,27 +25,35 @@ concurrency:
 
 jobs:
   preflight:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.ref == 'refs/heads/main' &&
+       (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == github.repository)))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
       - run: bash scripts/test-deploy.sh
       - name: Require a successful push CI run for this exact commit
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           green=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push \
-            --branch main --commit "$GITHUB_SHA" --status success --limit 1 --json headSha \
+            --branch main --commit "$DEPLOY_SHA" --status success --limit 1 --json headSha \
             --jq '.[0].headSha // ""')
-          [[ "$green" == "$GITHUB_SHA" ]] || { echo "CI has not passed on this exact main commit."; exit 1; }
+          [[ "$green" == "$DEPLOY_SHA" ]] || { echo "CI has not passed on this exact main commit."; exit 1; }
 
   vps:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -47,7 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
       - name: Stage and deploy the relay
         env:
@@ -63,4 +78,4 @@ jobs:
             echo "VPS deployment is disabled. Verify the dedicated production environment before enabling."
             exit 1
           fi
-          bash scripts/deploy-vps-ci.sh
+          GITHUB_SHA="$DEPLOY_SHA" bash scripts/deploy-vps-ci.sh
