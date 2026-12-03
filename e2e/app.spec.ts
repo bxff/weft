@@ -4,6 +4,7 @@
  * to the daemon.
  */
 
+import { openNotebookPanel } from './notebook-menu'
 import { test, expect, type Page } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
 import { RM_SCALE } from '../packages/rm-ink/src/index'
@@ -56,7 +57,7 @@ test('TEMPLATE PICKER (#60/C): choosing Blank clears the underlay and persists v
     await waitForSynced(page)
     await expect(page.getByTestId('template-underlay')).toBeVisible()
 
-    await page.getByTestId('template-toggle').click()
+    await openNotebookPanel(page, 'Page template')
     const patched = page.waitForResponse(
         (r) => r.url().includes(`/pages/${DEV_PAGE}`) && r.request().method() === 'PATCH',
     )
@@ -177,7 +178,7 @@ test('an inserted PDF note uses the native notebook border between source pages'
     await page.goto(`/app/${PDF}/${PDF_PAGE}`)
     await expectSource(445, 594) // redir 0 must still select the first source page
 
-    await strip.getByRole('link', { name: '›' }).click()
+    await strip.getByRole('link', { name: 'Next page' }).click()
     await expect(strip).toContainText('2 / 3')
     await waitForSynced(page)
     await expect(pdf).toHaveCount(0)
@@ -191,15 +192,22 @@ test('an inserted PDF note uses the native notebook border between source pages'
     expect(inkBox!.x).toBeGreaterThan(pageBox!.x)
     expect(inkBox!.x + inkBox!.width).toBeLessThan(pageBox!.x + pageBox!.width)
 
-    await strip.getByRole('link', { name: '›' }).click()
+    await strip.getByRole('link', { name: 'Next page' }).click()
     await expect(strip).toContainText('3 / 3')
     await expectSource(560, 400) // the second source page is rotated 90 degrees
 
-    await strip.getByRole('link', { name: '‹' }).click()
+    await strip.getByRole('link', { name: 'Previous page' }).click()
     await expect(strip).toContainText('2 / 3')
     await expect(template).toBeVisible()
     await expect(pdf).toHaveCount(0)
     await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(2216 * RM_SCALE)
+
+    await page.setViewportSize({ width: 320, height: 740 })
+    const nav = (await page.getByRole('navigation', { name: 'Notebook navigation' }).boundingBox())!
+    const next = (await strip.getByRole('link', { name: 'Next page' }).boundingBox())!
+    const sync = (await page.getByRole('button', { name: 'Cloud synced', exact: true }).boundingBox())!
+    expect(next.x + next.width).toBeLessThanOrEqual(nav.x + nav.width)
+    expect(sync.x - (nav.x + nav.width)).toBeGreaterThanOrEqual(8)
 })
 
 test('IMAGE page renders the embedded photo as a tldraw image shape (E26)', async ({ page }) => {
@@ -464,11 +472,7 @@ test('LAYERS: panel lists, visibility hides, active layer receives strokes', asy
         timeout: 30_000,
     })
 
-    // layers live behind a dock toggle
-    await expect(page.getByTestId('layers-toggle')).toBeVisible({
-        timeout: 20_000,
-    })
-    await page.getByTestId('layers-toggle').click()
+    await openNotebookPanel(page, 'Layers')
     // both layers listed; both strokes visible
     await expect(page.getByTestId('layers-panel')).toBeVisible()
     await expect(page.getByTestId('layer-row-Layer 1')).toBeVisible()

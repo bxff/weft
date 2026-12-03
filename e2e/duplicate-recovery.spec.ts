@@ -45,6 +45,7 @@ test('library checks tablet duplicates and copies only a confirmed current sourc
     expect(forbidden.status()).toBe(403)
 
     await page.goto(baseURL + '/library')
+    await page.getByRole('button', { name: 'Actions for Tablet copy' }).click()
     const recover = page.getByRole('button', { name: 'Recover shapes for Tablet copy' })
     await recover.click()
     const dialog = page.getByRole('dialog')

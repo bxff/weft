@@ -1,11 +1,17 @@
 <script lang="ts">
-    import { onMount } from 'svelte'
+    import { onMount, untrack } from 'svelte'
+    import ChevronLeft from '@lucide/svelte/icons/chevron-left'
+    import ChevronRight from '@lucide/svelte/icons/chevron-right'
+    import ArrowLeft from '@lucide/svelte/icons/arrow-left'
     import { afterNavigate, beforeNavigate } from '$app/navigation'
     import { page } from '$app/state'
     import Editor from '$lib/Editor.svelte'
+    import { librarySheetFrame, takeLibraryEntry } from '$lib/notebook-frame'
+    import { browser } from '$app/environment'
+    import { hasSavedPageCamera } from '$lib/tldraw/page-camera'
     import { cachedDocuments, resetTransport, transport } from '$lib/transport'
     import { readCachedDocumentList } from '$lib/library-cache'
-    import { getAuthToken, guardedPageScope, isKnownSignedOut, localPreferenceOwner, watchGuardedPageScope, type GuardedPageScope } from '$lib/auth'
+    import { getAuthToken, libraryViewScope, guardedPageScope, isKnownSignedOut, localPreferenceOwner, watchGuardedPageScope, type GuardedPageScope } from '$lib/auth'
     import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import type { DocumentInfo } from '@weft/sync-engine'
 
@@ -71,6 +77,7 @@
         }
         const changed = relayChanged || ownerChanged
         if (changed && !scopeChanged) {
+            libraryEntry = undefined
             resetTransport()
             reconnectRequired = true
         }
@@ -88,7 +95,15 @@
         if (type !== 'leave' && to?.url && opensAppPage(to.url) && checkNotebookScope()) cancel()
     })
 
+    let libraryEntry = $state.raw(untrack(() => browser ? takeLibraryEntry(docId, pageId, libraryViewScope()) : undefined))
+    const fromLibrary = $derived(!!libraryEntry && libraryEntry.doc === docId && libraryEntry.page === pageId)
+    const entryCover = $derived(fromLibrary && !hasSavedPageCamera(connection().cloudUrl, docId, pageId)
+        ? libraryEntry?.cover : undefined)
+    let viewportWidth = $state(0)
+    let viewportHeight = $state(0)
+    const frame = $derived(entryCover && librarySheetFrame(viewportWidth, viewportHeight, entryCover.aspect))
     afterNavigate(({ from, to }) => {
+        if (from?.route.id === '/app/[doc]/[page]' && from.url.pathname !== to?.url.pathname) libraryEntry = undefined
         if (to?.url && from?.url?.pathname !== to.url.pathname && !checkNotebookScope()) reconnectRequired = false
     })
 
@@ -145,6 +160,8 @@
         }
     })
 
+    const coverUrl = $derived(notebookReady && !scopeChanged && !reconnectRequired && !notebookReloadRequired &&
+        doc && entryCover ? entryCover.url : null)
     const pageIndex = $derived(doc?.pages.findIndex((p) => p.id === pageId) ?? -1)
     // Back into the folder this doc lives in, not the library root ('' and
     // 'trash' mean root).
@@ -155,50 +172,54 @@
     )
 </script>
 
-<div aria-hidden="true" class="wf-editor-surface pointer-events-none fixed inset-0"></div>
+<svelte:window bind:innerWidth={viewportWidth} bind:innerHeight={viewportHeight} />
 
-<!-- top-center: tldraw owns top-left (toolbar) and top-right (style panel) -->
-<div
+<div aria-hidden="true" class="notebook-desk wf-editor-surface pointer-events-none fixed inset-0"></div>
+
+<nav
+    aria-label="Notebook navigation"
     inert={scopeChanged || notebookReloadRequired || !notebookReady}
     class:invisible={!notebookReady || notebookReloadRequired}
-    class="fixed top-2 left-1/2 z-[250] flex max-w-[calc(100vw-16px)] -translate-x-1/2 flex-nowrap items-center gap-2 overflow-hidden border px-3 py-1.5 whitespace-nowrap sm:gap-3"
-    style="border-color: var(--gray-3); border-radius: var(--radius); background: color-mix(in srgb, var(--gray-1) 96%, transparent)"
+    class="notebook-navigation"
+    class:has-pages={doc && doc.pages.length > 1 && pageIndex >= 0}
 >
-    <a
-        href={backHref}
-        class="wf-nav"
-    >
-        ← Files
+    <a class="files-link" href={backHref} aria-label="Back to Library" title="Back to Library">
+        <ArrowLeft size={16} aria-hidden="true" />
+        <span class="files-label">Library</span>
     </a>
     {#if doc}
-        <span class="h-3.5 w-px" style="background: var(--gray-3)"></span>
-        <span class="max-w-24 truncate text-[13px] sm:max-w-48" style="color: var(--gray-f)">{doc.name}</span>
-        {#if doc.pages.length > 1}
-            <nav class="flex items-center gap-2" data-testid="page-strip">
+        <ChevronRight size={13} class="path-separator" aria-hidden="true" />
+        <h1 class="notebook-name" title={doc.name}>{doc.name}</h1>
+        {#if doc.pages.length > 1 && pageIndex >= 0}
+            <nav class="page-controls" data-testid="page-strip" aria-label="Notebook pages">
                 {#if pageIndex > 0}
-                    <a
-                        class="wf-nav px-1 text-[15px] leading-none"
-                        href={`/app/${docId}/${doc.pages[pageIndex - 1].id}`}>‹</a
-                    >
+                    <a href={`/app/${docId}/${doc.pages[pageIndex - 1].id}`} aria-label="Previous page" title="Previous page">
+                        <ChevronLeft size={16} aria-hidden="true" />
+                    </a>
                 {/if}
-                <span class="text-[11px]" style="color: var(--gray-7)">{pageIndex + 1} / {doc.pages.length}</span>
-                {#if pageIndex >= 0 && pageIndex < doc.pages.length - 1}
-                    <a
-                        class="wf-nav px-1 text-[15px] leading-none"
-                        href={`/app/${docId}/${doc.pages[pageIndex + 1].id}`}>›</a
-                    >
+                <span class="page-count" class:long-count={doc.pages.length > 99} aria-label={`Page ${pageIndex + 1} of ${doc.pages.length}`}>{pageIndex + 1}<span class="page-total">{` / ${doc.pages.length}`}</span></span>
+                {#if pageIndex + 1 < doc.pages.length}
+                    <a href={`/app/${docId}/${doc.pages[pageIndex + 1].id}`} aria-label="Next page" title="Next page">
+                        <ChevronRight size={16} aria-hidden="true" />
+                    </a>
                 {/if}
             </nav>
         {/if}
     {/if}
-</div>
+</nav>
 
 <!-- No {#key} here: a page/doc switch must not tear down and rebuild the tldraw
      editor (its mount is the dominant open cost). Editor persists across
      navigations and swaps only the page content on docId/pageId change. -->
-<div inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
+<div class="notebook-workspace" class:has-entry-cover={!!coverUrl}
+    style:--wf-cover-width={frame ? frame.width + 'px' : undefined}
+    style:--wf-cover-height={frame ? frame.height + 'px' : undefined}
+    style:--wf-cover-top={frame ? frame.top + 'px' : undefined}
+    style:--wf-opening-cover={coverUrl ? `url("${coverUrl}")` : undefined}
+    inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
     {#if notebookReady}
-        <Editor {docId} {pageId} {replica}
+        <Editor {docId} {pageId} {replica} {fromLibrary} coverAspect={coverUrl ? entryCover?.aspect : undefined}
+            notebookName={doc?.name}
             templateName={scopeChanged || reconnectRequired || notebookReloadRequired ? undefined : doc?.pages[pageIndex]?.template}
         />
     {/if}
@@ -206,8 +227,7 @@
 
 {#if scopeChanged || reconnectRequired || notebookReloadRequired || !notebookReady}
     <p role="status"
-        class="fixed top-14 left-1/2 z-[250] w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 border px-3 py-2 text-sm"
-        style="border-color: var(--gray-3); background: var(--gray-1)"
+        class="notebook-status fixed top-14 left-1/2 z-[252] w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 border px-3 py-2 text-sm"
     >
         {#if notebookReloadRequired}
             Notebook paused because the connection changed.
@@ -224,7 +244,109 @@
                 Checking notebook account…
             {/if}
         {:else}
-            Original connection selected. Switch pages or return to Files to reopen this notebook.
+            Original connection selected. Switch pages or return to the Library to reopen this notebook.
         {/if}
     </p>
 {/if}
+
+<style>
+    .notebook-navigation {
+        position: fixed;
+        top: var(--wf-editor-edge);
+        left: var(--wf-editor-edge);
+        z-index: 250;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        width: max-content;
+        max-width: min(46vw, 430px);
+        min-height: 40px;
+        padding: 2px 8px 2px 3px;
+        border: 1px solid var(--wf-line);
+        border-radius: var(--wf-ui-radius);
+        background: var(--wf-control);
+        color: var(--wf-ink);
+        font: 550 13px/1.3 var(--wf-ui-font);
+    }
+    .files-link, .page-controls, .page-controls a {
+        display: inline-flex;
+        align-items: center;
+    }
+    .files-link {
+        flex: none;
+        gap: 6px;
+        min-height: 34px;
+        padding-inline: 8px;
+        border-radius: 6px;
+        color: var(--wf-secondary);
+    }
+    .files-link:hover, .page-controls a:hover {
+        color: var(--wf-ink);
+        background: var(--wf-quiet);
+    }
+    .notebook-navigation :global(.path-separator) {
+        color: var(--wf-muted);
+        flex: none;
+    }
+    .notebook-name {
+        font-family: var(--font-mono);
+        font-weight: 500;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        padding-inline: 2px;
+    }
+    .page-controls {
+        flex: none;
+        margin-inline-start: 4px;
+        padding-inline-start: 3px;
+        border-inline-start: 1px solid var(--wf-line);
+        font: 500 11px/1.3 var(--font-mono);
+        font-variant-numeric: tabular-nums;
+        color: var(--wf-secondary);
+    }
+    .page-count { padding: 0 4px; white-space: nowrap; }
+    .page-controls a {
+        justify-content: center;
+        width: 32px;
+        height: 34px;
+        border-radius: 6px;
+    }
+    .notebook-navigation a:focus-visible {
+        outline: 2px solid var(--wf-accent);
+        outline-offset: -1px;
+    }
+    .notebook-status {
+        border-color: var(--wf-line);
+        border-radius: var(--wf-ui-radius);
+        background: var(--wf-control);
+        color: var(--wf-ink);
+        font-family: var(--wf-ui-font);
+    }
+    @media (max-width: 640px) {
+        .notebook-navigation { max-width: calc(100vw - 180px); }
+        .files-link { width: 36px; justify-content: center; padding: 0; }
+        .files-label, .notebook-navigation :global(.path-separator) { display: none; }
+        .page-controls { padding-inline-start: 0; margin-inline-start: 0; }
+        .page-controls a { width: 28px; }
+    }
+    @media (max-width: 375px) {
+        .notebook-navigation.has-pages {
+            max-width: calc(100vw - 172px);
+            gap: 0;
+            padding-inline: 2px;
+        }
+        /* The menu carries the full title when the page controls fill the chip. */
+        .has-pages .notebook-name {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            clip-path: inset(50%);
+        }
+        .has-pages .files-link { width: 32px; }
+        .has-pages .page-controls a { width: 31px; }
+        .has-pages .page-count { padding-inline: 1px; word-spacing: -0.08em; }
+        .has-pages .long-count .page-total { display: none; }
+    }
+</style>

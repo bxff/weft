@@ -1,0 +1,311 @@
+.wf-device-text-icon {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    flex: none;
+}
+
+.wf-device-text-icon svg {
+    display: block;
+    width: 22px;
+    height: 22px;
+}
+
+/* Match the document shell while leaving the SDK's ink palette intact. */
+.wf-editor-root .tl-container {
+    --tl-color-background: var(--wf-desk);
+    --tl-color-grid: #c0bcb2;
+    --tl-color-panel: var(--wf-control);
+    --tl-color-panel-contrast: var(--wf-rule);
+    --tl-color-panel-overlay: rgb(252 251 248 / 98%);
+    --tl-color-panel-transparent: transparent;
+    --tl-color-low: var(--wf-control);
+    --tl-color-low-border: var(--wf-line);
+    --tl-color-muted-0: var(--wf-chrome);
+    --tl-color-muted-1: var(--wf-rule);
+    --tl-color-muted-2: var(--wf-quiet);
+    --tl-color-hint: var(--wf-accent-wash);
+    --tl-color-divider: var(--wf-line);
+    --tl-color-text: var(--wf-ink);
+    --tl-color-text-0: var(--wf-ink);
+    --tl-color-text-1: var(--wf-secondary);
+    --tl-color-text-3: var(--wf-muted);
+    --tl-color-text-disabled: #757970;
+    --tl-color-tooltip: #101217;
+    --tl-color-selected-contrast: #fff;
+    --tl-color-primary: var(--wf-accent);
+    --tl-color-focus: var(--wf-accent);
+    --tl-color-selected: var(--wf-accent);
+    --tl-shadow-1: var(--wf-ui-shadow);
+    --tl-shadow-2: var(--wf-ui-shadow);
+    --tl-shadow-3: var(--wf-popover-shadow);
+    --tl-shadow-4: var(--wf-popover-shadow);
+}
+
+.wf-editor-root :is(.tlui-layout, .tlui-toast__container, .tlui-dialog__content, .tlui-menu, .tlui-popover) {
+    font-family: var(--wf-ui-font);
+}
+
+.wf-editor-root .tlui-layout {
+    --tl-color-selected: var(--wf-accent);
+    --tl-color-selected-contrast: #fff;
+    --wf-tool-gutter: var(--wf-editor-edge);
+}
+
+.wf-editor-root .tlui-navigation-panel,
+.wf-editor-root .wf-tool-palette,
+.wf-editor-root .wf-workspace-menu > button {
+    border: 1px solid var(--tl-color-divider);
+    border-radius: var(--wf-ui-radius);
+    background: var(--tl-color-panel);
+    box-shadow: var(--tl-shadow-1);
+}
+
+.wf-editor-root .wf-workspace-menu {
+    position: absolute;
+    top: var(--wf-tool-gutter);
+    right: var(--wf-tool-gutter);
+}
+
+.wf-editor-root .wf-workspace-menu > button {
+    pointer-events: auto;
+    width: 40px;
+    height: 40px;
+}
+
+.wf-editor-root .wf-workspace-menu > button:hover {
+    background: var(--wf-quiet);
+}
+
+.wf-editor-root .tlui-navigation-panel {
+    left: var(--wf-tool-gutter);
+    bottom: calc(var(--wf-tool-gutter) + var(--tl-sab));
+}
+
+.wf-editor-root .wf-fit-page {
+    width: auto;
+    padding-inline: 10px;
+    white-space: nowrap;
+}
+
+.wf-editor-root .wf-fit-page::before {
+    position: absolute;
+    inset: 10px auto 10px 0;
+    border-inline-start: 1px solid var(--tl-color-divider);
+    content: '';
+    pointer-events: none;
+}
+
+.wf-editor-root .tlui-navigation-panel::before {
+    display: none;
+}
+
+.wf-style-panel-heading {
+    border-bottom: 1px solid var(--tl-color-divider);
+    padding: 8px 5px 7px;
+    font-size: 12px;
+    font-weight: 650;
+    line-height: 1.4;
+    color: var(--tl-color-text-1);
+}
+
+.wf-editor-root .tlui-style-panel__section {
+    padding-block: 3px;
+}
+
+.wf-editor-root .tlui-style-panel__section:empty {
+    padding: 0;
+}
+
+.wf-editor-root .wf-tool-palette {
+    display: flex;
+    align-items: center;
+    max-width: calc(100% - 2 * var(--wf-tool-gutter));
+    margin-bottom: calc(var(--wf-tool-gutter) + var(--tl-sab));
+    pointer-events: auto;
+}
+
+.wf-editor-root .tlui-main-toolbar--horizontal {
+    padding-bottom: 0;
+}
+
+.wf-editor-root .tlui-main-toolbar__tools {
+    box-shadow: none;
+    background: transparent;
+}
+
+.wf-editor-root .wf-style-trigger,
+.wf-editor-root .tlui-main-toolbar__mobile-style-panel {
+    margin-inline: 2px 4px;
+    border-inline-start: 1px solid var(--wf-line);
+    padding-inline-start: 2px;
+}
+
+.wf-editor-root .tlui-main-toolbar__inner {
+    gap: 0;
+}
+
+.wf-editor-root .tlui-main-toolbar__tools {
+    background: transparent;
+    border-color: transparent;
+}
+
+.wf-editor-root :is(.wf-style-trigger, .tlui-main-toolbar__mobile-style-panel) {
+    position: relative;
+}
+
+.wf-editor-root :is(.wf-style-trigger, .tlui-main-toolbar__mobile-style-panel)::before {
+    position: absolute;
+    inset: 10px auto 10px 0;
+    border-inline-start: 1px solid var(--tl-color-divider);
+    content: '';
+    pointer-events: none;
+}
+
+.wf-editor-root [data-testid='mobile-styles.button'] .tlui-icon {
+    border: 1px solid var(--wf-muted);
+    border-radius: 50%;
+    mask: none !important;
+    width: 13px;
+    height: 13px;
+}
+
+@media (max-width: 640px) {
+    .wf-editor-root .tlui-layout__mobile .tlui-main-toolbar--horizontal .tlui-button__tool {
+        width: 40px;
+    }
+
+    .wf-editor-root .tlui-main-toolbar__inner {
+        gap: 3px;
+    }
+
+    .wf-editor-root .tlui-layout[data-iseditinganything='true'] .wf-tool-palette {
+        visibility: hidden;
+    }
+}
+
+.wf-editor-root .tlui-main-toolbar__overflow-content {
+    border: 1px solid var(--tl-color-divider);
+    border-radius: var(--wf-ui-radius);
+}
+
+.wf-editor-root .tlui-tooltip {
+    color: #f0f1f5;
+    border-radius: 6px;
+    padding: 5px 9px;
+    font: 500 12px/1.4 var(--wf-ui-font);
+}
+
+/* Separate navigation tools from marks and creation tools from overflow. */
+.wf-editor-root .tlui-main-toolbar--horizontal .tlui-main-toolbar__tools
+    :is([data-testid='tools.draw'], .tlui-main-toolbar__overflow)::before {
+    position: absolute;
+    inset: 13px auto 13px 0;
+    border-inline-start: 1px solid var(--tl-color-divider);
+    content: '';
+    pointer-events: none;
+}
+
+.wf-editor-root .wf-focus-trigger {
+    flex: none;
+    width: 40px;
+    height: 40px;
+    margin-inline-end: 3px;
+    border-radius: 6px;
+    font-size: 12px;
+}
+
+.wf-editor-root .wf-focus-trigger-suffix { display: none; }
+
+@media (min-width: 1024px) {
+    .wf-editor-root .wf-focus-trigger { width: auto; padding-inline: 9px; }
+    .wf-editor-root .wf-focus-trigger-suffix { display: inline; }
+}
+
+.wf-editor-root .tlui-focus-button {
+    position: absolute;
+    bottom: calc(var(--wf-tool-gutter) + var(--tl-sab));
+    right: clamp(var(--wf-tool-gutter), var(--wf-focus-gutter, calc(50% - 48px)), calc(100% - 112px));
+    width: auto;
+    min-height: 40px;
+    gap: 5px;
+    padding-inline: 9px 12px;
+    border: 1px solid var(--tl-color-divider);
+    border-radius: var(--wf-ui-radius);
+    background: var(--tl-color-panel);
+    box-shadow: var(--tl-shadow-1);
+    font-size: 12px;
+}
+
+.wf-editor-root .tlui-focus-button .tlui-icon { display: none; }
+
+.wf-editor-root .tlui-focus-button::before {
+    content: 'Show tools';
+    order: 1;
+}
+
+.wf-editor-root :is(.wf-focus-trigger, .tlui-focus-button):hover {
+    background: var(--wf-quiet);
+}
+
+
+.wf-editor-root .wf-menu-document-name {
+    max-width: 16rem;
+    padding: 8px 12px 6px;
+    color: var(--wf-secondary);
+    font-size: 12px;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+}
+
+/* Keep both text choices legible in the existing overflow on touch screens. */
+@media (any-pointer: coarse) {
+    .wf-editor-root :is(.wf-focus-trigger, .tlui-focus-button) {
+        min-width: 44px;
+        min-height: 44px;
+    }
+
+    .wf-editor-root .wf-focus-trigger { margin-inline-end: 1px; }
+
+    .wf-editor-root .tlui-main-toolbar__overflow-content { touch-action: pan-y; }
+
+    .wf-editor-root .tlui-main-toolbar__overflow-content .tlui-button {
+        min-width: 44px;
+        min-height: 44px;
+        margin: 0;
+    }
+
+    .wf-editor-root .tlui-main-toolbar__overflow-content :is(
+        [data-testid='tools.more.device-text'], [data-testid='tools.more.text']
+    ) {
+        display: flex;
+        grid-row: 1;
+        width: auto;
+        min-height: 44px;
+        gap: 6px;
+        margin: 0;
+        padding-inline: 8px;
+    }
+
+    .wf-editor-root .tlui-main-toolbar__overflow-content [data-testid='tools.more.device-text'] {
+        grid-column: 1 / 3;
+    }
+
+    .wf-editor-root .tlui-main-toolbar__overflow-content [data-testid='tools.more.text'] {
+        grid-column: 3 / 5;
+    }
+
+    .wf-editor-root .tlui-main-toolbar__overflow-content :is(
+        [data-testid='tools.more.device-text'], [data-testid='tools.more.text']
+    )::before {
+        content: attr(aria-label);
+        order: 1;
+        font-size: 12px;
+        white-space: nowrap;
+    }
+
+    .wf-editor-root .tlui-main-toolbar__overflow-content [data-testid='tools.more.text']::before {
+        content: 'Canvas text';
+    }
+}

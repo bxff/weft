@@ -31,8 +31,8 @@
 >
     <SiteHeader />
 
-    <!-- Main: single dense column, terminal-doc style -->
     <main>
+        <h1 class="sr-only">Weft for reMarkable notebooks</h1>
         <div>
             <p class="my-4 first:mt-0 last:mb-0" style="color: var(--gray-e)">
                 weft syncs reMarkable notebooks with a browser editor using the tablet&rsquo;s
@@ -42,18 +42,18 @@
             </p>
 
             <!-- Primary action: sign in (hosted). -->
-            <p class="my-6">
+            <p class="my-6 flex flex-wrap items-center gap-x-6 gap-y-2">
                 {#if userLabel}
                     <a href="/library" class="wf-cta">Open your notes</a>
-                    <a href={docsUrl()} class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Read the docs &rarr;</a>
+                    <a href={docsUrl()} class="wf-link whitespace-nowrap">Read the docs &rarr;</a>
                 {:else if showSignIn}
                     <button type="button" class="wf-cta" onclick={() => void signIn()}>Sign in or sign up</button>
-                    <a href={docsUrl()} class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Read the docs &rarr;</a>
+                    <a href={docsUrl()} class="wf-link whitespace-nowrap">Read the docs &rarr;</a>
                 {:else}
                     {#if ready}<a href="/library" class="wf-cta">Open your notes</a>{/if}
-                    <a href={docsUrl()} class="wf-link" style:margin-left={ready ? '1rem' : undefined} style="display: inline-block; white-space: nowrap">Read the docs &rarr;</a>
+                    <a href={docsUrl()} class="wf-link whitespace-nowrap">Read the docs &rarr;</a>
                 {/if}
-                <a href="https://youtu.be/hZe5F_M9wms" class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Demo &rarr;</a>
+                <a href="https://youtu.be/hZe5F_M9wms" class="wf-link whitespace-nowrap">Demo &rarr;</a>
             </p>
 
             {#if heroImage}

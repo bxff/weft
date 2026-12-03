@@ -6,7 +6,8 @@
  * op-mode session re-bootstraps from the pinned checkpoint.
  */
 
-import { announceDockOpen, onOtherDockOpen } from './dock'
+import { DockPanel } from './DockPanel'
+import { watchDockOpen } from './dock'
 import { useCallback, useEffect, useState } from 'react'
 import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
 import { getAuthToken, hostedAccountRequest, localPreferenceOwner, selfHostJwt } from '../auth'
@@ -44,7 +45,7 @@ async function scopedHistoryHeaders(scope: HistoryScope): Promise<Record<string,
 
 export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string }) {
     const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('history', () => setOpen(false)), [])
+    useEffect(() => watchDockOpen('history', setOpen), [])
     const [rows, setRows] = useState<TimelineRow[]>([])
     const [head, setHead] = useState(0)
     // Truncation floor: points below it were deleted by retention and cannot
@@ -187,35 +188,16 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
         }
     }, [load, postHistory, reportError])
 
-    const badge: React.CSSProperties = {
-        cursor: 'pointer',
-    }
-
     return (
         <>
-            <button
-                data-testid="history-toggle"
-                className="wf-dock-item"
-                data-active={open}
-                style={badge}
-                onClick={() =>
-                    setOpen((v) => {
-                        if (!v) announceDockOpen('history')
-                        return !v
-                    })
-                }
-            >
-                history
-            </button>
             {open && (
-                <div data-testid="history-panel" className="wf-panel">
-                    <div className="wf-panel-head">history</div>
+                <DockPanel panel="history" title="History">
                     <div className="wf-panel-body">
                     {error && (
-                        <div style={{ color: 'var(--gray-7)', padding: 6 }}>{error}</div>
+                        <div style={{ color: 'var(--wf-muted)', padding: 6 }}>{error}</div>
                     )}
                     {!error && rows.length === 0 && (
-                        <div style={{ padding: 6, color: 'var(--gray-5)' }}>no history yet</div>
+                        <div style={{ padding: 6, color: 'var(--wf-muted)' }}>no history yet</div>
                     )}
                     {rows.map((row, i) => {
                         // Rows with a snapshot handle (checkpoints and merged
@@ -311,7 +293,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                                 }}
                                 style={{
                                     ...rowAction,
-                                    color: confirmClear ? 'var(--red)' : 'var(--gray-6)',
+                                    color: confirmClear ? 'var(--wf-error)' : 'var(--wf-muted)',
                                 }}
                             >
                                 {confirmClear
@@ -326,7 +308,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                         </div>
                     )}
                     </div>
-                </div>
+                </DockPanel>
             )}
         </>
     )

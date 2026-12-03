@@ -41,6 +41,7 @@ test('an ink-only notebook loads editor fonts only when the text uses them', asy
     const serif = page.waitForResponse(response => response.ok() &&
         /\/(?:IBMPlexSerif-Medium[^/]*\.woff2|WeftOverlaySerif\.woff)$/.test(new URL(response.url()).pathname),
     )
+    await page.getByTestId('mobile-styles.button').click()
     await page.getByTestId('style.font.serif').click()
     await serif
     await expect(label).toHaveCSS('font-family', /tldraw_serif/)

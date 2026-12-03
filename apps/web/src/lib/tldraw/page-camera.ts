@@ -31,6 +31,11 @@ function preferencePage(relay: string, docId: string, pageId: string): string | 
     }
 }
 
+export function hasSavedPageCamera(relay: string, docId: string, pageId: string): boolean {
+    const page = preferencePage(relay, docId, pageId)
+    return !!page && readViews().some(view => view.page === page)
+}
+
 /** Restore once at open and observe the SDK's local camera records. */
 export function restorePageCamera(editor: Editor, relay: string, docId: string, pageId: string, initial: Camera) {
     activeCameras.get(editor)?.()

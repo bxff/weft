@@ -4,9 +4,10 @@
  * it to the device's .content on its next pull. The underlay swaps
  * immediately via the optimistic onPicked callback.
  */
+import { DockPanel } from './DockPanel'
 import { useEffect, useState } from 'react'
 import { apiBase } from '../settings'
-import { announceDockOpen, onOtherDockOpen } from './dock'
+import { watchDockOpen } from './dock'
 import { authHeaders } from '../authedAsset'
 import { panelRow, rowMeta } from './panel-styles'
 
@@ -30,7 +31,7 @@ export function TemplatePanel({
     onPicked: (name: string) => void
 }) {
     const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('template', () => setOpen(false)), [])
+    useEffect(() => watchDockOpen('template', setOpen), [])
     const [templates, setTemplates] = useState<TemplateInfo[] | null>(null)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState<string | null>(null)
@@ -79,27 +80,12 @@ export function TemplatePanel({
 
     return (
         <>
-            <button
-                data-testid="template-toggle"
-                className="wf-dock-item"
-                data-active={open}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setOpen((o) => {
-                        if (!o) announceDockOpen('template')
-                        return !o
-                    })
-                }
-            >
-                template
-            </button>
             {open && (
-                <div data-testid="template-panel" className="wf-panel">
-                    <div className="wf-panel-head">page template</div>
+                <DockPanel panel="template" title="Page template">
                     <div className="wf-panel-body">
-                    {error && <div style={{ color: 'var(--red)', padding: 6 }}>{error}</div>}
+                    {error && <div style={{ color: 'var(--wf-error)', padding: 6 }}>{error}</div>}
                     {templates === null && !error && (
-                        <div style={{ color: 'var(--gray-7)', padding: 6 }}>loading…</div>
+                        <div style={{ color: 'var(--wf-muted)', padding: 6 }}>loading…</div>
                     )}
                     {templates !== null &&
                         ['Blank', ...templates.filter((t) => t.kind === 'json').map((t) => t.name)].map(
@@ -126,7 +112,7 @@ export function TemplatePanel({
                             },
                         )}
                     </div>
-                </div>
+                </DockPanel>
             )}
         </>
     )

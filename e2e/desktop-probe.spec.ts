@@ -1,4 +1,5 @@
 // Desktop visual-review screenshots (authenticated, real fixtures).
+import { openNotebookPanel } from './notebook-menu'
 import { test, expect } from '@playwright/test'
 import { useCloudMode } from './cloud-mode'
 
@@ -59,8 +60,7 @@ test('tablet-width guides show while ZOOMING (camera trigger)', async ({ page })
 test('move dialog screenshot (visual review)', async ({ page }) => {
     await page.goto('/library')
     await expect(page.getByText('Dev Notebook')).toBeVisible({ timeout: 20000 })
-    const card = page.getByText('Dev Notebook').locator('..').locator('..')
-    await card.hover()
+    await page.getByRole('button', { name: 'Actions for Dev Notebook' }).click()
     await page.getByTestId('move-open-11111111-1111-4111-a111-111111111111').click()
     await expect(page.getByTestId('move-dialog')).toBeVisible()
     await page.screenshot({ path: 'e2e/artifacts/move-dialog.png' })
@@ -71,17 +71,17 @@ test('move dialog screenshot (visual review)', async ({ page }) => {
 test('panel consistency screenshots (visual review)', async ({ page }) => {
     await page.goto('/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')
     await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30000 })
-    await page.getByTestId('layers-toggle').click()
+    await openNotebookPanel(page, 'Layers')
     await page.waitForTimeout(300)
     await page.screenshot({ path: 'e2e/artifacts/panel-layers.png' })
-    await page.getByTestId('history-toggle').click()
+    await openNotebookPanel(page, 'History')
     await page.waitForTimeout(600)
     await page.screenshot({ path: 'e2e/artifacts/panel-history.png' })
     await expect(page.getByRole('button', { name: 'Cloud synced', exact: true })).toBeVisible()
     await page.getByTestId('sync-status').click()
-    await expect(page.getByTestId('sync-panel')).toContainText('does not confirm which edits are saved on a tablet')
+    await expect(page.getByTestId('sync-panel')).toContainText('Check the tablet to confirm its saved edits.')
     await page.screenshot({ path: 'e2e/artifacts/panel-sync.png' })
-    await page.getByTestId('template-toggle').click()
+    await openNotebookPanel(page, 'Page template')
     await page.waitForTimeout(600)
     await page.screenshot({ path: 'e2e/artifacts/panel-template.png' })
 })

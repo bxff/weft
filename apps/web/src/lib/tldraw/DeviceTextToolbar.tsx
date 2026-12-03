@@ -31,12 +31,14 @@ function Buttons() {
     if (!textEditor) return null
     const heading = (level: 1 | 2 | 3) => ({
         name: `heading${level}`,
+        label: `Heading ${level}`,
         text: `H${level}`,
         isActive: textEditor.isActive('heading', { level }),
         run: () => textEditor.chain().focus().toggleHeading({ level }).run(),
     })
     const items: {
         name: string
+        label: string
         icon?: string
         text?: string
         isActive: boolean
@@ -47,24 +49,28 @@ function Buttons() {
         heading(3),
         {
             name: 'bulletList',
+            label: 'Bulleted list',
             icon: 'bulletList',
             isActive: textEditor.isActive('bulletList'),
             run: () => textEditor.chain().focus().toggleBulletList().run(),
         },
         {
             name: 'orderedList',
+            label: 'Numbered list',
             text: '1.',
             isActive: textEditor.isActive('orderedList'),
             run: () => textEditor.chain().focus().toggleOrderedList().run(),
         },
         {
             name: 'bold',
+            label: 'Bold',
             icon: 'bold',
             isActive: textEditor.isActive('bold'),
             run: () => toggleDeviceMark(textEditor, 'bold'),
         },
         {
             name: 'italic',
+            label: 'Italic',
             icon: 'italic',
             isActive: textEditor.isActive('italic'),
             run: () => toggleDeviceMark(textEditor, 'italic'),
@@ -75,7 +81,8 @@ function Buttons() {
             {items.map((item) => (
                 <TldrawUiToolbarButton
                     key={item.name}
-                    title={item.name}
+                    title={item.label}
+                    aria-label={item.label}
                     data-testid={`rich-text.${item.name}`}
                     type="icon"
                     isActive={item.isActive}

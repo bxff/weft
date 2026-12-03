@@ -10,8 +10,8 @@
     import type { PdfPreview } from './pdf-preview'
     import type { HeldImage } from '@weft/sync-engine'
 
-    let { docId, pageId, replica, templateName }: {
-        docId: string; pageId: string; replica?: NotebookReplica; templateName?: string
+    let { docId, pageId, replica, templateName, fromLibrary, coverAspect, notebookName }: {
+        docId: string; pageId: string; replica?: NotebookReplica; templateName?: string; fromLibrary: boolean; coverAspect?: number; notebookName?: string
     } = $props()
     const loadTemplate = createPageTemplateSource()
     $effect(() => {
@@ -223,7 +223,7 @@
             createElement = react.createElement
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
-            root.render(createElement(TldrawApp, { docId, pageId, replica, onController, loadTemplate, pdfPreview: openPdfPreview(docId, pageId) }))
+            root.render(createElement(TldrawApp, { docId, pageId, replica, onController, loadTemplate, fromLibrary, coverAspect, notebookName, pdfPreview: openPdfPreview(docId, pageId) }))
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
         return () => {
@@ -244,9 +244,10 @@
         const d = docId
         const p = pageId
         const current = replica
+        const name = notebookName
         const pdfPreview = openPdfPreview(d, p)
         if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController, loadTemplate, pdfPreview }))
+            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController, loadTemplate, fromLibrary, coverAspect, notebookName: name, pdfPreview }))
         }
     })
 </script>
@@ -254,11 +255,11 @@
 <div bind:this={container} class="fixed inset-0"></div>
 
 {#if imageRecoveryNeedsSecureConnection}
-    <p class="fixed bottom-3 left-3 z-[500] max-w-72 border bg-white px-3 py-2 text-xs text-black" data-testid="image-connection-help">
+    <p class="editor-notice image-notice" data-testid="image-connection-help">
         To recover interrupted photo uploads, open Weft over HTTPS or at localhost.
     </p>
 {:else if held.length || legacyHeld}
-    <details class="fixed bottom-3 left-3 z-[500] max-w-72 border bg-white px-3 py-2 text-xs text-black" data-testid="held-images">
+    <details class="editor-notice image-notice" data-testid="held-images">
         <summary>{held.length ? `${held.length} image ${held.length === 1 ? 'save needs' : 'saves need'} attention` : 'Older image draft needs attention'}</summary>
         {#if legacyHeld}<p class="my-2">An older draft is still on this browser, but its account cannot be verified. It was not sent again.</p>{/if}
         {#each held as job (job.id)}
@@ -277,12 +278,40 @@
         <span>Opening this page</span>
     </div>
 {:else if downloadFailed}
-    <div role="alert" class="fixed bottom-4 left-1/2 z-[500] -translate-x-1/2 rounded bg-white px-3 py-2 text-black">
+    <div role="alert" class="editor-notice save-notice">
         Could not load the editor.
         <button type="button" class="underline" onclick={() => window.location.reload()}>Reload page</button>
     </div>
 {:else if saving || saveError}
-    <div role="alert" class="fixed bottom-4 left-1/2 z-[500] -translate-x-1/2 bg-white p-3 text-black">
+    <div role="alert" class="editor-notice save-notice">
         {saving ? 'Saving your latest edits…' : saveError}
     </div>
 {/if}
+
+<style>
+    .editor-notice {
+        position: fixed;
+        z-index: 500;
+        bottom: calc(70px + env(safe-area-inset-bottom, 0px));
+        max-width: calc(100vw - 24px);
+        max-height: 52dvh;
+        overflow: auto;
+        padding: 10px 14px;
+        border: 1px solid var(--wf-line);
+        border-radius: var(--wf-ui-radius);
+        background: var(--wf-control);
+        color: var(--wf-ink);
+        font: 0.8125rem/1.5 var(--wf-ui-font);
+        box-shadow: var(--wf-popover-shadow);
+    }
+    .image-notice { left: 12px; width: min(20rem, calc(100vw - 24px)); }
+    .save-notice { left: 50%; transform: translateX(-50%); width: max-content; }
+    .editor-notice summary, .editor-notice button { cursor: pointer; }
+    .editor-notice button:focus-visible, .editor-notice summary:focus-visible {
+        outline: 2px solid var(--wf-accent);
+        outline-offset: 2px;
+    }
+    @media (max-width: 840px) {
+        .editor-notice { bottom: calc(112px + env(safe-area-inset-bottom, 0px)); }
+    }
+</style>

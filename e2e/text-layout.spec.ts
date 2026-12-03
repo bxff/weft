@@ -1,3 +1,4 @@
+import { openNotebookPanel } from './notebook-menu'
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import type { Editor, TLDrawShape, TLShapeId } from 'tldraw'
@@ -514,7 +515,7 @@ test('layer visibility reaches native ink and images below a nested group', asyn
             .map(shape => [shape.type, shape.opacity]))
     })
     await expect.poll(opacities).toEqual({ draw: 1, image: 1 })
-    await page.getByTestId('layers-toggle').click()
+    await openNotebookPanel(page, 'Layers')
     const eye = page.getByTestId('layer-eye-Layer 1')
     await eye.click()
     await expect.poll(opacities).toEqual({ draw: 0, image: 0 })
@@ -525,7 +526,7 @@ test('layer visibility reaches native ink and images below a nested group', asyn
     await page.reload()
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     await expect.poll(opacities).toEqual({ draw: 0, image: 0 })
-    await page.getByTestId('layers-toggle').click()
+    await openNotebookPanel(page, 'Layers')
     await eye.click()
     await expect.poll(opacities).toEqual({ draw: 1, image: 1 })
 })

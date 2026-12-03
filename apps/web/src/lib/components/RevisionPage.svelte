@@ -63,11 +63,11 @@
     })
 </script>
 
-<div class="relative">
+<div class="revision-sheet relative">
     <div bind:this={host} aria-hidden={tabletImage && view === 'tablet' ? 'true' : undefined}></div>
     {#if tabletImage && view === 'tablet' && !error}
         <img src={tabletImage} alt="Last synced tablet preview of this page" draggable="false"
-            class="absolute inset-0 h-full w-full bg-gray-0 object-contain" onerror={() => tabletImage = null} />
+            class="absolute inset-0 h-full w-full bg-white object-contain" onerror={() => tabletImage = null} />
     {/if}
 </div>
 {#if inkHref}
@@ -78,7 +78,22 @@
                 <option value="pdf">PDF background</option>
             </select>
         {:else}<span>PDF background</span>{/if}
-        <a class="wf-nav underline" href={inkHref} target="_blank" rel="noopener">Open handwriting ↗</a>
+        <a class="wf-nav underline" href={inkHref} target="_blank" rel="noopener">Open handwriting&nbsp;↗</a>
     </div>
 {/if}
 {#if error}<p role="status">{error}</p>{/if}
+
+<style>
+    .revision-sheet {
+        background: var(--paper-surface);
+        box-shadow: 0 0 0 1px var(--paper-line);
+    }
+    .revision-sheet :global(canvas) {
+        max-height: var(--revision-preview-height, none);
+        object-fit: contain;
+    }
+    @media (pointer: coarse) {
+        select, a { min-height: 44px; }
+        a { display: inline-flex; align-items: center; }
+    }
+</style>

@@ -3,11 +3,13 @@
  * (border, reMarkable template underlay, PDF underlay, sync status).
  */
 
+import { DockPanel } from './DockPanel'
 import type { LabelDraftState } from './label-drafts'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
+import './toolbar.css'
 import { registerNotebookWorker } from '../notebook-offline'
 import {
     ArrowDownToolbarItem,
@@ -17,38 +19,62 @@ import {
     ArrowUpToolbarItem,
     AssetToolbarItem,
     CheckBoxToolbarItem,
+    ClipboardMenuGroup,
     CloudToolbarItem,
+    ConversionsMenuGroup,
+    DefaultActionsMenuContent,
     DefaultMainMenu,
-    DefaultMainMenuContent,
+    DefaultStylePanel,
+    DefaultStylePanelContent,
     DefaultToolbar,
+    DefaultZoomMenu,
+    DefaultZoomMenuContent,
     DiamondToolbarItem,
     DrawToolbarItem,
     EllipseToolbarItem,
     EraserToolbarItem,
+    ExportFileContentSubMenu,
+    ExtrasGroup,
     HandToolbarItem,
     HeartToolbarItem,
     HexagonToolbarItem,
     HighlightToolbarItem,
     LaserToolbarItem,
+    LockGroup,
+    MiscMenuGroup,
+    MobileStylePanel,
     LineToolbarItem,
+    PORTRAIT_BREAKPOINT,
+    PreferencesGroup,
     OvalToolbarItem,
     RectangleToolbarItem,
     RhombusToolbarItem,
+    SelectAllMenuItem,
     SelectToolbarItem,
     renderHtmlFromRichText,
     StarToolbarItem,
     TextToolbarItem,
     Tldraw,
+    TldrawUiButton,
+    TldrawUiMenuActionItem,
     TldrawUiMenuGroup,
     TldrawUiMenuItem,
+    TldrawUiMenuSubmenu,
     TldrawUiMenuToolItem,
+    TldrawUiToolbarButton,
     TrapezoidToolbarItem,
     TriangleToolbarItem,
+    UndoRedoGroup,
+    ViewSubmenu,
     XBoxToolbarItem,
+    useActions,
+    useBreakpoint,
     useEditor,
+    useReadonly,
     useValue,
     type Editor,
     type TLUiOverrides,
+    type TLUiStylePanelProps,
 } from 'tldraw'
 
 function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
@@ -75,6 +101,12 @@ function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
 // produce web-only content that looks saved but never syncs. Laser stays
 // (ephemeral); eraser stays (operates on syncable shapes).
 const uiOverrides: TLUiOverrides = {
+    translations: {
+        en: {
+            'focus-mode.toggle-focus-mode': 'Show tools',
+            'tool.text': 'Canvas text',
+        },
+    },
     tools(editor, tools) {
         // frames and notes are not ink, so nothing faithful projects to RM.
         delete tools.frame
@@ -82,8 +114,15 @@ const uiOverrides: TLUiOverrides = {
         // device text: the page's typed-text column, as a toolbar button.
         tools['device-text'] = {
             id: 'device-text',
-            label: 'Device text',
-            icon: 'tool-text',
+            label: 'reMarkable text',
+            icon: (
+                <div className="wf-device-text-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" focusable="false">
+                        <rect x="4" y="3.5" width="16" height="17" rx="2" />
+                        <path d="M8 8h8m-8 4h8m-8 4h5" />
+                    </svg>
+                </div>
+            ),
             readonlyOk: false,
             onSelect: () => beginDeviceTextEdit(editor, true),
         }
@@ -95,7 +134,7 @@ const uiOverrides: TLUiOverrides = {
         // device text: create the typed-text column if absent, then edit it.
         actions['insert-device-text'] = {
             id: 'insert-device-text',
-            label: 'Edit device text',
+            label: 'Edit reMarkable text',
             readonlyOk: false,
             onSelect: () => beginDeviceTextEdit(editor, false),
         }
@@ -111,6 +150,7 @@ import { StudioController, pdfSourcePageIndex, type DeviceTextConflict, type Not
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
+import { librarySheetFrame } from '../notebook-frame'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
 import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
@@ -124,14 +164,11 @@ import type { PdfPreview } from '../pdf-preview'
 import type { PageTemplateSource } from '../page-template'
 import { HistoryPanel } from './HistoryPanel'
 import { RelaySnapshotRecovery } from './RelaySnapshotRecovery'
-import { announceDockOpen, onOtherDockOpen } from './dock'
+import { announceDockOpen, onOtherDockOpen, watchDockOpen } from './dock'
 import { panelProse, panelRow, rowAction } from './panel-styles'
 import { TemplatePanel } from './TemplatePanel'
 import { renderTemplateSvg, RM_SCALE } from '@weft/rm-ink'
 import type { TextParagraph } from '@weft/rm-format'
-
-/** weft terminal font — JetBrains Mono everywhere in app chrome. */
-const MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace"
 
 /**
  * Opened-PDF cache keyed by (doc, revision). Keeping the PDFDocumentProxy
@@ -224,43 +261,130 @@ function sameRect(a: PageGeometry, b: PageGeometry): boolean {
     )
 }
 
-/** The default toolbar, recomposed so device-text sits in the always-visible
- *  row (capped at 8 items) next to the overlay text tool instead of
- *  overflowing into the "more" menu. */
-function WeftToolbar() {
+function WeftStylePanel(props: TLUiStylePanelProps) {
+    if (!props.isMobile) return null
     return (
-        <DefaultToolbar>
-            {/* first 8 stay in the visible row; geo shapes overflow into the
-                "more" popover. Every item here projects to RM ink. */}
-            <SelectToolbarItem />
-            <HandToolbarItem />
-            <DrawToolbarItem />
-            <HighlightToolbarItem />
-            <EraserToolbarItem />
-            <ArrowToolbarItem />
-            <TextToolbarItem />
-            <TldrawUiMenuToolItem toolId="device-text" />
-            <AssetToolbarItem />
-            <LineToolbarItem />
-            <RectangleToolbarItem />
-            <EllipseToolbarItem />
-            <TriangleToolbarItem />
-            <DiamondToolbarItem />
-            <StarToolbarItem />
-            <HexagonToolbarItem />
-            <RhombusToolbarItem />
-            <TrapezoidToolbarItem />
-            <OvalToolbarItem />
-            <CloudToolbarItem />
-            <HeartToolbarItem />
-            <XBoxToolbarItem />
-            <CheckBoxToolbarItem />
-            <ArrowRightToolbarItem />
-            <ArrowLeftToolbarItem />
-            <ArrowUpToolbarItem />
-            <ArrowDownToolbarItem />
-            <LaserToolbarItem />
-        </DefaultToolbar>
+        <DefaultStylePanel {...props} isMobile>
+            <h2 className="wf-style-panel-heading">Style</h2>
+            <DefaultStylePanelContent />
+        </DefaultStylePanel>
+    )
+}
+
+function fitPage(editor: Editor, controller: StudioController) {
+    const viewport = editor.getViewportScreenBounds()
+    // Room for the drawing toolbar, plus its quick actions on compact desks.
+    // The inset is shared by both edges of each axis.
+    const toolClearance = 144
+    editor.zoomToBounds(controller.getPageGeometry(), {
+        inset: Math.min(toolClearance, viewport.h / 2, viewport.w * 2 / 3),
+        animation: { duration: editor.options.animationMediumMs },
+    })
+}
+
+function WeftZoomMenu({ controller }: { controller: StudioController }) {
+    const editor = useEditor()
+    const hasRoom = useBreakpoint() >= PORTRAIT_BREAKPOINT.DESKTOP
+    const onFit = () => fitPage(editor, controller)
+
+    return (
+        <>
+            <DefaultZoomMenu>
+                {!hasRoom && (
+                    <TldrawUiMenuGroup id="weft-page-view">
+                        <TldrawUiMenuItem id="fit-page" label="Fit page" readonlyOk onSelect={onFit} />
+                    </TldrawUiMenuGroup>
+                )}
+                <DefaultZoomMenuContent />
+            </DefaultZoomMenu>
+            {hasRoom && (
+                <TldrawUiToolbarButton type="icon" className="wf-fit-page" title="Fit page" onClick={onFit}>
+                    <span>Fit page</span>
+                </TldrawUiToolbarButton>
+            )}
+        </>
+    )
+}
+
+/** Keep reMarkable text beside the pen tools in the compact toolbar. */
+function WeftToolbar() {
+    const editor = useEditor()
+    const desktopStyle = useBreakpoint() >= PORTRAIT_BREAKPOINT.TABLET_SM
+    const toolCount = useValue('visible notebook tools', () => {
+        // The SDK adds a visible slot for the last tool chosen from overflow.
+        // Save space for Focus on the smallest screens.
+        const width = editor.getViewportScreenBounds().w
+        return Math.min(7, Math.max(3, Math.floor((width - 32) / 40) - (width < 370 ? 4 : 3)))
+    }, [editor])
+    const readOnly = useReadonly()
+    const focus = useActions()['toggle-focus-mode']
+    const hideTools = useRef<HTMLButtonElement>(null)
+    useLayoutEffect(() => {
+        const button = hideTools.current
+        const palette = button?.closest('.wf-tool-palette')
+        if (!button || !palette) return
+        const container = editor.getContainer()
+        const recordAnchor = () => {
+            const bounds = button.getBoundingClientRect()
+            if (bounds.width > 0) {
+                container.style.setProperty('--wf-focus-gutter', `${container.getBoundingClientRect().right - bounds.right}px`)
+            }
+        }
+        recordAnchor()
+        const observer = new ResizeObserver(recordAnchor)
+        observer.observe(container)
+        observer.observe(palette)
+        return () => observer.disconnect()
+    }, [editor])
+
+    return (
+        <div className="wf-tool-palette">
+            <DefaultToolbar minItems={toolCount} maxItems={toolCount}>
+                {/* The SDK moves later tools into the overflow as space narrows. */}
+                <SelectToolbarItem />
+                <HandToolbarItem />
+                <DrawToolbarItem />
+                <HighlightToolbarItem />
+                <EraserToolbarItem />
+                <TldrawUiMenuToolItem toolId="device-text" />
+                <TextToolbarItem />
+                <ArrowToolbarItem />
+                <AssetToolbarItem />
+                <LineToolbarItem />
+                <RectangleToolbarItem />
+                <EllipseToolbarItem />
+                <TriangleToolbarItem />
+                <DiamondToolbarItem />
+                <StarToolbarItem />
+                <HexagonToolbarItem />
+                <RhombusToolbarItem />
+                <TrapezoidToolbarItem />
+                <OvalToolbarItem />
+                <CloudToolbarItem />
+                <HeartToolbarItem />
+                <XBoxToolbarItem />
+                <CheckBoxToolbarItem />
+                <ArrowRightToolbarItem />
+                <ArrowLeftToolbarItem />
+                <ArrowUpToolbarItem />
+                <ArrowDownToolbarItem />
+                <LaserToolbarItem />
+            </DefaultToolbar>
+            {desktopStyle && !readOnly && (
+                <div className="wf-style-trigger"><MobileStylePanel /></div>
+            )}
+            <TldrawUiButton
+                type="icon"
+                className="wf-focus-trigger"
+                ref={hideTools}
+                data-testid="hide-tools"
+                title="Hide tools"
+                tooltip="Hide tools"
+                onClick={() => focus.onSelect('toolbar')}
+            >
+                <span>Hide<span className="wf-focus-trigger-suffix"> tools</span></span>
+            </TldrawUiButton>
+        </div>
     )
 }
 
@@ -277,12 +401,37 @@ function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void 
     setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+const NotebookNameContext = createContext<string | undefined>(undefined)
+
 /** The default main menu plus a "Download .rm" item: the native reMarkable v6
  *  page file, alongside tldraw's PNG/SVG/JSON exports. */
 function weftMainMenu(controller: StudioController, pageId: string) {
     return function WeftMainMenu() {
+        const editor = useEditor()
+        const breakpoint = useBreakpoint()
+        const notebookName = useContext(NotebookNameContext)
+        const showFitPage = breakpoint < PORTRAIT_BREAKPOINT.MOBILE
+        const hasSelection = useValue('can arrange selection', () => editor.getSelectedShapeIds().length > 0, [editor])
         return (
             <DefaultMainMenu>
+                {breakpoint < PORTRAIT_BREAKPOINT.TABLET_SM && notebookName && (
+                    <div className="wf-menu-document-name" role="presentation">{notebookName}</div>
+                )}
+                {showFitPage && (
+                    <TldrawUiMenuGroup id="weft-page-view">
+                        <TldrawUiMenuItem
+                            id="fit-page"
+                            label="Fit page"
+                            readonlyOk
+                            onSelect={() => fitPage(editor, controller)}
+                        />
+                    </TldrawUiMenuGroup>
+                )}
+                <TldrawUiMenuGroup id="weft-notebook">
+                    <TldrawUiMenuItem id="layers" label="Layers" readonlyOk onSelect={() => announceDockOpen('layers')} />
+                    <TldrawUiMenuItem id="history" label="History" readonlyOk onSelect={() => announceDockOpen('history')} />
+                    <TldrawUiMenuItem id="template" label="Page template" onSelect={() => announceDockOpen('template')} />
+                </TldrawUiMenuGroup>
                 <TldrawUiMenuGroup id="weft-export">
                     <TldrawUiMenuItem
                         id="export-rm"
@@ -296,7 +445,31 @@ function weftMainMenu(controller: StudioController, pageId: string) {
                         }}
                     />
                 </TldrawUiMenuGroup>
-                <DefaultMainMenuContent />
+                <TldrawUiMenuGroup id="weft-editor">
+                    <TldrawUiMenuSubmenu id="edit" label="Edit">
+                        <UndoRedoGroup />
+                        <ClipboardMenuGroup />
+                        {hasSelection && (
+                            <TldrawUiMenuGroup id="weft-selection">
+                                <TldrawUiMenuActionItem actionId="delete" />
+                                <TldrawUiMenuActionItem actionId="duplicate" />
+                                <TldrawUiMenuSubmenu id="arrange" label="Arrange">
+                                    <DefaultActionsMenuContent />
+                                </TldrawUiMenuSubmenu>
+                            </TldrawUiMenuGroup>
+                        )}
+                        <ConversionsMenuGroup />
+                        <MiscMenuGroup />
+                        <LockGroup />
+                        <TldrawUiMenuGroup id="weft-content">
+                            <SelectAllMenuItem />
+                            <ExtrasGroup />
+                        </TldrawUiMenuGroup>
+                    </TldrawUiMenuSubmenu>
+                    <ViewSubmenu />
+                    <ExportFileContentSubMenu />
+                </TldrawUiMenuGroup>
+                <PreferencesGroup />
             </DefaultMainMenu>
         )
     }
@@ -737,9 +910,9 @@ function PageChrome({
                             marginTop: 24,
                             padding: '8px 14px',
                             borderRadius: 6,
-                            border: '1px solid #d9d4c5',
-                            background: '#faf8f2',
-                            color: '#6b6656',
+                            border: '1px solid var(--wf-line)',
+                            background: 'var(--wf-control)',
+                            color: 'var(--wf-secondary)',
                             fontSize: 13,
                             maxWidth: '80%',
                             textAlign: 'center',
@@ -763,7 +936,7 @@ function CanvasPageChrome() {
 /** Layer list: visibility eyes + active-layer selection + add. */
 function LayersPanel({ controller }: { controller: StudioController }) {
     const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('layers', () => setOpen(false)), [])
+    useEffect(() => watchDockOpen('layers', setOpen), [])
     const [layers, setLayers] = useState<ReturnType<StudioController['listLayers']>>([])
     const refresh = useCallback(() => {
         try {
@@ -788,48 +961,33 @@ function LayersPanel({ controller }: { controller: StudioController }) {
 
     return (
         <>
-            <button
-                data-testid="layers-toggle"
-                className="wf-dock-item"
-                data-active={open}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setOpen((v) => {
-                        if (!v) {
-                            announceDockOpen('layers')
-                            refresh()
-                        }
-                        return !v
-                    })
-                }
-            >
-                layers
-            </button>
             {open && (
-        <div data-testid="layers-panel" className="wf-panel">
-            <div className="wf-panel-head">layers</div>
+        <DockPanel panel="layers" title="Layers">
             <div className="wf-panel-body">
             {layers.length === 0 && (
-                <div style={{ padding: 6, color: 'var(--gray-5)' }}>loading…</div>
+                <div style={{ padding: 6, color: 'var(--wf-muted)' }}>loading…</div>
             )}
             {[...layers].reverse().map((layer) => (
                 <div
                     key={layer.key}
                     style={{
                         ...panelRow(layer.active),
-                        cursor: 'pointer',
-                        opacity: layer.visible ? 1 : 0.45,
+                        opacity: layer.visible ? 1 : 0.55,
                     }}
-                    onClick={() => controller.setActiveLayer(layer.ref)}
                     data-testid={`layer-row-${layer.label}`}
                 >
-                    <span>{layer.label}</span>
                     <button
+                        type="button"
+                        className="wf-layer-select"
+                        aria-pressed={layer.active}
+                        onClick={() => controller.setActiveLayer(layer.ref)}
+                    >
+                        {layer.label}
+                    </button>
+                    <button
+                        type="button"
                         data-testid={`layer-eye-${layer.label}`}
-                        onClick={(e) => {
-                            e.stopPropagation()
-                            void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})
-                        }}
+                        onClick={() => void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})}
                         style={rowAction}
                     >
                         {layer.visible ? 'hide' : 'show'}
@@ -844,7 +1002,7 @@ function LayersPanel({ controller }: { controller: StudioController }) {
                 + layer
             </button>
             </div>
-        </div>
+        </DockPanel>
             )}
         </>
     )
@@ -867,39 +1025,18 @@ function DetachedActions({ controller }: { controller: StudioController }) {
     )
     if (detachedIds.length === 0) return null
     return (
-        <div
-            style={{
-                position: 'fixed',
-                bottom: 64,
-                left: '50%',
-                transform: 'translateX(-50%)',
-                zIndex: 9999,
-                // the InFrontOfTheCanvas wrapper is pointer-events:none;
-                // without opting back in the buttons are visible but every
-                // click falls through to the canvas
-                pointerEvents: 'all',
-                display: 'flex',
-                gap: 10,
-                alignItems: 'center',
-                padding: '8px 14px',
-                borderRadius: 4,
-                background: 'var(--gray-1)',
-                border: '1px solid var(--gray-3)',
-                fontFamily: MONO,
-                fontSize: 13,
-            }}
-        >
-            <span style={{ color: 'var(--gray-b)', fontWeight: 600 }}>
+        <div className="wf-detached-actions">
+            <span>
                 Edited on tablet — shape detached
             </span>
             <button
-                style={btn('var(--blue)', 'var(--gray-0)', 'var(--blue)')}
+                type="button"
                 onClick={() => detachedIds.forEach((id) => void controller.reattachShape(id).catch(() => {}))}
             >
                 Re-attach (re-render)
             </button>
             <button
-                style={btn('transparent', 'var(--gray-b)', 'var(--gray-3)')}
+                type="button"
                 onClick={() => detachedIds.forEach((id) => void controller.releaseShape(id).catch(() => {}))}
             >
                 Keep as ink
@@ -908,23 +1045,12 @@ function DetachedActions({ controller }: { controller: StudioController }) {
     )
 }
 
-function btn(bg: string, color: string, border: string): React.CSSProperties {
-    return {
-        padding: '5px 12px',
-        borderRadius: 3,
-        border: `1px solid ${border}`,
-        background: bg,
-        color,
-        fontFamily: MONO,
-        fontSize: 11,
-        fontWeight: 600,
-        letterSpacing: '0.06em',
-        textTransform: 'uppercase',
-        cursor: 'pointer',
-    }
-}
+const editorOptions = { ...weftRendererOptions.options, actionShortcutsLocation: 'menu' as const }
 
 export interface TldrawAppProps {
+    notebookName?: string
+    fromLibrary?: boolean
+    coverAspect?: number
     docId: string
     pageId: string
     replica?: NotebookReplica
@@ -933,7 +1059,7 @@ export interface TldrawAppProps {
     loadTemplate: PageTemplateSource
 }
 
-export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, fromLibrary, coverAspect, notebookName, replica, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -987,6 +1113,38 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     const [labelDrafts, setLabelDrafts] = useState<LabelDraftState>('none')
     const [syncOpen, setSyncOpen] = useState(false)
     useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
+    useEffect(() => announceDockOpen(''), [docId, pageId])
+    const dockRef = useRef<HTMLDivElement>(null)
+    useEffect(() => {
+        function openTrigger() {
+            const dock = dockRef.current
+            if (!dock?.querySelector('.wf-panel')) return undefined
+            return dock.querySelector<HTMLButtonElement>('.wf-sync-toggle[aria-expanded="true"]:enabled')
+                ?? dock.parentElement?.querySelector<HTMLButtonElement>('[data-testid="main-menu.button"]')
+        }
+        function closeFromOutside(event: PointerEvent) {
+            if (event.target instanceof Element && event.target.closest('.wf-focus-trigger, .tlui-focus-button')) return
+            if (event.target instanceof Node && !dockRef.current?.contains(event.target) && openTrigger()) {
+                announceDockOpen('')
+            }
+        }
+        function closeOnEscape(event: KeyboardEvent) {
+            if (event.key !== 'Escape') return
+            const trigger = openTrigger()
+            if (!trigger || trigger.closest('[inert]') || trigger.getAttribute('data-state') === 'open') return
+            event.preventDefault()
+            event.stopPropagation()
+            announceDockOpen('')
+            trigger.focus()
+        }
+        document.addEventListener('pointerdown', closeFromOutside)
+        document.addEventListener('keydown', closeOnEscape, true)
+        return () => {
+            document.removeEventListener('pointerdown', closeFromOutside)
+            document.removeEventListener('keydown', closeOnEscape, true)
+        }
+    }, [])
+
     const [fatal, setFatal] = useState<{ controller: StudioController; detail: string } | null>(null)
     const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
@@ -1006,6 +1164,18 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     // The tldraw editor is mounted ONCE and reused across page/doc switches;
     // captured here so the session-swap effect can (re)bind to it.
     const [editor, setEditor] = useState<Editor | null>(null)
+    const editorRoot = useRef<HTMLDivElement>(null)
+    const focusTools = useRef(false)
+    const isFocusMode = useValue('notebook focus mode', () => editor?.getInstanceState().isFocusMode, [editor])
+    useLayoutEffect(() => {
+        // Close auxiliary notebook panels while keeping any save recovery
+        // message and the sync details reachable in focus mode.
+        if (isFocusMode) announceDockOpen('sync')
+        if (!focusTools.current) return
+        focusTools.current = false
+        const toggle = isFocusMode ? '.tlui-focus-button' : '[data-testid="hide-tools"]'
+        editorRoot.current?.querySelector<HTMLButtonElement>(toggle)?.focus({ preventScroll: true })
+    }, [isFocusMode])
 
     const { controller, relay, closeScopedTransport, recoveryScope } = useMemo(
         () => {
@@ -1087,9 +1257,14 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     const pageKey = `${docId}/${pageId}`
     const lastOpenedPage = useRef<string | null>(null)
     useLayoutEffect(() => {
-        // Both the session data and the rendered canvas must be ready.
-        if (!pageBlocked) lastOpenedPage.current = pageKey
-    }, [pageBlocked, pageKey])
+        if (pageBlocked) return
+        lastOpenedPage.current = pageKey
+        // A cold open may have sized the sheet before the relay delivered its
+        // ink. Include that ink on the first editable frame of a long page.
+        const geo = controller.getPageGeometry()
+        setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, geo)
+            ? { ...prev, geo } : prev)
+    }, [controller, pageBlocked, pageKey])
     const switchingPage = pageBlocked && openProblem === null &&
         lastOpenedPage.current !== null && lastOpenedPage.current !== pageKey
     const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null
@@ -1177,16 +1352,14 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, next)
                         ? { ...prev, geo: next } : prev)
                 }, 2000)
-                // Geometry is stable from the FIRST frame (centered comes from
-                // cache/default, never from late-arriving ink), so one camera
-                // placement is enough. FIXED 60% default zoom (owner pick after
-                // the RM_SCALE change made fit-zoom ~47% feel small): page
-                // centered horizontally, top-anchored with a small margin.
-                const z = 0.6
+                // Open a library selection at the size of its page preview. Direct
+                // links retain the writing zoom, and a saved camera wins in either case.
                 const vp = editor.getViewportScreenBounds()
+                const frame = fromLibrary ? librarySheetFrame(vp.w, vp.h, coverAspect ?? g.w / g.h) : null
+                const z = frame ? frame.width / g.w : vp.w <= 640 ? Math.min(0.6, Math.max(1, vp.w - 32) / g.w) : 0.6
                 stopCamera = restorePageCamera(editor, relay, docId, pageId, {
                     x: vp.w / 2 / z - (g.x + g.w / 2),
-                    y: 16 / z - g.y,
+                    y: (vp.w < 1280 ? 66 : 24) / z - g.y,
                     z,
                 })
                 // fresh page = fresh undo stack: never undo across a page
@@ -1224,6 +1397,10 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         () => ({
             InFrontOfTheCanvas: () => <DetachedActions controller={controller} />,
             OnTheCanvas: CanvasPageChrome,
+            QuickActions: null,
+            ActionsMenu: null,
+            // The toolbar hosts the SDK's style popover at every breakpoint.
+            MenuPanel: () => <div className="wf-workspace-menu"><WeftMainMenu /></div>,
             // weft edits ONE reMarkable page per editor instance (RM pages are
             // the page model; layers are the in-page structure) — tldraw's own
             // multi-page UI would create pages that exist nowhere on the
@@ -1234,6 +1411,8 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
             // the default toolbar + the device-text button (typed-text
             // column entry point, discoverable like any other tool)
             Toolbar: WeftToolbar,
+            StylePanel: WeftStylePanel,
+            ZoomMenu: () => <WeftZoomMenu controller={controller} />,
             // main menu + a native .rm download (weft's own format).
             // Stable identity (see WeftMainMenu memo) so this doesn't remount
             // when geo/meta change.
@@ -1256,8 +1435,14 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
 
     return (
         <div
-            className={`wf-editor-surface fixed inset-0${switchingPage ? ' wf-editor-switching' : ''}`}
+            className={`wf-editor-root wf-editor-surface fixed inset-0${switchingPage ? ' wf-editor-switching' : ''}`}
             data-testid="editor-root"
+            ref={editorRoot}
+            onClickCapture={(event) => {
+                if (event.target instanceof Element && event.target.closest('.wf-focus-trigger, .tlui-focus-button')) {
+                    focusTools.current = true
+                }
+            }}
         >
             <div
                 style={{ position: 'absolute', inset: 0 }}
@@ -1268,10 +1453,12 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 falls back to gif/webp/svg/video). Here they gate the file
                 picker/paste/drop to the only image types RM + our asset path
                 support. */}
+            <NotebookNameContext.Provider value={notebookName}>
             <CanvasPageContext.Provider value={underlay}>
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
                     {...weftRendererOptions}
+                    options={editorOptions}
                     assetUrls={editorAssets}
                     onMount={setEditor}
                     components={components}
@@ -1280,6 +1467,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     acceptedVideoMimeTypes={NO_VIDEO}
                 />
             </CanvasPageContext.Provider>
+            </NotebookNameContext.Provider>
             </div>
             {pageBlocked && (openProblem === null ? (
                 <div role="status" className={switchingPage
@@ -1292,7 +1480,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     role="alert"
                     className="wf-editor-surface"
                     style={{
-                        position: 'fixed',
+                        position: 'absolute',
                         inset: 0,
                         zIndex: 10000,
                         display: 'flex',
@@ -1302,23 +1490,23 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 >
                     <div
                         style={{
-                            maxWidth: 480,
+                            width: 'min(480px, calc(100vw - 32px))',
                             padding: 28,
-                            borderRadius: 4,
-                            border: '1px solid var(--gray-3)',
-                            background: 'var(--gray-1)',
-                            color: 'var(--gray-b)',
-                            fontFamily: MONO,
+                            borderRadius: 'var(--wf-ui-radius)',
+                            border: '1px solid var(--wf-line)',
+                            background: 'var(--wf-control)',
+                            color: 'var(--wf-secondary)',
+                            fontFamily: 'var(--wf-ui-font)',
                             fontSize: 14,
                         }}
                     >
                         <p
                             style={{
-                                fontFamily: MONO,
+                                fontFamily: 'var(--wf-ui-font)',
                                 fontSize: 11,
                                 letterSpacing: '0.14em',
                                 textTransform: 'uppercase',
-                                color: 'var(--red)',
+                                color: 'var(--wf-error)',
                                 margin: 0,
                             }}
                         >
@@ -1328,10 +1516,10 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                             style={{
                                 display: 'block',
                                 marginTop: 6,
-                                fontFamily: MONO,
+                                fontFamily: 'var(--wf-ui-font)',
                                 fontWeight: 700,
                                 fontSize: 20,
-                                color: 'var(--gray-f)',
+                                color: 'var(--wf-ink)',
                             }}
                         >
                             Couldn't open this page
@@ -1342,11 +1530,11 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                                 marginTop: 12,
                                 padding: 10,
                                 borderRadius: 3,
-                                border: '1px solid var(--gray-2)',
-                                background: 'var(--gray-0)',
-                                fontFamily: MONO,
+                                border: '1px solid var(--wf-line)',
+                                background: 'var(--wf-quiet)',
+                                fontFamily: 'var(--font-mono)',
                                 fontSize: 12,
-                                color: 'var(--gray-7)',
+                                color: 'var(--wf-muted)',
                             }}
                         >
                             {openProblem}
@@ -1356,20 +1544,24 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                             style={{
                                 display: 'inline-block',
                                 marginTop: 16,
-                                color: 'var(--blue)',
+                                color: 'var(--wf-accent)',
                                 textDecoration: 'none',
                             }}
                         >
-                            ← Back to files
+                            ← Back to Library
                         </a>
                     </div>
                 </div>
             ))}
-            {/* the weft dock: every editor overlay control in ONE cluster
-                (desktop bottom-right, phones top-right — see .wf-dock) */}
-            <div className="wf-dock" inert={pageBlocked}>
+            <div
+                ref={dockRef}
+                className="wf-dock"
+                inert={pageBlocked}
+                role="group"
+                aria-label="Notebook controls"
+            >
             {conflictDraft && (
-                <div data-testid="device-text-conflict" className="wf-panel">
+                <div id="wf-device-text-conflict" data-testid="device-text-conflict" className="wf-panel">
                     <div role="alert" className="wf-panel-head">Device text changed</div>
                     <div className="wf-panel-body" style={panelProse}>
                         <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
@@ -1409,60 +1601,75 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 />
             )}
             <button
-                className="wf-dock-item"
-                data-active={syncOpen || !!conflictDraft}
+                type="button"
+                className="wf-dock-item wf-sync-toggle"
+                aria-expanded={syncOpen || !!conflictDraft}
+                aria-controls={conflictDraft ? 'wf-device-text-conflict' : syncOpen ? 'wf-sync-panel' : undefined}
+                aria-describedby={tabletStale ? 'wf-tablet-status' : undefined}
+                title={tabletStale ? 'Sync details · Tablet offline' : 'Sync details'}
                 disabled={!!conflictDraft}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setSyncOpen((v) => {
-                        if (!v) announceDockOpen('sync')
-                        return !v
-                    })
-                }
+                onClick={() => {
+                    if (!syncOpen) announceDockOpen('sync')
+                    setSyncOpen(!syncOpen)
+                }}
             >
                 <span
-                    style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        background:
-                            conflictDraft
-                                ? 'var(--yellow)'
-                                : status === 'synced'
-                                ? 'var(--blue)'
-                                : status.startsWith('offline')
-                                  ? 'var(--gray-5)'
-                                  : 'var(--gray-7)',
-                    }}
+                    className="wf-sync-dot"
+                    aria-hidden="true"
+                    data-tone={
+                        conflictDraft || labelDrafts === 'failed' || syncDetail.state === 'held' || status === 'sync problem'
+                            ? 'attention'
+                            : status === 'synced' && labelDrafts === 'none'
+                              ? 'synced'
+                              : status === 'offline'
+                                ? 'offline'
+                                : 'working'
+                    }
                 />
-                {!conflictDraft && labelDrafts === 'none' && status === 'synced' && 'Cloud '}
-                <span data-testid="sync-status">{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
-                {!conflictDraft && localSnapshots.length > 0 && <>
-                    <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
-                </>}
+                <span className="wf-sync-text" aria-live="polite">
+                    {!conflictDraft && labelDrafts === 'none' && status === 'synced' && 'Cloud '}
+                    <span data-testid="sync-status">{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
+                    {!conflictDraft && localSnapshots.length > 0 && (
+                        <span className="wf-draft-status">Snapshot draft saved locally</span>
+                    )}
+                </span>
+                {tabletStale && (
+                    <span className="wf-tablet-indicator" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M7 14V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v11m-10 2v1a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2M3 20 21 4" />
+                        </svg>
+                        <span className="wf-tablet-caption">{tabletStale === 'a tablet offline' ? 'A tablet offline' : 'Tablet offline'}</span>
+                    </span>
+                )}
+                {!conflictDraft && <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round">
+                    <path d="m6 9 6 6 6-6" />
+                </svg>}
             </button>
             {tabletStale !== '' && (
                 <span
+                    id="wf-tablet-status"
                     data-testid="tablet-status"
-                    className="wf-dock-item"
-                    title="A tablet has not checked in for over a minute. Cloud sync does not confirm what is saved on a tablet."
-                    style={{ color: 'var(--yellow)', cursor: 'default' }}
+                    className="wf-tablet-status"
+                    role="status"
                 >
                     {tabletStale}
                 </span>
             )}
             {syncOpen && !conflictDraft && (
-                <div data-testid="sync-panel" className="wf-panel">
-                    <div className="wf-panel-head">sync</div>
+                <DockPanel panel="sync" title="Sync details">
                     <div className="wf-panel-body" style={panelProse}>
                         {syncDetail.state === 'synced' && labelDrafts === 'none' && (
-                            <>
-                                This browser has no edits waiting to upload. This does
-                                not confirm which edits are saved on a tablet.
-                            </>
+                            <p>
+                                <strong className="wf-sync-detail-label">Cloud synced</strong>
+                                This browser has no edits waiting to upload. Check the tablet to confirm its saved edits.
+                            </p>
                         )}
+                        {tabletStale && <p className="wf-tablet-detail">
+                            <strong className="wf-sync-detail-label">{tabletStale === 'a tablet offline' ? 'A tablet is offline.' : 'Tablet offline.'}</strong>
+                            Last contact was over a minute ago.
+                        </p>}
                         {syncDetail.state === 'saving-locally' && (
-                            <>Saving this stroke to this browser. Do not reload yet.</>
+                            <>Saving changes to this browser. Do not reload yet.</>
                         )}
                         {syncDetail.state === 'local-save-failed' && (
                             <>
@@ -1587,7 +1794,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                             </p>
                         )}
                     </div>
-                </div>
+                </DockPanel>
             )}
             </div>
         </div>

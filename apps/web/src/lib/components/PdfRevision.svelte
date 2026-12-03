@@ -24,6 +24,7 @@
     let busy = $state<'' | 'comparing' | 'saving'>('comparing')
     let message = $state('')
     let opened = $state(false)
+    let expanded = $state<'original' | 'revised' | null>(null)
     let oldPdf = $state.raw<Promise<PDFDocumentProxy> | null>(null)
     let newPdf = $state.raw<Promise<PDFDocumentProxy> | null>(null)
     let left = $state.raw<PageStatus | null>(null)
@@ -85,6 +86,7 @@
             void oldPdf.catch(() => {})
             void newPdf.catch(() => {})
         }
+        expanded = null
         opened = true
         await tick()
         if (!session.current() || !opened) return
@@ -151,7 +153,15 @@
     }
 </script>
 
-<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px] leading-5 text-gray-9">
+{#snippet previewSize(side: 'original' | 'revised')}
+    <button type="button" class="preview-size wf-nav" aria-pressed={expanded === side}
+        aria-label={expanded === side ? 'Compare both pages' : `Enlarge ${side} page`}
+        onclick={() => expanded = expanded === side ? null : side}>
+        {expanded === side ? 'Compare both' : 'Enlarge'}
+    </button>
+{/snippet}
+
+<div class="revision-inline flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[12px] leading-5 text-gray-9">
     {#if busy}<span role="status">{busy === 'saving' ? 'Saving draft…' : 'Comparing pages…'}</span>
     {:else if message && !opened}
         <span role="alert" class="w-full">{message}</span>
@@ -166,20 +176,18 @@
 <dialog bind:this={dialog} aria-labelledby="revision-title"
     oncancel={e => { if (busy === 'saving') e.preventDefault() }}
     onclose={() => opened = false}
-    class="m-auto max-h-[92dvh] w-[min(50rem,96vw)] overflow-y-auto rounded-[var(--radius)] border border-gray-3 bg-gray-0 p-0 text-[13px] text-gray-b backdrop:bg-black/70">
+    class="library-dialog revision-dialog">
     {#if opened}
-        <header class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-b border-gray-2 px-4 py-3 sm:px-5">
-            <h2 id="revision-title" class="text-[15px] text-gray-f">Review handwriting</h2>
-            <div class="flex items-baseline gap-4 text-[12px]">
-                <span class="text-gray-9" role="status">
-                    {#if busy === 'comparing'}Comparing pages…{:else if preview}{remaining ? pages(remaining) + ' left' : 'Ready to save'}{/if}
-                </span>
-                <button class="wf-nav" aria-label="Close review" disabled={busy === 'saving'} onclick={() => dialog.close()}>Close</button>
-            </div>
+        <header class="revision-header">
+            <h2 id="revision-title">Review handwriting</h2>
+            <span class="revision-progress" role="status">
+                {#if busy === 'comparing'}Comparing pages…{:else if preview}{remaining ? pages(remaining) + ' left' : 'Ready to save'}{/if}
+            </span>
+            <button class="wf-nav" aria-label="Close review" disabled={busy === 'saving'} onclick={() => dialog.close()}>Close</button>
         </header>
         {#if preview && unmatched.length}
-            <div class="revision-pair">
-                <div class="min-w-0">
+            <div class="revision-pair" data-expanded={expanded}>
+                <div class="original-pane min-w-0">
                     <p class="truncate text-gray-f" title={original.name}>{original.name}</p>
                     <label class="page-control">Original page
                         <select aria-label={'Original page in ' + original.name} value={reviewing}
@@ -191,12 +199,13 @@
                         <RevisionPage document={oldPdf} index={oldIndex} label="Original PDF page"
                             thumbnail={path + '/pages/' + encodeURIComponent(preview.pageIds[reviewing]) + '/thumbnail'} {inkHref}
                             status={(index, state) => left = { index, state }} />
+                        {@render previewSize('original')}
                     {:else if oldIndex === null}
                         <p class="text-gray-9">Notebook page</p>
-                        <a class="wf-nav underline" target="_blank" rel="noopener" href={inkHref}>Open handwriting ↗</a>
+                        <a class="wf-nav underline" target="_blank" rel="noopener" href={inkHref}>Open handwriting&nbsp;↗</a>
                     {/if}
                 </div>
-                <div class="min-w-0">
+                <div class="revised-pane min-w-0">
                     <p class="truncate text-gray-f" title={file.name}>{importName(file)}</p>
                     <label class="page-control">Revised page
                         <select aria-label={'Page in ' + file.name} bind:this={destination} bind:value={candidate} onchange={() => right = null} disabled={!!busy}>
@@ -207,46 +216,79 @@
                     {#if newPdf && candidate !== null}
                         <RevisionPage document={newPdf} index={candidate} label="Revised PDF page"
                             status={(index, state) => right = { index, state }} />
+                        {@render previewSize('revised')}
                     {/if}
-                    <div class="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[12px]">
-                        {#if preview.unavailable[reviewing]}<p>Sync this page to make its handwriting available.</p>
-                        {:else if occupied}<p>Another original page uses this destination.</p>
-                        {:else if candidate !== null && choices[reviewing] !== candidate}
-                            <button class="wf-link" disabled={!!busy || !ready} onclick={() => decide(candidate)}>Carry notes to page {candidate + 1}</button>
-                        {/if}
-                        {#if choices[reviewing] === null}<span class="text-gray-9">Page skipped</span>
-                        {:else}
-                            {#if choices[reviewing] !== undefined}<span class="text-gray-9">Carrying to page {choices[reviewing]! + 1}</span>{/if}
-                            <button class="wf-nav underline" disabled={!!busy} onclick={() => decide(null)}>Skip page</button>
-                        {/if}
-                    </div>
                 </div>
             </div>
         {/if}
         {#if message}<p role="alert" class="mx-4 mb-3 sm:mx-5">{message}</p>{/if}
-        {#if (preview && !remaining) || remaining > 1 || message || previewFailed}
-        <footer class="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-t border-gray-2 px-4 py-3 sm:px-5">
-            {#if preview && !remaining}
-                <button class="wf-link" disabled={!!busy} onclick={save}>{busy === 'saving' ? 'Saving…' : 'Save new draft'}</button>
-            {:else if remaining > 1}
-                <button class="wf-nav underline" disabled={!!busy} onclick={() => choices = choices.map(n => n === undefined ? null : n)}>Skip remaining pages</button>
-            {/if}
-            {#if message || previewFailed}<button class="wf-link" disabled={!!busy} onclick={compare}>Compare again</button>{/if}
-        </footer>
+        {#if preview || message || previewFailed}
+            <footer class="revision-decisions">
+                {#if preview && unmatched.length}
+                    {#if preview.unavailable[reviewing]}<p>Sync this page to make its handwriting available.</p>
+                    {:else if occupied}<p>Another original page uses this destination.</p>
+                    {:else if candidate !== null && choices[reviewing] !== candidate}
+                        <button class="library-dialog-button primary" disabled={!!busy || !ready} onclick={() => decide(candidate)}>Carry notes to page {candidate + 1}</button>
+                    {/if}
+                    {#if choices[reviewing] === null}<span class="text-gray-9">Page skipped</span>
+                    {:else}
+                        {#if choices[reviewing] !== undefined}<span class="text-gray-9">Carrying to page {choices[reviewing]! + 1}</span>{/if}
+                        <button class="wf-nav underline" disabled={!!busy} onclick={() => decide(null)}>Skip page</button>
+                    {/if}
+                {/if}
+                {#if preview && !remaining}
+                    <button class="library-dialog-button primary" disabled={!!busy} onclick={save}>{busy === 'saving' ? 'Saving…' : 'Save new draft'}</button>
+                {:else if remaining > 1}
+                    <button class="wf-nav underline" disabled={!!busy} onclick={() => choices = choices.map(n => n === undefined ? null : n)}>Skip remaining pages</button>
+                {/if}
+                {#if message || previewFailed}<button class="wf-link" disabled={!!busy} onclick={compare}>Compare again</button>{/if}
+            </footer>
         {/if}
     {/if}
 </dialog>
 
 <style>
+    dialog.revision-dialog { width: min(50rem, calc(100vw - 24px)); }
+    .revision-header, .revision-decisions {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: .25rem 1rem;
+        padding: .65rem 1.25rem;
+        background: var(--paper-surface);
+    }
+    .revision-header { border-bottom: 1px solid var(--paper-line); }
+    .revision-header h2 { color: var(--paper-ink); font-size: 15px; font-weight: 600; }
+    .revision-header button { margin-inline-start: auto; }
+    .revision-progress { color: var(--paper-muted); font-size: 12px; }
     .revision-pair {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 1.25rem;
         padding: 1rem 1.25rem;
     }
-    .page-control { display: flex; align-items: baseline; flex-wrap: wrap; gap: .5rem; margin: .25rem 0 .65rem; font-size: 12px; color: var(--gray-9); }
+    .revision-decisions {
+        position: sticky;
+        bottom: 0;
+        border-top: 1px solid var(--paper-line);
+        font-size: 12px;
+    }
+    .page-control { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; margin: .25rem 0 .65rem; font-size: 12px; color: var(--gray-9); }
     .page-control select { max-width: 100%; padding: .15rem .35rem; border: 1px solid var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b); }
+    .preview-size { display: none; }
+    @media (pointer: coarse) {
+        .revision-inline button, .revision-dialog button, .revision-dialog select { min-height: 44px; }
+    }
     @media (max-width: 35rem) {
-        .revision-pair { grid-template-columns: minmax(0, 1fr); padding: .75rem 1rem; gap: 1rem; }
+        .revision-header { display: grid; grid-template-columns: 1fr auto; gap: 0 .5rem; padding: .5rem .85rem; }
+        .revision-header h2 { font-size: 14px; }
+        .revision-header .revision-progress { grid-row: 2; font-size: 11px; }
+        .revision-header button { grid-row: 1 / 3; grid-column: 2; min-width: 44px; }
+        .revision-pair { padding: .75rem .85rem; gap: .75rem; --revision-preview-height: 28dvh; }
+        .revision-pair[data-expanded] { grid-template-columns: minmax(0, 1fr); --revision-preview-height: 57dvh; }
+        .revision-pair[data-expanded="original"] .revised-pane, .revision-pair[data-expanded="revised"] .original-pane { display: none; }
+        .page-control { flex-direction: column; align-items: stretch; gap: .15rem; }
+        .preview-size { display: inline-flex; align-items: center; text-decoration: underline; font-size: 12px; }
+        .revision-decisions { padding: .45rem .85rem; gap: .25rem .75rem; }
     }
 </style>

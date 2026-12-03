@@ -58,7 +58,10 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
     } finally {
         releaseNode.resolve()
         await page.close()
-        await new Promise<void>((resolve) => server.close(() => resolve()))
+        await new Promise<void>((resolve) => {
+            server.close(() => resolve())
+            server.closeAllConnections()
+        })
     }
 })
 
@@ -77,19 +80,31 @@ test('opening a notebook through the static SPA fallback does not throw', async 
     await page.route(new URL(path, baseURL).href, (route) => route.fulfill({ response: fallback }))
     await page.goto('/')
     expect(await page.locator('link[data-weft-editor-preload]').count()).toBe(0)
-    await page.goto(path)
-    await expect(page.locator('link[data-weft-editor-preload]').first()).toBeAttached()
+    const resume = Promise.withResolvers<void>()
+    await page.route('**/_app/immutable/entry/start.*.js', async route => {
+        await resume.promise
+        await route.continue()
+    })
+    try {
+        await page.goto(path, { waitUntil: 'commit' })
+        await expect(page.locator('link[data-weft-editor-preload]').first()).toBeAttached()
+        await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(239, 237, 232)')
+    } finally {
+        resume.resolve()
+    }
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    await expect(page.locator('html')).not.toHaveAttribute('data-weft-notebook-first-paint')
     expect(errors).toEqual([])
 })
 
-test('library navigation keeps the workspace light while the notebook opens', async ({ page, baseURL, request }) => {
+test('library navigation keeps the paper desk visible while the notebook opens', async ({ page, baseURL, request }) => {
     // Verify the static shell has a surface and a status before the editor
     // JavaScript runs. The homepage still has its own layout.
     const shell = await request.get('/app/shell/shell.html')
     expect(shell.ok()).toBe(true)
     const html = await shell.text()
     expect(html).toContain('Opening this page')
+    expect(html).toContain('<html data-weft-notebook-first-paint')
     expect(html).toContain('<link data-weft-editor-preload rel="modulepreload"')
 
     await page.addInitScript((origin) => {
@@ -102,6 +117,13 @@ test('library navigation keeps the workspace light while the notebook opens', as
     const notebookPage = 'bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
     const path = `/app/${doc}/${notebookPage}`
     const endpoint = `/api/documents/${doc}/pages/${notebookPage}`
+    await page.setViewportSize({ width: 1440, height: 844 })
+    // A 3:4 preview of the centered page, already decoded in the library.
+    await page.route(url => url.pathname === endpoint + '/thumbnail', route => route.fulfill({
+        contentType: 'image/png',
+        headers: { etag: '"cover"' },
+        body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAB4AAAAoCAAAAADMeBXOAAAAjklEQVR4nO2S0Q6EIAwEmcb//+W9nAK2FUzQV/eFxKHtdhGVO1l5g7fj4Eq0f6+z29mEQnPFerRmTb6cNuqsdpxuxDXvnNOmn105bolgbefoaagi5WPxtlJ6FjEpPUs0pWsL1vgPFhNcbYkh7qbFALuVxAWHhcWac2JaIuD8J5bB4940n8hm4NCHh3oXyw/6qidNxtPQsgAAAABJRU5ErkJggg==', 'base64'),
+    }))
     const started = Promise.withResolvers<void>()
     const resume = Promise.withResolvers<void>()
     await page.route((url) => [`${endpoint}/ops`, `${endpoint}/snapshot`, `${endpoint}/rm`].includes(url.pathname), async (route) => {
@@ -114,17 +136,26 @@ test('library navigation keeps the workspace light while the notebook opens', as
 
     const opening = page.getByRole('status').filter({ hasText: 'Opening this page' })
     const inactive = page.locator('[inert]').filter({ has: page.locator('.tl-canvas') })
+    let coverWidth = 0
+    let coverTop = 0
     try {
         await page.goto('/library')
-        await page.locator(`a[href="${path}"]`).click()
+        const link = page.locator(`a[href="${path}"]`)
+        const cover = link.locator('img')
+        await expect(cover).toBeVisible()
+        const url = await cover.getAttribute('src')
+        expect(url).toMatch(/^blob:/)
+        await link.click()
         await page.waitForURL(path)
         await started.promise
         await expect(opening).toBeVisible()
-        await expect(opening).toHaveCSS('background-color', 'rgb(249, 250, 251)')
+        await expect(opening).toHaveCSS('background-color', 'rgb(239, 237, 232)')
         await expect(opening.getByText('Opening this page', { exact: true })).toBeVisible()
-        expect(await opening.evaluate(element => getComputedStyle(element, '::before').content)).toBe('none')
+        await expect.poll(() => opening.evaluate(element => getComputedStyle(element, '::before').backgroundImage)).toContain(url!)
+        coverWidth = await opening.evaluate(element => parseFloat(getComputedStyle(element, '::before').width))
+        coverTop = await opening.evaluate(element => parseFloat(getComputedStyle(element).paddingTop))
         await expect(inactive).toHaveCount(1)
-        await page.getByRole('link', { name: '← Files', exact: true }).click({ trial: true })
+        await page.getByRole('link', { name: 'Back to Library', exact: true }).click({ trial: true })
     } finally {
         resume.resolve()
     }
@@ -132,5 +163,8 @@ test('library navigation keeps the workspace light while the notebook opens', as
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     await expect(opening).toHaveCount(0)
     await expect(inactive).toHaveCount(0)
-    await expect(page.locator('.tl-canvas')).toBeVisible()
+    const paper = page.getByTestId('editor-page-border')
+    await expect(paper).toBeVisible()
+    await expect.poll(async () => Math.abs((await paper.boundingBox())!.width - coverWidth)).toBeLessThan(2)
+    expect(Math.abs((await paper.boundingBox())!.y - coverTop)).toBeLessThan(2)
 })

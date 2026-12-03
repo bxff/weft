@@ -7,9 +7,13 @@ export function announceDockOpen(id: string): void {
 }
 
 export function onOtherDockOpen(id: string, close: () => void): () => void {
-    const handler = (e: Event) => {
-        if ((e as CustomEvent).detail !== id) close()
-    }
+    return watchDockOpen(id, (open) => {
+        if (!open) close()
+    })
+}
+
+export function watchDockOpen(id: string, onChange: (open: boolean) => void): () => void {
+    const handler = (e: Event) => onChange((e as CustomEvent).detail === id)
     window.addEventListener('weft:dock-open', handler)
     return () => window.removeEventListener('weft:dock-open', handler)
 }

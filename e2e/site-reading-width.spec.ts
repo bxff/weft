@@ -34,3 +34,26 @@ for (const width of [390, 900, 1100, 1440]) {
         }
     })
 }
+
+test('the light site, account screens and docs remain readable on a narrow phone in dark OS mode', async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 320, height: 740 })
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+    await page.addInitScript(origin => {
+        localStorage.setItem('weft-server-url', origin)
+        localStorage.setItem('weft-dev-user', 'e2e')
+        localStorage.setItem('weft-clerk-pk', '')
+    }, baseURL!)
+    for (const path of ['/', '/docs', '/privacy', '/terms', '/install', '/settings', '/settings/keys', '/library']) {
+        await page.goto(path)
+        await page.evaluate(() => document.fonts.ready)
+        if (path === '/settings/keys') {
+            await expect(page.getByTestId('key-label')).toBeVisible()
+            for (const id of ['key-label', 'key-create', 'pair-button']) {
+                expect((await page.getByTestId(id).boundingBox())!.height, id).toBeGreaterThanOrEqual(44)
+            }
+        }
+        await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(247, 247, 243)')
+        await expect(page.locator('html')).toHaveCSS('color-scheme', 'light')
+        expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBe(320)
+    }
+})

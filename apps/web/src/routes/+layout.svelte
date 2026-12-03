@@ -4,6 +4,7 @@
     let { children } = $props()
 
     onMount(() => {
+        delete document.documentElement.dataset.weftNotebookFirstPaint
         // Crash telemetry (GlitchTip). Inert unless PUBLIC_SENTRY_DSN was set at build.
         void import('$lib/telemetry').then((m) => m.installGlobalHandlers())
         // Pending offline edits are the one client-side thing that isn't a
