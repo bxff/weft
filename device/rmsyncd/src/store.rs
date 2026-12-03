@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +51,10 @@ pub struct DocEntry {
     #[serde(rename = "type")]
     pub kind: String, // "notebook" | "pdf" | "epub" | "folder"
     pub pages: Vec<PageEntry>,
+    /// A readable .content file reports all current tag assignments, including
+    /// an empty object after the last tag is removed.
+    #[serde(rename = "nativeTags", skip_serializing_if = "Option::is_none")]
+    pub native_tags: Option<NativeTags>,
     /// Positive evidence of native page removal; missing entries alone cannot
     /// stand for deletion (older clients skipped unreadable .content entries).
     #[serde(skip)]
@@ -76,6 +80,14 @@ pub struct DocEntry {
     /// bestFit mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoom: Option<ZoomInfo>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct NativeTags {
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    document: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pages: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -264,6 +276,11 @@ impl Store {
                 .and_then(|s| s.parse::<u64>().ok());
 
             let is_collection = meta.get("type").and_then(|v| v.as_str()) == Some("CollectionType");
+            let content_path = self.xochitl_dir.join(format!("{id}.content"));
+            let content: serde_json::Value = std::fs::read_to_string(&content_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(serde_json::Value::Null);
             if is_collection {
                 out.push(DocEntry {
                     id,
@@ -271,6 +288,7 @@ impl Store {
                     parent,
                     kind: "folder".into(),
                     pages: vec![],
+                    native_tags: read_native_tags(&content, &[]),
                     native_deleted_pages: vec![],
                     last_modified,
                     created_time,
@@ -282,12 +300,6 @@ impl Store {
                 continue;
             }
 
-            let content_path = self.xochitl_dir.join(format!("{id}.content"));
-            let content: serde_json::Value = std::fs::read_to_string(&content_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(serde_json::Value::Null);
-
             let kind = match content.get("fileType").and_then(|v| v.as_str()) {
                 Some("pdf") => "pdf",
                 Some("epub") => "epub",
@@ -296,6 +308,7 @@ impl Store {
             .to_string();
 
             let pages = list_pages(&content, &self.xochitl_dir, &id);
+            let native_tags = read_native_tags(&content, &pages);
             let last_opened_page = content
                 .pointer("/cPages/lastOpened/value")
                 .and_then(|v| v.as_str())
@@ -344,6 +357,7 @@ impl Store {
                 parent,
                 kind,
                 pages,
+                native_tags,
                 native_deleted_pages,
                 last_modified,
                 created_time,
@@ -1297,6 +1311,48 @@ fn deleted_notebook_pages(content: &serde_json::Value) -> Vec<String> {
     deleted
 }
 
+fn read_native_tags(content: &serde_json::Value, pages: &[PageEntry]) -> Option<NativeTags> {
+    let content = content.as_object()?;
+    if ["tags", "pageTags"].iter().any(|key| content.get(*key).is_some_and(|v| !v.is_array())) {
+        return None;
+    }
+    fn name(tag: &serde_json::Value) -> Option<&str> {
+        tag.get("name")?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let document = content
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(name)
+        .map(String::from)
+        .collect();
+    let mut page_tags = BTreeMap::<String, BTreeSet<String>>::new();
+    if let Some(tags) = content
+        .get("pageTags")
+        .and_then(|v| v.as_array())
+        .filter(|tags| !tags.is_empty())
+    {
+        let live: HashSet<_> = pages.iter().map(|p| p.id.as_str()).collect();
+        for tag in tags {
+            if let (Some(page), Some(name)) =
+                (tag.get("pageId").and_then(|v| v.as_str()), name(tag))
+            {
+                if live.contains(page) {
+                    page_tags.entry(page.to_string()).or_default().insert(name.to_string());
+                }
+            }
+        }
+    }
+    Some(NativeTags {
+        document,
+        pages: page_tags,
+    })
+}
+
 fn list_pages(content: &serde_json::Value, dir: &Path, doc_id: &str) -> Vec<PageEntry> {
     let mut pages = Vec::new();
     let is_notebook = content.get("fileType").and_then(|v| v.as_str()) == Some("notebook");
@@ -2027,6 +2083,33 @@ mod tests {
         let patched = std::fs::read(store.xochitl_dir.join(".tree")).unwrap();
         let off = patched.len() - 32;
         assert_eq!(&patched[off..], Sha256::digest(b"v2").as_slice());
+    }
+
+    #[test]
+    fn catalogue_reports_native_tags_and_clears_removed_assignments() {
+        let (_tmp, store) = store();
+        let x = &store.xochitl_dir;
+        std::fs::write(x.join("folder.metadata"), r#"{"visibleName":"Folder","type":"CollectionType"}"#).unwrap();
+        std::fs::write(x.join("folder.content"), r#"{"tags":[{"name":"Work"}]}"#).unwrap();
+        std::fs::write(x.join("notebook.metadata"), r#"{"visibleName":"Notes","type":"DocumentType"}"#).unwrap();
+        let content = x.join("notebook.content");
+        std::fs::write(&content, r#"{
+            "tags":[{"name":" Travel "},{"name":"Travel"},{"name":""}],
+            "pageTags":[{"pageId":"shown","name":"Receipt"},{"pageId":"retired","name":"Old"}],
+            "cPages":{"pages":[{"id":"shown"},{"id":"retired","deleted":{"value":1}}]}
+        }"#).unwrap();
+        let catalogue = |id: &str| {
+            let entries = store.list_documents();
+            serde_json::to_value(entries.iter().find(|doc| doc.id == id).unwrap()).unwrap()
+        };
+        assert_eq!(catalogue("folder")["nativeTags"], serde_json::json!({"document":["Work"]}));
+        assert_eq!(catalogue("notebook")["nativeTags"], serde_json::json!({
+            "document":["Travel"],"pages":{"shown":["Receipt"]}
+        }));
+        std::fs::write(&content, r#"{"pages":["shown"],"tags":[],"pageTags":[]}"#).unwrap();
+        assert_eq!(catalogue("notebook")["nativeTags"], serde_json::json!({}));
+        std::fs::write(content, "{").unwrap();
+        assert!(catalogue("notebook").get("nativeTags").is_none());
     }
 
     #[test]

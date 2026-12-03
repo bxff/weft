@@ -12,8 +12,14 @@
     import AuthImg from '$lib/components/AuthImg.svelte'
     import { clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
+    import LibrarySearch from '$lib/components/LibrarySearch.svelte'
+    import { notebookHref } from '$lib/library-search'
+    import type { Snapshot } from './$types'
 
     let docs = $state<DocumentInfo[]>([])
+    let query = $state('')
+    let selectedTag = $state('')
+    const searching = $derived(Boolean(query.trim() || selectedTag))
     let error = $state<string | null>(null)
     let unauthorized = $state(false)
     let loaded = $state(false)
@@ -51,6 +57,15 @@
     }
 
     let viewScope = $state<string | null>(null)
+    export const snapshot: Snapshot<{ scope: string | null; query: string; selectedTag: string }> = {
+        capture: () => ({ scope: viewScope, query, selectedTag }),
+        restore: (saved) => {
+            if (saved.scope && saved.scope === libraryViewScope()) {
+                query = saved.query
+                selectedTag = saved.selectedTag
+            }
+        },
+    }
     let editorLoadStarted = false
     $effect(() => {
         if (editorLoadStarted || !loaded || !viewScope || !docs.some(doc => doc.pages.length > 0)) return
@@ -85,6 +100,10 @@
         if (scope !== null && scope === rejectedScope) return
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
+            if (viewScope !== null) {
+                query = ''
+                selectedTag = ''
+            }
             duplicateTarget = null
             viewScope = scope
             setupState = 'checking'
@@ -644,7 +663,7 @@
                 </div>
             {/if}
             <!-- title row -->
-            <div class="flex items-baseline justify-between border-b py-8" style="border-color: var(--gray-2)">
+            <div class="flex flex-wrap items-baseline justify-between gap-4 border-b py-8" style="border-color: var(--gray-2)">
                 <div class="flex items-baseline gap-4">
                     <h1 class="text-[28px] font-bold" style="color: var(--gray-f); letter-spacing: -0.01em">
                         {breadcrumb.length ? breadcrumb[breadcrumb.length - 1].name : 'Library'}
@@ -676,7 +695,7 @@
                         {/if}
                     </nav>
                 </div>
-                <div class="flex items-center gap-4 text-[13px]">
+                <div class="flex flex-wrap items-center gap-4 text-[13px]">
                     {#if creating}
                         <!-- svelte-ignore a11y_autofocus -->
                         <input
@@ -713,10 +732,13 @@
                             {/each}
                         </select>
                     </label>
-                    <span style="color: var(--gray-7)">{notebooks.length} document{notebooks.length === 1 ? '' : 's'}</span>
+                    {#if !searching}<span style="color: var(--gray-7)">{notebooks.length} document{notebooks.length === 1 ? '' : 's'}</span>{/if}
                 </div>
             </div>
 
+            <LibrarySearch documents={docs} bind:query bind:selectedTag openFolder={setFolder} />
+
+            {#if !searching}
             <!-- folders: compact index tabs, not cards -->
             {#if folders.length}
                 <div class="flex flex-wrap gap-2.5 border-b py-5" style="border-color: var(--gray-2)">
@@ -768,7 +790,7 @@
                         ]}
                         <div class="group">
                         <a
-                            href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
+                            href={notebookHref(doc)}
                             draggable={true}
                             ondragstart={(e) => {
                                 dragId = doc.id
@@ -832,6 +854,7 @@
                     {/if}
                 {/each}
             </div>
+            {/if}
         {/if}
     </main>
 
