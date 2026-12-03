@@ -60,7 +60,7 @@ let hlPromise: Promise<Highlighter> | null = null
 function highlighter() {
     hlPromise ??= createHighlighter({
         themes: [weftTerminal],
-        langs: ['typescript', 'javascript', 'json', 'bash', 'http'],
+        langs: ['typescript', 'javascript', 'json', 'bash', 'http', 'python'],
     })
     return hlPromise
 }

@@ -3,7 +3,7 @@
 Read and write a reMarkable v6 page in Node.js or a browser. The codec has no runtime dependencies. It accepts bytes and leaves file access to the caller.
 
 ```sh
-npm install @weft/rm-format
+npm install https://github.com/bxff/weft/releases/download/rm-format-v0.0.1/weft-rm-format-0.0.1.tgz
 ```
 
 ```js

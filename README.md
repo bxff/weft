@@ -25,6 +25,10 @@ can differ from the tablet. Font notices are in [the bundled licenses](./apps/we
 [Use the HTTP API](https://weft.page/docs/api) to create notebooks, edit text, and read page history.
 The [page codec](./packages/rm-format) reads and writes native v6 pages in JavaScript.
 
-To release the codec, bump its workspace version, merge to main, then run the
-**Publish the page codec** workflow. It tests the npm package against a real
-tablet page before publishing through npm's trusted publisher for `release-codec.yml`.
+For the first npm release, a maintainer of the package scope can run
+`npm run build:package --workspace @weft/rm-format` and
+`npm publish ./packages/rm-format/dist/npm --access public`. In the package’s
+npm settings, add `bxff/weft` and `release-codec.yml` as a trusted publisher
+with **Allow npm publish**. For later releases, bump the codec version, merge
+to main, and run **Publish the page codec**. The workflow publishes the
+tarball that passed the installation test.

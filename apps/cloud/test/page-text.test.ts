@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { startCloud, type CloudServer } from '../src/server'
 import { RmDocument, createRootText, insertText, linearizeRootText, rootTextCharPositions } from '@weft/rm-format'
-import { encodeSnapshot } from '@weft/sync-engine'
+import { encodeSnapshot, HttpTransport, MemoryStorage, OfflineSession } from '@weft/sync-engine'
 
 let server: CloudServer
 let url: string
@@ -119,4 +119,43 @@ test('a large edit preserves the native identities of unchanged text', async () 
     const saved = await write(page, state, 'B'.repeat(17) + 'KEEP' + 'Y'.repeat(17))
     expect(saved.status).toBe(200)
     expect(await positions()).toEqual(kept)
+})
+
+test('echoes and retries work at quota while a rejected edit rolls back', async () => {
+    const page = await notebook()
+    const original = await read(page)
+    const edit = await write(page, original, 'Accepted')
+    expect(edit.status).toBe(200)
+    const current = await edit.json()
+    const usage = server.store.usageBytes('script', 'created')
+    const seq = server.store.latestChangeSeq('script')
+    server.store.setUserQuota('script', 'created', usage)
+    try {
+        expect(await (await write(page, current, current.text)).json()).toEqual(current)
+        expect(await (await write(page, original, 'Accepted')).json()).toEqual(current)
+        expect((await write(page, current, 'More text')).status).toBe(507)
+        expect(await read(page)).toEqual(current)
+        expect(server.store.latestChangeSeq('script')).toBe(seq)
+        expect(server.store.usageBytes('script', 'created')).toBe(usage)
+    } finally {
+        server.store.setUserQuota('script', 'created', null)
+    }
+})
+
+test('the editor adopts a script edit on an already open page', async () => {
+    const page = await notebook()
+    const [, , , doc, , id] = new URL(page).pathname.split('/')
+    const transport = new HttpTransport({ baseUrl: url, getAuthToken: () => 'dev:script' })
+    const editor = await OfflineSession.open(new MemoryStorage(), transport, doc!, id!, {
+        authorUuid: crypto.randomUUID(), clientId: 'browser', onPatch() {},
+    })
+    try {
+        const base = await read(page)
+        expect((await write(page, base, 'From a script')).status).toBe(200)
+        await editor.reconcile()
+        expect(linearizeRootText(editor.document.rootTextBlock!.text)[0]!.spans[0]!.text).toBe('From a script')
+    } finally {
+        editor.dispose()
+        transport.close()
+    }
 })

@@ -83,7 +83,7 @@ large replacement that spans unchanged text, send smaller edits.
 
 ## Work with native pages and assets
 
-All page paths below are relative to `$PAGE` and take the same API key.
+Use the same API key for these page requests. Paths beginning with `/` in the table are relative to `$PAGE`.
 
 | Request | Result |
 | --- | --- |
@@ -114,8 +114,10 @@ The browser also uses a lower-level protocol for clients that track operations.
 Read `GET /snapshot` for the binary checkpoint and its `x-snapshot-op-seq`
 cursor. A `204` means there is no checkpoint. Read `GET /ops?since={cursor}`
 for the tail, starting at zero if there was no checkpoint. Advance through the
-returned operation sequences. If the checkpoint changes during the read or the
-relay returns `410`, fetch a fresh checkpoint and start from its cursor.
+returned operation sequences until you reach the reported `head`. Compare each
+response’s `snapshotSeq` with the checkpoint’s `x-snapshot-seq` (zero for an
+empty checkpoint). If they differ or the relay returns `410`, fetch a fresh
+checkpoint and start from its cursor.
 
 `POST /ops` accepts `{"author":"client-name","ops":[...]}`. Each array entry
 is one base64-encoded UTF-8 JSON operation. A successful append returns

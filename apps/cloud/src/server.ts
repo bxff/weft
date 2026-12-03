@@ -1424,7 +1424,7 @@ export function startCloud(
             (body.kind !== undefined && body.kind !== "folder" && body.kind !== "notebook") ||
             (body.name !== undefined && typeof body.name !== "string") ||
             (body.parent !== undefined && typeof body.parent !== "string") ||
-            (body.id !== undefined && !isAuthority(body.id))) {
+            (body.id !== undefined && (typeof body.id !== "string" || !isAuthority(body.id)))) {
           return json({ error: "Invalid document details" }, 400);
         }
         if (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) return json({ error: "Unauthorized" }, 401);
