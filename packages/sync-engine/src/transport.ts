@@ -86,7 +86,7 @@ export interface ObservedCheckpoint {
 
 /** Authority and optional account scope of the bearer used for a page read. */
 export type ObservePageAuthority = (authority: string | undefined, scope?: string, guardedSave?: boolean,
-    checkpoint?: ObservedCheckpoint) => void
+    checkpoint?: ObservedCheckpoint, prefetched?: boolean) => void
 
 /** An empty, fully checkpoint-stamped range may come from an older photo relay. */
 export type ObserveOperationAuthority = (
@@ -150,6 +150,7 @@ export interface Transport {
         ifSeqGt?: number,
         observeAuthority?: ObservePageAuthority,
         expectedReadScope?: string,
+        prefetchScope?: string,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Send a previously staged publication, with no legacy fallback. */
     readonly usesRelayIncarnation?: boolean

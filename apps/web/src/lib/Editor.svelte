@@ -7,6 +7,9 @@
     import { loadNotebookEditor } from './loadNotebookEditor'
     import { readCachedDocumentList } from './library-cache'
     import { createPageTemplateSource } from './page-template'
+    import { getAuthToken, libraryViewScope, watchGuardedPageScope } from './auth'
+    import { idb } from './idb'
+    import { isCurrentTransport, transport } from './transport'
     import type { PdfPreview } from './pdf-preview'
     import type { HeldImage } from '@weft/sync-engine'
 
@@ -35,6 +38,7 @@
     let root: import('react-dom/client').Root | null = null
     let createElement: typeof import('react').createElement | null = null
     let TldrawApp: typeof import('./tldraw/TldrawApp').TldrawApp | null = null
+    let initialRead: { docId: string; pageId: string; abort: AbortController } | undefined
     let pdfOpen: { key: string; abort: AbortController; preview?: Promise<PdfPreview | null> } | undefined
     function openPdfPreview(docId: string, pageId: string) {
         const key = `${docId}/${pageId}`
@@ -199,6 +203,29 @@
 
     onMount(() => {
         let cancelled = false
+        if (!replica && !requireFreshBootstrap) {
+            const opening = initialRead = { docId, pageId, abort: new AbortController() }
+            const { signal } = opening.abort
+            const selectedScope = libraryViewScope()
+            const source = transport()
+            const selection = (async () => {
+                // Wait for the same confirmed account as the editor, without
+                // waiting for its JavaScript or opening an unscoped read.
+                const [token, local] = await Promise.all([
+                    getAuthToken(),
+                    idb.get(`page/${opening.docId}/${opening.pageId}/state`),
+                ])
+                const scope = token && libraryViewScope(token)
+                if (signal.aborted || local || !scope || !isCurrentTransport(source) ||
+                    (selectedScope && scope !== selectedScope) ||
+                    opening.docId !== docId || opening.pageId !== pageId || replica || requireFreshBootstrap) return null
+                watchGuardedPageScope(() => {
+                    if (!isCurrentTransport(source) || libraryViewScope() !== scope) opening.abort.abort()
+                }, signal)
+                return scope
+            })()
+            source.prepareFirstSnapshot(opening.docId, opening.pageId, selection, signal)
+        }
         // The full-screen notebook includes controls and loading surfaces
         // outside the SDK canvas. Their pinch must not zoom the entire tab.
         const gestures = new AbortController()
@@ -215,6 +242,7 @@
             const nav = (window as unknown as { __weftNavAt?: number }).__weftNavAt ?? 0
             const since = () => (performance.now() - nav).toFixed(0)
             const modules = await loadNotebookEditor().catch(() => {
+                initialRead?.abort.abort()
                 if (!cancelled) downloadFailed = true
                 return null
             })
@@ -231,6 +259,7 @@
         return () => {
             cancelled = true
             gestures.abort()
+            initialRead?.abort.abort()
             pdfOpen?.abort.abort()
             focusObserver?.disconnect()
             focusObserver = undefined
@@ -248,6 +277,10 @@
         const current = replica
         const fresh = requireFreshBootstrap
         const menu = menuTarget
+        if (initialRead && (d !== initialRead.docId || p !== initialRead.pageId || current || fresh)) {
+            initialRead.abort.abort()
+            initialRead = undefined
+        }
         const pdfPreview = openPdfPreview(d, p)
         if (root && createElement && TldrawApp) {
             root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current,

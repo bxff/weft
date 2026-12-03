@@ -2449,30 +2449,38 @@ export class OfflineSession {
         // On a clean first open without a live socket, the snapshot's headers
         // identify the required tail before the potentially large body arrives.
         // Stage its records and proof together until we can accept both reads.
-        let coldTail: { seq: number; opSeq: number; take: () => Promise<OpRecord[]> } | undefined
-        const readSnapshot = (since?: number, overlapTail = false) => this.transport.getSnapshot!(
-            this.docId, this.pageId, since, (stamp, scope, guardedSave, basis) => {
+        let openedBeforeSubscription = false
+        let coldTail: { seq: number; opSeq: number; authority?: string; take: () => Promise<OpRecord[]> } | undefined
+        const readSnapshot = (since?: number, overlapTail = false, prefetchScope?: string) => this.transport.getSnapshot!(
+            this.docId, this.pageId, since, (stamp, scope, guardedSave, basis, prefetched) => {
                 observeSnapshot(stamp, scope, guardedSave, basis)
-                if (!overlapTail || !active() || coldTail || basis?.kind !== 'snapshot' ||
+                openedBeforeSubscription = prefetched === true
+                if (openedBeforeSubscription) {
+                    readScope = scopeAtStart ?? readScope
+                    this.verifyPullScope(readScope)
+                }
+                if ((!overlapTail && !openedBeforeSubscription) || !active() || coldTail || basis?.kind !== 'snapshot' ||
                     (this.opts.eraseEvidenceScope && scope !== scopeAtStart)) return
+                const authority = openedBeforeSubscription ? stamp : undefined
                 let evidence: Parameters<ObserveOperationAuthority> | undefined
                 const tail = this.transport.opsSince!(this.docId, this.pageId, basis.opSeq, basis.seq,
-                    (...proof) => { evidence = proof }, undefined, scopeAtStart ?? undefined)
+                    (...proof) => { evidence = proof }, authority, scopeAtStart ?? undefined)
                 // The download can fail before the snapshot body is ready.
                 void tail.catch(() => {})
-                coldTail = { seq: basis.seq, opSeq: basis.opSeq, take: async () => {
+                coldTail = { seq: basis.seq, opSeq: basis.opSeq, ...(authority && { authority }), take: async () => {
                     const records = await tail
                     if (evidence) observeTail(...evidence)
                     return records
                 } }
-            }, readScope)
+            }, readScope, prefetchScope)
         // Account binding and exact-save admission need their original
         // checkpoint read, followed by its fully scoped operation proof.
-        const overlapColdTail = !this.bootstrapped && !connection && !forceTail && !receiptFold && !exactScope &&
+        const cleanColdRead = !this.bootstrapped && !freshBootstrap && !forceTail && !receiptFold && !exactScope &&
             (!this.opts.eraseEvidenceScope || !!scopeAtStart) &&
             !this.opts.guardedSaves && !this.publication && !this.ordinarySnapshot &&
             !this.imagePublication && !this.pendingOps.length
-        let snap = await readSnapshot(sinceSnapshot, overlapColdTail)
+        let snap = await readSnapshot(sinceSnapshot, cleanColdRead && !connection,
+            cleanColdRead ? scopeAtStart ?? undefined : undefined)
         if (!active()) return false
         if (wantsOrdinaryBasis && checkpoint?.recoverableSnapshot && checkpoint.kind === 'unchanged' &&
             sinceSnapshot !== undefined && (!previousOrdinary ||
@@ -2526,15 +2534,16 @@ export class OfflineSession {
             (!previousOrdinary || previousOrdinary.snapshotSeq !== 0 || previousOrdinary.authority !== snapshotAuthority)
         let replayedFromStart = !this.bootstrapped || reset || reverifyEmpty || !!reverifyOrdinaryEmpty
         // A live socket covers edits accepted after this checkpoint was read.
-        const skipTail = !freshBootstrap && !forceTail && !reset && !verifyWarmExactCheckpoint && sinceSnapshot === undefined && snap?.complete === true &&
+        const skipTail = !freshBootstrap && !openedBeforeSubscription && !forceTail && !reset && !verifyWarmExactCheckpoint && sinceSnapshot === undefined && snap?.complete === true &&
             connection !== undefined && connection === this.transport.pageEventsConnection &&
             this.pendingOps.length === 0
         let records: OpRecord[]
         let earlyTail = false
         try {
-            const tailAuthorityExpected = expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined)
+            const tailAuthorityExpected = expectedAuthority ?? observed ??
+                (resetExactAuthority || openedBeforeSubscription ? snapshotAuthority : undefined)
             if (skipTail) records = []
-            else if (snap && coldTail?.seq === snap.seq && coldTail.opSeq === snap.opSeq && tailAuthorityExpected === undefined) {
+            else if (snap && coldTail?.seq === snap.seq && coldTail.opSeq === snap.opSeq && coldTail.authority === tailAuthorityExpected) {
                 readScope = scopeAtStart ?? readScope
                 records = await coldTail.take()
                 this.verifyPullScope(readScope)
@@ -2547,7 +2556,8 @@ export class OfflineSession {
         } catch (e) {
             if (!active()) return false
             this.verifyPullScope(readScope)
-            if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
+            if (!openedBeforeSubscription &&
+                (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged'))) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
             resetInkHistory = true
             snapshotAuthority = snapshotScope = tailAuthority = tailScope = undefined
