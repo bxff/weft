@@ -7,6 +7,7 @@
     import { loadNotebookEditor } from './loadNotebookEditor'
     import { readCachedDocumentList } from './library-cache'
     import type { PdfPreview } from './pdf-preview'
+    import { openRemotePdfPreview, type RemotePdfPreview } from './remote-pdf-preview'
     import type { HeldImage } from '@weft/sync-engine'
 
     let { docId, pageId, replica }: { docId: string; pageId: string; replica?: NotebookReplica } = $props()
@@ -26,10 +27,15 @@
     let root: import('react-dom/client').Root | null = null
     let createElement: typeof import('react').createElement | null = null
     let TldrawApp: typeof import('./tldraw/TldrawApp').TldrawApp | null = null
-    let pdfOpen: { key: string; abort: AbortController; preview?: Promise<PdfPreview | null> } | undefined
+    let pdfOpen: {
+        key: string
+        abort: AbortController
+        preview?: Promise<PdfPreview | null>
+        remotePdf?: RemotePdfPreview
+    } | undefined
     function openPdfPreview(docId: string, pageId: string) {
         const key = `${docId}/${pageId}`
-        if (pdfOpen?.key === key) return pdfOpen.preview
+        if (pdfOpen?.key === key) return pdfOpen
         pdfOpen?.abort.abort()
         const abort = new AbortController()
         const doc = readCachedDocumentList()?.find(doc => doc.id === docId)
@@ -37,8 +43,13 @@
         const preview = (doc?.type === 'pdf' || doc?.type === 'epub') && index != null && index >= 0
             ? import('./pdf-preview').then(({ preparePdfPreview }) => preparePdfPreview(docId, index, abort.signal)).catch(() => null)
             : undefined
-        pdfOpen = { key, abort, preview }
-        return preview
+        const remotePdf = import.meta.env.PUBLIC_PDF_PREVIEW === '1' &&
+            (!doc || ((doc.type === 'pdf' || doc.type === 'epub') && index != null && index >= 0))
+            ? (preview ? preview.then(cached => cached ? null : openRemotePdfPreview(docId, pageId, abort.signal))
+                : openRemotePdfPreview(docId, pageId, abort.signal))
+            : undefined
+        pdfOpen = { key, abort, preview, remotePdf }
+        return pdfOpen
     }
     let controller: StudioController | null = null
     let held = $state<HeldImage[]>([])
@@ -215,7 +226,8 @@
             createElement = react.createElement
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
-            root.render(createElement(TldrawApp, { docId, pageId, replica, onController, pdfPreview: openPdfPreview(docId, pageId) }))
+            const { preview: pdfPreview, remotePdf } = openPdfPreview(docId, pageId)
+            root.render(createElement(TldrawApp, { docId, pageId, replica, onController, pdfPreview, remotePdf }))
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
         return () => {
@@ -236,9 +248,9 @@
         const d = docId
         const p = pageId
         const current = replica
-        const pdfPreview = openPdfPreview(d, p)
+        const { preview: pdfPreview, remotePdf } = openPdfPreview(d, p)
         if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController, pdfPreview }))
+            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController, pdfPreview, remotePdf }))
         }
     })
 </script>
