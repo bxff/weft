@@ -950,66 +950,23 @@ fn native_branch_relay(url: &str) -> Result<String, Box<dyn std::error::Error>> 
 
 /// Publish a sealed pair of .rm files from a separate native view. The caller
 /// owns the capture and keeps it on disk through an ambiguous or stale send.
-/// This command does not open the live library or claim any D-Bus names.
+/// Staged inputs must be outside the live notebook store.
 pub async fn publish_native_branch(
     manifest_path: &std::path::Path,
     config_path: &PathBuf,
     native_root: &std::path::Path,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::path::{Component, Path};
+    use std::path::Path;
 
     let parent = manifest_path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let parent = std::fs::canonicalize(parent)?;
-    if [
-        native_root,
-        Path::new("/home/root/.local/share/remarkable/xochitl"),
-    ]
-    .iter()
-    .any(|root| {
-        parent.starts_with(root)
-            || std::fs::canonicalize(root).is_ok_and(|root| parent.starts_with(root))
-    }) {
-        return Err("stage the native branch outside the live notebook store".into());
-    }
-    let dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&parent)?;
+    let dir = crate::native_capture::open_separate_capture_directory(parent, native_root)?;
     let read_staged = |name: &Path, max_bytes: u64| -> std::io::Result<Vec<u8>> {
         let invalid =
             || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid staged file");
-        let mut components = name.components();
-        let Some(Component::Normal(name)) = components.next() else {
-            return Err(invalid());
-        };
-        if components.next().is_some() {
-            return Err(invalid());
-        }
-        let name = CString::new(name.as_bytes())?;
-        // Anchor the read to the already opened directory and reject symlinks.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // openat returned a new file descriptor owned by this call.
-        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        let info = file.metadata()?;
-        if !info.is_file() || info.nlink() != 1 || info.len() > max_bytes {
-            return Err(invalid());
-        }
+        let file = crate::native_capture::regular_file(&dir, name.as_os_str(), max_bytes)?;
         let mut bytes = Vec::new();
         file.take(max_bytes + 1).read_to_end(&mut bytes)?;
         if bytes.is_empty() || bytes.len() as u64 > max_bytes {
