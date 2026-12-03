@@ -75,12 +75,159 @@
                 won&rsquo;t appear in reMarkable&rsquo;s apps.
             </p>
 
-            <p class="my-4">
-                The hosted beta is free and doesn&rsquo;t require reMarkable Connect.
-                The code is open source if you&rsquo;d rather run it yourself.
-            </p>
+            <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
+                <h2 id="pricing-heading" class="mb-4 text-xl text-[var(--gray-e)]">Pricing</h2>
+
+                <div class="pricing-stack">
+                    <article class="plan free">
+                        <div class="plan-heading">
+                            <h3>Weft</h3>
+                            <p class="price">Free</p>
+                            <p class="price-note">No card required</p>
+                        </div>
+                        <div class="plan-description">
+                            <p>Notebooks and PDFs opened and synced in the past 50 days stay ready in your browser within your storage allowance. Bring older files back when your tablet is online.</p>
+                            <a class="wf-link" href="/install">Try the free beta &rarr;</a>
+                        </div>
+                    </article>
+                    <article class="plan plus">
+                        <div class="plan-heading">
+                            <h3>Weft+</h3>
+                            <p class="price">$3.99<span> / month</span></p>
+                            <p class="price-note">or $39.99/year</p>
+                        </div>
+                        <div class="plan-description">
+                            <p>Keep your whole tablet library ready to edit in the browser, even when your tablet is off. Includes 50 GB of storage and no inactivity cutoff.</p>
+                            <a class="wf-link" href="/settings">See Weft+ in Settings &rarr;</a>
+                        </div>
+                    </article>
+                    <article class="plan enterprise">
+                        <div class="plan-heading">
+                            <h3>Enterprise</h3>
+                            <p class="price">Custom</p>
+                        </div>
+                        <div class="plan-description">
+                            <p>Tell us about your organization and how you want to use Weft.</p>
+                            <a class="wf-link" href="mailto:musaab.khan@protonmail.com?subject=Weft%20Enterprise">Contact us &rarr;</a>
+                        </div>
+                    </article>
+                </div>
+
+                <p class="mt-4">
+                    Weft is open source. If you
+                    <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md" class="wf-link">self-host</a>,
+                    you cover hosting and storage. Public editor deployments also need a valid tldraw license key.
+                </p>
+            </section>
         </div>
     </main>
 
     <SiteFooter />
 </div>
+
+<style>
+    .pricing-stack {
+        --overlap: .875rem;
+        position: relative;
+        isolation: isolate;
+        display: flex;
+        margin-block: 1.5rem 0;
+    }
+    .plan {
+        --inset: clamp(1.25rem, 2.6vw, 2rem);
+        position: relative;
+        isolation: isolate;
+        display: flex;
+        flex: 0 0 calc((100% + 2 * var(--overlap)) / 3);
+        flex-direction: column;
+        gap: 1.25rem;
+        overflow: hidden;
+        min-width: 0;
+        padding: var(--inset) var(--inset) var(--inset) calc(var(--inset) + var(--overlap));
+        border: 1px solid #2b2d31;
+        border-radius: 12px;
+        background: #111113;
+        color: var(--gray-b);
+        box-shadow: 4px 0 8px #0003;
+    }
+    .plan + .plan {
+        margin-inline-start: calc(-1 * var(--overlap));
+        border-start-start-radius: 0;
+        border-end-start-radius: 0;
+    }
+    .free { z-index: 2; }
+    .plus { z-index: 1; }
+    .plan::before {
+        position: absolute;
+        z-index: -1;
+        inset: 0;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='144' height='144'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.43' numOctaves='3' seed='17' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath d='M0 0h144v144H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
+        filter: grayscale(1) contrast(1.65);
+        mix-blend-mode: soft-light;
+        opacity: .18;
+        pointer-events: none;
+        content: '';
+    }
+    .plan-heading {
+        min-block-size: 6.5rem;
+    }
+    .plan h3 { color: var(--gray-e); font-weight: 600; }
+    .price { margin-top: .55rem; font-size: 2rem; line-height: 1.15; color: var(--gray-f); }
+    .price span, .price-note { font-size: .875rem; color: var(--gray-b); }
+    .price span { margin-left: .25rem; }
+    .price-note { margin-top: .4rem; }
+    .plan-description {
+        display: flex;
+        flex: 1;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 1rem;
+    }
+    .plan a {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-block-size: 2.75rem;
+        inline-size: 100%;
+        margin-top: auto;
+        padding: .5rem .75rem;
+        border: 1px solid #343438;
+        border-radius: 6px;
+        background: #202023;
+        color: var(--gray-e);
+        text-align: center;
+        text-decoration: none;
+    }
+    .plus a {
+        border-color: #40516a;
+        background: #253248;
+        color: #d9e7ff;
+    }
+    .plan a:hover, .plan a:focus-visible {
+        border-color: #7a9acd;
+        color: var(--gray-f);
+    }
+    .plan a:focus-visible {
+        outline: 2px solid #93bdff;
+        outline-offset: 2px;
+    }
+    @media (max-width: 790px) {
+        .pricing-stack {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+        }
+        .plan {
+            --inset: 1.125rem;
+            padding: var(--inset);
+            box-shadow: 0 4px 8px #0003;
+        }
+        .plan + .plan {
+            margin-block-start: calc(-1 * var(--overlap));
+            margin-inline-start: 0;
+            padding-block-start: calc(var(--inset) + var(--overlap));
+            border-start-end-radius: 0;
+            border-end-start-radius: 12px;
+        }
+        .plan-heading { min-block-size: 0; }
+    }
+</style>

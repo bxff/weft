@@ -10,7 +10,8 @@ for (const width of [320, 390, 900, 1100, 1440]) {
         const artwork = (await hero.boundingBox())!
         expect(artwork.width).toBeCloseTo(Math.min(width, 1280) - 32, 0)
         expect(artwork.x).toBeCloseTo((width - artwork.width) / 2, 0)
-        for (const paragraph of await page.locator('main p').all()) {
+        // Pricing cards have their own columns within the full-width prose.
+        for (const paragraph of await page.locator('main p:not(#pricing article p)').all()) {
             const copy = (await paragraph.boundingBox())!
             expect(copy.x).toBeCloseTo(artwork.x, 0)
             expect(copy.width).toBeCloseTo(artwork.width, 0)
