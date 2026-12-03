@@ -37,6 +37,7 @@ export type SourceHandle = { kind: 'error'; detail: string; retryable?: boolean 
           size: number
           etag: string
           readRange(begin: number, end: number, signal: AbortSignal): Promise<Uint8Array>
+          cancelReadAhead(): void
           fillOfflineCache(): void
       }
     /** hand pdf.js the URL: it Range-streams just the pages it renders */
@@ -186,6 +187,8 @@ export async function openSource(
     }
     if (!activeOpen()) return changed
 
+    if (preferRanges && !cached && bucket) prepareDecoder?.()
+
     // Validate the cache or take the first read of a cold source.
     let probe: Response
     try {
@@ -285,23 +288,41 @@ export async function openSource(
         }
         if (preferRanges && !cached && bucket && total >= INTERACTIVE_RANGE_MIN && total <= SMALL_MAX &&
             end === COLD_PREFIX_BYTES - 1 && /^"[a-f0-9]{64}"$/.test(etag)) {
-            prepareDecoder?.()
-            const prefix = await probe.arrayBuffer().catch(() => null)
-            if (!activeOpen()) return changed
-            if (!prefix || prefix.byteLength !== COLD_PREFIX_BYTES) return fullFetch(etag, total)
-            const readRange = async (begin: number, end: number, signal: AbortSignal) => {
+            const readPinnedRange = async (begin: number, end: number, signal: AbortSignal) => {
                 const response = await fetch(url, {
                     headers: { ...await getHeaders(), range: `bytes=${begin}-${end - 1}` },
                     cache: 'no-store', signal,
                 })
-                if (!owner.isCurrent() || response.status !== 206 || response.headers.get('etag') !== etag ||
+                if (signal.aborted || !owner.isCurrent() || response.status !== 206 || response.headers.get('etag') !== etag ||
                     response.headers.get('content-range') !== `bytes ${begin}-${end - 1}/${total}`) {
                     void response.body?.cancel()
                     throw new Error('Source range is unavailable for the original revision')
                 }
                 const data = await response.arrayBuffer()
+                signal.throwIfAborted()
                 if (!owner.isCurrent() || data.byteLength !== end - begin) throw new Error('Incomplete source range')
                 return new Uint8Array(data)
+            }
+            // Non-linearized PDFs usually need the final chunk for startxref.
+            // The validated prefix headers already identify the exact revision.
+            const tailStart = Math.floor((total - 1) / COLD_PREFIX_BYTES) * COLD_PREFIX_BYTES
+            const readAhead = new AbortController()
+            const tailSignal = AbortSignal.any([readAhead.signal, AbortSignal.timeout(20_000), ...(signal ? [signal] : [])])
+            const tail = readPinnedRange(tailStart, total, tailSignal)
+            void tail.catch(() => {}) // PDF.js may never need the speculative range.
+            const prefix = await probe.arrayBuffer().catch(() => null)
+            if (!activeOpen() || !prefix || prefix.byteLength !== COLD_PREFIX_BYTES) {
+                readAhead.abort()
+                return activeOpen() ? fullFetch(etag, total) : changed
+            }
+            const readRange = async (begin: number, end: number, signal: AbortSignal) => {
+                if (begin !== tailStart || end !== total) return readPinnedRange(begin, end, signal)
+                signal.throwIfAborted()
+                const data = await tail
+                signal.throwIfAborted()
+                if (!owner.isCurrent()) throw new Error('The account or relay changed')
+                // PDF.js can transfer the result to its worker.
+                return data.slice()
             }
             const fillOfflineCache = () => {
                 if (!owner.isCurrent() || offlineFills.has(key)) return
@@ -325,7 +346,7 @@ export async function openSource(
                 })
             }
             return { ...owner, kind: 'partial', initialData: new Uint8Array(prefix), size: total, etag,
-                readRange, fillOfflineCache }
+                readRange, cancelReadAhead: () => readAhead.abort(), fillOfflineCache }
         }
         void probe.body?.cancel()
         // With no usable Content-Range, fall back to the whole-file path.

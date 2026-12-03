@@ -49,6 +49,27 @@ test('a cold PDF renders and accepts annotations while the whole offline copy is
     const bytes = onePagePdf(640, 320, 0, 1_350_000)
     const fixture = await seedSource(page, request, baseURL!, bytes)
     const releaseFull = Promise.withResolvers<void>()
+    const tailRange = `bytes=${Math.floor((bytes.byteLength - 1) / 65536) * 65536}-${bytes.byteLength - 1}`
+    await page.addInitScript(({ source }) => {
+        const prefix = Promise.withResolvers<void>()
+        Object.assign(window, { releaseFixturePrefix: prefix.resolve })
+        const fetchSource = window.fetch.bind(window)
+        window.fetch = async (input, init) => {
+            const response = await fetchSource(input, init)
+            const href = input instanceof Request ? input.url : String(input)
+            if (new URL(href, location.href).pathname === source && response.status === 206 &&
+                new Headers(init?.headers).get('range') === 'bytes=0-65535') {
+                const read = response.arrayBuffer.bind(response)
+                response.arrayBuffer = async () => {
+                    await prefix.promise
+                    return read()
+                }
+            }
+            return response
+        }
+    }, { source: fixture.source })
+    const releasePrefix = () => page.evaluate(() =>
+        (window as Window & { releaseFixturePrefix?: () => void }).releaseFixturePrefix?.())
     const ranges: string[] = []
     let fullReads = 0
     let offline = false
@@ -66,8 +87,11 @@ test('a cold PDF renders and accepts annotations while the whole offline copy is
     try {
         await page.goto(fixture.path)
         const image = page.locator('[data-testid="pdf-underlay"]')
+        await expect.poll(() => ranges.filter(range => range === tailRange).length).toBe(1)
+        await releasePrefix()
         await expect(image).toBeVisible({ timeout: 5000 })
         expect(ranges[0]).toBe('bytes=0-65535')
+        expect(ranges.filter(range => range === tailRange)).toHaveLength(1)
         const receivedBytes = ranges.reduce((sum, range) => {
             const [start, end] = range.slice('bytes='.length).split('-').map(Number)
             return sum + end! - start! + 1
@@ -117,6 +141,7 @@ test('a cold PDF renders and accepts annotations while the whole offline copy is
         await expect(page.locator('.tl-shape[data-shape-type="text"]')).toHaveText('Editable annotation')
     } finally {
         releaseFull.resolve()
+        await releasePrefix().catch(() => {})
     }
 })
 
