@@ -35,6 +35,8 @@ import { accountExportHasMissingImages, streamNotebookExport } from "./account-e
 import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
+import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateNative, type DocumentImport } from "./document-import";
+import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { installProcessHooks, reportError } from "./telemetry";
 import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
@@ -1244,6 +1246,10 @@ export function startCloud(
           for (const d of docs) {
             const id = typeof d.id === "string" ? d.id : "";
             const kind = d.type;
+            if (kind === "pdf" && d.create === true && (d.deleted === true || manifest.has(id) ||
+                d.pdfPageMapVerified !== true || (excluded.size && store.isDocExcluded(user, id)))) {
+              delete d.create;
+            }
             if (
               id &&
               !manifest.has(id) &&
@@ -1457,44 +1463,76 @@ export function startCloud(
         return saved;
       }
 
-      // Import a .rm file dropped on the web library. Body = raw .rm v6
-      // bytes; it becomes a new one-page notebook (create: true, same
-      // materialization path as /new). Parse-validated up front — the tablet
-      // must never be handed bytes xochitl could choke on. Session/ticket
-      // only.
-      if (path === "/api/documents/import" && req.method === "POST") {
+      const revision = /^\/api\/documents\/([^/]+)\/revision(\/preview)?$/.exec(path);
+      if ((path === "/api/documents/import" || revision) && req.method === "POST") {
         if (auth.via === "apikey" || auth.via === "device") {
           return json({ error: "importing documents requires sign-in" }, 403);
         }
-        const body = await readBytes(req, MAX_RM, touchDevice);
-        if ("error" in body) return body.error;
-        { const g = storageGuard(user, body.bytes.length); if (g) return g; }
+        const name = url.searchParams.get("name")?.trim().slice(0, 256) || "Imported";
         try {
-          RmDocument.parse(body.bytes);
-        } catch {
-          return json({ error: "not a valid .rm v6 file" }, 422);
+          const apply = !!revision && !revision[2];
+          const cap = revision || url.searchParams.get("format") === "pdf" ? MAX_PDF_BYTES : MAX_RM;
+          const body = await readBytes(req, cap + (apply ? 64 * 1024 : 0));
+          if ("error" in body) return body.error;
+          let data: DocumentImport;
+          if (revision) {
+            let pdf = body.bytes;
+            let choices: unknown;
+            const token = url.searchParams.get("token") ?? "";
+            if (apply) {
+              if (!/^[a-f0-9]{64}$/.test(token)) throw new ImportError("Preview the revision before saving.", 400);
+              try {
+                const form = await new Response(body.bytes as BodyInit, { headers: req.headers }).formData();
+                const file = form.get("pdf"), selection = form.get("choices");
+                if (!(file instanceof Blob) || typeof selection !== "string" || selection.length > 16384 ||
+                    form.getAll("pdf").length !== 1 || form.getAll("choices").length !== 1) throw Error();
+                if (file.size > cap) throw new ImportError("PDF exceeds the import limit.", 413);
+                pdf = new Uint8Array(await file.arrayBuffer());
+                choices = JSON.parse(selection);
+              } catch (error) {
+                if (error instanceof ImportError) throw error;
+                throw new ImportError("Send a PDF and its reviewed page choices.", 400);
+              }
+            }
+            // A lost acknowledgement can be recovered even if the original
+            // was moved, excluded or evicted after the committed revision.
+            if (apply) {
+              const prior = store.importedDocument(user, revisionKey(revision[1]!, token, choices, name), hash(pdf));
+              if (prior) return json({ id: prior });
+            }
+            const plan = await preparePdfRevision(store, user, revision[1]!, pdf);
+            if (!apply) return json(plan.preview());
+            data = plan.apply(token, choices, name);
+          } else {
+            const format = url.searchParams.get("format") ?? "rm";
+            const parent = url.searchParams.get("parent") ?? "";
+            const requestId = url.searchParams.get("requestId") ?? crypto.randomUUID();
+            if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(requestId)) {
+              throw new ImportError("Invalid import request ID.", 400);
+            }
+            const contentHash = hash(body.bytes);
+            const identity = { name, parent, key: requestId, digest: hash(JSON.stringify([format, contentHash, name, parent])) };
+            if (format === "pdf") {
+              const pages = await inspectImportPdf(body.bytes);
+              data = { ...identity, pageCount: pages.length, pdf: { bytes: body.bytes, sha256: contentHash },
+                prepare: () => () => undefined };
+            } else if (format === "rm") {
+              validateNative(body.bytes, true);
+              data = { ...identity, pageCount: 1, prepare: () => () => ({ native: body.bytes }) };
+            } else throw new ImportError("Unsupported document format.");
+          }
+          const result = store.importDocument(user, data, (parent, created, sources) => {
+            const guard = storageGuard(user, created, parent) ??
+              (sources && overQuota(user, "sources", sources) ? quotaError(user, "sources") : null);
+            if (guard) throw guard;
+          });
+          if (result.created) emit(user, { type: "doc.list.changed" });
+          return json({ id: result.id });
+        } catch (error) {
+          if (error instanceof Response) return error;
+          if (error instanceof ImportError) return json({ error: error.message }, error.status);
+          throw error;
         }
-        const rawName = url.searchParams.get("name") ?? "";
-        const name = rawName.trim() ? rawName.trim().slice(0, 256) : "Imported";
-        const parent = url.searchParams.get("parent") ?? "";
-        const docId = crypto.randomUUID();
-        const pageId = crypto.randomUUID();
-        const now = Date.now();
-        const doc = {
-          id: docId,
-          type: "notebook",
-          name,
-          parent,
-          lastModified: now,
-          createdTime: now,
-          lastOpened: now,
-          create: true,
-          pages: [{ id: pageId, template: "Blank" }],
-        };
-        store.putPage(user, docId, pageId, "", body.bytes, "web-import");
-        store.mergeDocuments(user, JSON.stringify({ documents: [doc] }), null);
-        emit(user, { type: "doc.list.changed" });
-        return json({ id: docId });
       }
 
       // Which source files are RESIDENT on the cloud right now. The daemon
@@ -1946,8 +1984,13 @@ export function startCloud(
             if (cap) return cap;
           }
           // Per-user source replacement and any colder evictions publish together.
-          if (!store.putFile(user, doc, body.bytes, mime, quotaFor(user, "sources"))) {
-            return quotaError(user, "sources");
+          try {
+            if (!store.putFile(user, doc, body.bytes, mime, quotaFor(user, "sources"))) {
+              return quotaError(user, "sources");
+            }
+          } catch (error) {
+            if (error instanceof ImportError) return json({ error: error.message }, error.status);
+            throw error;
           }
           return json({ ok: true });
         }

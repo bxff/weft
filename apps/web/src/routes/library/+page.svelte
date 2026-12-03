@@ -4,6 +4,7 @@
     import EllipsisIcon from '@lucide/svelte/icons/ellipsis'
     import NotebookIcon from '@lucide/svelte/icons/notebook'
     import FileTextIcon from '@lucide/svelte/icons/file-text'
+    import UploadIcon from '@lucide/svelte/icons/upload'
     import BookOpenIcon from '@lucide/svelte/icons/book-open'
     import { navigating, page } from '$app/state'
     import { afterNavigate, beforeNavigate, replaceState } from '$app/navigation'
@@ -18,6 +19,8 @@
     import '$lib/components/library-dialog.css'
     import AuthImg from '$lib/components/AuthImg.svelte'
     import { clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
+    import PdfRevision from '$lib/components/PdfRevision.svelte'
+    import { importName, importSession } from '$lib/document-import'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
 
     let docs = $state<DocumentInfo[]>([])
@@ -70,6 +73,7 @@
 
     const setFolder = (id: string, focusTitle = false) => {
         returnCover = null
+        revision = null
         currentFolder = id
         showAllFolders = false
         optionsTrigger = null
@@ -137,6 +141,12 @@
             duplicateTarget = null
             moveTarget = null
             optionsTrigger = null
+            revision = null
+            savedRevision = null
+            upload?.abort()
+            upload = null
+            importBusy = null
+            importErrors = []
             viewScope = scope
             setupState = 'checking'
             const cached = readCachedDocumentList(scope)
@@ -179,6 +189,7 @@
     onMount(() => {
         const relayWatcher = new AbortController()
         const reopen = () => {
+            upload?.abort()
             relayWatcher.abort()
             cancelAnimationFrame(accountFrame)
             docs = []
@@ -186,7 +197,10 @@
             userLabel = null
             location.reload()
         }
-        leaving = () => relayWatcher.abort()
+        leaving = () => {
+            upload?.abort()
+            relayWatcher.abort()
+        }
         watchRelayChange(reopen, relayWatcher.signal)
         const source = transport()
         const signal = relayWatcher.signal
@@ -283,6 +297,7 @@
             if (setupFlow && !docs.length && !document.hidden) void refreshLibrary()
         }, { signal })
         return () => {
+            upload?.abort()
             relayWatcher.abort()
             cancelAnimationFrame(accountFrame)
             window.clearInterval(setupTimer)
@@ -485,47 +500,85 @@
             creatingBusy = false
         }
     }
-    // Import: drop .rm files on the library to create one notebook per file in
-    // the current folder. Reacts only to OS file drags; the move drag carries
-    // text/plain (never Files), so the paths can't collide. Depth counter
-    // because dragleave fires on every child.
     let fileDragDepth = $state(0)
+    let fileTarget = $state<string | null>(null)
+    let revision = $state<{ original: DocumentInfo; file: File } | null>(null)
+    let savedRevision = $state<{ source: string; id: string; name: string } | null>(null)
     let importBusy = $state<string | null>(null)
     let importErrors = $state<string[]>([])
+    let upload: ReturnType<typeof importSession> | null = null
     const isFileDrag = (e: DragEvent) =>
         !dragId && !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')
-    async function importFiles(files: File[]) {
-        importErrors = []
-        const rm = files.filter((f) => f.name.toLowerCase().endsWith('.rm'))
-        if (rm.length < files.length) {
-            const n = files.length - rm.length
-            importErrors = [...importErrors, `${n} file${n === 1 ? '' : 's'} skipped, only .rm files import`]
+    function startRevision(original: DocumentInfo, files: File[]) {
+        if (upload || revision || !viewScope) return
+        if (files.length !== 1 || !/\.pdf$/i.test(files[0].name)) {
+            importErrors = ['Choose one revised PDF to compare with ' + original.name + '.']
+            return
         }
-        if (!rm.length) return
-        const { apiBase } = await import('$lib/settings')
-        const { authHeaders } = await import('$lib/authedAsset')
-        for (const f of rm) {
-            importBusy = f.name
-            try {
-                const q = new URLSearchParams({
-                    name: f.name.replace(/\.rm$/i, ''),
-                    parent: currentFolder,
-                })
-                const r = await fetch(`${apiBase()}/api/documents/import?${q}`, {
-                    method: 'POST',
-                    headers: { ...(await authHeaders()), 'content-type': 'application/octet-stream' },
-                    body: await f.arrayBuffer(),
-                })
-                if (!r.ok) {
-                    const msg = ((await r.json().catch(() => null)) as { error?: string } | null)?.error
-                    importErrors = [...importErrors, `${f.name}: ${msg ?? `import failed (${r.status})`}`]
+        importErrors = []
+        savedRevision = null
+        revision = { original, file: files[0] }
+    }
+    async function finishRevisionSave(source: string, id: string, name: string) {
+        const scope = viewScope
+        const folder = currentFolder
+        const card = document.getElementById('cover-' + source)?.parentElement
+        const focusBelongsToReview = () => document.activeElement === document.body || card?.contains(document.activeElement)
+        const focusHandoff = new AbortController()
+        const cancelHandoff = () => focusHandoff.abort()
+        const { signal } = focusHandoff
+        if (!card || !focusBelongsToReview() || !document.hasFocus()) cancelHandoff()
+        window.addEventListener('pointerdown', cancelHandoff, { signal })
+        window.addEventListener('keydown', cancelHandoff, { signal })
+        window.addEventListener('focusin', () => {
+            if (!focusBelongsToReview()) cancelHandoff()
+        }, { signal })
+
+        savedRevision = { source, id, name }
+        revision = null
+        try {
+            await loadDocuments(transport(), true)
+            await tick()
+            if (!signal.aborted && document.hasFocus() && focusBelongsToReview() &&
+                scope === viewScope && scope === libraryViewScope() && folder === currentFolder &&
+                savedRevision?.id === id) {
+                document.getElementById('revision-receipt-' + id)?.focus()
+            }
+        } finally {
+            cancelHandoff()
+        }
+    }
+
+    async function importFiles(files: File[]) {
+        if (!viewScope || upload || revision || !files.length) return
+        const session = importSession(viewScope)
+        const parent = currentFolder
+        upload = session
+        importErrors = []
+        try {
+            for (const file of files) {
+                if (!session.current()) break
+                const format = /\.(rm|pdf)$/i.exec(file.name)?.[1].toLowerCase()
+                if (!format) {
+                    importErrors.push(file.name + ' was skipped. Choose an .rm or .pdf file.')
+                    continue
                 }
-            } catch {
-                importErrors = [...importErrors, `${f.name}: import failed`]
+                importBusy = file.name
+                try {
+                    const q = new URLSearchParams({ name: importName(file), format, parent })
+                    if (crypto.randomUUID) q.set('requestId', crypto.randomUUID())
+                    await session.request('/api/documents/import?' + q, { method: 'POST', body: file })
+                } catch (error) {
+                    if (session.current()) importErrors.push(file.name + ': ' + (error instanceof Error ? error.message : 'Import failed.'))
+                }
+            }
+            if (session.current()) await loadDocuments(transport(), true)
+        } finally {
+            if (upload === session) {
+                upload = null
+                importBusy = null
             }
         }
-        importBusy = null
-        docs = await cachedDocuments(transport(), true).catch(() => docs)
     }
 
     async function moveDoc(id: string, parent: string) {
@@ -615,6 +668,10 @@
                 return list.sort(desc((d) => d.lastModified ?? 0))
         }
     })
+    $effect(() => {
+        // A remote move or deletion can remove the card while its review is open.
+        if (revision && !notebooks.some(doc => doc.id === revision?.original.id && doc.pages.length)) revision = null
+    })
     const breadcrumb = $derived.by(() => {
         const trail: { id: string; name: string }[] = []
         let cursor = currentFolder
@@ -700,20 +757,24 @@
         if (viewScope && isFileDrag(e)) e.preventDefault()
     }}
     ondragleave={(e) => {
-        if (viewScope && isFileDrag(e)) fileDragDepth = Math.max(0, fileDragDepth - 1)
+        if (viewScope && isFileDrag(e)) {
+            fileDragDepth = Math.max(0, fileDragDepth - 1)
+            if (!fileDragDepth) fileTarget = null
+        }
     }}
     ondrop={(e) => {
         if (!viewScope || !isFileDrag(e)) return
         e.preventDefault()
         fileDragDepth = 0
+        fileTarget = null
         const files = Array.from(e.dataTransfer?.files ?? [])
         if (files.length) void importFiles(files)
     }}
 >
-    {#if fileDragDepth > 0}
-        <div class="import-backdrop pointer-events-none fixed inset-0 z-[400] flex items-center justify-center">
+    {#if fileDragDepth > 0 && !revision && !importBusy}
+        <div class="pointer-events-none fixed inset-x-0 bottom-4 z-[400] flex justify-center">
             <div class="import-callout border px-8 py-6 text-[15px]">
-                Drop to import{breadcrumb.length ? ` into ${breadcrumb[breadcrumb.length - 1].name}` : ''}
+                {fileTarget ? 'Drop to revise this PDF' : breadcrumb.length ? `Drop to import into ${breadcrumb[breadcrumb.length - 1].name}` : 'Drop to import'}
             </div>
         </div>
     {/if}
@@ -735,10 +796,20 @@
 
     {#if viewScope}<StorageBanner />{/if}
 
+    {#snippet importPicker()}
+        <label class="library-action library-import" title="Import files">
+            <UploadIcon size={17} aria-hidden="true" />
+            <span class="library-import-label">Import files</span>
+            <span class="library-import-short">Import</span>
+            <input class="sr-only" type="file" accept=".rm,.pdf" aria-label="Import files" multiple disabled={!!importBusy || !!revision}
+                onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
+        </label>
+    {/snippet}
+
     {#if viewScope && (importBusy || importErrors.length)}
         <div class="library-feedback" aria-live="polite">
             {#if importBusy}<p class="setup-feedback">Importing {importBusy}…</p>{/if}
-            {#each importErrors as err (err)}
+            {#each importErrors as err}
                 <p style="color: var(--paper-danger)">{err}</p>
             {/each}
         </div>
@@ -775,6 +846,7 @@
                         <button type="button" onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
                     </div>
                 {/if}
+                {@render importPicker()}
             </section>
         {:else if viewScope}
             {#if setupFlow}
@@ -840,20 +912,23 @@
                             <button type="button" bind:this={createFolderButton} class="library-action" onclick={() => startCreate('folder')}>New folder</button>
                         </div>
                     {/if}
-                    <label class="library-sort">
-                        <span>Sort<span class="sr-only"> documents</span></span>
-                        <select
-                            data-testid="library-sort"
-                            value={sortMode}
-                            onchange={(e) => setSort(e.currentTarget.value as SortMode)}
-                            class="library-input"
-                        >
-                            {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
-                                <option value={mode}>{label}</option>
-                            {/each}
-                        </select>
-                    </label>
-                    <span class="document-count">{notebooks.length} {notebooks.length === 1 ? 'document' : 'documents'}</span>
+                    <div class="library-list-tools">
+                        {#if !creating}{@render importPicker()}{/if}
+                        <label class="library-sort">
+                            <span class="sort-caption">Sort<span class="sr-only"> documents</span></span>
+                            <select
+                                data-testid="library-sort"
+                                value={sortMode}
+                                onchange={(e) => setSort(e.currentTarget.value as SortMode)}
+                                class="library-input"
+                            >
+                                {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
+                                    <option value={mode}>{label}</option>
+                                {/each}
+                            </select>
+                        </label>
+                        <span class="document-count">{notebooks.length} {notebooks.length === 1 ? 'document' : 'documents'}</span>
+                    </div>
                 </div>
             </div>
 
@@ -905,7 +980,30 @@
                                         `/api/documents/${doc.id}/pages/${coverPageId}/thumbnail`,
                                     ]}
                                     {@const caption = sortCaption(doc)}
-                                    <div class="notebook">
+                                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                                    <div
+                                        class="notebook"
+                                        class:file-drop-active={fileTarget === doc.id}
+                                        ondragover={(event) => {
+                                            if (!isFileDrag(event)) return
+                                            fileTarget = !revision && !importBusy && doc.type === 'pdf' ? doc.id : null
+                                            event.preventDefault()
+                                        }}
+                                        ondragleave={(event) => {
+                                            if (fileTarget === doc.id &&
+                                                !event.currentTarget.contains(event.relatedTarget as Node | null)) fileTarget = null
+                                        }}
+                                        ondrop={(event) => {
+                                            if (!isFileDrag(event) || doc.type !== 'pdf') return
+                                            const files = Array.from(event.dataTransfer?.files ?? [])
+                                            if (!files.some(file => /\.pdf$/i.test(file.name))) return
+                                            event.preventDefault()
+                                            event.stopPropagation()
+                                            fileTarget = null
+                                            fileDragDepth = 0
+                                            startRevision(doc, files)
+                                        }}
+                                    >
                                         <a
                                             class="notebook-link"
                                             id={'cover-' + doc.id}
@@ -948,6 +1046,20 @@
                                                 </div>
                                             </div>
                                         </a>
+                                        {#if doc.type === 'pdf' && !revision && !importBusy}
+                                            <input
+                                                class="hidden"
+                                                id={`revision-file-${doc.id}`}
+                                                type="file"
+                                                accept=".pdf"
+                                                aria-label={`Choose revised PDF for ${doc.name}`}
+                                                onchange={(event) => {
+                                                    const input = event.currentTarget
+                                                    if (input.files?.length) startRevision(doc, Array.from(input.files))
+                                                    input.value = ''
+                                                }}
+                                            />
+                                        {/if}
                                         <div class="notebook-options">
                                             <button
                                                 type="button"
@@ -973,6 +1085,16 @@
                                                         }}
                                                         onkeydown={dismissOptionsOnEscape}
                                                     >Move…</button>
+                                                    {#if doc.type === 'pdf' && !revision && !importBusy}
+                                                        <button
+                                                            type="button"
+                                                            onclick={() => {
+                                                                closeNotebookOptions()
+                                                                document.getElementById(`revision-file-${doc.id}`)?.click()
+                                                            }}
+                                                            onkeydown={dismissOptionsOnEscape}
+                                                        >Revise PDF…</button>
+                                                    {/if}
                                                     {#if doc.type === 'notebook' && doc.pages.length <= 32}
                                                         <button
                                                             type="button"
@@ -987,6 +1109,30 @@
                                                 </div>
                                             {/if}
                                         </div>
+                                        {#if revision?.original.id === doc.id}
+                                            {#key revision}
+                                                <PdfRevision
+                                                    scope={viewScope}
+                                                    original={revision.original}
+                                                    file={revision.file}
+                                                    close={() => {
+                                                        revision = null
+                                                        document.getElementById(`actions-${doc.id}`)?.focus()
+                                                    }}
+                                                    saved={(id, name) => void finishRevisionSave(doc.id, id, name)}
+                                                />
+                                            {/key}
+                                        {/if}
+                                        {#if savedRevision?.source === doc.id}
+                                            {@const draft = docs.find(item => item.id === savedRevision?.id)}
+                                            <p role="status" class="revision-receipt">
+                                                {#if draft?.pages[0]}
+                                                    <a class="wf-link underline" id={`revision-receipt-${draft.id}`} href={`/app/${encodeURIComponent(draft.id)}/${encodeURIComponent(draft.pages[0].id)}`}>Open {savedRevision.name} ↗</a>
+                                                {:else}
+                                                    Saved {savedRevision.name}
+                                                {/if}
+                                            </p>
+                                        {/if}
                                     </div>
                                 {:else}
                                     <div class="notebook">
@@ -1140,15 +1286,44 @@
         color: var(--paper-muted);
     }
 
-    .import-backdrop {
-        background: var(--paper-scrim);
-    }
-
     .import-callout {
         max-width: calc(100% - 2rem);
         border-color: var(--paper-strong-line);
         border-radius: var(--radius);
         background: var(--paper-surface);
+        overflow-wrap: anywhere;
+        box-shadow: 0 6px 20px rgb(37 39 34 / 10%);
+    }
+
+    .library-import {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.375rem;
+    }
+
+    .library-import-short { display: none; }
+
+    .library-import:focus-within {
+        outline: 2px solid var(--paper-accent);
+        outline-offset: 3px;
+        border-radius: var(--radius);
+    }
+
+    .library-import:has(input:disabled) {
+        opacity: 0.5;
+        cursor: default;
+    }
+
+    .file-drop-active .notebook-cover {
+        outline: 2px solid var(--paper-accent);
+        outline-offset: 3px;
+    }
+
+    .revision-receipt {
+        margin-top: 0.5rem;
+        color: var(--paper-secondary);
+        font-size: 0.75rem;
         overflow-wrap: anywhere;
     }
 
@@ -1199,6 +1374,7 @@
 
     .library-tools,
     .library-create,
+    .library-list-tools,
     .library-sort {
         display: flex;
         align-items: center;
@@ -1214,6 +1390,11 @@
 
     .library-create {
         flex-wrap: wrap;
+    }
+
+    .library-list-tools {
+        flex-wrap: wrap;
+        gap: 0.25rem 1rem;
     }
 
     .library-action {
@@ -1654,10 +1835,20 @@
             display: contents;
         }
 
-        .library-create,
-        .document-count {
+        .library-create {
             justify-self: end;
         }
+
+        .library-import {
+            min-width: 2.75rem;
+        }
+
+        .library-import :global(svg),
+        .library-import-label {
+            display: none;
+        }
+
+        .library-import-short { display: inline; }
 
         .library-heading:has(form) .library-location,
         form.library-create {
@@ -1665,19 +1856,18 @@
             justify-self: start;
         }
 
-        .library-sort,
-        .document-count {
+        .library-list-tools {
             grid-column: 1 / -1;
             grid-row: 2;
-            justify-self: start;
+            gap: 0.25rem 0.5rem;
+        }
+
+        .library-heading:has(form) .library-list-tools {
+            grid-row: 3;
         }
 
         .document-count {
-            justify-self: end;
-        }
-
-        .library-heading:has(form) :is(.library-sort, .document-count) {
-            grid-row: 3;
+            margin-inline-start: auto;
         }
 
         .library-action,
@@ -1746,9 +1936,32 @@
             width: 100%;
         }
 
-        .library-sort,
-        .document-count {
+        .library-list-tools {
+            display: grid;
             grid-row: 3;
+            grid-template-columns: auto minmax(0, 1fr) max-content;
+            gap: 0.25rem;
+        }
+
+        .library-list-tools .library-sort {
+            grid-column: 2;
+        }
+
+        .library-sort .library-input {
+            width: 100%;
+        }
+
+        .document-count {
+            grid-column: 3;
+            font-size: 0.75rem;
+        }
+
+        .sort-caption {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            overflow: hidden;
+            clip-path: inset(50%);
         }
     }
 </style>
