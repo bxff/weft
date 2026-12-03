@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { getAuthToken, selfHostLogin, signOut } from './auth'
 import { fetchBlobUrl } from './authedAsset'
 import { libraryCacheScope } from './library-cache'
+import { rememberedPdfRevision, rememberPdfRevision } from './pdfByteCache'
 import { connection, setCloudUrl } from './settings'
 import { openSource } from './sourceFile'
 import { resetTransport, transport } from './transport'
@@ -209,6 +210,52 @@ test('a cancelled PDF probe cannot stop a newer revision from filling its offlin
         expect(fill.aborted).toBe(false)
         fullReply.resolve(new Response(new Uint8Array(size), { headers: { etag: newEtag } }))
         expect((await stored.promise).headers.get('etag')).toBe(newEtag)
+    } finally {
+        mock.mockRestore()
+    }
+})
+
+test('an offline PDF probe cannot reopen a revision invalidated while the request was pending', async () => {
+    localStorage.setItem('weft-dev-user', 'range-fixture')
+    const url = new URL('/api/documents/range-fixture/file', firstRelay)
+    url.searchParams.set('weft-cache-owner', libraryCacheScope()!)
+    const etag = `"${'a'.repeat(64)}"`
+    const size = 24 * 1024 * 1024
+    const key = url.href
+    const saved = { key, size, etag, checkedAt: 2 }
+    rememberPdfRevision(saved, undefined)
+    url.searchParams.set('weft-pdf-revision', etag)
+    url.searchParams.set('weft-pdf-offset', '0')
+    const block = url.href
+    localStorage.setItem('weft-pdf-byte-index', JSON.stringify({
+        [block]: { file: key, bytes: 1024 * 1024, at: 1 },
+    }))
+    Object.defineProperty(globalThis, 'caches', { configurable: true, value: {
+        async open(name: string) {
+            return {
+                async match(request: string) {
+                    if (name === 'weft-pdf-bytes' && request === block) {
+                        return new Response(new Uint8Array(1024 * 1024))
+                    }
+                },
+            }
+        },
+    } })
+    const started = Promise.withResolvers<void>()
+    const network = Promise.withResolvers<Response>()
+    const mock = mockFetch(() => {
+        started.resolve()
+        return network.promise
+    })
+    try {
+        const opening = openSource('range-fixture', undefined, { preferRanges: true })
+        await started.promise
+        // An authoritative removal remains current even if the wall clock stepped back.
+        rememberPdfRevision({ key, size: 0, etag: '', checkedAt: 1 }, saved)
+        network.reject(new Error('offline'))
+        expect((await opening).kind).toBe('error')
+        rememberPdfRevision(saved, saved)
+        expect(rememberedPdfRevision(key)?.size).toBe(0)
     } finally {
         mock.mockRestore()
     }

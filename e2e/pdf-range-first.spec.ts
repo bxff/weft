@@ -189,6 +189,119 @@ test('a large replacement uses ranges even when the previous PDF is cached', asy
     expect(fullReads).toBe(0)
 })
 
+const MiB = 1024 * 1024
+
+function backgroundBlock(range: string | undefined, total: number) {
+    const [, first, last] = /^bytes=(\d+)-(\d+)$/.exec(range ?? '') ?? []
+    if (first === undefined || last === undefined) return null
+    const begin = Number(first)
+    const end = Number(last) + 1
+    return begin % MiB === 0 && end === Math.min(total, begin + MiB) ? begin : null
+}
+
+async function reportPdfStorage(page: Page, freeBytes: number) {
+    await page.addInitScript(({ freeBytes, quota }) => {
+        navigator.storage.estimate = async () => {
+            Object.assign(window, { fixtureStorageChecked: true })
+            return { quota, usage: quota - freeBytes }
+        }
+    }, { freeBytes, quota: 1024 * MiB })
+}
+
+test('large PDF bytes fill in the background and reopen an unseen page offline', async ({ page, request, baseURL }) => {
+    const bytes = twoPageRangePdf()
+    const fixture = await seedSource(page, request, baseURL!, bytes, 2)
+    await reportPdfStorage(page, 600 * MiB)
+    const warmed: number[] = []
+    const lastBlock = Math.floor((bytes.byteLength - 1) / MiB) * MiB
+    let offline = false
+    let wholeRequests = 0
+    await page.route(baseURL! + fixture.source, route => {
+        if (offline) return route.abort('connectionfailed')
+        const range = route.request().headers()['range']
+        if (!range) wholeRequests++
+        const block = backgroundBlock(range, bytes.byteLength)
+        if (block !== null) warmed.push(block)
+        return route.continue()
+    })
+
+    await page.goto('/library')
+    await page.evaluate(async source => {
+        const bucket = await caches.open('weft-pdf-bytes')
+        await bucket.put(`${source}?interrupted-write=1`, new Response(new Uint8Array(1024 * 1024)))
+    }, fixture.source)
+    await page.goto(fixture.nextPath!)
+    await expect.poll(() => pdfDimensions(page)).toEqual([640, 1280])
+    expect(warmed).toEqual([])
+    const cacheBytes = () => page.evaluate(async source => {
+        const bucket = await caches.open('weft-pdf-bytes')
+        const keys = (await bucket.keys()).filter(key => new URL(key.url).pathname === source)
+        const blobs = await Promise.all(keys.map(async key => (await (await bucket.match(key))?.blob())?.size ?? 0))
+        return blobs.reduce((sum, bytes) => sum + bytes, 0)
+    }, fixture.source)
+    await expect.poll(cacheBytes, { timeout: 15000 }).toBe(bytes.byteLength)
+    // Keep the file header and index, then fill around the page just viewed.
+    expect(warmed.slice(0, 3)).toEqual([0, lastBlock, 12 * MiB])
+    expect(wholeRequests).toBe(0)
+
+    offline = true
+    await page.goto(fixture.path)
+    await expect.poll(() => pdfDimensions(page)).toEqual([1280, 640])
+
+    offline = false
+    await fixture.upload(onePagePdf(100, 250, 0, 21 * MiB))
+    await page.reload()
+    await expect.poll(() => pdfDimensions(page)).toEqual([200, 500])
+})
+
+test('large PDF background caching yields to a page turn', async ({ page, request, baseURL }) => {
+    const bytes = twoPageRangePdf()
+    const fixture = await seedSource(page, request, baseURL!, bytes, 2)
+    await reportPdfStorage(page, 600 * MiB)
+    const requested = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const aborted = Promise.withResolvers<void>()
+    let backgroundStarts = 0
+    page.on('requestfailed', request => {
+        if (new URL(request.url()).pathname === fixture.source &&
+            backgroundBlock(request.headers()['range'], bytes.byteLength) === 0) aborted.resolve()
+    })
+    await page.route(baseURL! + fixture.source, async route => {
+        if (backgroundBlock(route.request().headers()['range'], bytes.byteLength) === 0) {
+            backgroundStarts++
+            requested.resolve()
+            await release.promise
+        }
+        await route.continue().catch(() => {}) // The outgoing page can cancel this request.
+    })
+    try {
+        await page.goto(fixture.path)
+        await expect.poll(() => pdfDimensions(page)).toEqual([1280, 640])
+        await requested.promise
+        await page.getByTestId('page-strip').getByText('›').click()
+        await aborted.promise
+        await expect.poll(() => pdfDimensions(page)).toEqual([640, 1280])
+        await expect.poll(() => backgroundStarts).toBe(2)
+    } finally {
+        release.resolve()
+    }
+})
+
+test('a large PDF stays readable when disk headroom prevents background caching', async ({ page, request, baseURL }) => {
+    const bytes = twoPageRangePdf()
+    const fixture = await seedSource(page, request, baseURL!, bytes)
+    await reportPdfStorage(page, 32 * MiB)
+    let warmed = 0
+    await page.route(baseURL! + fixture.source, route => {
+        if (backgroundBlock(route.request().headers()['range'], bytes.byteLength) !== null) warmed++
+        return route.continue()
+    })
+    await page.goto(fixture.path)
+    await expect.poll(() => pdfDimensions(page)).toEqual([1280, 640])
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, 'fixtureStorageChecked'))).toBe(true)
+    expect(warmed).toBe(0)
+})
+
 async function holdPrefixBody(page: Page, source: string) {
     await page.addInitScript(({ source }) => {
         const prefix = Promise.withResolvers<void>()

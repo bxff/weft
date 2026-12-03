@@ -138,7 +138,12 @@ const MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, mon
  * evicts and re-opens once so the cache never wedges a doc permanently.
  */
 type PdfProxy = import('pdfjs-dist').PDFDocumentProxy
-type OpenPdf = { document: Promise<PdfProxy>; failed?: Promise<never>; stop(): void }
+type OpenPdf = {
+    document: Promise<PdfProxy>
+    failed?: Promise<never>
+    stop(): void
+    fillOfflineCache?: (signal: AbortSignal) => void
+}
 const pdfDocCache = new Map<string, OpenPdf>()
 const PDF_DOC_CACHE_MAX = 2
 
@@ -174,7 +179,7 @@ function openPartialPdf(
         range, disableAutoFetch: true, disableStream: true, rangeChunkSize: source.initialData.byteLength,
     })
     lifetime?.addEventListener('abort', stop, { once: true })
-    return { document: task.promise, failed: failure.promise, stop }
+    return { document: task.promise, failed: failure.promise, stop, fillOfflineCache: source.fillOfflineCache }
 }
 
 function getCachedPdf(key: string, open: () => OpenPdf): OpenPdf {
@@ -511,6 +516,11 @@ function PageChrome({
                 // (the "second time is still slow" report). IndexedDB holds them
                 // all, so a revisit is an instant cache read.
                 const rev = source.etag || 'norev'
+                const largePartial = source.kind === 'partial' && source.size > SMALL_MAX
+                const docKey = scope
+                    ? (largePartial ? pinnedKey(scope, rev) : `${scope}/${docId}/${rev}`)
+                    : crypto.randomUUID()
+                let fillOfflineCache = source.kind === 'partial' ? source.fillOfflineCache : undefined
                 const stalePrefix = `pdfimg4/${scope}/${docId}/${pdfIndex}/`
                 const cacheKey = `${stalePrefix}${rev}`
                 const cached = scope ? await idb.get(cacheKey) : null
@@ -525,16 +535,13 @@ function PageChrome({
                     waitingFor = undefined
                     setColdSource(null)
                     setPdfImage({ source: pdfSource, data: entry.data })
-                    if (source.kind === 'partial') source.fillOfflineCache()
+                    const fill = pdfDocCache.get(docKey)?.fillOfflineCache ?? fillOfflineCache
+                    fill?.(lifetime.signal)
                     return
                 }
                 const [pdfjs, worker] = await loadRuntime()
                 if (!active()) return
                 pdfjs.GlobalWorkerOptions.workerSrc = worker.default
-                const largePartial = source.kind === 'partial' && source.size > SMALL_MAX
-                const docKey = scope
-                    ? (largePartial ? pinnedKey(scope, rev) : `${scope}/${docId}/${rev}`)
-                    : crypto.randomUUID()
                 // reuse the opened document across pages; on a failure (stale
                 // range header, torn-down worker) drop THIS proxy (by identity,
                 // so a concurrent page's re-open isn't clobbered) and re-open ONCE.
@@ -545,6 +552,7 @@ function PageChrome({
                     const partial = largePartial
                         ? getCachedPdf(docKey, () => openPartialPdf(pdfjs, source))
                         : openPartialPdf(pdfjs, source, lifetime.signal)
+                    fillOfflineCache = partial.fillOfflineCache
                     if (!largePartial) closePartial = partial.stop
                     retryPartial = () => {
                         if (!active()) return
@@ -602,7 +610,7 @@ function PageChrome({
                 waitingFor = undefined
                 setColdSource(null)
                 setPdfImage({ source: pdfSource, data })
-                if (source.kind === 'partial') source.fillOfflineCache()
+                fillOfflineCache?.(lifetime.signal)
                 if (!scope) return
                 try {
                     // drop any older-revision image for this page before caching
