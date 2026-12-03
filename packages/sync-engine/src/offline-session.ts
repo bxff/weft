@@ -25,7 +25,7 @@ import { decodeSnapshot, decodeSnapshotBatch, encodeSnapshot, encodeSnapshotBatc
 import { applyMoveRewrites, auditOverlay, reconcile as reconcilePolicy } from './reconciler'
 import { isImagePublicationAuthority, decodeImagePublication, encodeImagePublication, type ImagePublication, decodeImageIntent, encodeImageIntent, type ImageIntent, ImagePublicationRefused, holdImage, type HeldImage } from './image-publication'
 import { sameBytes, type KeyValueStorage, type StoragePair } from './storage'
-import type { ObservedCheckpoint, OpRecord, PageEvent, Transport } from './transport'
+import type { ObservedCheckpoint, ObserveOperationAuthority, OpRecord, PageEvent, Transport } from './transport'
 import {
     EngineFailure,
     type FailureReport,
@@ -2424,8 +2424,29 @@ export class OfflineSession {
         const verifyWarmExactCheckpoint = !!exactScope && !this.readScopedExactCheckpoint && !previousExact &&
             this.bootstrapped && !this.pendingOps.length && this.lastSnapshotSeq > 0
         if (verifyWarmExactCheckpoint) sinceSnapshot = undefined
-        const readSnapshot = (since?: number) => this.transport.getSnapshot!(this.docId, this.pageId, since, observeSnapshot)
-        let snap = await readSnapshot(sinceSnapshot)
+        // On a clean first open without a live socket, the snapshot's headers
+        // identify the required tail before the potentially large body arrives.
+        // Stage its records and proof together until we can accept both reads.
+        let coldTail: { seq: number; opSeq: number; take: () => Promise<OpRecord[]> } | undefined
+        const readSnapshot = (since?: number, overlapTail = false) => this.transport.getSnapshot!(
+            this.docId, this.pageId, since, (stamp, scope, guardedSave, basis) => {
+                observeSnapshot(stamp, scope, guardedSave, basis)
+                if (!overlapTail || !active() || coldTail || basis?.kind !== 'snapshot') return
+                let evidence: Parameters<ObserveOperationAuthority> | undefined
+                const tail = this.transport.opsSince!(this.docId, this.pageId, basis.opSeq, basis.seq,
+                    (...proof) => { evidence = proof })
+                // The download can fail before the snapshot body is ready.
+                void tail.catch(() => {})
+                coldTail = { seq: basis.seq, opSeq: basis.opSeq, take: async () => {
+                    const records = await tail
+                    if (evidence) observeTail(...evidence)
+                    return records
+                } }
+            })
+        const overlapColdTail = !this.bootstrapped && !connection && !forceTail && !receiptFold &&
+            !this.opts.guardedSaves && !this.publication && !this.ordinarySnapshot &&
+            !this.imagePublication && !this.pendingOps.length
+        let snap = await readSnapshot(sinceSnapshot, overlapColdTail)
         if (!active()) return false
         if (wantsOrdinaryBasis && checkpoint?.recoverableSnapshot && checkpoint.kind === 'unchanged' &&
             sinceSnapshot !== undefined && (!previousOrdinary ||
@@ -2482,9 +2503,15 @@ export class OfflineSession {
             this.pendingOps.length === 0
         let records: OpRecord[]
         try {
-            records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId,
-                snap?.opSeq ?? (replayedFromStart ? 0 : this.opCursor), snap?.seq ?? (replayedFromStart ? 0 : this.lastSnapshotSeq),
-                observeTail, expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined))
+            const tailAuthorityExpected = expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined)
+            if (skipTail) records = []
+            else if (snap && coldTail?.seq === snap.seq && coldTail.opSeq === snap.opSeq && tailAuthorityExpected === undefined) {
+                records = await coldTail.take()
+            } else {
+                records = await this.transport.opsSince!(this.docId, this.pageId,
+                    snap?.opSeq ?? (replayedFromStart ? 0 : this.opCursor), snap?.seq ?? (replayedFromStart ? 0 : this.lastSnapshotSeq),
+                    observeTail, tailAuthorityExpected)
+            }
         } catch (e) {
             if (!active()) return false
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e

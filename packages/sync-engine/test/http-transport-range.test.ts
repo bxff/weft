@@ -1,7 +1,96 @@
 import { expect, test } from 'bun:test'
+import { RmDocument } from '@weft/rm-format'
 import { HttpTransport } from '../src/http-transport'
+import { OfflineSession } from '../src/offline-session'
+import { encodeOp } from '../src/ops'
+import { encodeSnapshot } from '../src/snapshot'
+import { MemoryStorage } from '../src/storage'
 
 const row = (seq: number) => ({ seq, op: 'e30=', author: null, ts: 0 })
+
+test.each(['stamped', 'legacy', 'replacement'] as const)(
+    'a cold page reads the exact operation tail during its checkpoint download (%s)',
+    async scenario => {
+        const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
+        const bytes = encodeSnapshot(RmDocument.empty(authorUuid).serialize(), { shapes: [] })
+        const release = Promise.withResolvers<void>()
+        const tailRequested = Promise.withResolvers<void>()
+        const verifiedLegacy = Promise.withResolvers<void>()
+        const available = Promise.withResolvers<void>()
+        const reads: string[] = []
+        const operation = (seq: number, id: string) => ({ seq, author: null, ts: 0, op: Buffer.from(encodeOp({
+            op: 'upsert-object', id, objType: 'text', props: {}, transform: { x: 0, y: 0, rotation: 0 },
+            rendered: [], version: { ts: 1, actor: authorUuid },
+        })).toString('base64') })
+        let fullReads = 0
+        const server = Bun.serve({
+            hostname: '127.0.0.1', port: 0,
+            fetch(request) {
+                const url = new URL(request.url)
+                if (url.pathname.endsWith('/snapshot')) {
+                    const conditional = request.headers.get('x-if-snapshot-seq-gt')
+                    if (conditional !== null) {
+                        reads.push(`confirm ${conditional}`)
+                        verifiedLegacy.resolve()
+                        return new Response(null, { status: 304 })
+                    }
+                    fullReads++
+                    reads.push(`snapshot ${fullReads}`)
+                    const first = fullReads === 1
+                    const body = first ? new ReadableStream<Uint8Array<ArrayBuffer>>({
+                        start(controller) {
+                            controller.enqueue(bytes.slice(0, 1))
+                            return release.promise.then(() => {
+                                controller.enqueue(bytes.slice(1))
+                                controller.close()
+                            })
+                        },
+                    }) : bytes
+                    return new Response(body, { headers: {
+                        'x-snapshot-seq': first ? '2' : '3', 'x-snapshot-op-seq': first ? '4' : '8',
+                    } })
+                }
+                if (!url.pathname.endsWith('/ops')) return new Response(null, { status: 404 })
+                const since = url.searchParams.get('since')
+                reads.push(`ops ${since}`)
+                tailRequested.resolve()
+                if (scenario === 'replacement') return Response.json({
+                    head: 9, snapshotSeq: 3, ops: [operation(9, 'replacement-tail')],
+                })
+                return Response.json({ head: 5, ops: [operation(5, 'first-tail')],
+                    ...(scenario === 'stamped' && { snapshotSeq: 2 }) })
+            },
+        })
+        const transport = new HttpTransport({ baseUrl: server.url.origin })
+        try {
+            const session = await OfflineSession.open(new MemoryStorage(), transport, 'doc', 'page', {
+                clientId: 'client', authorUuid, onPatch() {}, onPageAvailable: available.resolve,
+            })
+            try {
+                // The server blocks the checkpoint's body while the real HTTP
+                // transport reads the tail and, on old relays, verifies it.
+                await Promise.race([tailRequested.promise, Bun.sleep(1500).then(() => {
+                    if (!reads.includes('ops 4')) throw new Error('Tail waited for the snapshot body')
+                })])
+                if (scenario === 'legacy') await verifiedLegacy.promise
+                expect(session.currentOverlay.shapes).toEqual([])
+                release.resolve()
+                await available.promise
+                expect(session.currentOverlay.shapes.map(shape => shape.shapeId)).toEqual(
+                    [scenario === 'replacement' ? 'replacement-tail' : 'first-tail'],
+                )
+                expect(reads).toEqual(scenario === 'replacement' ? ['snapshot 1', 'ops 4', 'snapshot 2', 'ops 8']
+                    : scenario === 'legacy' ? ['snapshot 1', 'ops 4', 'confirm 2'] : ['snapshot 1', 'ops 4'])
+            } finally {
+                session.dispose()
+            }
+        } finally {
+            release.resolve()
+            transport.close()
+            server.stop(true)
+        }
+    },
+)
 
 test.each(['stable', 'rewind', 'truncation', 'older relay'] as const)(
     'collecting a fixed operation range: %s',
