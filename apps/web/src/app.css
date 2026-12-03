@@ -628,6 +628,27 @@
     aspect-ratio: 3 / 4;
 }
 
+.wf-editor-switching .tl-canvas,
+.wf-editor-switching .wf-dock .wf-panel {
+    visibility: hidden;
+}
+
+.wf-editor-opening--switch {
+    inset: 3rem auto auto 50%;
+    transform: translateX(-50%);
+    z-index: 260;
+    padding: 0.3rem 0.6rem;
+    border: 1px solid var(--gray-3);
+    border-radius: var(--radius);
+    background: var(--gray-1);
+    color: var(--gray-b);
+    font-size: 0.75rem;
+}
+
+.wf-editor-opening--switch::before {
+    content: none;
+}
+
 /* ===== tldraw chrome -> weft dark (#60) ==================================
    The app ships dark but the editor rendered stock-light tldraw. We do NOT
    flip tldraw's colorScheme to dark: shape colors are theme-remapped there
