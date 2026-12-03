@@ -2368,7 +2368,7 @@ export class OfflineSession {
         },
         persistCheckpoint = true,
         readScope?: string,
-    ): Promise<false | 'live' | { scope?: string }> {
+    ): Promise<false | 'live' | { scope: string | undefined }> {
         this.verifyPullScope(readScope)
         const active = () => gen === this.generation && !this.disposed && receiptFold?.active?.() !== false
         const connection = this.transport.pageEventsConnection
