@@ -1,24 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-function onePagePdf(): Buffer {
-    const paint = '1 0 0 rg 0 0 120 120 re f'
-    const objects = [
-        '<< /Type /Catalog /Pages 2 0 R >>',
-        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 120] /Contents 4 0 R >>',
-        `<< /Length ${paint.length} >>\nstream\n${paint}\nendstream`,
-    ]
-    let pdf = '%PDF-1.4\n'
-    const offsets = objects.map((object, i) => {
-        const offset = pdf.length
-        pdf += `${i + 1} 0 obj\n${object}\nendobj\n`
-        return offset
-    })
-    const xref = pdf.length
-    pdf += 'xref\n0 5\n0000000000 65535 f \n'
-    pdf += offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
-    return Buffer.from(pdf + `trailer\n<< /Root 1 0 R /Size 5 >>\nstartxref\n${xref}\n%%EOF\n`)
-}
+import { onePagePdf } from './pdf-fixture'
 
 test('a cached source underlay remains offline-readable only in its original account', async ({ page, request, baseURL }) => {
     const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
@@ -62,7 +44,7 @@ test('a cached source underlay remains offline-readable only in its original acc
     await expect(image).toHaveAttribute('src', original!)
 })
 
-test('an open tablet-only PDF renders its returned source on the same page', async ({ page, request, baseURL }) => {
+test('an open tablet-only PDF resumes watching after temporary relay failures', async ({ page, request, baseURL }) => {
     const doc = crypto.randomUUID(), sheet = crypto.randomUUID()
     const user = 'pdf-reopen'
     const headers = { authorization: 'Bearer dev:' + user }
@@ -85,11 +67,18 @@ test('an open tablet-only PDF renders its returned source on the same page', asy
     await expect(banner).toBeVisible()
     const image = page.locator('img[src^="data:image/jpeg"]')
     await expect(image).toHaveCount(0)
+    let failures = 0
+    await page.route('**' + file, route => {
+        if (failures >= 3) return route.continue()
+        failures++
+        return route.fulfill({ status: 503 })
+    })
     const uploaded = await request.put(file, {
         headers: { ...headers, 'content-type': 'application/pdf' }, data: onePagePdf(),
     })
     expect(uploaded.ok()).toBe(true)
-    await expect(image).toHaveCount(1, { timeout: 18_000 })
+    await expect(image).toHaveCount(1, { timeout: 25_000 })
+    expect(failures).toBe(3)
     await expect(banner).toHaveCount(0)
     await expect(page).toHaveURL(new URL(path, baseURL!).href)
 })
