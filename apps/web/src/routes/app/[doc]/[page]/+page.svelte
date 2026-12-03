@@ -170,8 +170,8 @@
         <span class="files-label"><FolderOpen size={16} aria-hidden="true" />Files</span>
     </a>
     {#if doc}
-        <span class="path-separator" aria-hidden="true">/</span>
-        <span class="notebook-name" title={doc.name}>{doc.name}</span>
+        <ChevronRight size={13} class="path-separator" aria-hidden="true" />
+        <h1 class="notebook-name" title={doc.name}>{doc.name}</h1>
         {#if doc.pages.length > 1 && pageIndex >= 0}
             <nav class="page-controls" data-testid="page-strip" aria-label="Notebook pages">
                 {#if pageIndex > 0}
@@ -203,8 +203,7 @@
 
 {#if scopeChanged || reconnectRequired || notebookReloadRequired || !notebookReady}
     <p role="status"
-        class="fixed top-14 left-1/2 z-[250] w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 border px-3 py-2 text-sm"
-        style="border-color: var(--gray-3); background: var(--gray-1)"
+        class="notebook-status fixed top-14 left-1/2 z-[252] w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 border px-3 py-2 text-sm"
     >
         {#if notebookReloadRequired}
             Notebook paused because the connection changed.
@@ -228,14 +227,14 @@
 
 <style>
     .notebook-desk, .notebook-workspace {
-        --wf-editor-header-height: 48px;
+        --wf-editor-header-height: 56px;
     }
     .notebook-desk::before {
         content: '';
         display: block;
         height: var(--wf-editor-header-height);
-        background: var(--black);
-        border-bottom: 1px solid var(--gray-3);
+        background: var(--wf-chrome);
+        border-bottom: 1px solid var(--wf-line);
     }
     .notebook-header {
         position: fixed;
@@ -243,10 +242,11 @@
         z-index: 250;
         display: flex;
         align-items: center;
-        gap: 12px;
-        height: 48px;
-        padding: 0 16px;
-        font-size: 13px;
+        gap: 10px;
+        height: 56px;
+        padding: 0 12px;
+        color: var(--wf-ink);
+        font: 550 13px/1.3 var(--wf-ui-font);
     }
     .files-link, .files-label, .page-controls, .page-controls a {
         display: inline-flex;
@@ -254,26 +254,32 @@
     }
     .files-link {
         flex: none;
-        gap: 16px;
-        height: 36px;
-        color: var(--gray-b);
+        gap: 12px;
+        min-height: 38px;
+        color: var(--wf-secondary);
     }
-    .files-link:hover, .page-controls a:hover {
-        color: var(--white);
+    .files-link:hover .files-label, .page-controls a:hover {
+        color: var(--wf-accent);
+        background: var(--wf-accent-wash);
     }
     .files-link .wf-wordmark {
-        font-size: 22px;
-        line-height: 1;
+        color: var(--wf-ink);
+        font: 500 22px/1 var(--font-mono);
+        letter-spacing: -0.055em;
     }
     .files-label {
-        gap: 7px;
-        padding-inline-start: 16px;
-        border-inline-start: 1px solid var(--gray-3);
+        gap: 6px;
+        padding: 7px 8px;
+        border-radius: 6px;
     }
-    .path-separator { color: var(--gray-7); }
+    .notebook-header :global(.path-separator) {
+        color: var(--wf-muted);
+        flex: none;
+    }
     .notebook-name {
         min-width: 0;
-        color: var(--gray-e);
+        font-size: 15px;
+        font-weight: 650;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -281,41 +287,53 @@
     .page-controls {
         flex: none;
         gap: 2px;
-        margin-inline-start: 2px;
+        margin-inline-start: 4px;
         padding-inline-start: 8px;
-        border-inline-start: 1px solid var(--gray-3);
-        font-size: 12px;
+        border-inline-start: 1px solid var(--wf-line);
+        font: 500 11px/1.3 var(--font-mono);
         font-variant-numeric: tabular-nums;
-        color: var(--gray-b);
+        color: var(--wf-secondary);
     }
-    .page-controls span { padding: 0 6px; }
+    .page-controls span { padding: 0 5px; }
     .page-controls a {
         justify-content: center;
         width: 34px;
         height: 34px;
-        border-radius: var(--radius);
+        border-radius: 6px;
     }
-    .page-controls a:hover { background: var(--gray-2); }
     .notebook-header a:focus-visible {
-        outline: 2px solid var(--blue);
+        outline: 2px solid var(--wf-accent);
         outline-offset: 2px;
-        border-radius: var(--radius);
+        border-radius: 6px;
+    }
+    .notebook-status {
+        border-color: var(--wf-line);
+        border-radius: var(--wf-ui-radius);
+        background: var(--wf-control);
+        color: var(--wf-ink);
+        font-family: var(--wf-ui-font);
     }
     .notebook-workspace :global(.wf-editor-root),
     .notebook-workspace :global(.wf-editor-opening.wf-editor-surface) {
         top: var(--wf-editor-header-height);
     }
-    @media (max-width: 1024px) {
-        .notebook-desk, .notebook-workspace { --wf-editor-header-height: 88px; }
-        .notebook-header { right: 0; }
+    @media (max-width: 840px) {
+        .notebook-desk, .notebook-workspace { --wf-editor-header-height: 92px; }
+        .notebook-header { right: 0; height: 48px; padding-inline: 12px; }
+        .notebook-desk::after {
+            position: absolute;
+            inset: 47px 12px auto;
+            border-top: 1px solid var(--wf-rule);
+            content: '';
+        }
         .page-controls { margin-inline-start: auto; }
     }
     @media (max-width: 550px) {
-        .notebook-header { gap: 8px; padding: 0 10px; }
-        .files-link, .files-label { gap: 8px; }
-        .files-label { padding-inline-start: 8px; }
+        .notebook-header { gap: 6px; }
+        .files-link { gap: 6px; }
+        .files-label { padding-inline: 7px; }
         .files-label :global(svg) { display: none; }
-        .page-controls a { width: 28px; }
-        .page-controls span { padding: 0 2px; }
+        .page-controls a { width: 32px; }
+        .page-controls span { padding-inline: 2px; }
     }
 </style>

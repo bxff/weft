@@ -22,7 +22,11 @@ import {
     CloudToolbarItem,
     DefaultMainMenu,
     DefaultMainMenuContent,
+    DefaultStylePanel,
+    DefaultStylePanelContent,
     DefaultToolbar,
+    DefaultZoomMenu,
+    DefaultZoomMenuContent,
     DiamondToolbarItem,
     DrawToolbarItem,
     EllipseToolbarItem,
@@ -33,6 +37,7 @@ import {
     HighlightToolbarItem,
     LaserToolbarItem,
     LineToolbarItem,
+    PORTRAIT_BREAKPOINT,
     OvalToolbarItem,
     RectangleToolbarItem,
     RhombusToolbarItem,
@@ -44,13 +49,16 @@ import {
     TldrawUiMenuGroup,
     TldrawUiMenuItem,
     TldrawUiMenuToolItem,
+    TldrawUiToolbarButton,
     TrapezoidToolbarItem,
     TriangleToolbarItem,
     XBoxToolbarItem,
+    useBreakpoint,
     useEditor,
     useValue,
     type Editor,
     type TLUiOverrides,
+    type TLUiStylePanelProps,
 } from 'tldraw'
 
 function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
@@ -138,9 +146,6 @@ import { panelProse, panelRow, rowAction } from './panel-styles'
 import { TemplatePanel } from './TemplatePanel'
 import { renderTemplateSvg, RM_SCALE } from '@weft/rm-ink'
 import type { TextParagraph } from '@weft/rm-format'
-
-/** weft terminal font — JetBrains Mono everywhere in app chrome. */
-const MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace"
 
 /**
  * Opened-PDF cache keyed by (doc, revision). Keeping the PDFDocumentProxy
@@ -233,22 +238,63 @@ function sameRect(a: PageGeometry, b: PageGeometry): boolean {
     )
 }
 
-/** The default toolbar, recomposed so device-text sits in the always-visible
- *  row (capped at 8 items) next to the overlay text tool instead of
- *  overflowing into the "more" menu. */
+function WeftStylePanel(props: TLUiStylePanelProps) {
+    return (
+        <DefaultStylePanel {...props}>
+            <h2 className="wf-style-panel-heading">Style</h2>
+            <DefaultStylePanelContent />
+        </DefaultStylePanel>
+    )
+}
+
+function fitPage(editor: Editor, controller: StudioController) {
+    const viewport = editor.getViewportScreenBounds()
+    // Room for the drawing toolbar, plus its quick actions on compact desks.
+    // The inset is shared by both edges of each axis.
+    const toolClearance = viewport.w <= 840 ? 216 : 144
+    editor.zoomToBounds(controller.getPageGeometry(), {
+        inset: Math.min(toolClearance, viewport.h / 2, viewport.w * 2 / 3),
+        animation: { duration: editor.options.animationMediumMs },
+    })
+}
+
+function WeftZoomMenu({ controller }: { controller: StudioController }) {
+    const editor = useEditor()
+    const hasRoom = useBreakpoint() >= PORTRAIT_BREAKPOINT.DESKTOP
+    const onFit = () => fitPage(editor, controller)
+
+    return (
+        <>
+            <DefaultZoomMenu>
+                {!hasRoom && (
+                    <TldrawUiMenuGroup id="weft-page-view">
+                        <TldrawUiMenuItem id="fit-page" label="Fit page" readonlyOk onSelect={onFit} />
+                    </TldrawUiMenuGroup>
+                )}
+                <DefaultZoomMenuContent />
+            </DefaultZoomMenu>
+            {hasRoom && (
+                <TldrawUiToolbarButton type="icon" className="wf-fit-page" title="Fit page" onClick={onFit}>
+                    <span>Fit page</span>
+                </TldrawUiToolbarButton>
+            )}
+        </>
+    )
+}
+
+/** Keep reMarkable text beside the pen tools in the compact toolbar. */
 function WeftToolbar() {
     return (
         <DefaultToolbar>
-            {/* first 8 stay in the visible row; geo shapes overflow into the
-                "more" popover. Every item here projects to RM ink. */}
+            {/* The SDK moves later tools into the overflow as space narrows. */}
             <SelectToolbarItem />
             <HandToolbarItem />
             <DrawToolbarItem />
             <HighlightToolbarItem />
             <EraserToolbarItem />
-            <ArrowToolbarItem />
-            <TextToolbarItem />
             <TldrawUiMenuToolItem toolId="device-text" />
+            <TextToolbarItem />
+            <ArrowToolbarItem />
             <AssetToolbarItem />
             <LineToolbarItem />
             <RectangleToolbarItem />
@@ -290,8 +336,20 @@ function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void 
  *  page file, alongside tldraw's PNG/SVG/JSON exports. */
 function weftMainMenu(controller: StudioController, pageId: string) {
     return function WeftMainMenu() {
+        const editor = useEditor()
+        const showFitPage = useBreakpoint() < PORTRAIT_BREAKPOINT.MOBILE
         return (
             <DefaultMainMenu>
+                {showFitPage && (
+                    <TldrawUiMenuGroup id="weft-page-view">
+                        <TldrawUiMenuItem
+                            id="fit-page"
+                            label="Fit page"
+                            readonlyOk
+                            onSelect={() => fitPage(editor, controller)}
+                        />
+                    </TldrawUiMenuGroup>
+                )}
                 <TldrawUiMenuGroup id="weft-export">
                     <TldrawUiMenuItem
                         id="export-rm"
@@ -746,9 +804,9 @@ function PageChrome({
                             marginTop: 24,
                             padding: '8px 14px',
                             borderRadius: 6,
-                            border: '1px solid var(--gray-3)',
-                            background: 'var(--gray-1)',
-                            color: 'var(--gray-d)',
+                            border: '1px solid var(--wf-line)',
+                            background: 'var(--wf-control)',
+                            color: 'var(--wf-secondary)',
                             fontSize: 13,
                             maxWidth: '80%',
                             textAlign: 'center',
@@ -808,7 +866,7 @@ function LayersPanel({ controller }: { controller: StudioController }) {
         <DockPanel panel="layers" title="Layers">
             <div className="wf-panel-body">
             {layers.length === 0 && (
-                <div style={{ padding: 6, color: 'var(--gray-5)' }}>loading…</div>
+                <div style={{ padding: 6, color: 'var(--wf-muted)' }}>loading…</div>
             )}
             {[...layers].reverse().map((layer) => (
                 <div
@@ -1078,9 +1136,14 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     const pageKey = `${docId}/${pageId}`
     const lastOpenedPage = useRef<string | null>(null)
     useLayoutEffect(() => {
-        // Both the session data and the rendered canvas must be ready.
-        if (!pageBlocked) lastOpenedPage.current = pageKey
-    }, [pageBlocked, pageKey])
+        if (pageBlocked) return
+        lastOpenedPage.current = pageKey
+        // A cold open may have sized the sheet before the relay delivered its
+        // ink. Include that ink on the first editable frame of a long page.
+        const geo = controller.getPageGeometry()
+        setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, geo)
+            ? { ...prev, geo } : prev)
+    }, [controller, pageBlocked, pageKey])
     const switchingPage = pageBlocked && openProblem === null &&
         lastOpenedPage.current !== null && lastOpenedPage.current !== pageKey
     const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null
@@ -1170,11 +1233,11 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 }, 2000)
                 // Geometry is stable from the FIRST frame (centered comes from
                 // cache/default, never from late-arriving ink), so one camera
-                // placement is enough. FIXED 60% default zoom (owner pick after
-                // the RM_SCALE change made fit-zoom ~47% feel small): page
-                // centered horizontally, top-anchored with a small margin.
-                const z = 0.6
+                // placement is enough. Use the preferred 60% desk zoom and
+                // fit the paper between the phone's gutters on a first visit.
+                // restorePageCamera gives a reader's saved zoom precedence.
                 const vp = editor.getViewportScreenBounds()
+                const z = vp.w <= 640 ? Math.min(0.6, Math.max(1, vp.w - 32) / g.w) : 0.6
                 stopCamera = restorePageCamera(editor, relay, docId, pageId, {
                     x: vp.w / 2 / z - (g.x + g.w / 2),
                     y: 16 / z - g.y,
@@ -1225,6 +1288,8 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
             // the default toolbar + the device-text button (typed-text
             // column entry point, discoverable like any other tool)
             Toolbar: WeftToolbar,
+            StylePanel: WeftStylePanel,
+            ZoomMenu: () => <WeftZoomMenu controller={controller} />,
             // main menu + a native .rm download (weft's own format).
             // Stable identity (see WeftMainMenu memo) so this doesn't remount
             // when geo/meta change.
@@ -1293,23 +1358,23 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 >
                     <div
                         style={{
-                            maxWidth: 480,
+                            width: 'min(480px, calc(100vw - 32px))',
                             padding: 28,
-                            borderRadius: 4,
-                            border: '1px solid var(--gray-3)',
-                            background: 'var(--gray-1)',
-                            color: 'var(--gray-b)',
-                            fontFamily: MONO,
+                            borderRadius: 'var(--wf-ui-radius)',
+                            border: '1px solid var(--wf-line)',
+                            background: 'var(--wf-control)',
+                            color: 'var(--wf-secondary)',
+                            fontFamily: 'var(--wf-ui-font)',
                             fontSize: 14,
                         }}
                     >
                         <p
                             style={{
-                                fontFamily: MONO,
+                                fontFamily: 'var(--wf-ui-font)',
                                 fontSize: 11,
                                 letterSpacing: '0.14em',
                                 textTransform: 'uppercase',
-                                color: 'var(--red)',
+                                color: 'var(--wf-error)',
                                 margin: 0,
                             }}
                         >
@@ -1319,10 +1384,10 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                             style={{
                                 display: 'block',
                                 marginTop: 6,
-                                fontFamily: MONO,
+                                fontFamily: 'var(--wf-ui-font)',
                                 fontWeight: 700,
                                 fontSize: 20,
-                                color: 'var(--gray-f)',
+                                color: 'var(--wf-ink)',
                             }}
                         >
                             Couldn't open this page
@@ -1333,11 +1398,11 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                                 marginTop: 12,
                                 padding: 10,
                                 borderRadius: 3,
-                                border: '1px solid var(--gray-2)',
-                                background: 'var(--gray-0)',
-                                fontFamily: MONO,
+                                border: '1px solid var(--wf-line)',
+                                background: 'var(--wf-quiet)',
+                                fontFamily: 'var(--font-mono)',
                                 fontSize: 12,
-                                color: 'var(--gray-7)',
+                                color: 'var(--wf-muted)',
                             }}
                         >
                             {openProblem}
@@ -1347,7 +1412,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                             style={{
                                 display: 'inline-block',
                                 marginTop: 16,
-                                color: 'var(--blue)',
+                                color: 'var(--wf-accent)',
                                 textDecoration: 'none',
                             }}
                         >
@@ -1436,9 +1501,14 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                         <span className="wf-draft-status">Snapshot draft saved locally</span>
                     )}
                 </span>
-                {tabletStale && <svg className="wf-tablet-offline-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M7 14V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v11m-10 2v1a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2M3 20 21 4" />
-                </svg>}
+                {tabletStale && (
+                    <span className="wf-tablet-indicator" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M7 14V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v11m-10 2v1a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2M3 20 21 4" />
+                        </svg>
+                        <span className="wf-tablet-caption">{tabletStale === 'a tablet offline' ? 'A tablet offline' : 'Tablet offline'}</span>
+                    </span>
+                )}
                 {!conflictDraft && <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round">
                     <path d="m6 9 6 6 6-6" />
                 </svg>}
@@ -1459,8 +1529,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                         {syncDetail.state === 'synced' && labelDrafts === 'none' && (
                             <p>
                                 <strong className="wf-sync-detail-label">Cloud synced</strong>
-                                This browser has no edits waiting to upload. This does
-                                not confirm which edits are saved on a tablet.
+                                This browser has no edits waiting to upload. Check the tablet to confirm its saved edits.
                             </p>
                         )}
                         {tabletStale && <p className="wf-tablet-detail">

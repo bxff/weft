@@ -58,7 +58,10 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
     } finally {
         releaseNode.resolve()
         await page.close()
-        await new Promise<void>((resolve) => server.close(() => resolve()))
+        await new Promise<void>((resolve) => {
+            server.close(() => resolve())
+            server.closeAllConnections()
+        })
     }
 })
 
@@ -77,9 +80,20 @@ test('opening a notebook through the static SPA fallback does not throw', async 
     await page.route(new URL(path, baseURL).href, (route) => route.fulfill({ response: fallback }))
     await page.goto('/')
     expect(await page.locator('link[data-weft-editor-preload]').count()).toBe(0)
-    await page.goto(path)
-    await expect(page.locator('link[data-weft-editor-preload]').first()).toBeAttached()
+    const resume = Promise.withResolvers<void>()
+    await page.route('**/_app/immutable/entry/start.*.js', async route => {
+        await resume.promise
+        await route.continue()
+    })
+    try {
+        await page.goto(path, { waitUntil: 'commit' })
+        await expect(page.locator('link[data-weft-editor-preload]').first()).toBeAttached()
+        await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(236, 239, 243)')
+    } finally {
+        resume.resolve()
+    }
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    await expect(page.locator('html')).not.toHaveAttribute('data-weft-notebook-first-paint')
     expect(errors).toEqual([])
 })
 
@@ -90,6 +104,7 @@ test('library navigation keeps the workspace light while the notebook opens', as
     expect(shell.ok()).toBe(true)
     const html = await shell.text()
     expect(html).toContain('Opening this page')
+    expect(html).toContain('<html data-weft-notebook-first-paint')
     expect(html).toContain('<link data-weft-editor-preload rel="modulepreload"')
 
     await page.addInitScript((origin) => {
@@ -120,7 +135,7 @@ test('library navigation keeps the workspace light while the notebook opens', as
         await page.waitForURL(path)
         await started.promise
         await expect(opening).toBeVisible()
-        await expect(opening).toHaveCSS('background-color', 'rgb(249, 250, 251)')
+        await expect(opening).toHaveCSS('background-color', 'rgb(236, 239, 243)')
         await expect(opening.getByText('Opening this page', { exact: true })).toBeVisible()
         expect(await opening.evaluate(element => getComputedStyle(element, '::before').content)).toBe('none')
         await expect(inactive).toHaveCount(1)

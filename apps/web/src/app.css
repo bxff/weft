@@ -596,16 +596,40 @@
     display: none !important;
 }
 
-/* Keep the editor route and its opening states on the same light surface. */
+/* Shared desk surfaces for the route shell and React editor. */
+:root {
+    --wf-desk: #eceff3;
+    --wf-chrome: #fafbfd;
+    --wf-control: #ffffff;
+    --wf-line: #d6dbe3;
+    --wf-rule: #e7ebf1;
+    --wf-quiet: #edf1f6;
+    --wf-ink: #222936;
+    --wf-secondary: #485467;
+    --wf-muted: #606c7e;
+    --wf-accent: #265eaf;
+    --wf-accent-wash: #eaf2ff;
+    --wf-success: #28734c;
+    --wf-warning: #805707;
+    --wf-warning-wash: #faf3e4;
+    --wf-error: #a33838;
+    --wf-ui-font: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --wf-ui-radius: 10px;
+    --wf-ui-shadow: 0 1px 2px rgb(28 42 65 / 5%), 0 3px 10px rgb(28 42 65 / 6%);
+    --wf-popover-shadow: 0 2px 5px rgb(28 42 65 / 7%), 0 10px 28px rgb(28 42 65 / 11%);
+}
+
 .wf-editor-surface {
-    background: hsl(210, 20%, 98%);
+    background: var(--wf-desk);
+    color: var(--wf-ink);
+    font-family: var(--wf-ui-font);
+    color-scheme: light;
 }
 
 .wf-editor-paper {
     background: white;
-    border: 1.5px solid #c9c9c9;
-    border-radius: 2px;
-    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.07);
+    border: 1px solid #cfd6df;
+    box-shadow: 0 1px 4px rgb(28 42 65 / 9%), 0 10px 28px rgb(28 42 65 / 7%);
 }
 
 .wf-editor-opening {
@@ -616,7 +640,7 @@
     align-items: center;
     overflow: hidden;
     pointer-events: none;
-    color: #5b6169;
+    color: var(--wf-muted);
     font-size: 0.8125rem;
 }
 
@@ -626,94 +650,14 @@
 }
 
 .wf-editor-opening--switch {
-    inset: calc(var(--wf-editor-header-height, 0px) + 8px) auto auto 50%;
+    inset: calc(var(--wf-editor-header-height, 0px) + 12px) auto auto 50%;
     transform: translateX(-50%);
     z-index: 260;
-    padding: 0.3rem 0.6rem;
-    border: 1px solid var(--gray-3);
-    border-radius: var(--radius);
-    background: var(--gray-1);
-    color: var(--gray-b);
+    padding: 6px 12px;
+    border: 1px solid var(--wf-line);
+    border-radius: var(--wf-ui-radius);
+    background: var(--wf-control);
     font-size: 0.75rem;
-}
-
-/* ===== tldraw chrome -> weft dark (#60) ==================================
-   The app ships dark but the editor rendered stock-light tldraw. We do NOT
-   flip tldraw's colorScheme to dark: shape colors are theme-remapped there
-   (a "black" pen stroke renders near-white), which would make fresh ink
-   invisible on the white RM page rect. Instead the LIGHT theme stays (dark
-   ink on white paper) and only the chrome around it is re-skinned: canvas
-   backdrop, toolbars, panels, menus, dialogs — mapped onto the weft gray
-   ramp. Ink and the paper sheet keep true colors. */
-/* tldraw v5 vars are --tl-color-*; target the theme class itself so the
-   override outranks .tl-theme__light regardless of import order. */
-.tl-container.tl-theme__light,
-.tl-container .tl-theme__light {
-    /* Canvas backdrop stays tldraw's LIGHT default: RM pages are white and
-       any dark surround reads poorly behind paper (owner feedback, twice).
-       The weft identity lives in the panels/toolbars, not the desk. */
-    --tl-color-grid: var(--gray-3);
-    --tl-color-panel: var(--gray-1); /* toolbars, style panel, menus */
-    --tl-color-panel-contrast: var(--gray-3);
-    --tl-color-panel-overlay: rgba(0, 0, 0, 0.5);
-    --tl-color-panel-transparent: rgba(17, 17, 17, 0);
-    --tl-color-low: var(--gray-1);
-    --tl-color-low-border: var(--gray-3);
-    --tl-color-muted-none: transparent;
-    --tl-color-muted-0: rgba(255, 255, 255, 0.02);
-    --tl-color-muted-1: rgba(255, 255, 255, 0.1);
-    --tl-color-muted-2: rgba(255, 255, 255, 0.05);
-    --tl-color-hint: rgba(255, 255, 255, 0.08);
-    --tl-color-overlay: rgba(0, 0, 0, 0.5);
-    --tl-color-divider: var(--gray-3);
-    --tl-color-text: var(--gray-e);
-    --tl-color-text-0: var(--gray-e);
-    --tl-color-text-1: var(--gray-c);
-    --tl-color-text-3: var(--gray-8);
-    --tl-color-text-disabled: var(--gray-7);
-    --tl-color-text-shadow: none;
-    --tl-color-tooltip: var(--gray-2);
-    --tl-color-focus: var(--blue);
-    --tl-color-primary: var(--blue);
-    --tl-color-success: var(--green);
-    --tl-color-info: var(--cyan);
-    --tl-color-warning: var(--yellow);
-    --tl-color-danger: var(--red);
-    --tl-color-selected: var(--blue);
-    --tl-color-selected-contrast: var(--gray-f);
-    --tl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.6);
-    --tl-shadow-2: 0 2px 6px rgba(0, 0, 0, 0.6);
-    --tl-shadow-3: 0 4px 12px rgba(0, 0, 0, 0.7);
-    --tl-shadow-4: 0 6px 20px rgba(0, 0, 0, 0.7);
-}
-
-/* Keep dark ink visible in the inspector without changing its canvas color. */
-.tl-container [data-testid='style.color.black']::before,
-.tl-container [data-testid='mobile-styles.button']:not(:disabled)::before {
-    content: '';
-    position: absolute;
-    inset: 50% auto auto 50%;
-    transform: translate(-50%, -50%);
-    pointer-events: none;
-}
-
-.tl-container [data-testid='style.color.black']::before {
-    width: 16px;
-    height: 16px;
-    border: 1px solid var(--gray-7);
-    border-radius: 50%;
-    z-index: 2;
-}
-
-.tl-container [data-testid='mobile-styles.button']:not(:disabled)::before {
-    width: 22px;
-    height: 22px;
-    border-radius: 5px;
-    background: var(--gray-7);
-}
-
-.tl-container [data-testid='mobile-styles.button']:disabled {
-    color: var(--gray-7) !important;
 }
 
 /* Detached ink can be kept or reattached without selecting the shape. */
@@ -730,21 +674,21 @@
     flex-wrap: wrap;
     gap: 8px;
     padding: 8px 12px;
-    border: 1px solid var(--gray-3);
-    border-radius: var(--radius);
-    background: var(--gray-1);
-    color: var(--gray-e);
-    font: 500 12px/1.4 var(--font-mono);
+    border: 1px solid var(--wf-line);
+    border-radius: var(--wf-ui-radius);
+    background: var(--wf-control);
+    color: var(--wf-ink);
+    font: 500 12px/1.4 var(--wf-ui-font);
     pointer-events: auto;
 }
 .wf-detached-actions button {
     padding: 6px 8px;
-    border: 1px solid var(--gray-4);
+    border: 1px solid var(--wf-line);
     border-radius: 4px;
     cursor: pointer;
 }
-.wf-detached-actions button:hover { background: var(--gray-2); }
-.wf-detached-actions button:focus-visible { outline: 2px solid var(--blue); }
+.wf-detached-actions button:hover { background: var(--wf-quiet); }
+.wf-detached-actions button:focus-visible { outline: 2px solid var(--wf-accent); }
 @media (max-width: 840px) {
     .wf-detached-actions { bottom: calc(112px + env(safe-area-inset-bottom, 0px)); }
 }
@@ -757,9 +701,9 @@
     align-items: center;
     justify-content: flex-end;
     gap: 2px;
-    height: 48px;
+    height: 56px;
     max-width: calc(50% - 12px);
-    font-family: var(--font-mono);
+    font-family: var(--wf-ui-font);
     font-size: 0.75rem;
     z-index: 251;
 }
@@ -771,10 +715,11 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    padding: 0 8px;
-    border-radius: calc(var(--radius) - 2px);
-    color: var(--gray-b);
+    padding: 0 10px;
+    border-radius: 7px;
+    color: var(--wf-secondary);
     line-height: 1.25;
+    font-weight: 550;
 }
 
 .wf-dock-item svg {
@@ -787,24 +732,34 @@
     cursor: pointer;
 }
 
-.wf-dock-item:not(:disabled):hover,
-.wf-dock-item[aria-expanded='true'] {
-    background: var(--gray-2);
-    color: var(--gray-f);
+.wf-dock-item:not(:disabled):hover {
+    background: var(--wf-quiet);
+    color: var(--wf-ink);
+}
+
+.wf-dock-item[aria-expanded='true'][aria-controls] {
+    background: var(--wf-accent-wash);
+    color: var(--wf-accent);
 }
 
 .wf-dock-item:focus-visible,
 .wf-panel button:focus-visible {
-    outline: 2px solid var(--blue);
+    outline: 2px solid var(--wf-accent);
     outline-offset: 2px;
 }
 
 .wf-sync-toggle {
-    margin-inline-start: 2px;
-    border-inline-start: 1px solid var(--gray-3);
+    margin-inline-start: 8px;
+    border: 1px solid var(--wf-line);
+    background: var(--wf-control);
+    max-width: min(225px, 49vw);
 }
 
-.wf-sync-text { min-width: 0; text-align: left; }
+.wf-sync-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    text-align: left;
+}
 .wf-draft-status {
     display: block;
     overflow: hidden;
@@ -820,11 +775,31 @@
     border-radius: 50%;
 }
 
-.wf-sync-dot { background: var(--gray-9); }
-.wf-sync-dot[data-tone='synced'] { background: var(--green); }
-.wf-sync-dot[data-tone='attention'] { background: var(--yellow); }
-.wf-tablet-offline-icon { color: var(--yellow); }
-.wf-sync-dot[data-tone='working'] { background: var(--blue); }
+.wf-sync-dot { background: var(--wf-muted); }
+.wf-sync-dot[data-tone='synced'] { background: var(--wf-success); }
+.wf-sync-dot[data-tone='attention'] { background: var(--wf-warning); }
+.wf-tablet-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    color: var(--wf-warning);
+}
+.wf-tablet-caption { display: none; }
+@media (min-width: 1180px) {
+    .wf-sync-toggle { max-width: 295px; }
+    .wf-sync-toggle:has([data-tone='synced']) .wf-tablet-indicator {
+        margin-inline-start: 3px;
+        padding-inline-start: 8px;
+        border-inline-start: 1px solid var(--wf-line);
+    }
+    .wf-sync-toggle:has([data-tone='synced']) .wf-tablet-caption {
+        display: inline;
+        font-size: 12px;
+        white-space: nowrap;
+    }
+}
+.wf-sync-dot[data-tone='working'] { background: var(--wf-accent); }
 
 .wf-tablet-status {
     position: absolute;
@@ -837,61 +812,63 @@
 
 .wf-draft-status,
 .wf-tablet-detail {
-    color: var(--yellow);
+    color: var(--wf-warning);
 }
 
 .wf-sync-detail-label {
     display: block;
     margin-block-end: 3px;
-    color: var(--gray-e);
+    color: var(--wf-ink);
     font-weight: 500;
 }
 
 .wf-tablet-detail {
-    margin-block: 8px;
-    padding-block: 8px;
-    border-block: 1px solid var(--gray-3);
-    color: var(--gray-b);
+    margin-block-start: 10px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--wf-warning-wash);
+    color: var(--wf-secondary);
 }
 
 .wf-tablet-detail .wf-sync-detail-label {
-    color: var(--yellow);
+    color: var(--wf-warning);
 }
 
 .wf-panel {
     position: absolute;
-    /* Keep tldraw's 148px inspector available beside the popover. */
-    right: 156px;
-    top: calc(100% + 8px);
-    width: min(308px, calc(100vw - 24px));
-    max-height: min(55dvh, calc(100dvh - var(--wf-editor-header-height, 48px) - 24px));
+    /* Leave room for the 168px style inspector and its gutter. */
+    right: 180px;
+    top: calc(100% + 12px);
+    width: min(316px, calc(100vw - 24px));
+    /* On a short landscape screen, scroll the panel above the drawing tools. */
+    max-height: min(55dvh, calc(100dvh - var(--wf-editor-header-height, 56px) - 116px));
     display: flex;
     flex-direction: column;
-    background: var(--gray-1);
-    border: 1px solid var(--gray-3);
-    border-radius: var(--radius);
-    box-shadow: 0 6px 20px rgb(0 0 0 / 25%);
-    color: var(--gray-b);
+    background: var(--wf-control);
+    border: 1px solid var(--wf-line);
+    border-radius: var(--wf-ui-radius);
+    box-shadow: var(--wf-popover-shadow);
+    color: var(--wf-secondary);
 }
 
 .wf-panel-head {
     flex-shrink: 0;
-    padding: 10px 12px;
-    font-size: 0.75rem;
-    font-weight: 500;
-    color: var(--gray-e);
-    border-bottom: 1px solid var(--gray-2);
+    padding: 11px 14px;
+    font-size: 0.8125rem;
+    font-weight: 650;
+    color: var(--wf-ink);
+    border-bottom: 1px solid var(--wf-rule);
 }
 
 .wf-panel-body {
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 6px;
+    padding: 8px;
 }
 
 .wf-panel-body button:hover:not(:disabled) {
-    color: var(--gray-f) !important;
-    background: var(--gray-2) !important;
+    color: var(--wf-ink) !important;
+    background: var(--wf-quiet) !important;
 }
 
 .wf-layer-select {
@@ -905,10 +882,10 @@
 
 #wf-sync-panel .wf-panel-body button,
 #wf-device-text-conflict .wf-panel-body button {
-    padding: 2px 6px;
-    border: 1px solid var(--gray-3);
-    border-radius: 3px;
-    color: var(--gray-e);
+    padding: 3px 8px;
+    border: 1px solid var(--wf-line);
+    border-radius: 5px;
+    color: var(--wf-ink);
     cursor: pointer;
 }
 
@@ -916,10 +893,10 @@
     margin-top: 8px;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 840px) {
     .wf-dock {
-        inset: 48px 8px auto 8px;
-        height: 40px;
+        inset: 48px 12px auto 12px;
+        height: 44px;
         max-width: none;
         justify-content: flex-start;
     }
@@ -931,28 +908,69 @@
 
 @media (max-width: 640px) {
     .wf-dock-item {
-        min-height: 38px;
+        min-height: 40px;
+        padding-inline: 6px;
     }
-
-    .wf-dock-item:has(.wf-dock-label) {
-        flex-direction: column;
-        min-width: 44px;
-        gap: 1px;
-        padding-inline: 4px;
+    .wf-dock-item svg { width: 14px; height: 14px; }
+    .wf-dock-label { font-size: 11px; }
+    .wf-sync-toggle {
+        gap: 4px;
+        padding-inline: 7px;
+        font-size: 11px;
     }
-    .wf-dock-label {
-        font-size: 10px;
-        line-height: 12px;
+    .wf-sync-toggle svg { width: 12px; height: 12px; }
+    .wf-sync-toggle:has([data-tone='synced']) .wf-sync-text {
+        white-space: nowrap;
     }
 
     .wf-panel {
         right: 0;
+        width: min(316px, calc(100vw - 72px));
     }
 }
+/* In a compact header, give the device its own label beneath the cloud state. */
+@media (max-width: 1179px) {
+    .wf-sync-toggle:has([data-tone='synced']):has(.wf-tablet-indicator) {
+        display: grid;
+        grid-template-columns: 8px auto 12px;
+        column-gap: 5px;
+        row-gap: 1px;
+        align-content: center;
+        min-height: 38px;
+        text-align: left;
+    }
+    .wf-sync-toggle:has([data-tone='synced']) .wf-tablet-indicator {
+        grid-row: 2;
+        grid-column: 1 / 3;
+        gap: 4px;
+        font-size: 10px;
+        white-space: nowrap;
+    }
+    .wf-sync-toggle:has([data-tone='synced']) .wf-tablet-indicator svg { width: 10px; height: 10px; }
+    .wf-sync-toggle:has([data-tone='synced']) .wf-tablet-caption { display: inline; }
+    .wf-sync-toggle:has([data-tone='synced']):has(.wf-tablet-indicator) > svg {
+        grid-row: 1 / 3;
+        grid-column: 3;
+        width: 12px;
+    }
+}
+@media (max-width: 355px) {
+    .wf-dock-item:has(.wf-dock-label) { gap: 0; }
+    .wf-dock-item:has(.wf-dock-label) svg { display: none; }
+}
 
-/* Colors with no faithful reMarkable mapping are hidden from the picker
-   (their theme values alias to the color the device actually renders —
-   see weftTheme in TldrawApp.tsx). */
+#wf-device-text-conflict textarea {
+    display: block;
+    width: 100%;
+    min-height: 66px;
+    margin-block: 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--wf-line);
+    border-radius: 5px;
+    background: var(--wf-chrome);
+}
+
+/* Hide color aliases. See renderer-options.ts for the tablet palette. */
 [data-testid='style.color.orange'],
 [data-testid='style.color.light-violet'] {
     display: none;

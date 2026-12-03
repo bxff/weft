@@ -60,6 +60,58 @@ test('restores camera across reload and same-notebook page switches', async ({ p
     await expect.poll(() => view(page)).toEqual(updated)
 })
 
+test('a phone opens with the full paper width and remembers a closer reading zoom', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const longPage = '/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+    await page.goto(longPage)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    const paper = page.getByTestId('editor-page-border')
+    await expect.poll(async () => {
+        const bounds = await paper.boundingBox()
+        return bounds && Math.round(bounds.x)
+    }).toBe(16)
+    const shapes = page.locator('.tl-shape[data-shape-type="draw"]')
+    await expect(shapes.first()).toBeVisible()
+    const lastStroke = await shapes.evaluateAll(nodes => Math.max(...nodes.map(node => node.getBoundingClientRect().bottom)))
+    const bounds = (await paper.boundingBox())!
+    expect(bounds.y + bounds.height).toBeGreaterThanOrEqual(lastStroke)
+    expect(Math.round(bounds.x + bounds.width)).toBe(374)
+
+    await moveCamera(page)
+    await page.reload()
+    await expect.poll(() => view(page)).toEqual(savedView)
+})
+
+for (const width of [1440, 390]) {
+    test(`Fit page shows the entire sheet with room for drawing tools at ${width}px`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 820 })
+        await page.goto('/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        const paper = page.getByTestId('editor-page-border')
+        await expect(paper).toBeVisible()
+        await expect(page.locator('.wf-editor-opening')).toHaveCount(0)
+
+        if (width === 1440) {
+            expect((await view(page))?.z).toBeCloseTo(0.6)
+            await page.getByRole('button', { name: 'Fit page', exact: true }).press('Enter')
+            await expect(page.getByTestId('minimap.zoom-menu-button')).toBeVisible()
+        } else {
+            await page.getByTestId('main-menu.button').click()
+            await page.getByRole('menuitem', { name: 'Fit page', exact: true }).click()
+        }
+
+        const tools = page.locator('.tlui-main-toolbar__inner')
+        await expect.poll(async () => {
+            const [sheet, toolbar] = await Promise.all([paper.boundingBox(), tools.boundingBox()])
+            return Boolean(sheet && toolbar && sheet.y + sheet.height < toolbar.y)
+        }).toBe(true)
+        const sheet = (await paper.boundingBox())!
+        expect(sheet.x).toBeGreaterThan(0)
+        expect(sheet.x + sheet.width).toBeLessThan(width)
+        expect(sheet.y).toBeGreaterThan(100)
+    })
+}
+
 test('a background tablet update leaves the open camera in place', async ({ page }) => {
     const pageId = crypto.randomUUID()
     const token = await deviceToken()

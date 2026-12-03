@@ -17,7 +17,7 @@
     let checked = $state(0)
     let matches = $state<Match[]>([])
     let selected = $state<Match | null>(null)
-    let busy = $state(false)
+    let busy = $state<'scanning' | 'copying' | null>(null)
     let message = $state('')
     let finished = $state(false)
     let targetUnavailable = $state(false)
@@ -54,7 +54,7 @@
     }
 
     async function scan() {
-        busy = true
+        busy = 'scanning'
         message = ''
         try {
             const end = Math.min(checked + 8, candidates.length)
@@ -73,7 +73,7 @@
             }
         } catch (error) {
             if (active()) showError(error)
-        } finally { busy = false }
+        } finally { busy = null }
     }
 
     function showError(error: unknown) {
@@ -87,7 +87,7 @@
 
     async function copy() {
         if (!selected || busy) return
-        busy = true
+        busy = 'copying'
         message = ''
         try {
             const receipt = await request(selected.doc.id, selected.checkpoint)
@@ -95,40 +95,62 @@
             finished = true
         } catch (error) {
             if (active()) showError(error)
-        } finally { busy = false }
+        } finally { busy = null }
     }
 </script>
 
-<dialog bind:this={dialog} oncancel={close} aria-labelledby="recover-title"
-    class="m-auto max-h-[85vh] w-[min(32rem,92vw)] overflow-y-auto border border-gray-5 bg-[var(--gray-0)] p-6 text-[13px] text-gray-b backdrop:bg-black/70">
-    <h2 id="recover-title" class="mb-3 text-base text-gray-f">Recover shapes for “{target.name}”</h2>
-    {#if finished}
-        <p role="status">Editable shapes copied. You can open the duplicate.</p>
-    {:else}
-        <p>Choose the original notebook whose current editable shapes you want. Keep the duplicate closed until the copy finishes.</p>
-        {#each matches as match (match.doc.id)}
-            <label class="mt-4 flex items-start gap-2">
-                <input type="radio" name="original" disabled={busy} checked={selected?.doc.id === match.doc.id}
-                    onchange={() => (selected = match)} />
-                <span>{match.doc.name}<small class="block break-all text-gray-7">{match.doc.id}</small></span>
-            </label>
-        {/each}
-        {#if selected}
-            <details class="my-3">
-                <summary>Page revisions to copy</summary>
-                {#each selected.pages as page}
-                    <p>Page {selected.doc.pages.findIndex(p => p.id === page.sourcePage) + 1} → duplicate page {target.pages.findIndex(p => p.id === page.targetPage) + 1} · {page.sourceRevision}</p>
-                {/each}
-            </details>
+<dialog bind:this={dialog} oncancel={close} aria-labelledby="recover-title" class="library-dialog">
+    <h2 id="recover-title" class="library-dialog-title">Recover shapes for “{target.name}”</h2>
+    <div class="recovery-body">
+        {#if finished}
+            <p role="status">Editable shapes copied. You can open the duplicate.</p>
+        {:else}
+            <p>Choose the original notebook whose editable shapes you want to copy. Keep the duplicate closed until the copy finishes.</p>
+            {#each matches as match (match.doc.id)}
+                <label class="recovery-source">
+                    <input type="radio" name="original" disabled={!!busy} checked={selected?.doc.id === match.doc.id}
+                        onchange={() => (selected = match)} />
+                    <span>{match.doc.name}<small>{match.doc.id}</small></span>
+                </label>
+            {/each}
+            {#if selected}
+                <details>
+                    <summary>Page revisions to copy</summary>
+                    {#each selected.pages as page}
+                        <p>Page {selected.doc.pages.findIndex(p => p.id === page.sourcePage) + 1} → duplicate page {target.pages.findIndex(p => p.id === page.targetPage) + 1} · {page.sourceRevision}</p>
+                    {/each}
+                </details>
+            {/if}
+            <p role="status" class="recovery-status">
+                {#if busy === 'copying'}Copying editable shapes…
+                {:else if busy}Checking with the relay…
+                {:else if !message && !matches.length && checked === candidates.length}No matching source with recoverable shapes was found.
+                {:else}Checked {checked} of {candidates.length} possible originals.{/if}
+            </p>
+            {#if message}<p role="alert">{message}</p>{/if}
         {/if}
-        <div class="my-4" role="status">
-            {#if busy}Checking with the relay…
-            {:else if !message && !matches.length && checked === candidates.length}No matching source with recoverable shapes was found.
-            {:else}Checked {checked} of {candidates.length} possible originals.{/if}
-        </div>
-        {#if message}<p role="alert" class="my-3">{message}</p>{/if}
-        {#if !busy && !targetUnavailable && checked < candidates.length}<button class="mr-3 underline" onclick={scan}>{message ? 'Check again' : 'Check more notebooks'}</button>{/if}
-        {#if selected}<button class="mr-3 underline" disabled={busy} onclick={copy}>Copy editable shapes</button>{/if}
-    {/if}
-    <button class="underline" onclick={close}>Close</button>
+    </div>
+    <footer class="library-dialog-footer">
+        {#if !finished && !busy && !targetUnavailable && checked < candidates.length}
+            <button type="button" class="library-dialog-button" onclick={scan}>{message ? 'Check again' : 'Check more notebooks'}</button>
+        {/if}
+        <button type="button" class="library-dialog-button" onclick={close}>Close</button>
+        {#if selected && !finished}
+            <button type="button" class="library-dialog-button primary" disabled={!!busy} onclick={copy}>Copy editable shapes</button>
+        {/if}
+    </footer>
 </dialog>
+
+<style>
+    .recovery-body { display: grid; gap: 12px; padding: 0 20px 20px; color: #c6cbd4; overflow-wrap: anywhere; }
+    .recovery-source {
+        display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+        border: 1px solid #343945; border-radius: 7px; cursor: pointer;
+    }
+    .recovery-source:has(:checked) { border-color: #9cbaff; }
+    .recovery-source input { accent-color: #9cbaff; }
+    .recovery-source small { display: block; color: #aeb5c2; font: 11px/1.5 var(--font-mono); }
+    .recovery-status { color: #aeb5c2; font-size: 13px; }
+    [role='alert'] { color: #ffb8ac; }
+    summary { cursor: pointer; }
+</style>

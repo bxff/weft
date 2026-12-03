@@ -59,6 +59,7 @@ export function withNotebookOfflineManifest(adapter) {
             const fallbackPreload = `<script>(() => {
                 const path = location.pathname, prefix = ${route}
                 if (!path.startsWith(prefix) || !/^[^/]+\\/[^/]+\\/?$/.test(path.slice(prefix.length))) return
+                document.documentElement.dataset.weftNotebookFirstPaint = ''
                 for (const href of ${JSON.stringify(modules)}) {
                     const link = document.createElement('link')
                     link.dataset.weftEditorPreload = ''
@@ -71,7 +72,7 @@ export function withNotebookOfflineManifest(adapter) {
             const notebookLinks = modules.map(href => `<link data-weft-editor-preload rel="modulepreload" crossorigin="anonymous" href="${href}">`).join('\n')
             const fallbackPath = 'build/index.html'
             await Promise.all([
-                writeNotebookShell(notebookPath, shell, notebookLinks),
+                writeNotebookShell(notebookPath, shell.replace('<html ', '<html data-weft-notebook-first-paint '), notebookLinks),
                 writeNotebookShell(fallbackPath, await readFile(fallbackPath, 'utf8'), fallbackPreload),
             ])
 

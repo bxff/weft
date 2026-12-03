@@ -11,9 +11,15 @@
             type="font/woff2"
             crossorigin="anonymous"
         />
+        <style>
+            :root[data-weft-notebook-first-paint] {
+                --wf-entry-background: var(--wf-desk, #eceff3);
+                --wf-entry-ink: var(--wf-ink, #222936);
+            }
+        </style>
         %sveltekit.head%
     </head>
-    <body style="background: var(--gray-0, #000); color: var(--gray-b, #bbb)">
+    <body style="background: var(--wf-entry-background, var(--gray-0, #000)); color: var(--wf-entry-ink, var(--gray-b, #bbb))">
         <div style="display: contents">%sveltekit.body%</div>
     </body>
 </html>

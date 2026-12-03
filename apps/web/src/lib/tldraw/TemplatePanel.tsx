@@ -87,9 +87,9 @@ export function TemplatePanel({
             {open && (
                 <DockPanel panel="template" title="Page template">
                     <div className="wf-panel-body">
-                    {error && <div style={{ color: 'var(--red)', padding: 6 }}>{error}</div>}
+                    {error && <div style={{ color: 'var(--wf-error)', padding: 6 }}>{error}</div>}
                     {templates === null && !error && (
-                        <div style={{ color: 'var(--gray-7)', padding: 6 }}>loading…</div>
+                        <div style={{ color: 'var(--wf-muted)', padding: 6 }}>loading…</div>
                     )}
                     {templates !== null &&
                         ['Blank', ...templates.filter((t) => t.kind === 'json').map((t) => t.name)].map(

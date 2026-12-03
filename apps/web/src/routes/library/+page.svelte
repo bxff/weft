@@ -1,6 +1,10 @@
 <script lang="ts">
     import { onMount, tick } from 'svelte'
     import FolderIcon from '@lucide/svelte/icons/folder'
+    import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
+    import LibraryIcon from '@lucide/svelte/icons/library'
+    import PlusIcon from '@lucide/svelte/icons/plus'
+    import FolderPlusIcon from '@lucide/svelte/icons/folder-plus'
     import EllipsisIcon from '@lucide/svelte/icons/ellipsis'
     import NotebookIcon from '@lucide/svelte/icons/notebook'
     import FileTextIcon from '@lucide/svelte/icons/file-text'
@@ -14,6 +18,7 @@
     import { clerkEnabled, signIn, signOut, ensureClerk, isKnownSignedOut, libraryViewScope, libraryUserLabel } from '$lib/auth'
     import { EngineFailure, type DocumentInfo } from '@weft/sync-engine'
     import DuplicateRecovery from '$lib/components/DuplicateRecovery.svelte'
+    import '$lib/components/library-dialog.css'
     import AuthImg from '$lib/components/AuthImg.svelte'
     import { clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
@@ -28,8 +33,11 @@
     // The open folder lives in the URL (?folder=...) so leaving for a note and
     // returning lands in the same folder.
     let currentFolder = $state(page.url.searchParams.get('folder') ?? '')
+    let showAllFolders = $state(false)
+    const mobileFolderLimit = 4
     const setFolder = (id: string) => {
         currentFolder = id
+        showAllFolders = false
         optionsTrigger = null
         const url = new URL(page.url)
         if (id) url.searchParams.set('folder', id)
@@ -345,6 +353,20 @@
         recoveryTrigger = null
     }
 
+    function highlightDrop(event: DragEvent, parent: string) {
+        if (!dragId) return
+        event.preventDefault()
+        dropTarget = parent
+    }
+
+    function dropNotebook(event: DragEvent, parent: string) {
+        if (!dragId) return
+        event.preventDefault()
+        void moveDoc(dragId, parent)
+        dragId = null
+        dropTarget = null
+    }
+
     // "Move to…" dialog: works at any folder depth and on touch devices, where
     // drag-and-drop can't reach nested targets.
     let moveTarget = $state<DocumentInfo | null>(null)
@@ -570,6 +592,8 @@
         return trail
     })
 
+    const rootFolders = $derived(folderChildren.get('')?.filter(folder => !folder.parent) ?? [])
+
     function docCount(folderId: string): number {
         return docs.filter((d) => d.parent === folderId).length
     }
@@ -601,6 +625,50 @@
     }
 </script>
 
+{#snippet folderButton(folder: DocumentInfo, level: number)}
+    <button
+        type="button"
+        class="folder"
+        style:--folder-indent={`${Math.min(level, 4) * 0.5}rem`}
+        aria-current={currentFolder === folder.id ? 'location' : undefined}
+        class:drop-active={dropTarget === folder.id}
+        onclick={() => setFolder(folder.id)}
+        ondragover={(event) => highlightDrop(event, folder.id)}
+        ondragleave={() => (dropTarget = null)}
+        ondrop={(event) => dropNotebook(event, folder.id)}
+    >
+        <span class="folder-mark" aria-hidden="true"><FolderIcon size={16} /></span>
+        <span class="folder-name" title={folder.name}>{folder.name}</span>
+        <span class="folder-count">{docCount(folder.id)}<span class="sr-only"> items</span></span>
+        <span class="folder-arrow" aria-hidden="true"><ChevronRightIcon size={14} /></span>
+    </button>
+{/snippet}
+
+{#snippet folderBranch(items: DocumentInfo[], level: number)}
+    <ul class="folder-branch">
+        {#each items as folder (folder.id)}
+            <li>
+                {@render folderButton(folder, level)}
+                {#if breadcrumb.some(crumb => crumb.id === folder.id) && folderChildren.get(folder.id)?.length}
+                    {@render folderBranch(folderChildren.get(folder.id)!, level + 1)}
+                {/if}
+            </li>
+        {/each}
+    </ul>
+{/snippet}
+
+{#snippet coverPlaceholder(kind: DocumentInfo['type'])}
+    <div class="cover-placeholder" data-kind={kind} aria-hidden="true">
+        {#if kind === 'notebook'}
+            <NotebookIcon size={25} strokeWidth={1.4} />
+        {:else if kind === 'epub'}
+            <BookOpenIcon size={25} strokeWidth={1.4} />
+        {:else}
+            <FileTextIcon size={25} strokeWidth={1.4} />
+        {/if}
+    </div>
+{/snippet}
+
 <svelte:window onpointerdown={dismissNotebookOptions} onfocusin={dismissNotebookOptions} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -626,8 +694,8 @@
     }}
 >
     {#if fileDragDepth > 0}
-        <div class="pointer-events-none fixed inset-0 z-[400] flex items-center justify-center" style="background: rgba(0,0,0,0.55)">
-            <div class="border px-8 py-6 text-[15px]" style="background: var(--gray-1); border-color: var(--blue); border-radius: var(--radius); color: var(--gray-f)">
+        <div class="import-backdrop pointer-events-none fixed inset-0 z-[400] flex items-center justify-center">
+            <div class="import-callout border px-8 py-6 text-[15px]">
                 Drop to import{breadcrumb.length ? ` into ${breadcrumb[breadcrumb.length - 1].name}` : ''}
             </div>
         </div>
@@ -651,7 +719,7 @@
 
     {#if viewScope && (importBusy || importErrors.length)}
         <div class="library-feedback" aria-live="polite">
-            {#if importBusy}<p style="color: var(--gray-7)">Importing {importBusy}…</p>{/if}
+            {#if importBusy}<p class="setup-feedback">Importing {importBusy}…</p>{/if}
             {#each importErrors as err (err)}
                 <p style="color: var(--red)">{err}</p>
             {/each}
@@ -666,12 +734,12 @@
         {:else if unauthorized}
             <section class="library-state">
                 <h1>Sign in to see your notebooks</h1>
-                <button type="button" onclick={() => void signIn()} class="wf-cta">Go to sign in</button>
+                <button type="button" onclick={() => void signIn()} class="wf-cta library-control library-primary">Go to sign in</button>
             </section>
         {:else if error && docs.length === 0}
             <section class="library-state">
                 <h1>Couldn’t load your notebooks.</h1>
-                <button type="button" onclick={() => checkAgain()} class="wf-cta">Retry</button>
+                <button type="button" onclick={() => checkAgain()} class="wf-cta library-control">Retry</button>
             </section>
         {:else if viewScope && docs.length === 0}
             <section class="library-state">
@@ -682,9 +750,9 @@
                 {#if setupState !== 'checking'}
                     <div class="state-actions">
                         {#if setupState === 'active' || setupState === 'contacted'}
-                            <a href="/settings" class="wf-cta">Sync settings</a>
+                            <a href="/settings" class="wf-cta library-control">Sync settings</a>
                         {:else}
-                            <a href="/install" class="wf-cta">Setup instructions</a>
+                            <a href="/install" class="wf-cta library-control library-primary">Setup instructions</a>
                         {/if}
                         <button type="button" onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
                     </div>
@@ -692,42 +760,32 @@
             </section>
         {:else if viewScope}
             {#if setupFlow}
-                <div class="flex flex-wrap items-baseline justify-between gap-2 pt-4 text-sm text-gray-7">
+                <div class="setup-feedback flex flex-wrap items-baseline justify-between gap-2 pt-4 text-sm">
                     <p>Notebook names can appear before their pages and files finish uploading.</p>
                     <button onclick={finishSetupView} class="wf-link cursor-pointer">Dismiss</button>
                 </div>
             {/if}
             <div class="library-heading">
-                {#if breadcrumb.length}
-                    <nav class="breadcrumb" aria-label="Folder path">
-                        <button
-                            type="button"
-                            class="wf-nav"
-                            class:drop-active={dropTarget === '' && !!dragId}
-                            onclick={() => setFolder('')}
-                            ondragover={(e) => {
-                                if (!dragId) return
-                                e.preventDefault()
-                                dropTarget = ''
-                            }}
-                            ondragleave={() => (dropTarget = null)}
-                            ondrop={(e) => {
-                                e.preventDefault()
-                                if (dragId) void moveDoc(dragId, '')
-                                dragId = null
-                                dropTarget = null
-                            }}
-                        >Library</button>
-                        {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
-                            <span aria-hidden="true">/</span>
-                            <button type="button" class="wf-nav" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
-                        {/each}
-                    </nav>
-                {/if}
-                <h1>{breadcrumb.at(-1)?.name ?? 'Library'}</h1>
-            </div>
-
-            <div class="library-toolbar">
+                <div class="library-location">
+                    {#if breadcrumb.length}
+                        <nav class="breadcrumb" aria-label="Folder path">
+                            <button
+                                type="button"
+                                class="wf-nav"
+                                class:drop-active={dropTarget === '' && !!dragId}
+                                onclick={() => setFolder('')}
+                                ondragover={(event) => highlightDrop(event, '')}
+                                ondragleave={() => (dropTarget = null)}
+                                ondrop={(event) => dropNotebook(event, '')}
+                            >Library</button>
+                            {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
+                                <ChevronRightIcon size={13} aria-hidden="true" />
+                                <button type="button" class="wf-nav" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
+                            {/each}
+                        </nav>
+                    {/if}
+                    <h1>{breadcrumb.at(-1)?.name ?? 'Library'}</h1>
+                </div>
                 {#if creating}
                     <form class="library-create" onsubmit={(event) => {
                         event.preventDefault()
@@ -751,131 +809,138 @@
                     </form>
                 {:else}
                     <div class="library-create">
-                        <button type="button" bind:this={createNotebookButton} class="wf-cta library-control library-primary" onclick={() => startCreate('notebook')}>New notebook</button>
-                        <button type="button" bind:this={createFolderButton} class="wf-cta library-control" onclick={() => startCreate('folder')}>New folder</button>
+                        <button type="button" bind:this={createNotebookButton} class="wf-cta library-control library-primary" onclick={() => startCreate('notebook')}><PlusIcon size={16} aria-hidden="true" />New notebook</button>
+                        <button type="button" bind:this={createFolderButton} class="wf-cta library-control" onclick={() => startCreate('folder')}><FolderPlusIcon size={16} aria-hidden="true" />New folder</button>
                     </div>
-                {/if}
-                {#if notebooks.length}
-                    <label class="library-sort">
-                        <span>Sort</span>
-                        <select
-                            data-testid="library-sort"
-                            value={sortMode}
-                            onchange={(e) => setSort(e.currentTarget.value as SortMode)}
-                            class="library-input"
-                        >
-                            {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
-                                <option value={mode}>{label}</option>
-                            {/each}
-                        </select>
-                    </label>
                 {/if}
             </div>
 
-            {#if folders.length}
-                <section class="library-section" aria-labelledby="library-folders">
-                    <h2 id="library-folders" class="section-title">Folders</h2>
-                    <div class="folder-list">
-                        {#each folders as folder (folder.id)}
+            <div class="library-content" class:has-folders={rootFolders.length > 0}>
+                {#if folders.length}
+                    <nav class="mobile-folders" aria-labelledby="library-folders">
+                        <h2 id="library-folders" class="section-title">Folders</h2>
+                        <div class="folder-list">
+                            {#each folders.slice(0, mobileFolderLimit) as folder (folder.id)}
+                                {@render folderButton(folder, 0)}
+                            {/each}
+                        </div>
+                        {#if folders.length > mobileFolderLimit}
                             <button
+                                class="folder-disclosure"
                                 type="button"
-                                class="folder"
-                                class:drop-active={dropTarget === folder.id}
-                                onclick={() => setFolder(folder.id)}
-                                ondragover={(e) => {
-                                    if (!dragId) return
-                                    e.preventDefault()
-                                    dropTarget = folder.id
-                                }}
-                                ondragleave={() => (dropTarget = null)}
-                                ondrop={(e) => {
-                                    e.preventDefault()
-                                    if (dragId) void moveDoc(dragId, folder.id)
-                                    dragId = null
-                                    dropTarget = null
-                                }}
+                                aria-expanded={showAllFolders}
+                                aria-controls="more-mobile-folders"
+                                onclick={() => (showAllFolders = !showAllFolders)}
                             >
-                                <span class="folder-mark" aria-hidden="true"><FolderIcon size={16} /></span>
-                                <span class="folder-name" title={folder.name}>{folder.name}</span>
-                                <span class="folder-count">{docCount(folder.id)}<span class="sr-only"> items</span></span>
+                                {showAllFolders ? 'Show fewer folders' : `Show ${folders.length - mobileFolderLimit} more folders`}
                             </button>
-                        {/each}
-                    </div>
-                </section>
-            {/if}
+                            <div class="folder-list" id="more-mobile-folders" hidden={!showAllFolders}>
+                                {#if showAllFolders}
+                                    {#each folders.slice(mobileFolderLimit) as folder (folder.id)}
+                                        {@render folderButton(folder, 0)}
+                                    {/each}
+                                {/if}
+                            </div>
+                        {/if}
+                    </nav>
+                {/if}
+                {#if rootFolders.length}
+                    <nav class="folder-section" aria-label="Browse folders">
+                        <button
+                            class="folder"
+                            type="button"
+                            aria-current={currentFolder ? undefined : 'location'}
+                            class:drop-active={dropTarget === '' && !!dragId}
+                            onclick={() => setFolder('')}
+                            ondragover={(event) => highlightDrop(event, '')}
+                            ondragleave={() => (dropTarget = null)}
+                            ondrop={(event) => dropNotebook(event, '')}
+                        >
+                            <span class="folder-mark" aria-hidden="true"><LibraryIcon size={17} /></span>
+                            <span class="folder-name">Library</span>
+                        </button>
+                        <h2 class="section-title">Folders</h2>
+                        {@render folderBranch(rootFolders, 0)}
+                    </nav>
+                {/if}
 
-            {#if notebooks.length}
-                <section class="library-section" aria-labelledby="library-documents">
-                    <div class="section-heading">
-                        <h2 id="library-documents" class="section-title">Documents</h2>
-                        <span>{notebooks.length}</span>
-                    </div>
-                    <div class="notebook-grid">
-                        {#each notebooks as doc (doc.id)}
-                            {#if doc.pages.length > 0}
-                                <!-- Cover = whatever page the TABLET uses as its cover:
-                                     the daemon resolves .content coverPageNumber (-1 =
-                                     last-visited page, N>=0 = fixed page) to `coverPage`.
-                                     We use exactly that, so the web cover always matches
-                                     the device. Fall back to page 1 only when the daemon
-                                     didn't supply one (older data). No fallthrough to
-                                     other pages (that showed a viewed page and caused the
-                                     mismatch). (The open link still deep-links to
-                                     lastOpenedPage.) -->
-                                {@const coverPageId =
-                                    (doc.coverPage && doc.pages.some((p) => p.id === doc.coverPage)
-                                        ? doc.coverPage
-                                        : doc.pages[0].id)}
-                                {@const thumbPaths = [
-                                    `/api/documents/${doc.id}/pages/${coverPageId}/thumbnail`,
-                                ]}
-                                {@const caption = sortCaption(doc)}
-                                <div class="notebook">
-                                    <a
-                                        class="notebook-link"
-                                        aria-label={doc.name}
-                                        href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
-                                        draggable={true}
-                                        ondragstart={(e) => {
-                                            dragId = doc.id
-                                            e.dataTransfer?.setData('text/plain', doc.id)
-                                            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
-                                        }}
-                                        ondragend={() => {
-                                            dragId = null
-                                            dropTarget = null
-                                        }}
-                                    >
-                                        <div class="notebook-cover">
-                                            <div class="cover-placeholder" aria-hidden="true">
-                                                {#if doc.type === 'notebook'}
-                                                    <NotebookIcon size={36} strokeWidth={1.25} />
-                                                {:else if doc.type === 'epub'}
-                                                    <BookOpenIcon size={36} strokeWidth={1.25} />
-                                                {:else}
-                                                    <FileTextIcon size={36} strokeWidth={1.25} />
-                                                {/if}
+                {#if notebooks.length}
+                    <section class="document-section" aria-labelledby="library-documents">
+                        <div class="section-heading">
+                            <h2 id="library-documents" class="section-title">Documents</h2>
+                            <label class="library-sort">
+                                <span>Sort<span class="sr-only"> documents</span></span>
+                                <select
+                                    data-testid="library-sort"
+                                    value={sortMode}
+                                    onchange={(e) => setSort(e.currentTarget.value as SortMode)}
+                                    class="library-input"
+                                >
+                                    {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
+                                        <option value={mode}>{label}</option>
+                                    {/each}
+                                </select>
+                            </label>
+                        </div>
+                        <div class="notebook-grid">
+                            {#each notebooks as doc (doc.id)}
+                                {#if doc.pages.length > 0}
+                                    <!-- Cover = whatever page the TABLET uses as its cover:
+                                         the daemon resolves .content coverPageNumber (-1 =
+                                         last-visited page, N>=0 = fixed page) to `coverPage`.
+                                         We use exactly that, so the web cover always matches
+                                         the device. Fall back to page 1 only when the daemon
+                                         didn't supply one (older data). No fallthrough to
+                                         other pages (that showed a viewed page and caused the
+                                         mismatch). (The open link still deep-links to
+                                         lastOpenedPage.) -->
+                                    {@const coverPageId =
+                                        (doc.coverPage && doc.pages.some((p) => p.id === doc.coverPage)
+                                            ? doc.coverPage
+                                            : doc.pages[0].id)}
+                                    {@const thumbPaths = [
+                                        `/api/documents/${doc.id}/pages/${coverPageId}/thumbnail`,
+                                    ]}
+                                    {@const caption = sortCaption(doc)}
+                                    <div class="notebook">
+                                        <a
+                                            class="notebook-link"
+                                            aria-label={doc.name}
+                                            href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
+                                            draggable={true}
+                                            ondragstart={(e) => {
+                                                dragId = doc.id
+                                                e.dataTransfer?.setData('text/plain', doc.id)
+                                                if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+                                            }}
+                                            ondragend={() => {
+                                                dragId = null
+                                                dropTarget = null
+                                            }}
+                                        >
+                                            <div class="notebook-cover">
+                                                {@render coverPlaceholder(doc.type)}
+                                                {#key `${viewScope}/${coverPageId}`}
+                                                    <AuthImg
+                                                        paths={thumbPaths}
+                                                        refreshKey={thumbnailRefresh}
+                                                        paused={openingNotebook}
+                                                        beforeRevalidate={beforeCoverRevalidate}
+                                                        {watchThumbnail}
+                                                        alt=""
+                                                        class="library-cover-image"
+                                                    />
+                                                {/key}
                                             </div>
-                                            {#key `${viewScope}/${coverPageId}`}
-                                                <AuthImg
-                                                    paths={thumbPaths}
-                                                    refreshKey={thumbnailRefresh}
-                                                    paused={openingNotebook}
-                                                    beforeRevalidate={beforeCoverRevalidate}
-                                                    {watchThumbnail}
-                                                    alt=""
-                                                    class="absolute inset-0 h-full w-full object-cover object-top"
-                                                />
-                                            {/key}
-                                        </div>
-                                        <span class="notebook-name" title={doc.name}>{doc.name}</span>
-                                    </a>
-                                    <div class="notebook-details">
-                                        <div class="notebook-meta">
-                                            {#if doc.type !== 'notebook'}<span class="file-kind">{doc.type}</span>{/if}
-                                            <span>{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
-                                            {#if caption}<span>{caption}</span>{/if}
-                                        </div>
+                                            <div class="notebook-caption">
+                                                <span class="notebook-name" title={doc.name}>{doc.name}</span>
+                                                <div class="notebook-meta">
+                                                    {#if doc.type !== 'notebook'}<span class="file-kind">{doc.type}</span>{/if}
+                                                    <span>{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
+                                                    {#if caption}<span>{caption}</span>{/if}
+                                                </div>
+                                            </div>
+                                        </a>
                                         <div class="notebook-options">
                                             <button
                                                 type="button"
@@ -916,19 +981,24 @@
                                             {/if}
                                         </div>
                                     </div>
-                                </div>
-                            {:else}
-                                <div class="notebook">
-                                    <div class="notebook-cover notebook-pending">No pages yet</div>
-                                    <span class="notebook-name" title={doc.name}>{doc.name}</span>
-                                </div>
-                            {/if}
-                        {/each}
-                    </div>
-                </section>
-            {:else if !folders.length}
-                <p class="folder-empty">This folder is empty.</p>
-            {/if}
+                                {:else}
+                                    <div class="notebook">
+                                        <div class="notebook-cover">
+                                            {@render coverPlaceholder(doc.type)}
+                                        </div>
+                                        <div class="notebook-caption">
+                                            <span class="notebook-name" title={doc.name}>{doc.name}</span>
+                                            <div class="notebook-meta">No pages yet</div>
+                                        </div>
+                                    </div>
+                                {/if}
+                            {/each}
+                        </div>
+                    </section>
+                {:else}
+                    <p class="folder-empty">{folders.length ? 'No documents at this level.' : 'This folder is empty.'}</p>
+                {/if}
+            </div>
         {/if}
     </main>
 
@@ -972,7 +1042,7 @@
         <!-- The backdrop click is a pointer shortcut for the Cancel button and Escape. -->
         <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
         <dialog
-            class="move-dialog"
+            class="library-dialog move-dialog"
             use:showMoveDialog
             aria-labelledby="move-title"
             onclose={() => (moveTarget = null)}
@@ -982,7 +1052,7 @@
             data-testid="move-dialog"
         >
             <div class="move-panel">
-                <h2 id="move-title">Move “{moveTarget.name}” to…</h2>
+                <h2 id="move-title" class="library-dialog-title">Move “{moveTarget.name}” to…</h2>
                 <div class="move-list">
                     <button
                         type="button"
@@ -993,9 +1063,9 @@
                     >My files</button>
                     {@render moveNode(folderChildren.get('') ?? [], 1)}
                 </div>
-                <form method="dialog" class="move-footer">
+                <form method="dialog" class="library-dialog-footer">
                     <!-- svelte-ignore a11y_autofocus -->
-                    <button type="submit" class="wf-cta" autofocus>Cancel</button>
+                    <button type="submit" class="library-dialog-button" autofocus>Cancel</button>
                 </form>
             </div>
         </dialog>
@@ -1004,24 +1074,66 @@
 
 <style>
     .library-shell {
-        width: 100%;
+        --workspace: #121418;
+        --panel: #191c22;
+        --line: #343945;
+        --text: #eef0f5;
+        --muted: #aeb5c2;
+        --accent: #9cbaff;
+        --accent-ink: #101b32;
         min-height: 100vh;
-        max-width: 80rem;
-        margin-inline: auto;
-        padding: 1rem;
+        color: var(--text);
+        background: var(--workspace);
+        font-family: system-ui, sans-serif;
+    }
+
+    .library-shell > .wf-topbar,
+    .library-main,
+    .library-feedback {
+        padding-inline: max(clamp(1rem, 4vw, 3rem), calc((100% - 76rem) / 2));
+    }
+
+    .library-shell > .wf-topbar {
+        min-height: 3.75rem;
+        border-bottom: 1px solid var(--line);
+        background: var(--panel);
+    }
+
+    .library-shell .wf-wordmark {
+        font-family: var(--font-mono);
+        font-size: 1.5rem;
+    }
+
+    .library-shell .wf-topnav {
+        font-size: 0.875rem;
     }
 
     .account-label {
-        max-width: 22rem;
+        max-width: min(22rem, 30vw);
         overflow: hidden;
+        color: var(--muted);
         text-overflow: ellipsis;
         white-space: nowrap;
-        color: var(--gray-9);
-        font-size: 0.8125rem;
     }
 
     .library-main {
-        padding-bottom: 4rem;
+        padding-bottom: 3rem;
+    }
+
+    .setup-feedback {
+        color: var(--muted);
+    }
+
+    .import-backdrop {
+        background: rgb(5 7 11 / 72%);
+    }
+
+    .import-callout {
+        max-width: calc(100% - 2rem);
+        border-color: var(--accent);
+        border-radius: 12px;
+        background: var(--panel);
+        overflow-wrap: anywhere;
     }
 
     .library-feedback {
@@ -1030,62 +1142,66 @@
     }
 
     .library-heading {
-        margin-top: clamp(2rem, 5vw, 4rem);
-        margin-bottom: 1.25rem;
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.875rem 1.5rem;
+        padding-block: clamp(1.5rem, 4vw, 3rem) 1.25rem;
+        border-bottom: 1px solid var(--line);
+    }
+
+    .library-location {
+        min-width: 0;
     }
 
     h1 {
         margin: 0;
-        color: var(--gray-f);
-        font-size: clamp(1.625rem, 3vw, 2.25rem);
-        font-weight: 500;
-        line-height: 1.2;
+        color: var(--text);
+        font-size: clamp(1.875rem, 3.6vw, 2.625rem);
+        font-weight: 650;
+        letter-spacing: -0.04em;
+        line-height: 1.1;
         overflow-wrap: anywhere;
     }
 
     .breadcrumb {
         display: flex;
-        align-items: baseline;
+        align-items: center;
         flex-wrap: wrap;
-        gap: 0.5rem;
+        gap: 0.375rem;
         margin-bottom: 0.5rem;
-        color: var(--gray-8);
-        font-size: 0.8125rem;
+        color: var(--muted);
+        font-size: 0.875rem;
     }
 
     .breadcrumb button {
         max-width: 100%;
+        min-height: 2rem;
         cursor: pointer;
         text-align: left;
         overflow-wrap: anywhere;
     }
 
     .breadcrumb .drop-active {
-        color: var(--blue);
-    }
-
-    .library-toolbar {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 0.75rem 1.5rem;
-        padding-bottom: 1rem;
-        border-bottom: 1px solid var(--gray-2);
-        font-size: 0.8125rem;
+        color: var(--accent);
     }
 
     .library-create,
     .library-sort {
         display: flex;
-        flex-wrap: wrap;
         align-items: center;
         gap: 0.5rem;
         min-width: 0;
+        font-size: 0.8125rem;
+    }
+
+    .library-create {
+        flex-wrap: wrap;
     }
 
     .library-sort {
-        color: var(--gray-a);
+        color: var(--muted);
     }
 
     .create-error {
@@ -1093,36 +1209,48 @@
         color: var(--red);
     }
 
-    .library-input {
+    .library-input,
+    .library-control {
         min-width: 0;
-        min-height: 2.25rem;
-        border: 1px solid var(--gray-4);
-        padding: 0.375rem 0.625rem;
-        color: var(--gray-e);
-        background: var(--gray-1);
-        color-scheme: dark;
+        min-height: 2.75rem;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 0.375rem 0.6875rem;
+        color: var(--text);
+        background: var(--panel);
     }
 
     input.library-input {
-        width: min(100%, 18rem);
+        width: min(100%, 14rem);
     }
 
     select.library-input {
         cursor: pointer;
+        color-scheme: dark;
     }
 
     .library-control {
-        min-height: 2.25rem;
-        padding: 0.375rem 0.625rem;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.375rem;
+        font-weight: 600;
+        white-space: nowrap;
+    }
+
+    .library-control:hover {
+        border-color: var(--muted);
     }
 
     .library-primary {
-        border-color: var(--gray-6);
-        background: var(--gray-2);
+        border-color: var(--accent);
+        color: var(--accent-ink);
+        background: var(--accent);
     }
 
     .library-primary:hover {
-        border-color: var(--gray-9);
+        border-color: #c4d6ff;
+        background: #c4d6ff;
     }
 
     button:disabled {
@@ -1130,191 +1258,282 @@
         cursor: default;
     }
 
-    .library-section {
+    .library-content {
+        display: grid;
+        gap: 1.5rem;
         margin-top: 1.5rem;
+    }
+
+    .document-section {
+        min-width: 0;
+    }
+
+    .folder-section {
+        display: none;
     }
 
     .section-heading {
         display: flex;
-        align-items: baseline;
+        justify-content: space-between;
+        align-items: center;
         gap: 0.75rem;
-        color: var(--gray-9);
-        font-size: 0.75rem;
     }
 
     .section-title {
-        margin: 0 0 0.75rem;
-        color: var(--gray-c);
-        font-size: 0.875rem;
-        font-weight: 500;
+        margin: 0;
+        color: var(--text);
+        font-size: 1rem;
+        font-weight: 630;
+        letter-spacing: -0.012em;
     }
 
     .folder-list,
     .notebook-grid {
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr));
-        gap: 0.625rem 1rem;
+        gap: 0.75rem 1rem;
+        margin-top: 0.625rem;
     }
 
     .folder {
         display: flex;
-        align-items: baseline;
+        align-items: center;
         min-width: 0;
-        gap: 0.75rem;
-        padding: 0.625rem 0.75rem;
-        border: 1px solid var(--gray-3);
-        background: var(--gray-1);
+        min-height: 3rem;
+        gap: 0.625rem;
+        padding: 0.5rem 0.625rem;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
         cursor: pointer;
         text-align: left;
     }
 
+    .folder-list[hidden] {
+        display: none;
+    }
+
+    .folder-disclosure {
+        display: flex;
+        align-items: center;
+        min-height: 2.75rem;
+        padding-inline: 0.5rem;
+        color: var(--accent);
+        font-size: 0.875rem;
+        cursor: pointer;
+    }
+
+    .folder-disclosure:hover {
+        text-decoration: underline;
+    }
+
     .folder:hover {
-        border-color: var(--gray-6);
+        border-color: #677288;
+        background: #222732;
     }
 
     .folder.drop-active {
-        border-color: var(--blue);
+        border-color: var(--accent);
+        background: #252e45;
     }
 
     .folder-mark {
+        display: grid;
         flex: none;
-        align-self: center;
-        color: var(--gray-9);
+        width: 1.75rem;
+        aspect-ratio: 1;
+        place-items: center;
+        border-radius: 5px;
+        color: var(--accent);
+        background: #28334b;
     }
 
     .folder-name,
     .notebook-name {
         overflow: hidden;
-        color: var(--gray-e);
+        color: var(--text);
         text-overflow: ellipsis;
         white-space: nowrap;
         font-size: 0.875rem;
+        font-weight: 590;
     }
 
     .folder-count {
         margin-left: auto;
-        color: var(--gray-9);
+        color: var(--muted);
         font-size: 0.75rem;
     }
 
+    .folder-arrow {
+        flex: none;
+        color: var(--muted);
+    }
+
     .notebook-grid {
-        row-gap: 1.75rem;
+        row-gap: 1rem;
+        --preview-ratio: 1.14;
     }
 
     .notebook {
+        position: relative;
+        container-type: inline-size;
         min-width: 0;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--panel);
+    }
+
+    .notebook:has(.notebook-link):hover,
+    .notebook:focus-within {
+        border-color: #677288;
     }
 
     .notebook-link {
         display: block;
+        border-radius: inherit;
     }
 
     .notebook-cover {
         position: relative;
-        aspect-ratio: 3 / 4;
+        display: grid;
+        aspect-ratio: var(--preview-ratio);
+        place-items: center;
         overflow: hidden;
-        border: 1px solid var(--gray-3);
-        background: var(--gray-1);
-        transition: border-color 120ms ease;
+        border-bottom: 1px solid var(--line);
+        border-radius: 9px 9px 0 0;
+        background: radial-gradient(ellipse at 50% 20%, #3b414e, #292e38 80%);
+    }
+
+    .notebook-cover :global(.library-cover-image) {
+        position: absolute;
+        max-width: 87%;
+        width: auto;
+        height: auto;
+        max-height: 88%;
+        border-radius: 1px;
+        box-shadow: 0 2px 8px rgb(0 0 0 / 38%), 0 0 0 1px rgb(0 0 0 / 25%);
+        pointer-events: none;
     }
 
     .cover-placeholder {
         position: absolute;
-        inset: 0;
         display: grid;
+        height: 88%;
+        aspect-ratio: 3 / 4;
         place-items: center;
-        color: var(--gray-8);
+        border: 1px solid #9cabc2;
+        border-radius: 2px 5px 5px 2px;
+        padding-inline-start: 14%;
+        color: #1e3758;
+        background: linear-gradient(90deg, #59708d 0 12%, #879bb7 12% 15%, #a9b9d0 15%);
+        box-shadow: 3px 2px 0 #6b7d98, 0 4px 10px rgb(0 0 0 / 42%);
     }
 
-    .notebook-link:hover .notebook-cover,
-    .notebook-link:focus-visible .notebook-cover {
-        border-color: var(--gray-a);
+    .cover-placeholder[data-kind='pdf'],
+    .cover-placeholder[data-kind='epub'] {
+        border-color: #b7ab96;
+        color: #51432e;
+        background: linear-gradient(90deg, #a79a83 0 12%, #c9bda7 12% 15%, #e4d9c5 15%);
+        box-shadow: 3px 2px 0 #8d806b, 0 4px 10px rgb(0 0 0 / 42%);
+    }
+
+    .notebook-cover:has(:global(.library-cover-image)) .cover-placeholder {
+        visibility: hidden;
+    }
+
+    .notebook-caption {
+        display: grid;
+        align-content: start;
+        min-height: 3.625rem;
+        padding: 0.5rem 0.625rem 0.625rem;
     }
 
     .notebook-name {
-        display: block;
-        margin-top: 0.625rem;
+        display: -webkit-box;
+        padding-inline-end: 2.375rem;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+        white-space: normal;
+        overflow-wrap: anywhere;
     }
 
     .notebook-link:hover .notebook-name {
-        color: var(--blue);
-    }
-
-    .notebook-details {
-        display: flex;
-        align-items: flex-start;
-        justify-content: space-between;
-        gap: 0.375rem;
+        color: var(--accent);
     }
 
     .notebook-meta {
         display: flex;
         flex-wrap: wrap;
+        align-items: baseline;
         gap: 0.125rem 0.5rem;
-        padding-top: 0.25rem;
-        color: var(--gray-9);
+        padding-inline-end: 0.875rem;
+        color: var(--muted);
         font-size: 0.75rem;
+        line-height: 1.3;
+    }
+
+    .notebook-meta span {
+        white-space: nowrap;
     }
 
     .file-kind {
-        color: var(--gray-c);
         text-transform: uppercase;
     }
 
     .notebook-options {
-        position: relative;
-        flex: none;
+        position: absolute;
+        inset-block-start: calc(100cqi / var(--preview-ratio) + 2px);
+        inset-inline-end: 0.1875rem;
     }
 
     .notebook-options-trigger {
         display: grid;
-        min-width: 2rem;
-        min-height: 2rem;
+        min-width: 2.75rem;
+        min-height: 2.75rem;
         place-items: center;
-        color: var(--gray-b);
+        border-radius: 7px;
+        color: var(--muted);
         cursor: pointer;
     }
 
     .notebook-options-trigger:hover,
     .notebook-options-trigger[aria-expanded='true'] {
-        color: var(--gray-f);
-        background: var(--gray-2);
+        color: var(--text);
+        background: #293141;
     }
 
     .notebook-options-list {
         position: absolute;
         z-index: 2;
         inset-inline-end: 0;
-        min-width: min(9rem, calc(50vw - 1rem));
+        width: min(10rem, calc(50vw - 1.5rem));
         padding: 0.25rem;
-        border: 1px solid var(--gray-4);
-        background: var(--gray-1);
-        box-shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 40%);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
+        box-shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 45%);
+    }
+
+    .notebook:has(.notebook-options-list) {
+        z-index: 1;
     }
 
     .notebook-options-list button {
         display: block;
-        min-height: 2.25rem;
+        min-height: 2.5rem;
         width: 100%;
-        padding: 0.375rem 0.5rem;
-        color: var(--gray-e);
-        font-size: 0.75rem;
+        padding: 0.375rem 0.625rem;
+        border-radius: 5px;
+        color: var(--text);
+        font-size: 0.8125rem;
         text-align: left;
         cursor: pointer;
     }
 
     .notebook-options-list button:hover,
     .notebook-options-list button:focus-visible {
-        background: var(--gray-3);
-    }
-
-    .notebook-pending {
-        display: grid;
-        place-items: center;
-        padding: 0.75rem;
-        color: var(--gray-9);
-        font-size: 0.75rem;
-        text-align: center;
+        background: #293141;
     }
 
     .library-state {
@@ -1323,9 +1542,10 @@
         gap: 1rem;
         max-width: 36rem;
         margin-top: clamp(2rem, 8vw, 6rem);
-        border: 1px solid var(--gray-3);
+        border: 1px solid var(--line);
+        border-radius: 12px;
         padding: clamp(1rem, 4vw, 2rem);
-        background: var(--gray-1);
+        background: var(--panel);
     }
 
     .library-state h1 {
@@ -1338,7 +1558,7 @@
 
     .state-detail,
     .folder-empty {
-        color: var(--gray-a);
+        color: var(--muted);
         font-size: 0.875rem;
         line-height: 1.6;
     }
@@ -1351,44 +1571,30 @@
     }
 
     .folder-empty {
-        margin-top: 1.5rem;
+        margin: 0;
+        padding-block: 0.5rem;
     }
 
     .move-dialog {
         width: min(calc(100% - 2rem), 28rem);
-        max-width: none;
-        margin: auto;
-        border: 1px solid var(--gray-4);
-        color: var(--gray-e);
-        background: var(--gray-1);
-    }
-
-    .move-dialog::backdrop {
-        background: rgb(0 0 0 / 70%);
     }
 
     .move-panel {
         display: flex;
         max-height: min(70vh, 30rem);
         flex-direction: column;
-        font-size: 0.875rem;
-    }
-
-    .move-panel h2 {
-        padding: 1rem;
-        border-bottom: 1px solid var(--gray-3);
-        font-weight: 500;
-        overflow-wrap: anywhere;
     }
 
     .move-list {
         overflow: auto;
-        padding: 0.5rem 1rem;
+        padding: 0.5rem 1.25rem;
     }
 
     .move-destination {
         min-width: 0;
         width: 100%;
+        min-height: 2.75rem;
+        border-radius: 6px;
         padding: 0.5rem;
         text-align: left;
         overflow-wrap: anywhere;
@@ -1406,16 +1612,74 @@
         cursor: pointer;
     }
 
-    .move-footer {
-        display: flex;
-        justify-content: flex-end;
-        padding: 0.75rem 1rem;
-        border-top: 1px solid var(--gray-3);
+    :is(a, button, input, select):focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
     }
 
-    :is(a, button, input, select):focus-visible {
-        outline: 1px solid var(--blue);
-        outline-offset: 3px;
+    @media (min-width: 64rem) {
+        .library-content.has-folders {
+            grid-template-columns: 12rem minmax(0, 1fr);
+            gap: 1.75rem;
+        }
+
+        .library-content .notebook-grid {
+            grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr));
+        }
+
+        .mobile-folders {
+            display: none;
+        }
+
+        .folder-section {
+            display: block;
+            padding-inline-end: 0.875rem;
+            border-inline-end: 1px solid var(--line);
+        }
+
+        .folder-section .section-title {
+            margin: 1.125rem 0.5rem 0;
+            color: var(--muted);
+            font-size: 0.8125rem;
+        }
+
+        .folder-branch {
+            display: grid;
+            gap: 0.25rem;
+            margin-top: 0.375rem;
+        }
+
+        .folder-section .folder {
+            width: 100%;
+            padding-inline-start: calc(0.625rem + var(--folder-indent, 0rem));
+            min-height: 2.75rem;
+            border-color: transparent;
+            background: transparent;
+        }
+
+        .folder-section .folder:hover {
+            background: var(--panel);
+        }
+
+        .folder-section .folder[aria-current] {
+            color: var(--accent);
+            border-color: #394763;
+            background: #242e43;
+        }
+
+        .folder-section .folder.drop-active {
+            border-color: var(--accent);
+            background: #252e45;
+        }
+
+        .folder-section .folder[aria-current] .folder-name {
+            color: inherit;
+        }
+
+        .folder-section .folder-mark {
+            background: transparent;
+        }
+
     }
 
     @media (max-width: 640px) {
@@ -1423,10 +1687,56 @@
             display: none;
         }
 
+        .library-shell > .wf-topbar {
+            min-height: 3.25rem;
+        }
+
+        .library-heading {
+            padding-block: 1.25rem 0.875rem;
+        }
+
+        .library-content {
+            gap: 1rem;
+            margin-top: 1rem;
+        }
+
         .folder-list,
         .notebook-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
             column-gap: 0.75rem;
+        }
+
+        .mobile-folders .folder-name {
+            white-space: normal;
+            overflow-wrap: anywhere;
+        }
+
+        .mobile-folders:has(.folder-disclosure[aria-expanded='true']) .folder-list {
+            grid-template-columns: minmax(0, 1fr);
+        }
+    }
+
+    @media (max-width: 360px) {
+        .folder {
+            gap: 0.375rem;
+        }
+
+        .folder-arrow {
+            display: none;
+        }
+
+        .mobile-folders .folder-mark {
+            width: 1.125rem;
+            background: transparent;
+        }
+
+        .notebook-name {
+            min-height: 2lh;
+            font-size: 0.8125rem;
+        }
+
+        .notebook-meta {
+            padding-inline-end: 0;
         }
     }
 </style>

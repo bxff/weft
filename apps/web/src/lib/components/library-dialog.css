@@ -1,0 +1,50 @@
+.library-dialog {
+    width: min(30rem, calc(100vw - 32px));
+    max-width: none;
+    max-height: min(36rem, calc(100dvh - 40px));
+    margin: auto;
+    padding: 0;
+    overflow: auto;
+    border: 1px solid #343945;
+    border-radius: 12px;
+    background: #191c22;
+    color: #eef0f5;
+    box-shadow: 0 20px 64px rgb(0 0 0 / 32%);
+    font: 400 14px/1.5 system-ui, sans-serif;
+    color-scheme: dark;
+}
+.library-dialog::backdrop { background: rgb(5 7 11 / 72%); }
+.library-dialog .library-dialog-title {
+    margin: 0;
+    padding: 20px 20px 14px;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    overflow-wrap: anywhere;
+}
+.library-dialog .library-dialog-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0;
+    padding: 12px 20px;
+    border-top: 1px solid #343945;
+}
+.library-dialog .library-dialog-button {
+    min-height: 36px;
+    padding: 5px 12px;
+    border: 1px solid #424750;
+    border-radius: 7px;
+    background: #252930;
+    color: #eef0f5;
+    font-size: 13px;
+    font-weight: 550;
+    cursor: pointer;
+}
+.library-dialog .library-dialog-button:hover:not(:disabled) { background: #323740; }
+.library-dialog .library-dialog-button.primary { background: #dae5ff; color: #182842; }
+.library-dialog .library-dialog-button.primary:hover:not(:disabled) { background: #f0f4ff; }
+.library-dialog .library-dialog-button:disabled { opacity: 0.55; cursor: default; }
+.library-dialog :is(button, input, summary):focus-visible { outline: 2px solid #9cbaff; outline-offset: 2px; }

@@ -198,10 +198,10 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                 <DockPanel panel="history" title="History">
                     <div className="wf-panel-body">
                     {error && (
-                        <div style={{ color: 'var(--gray-7)', padding: 6 }}>{error}</div>
+                        <div style={{ color: 'var(--wf-muted)', padding: 6 }}>{error}</div>
                     )}
                     {!error && rows.length === 0 && (
-                        <div style={{ padding: 6, color: 'var(--gray-5)' }}>no history yet</div>
+                        <div style={{ padding: 6, color: 'var(--wf-muted)' }}>no history yet</div>
                     )}
                     {rows.map((row, i) => {
                         // Rows with a snapshot handle (checkpoints and merged
@@ -297,7 +297,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
                                 }}
                                 style={{
                                     ...rowAction,
-                                    color: confirmClear ? 'var(--red)' : 'var(--gray-6)',
+                                    color: confirmClear ? 'var(--wf-error)' : 'var(--wf-muted)',
                                 }}
                             >
                                 {confirmClear

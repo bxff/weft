@@ -1,11 +1,9 @@
 /**
  * Shared look for every wf-panel's contents, composed instead of ad-hoc
- * inline styles so panels stay consistent: 12px mono rows, no separators,
- * active row = subtle fill, 10px muted metadata, bordered ghost actions.
+ * inline styles so panels stay consistent: 13px rows, no separators,
+ * active row = subtle fill, 11px muted metadata, bordered ghost actions.
  */
 import type { CSSProperties } from 'react'
-
-export const MONO = "'JetBrains Mono', ui-monospace, monospace"
 
 /** One list row. Works for <button> and <div> alike; pass `active` for the
  *  filled current-item state. */
@@ -17,37 +15,35 @@ export function panelRow(active = false): CSSProperties {
         gap: 8,
         width: '100%',
         textAlign: 'left',
-        padding: '4px 6px',
-        background: active ? 'var(--gray-2)' : 'transparent',
-        color: active ? 'var(--gray-f)' : 'var(--gray-b)',
+        padding: '6px 8px',
+        background: active ? 'var(--wf-accent-wash)' : 'transparent',
+        color: active ? 'var(--wf-accent)' : 'var(--wf-secondary)',
         border: 'none',
-        borderRadius: 3,
-        fontFamily: MONO,
-        fontSize: 12,
+        borderRadius: 6,
+        fontSize: 13,
     }
 }
 
 /** Muted secondary text inside a row (timestamps, authors, orientation). */
 export const rowMeta: CSSProperties = {
-    color: 'var(--gray-9)',
-    fontSize: 10,
+    color: 'var(--wf-secondary)',
+    fontSize: 11,
 }
 
 /** Small ghost action button inside/under rows (restore, hide, + layer). */
 export const rowAction: CSSProperties = {
-    fontFamily: MONO,
-    fontSize: 10,
+    fontSize: 11,
     padding: '2px 8px',
-    borderRadius: 3,
-    border: '1px solid var(--gray-3)',
+    borderRadius: 6,
+    border: '1px solid var(--wf-line)',
     background: 'transparent',
-    color: 'var(--gray-9)',
+    color: 'var(--wf-secondary)',
     cursor: 'pointer',
 }
 
-/** Prose blocks inside a panel, same 12px as rows. */
+/** Prose blocks inside a panel. */
 export const panelProse: CSSProperties = {
-    padding: 10,
-    fontSize: 12,
+    padding: 12,
+    fontSize: 13,
     lineHeight: 1.6,
 }

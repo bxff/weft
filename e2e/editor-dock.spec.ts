@@ -4,7 +4,7 @@ import { useCloudMode } from './cloud-mode'
 
 useCloudMode()
 
-for (const width of [1440, 1280, 720, 390]) {
+for (const width of [1440, 1280, 720, 390, 320]) {
     test(`editor and toolbar controls are both clickable at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 720 })
         // CI's seeded tablet ages out during the suite. Make the longest
@@ -16,6 +16,7 @@ for (const width of [1440, 1280, 720, 390]) {
         await expect(page.getByTestId('tablet-status')).toHaveText('a tablet offline')
         const synced = page.getByRole('button', { name: 'Cloud synced', exact: true })
         await expect(synced).toBeVisible()
+        await expect(synced.getByText('A tablet offline', { exact: true })).toBeVisible()
         await page.evaluate(() => document.fonts.ready.then(() => {}))
 
         for (const name of ['layers', 'history', 'template']) {
@@ -26,12 +27,33 @@ for (const width of [1440, 1280, 720, 390]) {
         }
         await synced.click()
         await expect(page.getByTestId('sync-panel'))
-            .toContainText('does not confirm which edits are saved on a tablet')
+            .toContainText('Check the tablet to confirm its saved edits.')
+        if (width <= 390) {
+            const status = synced.locator('.wf-sync-text')
+            const statusHeight = (await status.boundingBox())!.height
+            const lineHeight = await status.evaluate(node => parseFloat(getComputedStyle(node).lineHeight))
+            expect(statusHeight).toBeLessThanOrEqual(lineHeight + 1)
+            const menu = (await page.getByTestId('main-menu.button').boundingBox())!
+            const panel = (await page.getByTestId('sync-panel').boundingBox())!
+            expect(panel.x).toBeGreaterThan(menu.x + menu.width)
+        }
         await page.keyboard.press('Escape')
         await expect(page.getByTestId('sync-panel')).toHaveCount(0)
         await expect(synced).toBeFocused()
         await page.getByRole('link', { name: 'Back to Files' }).click({ trial: true })
         await page.getByTestId('tools.draw').click()
+        if (width === 390) {
+            await page.getByTestId('tools.device-text').click({ trial: true })
+        }
+        if (width === 320) {
+            const more = page.getByTestId('tools.more-button')
+            await more.focus()
+            await more.press('Enter')
+            const nativeText = page.getByTestId('tools.more.device-text')
+            await expect(nativeText).toBeVisible()
+            await nativeText.click({ trial: true })
+            await page.keyboard.press('Escape')
+        }
 
         const dock = await page.locator('.wf-dock').boundingBox()
         const canvas = await page.locator('.tl-canvas').boundingBox()

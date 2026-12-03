@@ -12,17 +12,137 @@
     height: 22px;
 }
 
-.tlui-main-toolbar__tools,
-.tlui-main-toolbar__overflow-content {
-    outline: 1px solid var(--tl-color-divider);
-    outline-offset: -1px;
+/* Match the document shell while leaving the SDK's ink palette intact. */
+.wf-editor-root .tl-container.tl-theme__light,
+.wf-editor-root .tl-container .tl-theme__light {
+    --tl-color-background: var(--wf-desk);
+    --tl-color-grid: #8795aa;
+    --tl-color-panel: var(--wf-control);
+    --tl-color-panel-contrast: var(--wf-rule);
+    --tl-color-panel-overlay: rgb(255 255 255 / 90%);
+    --tl-color-panel-transparent: transparent;
+    --tl-color-low: var(--wf-control);
+    --tl-color-low-border: var(--wf-line);
+    --tl-color-muted-0: #f5f7fb;
+    --tl-color-muted-1: #e5ebf4;
+    --tl-color-muted-2: var(--wf-quiet);
+    --tl-color-hint: var(--wf-accent-wash);
+    --tl-color-divider: var(--wf-line);
+    --tl-color-text: var(--wf-ink);
+    --tl-color-text-0: var(--wf-ink);
+    --tl-color-text-1: var(--wf-secondary);
+    --tl-color-text-3: var(--wf-muted);
+    --tl-color-text-disabled: #788699;
+    --tl-color-tooltip: var(--wf-ink);
+    --tl-color-primary: var(--wf-accent);
+    --tl-color-focus: var(--wf-accent);
+    --tl-color-selected: var(--wf-accent);
+    --tl-shadow-1: var(--wf-ui-shadow);
+    --tl-shadow-2: var(--wf-ui-shadow);
+    --tl-shadow-3: var(--wf-popover-shadow);
+    --tl-shadow-4: var(--wf-popover-shadow);
 }
 
-.tl-container .tlui-tooltip {
+.wf-editor-root :is(.tlui-layout, .tlui-toast__container, .tlui-dialog__content, .tlui-menu, .tlui-popover) {
+    font-family: var(--wf-ui-font);
+}
+
+.wf-editor-root .tlui-layout {
+    --wf-tool-gutter: 12px;
+}
+
+.wf-editor-root .tlui-menu-zone,
+.wf-editor-root .tlui-navigation-panel,
+.wf-editor-root .tlui-style-panel__wrapper,
+.wf-editor-root .tlui-main-toolbar__tools,
+.wf-editor-root .tlui-main-toolbar__extras__controls {
     border: 1px solid var(--tl-color-divider);
+    border-radius: var(--wf-ui-radius);
+    background: var(--tl-color-panel);
+    box-shadow: var(--tl-shadow-2);
+}
+
+.wf-editor-root .tlui-menu-zone {
+    margin: var(--wf-tool-gutter) 0 0 var(--wf-tool-gutter);
+}
+
+.wf-editor-root .tlui-navigation-panel {
+    left: var(--wf-tool-gutter);
+    bottom: calc(var(--wf-tool-gutter) + var(--tl-sab));
+}
+
+.wf-editor-root .wf-fit-page {
+    width: auto;
+    padding-inline: 10px;
+    white-space: nowrap;
+}
+
+.wf-editor-root .wf-fit-page::before {
+    position: absolute;
+    inset: 10px auto 10px 0;
+    border-inline-start: 1px solid var(--tl-color-divider);
+    content: '';
+    pointer-events: none;
+}
+
+.wf-editor-root .tlui-navigation-panel::before {
+    display: none;
+}
+
+.wf-editor-root .tlui-style-panel__wrapper {
+    width: 168px;
+    max-width: 168px;
+    max-height: calc(100% - 2 * var(--wf-tool-gutter));
+    margin: var(--wf-tool-gutter);
+    padding: 0 7px 4px;
+}
+
+.wf-style-panel-heading {
+    border-bottom: 1px solid var(--tl-color-divider);
+    padding: 8px 5px 7px;
+    font-size: 12px;
+    font-weight: 650;
+    line-height: 1.4;
+    color: var(--tl-color-text-1);
+}
+
+.wf-editor-root .tlui-style-panel__section {
+    padding-block: 3px;
+}
+
+.wf-editor-root .tlui-style-panel__section:empty {
+    padding: 0;
+}
+
+.wf-editor-root .tlui-main-toolbar--horizontal {
+    padding-bottom: calc(var(--wf-tool-gutter) + var(--tl-sab));
+}
+
+.wf-editor-root .tlui-main-toolbar--horizontal .tlui-main-toolbar__extras__controls {
+    margin: 0 0 5px;
+}
+
+.wf-editor-root .tlui-main-toolbar__overflow-content {
+    border: 1px solid var(--tl-color-divider);
+    border-radius: var(--wf-ui-radius);
+}
+
+.wf-editor-root .tlui-tooltip {
     border-radius: 6px;
     padding: 5px 9px;
-    color: var(--tl-color-text);
-    font: 500 12px/1.4 'JetBrains Mono', ui-monospace, monospace;
-    box-shadow: var(--tl-shadow-2);
+    font: 500 12px/1.4 var(--wf-ui-font);
+}
+
+@media (max-width: 640px) {
+    .wf-editor-root .tlui-layout { --wf-tool-gutter: 8px; }
+}
+
+/* Separate navigation tools from marks and creation tools from overflow. */
+.wf-editor-root .tlui-main-toolbar--horizontal .tlui-main-toolbar__tools
+    :is([data-testid='tools.draw'], .tlui-main-toolbar__overflow)::before {
+    position: absolute;
+    inset: 13px auto 13px 0;
+    border-inline-start: 1px solid var(--tl-color-divider);
+    content: '';
+    pointer-events: none;
 }
