@@ -14,6 +14,9 @@ FROM oven/bun:1-slim
 
 WORKDIR /app
 
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pikepdf \
+    && rm -rf /var/lib/apt/lists/*
+
 # --- dependency layer (cached unless manifests change) -----------------------
 # Bun validates root lockfile patches during a filtered install, even when
 # the patched dependency belongs to a workspace outside the filter.

@@ -6,6 +6,7 @@ it appear in e-ink, in the tablet's own `.rm` format.
 
 ```bash
 bun install
+bash scripts/setup-pdf-parser.sh  # Python 3.10+ with venv, for PDF import and its tests
 bun run dev     # web app at http://localhost:5173 (docs at /docs)
 bun run test    # workspace, web, relay, and installer tests
 ```

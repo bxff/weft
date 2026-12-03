@@ -35,6 +35,7 @@ rsync "$@"
     mv -f -- "$stage/rmsyncd-armv7" releases/rmsyncd-armv7
     cd src
     "$HOME/.bun/bin/bun" install --frozen-lockfile --filter @weft/cloud
+    bash scripts/setup-pdf-parser.sh
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
     systemctl --user restart weft-cloud
     sleep 2
@@ -53,7 +54,7 @@ scp -q device/target/aarch64-unknown-linux-musl/release/rmsyncd "$WEFT_VPS:weft/
 scp -q device/target/armv7-unknown-linux-musleabihf/release/rmsyncd "$WEFT_VPS:weft/releases/$stage/rmsyncd-armv7"
 
 rsync -az --delete --rsync-path="weft/releases/$stage/receive" \
-    --exclude .git --exclude node_modules --exclude 'device/target' --exclude target \
+    --exclude .git --exclude apps/cloud/.pdf-venv --exclude node_modules --exclude 'device/target' --exclude target \
     --exclude '*.private.*' --exclude 'docs/render-overlays.private' \
     --exclude crosshatch.db --exclude '.env' \
     --exclude test-results --exclude 'apps/web/build' --exclude '.svelte-kit' \
