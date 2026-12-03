@@ -120,6 +120,9 @@ test('queued cold and warm covers leave room to open a notebook', async ({ page,
         })).ok()).toBe(true)
     }))
     await signIn(context, baseURL!, user)
+    // A socket catch-up legitimately restarts cover validation. Exercise the
+    // queue and its cancellation independently of when that socket opens.
+    await page.routeWebSocket('**/ws*', socket => socket.close())
     let held = Promise.withResolvers<void>()
     const allowEditorRoute = Promise.withResolvers<void>()
     let coverRequests = 0

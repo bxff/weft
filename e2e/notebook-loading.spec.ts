@@ -108,6 +108,9 @@ test('reflows newly authored device text after a cold native font loads', async 
         const fallback = await layout()
         expect(fallback.lines.length).toBeGreaterThan(1)
         await expect.poll(() => nativeFontRequests).toBeGreaterThan(0)
+        const pendingFace = await page.evaluate(() => Array.from(document.fonts)
+            .find(face => face.family.includes('RM Noto Sans') && face.status === 'loading')?.display)
+        expect(pendingFace).toBe('swap')
 
         releaseFonts.resolve()
         await expect.poll(async () => (await layout()).generation).toBeGreaterThan(fallback.generation)

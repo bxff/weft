@@ -56,7 +56,7 @@ const faces = [
 ]
 writeFileSync(join(root, 'apps/web/src/native-font-profile.generated.css'), faces.map(
     ([family,slot,style,weight]) =>
-        `@font-face { font-family: 'RM Profile ${family}'; font-style: ${style}; font-weight: ${weight}; font-display: block; src: url('/fonts/native-profile/${expected}/${slot}.ttf') format('truetype'); }`,
+        `@font-face { font-family: 'RM Profile ${family}'; font-style: ${style}; font-weight: ${weight}; font-display: swap; src: url('/fonts/native-profile/${expected}/${slot}.ttf') format('truetype'); }`,
 ).join('\n') + '\n')
 // Write the enabling manifest last. The default checked-in value is null.
 const { advances, staticAdvances, kerning } = profile

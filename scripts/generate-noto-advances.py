@@ -16,7 +16,7 @@ faces = {
 }
 data = {}
 for key, stem in faces.items():
-    with TTFont(fonts / f"{stem}.ttf") as font:
+    with TTFont(fonts / f"{stem}.woff2") as font:
         upm = font["head"].unitsPerEm
         hmtx = font["hmtx"].metrics
         data[key] = {
