@@ -934,13 +934,15 @@
         min-height: 38px;
     }
 
+    .wf-dock-item:has(.wf-dock-label) {
+        flex-direction: column;
+        min-width: 44px;
+        gap: 1px;
+        padding-inline: 4px;
+    }
     .wf-dock-label {
-        position: absolute;
-        width: 1px;
-        height: 1px;
-        overflow: hidden;
-        clip-path: inset(50%);
-        white-space: nowrap;
+        font-size: 10px;
+        line-height: 12px;
     }
 
     .wf-panel {

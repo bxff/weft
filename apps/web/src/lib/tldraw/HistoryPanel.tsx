@@ -190,7 +190,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
 
     return (
         <>
-            <DockToggle panel="history" label="history" open={open} onToggle={() => {
+            <DockToggle panel="history" label="History" open={open} onToggle={() => {
                 if (!open) announceDockOpen('history')
                 setOpen(!open)
             }} />

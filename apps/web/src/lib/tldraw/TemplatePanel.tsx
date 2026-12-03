@@ -80,7 +80,7 @@ export function TemplatePanel({
 
     return (
         <>
-            <DockToggle panel="template" label="template" open={open} onToggle={() => {
+            <DockToggle panel="template" label="Template" open={open} onToggle={() => {
                 if (!open) announceDockOpen('template')
                 setOpen(!open)
             }} />

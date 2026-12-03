@@ -797,7 +797,7 @@ function LayersPanel({ controller }: { controller: StudioController }) {
 
     return (
         <>
-            <DockToggle panel="layers" label="layers" open={open} onToggle={() => {
+            <DockToggle panel="layers" label="Layers" open={open} onToggle={() => {
                 if (!open) {
                     announceDockOpen('layers')
                     refresh()
