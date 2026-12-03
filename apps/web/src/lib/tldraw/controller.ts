@@ -2046,6 +2046,10 @@ export class StudioController {
         this.editor?.blur()
     }
 
+    restoreNavigationFocus(): void {
+        if (!this.disposed) this.editor?.focus({ focusContainer: false })
+    }
+
     get hasUnsavedEdits(): boolean {
         if (this.disposed) return false
         // tldraw batches store listeners until the next animation frame.
