@@ -364,6 +364,8 @@ function PageChrome({
     const visiblePdf = pdfImage?.source === pdfSource ? pdfImage.data : initialPdf
     // A tablet-only source has no usable PDF body on the relay yet.
     const [coldSource, setColdSource] = useState<typeof pdfSource | null>(null)
+    const [loadedPdf, setLoadedPdf] = useState<typeof pdfSource | null>(null)
+    const [failedPdf, setFailedPdf] = useState<typeof pdfSource | null>(null)
     const templateSelection = useMemo(() => ({ name: meta.template }), [meta.template])
     const [template, setTemplate] = useState<(
         { selection: typeof templateSelection; dsl: RmTemplate } | { selection: typeof templateSelection; url: string }
@@ -453,6 +455,7 @@ function PageChrome({
         const lifetime = new AbortController()
         setPdfImage(null)
         setColdSource(null)
+        setFailedPdf(null)
         let retry: ReturnType<typeof setTimeout> | undefined
         let delay = 5000
         let failures = 0
@@ -654,7 +657,10 @@ function PageChrome({
                     await load(preferRanges, false)
                     return
                 }
-                if (!cancelled) console.warn('pdf underlay failed:', e)
+                if (!cancelled) {
+                    setFailedPdf(pdfSource)
+                    console.warn('pdf underlay failed:', e)
+                }
             } finally {
                 closePartial?.()
                 cancelReadAhead?.()
@@ -678,6 +684,12 @@ function PageChrome({
             clearTimeout(retry)
         }
     }, [pdfSource, onPdfSize, pdfPreview])
+
+    const pdfNotice = pdfIndex === null ? null
+        : coldSource === pdfSource ? 'Open this document on your connected tablet. The PDF will appear here when its source finishes syncing.'
+        : failedPdf === pdfSource ? 'Could not display this PDF page.'
+        : !visiblePdf || loadedPdf !== pdfSource ? 'Loading PDF page…'
+        : null
 
     return (
         <>
@@ -720,6 +732,11 @@ function PageChrome({
                     alt=""
                     data-testid="pdf-underlay"
                     draggable={false}
+                    onLoad={() => {
+                        setLoadedPdf(pdfSource)
+                        setFailedPdf(null)
+                    }}
+                    onError={() => setFailedPdf(pdfSource)}
                     style={{
                         position: 'absolute',
                         left: geo.x,
@@ -730,9 +747,10 @@ function PageChrome({
                     }}
                 />
             )}
-            {coldSource === pdfSource && (
+            {pdfNotice && (
                 <div
-                    data-testid="cold-source-banner"
+                    role="status"
+                    data-testid={coldSource === pdfSource ? 'cold-source-banner' : 'pdf-page-status'}
                     style={{
                         position: 'absolute',
                         left: geo.x,
@@ -756,8 +774,7 @@ function PageChrome({
                             textAlign: 'center',
                         }}
                     >
-                        Open this document on your connected tablet. The PDF will appear here
-                        when its source finishes syncing.
+                        {pdfNotice}
                     </div>
                 </div>
             )}
