@@ -97,7 +97,7 @@
                             <p class="price-note">or $39.99/year</p>
                         </div>
                         <div class="plan-description">
-                            <p>Keep your whole library ready to edit in the browser, even with your tablet off. Includes a larger storage allowance and no inactivity cutoff.</p>
+                            <p>Keep your whole tablet library ready to edit in the browser, even when your tablet is off. Includes 50 GB of storage and no inactivity cutoff.</p>
                             <a class="wf-link" href="/settings">See Weft+ in Settings &rarr;</a>
                         </div>
                     </article>
