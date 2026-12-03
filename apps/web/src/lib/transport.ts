@@ -8,6 +8,12 @@ import { cacheDocumentList, clearCachedDocumentList, readCachedDocumentList } fr
 let instance: { relay: string; transport: HttpTransport } | null = null
 let relayWatcher: AbortController | null = null
 
+function pageReadBaseUrl(): string | undefined {
+    if (import.meta.env.PUBLIC_WEFT_PAGE_READ_GATEWAY === '1' && isManagedHosted()) {
+        return window.location.origin
+    }
+}
+
 export function transport(): HttpTransport {
     const relay = connection().cloudUrl
     if (instance && instance.relay !== relay) resetTransport()
@@ -18,6 +24,7 @@ export function transport(): HttpTransport {
             baseUrl: relay,
             scopeForBearer: libraryViewScope,
             documentListBaseUrl: isManagedHosted() ? window.location.origin : undefined,
+            pageReadBaseUrl: pageReadBaseUrl(),
             getAuthToken: async () => {
                 if (connection().cloudUrl !== relay) throw new EngineFailure({ _tag: 'Unauthorized' })
                 const token = await getAuthToken()
@@ -35,6 +42,7 @@ export function guardedPageTransport(scope: GuardedPageScope, lifetime: AbortSig
     const transport = new HttpTransport({
         baseUrl: scope.relay,
         scopeForBearer: libraryViewScope,
+        pageReadBaseUrl: pageReadBaseUrl(),
         getAuthToken: async () => {
             const bearer = active ? await guardedBearer(scope) : null
             if (!active || !bearer) throw new EngineFailure({ _tag: 'Unauthorized' })
