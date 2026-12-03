@@ -108,6 +108,34 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn from_metadata(_: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
 /// Image asset filenames: tight allow-list, no traversal.
 pub fn valid_asset_filename(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
@@ -425,19 +453,62 @@ impl Store {
     pub(crate) async fn certify_pulled_page(&self, doc: &str, page: &str, revision: &str) -> Result<String, WriteError> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
+        let (hash, _) = self.sync_installed_page(doc, page, revision)?;
+        self.finish_page_write(doc, page, None, &hash).await;
+        Ok(revision.to_owned())
+    }
+
+    pub(crate) async fn certify_page_for_refresh(
+        &self, doc: &str, page: &str, previous: Option<&str>, revision: &str,
+    ) -> Result<(), WriteError> {
+        let lock = self.page_lock(doc, page).await;
+        let _guard = lock.lock().await;
+        let (hash, stamp) = self.sync_installed_page(doc, page, revision)?;
+        let _tree_guard = self.tree_lock.lock().await;
         let path = self.page_path(doc, page);
-        let mut file = std::fs::File::open(path)?;
+        let verify_page = || verify_installed_page_path(&path, &stamp);
+        verify_page()?;
+        let previous = previous.and_then(|value| {
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(value, &mut bytes).ok()?;
+            Some(bytes)
+        });
+        match self.patch_tree(doc, page, previous.as_ref(), &hash, Some(&verify_page)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A page without an indexed hash still uses the same refresh
+                // signal as the ordinary installation path.
+            }
+            Err(error) => return Err(error.into()),
+        }
+        verify_page()?;
+        Ok(())
+    }
+
+    fn sync_installed_page(&self, doc: &str, page: &str, revision: &str) -> Result<([u8; 32], Option<FileStamp>), WriteError> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = self.page_path(doc, page);
+        let mut file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid installed page file").into());
+        }
+        let stamp = FileStamp::from_metadata(&metadata);
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes)?;
         let new_hash: [u8; 32] = Sha256::digest(&bytes).into();
         let current = hex::encode(new_hash);
         if current != revision {
+            verify_installed_page_path(&path, &stamp)?;
             return Err(WriteError::StaleRevision { current });
         }
         file.sync_all()?;
-        self.sync_document_directory(doc)?;
-        self.finish_page_write(doc, page, None, &new_hash).await;
-        Ok(current)
+        self.sync_document_directory(doc).map_err(installed_page_disappeared)?;
+        verify_installed_page_path(&path, &stamp)?;
+        Ok((new_hash, stamp))
     }
 
     fn sync_document_directory(&self, doc: &str) -> std::io::Result<()> {
@@ -447,7 +518,7 @@ impl Store {
 
     async fn finish_page_write(&self, doc: &str, page: &str, old_hash: Option<&[u8; 32]>, new_hash: &[u8; 32]) {
         let _tree_guard = self.tree_lock.lock().await;
-        if let Err(e) = self.patch_tree(doc, page, old_hash, new_hash) {
+        if let Err(e) = self.patch_tree(doc, page, old_hash, new_hash, None) {
             eprintln!("store: .tree patch skipped: {e}");
         }
         self.touch_metadata(doc);
@@ -1115,6 +1186,7 @@ impl Store {
         page: &str,
         old_hash: Option<&[u8; 32]>,
         new_hash: &[u8; 32],
+        check_installed_page: Option<&dyn Fn() -> std::io::Result<()>>,
     ) -> std::io::Result<()> {
         let tree_path = self.tree_path();
         let mut tree = std::fs::read(&tree_path)?;
@@ -1148,11 +1220,24 @@ impl Store {
                 ".tree truncated at hash",
             ));
         }
-        if let Some(old) = old_hash {
-            let stored = &tree[off..off + 32];
-            if stored == new_hash.as_slice() {
-                return Ok(()); // already current (a prior patch or xochitl's own save)
+        let stored = &tree[off..off + 32];
+        if stored == new_hash.as_slice() {
+            return Ok(()); // already current (a prior patch or xochitl's own save)
+        }
+        if let Some(check) = check_installed_page {
+            if !old_hash.is_some_and(|old| stored == old.as_slice()) {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, ".tree does not match this install's predecessor"));
             }
+            let mut next = tree.clone();
+            next[off..off + 32].copy_from_slice(new_hash);
+            return atomic_write_checked(&tree_path, &next, true, |_| {
+                if std::fs::read(&tree_path).map_err(installed_page_disappeared)? != tree {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, ".tree changed during refresh"));
+                }
+                check()
+            });
+        }
+        if let Some(old) = old_hash {
             if stored != old.as_slice() {
                 // xochitl raced us (its save rewrote .tree). Aborting here would
                 // permanently stall web->tablet delivery: the stored hash never
@@ -1168,6 +1253,21 @@ impl Store {
         tree[off..off + 32].copy_from_slice(new_hash);
         atomic_write(&tree_path, &tree)
     }
+}
+
+fn verify_installed_page_path(path: &Path, stamp: &Option<FileStamp>) -> std::io::Result<()> {
+    let named = std::fs::symlink_metadata(path).map_err(installed_page_disappeared)?;
+    if !named.is_file() || FileStamp::from_metadata(&named).as_ref() != stamp.as_ref() {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "installed page changed during verification"));
+    }
+    Ok(())
+}
+
+fn installed_page_disappeared(error: std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return std::io::Error::new(std::io::ErrorKind::WouldBlock, error);
+    }
+    error
 }
 
 /// Old and malformed content has no positive removal authority.

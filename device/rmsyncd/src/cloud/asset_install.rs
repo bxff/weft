@@ -152,6 +152,7 @@ fn asset_path(key: &str) -> Option<(&str, &str, &str)> {
 struct Pending {
     record: Record,
     settled: bool,
+    local_refresh_checked: bool,
 }
 
 pub(super) struct Intents {
@@ -239,6 +240,7 @@ impl Intents {
                     Pending {
                         record,
                         settled: false,
+                        local_refresh_checked: false,
                     },
                 );
             } else {
@@ -356,6 +358,20 @@ impl Intents {
 
     pub(super) fn is_ordinary_page(&self, key: &str) -> bool {
         self.pending.get(key).is_some_and(|pending| pending.record.ordinary_page)
+    }
+
+    pub(super) fn installed_page_refreshes(&self) -> Vec<(String, Option<String>, String)> {
+        debug_assert!(matches!(self.kind, InstallKind::Page));
+        self.pending.iter()
+            .filter(|(_, pending)| !pending.settled && !pending.local_refresh_checked)
+            .map(|(key, pending)| (key.clone(), pending.record.before.clone(), pending.record.after.clone()))
+            .collect()
+    }
+
+    pub(super) fn mark_local_page_refresh_checked(&mut self, key: &str) {
+        if let Some(pending) = self.pending.get_mut(key) {
+            pending.local_refresh_checked = true;
+        }
     }
 
     pub(super) fn reload_pages(&self) -> HashSet<String> {
@@ -578,6 +594,7 @@ impl Intents {
                     Pending {
                         record,
                         settled: true,
+                        local_refresh_checked: false,
                     },
                 );
             }
@@ -588,6 +605,7 @@ impl Intents {
             Pending {
                 record,
                 settled: false,
+                local_refresh_checked: false,
             },
         );
         Ok(())
@@ -914,6 +932,7 @@ mod tests {
                         upload_attempt: None,
                     },
                     settled: false,
+                    local_refresh_checked: false,
                 },
             );
         }

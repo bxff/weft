@@ -234,7 +234,7 @@ struct CloudState {
     page_install_intents_unavailable: bool,
     /// Verified local file generations. Recheck against the digest on startup.
     #[serde(skip)]
-    asset_file_stamps: HashMap<String, AssetFileStamp>,
+    asset_file_stamps: HashMap<String, crate::store::FileStamp>,
     /// doc -> mtime (ms) of the last source file (PDF) we pushed (dedup)
     #[serde(default)]
     files: HashMap<String, u64>,
@@ -463,6 +463,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
             save(&state_path, &mut cloud);
         }
         retry_document_reloads(&state).await;
+        retry_installed_page_refreshes(&state, &mut cloud).await;
         if std::env::var("WEFT_TABLET_RECOVERY").as_deref() == Ok("1") {
             let root = state_path.with_file_name("recovery-v1");
             match recovery::Budget::open(&root) {
@@ -590,6 +591,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     if retry_asset_reloads(&state, &mut cloud).await {
                         save(&state_path, &mut cloud);
                     }
+                    retry_installed_page_refreshes(&state, &mut cloud).await;
                     // Fallback change pull (WS wake is the fast path).
                     pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
                     // Pull cloud doc-list edits before pushing local state, so the
@@ -1290,7 +1292,7 @@ async fn push_assets(
             continue;
         }
         let mtime = metadata.modified().ok().and_then(mtime_value_ms);
-        let stamp = AssetFileStamp::from_metadata(&metadata);
+        let stamp = crate::store::FileStamp::from_metadata(&metadata);
         if resolve_asset_upload_attempt(&state.store, client, config, cloud, doc, page, name, &key, None)
             .await.is_none()
         {
@@ -1307,7 +1309,7 @@ async fn push_assets(
             continue;
         };
         if !std::fs::symlink_metadata(&path).is_ok_and(|current| {
-            current.is_file() && AssetFileStamp::from_metadata(&current) == stamp
+            current.is_file() && crate::store::FileStamp::from_metadata(&current) == stamp
         }) {
             continue;
         }
@@ -2239,34 +2241,6 @@ fn source_push_order(docs: &[crate::store::DocEntry]) -> Vec<&str> {
 /// referencing a missing resource.
 const MAX_ASSET_BYTES: usize = 20 * 1024 * 1024;
 
-#[derive(PartialEq, Eq)]
-struct AssetFileStamp {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl AssetFileStamp {
-    #[cfg(unix)]
-    fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        })
-    }
-
-    #[cfg(not(unix))]
-    fn from_metadata(_: &std::fs::Metadata) -> Option<Self> {
-        None
-    }
-}
-
 struct AssetVersion {
     mtime: u64,
     sha256: String,
@@ -2886,6 +2860,33 @@ async fn retry_asset_reloads(state: &AppState, cloud: &mut CloudState) -> bool {
         }
     }
     intents.needs_retirement()
+}
+
+/// Refresh bytes that survived an interrupted install without acknowledging
+/// any relay revision. The regular pull still reconciles page and asset state.
+async fn retry_installed_page_refreshes(state: &AppState, cloud: &mut CloudState) {
+    let Some(bus) = &state.dbus else { return };
+    let Some(intents) = cloud.page_install_intents.as_mut() else { return };
+    for (key, previous, installed) in intents.installed_page_refreshes() {
+        let Some((doc, page)) = key.split_once('/') else { continue };
+        match state.store.certify_page_for_refresh(doc, page, previous.as_deref(), &installed).await {
+            Ok(()) => {
+                if crate::dbus::trigger_reload(bus, doc, &[format!("{key}.rm")]).await {
+                    intents.mark_local_page_refresh_checked(&key);
+                }
+            }
+            Err(WriteError::StaleRevision { .. }) => {
+                // An uncommitted predecessor or a new local edit may be on disk.
+                intents.mark_local_page_refresh_checked(&key);
+            }
+            Err(WriteError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                intents.mark_local_page_refresh_checked(&key);
+            }
+            Err(WriteError::Io(error)) => {
+                eprintln!("cloud: installed page refresh for {key} is pending ({error})");
+            }
+        }
+    }
 }
 
 /// Does the on-disk page hold content the cloud has never seen? True when
@@ -5256,6 +5257,35 @@ mod tests {
 
         let mut restarted: CloudState = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
         load_page_install_intents(&state_path, &state.store, &mut restarted);
+        assert_eq!(restarted.revisions[&key], OLD_REVISION);
+        let previous = crate::store::sha256_hex(OLD_BODY);
+        let installed = crate::store::sha256_hex(NEW_BODY);
+        let intents = restarted.page_install_intents.as_mut().unwrap();
+        assert_eq!(intents.installed_page_refreshes(), [(key.clone(), Some(previous.clone()), installed.clone())]);
+        let page_path = state.store.page_path(STAMP_DOC, STAMP_PAGE);
+        for bytes in [OLD_BODY, b"independent tablet edit".as_slice()] {
+            std::fs::write(&page_path, bytes).unwrap();
+            assert!(matches!(state.store.certify_page_for_refresh(STAMP_DOC, STAMP_PAGE, Some(&previous), &installed).await,
+                Err(WriteError::StaleRevision { .. })));
+        }
+        std::fs::write(&page_path, NEW_BODY).unwrap();
+        let tree_path = disk.path().join(".tree");
+        let mut tree = format!("{key}.rm").into_bytes();
+        tree.extend_from_slice(&[0x00, 0x00, 0x20]);
+        let hash_offset = tree.len();
+        tree.extend_from_slice(&hex::decode(&previous).unwrap());
+        std::fs::write(&tree_path, &tree).unwrap();
+        state.store.certify_page_for_refresh(STAMP_DOC, STAMP_PAGE, Some(&previous), &installed).await.unwrap();
+        tree[hash_offset..].copy_from_slice(&hex::decode(&installed).unwrap());
+        assert_eq!(std::fs::read(&tree_path).unwrap(), tree);
+        tree[hash_offset..].fill(0xFF);
+        std::fs::write(&tree_path, &tree).unwrap();
+        assert!(matches!(state.store.certify_page_for_refresh(STAMP_DOC, STAMP_PAGE, Some(&previous), &installed).await,
+            Err(WriteError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock));
+        assert_eq!(std::fs::read(&tree_path).unwrap(), tree);
+        intents.mark_local_page_refresh_checked(&key);
+        assert!(intents.installed_page_refreshes().is_empty());
+        assert!(intents.is_pending(&key));
         assert_eq!(restarted.revisions[&key], OLD_REVISION);
         // Startup pushes local edits before it attempts to pull. The relay's
         // interrupted install must still go through the pull and reload path.
