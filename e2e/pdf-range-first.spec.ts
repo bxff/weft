@@ -45,11 +45,7 @@ async function seedSource(page: Page, request: APIRequestContext, relay: string,
     return { source, path: `/app/${doc}/${sheet}`, upload, liveInkCount, savedLabel }
 }
 
-test('a cold PDF renders and accepts annotations while the whole offline copy is pending', async ({ page, request, baseURL }) => {
-    const bytes = onePagePdf(640, 320, 0, 1_350_000)
-    const fixture = await seedSource(page, request, baseURL!, bytes)
-    const releaseFull = Promise.withResolvers<void>()
-    const tailRange = `bytes=${Math.floor((bytes.byteLength - 1) / 65536) * 65536}-${bytes.byteLength - 1}`
+async function holdPrefixBody(page: Page, source: string) {
     await page.addInitScript(({ source }) => {
         const prefix = Promise.withResolvers<void>()
         Object.assign(window, { releaseFixturePrefix: prefix.resolve })
@@ -67,9 +63,21 @@ test('a cold PDF renders and accepts annotations while the whole offline copy is
             }
             return response
         }
-    }, { source: fixture.source })
-    const releasePrefix = () => page.evaluate(() =>
+    }, { source })
+    return () => page.evaluate(() =>
         (window as Window & { releaseFixturePrefix?: () => void }).releaseFixturePrefix?.())
+}
+
+function alignedTailRange(bytes: Buffer) {
+    return `bytes=${Math.floor((bytes.byteLength - 1) / 65536) * 65536}-${bytes.byteLength - 1}`
+}
+
+test('a cold PDF renders and accepts annotations while the whole offline copy is pending', async ({ page, request, baseURL }) => {
+    const bytes = onePagePdf(640, 320, 0, 1_350_000)
+    const fixture = await seedSource(page, request, baseURL!, bytes)
+    const releaseFull = Promise.withResolvers<void>()
+    const tailRange = alignedTailRange(bytes)
+    const releasePrefix = await holdPrefixBody(page, fixture.source)
     const ranges: string[] = []
     let fullReads = 0
     let offline = false
@@ -139,6 +147,39 @@ test('a cold PDF renders and accepts annotations while the whole offline copy is
         await page.reload()
         await expect(image).toBeVisible()
         await expect(page.locator('.tl-shape[data-shape-type="text"]')).toHaveText('Editable annotation')
+    } finally {
+        releaseFull.resolve()
+        await releasePrefix().catch(() => {})
+    }
+})
+
+test('a failed early PDF tail read retries the same range before the offline copy', async ({ page, request, baseURL }) => {
+    const bytes = onePagePdf(640, 320, 0, 1_350_000)
+    const fixture = await seedSource(page, request, baseURL!, bytes)
+    const tailRange = alignedTailRange(bytes)
+    const releasePrefix = await holdPrefixBody(page, fixture.source)
+    const releaseFull = Promise.withResolvers<void>()
+    const reads: string[] = []
+    let tailReads = 0
+    let refusedEarlyTail = false
+    await page.route(baseURL! + fixture.source, async route => {
+        const range = route.request().headers()['range']
+        reads.push(range ?? 'full')
+        if (range === tailRange && ++tailReads === 1) {
+            await route.fulfill({ status: 503 })
+            refusedEarlyTail = true
+            return
+        }
+        if (!range) await releaseFull.promise
+        return route.continue()
+    })
+
+    try {
+        await page.goto(fixture.path)
+        await expect.poll(() => refusedEarlyTail).toBe(true)
+        await releasePrefix()
+        await expect(page.getByTestId('pdf-underlay')).toBeVisible({ timeout: 5000 })
+        await expect.poll(() => reads).toEqual(['bytes=0-65535', tailRange, tailRange, 'full'])
     } finally {
         releaseFull.resolve()
         await releasePrefix().catch(() => {})

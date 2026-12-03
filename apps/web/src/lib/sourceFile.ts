@@ -308,8 +308,8 @@ export async function openSource(
             const tailStart = Math.floor((total - 1) / COLD_PREFIX_BYTES) * COLD_PREFIX_BYTES
             const readAhead = new AbortController()
             const tailSignal = AbortSignal.any([readAhead.signal, AbortSignal.timeout(20_000), ...(signal ? [signal] : [])])
-            const tail = readPinnedRange(tailStart, total, tailSignal)
-            void tail.catch(() => {}) // PDF.js may never need the speculative range.
+            const tail = readPinnedRange(tailStart, total, tailSignal).catch(() => null)
+            let tailRetry: Promise<Uint8Array> | undefined
             const prefix = await probe.arrayBuffer().catch(() => null)
             if (!activeOpen() || !prefix || prefix.byteLength !== COLD_PREFIX_BYTES) {
                 readAhead.abort()
@@ -318,7 +318,11 @@ export async function openSource(
             const readRange = async (begin: number, end: number, signal: AbortSignal) => {
                 if (begin !== tailStart || end !== total) return readPinnedRange(begin, end, signal)
                 signal.throwIfAborted()
-                const data = await tail
+                const prefetched = await tail
+                signal.throwIfAborted()
+                readAhead.signal.throwIfAborted()
+                // If the early read failed, let the active consumer try its pinned range once.
+                const data = prefetched ?? await (tailRetry ??= readPinnedRange(begin, end, signal))
                 signal.throwIfAborted()
                 if (!owner.isCurrent()) throw new Error('The account or relay changed')
                 // PDF.js can transfer the result to its worker.
