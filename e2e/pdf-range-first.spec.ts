@@ -5,9 +5,10 @@ import { onePagePdf } from './pdf-fixture'
 
 test.use({ serviceWorkers: 'block' })
 
-async function seedSource(page: Page, request: APIRequestContext, relay: string, bytes: Buffer) {
+async function seedSource(page: Page, request: APIRequestContext, relay: string, bytes: Buffer, pageCount = 1) {
     const doc = crypto.randomUUID()
-    const sheet = crypto.randomUUID()
+    const pages = Array.from({ length: pageCount }, (_, fileIndex) => ({ id: crypto.randomUUID(), fileIndex }))
+    const sheet = pages[0]!.id
     const user = 'range-first-' + doc
     const headers = { authorization: 'Bearer dev:' + user }
     const source = `/api/documents/${doc}/file`
@@ -19,7 +20,7 @@ async function seedSource(page: Page, request: APIRequestContext, relay: string,
     }
     expect((await request.put('/api/documents', { headers, data: { documents: [{
         id: doc, name: 'Range fixture', type: 'pdf', parent: '', lastModified: 1,
-        pages: [{ id: sheet, fileIndex: 0 }],
+        pages,
     }] } })).ok()).toBe(true)
     await upload(bytes)
     await page.addInitScript(({ relay, user }) => {
@@ -42,8 +43,151 @@ async function seedSource(page: Page, request: APIRequestContext, relay: string,
         const overlay = await response.json() as { shapes: { kind: string; props: unknown }[] }
         return overlay.shapes.some(shape => shape.kind === 'text' && JSON.stringify(shape.props).includes(text))
     }
-    return { source, path: `/app/${doc}/${sheet}`, upload, liveInkCount, savedLabel }
+    return {
+        source,
+        path: `/app/${doc}/${sheet}`,
+        nextPath: pages[1] ? `/app/${doc}/${pages[1].id}` : null,
+        upload,
+        liveInkCount,
+        savedLabel,
+    }
 }
+
+function twoPageRangePdf() {
+    const stream = (content: string) => `<< /Length ${content.length} >>\nstream\n${content}\nendstream`
+    // Put the second page's stream outside the prefix and tail ranges.
+    const gap = ' '.repeat(12 * 1024 * 1024)
+    const objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 640 320] /Contents 4 0 R >>',
+        stream('1 0 0 rg 0 0 640 320 re f'),
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 640] /Contents 7 0 R >>',
+        stream(gap),
+        stream('0 0 1 rg 0 0 320 640 re f'),
+        stream(gap),
+    ]
+    let pdf = '%PDF-1.4\n'
+    const offsets = objects.map((object, index) => {
+        const offset = pdf.length
+        pdf += `${index + 1} 0 obj\n${object}\nendobj\n`
+        return offset
+    })
+    const xref = pdf.length
+    pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+    pdf += offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
+    return Buffer.from(pdf + `trailer\n<< /Root 1 0 R /Size ${objects.length + 1} >>\nstartxref\n${xref}\n%%EOF\n`)
+}
+
+function pdfDimensions(page: Page) {
+    return page.getByTestId('pdf-underlay').evaluate(node => {
+        const image = node as HTMLImageElement
+        return [image.naturalWidth, image.naturalHeight]
+    }, undefined, { timeout: 1000 }).catch(() => null)
+}
+
+test('large PDF page turns stay on demand ranges and reuse the decoder', async ({ page, request, baseURL }) => {
+    const bytes = twoPageRangePdf()
+    const fixture = await seedSource(page, request, baseURL!, bytes, 2)
+    const reads: string[] = []
+    let fullReads = 0
+    await page.route(baseURL! + fixture.source, route => {
+        const range = route.request().headers()['range']
+        if (!range) {
+            fullReads++
+            return route.abort()
+        }
+        reads.push(range)
+        return route.continue()
+    })
+    await page.addInitScript(() => {
+        const count = { workers: 0 }
+        Object.assign(window, { fixturePdf: count })
+        const Worker = window.Worker
+        window.Worker = class extends Worker {
+            constructor(url: string | URL, options?: WorkerOptions) {
+                super(url, options)
+                if (String(url).includes('pdf.worker')) count.workers++
+            }
+        }
+    })
+
+    await page.goto(fixture.path)
+    await expect.poll(() => pdfDimensions(page), { timeout: 6000 }).toEqual([1280, 640])
+    const firstPage = reads.length
+    const middleRange = 'bytes=12582912-12648447'
+    expect(reads).not.toContain(middleRange)
+    await page.getByTestId('page-strip').getByText('›').click()
+    await page.waitForURL(fixture.nextPath!)
+    await expect.poll(() => pdfDimensions(page), { timeout: 6000 }).toEqual([640, 1280])
+    expect(reads.slice(firstPage)).toContain(middleRange)
+    const requestedBytes = reads.reduce((bytes, range) => {
+        const [start, end] = range.slice('bytes='.length).split('-').map(Number)
+        return bytes + end! - start! + 1
+    }, 0)
+    expect(requestedBytes).toBeLessThan(1024 * 1024)
+    expect(fullReads).toBe(0)
+    expect(await page.evaluate(() =>
+        (window as Window & { fixturePdf?: { workers: number } }).fixturePdf?.workers)).toBe(1)
+})
+
+test('a large PDF range from a replaced revision reprobes without requesting the whole file', async ({ page, request, baseURL }) => {
+    const fixture = await seedSource(page, request, baseURL!, twoPageRangePdf())
+    let replaced = false
+    let prefixes = 0
+    let fullReads = 0
+    await page.route(baseURL! + fixture.source, async route => {
+        const range = route.request().headers()['range']
+        if (!range) {
+            fullReads++
+            return route.abort()
+        }
+        if (range === 'bytes=0-65535') {
+            prefixes++
+        } else if (!replaced) {
+            replaced = true
+            await fixture.upload(onePagePdf(100, 250, 0, 21 * 1024 * 1024))
+        }
+        return route.continue()
+    })
+    await page.goto(fixture.path)
+    await expect.poll(() => pdfDimensions(page), { timeout: 6000 }).toEqual([200, 500])
+    expect(replaced).toBe(true)
+    expect(prefixes).toBe(2)
+    expect(fullReads).toBe(0)
+})
+
+test('a large PDF still opens when the relay ignores range requests', async ({ page, request, baseURL }) => {
+    const bytes = onePagePdf(640, 320, 0, 21 * 1024 * 1024)
+    const fixture = await seedSource(page, request, baseURL!, bytes)
+    const ranges: string[] = []
+    await page.route(baseURL! + fixture.source, route => {
+        const headers = { ...route.request().headers() }
+        if (headers.range) ranges.push(headers.range)
+        delete headers.range
+        return route.continue({ headers })
+    })
+    await page.goto(fixture.path)
+    await expect.poll(() => pdfDimensions(page)).toEqual([1280, 640])
+    expect(ranges).toEqual(['bytes=0-65535'])
+})
+
+test('a large replacement uses ranges even when the previous PDF is cached', async ({ page, request, baseURL }) => {
+    const fixture = await seedSource(page, request, baseURL!, onePagePdf(100, 250))
+    let fullReads = 0
+    await page.route(baseURL! + fixture.source, route => {
+        if (route.request().headers()['range']) return route.continue()
+        fullReads++
+        return route.abort()
+    })
+    await page.goto(fixture.path)
+    await expect.poll(() => pdfDimensions(page)).toEqual([200, 500])
+
+    await fixture.upload(twoPageRangePdf())
+    await page.reload()
+    await expect.poll(() => pdfDimensions(page), { timeout: 6000 }).toEqual([1280, 640])
+    expect(fullReads).toBe(0)
+})
 
 async function holdPrefixBody(page: Page, source: string) {
     await page.addInitScript(({ source }) => {
