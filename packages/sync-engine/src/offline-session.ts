@@ -129,6 +129,10 @@ const SNAPSHOT_DRAFT_OPS = new Set<LocalOp['type']>([
     'remove-shape', 'release-shape', 'remove-ink', 'transform-ink',
 ])
 
+function needsRecoverableSnapshot(op: LocalOp): boolean {
+    return op.type === 'edit-root-text' || op.type === 'create-layer'
+}
+
 function hasNativeTextAnchors(op: LocalOp): boolean {
     return op.type === 'edit-root-text' && !!(op.inserts?.some(insert => insert.afterKey !== null) ||
         op.deleteKeys?.length || op.styles?.length)
@@ -2120,7 +2124,7 @@ export class OfflineSession {
             : undefined
         const ops = [...this.pendingOps]
         const recoverable = this.ordinarySnapshotOffered && !!this.opts.ordinarySnapshotScope &&
-            ops.some(op => op.type === 'edit-root-text')
+            ops.some(needsRecoverableSnapshot)
         const proof = recoverable ? this.currentOrdinarySnapshotBasis() : undefined
         if (recoverable && (!proof || !this.storage.setPairStrict || !this.storage.commitSave ||
             !this.transport.publishBrowserSave)) throw this.heldForRelayAuthority()
@@ -2365,8 +2369,7 @@ export class OfflineSession {
         const ordinaryScope = this.opts.ordinarySnapshotScope?.()
         const previousOrdinary = this.currentOrdinarySnapshotBasis(ordinaryScope)
         const wantsOrdinaryBasis = !!ordinaryScope && !receiptFold && !this.opts.guardedSaves &&
-            !this.publication && !this.ordinarySnapshot &&
-            this.pendingOps.some(op => op.type === 'edit-root-text')
+            !this.publication && !this.ordinarySnapshot && this.pendingOps.some(needsRecoverableSnapshot)
         const previousEvidence = this.inkEraseEvidence
         const forcePhotoCheckpoint = forceTail === 'photo'
         let snapshotAuthority: string | undefined
@@ -2429,7 +2432,7 @@ export class OfflineSession {
                 previousOrdinary.authority !== snapshotAuthority || previousOrdinary.snapshotSeq !== checkpoint.seq ||
                 previousOrdinary.snapshotOpSeq !== checkpoint.opSeq)) {
             // A cached body can draw an immediate view but cannot prove a
-            // write. Fetch its checkpoint only when there is text to send.
+            // write. Fetch its checkpoint when a pending save needs that proof.
             sinceSnapshot = undefined
             snap = await readSnapshot()
             if (!active()) return false
