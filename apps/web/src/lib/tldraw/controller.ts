@@ -40,6 +40,7 @@ import {
     type SyncStatus,
     type LocalOp,
     type OpVersion,
+    type OfflineSessionOptions,
     type OverlayShape,
     type Transport,
     type ViewPatch,
@@ -158,6 +159,7 @@ export type NotebookReplica = {
 
 export interface ControllerOptions {
     transport: Transport
+    takePreparedSnapshot?: OfflineSessionOptions['takePreparedSnapshot']
     replica?: NotebookReplica & { revoke: () => void }
     docId: string
     pageId: string
@@ -593,6 +595,7 @@ export class StudioController {
             this.opts.pageId,
             {
                 clientId: this.opts.clientId,
+                takePreparedSnapshot: this.opts.takePreparedSnapshot,
                 authorUuid: author,
                 // history timeline label; CRDT identity stays authorUuid
                 historyAuthor: 'web',

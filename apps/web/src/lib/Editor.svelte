@@ -4,6 +4,7 @@
     import { navigating } from '$app/state'
     import type { NotebookReplica, StudioController } from './tldraw/controller'
     import { replicaLockKey, useReplica } from './replicaSweep'
+    import { prepareEditorSnapshot, type EditorSnapshot } from './editor-startup'
     import type { HeldImage } from '@weft/sync-engine'
 
     let { docId, pageId, replica }: { docId: string; pageId: string; replica?: NotebookReplica } = $props()
@@ -23,6 +24,7 @@
     let root: import('react-dom/client').Root | null = null
     let createElement: typeof import('react').createElement | null = null
     let TldrawApp: typeof import('./tldraw/TldrawApp').TldrawApp | null = null
+    let startup: EditorSnapshot | undefined
     let controller: StudioController | null = null
     let held = $state<HeldImage[]>([])
     let legacyHeld = $state(false)
@@ -154,6 +156,7 @@
 
     onMount(() => {
         let cancelled = false
+        startup = prepareEditorSnapshot(docId, pageId, replica?.account)
         // Lazy-load React + tldraw so landing stays light. Root is created once
         // and reused; page/doc switches re-render TldrawApp instead of remounting.
         void (async () => {
@@ -173,12 +176,13 @@
             createElement = react.createElement
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
-            root.render(createElement(TldrawApp, { docId, pageId, replica, onController }))
+            root.render(createElement(TldrawApp, { docId, pageId, replica, startup, onController }))
             loadingEditor = false
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
         return () => {
             cancelled = true
+            startup?.cancel()
             unwatchImages?.()
             root?.unmount()
             root = null
@@ -191,8 +195,12 @@
         const d = docId
         const p = pageId
         const current = replica
+        if (startup && (startup.docId !== d || startup.pageId !== p || startup.account !== current?.account)) {
+            startup.cancel()
+            startup = undefined
+        }
         if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController }))
+            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, startup, onController }))
         }
     })
 </script>

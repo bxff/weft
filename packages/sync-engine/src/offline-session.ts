@@ -219,6 +219,14 @@ export type SyncStatus =
     | { state: 'held'; ops: number; detail?: string }
     | { state: 'error'; detail: string }
 
+export interface PreparedPageSnapshot {
+    snapshot: Awaited<ReturnType<NonNullable<Transport['getSnapshot']>>>
+    authority: string
+    scope: string
+    guardedSave?: boolean
+    checkpoint: ObservedCheckpoint
+}
+
 export interface OfflineSessionOptions extends ApplyOptions {
     clientId: string
     onPatch: (patch: ViewPatch) => void
@@ -227,6 +235,9 @@ export interface OfflineSessionOptions extends ApplyOptions {
     onPatchBatch?: (patches: readonly ViewPatch[]) => void
     onStatus?: (status: SyncStatus) => void
     onPageAvailable?: () => void
+    /** A one-time early read for a clean cold open. Its operation tail still
+     * needs verification because the read may predate the page subscription. */
+    takePreparedSnapshot?: () => Promise<PreparedPageSnapshot | null>
     /**
      * Multi-tab discipline: every tab edits with its own author uuid (two
      * sessions sharing an author would mint colliding (author, clock) CRDT
@@ -328,6 +339,7 @@ export class OfflineSession {
     private inkEraseEvidence: InkEraseEvidence | undefined
     private observedSnapshotSeq: number | undefined
     private bootstrapped = false
+    private takePreparedSnapshot: OfflineSessionOptions['takePreparedSnapshot']
     private inflight: Promise<void> | null = null
     private localEdit: Promise<unknown> | null = null
     private unsubscribe: (() => void) | null = null
@@ -348,6 +360,7 @@ export class OfflineSession {
         private readonly opts: OfflineSessionOptions,
     ) {
         this.scopedTextOwner = opts.guardedSaves ? null : opts.snapshotRecoveryScope?.() ?? null
+        this.takePreparedSnapshot = opts.takePreparedSnapshot
     }
 
     private key(suffix: string): string {
@@ -2425,7 +2438,16 @@ export class OfflineSession {
             this.bootstrapped && !this.pendingOps.length && this.lastSnapshotSeq > 0
         if (verifyWarmExactCheckpoint) sinceSnapshot = undefined
         const readSnapshot = (since?: number) => this.transport.getSnapshot!(this.docId, this.pageId, since, observeSnapshot)
-        let snap = await readSnapshot(sinceSnapshot)
+        const takePreparedSnapshot = this.takePreparedSnapshot
+        this.takePreparedSnapshot = undefined
+        const prepared = sinceSnapshot === undefined && !this.bootstrapped && !this.pendingOps.length &&
+            !forceTail && !receiptFold ? await takePreparedSnapshot?.() : null
+        if (!active()) return false
+        const early = !this.bootstrapped && !this.pendingOps.length && prepared && scopeAtStart && prepared.scope === scopeAtStart &&
+            prepared.scope === this.opts.eraseEvidenceScope?.() && isImagePublicationAuthority(prepared.authority)
+            ? prepared : null
+        if (early) observeSnapshot(early.authority, early.scope, early.guardedSave, early.checkpoint)
+        let snap = early ? early.snapshot : await readSnapshot(sinceSnapshot)
         if (!active()) return false
         if (wantsOrdinaryBasis && checkpoint?.recoverableSnapshot && checkpoint.kind === 'unchanged' &&
             sinceSnapshot !== undefined && (!previousOrdinary ||
@@ -2477,16 +2499,22 @@ export class OfflineSession {
             (!previousOrdinary || previousOrdinary.snapshotSeq !== 0 || previousOrdinary.authority !== snapshotAuthority)
         let replayedFromStart = !this.bootstrapped || reset || reverifyEmpty || !!reverifyOrdinaryEmpty
         // A live socket covers edits accepted after this checkpoint was read.
-        const skipTail = !forceTail && !reset && !verifyWarmExactCheckpoint && sinceSnapshot === undefined && snap?.complete === true &&
+        const skipTail = !early && !forceTail && !reset && !verifyWarmExactCheckpoint && sinceSnapshot === undefined && snap?.complete === true &&
             connection !== undefined && connection === this.transport.pageEventsConnection &&
             this.pendingOps.length === 0
         let records: OpRecord[]
         try {
             records = skipTail ? [] : await this.transport.opsSince!(this.docId, this.pageId,
                 snap?.opSeq ?? (replayedFromStart ? 0 : this.opCursor), snap?.seq ?? (replayedFromStart ? 0 : this.lastSnapshotSeq),
-                observeTail, expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined))
+                observeTail, early?.authority ?? expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined))
         } catch (e) {
             if (!active()) return false
+            if (early) {
+                if (this.opts.eraseEvidenceScope?.() !== early.scope) throw this.heldForRelayAuthority()
+                // A restore or compaction may invalidate the speculative pair.
+                // The one-time read has been consumed. Retry from the relay.
+                return this.pullOps(gen, forceTail, receiptFold, persistCheckpoint)
+            }
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
             resetInkHistory = true
@@ -2504,6 +2532,8 @@ export class OfflineSession {
         }
         while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
+        if (early && (tailScope !== early.scope || tailAuthority !== early.authority ||
+            this.opts.eraseEvidenceScope?.() !== early.scope)) throw this.heldForRelayAuthority()
         if (forcePhotoCheckpoint && !this.imagePublication && !this.photoReady(gen)) return false
         if (receiptFold?.scope && (snapshotScope !== receiptFold.scope || tailScope !== receiptFold.scope ||
             snapshotAuthority !== tailAuthority ||

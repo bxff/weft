@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { expect, test } from '@playwright/test'
 
@@ -78,6 +79,38 @@ test('opening a notebook through the static SPA fallback does not throw', async 
     await page.goto(path)
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     expect(errors).toEqual([])
+})
+
+test('a cold notebook requests its snapshot while the editor module is downloading', async ({ page, baseURL }) => {
+    const manifest = JSON.parse(await readFile('apps/web/.svelte-kit/output/client/.vite/manifest.json', 'utf8')) as
+        Record<string, { file: string }>
+    const editor = '/' + manifest['src/lib/tldraw/TldrawApp.tsx']!.file
+    const release = Promise.withResolvers<void>()
+    const downloading = Promise.withResolvers<void>()
+    await page.addInitScript(origin => {
+        localStorage.setItem('weft-server-url', origin)
+        localStorage.setItem('weft-dev-user', 'e2e')
+        localStorage.setItem('weft-clerk-pk', '')
+    }, baseURL!)
+    await page.route(url => url.pathname === editor, async route => {
+        downloading.resolve()
+        await release.promise
+        await route.continue()
+    })
+    const doc = '22222222-2222-4222-a222-222222222222'
+    const sheet = 'bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
+    const requested = page.waitForRequest(request =>
+        request.method() === 'GET' && new URL(request.url()).pathname === `/api/documents/${doc}/pages/${sheet}/snapshot`,
+    { timeout: 10_000 })
+    try {
+        await page.goto(`/app/${doc}/${sheet}`, { waitUntil: 'domcontentloaded' })
+        await downloading.promise
+        await requested
+        await expect(page.locator('.tl-canvas')).toHaveCount(0)
+    } finally {
+        release.resolve()
+    }
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
 })
 
 test('library navigation keeps the workspace light while the notebook opens', async ({ page, baseURL, request }) => {

@@ -637,6 +637,124 @@ describe('OfflineSession op-mode', () => {
         }
     })
 
+    test('a prepared snapshot still replays operations accepted before the editor subscribed', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const scope = 'account-on-relay'
+        const authority = '9121108d-a3ad-4e1a-aa35-c50dde41cce7'
+        const native = RmDocument.empty(AUTHOR_A)
+        await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(native.serialize(), { shapes: [] }))
+        const snapshot = (await daemon.getSnapshot(DOC, PAGE))!
+        const { deltas } = applyOps(native, { shapes: [] }, [shapeOp('shape:before-subscription')], { authorUuid: AUTHOR_B })
+        await daemon.appendOps(DOC, PAGE, deltas.map(encodeOp), AUTHOR_B)
+        const transport: Transport = Object.assign(daemon, {
+            pageEventsConnection: {},
+            opsSince: async (...args: Parameters<NonNullable<Transport['opsSince']>>) => {
+                const [doc, page, cursor, seq, observe, expected] = args
+                expect(seq).toBe(snapshot.seq)
+                expect(expected).toBe(authority)
+                observe?.(authority, scope)
+                return FakeDaemon.prototype.opsSince.call(daemon, doc, page, cursor)
+            },
+        })
+        const read = spyOn(daemon, 'getSnapshot')
+        const synced = Promise.withResolvers<void>()
+        const session = await OfflineSession.open(new MemoryStorage(), transport, DOC, PAGE, {
+            clientId: 'client-A', authorUuid: AUTHOR_A, retryIntervalMs: 100_000,
+            onPatch() {},
+            onStatus: status => { if (status.state === 'synced') synced.resolve() },
+            eraseEvidenceScope: () => scope,
+            takePreparedSnapshot: async () => ({
+                snapshot: { ...snapshot, complete: true }, scope, authority,
+                checkpoint: { kind: 'snapshot', seq: snapshot.seq, opSeq: snapshot.opSeq },
+            }),
+        })
+        try {
+            await synced.promise
+            expect(liveLines(session.document)).toBe(1)
+            expect(read).not.toHaveBeenCalled()
+        } finally {
+            session.dispose()
+            read.mockRestore()
+        }
+    })
+
+    test('an obsolete prepared checkpoint falls back once to an authoritative page read', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const scope = 'account-on-relay'
+        const authority = '9121108d-a3ad-4e1a-aa35-c50dde41cce7'
+        const native = RmDocument.empty(AUTHOR_A)
+        await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(native.serialize(), { shapes: [] }))
+        const snapshot = (await daemon.getSnapshot(DOC, PAGE))!
+        const overlay = { shapes: [] }
+        applyOps(native, overlay, [shapeOp('shape:current')], { authorUuid: AUTHOR_B })
+        const { seq } = await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(native.serialize(), overlay))
+        let earlyAttempts = 0
+        const transport: Transport = Object.assign(daemon, {
+            opsSince: async (...args: Parameters<NonNullable<Transport['opsSince']>>) => {
+                if (args[3] !== seq) throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: seq })
+                return []
+            },
+        })
+        const read = spyOn(daemon, 'getSnapshot')
+        const synced = Promise.withResolvers<void>()
+        const session = await OfflineSession.open(new MemoryStorage(), transport, DOC, PAGE, {
+            clientId: 'client-A', authorUuid: AUTHOR_A, retryIntervalMs: 100_000,
+            onPatch() {},
+            onStatus: status => { if (status.state === 'synced') synced.resolve() },
+            eraseEvidenceScope: () => scope,
+            takePreparedSnapshot: async () => {
+                earlyAttempts++
+                return { snapshot, scope, authority, checkpoint: { kind: 'snapshot', seq: snapshot.seq, opSeq: snapshot.opSeq } }
+            },
+        })
+        try {
+            await synced.promise
+            expect(earlyAttempts).toBe(1)
+            expect(read).toHaveBeenCalledTimes(1)
+            expect(liveLines(session.document)).toBe(1)
+        } finally {
+            session.dispose()
+            read.mockRestore()
+        }
+    })
+
+    test('a prepared tail interrupted by an account switch cannot retry with the other account', async () => {
+        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
+        daemon.subscribe = () => () => {}
+        const scope = 'account-on-relay'
+        const authority = '9121108d-a3ad-4e1a-aa35-c50dde41cce7'
+        let selected = scope
+        const native = RmDocument.empty(AUTHOR_A)
+        await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(native.serialize(), { shapes: [] }))
+        const snapshot = (await daemon.getSnapshot(DOC, PAGE))!
+        const transport: Transport = Object.assign(daemon, {
+            opsSince: async () => {
+                selected = 'other-account-on-relay'
+                throw new EngineFailure({ _tag: 'CheckpointChanged', snapshotSeq: snapshot.seq + 1 })
+            },
+        })
+        const read = spyOn(daemon, 'getSnapshot')
+        const offline = Promise.withResolvers<void>()
+        const session = await OfflineSession.open(new MemoryStorage(), transport, DOC, PAGE, {
+            clientId: 'client-A', authorUuid: AUTHOR_A, retryIntervalMs: 100_000,
+            onPatch() {},
+            onStatus: status => { if (status.state === 'offline') offline.resolve() },
+            eraseEvidenceScope: () => selected,
+            takePreparedSnapshot: async () => ({
+                snapshot, scope, authority, checkpoint: { kind: 'snapshot', seq: snapshot.seq, opSeq: snapshot.opSeq },
+            }),
+        })
+        try {
+            await offline.promise
+            expect(read).not.toHaveBeenCalled()
+        } finally {
+            session.dispose()
+            read.mockRestore()
+        }
+    })
+
     test('an incomplete (image) op publishes a snapshot the peer re-bootstraps from', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         const a = await openSession(daemon, new MemoryStorage(), 'client-A', AUTHOR_A)

@@ -459,14 +459,16 @@ export class HttpTransport implements Transport {
         page: string,
         ifSeqGt?: number,
         observeAuthority?: ObservePageAuthority,
+        options?: { signal?: AbortSignal; canSend?: (token: string | null | undefined) => boolean },
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
         let scope: string | null = null
         const r = await this.fetchOk(
             `/api/documents/${doc}/pages/${page}/snapshot`,
-            ifSeqGt !== undefined
-                ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
-                : {},
-            this.base, undefined, observeAuthority ? (actual) => { scope = actual } : undefined,
+            {
+                ...(options?.signal && { signal: options.signal }),
+                ...(ifSeqGt !== undefined && { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }),
+            },
+            this.base, options?.canSend, observeAuthority ? (actual) => { scope = actual } : undefined,
         )
         if (observeAuthority && (r.ok || r.status === 304)) {
             const seq = r.headers.get('x-snapshot-seq')

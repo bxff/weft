@@ -8,6 +8,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState } 
 import type React from 'react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
+import type { EditorSnapshot } from '../editor-startup'
 import { registerNotebookWorker } from '../notebook-offline'
 import {
     ArrowDownToolbarItem,
@@ -823,10 +824,11 @@ export interface TldrawAppProps {
     docId: string
     pageId: string
     replica?: NotebookReplica
+    startup?: EditorSnapshot
     onController?: (controller: StudioController | null) => void
 }
 
-export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, replica, startup, onController }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -906,6 +908,8 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
             const scope = replica?.account ?? guardedPageScope()
             const controller = new StudioController({
                 transport: sessionTransport,
+                takePreparedSnapshot: startup?.docId === docId && startup.pageId === pageId &&
+                    startup.account === replica?.account ? startup.take : undefined,
                 ...(replica && scopedTransport ? { replica: {
                     ...replica,
                     revoke: scopedTransport.revoke,
@@ -950,7 +954,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                 recoveryScope: scope?.relay === sessionTransport.baseUrl ? scope : null,
             }
         },
-        [docId, pageId, replica],
+        [docId, pageId, replica, startup],
     )
 
     const refreshSnapshotDrafts = (replica?.account.clerkAccount && !replica.guardedSaves) ||
