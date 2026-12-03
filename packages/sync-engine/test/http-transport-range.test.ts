@@ -59,7 +59,8 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
                     head: 9, snapshotSeq: 3, ops: [operation(9, 'replacement-tail')],
                 })
                 if (since === '5') return Response.json({
-                    head: 6, snapshotSeq: 2, ops: [operation(6, 'late-tail')],
+                    head: 6, ops: [operation(6, 'late-tail')],
+                    ...(scenario === 'stamped' && { snapshotSeq: 2 }),
                 })
                 return Response.json({ head: 5, ops: [operation(5, 'first-tail')],
                     ...(scenario === 'stamped' && { snapshotSeq: 2 }) })
@@ -90,7 +91,7 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
                 } else {
                     expect(session.currentOverlay.shapes.map(shape => shape.shapeId)).toEqual(['first-tail', 'late-tail'])
                     expect(reads).toEqual(scenario === 'legacy'
-                        ? ['snapshot 1', 'ops 4', 'confirm 2', 'confirm 2', 'ops 5']
+                        ? ['snapshot 1', 'ops 4', 'confirm 2', 'confirm 2', 'ops 5', 'confirm 2']
                         : ['snapshot 1', 'ops 4', 'confirm 2', 'ops 5'])
                 }
             } finally {
@@ -103,6 +104,41 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
         }
     },
 )
+
+test('a scoped early tail cannot verify the checkpoint under a different account', async () => {
+    let sameAccount = true
+    let reads = 0
+    const server = Bun.serve({
+        hostname: '127.0.0.1', port: 0,
+        fetch(request) {
+            reads++
+            if (new URL(request.url).pathname.endsWith('/ops')) {
+                sameAccount = false
+                return Response.json({ head: 0, ops: [] })
+            }
+            return new Response(null, { status: 304 })
+        },
+    })
+    const keepSocketOffline = Promise.withResolvers<string>()
+    let calls = 0
+    const transport = new HttpTransport({
+        baseUrl: server.url.origin,
+        getAuthToken: () => calls++ === 0 ? keepSocketOffline.promise : sameAccount ? 'original' : 'other',
+        scopeForBearer: token => token,
+    })
+    try {
+        await expect(transport.opsSince('doc', 'page', 0, 1, undefined, undefined, 'original'))
+            .rejects.toMatchObject({ error: { _tag: 'Unauthorized' } })
+        expect(reads).toBe(2)
+        await expect(transport.opsSince('doc', 'page', 0, 1, undefined, undefined, 'original'))
+            .rejects.toMatchObject({ error: { _tag: 'Unauthorized' } })
+        expect(reads).toBe(2)
+    } finally {
+        transport.close()
+        keepSocketOffline.resolve('original')
+        server.stop(true)
+    }
+})
 
 test.each(['stable', 'rewind', 'truncation', 'older relay'] as const)(
     'collecting a fixed operation range: %s',

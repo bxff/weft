@@ -2435,10 +2435,11 @@ export class OfflineSession {
         const readSnapshot = (since?: number, overlapTail = false) => this.transport.getSnapshot!(
             this.docId, this.pageId, since, (stamp, scope, guardedSave, basis) => {
                 observeSnapshot(stamp, scope, guardedSave, basis)
-                if (!overlapTail || !active() || coldTail || basis?.kind !== 'snapshot') return
+                if (!overlapTail || !active() || coldTail || basis?.kind !== 'snapshot' ||
+                    (this.opts.eraseEvidenceScope && scope !== scopeAtStart)) return
                 let evidence: Parameters<ObserveOperationAuthority> | undefined
                 const tail = this.transport.opsSince!(this.docId, this.pageId, basis.opSeq, basis.seq,
-                    (...proof) => { evidence = proof })
+                    (...proof) => { evidence = proof }, undefined, scopeAtStart ?? undefined)
                 // The download can fail before the snapshot body is ready.
                 void tail.catch(() => {})
                 coldTail = { seq: basis.seq, opSeq: basis.opSeq, take: async () => {
@@ -2447,7 +2448,10 @@ export class OfflineSession {
                     return records
                 } }
             })
-        const overlapColdTail = !this.bootstrapped && !connection && !forceTail && !receiptFold &&
+        // Account binding and exact-save admission need their original
+        // checkpoint read, followed by its fully scoped operation proof.
+        const overlapColdTail = !this.bootstrapped && !connection && !forceTail && !receiptFold && !exactScope &&
+            (!this.opts.eraseEvidenceScope || !!scopeAtStart) &&
             !this.opts.guardedSaves && !this.publication && !this.ordinarySnapshot &&
             !this.imagePublication && !this.pendingOps.length
         let snap = await readSnapshot(sinceSnapshot, overlapColdTail)
@@ -2512,6 +2516,7 @@ export class OfflineSession {
             if (skipTail) records = []
             else if (snap && coldTail?.seq === snap.seq && coldTail.opSeq === snap.opSeq && tailAuthorityExpected === undefined) {
                 records = await coldTail.take()
+                if (scopeAtStart && this.opts.eraseEvidenceScope?.() !== scopeAtStart) throw this.heldForRelayAuthority()
                 earlyTail = true
             } else {
                 records = await this.transport.opsSince!(this.docId, this.pageId,

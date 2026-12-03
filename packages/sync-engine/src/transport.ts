@@ -135,6 +135,7 @@ export interface Transport {
         snapshotSeq?: number,
         observeAuthority?: ObserveOperationAuthority,
         expectedAuthority?: string,
+        expectedReadScope?: string,
     ): Promise<OpRecord[]>
     /** Latest whole-page snapshot, or null. `opSeq` is the op-log head folded
      *  into it: reconstruct = these bytes + opsSince(opSeq). `ifSeqGt` makes
