@@ -108,7 +108,8 @@ for (const width of [1440, 390]) {
         const sheet = (await paper.boundingBox())!
         expect(sheet.x).toBeGreaterThan(0)
         expect(sheet.x + sheet.width).toBeLessThan(width)
-        expect(sheet.y).toBeGreaterThan(100)
+        const navigation = (await page.getByRole('navigation', { name: 'Notebook navigation' }).boundingBox())!
+        expect(sheet.y).toBeGreaterThan(navigation.y + navigation.height)
     })
 }
 

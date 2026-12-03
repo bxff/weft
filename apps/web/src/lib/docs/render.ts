@@ -27,39 +27,39 @@ export const docNav = docSlugs.map((slug) => {
     }
 })
 
-// TextMate scopes -> ANSI palette, matches the landing's tok-* colors.
-const weftTerminal = {
-    name: 'weft-terminal',
-    type: 'dark' as const,
-    colors: { 'editor.background': '#111111', 'editor.foreground': '#bbbbbb' },
+// Syntax colors share the contrast and hues of the site’s code examples.
+const weftPaper = {
+    name: 'weft-paper',
+    type: 'light' as const,
+    colors: { 'editor.background': '#eeefea', 'editor.foreground': '#3d423b' },
     settings: [
-        { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: '#777777' } },
+        { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: '#646961' } },
         {
             scope: ['keyword', 'storage', 'storage.type', 'storage.modifier', 'keyword.control', 'keyword.operator.new', 'keyword.operator.expression'],
-            settings: { foreground: '#bf5af2' },
+            settings: { foreground: '#803d83' },
         },
         {
             scope: ['string', 'string.quoted', 'string.template', 'constant.numeric', 'constant.language', 'constant.language.boolean', 'support.constant'],
-            settings: { foreground: '#ff443a' },
+            settings: { foreground: '#a33b35' },
         },
         {
             scope: ['entity.name.type', 'entity.name.class', 'entity.name.namespace', 'support.type', 'support.class', 'entity.other.inherited-class'],
-            settings: { foreground: '#0a84ff' },
+            settings: { foreground: '#235bb4' },
         },
         {
             scope: ['variable.other.property', 'meta.object-literal.key', 'support.type.property-name', 'entity.name.tag'],
-            settings: { foreground: '#64d3ff' },
+            settings: { foreground: '#146a78' },
         },
-        { scope: ['keyword.operator', 'punctuation', 'variable', 'variable.other', 'meta.brace'], settings: { foreground: '#bbbbbb' } },
-        { scope: ['markup.inserted'], settings: { foreground: '#30d158' } },
-        { scope: ['markup.deleted'], settings: { foreground: '#ff443a' } },
+        { scope: ['keyword.operator', 'punctuation', 'variable', 'variable.other', 'meta.brace'], settings: { foreground: '#3d423b' } },
+        { scope: ['markup.inserted'], settings: { foreground: '#2d7047' } },
+        { scope: ['markup.deleted'], settings: { foreground: '#a33b35' } },
     ],
 }
 
 let hlPromise: Promise<Highlighter> | null = null
 function highlighter() {
     hlPromise ??= createHighlighter({
-        themes: [weftTerminal],
+        themes: [weftPaper],
         langs: ['typescript', 'javascript', 'json', 'bash', 'http'],
     })
     return hlPromise
@@ -113,9 +113,9 @@ export async function renderMarkdownDoc(slug: string, src: string): Promise<Rend
             code({ text, lang }: { text: string; lang?: string }) {
                 const language = LANG_ALIAS[(lang ?? '').toLowerCase()] ?? (lang ?? 'text').toLowerCase()
                 try {
-                    return hl.codeToHtml(text, { lang: language, theme: 'weft-terminal' })
+                    return hl.codeToHtml(text, { lang: language, theme: 'weft-paper' })
                 } catch {
-                    return hl.codeToHtml(text, { lang: 'text', theme: 'weft-terminal' })
+                    return hl.codeToHtml(text, { lang: 'text', theme: 'weft-paper' })
                 }
             },
             heading(token) {

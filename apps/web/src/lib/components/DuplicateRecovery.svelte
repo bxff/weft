@@ -142,15 +142,15 @@
 </dialog>
 
 <style>
-    .recovery-body { display: grid; gap: 12px; padding: 0 20px 20px; color: #c6cbd4; overflow-wrap: anywhere; }
+    .recovery-body { display: grid; gap: 12px; padding: 0 18px 18px; color: var(--paper-secondary); overflow-wrap: anywhere; }
     .recovery-source {
         display: flex; align-items: center; gap: 12px; padding: 10px 12px;
-        border: 1px solid #343945; border-radius: 7px; cursor: pointer;
+        border: 1px solid var(--paper-line); border-radius: 4px; cursor: pointer;
     }
-    .recovery-source:has(:checked) { border-color: #9cbaff; }
-    .recovery-source input { accent-color: #9cbaff; }
-    .recovery-source small { display: block; color: #aeb5c2; font: 11px/1.5 var(--font-mono); }
-    .recovery-status { color: #aeb5c2; font-size: 13px; }
-    [role='alert'] { color: #ffb8ac; }
+    .recovery-source:has(:checked) { border-color: var(--paper-accent); background: var(--paper-accent-surface); }
+    .recovery-source input { accent-color: var(--paper-accent); }
+    .recovery-source small { display: block; color: var(--paper-muted); font: 11px/1.5 var(--font-mono); }
+    .recovery-status { color: var(--paper-muted); font-size: 13px; }
+    [role='alert'] { color: var(--paper-danger); }
     summary { cursor: pointer; }
 </style>

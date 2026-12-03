@@ -2,6 +2,8 @@
 <html lang="en">
     <head>
         <meta charset="utf-8" />
+        <meta name="color-scheme" content="light" />
+        <meta name="theme-color" content="#f7f7f3" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>weft</title>
         <link
@@ -13,13 +15,13 @@
         />
         <style>
             :root[data-weft-notebook-first-paint] {
-                --wf-entry-background: var(--wf-desk, #eceff3);
-                --wf-entry-ink: var(--wf-ink, #222936);
+                --wf-entry-background: var(--wf-desk, #efede8);
+                --wf-entry-ink: var(--wf-ink, #242522);
             }
         </style>
         %sveltekit.head%
     </head>
-    <body style="background: var(--wf-entry-background, var(--gray-0, #000)); color: var(--wf-entry-ink, var(--gray-b, #bbb))">
+    <body style="background: var(--wf-entry-background, var(--paper-bg, #f7f7f3)); color: var(--wf-entry-ink, var(--gray-b, #3d423b))">
         <div style="display: contents">%sveltekit.body%</div>
     </body>
 </html>

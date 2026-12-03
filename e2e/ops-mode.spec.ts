@@ -9,6 +9,7 @@
  * page's log and sharing one would cross streams between tests.
  */
 
+import { openNotebookPanel } from "./notebook-menu";
 import { test, expect, type Page, type BrowserContext, type Locator } from "@playwright/test";
 import { useCloudMode, CLOUD_ORIGIN, E2E_USER } from "./cloud-mode";
 import {
@@ -485,7 +486,7 @@ test("HISTORY UI: timeline lists edits; panel restore reverts and un-reverts", a
     .poll(async () => page.locator(".tl-shape").count(), { timeout: 30_000 })
     .toBe(shapesOne);
 
-  await page.getByTestId("history-toggle").click();
+  await openNotebookPanel(page, "History");
   await expect(page.getByTestId("history-panel")).toBeVisible();
   await expect
     .poll(async () => page.getByTestId("history-row").count(), {
@@ -552,7 +553,7 @@ test("HISTORY UI: CHECKPOINT rows are restorable (migrated page = checkpoints-on
 
   // the checkpoint row must show with a restore button (whole row is the
   // control; checkpoints restore by snapshot seq)
-  await page.getByTestId("history-toggle").click();
+  await openNotebookPanel(page, "History");
   await expect(page.getByTestId("history-panel")).toBeVisible();
   await expect(page.getByTestId("history-panel")).toContainText("checkpoint", {
     timeout: 15_000,
@@ -628,7 +629,7 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
     .toBe(shapesAfterBoth);
   expect(await opsCount(page, TABLET_PAGE)).toBe(0);
 
-  await page.getByTestId("history-toggle").click();
+  await openNotebookPanel(page, "History");
   await expect(page.getByTestId("history-panel")).toBeVisible();
   const restoreButtons = page.locator('[data-restore^="snap-"]');
   // older pushes are restorable; the newest checkpoint (current state) is not
@@ -672,8 +673,8 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   await expect(historyPanel.getByTestId("history-row")).toHaveCount(0);
   expect(reverts).toBe(0);
   await page.unroute(revertPath);
-  await page.getByTestId("history-toggle").click();
-  await page.getByTestId("history-toggle").click();
+  await page.keyboard.press("Escape");
+  await openNotebookPanel(page, "History");
 
   // A fresh timeline can still restore the oldest push (one stroke).
   await restoreButtons.last().click();
@@ -883,7 +884,7 @@ for (const change of ["account", "relay"] as const) {
     await waitForSynced(page);
 
     const panel = page.getByTestId("history-panel");
-    await page.getByTestId("history-toggle").click();
+    await openNotebookPanel(page, "History");
     const button = panel.getByTestId("history-clear");
     await button.click();
     await expect(button).toHaveText("remove older history? this cannot be undone");
@@ -902,8 +903,8 @@ for (const change of ["account", "relay"] as const) {
     // Reselecting the original connection does not turn the failed click
     // into permission to clear. Reopen and give a fresh two-click confirmation.
     await page.unroute("**/clear-history");
-    await page.getByTestId("history-toggle").click();
-    await page.getByTestId("history-toggle").click();
+    await page.keyboard.press("Escape");
+    await openNotebookPanel(page, "History");
     await button.click();
     await expect(button).toHaveText("remove older history? this cannot be undone");
     await button.click();
@@ -1106,14 +1107,15 @@ test("DEVICE TEXT: toolbar is limited to rm features and bold persists to the de
   await waitForSynced(page);
 
   const { RmDocument, linearizeRootText } = await import("../packages/rm-format/src/index");
-  const rm = await page.request.get(`/api/documents/${NOTEBOOK}/pages/${TEXT_PAGE}/rm`);
-  expect(rm.status()).toBe(200);
-  const doc = RmDocument.parse(new Uint8Array(await rm.body()) as never);
-  const spans = linearizeRootText(doc.tree().rootText!)[0]!.spans.map((s) => ({
-    text: s.text,
-    bold: s.bold,
-  }));
-  expect(spans).toEqual([
+  // The editor may still be committing the draft before sync reports queued
+  // work. Wait for the exported bytes to contain the persisted text and marks.
+  await expect.poll(async () => {
+    const rm = await page.request.get(`/api/documents/${NOTEBOOK}/pages/${TEXT_PAGE}/rm`);
+    expect(rm.status()).toBe(200);
+    const doc = RmDocument.parse(new Uint8Array(await rm.body()) as never);
+    const root = doc.tree().rootText;
+    return root && linearizeRootText(root)[0]?.spans.map(({ text, bold }) => ({ text, bold }));
+  }, { timeout: 15_000 }).toEqual([
     { text: "make this ", bold: false },
     { text: "heavy", bold: true },
   ]);

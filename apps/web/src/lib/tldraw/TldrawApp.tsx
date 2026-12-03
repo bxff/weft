@@ -3,7 +3,7 @@
  * (border, reMarkable template underlay, PDF underlay, sync status).
  */
 
-import { DockPanel, DockToggle } from './DockToggle'
+import { DockPanel } from './DockPanel'
 import type { LabelDraftState } from './label-drafts'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
@@ -19,9 +19,11 @@ import {
     ArrowUpToolbarItem,
     AssetToolbarItem,
     CheckBoxToolbarItem,
+    ClipboardMenuGroup,
     CloudToolbarItem,
+    ConversionsMenuGroup,
+    DefaultActionsMenuContent,
     DefaultMainMenu,
-    DefaultMainMenuContent,
     DefaultStylePanel,
     DefaultStylePanelContent,
     DefaultToolbar,
@@ -31,30 +33,44 @@ import {
     DrawToolbarItem,
     EllipseToolbarItem,
     EraserToolbarItem,
+    ExportFileContentSubMenu,
+    ExtrasGroup,
     HandToolbarItem,
     HeartToolbarItem,
     HexagonToolbarItem,
     HighlightToolbarItem,
     LaserToolbarItem,
+    LockGroup,
+    MiscMenuGroup,
+    MobileStylePanel,
     LineToolbarItem,
     PORTRAIT_BREAKPOINT,
+    PreferencesGroup,
     OvalToolbarItem,
     RectangleToolbarItem,
     RhombusToolbarItem,
+    SelectAllMenuItem,
     SelectToolbarItem,
     renderHtmlFromRichText,
     StarToolbarItem,
     TextToolbarItem,
     Tldraw,
+    TldrawUiButton,
+    TldrawUiMenuActionItem,
     TldrawUiMenuGroup,
     TldrawUiMenuItem,
+    TldrawUiMenuSubmenu,
     TldrawUiMenuToolItem,
     TldrawUiToolbarButton,
     TrapezoidToolbarItem,
     TriangleToolbarItem,
+    UndoRedoGroup,
+    ViewSubmenu,
     XBoxToolbarItem,
+    useActions,
     useBreakpoint,
     useEditor,
+    useReadonly,
     useValue,
     type Editor,
     type TLUiOverrides,
@@ -85,6 +101,12 @@ function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
 // produce web-only content that looks saved but never syncs. Laser stays
 // (ephemeral); eraser stays (operates on syncable shapes).
 const uiOverrides: TLUiOverrides = {
+    translations: {
+        en: {
+            'focus-mode.toggle-focus-mode': 'Show tools',
+            'tool.text': 'Canvas text',
+        },
+    },
     tools(editor, tools) {
         // frames and notes are not ink, so nothing faithful projects to RM.
         delete tools.frame
@@ -128,6 +150,7 @@ import { StudioController, pdfSourcePageIndex, type DeviceTextConflict, type Not
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
+import { librarySheetFrame } from '../notebook-frame'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
 import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
@@ -141,7 +164,7 @@ import type { PdfPreview } from '../pdf-preview'
 import type { PageTemplateSource } from '../page-template'
 import { HistoryPanel } from './HistoryPanel'
 import { RelaySnapshotRecovery } from './RelaySnapshotRecovery'
-import { announceDockOpen, onOtherDockOpen } from './dock'
+import { announceDockOpen, onOtherDockOpen, watchDockOpen } from './dock'
 import { panelProse, panelRow, rowAction } from './panel-styles'
 import { TemplatePanel } from './TemplatePanel'
 import { renderTemplateSvg, RM_SCALE } from '@weft/rm-ink'
@@ -239,8 +262,9 @@ function sameRect(a: PageGeometry, b: PageGeometry): boolean {
 }
 
 function WeftStylePanel(props: TLUiStylePanelProps) {
+    if (!props.isMobile) return null
     return (
-        <DefaultStylePanel {...props}>
+        <DefaultStylePanel {...props} isMobile>
             <h2 className="wf-style-panel-heading">Style</h2>
             <DefaultStylePanelContent />
         </DefaultStylePanel>
@@ -251,7 +275,7 @@ function fitPage(editor: Editor, controller: StudioController) {
     const viewport = editor.getViewportScreenBounds()
     // Room for the drawing toolbar, plus its quick actions on compact desks.
     // The inset is shared by both edges of each axis.
-    const toolClearance = viewport.w <= 840 ? 216 : 144
+    const toolClearance = 144
     editor.zoomToBounds(controller.getPageGeometry(), {
         inset: Math.min(toolClearance, viewport.h / 2, viewport.w * 2 / 3),
         animation: { duration: editor.options.animationMediumMs },
@@ -284,38 +308,83 @@ function WeftZoomMenu({ controller }: { controller: StudioController }) {
 
 /** Keep reMarkable text beside the pen tools in the compact toolbar. */
 function WeftToolbar() {
+    const editor = useEditor()
+    const desktopStyle = useBreakpoint() >= PORTRAIT_BREAKPOINT.TABLET_SM
+    const toolCount = useValue('visible notebook tools', () => {
+        // The SDK adds a visible slot for the last tool chosen from overflow.
+        // Save space for Focus on the smallest screens.
+        const width = editor.getViewportScreenBounds().w
+        return Math.min(7, Math.max(3, Math.floor((width - 32) / 40) - (width < 370 ? 4 : 3)))
+    }, [editor])
+    const readOnly = useReadonly()
+    const focus = useActions()['toggle-focus-mode']
+    const hideTools = useRef<HTMLButtonElement>(null)
+    useLayoutEffect(() => {
+        const button = hideTools.current
+        const palette = button?.closest('.wf-tool-palette')
+        if (!button || !palette) return
+        const container = editor.getContainer()
+        const recordAnchor = () => {
+            const bounds = button.getBoundingClientRect()
+            if (bounds.width > 0) {
+                container.style.setProperty('--wf-focus-gutter', `${container.getBoundingClientRect().right - bounds.right}px`)
+            }
+        }
+        recordAnchor()
+        const observer = new ResizeObserver(recordAnchor)
+        observer.observe(container)
+        observer.observe(palette)
+        return () => observer.disconnect()
+    }, [editor])
+
     return (
-        <DefaultToolbar>
-            {/* The SDK moves later tools into the overflow as space narrows. */}
-            <SelectToolbarItem />
-            <HandToolbarItem />
-            <DrawToolbarItem />
-            <HighlightToolbarItem />
-            <EraserToolbarItem />
-            <TldrawUiMenuToolItem toolId="device-text" />
-            <TextToolbarItem />
-            <ArrowToolbarItem />
-            <AssetToolbarItem />
-            <LineToolbarItem />
-            <RectangleToolbarItem />
-            <EllipseToolbarItem />
-            <TriangleToolbarItem />
-            <DiamondToolbarItem />
-            <StarToolbarItem />
-            <HexagonToolbarItem />
-            <RhombusToolbarItem />
-            <TrapezoidToolbarItem />
-            <OvalToolbarItem />
-            <CloudToolbarItem />
-            <HeartToolbarItem />
-            <XBoxToolbarItem />
-            <CheckBoxToolbarItem />
-            <ArrowRightToolbarItem />
-            <ArrowLeftToolbarItem />
-            <ArrowUpToolbarItem />
-            <ArrowDownToolbarItem />
-            <LaserToolbarItem />
-        </DefaultToolbar>
+        <div className="wf-tool-palette">
+            <DefaultToolbar minItems={toolCount} maxItems={toolCount}>
+                {/* The SDK moves later tools into the overflow as space narrows. */}
+                <SelectToolbarItem />
+                <HandToolbarItem />
+                <DrawToolbarItem />
+                <HighlightToolbarItem />
+                <EraserToolbarItem />
+                <TldrawUiMenuToolItem toolId="device-text" />
+                <TextToolbarItem />
+                <ArrowToolbarItem />
+                <AssetToolbarItem />
+                <LineToolbarItem />
+                <RectangleToolbarItem />
+                <EllipseToolbarItem />
+                <TriangleToolbarItem />
+                <DiamondToolbarItem />
+                <StarToolbarItem />
+                <HexagonToolbarItem />
+                <RhombusToolbarItem />
+                <TrapezoidToolbarItem />
+                <OvalToolbarItem />
+                <CloudToolbarItem />
+                <HeartToolbarItem />
+                <XBoxToolbarItem />
+                <CheckBoxToolbarItem />
+                <ArrowRightToolbarItem />
+                <ArrowLeftToolbarItem />
+                <ArrowUpToolbarItem />
+                <ArrowDownToolbarItem />
+                <LaserToolbarItem />
+            </DefaultToolbar>
+            {desktopStyle && !readOnly && (
+                <div className="wf-style-trigger"><MobileStylePanel /></div>
+            )}
+            <TldrawUiButton
+                type="icon"
+                className="wf-focus-trigger"
+                ref={hideTools}
+                data-testid="hide-tools"
+                title="Hide tools"
+                tooltip="Hide tools"
+                onClick={() => focus.onSelect('toolbar')}
+            >
+                <span>Hide<span className="wf-focus-trigger-suffix"> tools</span></span>
+            </TldrawUiButton>
+        </div>
     )
 }
 
@@ -332,14 +401,22 @@ function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void 
     setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+const NotebookNameContext = createContext<string | undefined>(undefined)
+
 /** The default main menu plus a "Download .rm" item: the native reMarkable v6
  *  page file, alongside tldraw's PNG/SVG/JSON exports. */
 function weftMainMenu(controller: StudioController, pageId: string) {
     return function WeftMainMenu() {
         const editor = useEditor()
-        const showFitPage = useBreakpoint() < PORTRAIT_BREAKPOINT.MOBILE
+        const breakpoint = useBreakpoint()
+        const notebookName = useContext(NotebookNameContext)
+        const showFitPage = breakpoint < PORTRAIT_BREAKPOINT.MOBILE
+        const hasSelection = useValue('can arrange selection', () => editor.getSelectedShapeIds().length > 0, [editor])
         return (
             <DefaultMainMenu>
+                {breakpoint < PORTRAIT_BREAKPOINT.TABLET_SM && notebookName && (
+                    <div className="wf-menu-document-name" role="presentation">{notebookName}</div>
+                )}
                 {showFitPage && (
                     <TldrawUiMenuGroup id="weft-page-view">
                         <TldrawUiMenuItem
@@ -350,6 +427,11 @@ function weftMainMenu(controller: StudioController, pageId: string) {
                         />
                     </TldrawUiMenuGroup>
                 )}
+                <TldrawUiMenuGroup id="weft-notebook">
+                    <TldrawUiMenuItem id="layers" label="Layers" readonlyOk onSelect={() => announceDockOpen('layers')} />
+                    <TldrawUiMenuItem id="history" label="History" readonlyOk onSelect={() => announceDockOpen('history')} />
+                    <TldrawUiMenuItem id="template" label="Page template" onSelect={() => announceDockOpen('template')} />
+                </TldrawUiMenuGroup>
                 <TldrawUiMenuGroup id="weft-export">
                     <TldrawUiMenuItem
                         id="export-rm"
@@ -363,7 +445,31 @@ function weftMainMenu(controller: StudioController, pageId: string) {
                         }}
                     />
                 </TldrawUiMenuGroup>
-                <DefaultMainMenuContent />
+                <TldrawUiMenuGroup id="weft-editor">
+                    <TldrawUiMenuSubmenu id="edit" label="Edit">
+                        <UndoRedoGroup />
+                        <ClipboardMenuGroup />
+                        {hasSelection && (
+                            <TldrawUiMenuGroup id="weft-selection">
+                                <TldrawUiMenuActionItem actionId="delete" />
+                                <TldrawUiMenuActionItem actionId="duplicate" />
+                                <TldrawUiMenuSubmenu id="arrange" label="Arrange">
+                                    <DefaultActionsMenuContent />
+                                </TldrawUiMenuSubmenu>
+                            </TldrawUiMenuGroup>
+                        )}
+                        <ConversionsMenuGroup />
+                        <MiscMenuGroup />
+                        <LockGroup />
+                        <TldrawUiMenuGroup id="weft-content">
+                            <SelectAllMenuItem />
+                            <ExtrasGroup />
+                        </TldrawUiMenuGroup>
+                    </TldrawUiMenuSubmenu>
+                    <ViewSubmenu />
+                    <ExportFileContentSubMenu />
+                </TldrawUiMenuGroup>
+                <PreferencesGroup />
             </DefaultMainMenu>
         )
     }
@@ -830,7 +936,7 @@ function CanvasPageChrome() {
 /** Layer list: visibility eyes + active-layer selection + add. */
 function LayersPanel({ controller }: { controller: StudioController }) {
     const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('layers', () => setOpen(false)), [])
+    useEffect(() => watchDockOpen('layers', setOpen), [])
     const [layers, setLayers] = useState<ReturnType<StudioController['listLayers']>>([])
     const refresh = useCallback(() => {
         try {
@@ -855,13 +961,6 @@ function LayersPanel({ controller }: { controller: StudioController }) {
 
     return (
         <>
-            <DockToggle panel="layers" label="Layers" open={open} onToggle={() => {
-                if (!open) {
-                    announceDockOpen('layers')
-                    refresh()
-                }
-                setOpen(!open)
-            }} />
             {open && (
         <DockPanel panel="layers" title="Layers">
             <div className="wf-panel-body">
@@ -946,7 +1045,12 @@ function DetachedActions({ controller }: { controller: StudioController }) {
     )
 }
 
+const editorOptions = { ...weftRendererOptions.options, actionShortcutsLocation: 'menu' as const }
+
 export interface TldrawAppProps {
+    notebookName?: string
+    fromLibrary?: boolean
+    coverAspect?: number
     docId: string
     pageId: string
     replica?: NotebookReplica
@@ -955,7 +1059,7 @@ export interface TldrawAppProps {
     loadTemplate: PageTemplateSource
 }
 
-export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, fromLibrary, coverAspect, notebookName, replica, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -1009,12 +1113,17 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     const [labelDrafts, setLabelDrafts] = useState<LabelDraftState>('none')
     const [syncOpen, setSyncOpen] = useState(false)
     useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
+    useEffect(() => announceDockOpen(''), [docId, pageId])
     const dockRef = useRef<HTMLDivElement>(null)
     useEffect(() => {
         function openTrigger() {
-            return dockRef.current?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]:enabled')
+            const dock = dockRef.current
+            if (!dock?.querySelector('.wf-panel')) return undefined
+            return dock.querySelector<HTMLButtonElement>('.wf-sync-toggle[aria-expanded="true"]:enabled')
+                ?? dock.parentElement?.querySelector<HTMLButtonElement>('[data-testid="main-menu.button"]')
         }
         function closeFromOutside(event: PointerEvent) {
+            if (event.target instanceof Element && event.target.closest('.wf-focus-trigger, .tlui-focus-button')) return
             if (event.target instanceof Node && !dockRef.current?.contains(event.target) && openTrigger()) {
                 announceDockOpen('')
             }
@@ -1022,7 +1131,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         function closeOnEscape(event: KeyboardEvent) {
             if (event.key !== 'Escape') return
             const trigger = openTrigger()
-            if (!trigger || trigger.closest('[inert]')) return
+            if (!trigger || trigger.closest('[inert]') || trigger.getAttribute('data-state') === 'open') return
             event.preventDefault()
             event.stopPropagation()
             announceDockOpen('')
@@ -1055,6 +1164,18 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     // The tldraw editor is mounted ONCE and reused across page/doc switches;
     // captured here so the session-swap effect can (re)bind to it.
     const [editor, setEditor] = useState<Editor | null>(null)
+    const editorRoot = useRef<HTMLDivElement>(null)
+    const focusTools = useRef(false)
+    const isFocusMode = useValue('notebook focus mode', () => editor?.getInstanceState().isFocusMode, [editor])
+    useLayoutEffect(() => {
+        // Close auxiliary notebook panels while keeping any save recovery
+        // message and the sync details reachable in focus mode.
+        if (isFocusMode) announceDockOpen('sync')
+        if (!focusTools.current) return
+        focusTools.current = false
+        const toggle = isFocusMode ? '.tlui-focus-button' : '[data-testid="hide-tools"]'
+        editorRoot.current?.querySelector<HTMLButtonElement>(toggle)?.focus({ preventScroll: true })
+    }, [isFocusMode])
 
     const { controller, relay, closeScopedTransport, recoveryScope } = useMemo(
         () => {
@@ -1231,16 +1352,14 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, next)
                         ? { ...prev, geo: next } : prev)
                 }, 2000)
-                // Geometry is stable from the FIRST frame (centered comes from
-                // cache/default, never from late-arriving ink), so one camera
-                // placement is enough. Use the preferred 60% desk zoom and
-                // fit the paper between the phone's gutters on a first visit.
-                // restorePageCamera gives a reader's saved zoom precedence.
+                // Open a library selection at the size of its page preview. Direct
+                // links retain the writing zoom, and a saved camera wins in either case.
                 const vp = editor.getViewportScreenBounds()
-                const z = vp.w <= 640 ? Math.min(0.6, Math.max(1, vp.w - 32) / g.w) : 0.6
+                const frame = fromLibrary ? librarySheetFrame(vp.w, vp.h, coverAspect ?? g.w / g.h) : null
+                const z = frame ? frame.width / g.w : vp.w <= 640 ? Math.min(0.6, Math.max(1, vp.w - 32) / g.w) : 0.6
                 stopCamera = restorePageCamera(editor, relay, docId, pageId, {
                     x: vp.w / 2 / z - (g.x + g.w / 2),
-                    y: 16 / z - g.y,
+                    y: (vp.w < 1280 ? 66 : 24) / z - g.y,
                     z,
                 })
                 // fresh page = fresh undo stack: never undo across a page
@@ -1278,6 +1397,10 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         () => ({
             InFrontOfTheCanvas: () => <DetachedActions controller={controller} />,
             OnTheCanvas: CanvasPageChrome,
+            QuickActions: null,
+            ActionsMenu: null,
+            // The toolbar hosts the SDK's style popover at every breakpoint.
+            MenuPanel: () => <div className="wf-workspace-menu"><WeftMainMenu /></div>,
             // weft edits ONE reMarkable page per editor instance (RM pages are
             // the page model; layers are the in-page structure) — tldraw's own
             // multi-page UI would create pages that exist nowhere on the
@@ -1314,6 +1437,12 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         <div
             className={`wf-editor-root wf-editor-surface fixed inset-0${switchingPage ? ' wf-editor-switching' : ''}`}
             data-testid="editor-root"
+            ref={editorRoot}
+            onClickCapture={(event) => {
+                if (event.target instanceof Element && event.target.closest('.wf-focus-trigger, .tlui-focus-button')) {
+                    focusTools.current = true
+                }
+            }}
         >
             <div
                 style={{ position: 'absolute', inset: 0 }}
@@ -1324,10 +1453,12 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 falls back to gif/webp/svg/video). Here they gate the file
                 picker/paste/drop to the only image types RM + our asset path
                 support. */}
+            <NotebookNameContext.Provider value={notebookName}>
             <CanvasPageContext.Provider value={underlay}>
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
                     {...weftRendererOptions}
+                    options={editorOptions}
                     assetUrls={editorAssets}
                     onMount={setEditor}
                     components={components}
@@ -1336,6 +1467,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     acceptedVideoMimeTypes={NO_VIDEO}
                 />
             </CanvasPageContext.Provider>
+            </NotebookNameContext.Provider>
             </div>
             {pageBlocked && (openProblem === null ? (
                 <div role="status" className={switchingPage
@@ -1416,7 +1548,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                                 textDecoration: 'none',
                             }}
                         >
-                            ← Back to files
+                            ← Back to Library
                         </a>
                     </div>
                 </div>

@@ -6,8 +6,8 @@
  * op-mode session re-bootstraps from the pinned checkpoint.
  */
 
-import { DockPanel, DockToggle } from './DockToggle'
-import { announceDockOpen, onOtherDockOpen } from './dock'
+import { DockPanel } from './DockPanel'
+import { watchDockOpen } from './dock'
 import { useCallback, useEffect, useState } from 'react'
 import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
 import { getAuthToken, hostedAccountRequest, localPreferenceOwner, selfHostJwt } from '../auth'
@@ -45,7 +45,7 @@ async function scopedHistoryHeaders(scope: HistoryScope): Promise<Record<string,
 
 export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string }) {
     const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('history', () => setOpen(false)), [])
+    useEffect(() => watchDockOpen('history', setOpen), [])
     const [rows, setRows] = useState<TimelineRow[]>([])
     const [head, setHead] = useState(0)
     // Truncation floor: points below it were deleted by retention and cannot
@@ -190,10 +190,6 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
 
     return (
         <>
-            <DockToggle panel="history" label="History" open={open} onToggle={() => {
-                if (!open) announceDockOpen('history')
-                setOpen(!open)
-            }} />
             {open && (
                 <DockPanel panel="history" title="History">
                     <div className="wf-panel-body">

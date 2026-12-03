@@ -77,7 +77,7 @@ test('native text entry respects the SDK caret and select-all hints', async ({ p
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     const column = page.locator('.tl-shape[data-shape-type="device-text"]')
     const toolbar = page.getByRole('button', { name: 'reMarkable text', exact: true })
-    const canvasText = page.getByRole('button', { name: /^Text\b/ })
+    const canvasText = page.getByRole('button', { name: /^Canvas text\b/ })
     await expect(canvasText).toBeVisible()
     await expect(canvasText.locator('.wf-device-text-icon')).toHaveCount(0)
     await expect(toolbar.locator('.wf-device-text-icon svg')).toBeVisible()

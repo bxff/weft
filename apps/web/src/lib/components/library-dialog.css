@@ -1,50 +1,61 @@
 .library-dialog {
     width: min(30rem, calc(100vw - 32px));
     max-width: none;
-    max-height: min(36rem, calc(100dvh - 40px));
+    max-height: calc(100dvh - 40px);
     margin: auto;
     padding: 0;
     overflow: auto;
-    border: 1px solid #343945;
-    border-radius: 12px;
-    background: #191c22;
-    color: #eef0f5;
-    box-shadow: 0 20px 64px rgb(0 0 0 / 32%);
-    font: 400 14px/1.5 system-ui, sans-serif;
-    color-scheme: dark;
+    border: 1px solid var(--paper-strong-line);
+    border-radius: 6px;
+    background: var(--paper-surface);
+    color: var(--paper-secondary);
+    box-shadow: 0 12px 40px rgb(37 39 34 / 18%);
+    font: 400 13px/1.55 var(--font-mono);
+    color-scheme: light;
 }
-.library-dialog::backdrop { background: rgb(5 7 11 / 72%); }
+.library-dialog::backdrop { background: var(--paper-scrim); }
 .library-dialog .library-dialog-title {
     margin: 0;
-    padding: 20px 20px 14px;
-    font-size: 18px;
+    padding: 18px 18px 12px;
+    color: var(--paper-ink);
+    font-size: 15px;
     font-weight: 600;
-    letter-spacing: -0.02em;
     overflow-wrap: anywhere;
 }
 .library-dialog .library-dialog-footer {
     display: flex;
-    align-items: center;
     justify-content: flex-end;
+    align-items: center;
     flex-wrap: wrap;
     gap: 8px;
     margin: 0;
-    padding: 12px 20px;
-    border-top: 1px solid #343945;
+    padding: 10px 18px;
+    border-top: 1px solid var(--paper-line);
 }
 .library-dialog .library-dialog-button {
     min-height: 36px;
     padding: 5px 12px;
-    border: 1px solid #424750;
-    border-radius: 7px;
-    background: #252930;
-    color: #eef0f5;
-    font-size: 13px;
-    font-weight: 550;
+    border: 1px solid var(--paper-strong-line);
+    border-radius: 4px;
+    background: var(--paper-surface);
+    color: var(--paper-secondary);
+    font: inherit;
     cursor: pointer;
 }
-.library-dialog .library-dialog-button:hover:not(:disabled) { background: #323740; }
-.library-dialog .library-dialog-button.primary { background: #dae5ff; color: #182842; }
-.library-dialog .library-dialog-button.primary:hover:not(:disabled) { background: #f0f4ff; }
+.library-dialog .library-dialog-button:hover:not(:disabled) {
+    background: var(--paper-muted-surface);
+    color: var(--paper-ink);
+}
+.library-dialog .library-dialog-button.primary {
+    background: var(--paper-ink);
+    color: var(--paper-surface);
+}
+.library-dialog .library-dialog-button.primary:hover:not(:disabled) {
+    background: var(--paper-secondary);
+    color: var(--paper-surface);
+}
 .library-dialog .library-dialog-button:disabled { opacity: 0.55; cursor: default; }
-.library-dialog :is(button, input, summary):focus-visible { outline: 2px solid #9cbaff; outline-offset: 2px; }
+.library-dialog :is(button, input, summary):focus-visible { outline: 2px solid var(--paper-accent); outline-offset: 2px; }
+@media (pointer: coarse) {
+    .library-dialog .library-dialog-button { min-height: 44px; }
+}

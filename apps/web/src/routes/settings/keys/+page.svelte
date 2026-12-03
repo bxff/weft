@@ -95,8 +95,8 @@
 </script>
 
 {#snippet row(kind: 'device' | 'key', id: string, label: string, token: string, preview: string, used: number | null)}
-    <li class="flex items-center justify-between gap-4 py-3.5">
-        <div class="min-w-0">
+    <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3.5">
+        <div class="min-w-0 wrap-anywhere">
             <div class="text-[14px]" style="color: var(--gray-f)">{label}</div>
             <div class="mt-0.5 text-[11.5px]" style="color: var(--gray-7)">
                 {kind === 'device' ? 'device' : 'api key'} · <code>{preview}</code> · {fmtUsed(used)}
@@ -116,7 +116,7 @@
     </li>
 {/snippet}
 
-<div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
+<div class="mx-auto grid min-h-screen grid-cols-1 max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
   <main>
@@ -139,12 +139,13 @@
         </p>
 
         <div class="mt-6 flex flex-wrap items-center gap-3">
-            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="flex gap-3">
+            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="flex min-w-0 max-w-full flex-wrap items-center gap-3">
                 <input
                     bind:value={newLabel}
                     placeholder="New API key name (e.g. my-app)"
                     data-testid="key-label"
-                    class="w-72 border px-3 py-2 text-sm outline-none focus:border-[var(--blue)]"
+                    aria-label="New API key name"
+                    class="min-w-0 w-72 max-w-full border px-3 py-2 text-sm outline-none focus:border-[var(--blue)]"
                     style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
                 />
                 <button class="wf-link cursor-pointer whitespace-nowrap" type="submit" disabled={creating || !newLabel.trim()} data-testid="key-create">
@@ -178,3 +179,20 @@
 
   <SiteFooter />
 </div>
+
+<style>
+    @media (pointer: coarse), (max-width: 640px) {
+        main button, main input, main a[data-testid="pair-button"] {
+            min-height: 44px;
+        }
+
+        main button, main a[data-testid="pair-button"] {
+            min-width: 44px;
+        }
+
+        main a[data-testid="pair-button"] {
+            display: inline-flex;
+            align-items: center;
+        }
+    }
+</style>

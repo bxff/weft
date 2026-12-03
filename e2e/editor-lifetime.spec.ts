@@ -11,10 +11,11 @@ test('leaving a notebook releases its editor handles and reopening installs live
         return [!!live.__weftEditor, !!live.__weftController]
     })
     expect(await handles()).toEqual([true, true])
-    await page.getByRole('link', { name: 'Back to Files', exact: true }).click()
+    await page.getByRole('link', { name: 'Back to Library', exact: true }).click()
     await expect(page).toHaveURL(/\/library(?:\?|$)/)
     await expect.poll(handles).toEqual([false, false])
-    await page.getByText('Centered Notes', { exact: true }).click()
+    await expect(page.getByRole('link', { name: 'Centered Notes', exact: true })).toBeFocused()
+    await page.keyboard.press('Enter')
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     await expect.poll(handles).toEqual([true, true])
     await expect.poll(() => page.locator('.tl-shape').count()).toBeGreaterThanOrEqual(3)
