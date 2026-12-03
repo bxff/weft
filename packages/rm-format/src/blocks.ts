@@ -222,12 +222,18 @@ export type RmBlock =
 // Reading
 // ============================================================
 
-export function* readBlocks(data: ArrayBuffer | Uint8Array): Generator<RmBlock> {
+export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = false } = {}): Generator<RmBlock> {
     const reader = new TaggedBlockReader(data)
     reader.readHeader()
     for (;;) {
+        const trailingBytes = strictFraming && reader.data.remaining() > 0
         const header = reader.readBlockHeader()
-        if (!header) return
+        if (!header) {
+            // The editor recovers prior blocks when a final header is cut off.
+            // An archive completeness check needs EOF on a block boundary.
+            if (trailingBytes) throw new Error('Incomplete native block header')
+            return
+        }
         const version: BlockVersion = { min: header.minVersion, current: header.currentVersion }
         let block: RmBlock
         try {

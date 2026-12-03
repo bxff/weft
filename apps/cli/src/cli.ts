@@ -3,6 +3,7 @@
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
  *   weft backup --output NEW_FOLDER | --dry-run
+ *   weft verify-native-capture /absolute/path/to/capture-UUID
  *   weft setup     --host root@10.11.99.1 [--cloud URL --token chd_...] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
@@ -23,6 +24,27 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const command = process.argv[2]
+const captureUsage = 'weft verify-native-capture /absolute/path/to/capture-UUID'
+if (command === 'verify-native-capture') {
+    try {
+        const { values, positionals } = parseArgs({
+            args: process.argv.slice(3), allowPositionals: true,
+            options: { help: { type: 'boolean', short: 'h' } },
+        })
+        if (values.help) {
+            console.log(`Usage: ${captureUsage}`)
+        } else {
+            if (positionals.length !== 1) throw Error(`Usage: ${captureUsage}`)
+            const { verifyNativeCapture } = await import('./native-capture')
+            console.log(JSON.stringify(verifyNativeCapture(positionals[0]!)))
+        }
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : 'Native capture verification failed')
+        process.exitCode = 1
+    }
+    process.exit()
+}
+
 // Stock USB backup takes neither a relay nor SSH options.
 const backupUsage = 'weft backup --output NEW_FOLDER | --dry-run'
 if (command === 'backup') {
@@ -837,5 +859,6 @@ switch (command) {
     default:
         console.log('usage: weft <setup [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
+        console.log(`       ${captureUsage} (check a held archive locally)`)
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }
