@@ -30,8 +30,11 @@ beforeAll(() => {
   writeFileSync(join(dir, "brotli-only.js.br"), brotliCompressSync(Buffer.from(sdk)));
   writeFileSync(join(dir, "index.html"), "<html>editor</html>");
   mkdirSync(join(dir, "_app"));
+  mkdirSync(join(dir, "_app/immutable"));
   mkdirSync(join(dir, "fonts"));
   writeFileSync(join(dir, "_app/existing.js"), sdk);
+  writeFileSync(join(dir, "_app/immutable/editor.example.js"), sdk);
+  writeFileSync(join(dir, "_app/immutable/editor.example.js.br"), brotliCompressSync(Buffer.from(sdk)));
   writeFileSync(join(dir, "fonts/existing.woff2"), "font fixture");
   process.env.CLOUD_DEV_USER = "1";
   cloud = startCloud({ port: 0, staticDir: dir });
@@ -76,6 +79,19 @@ test("static encoding ties preserve explicit identity and wildcard order", async
     expect(response.headers.get("vary")).toBe("Accept-Encoding");
     expect(await response.text()).toBe(sdk);
   }
+});
+
+test("fingerprinted editor assets can be reused across notebook opens", async () => {
+  const editor = "/_app/immutable/editor.example.js";
+  for (const encoding of ["identity", "br"]) {
+    const response = await get(editor, encoding);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(await response.text()).toBe(sdk);
+  }
+  expect((await get("/_app/existing.js", "identity")).headers.get("cache-control")).toBeNull();
+  expect((await get("/_app/immutable/missing.js", "identity")).headers.get("cache-control")).toBe("no-store");
+  expect((await get("/app/book/page", "identity")).headers.get("cache-control")).toBe("no-store");
 });
 
 test("the Chromium offer falls back to the available static sidecar", async () => {

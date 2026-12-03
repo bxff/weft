@@ -78,7 +78,8 @@ export function withNotebookOfflineManifest(adapter) {
             // These are the other notebook renderers: native text/shape
             // projection fonts and PDF inside the same editor route.
             for (const child of manifest[editor].dynamicImports ?? []) {
-                if (/\/pdf(?:\.worker\.min)?\.mjs(?:\?url)?$/.test(child)) add(child)
+                if (/\/pdf(?:\.worker\.min)?\.mjs(?:\?url)?$/.test(child) ||
+                    /\/opentype\.js\/dist\/opentype\.mjs$/.test(child)) add(child)
             }
             assets.add(`${fontPath}ShantellSans.ttf`)
             for (const [directory, extension] of [['rm', '.woff2'], ['projection', '.woff']]) {

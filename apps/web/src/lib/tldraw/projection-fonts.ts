@@ -1,4 +1,4 @@
-import { parse, type Font } from 'opentype.js'
+import type { Font } from 'opentype.js'
 
 const families = ['draw', 'sans', 'serif', 'mono'] as const
 const styles = ['bold', 'italic', 'bold-italic'] as const
@@ -78,6 +78,7 @@ export class ProjectionFontLoader {
             })
             if (!response.ok) return null
             const bytes = await response.arrayBuffer()
+            const { parse } = await import('opentype.js')
             const font = parse(bytes)
             await ensureBrowserFace(doc, face, bytes)
             this.loaded.set(key, font)
