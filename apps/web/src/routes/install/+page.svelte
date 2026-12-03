@@ -103,20 +103,19 @@
 <div class="mx-auto max-w-[1280px] p-4">
     <SiteHeader />
 
-    <main class="setup-guide" aria-labelledby="setup-title">
-        <header class="setup-intro">
-            <h1 id="setup-title">Set up your reMarkable</h1>
-            <p>
-                Install Weft on a reMarkable Paper Pro to edit its notebooks in your browser.
-                Weft replaces reMarkable Cloud sync while installed.
+    <main class="mt-4 setup-guide" aria-labelledby="setup-title">
+        <header>
+            <h1 id="setup-title" class="my-4" style="color: var(--gray-f)">Set up your reMarkable</h1>
+            <p class="my-4">
+                This installs the Weft sync agent on your tablet so its notebooks sync to your
+                Weft account. The app itself runs here on the website. Sign in first, then run the
+                setup command over USB. Weft replaces reMarkable Cloud sync while installed.
             </p>
-            <p class="reset-note">
-                <strong>Back up your Paper Pro first.</strong> Enabling Developer mode erases the files
-                stored on the tablet. Restore and check them before installing Weft.
-            </p>
-            <p class="setup-hint">
-                reMarkable 1 and 2 are experimental and don’t require Developer mode.
-                Their installer requires <code class="wf-icode">--experimental-rm2</code>.
+            <p class="my-4">
+                <span style="color: var(--gray-b)">Supported today: reMarkable Paper Pro.</span>
+                Back up your files before enabling Developer Mode. reMarkable 1 and 2 are
+                experimental and don’t require Developer Mode. Their installer requires
+                <code class="wf-icode">--experimental-rm2</code>.
             </p>
         </header>
 
@@ -331,41 +330,15 @@
 </div>
 
 <style>
-    .setup-guide {
-        max-width: 48rem;
-        margin-block: 1.75rem 2rem;
-        line-height: 1.65;
-    }
-
-    .setup-intro {
-        margin-bottom: 1.5rem;
-    }
-
-    .setup-intro p,
     .setup-step > p {
-        margin-block: 0.65rem;
+        margin-block: 1rem;
     }
 
-    .setup-intro h1,
     .setup-step :global(h2) {
         color: var(--gray-f);
-    }
-
-    .setup-intro h1 {
-        font-size: clamp(1.5rem, 3vw, 2rem);
-        line-height: 1.2;
-        margin-bottom: 0.65rem;
-    }
-
-    .setup-step :global(h2) {
-        font-size: 1.0625rem;
-    }
-
-    .setup-intro .reset-note {
-        margin-block: 1.1rem;
-        padding: 0.65rem 0.9rem;
-        border-inline-start: 2px solid var(--yellow);
-        background: var(--gray-1);
+        font-size: inherit;
+        font-weight: inherit;
+        margin-block: 1rem .5rem;
     }
 
     .setup-hint {
@@ -374,8 +347,7 @@
 
     .setup-step {
         min-width: 0;
-        border-top: 1px solid var(--gray-3);
-        padding-block: 1.4rem;
+        margin-block: 1.25rem;
     }
 
     .tablet-path {
