@@ -9,9 +9,11 @@
   },
   "dependencies": {
     "@clerk/backend": "^3.2.0",
-    "@weft/sync-engine": "workspace:*",
-    "@weft/rm-ink": "workspace:*",
+    "@hyzyla/pdfium": "3.0.1",
     "@weft/rm-format": "workspace:*",
+    "@weft/rm-ink": "workspace:*",
+    "@weft/sync-engine": "workspace:*",
+    "jpeg-js": "0.4.4",
     "negotiator": "1.0.0"
   },
   "description": "Bun/SQLite relay: browser and tablet sync, notebook storage, and device pairing.",

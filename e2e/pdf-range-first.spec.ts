@@ -376,6 +376,36 @@ function alignedTailRange(bytes: Buffer) {
     return `bytes=${Math.floor((bytes.byteLength - 1) / 65536) * 65536}-${bytes.byteLength - 1}`
 }
 
+test('the opt-in relay preview stays visible until the full PDF page decodes', async ({ page, request, baseURL }) => {
+    test.skip(process.env.WEFT_PDF_PREVIEW !== '1', 'Run with the relay and web PDF preview enabled')
+    const fixture = await seedSource(page, request, baseURL!, onePagePdf(640, 320, 0, 1_350_000))
+    const releasePrefix = await holdPrefixBody(page, fixture.source)
+    const image = page.getByTestId('pdf-underlay')
+    try {
+        await page.goto(fixture.path)
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        await expect(image).toHaveAttribute('src', /^blob:/)
+        await expect(page.getByTestId('pdf-page-status')).toBeHidden()
+        const before = await image.evaluate(node => {
+            const state = { gaps: 0 }
+            const watch = new MutationObserver(() => {
+                const img = document.querySelector<HTMLImageElement>('[data-testid="pdf-underlay"]')
+                if (!img?.naturalWidth) state.gaps++
+            })
+            watch.observe(node.parentElement!, { attributes: true, childList: true, subtree: true })
+            Reflect.set(window, 'pdfPreviewTransition', state)
+            return (node as HTMLImageElement).naturalWidth
+        })
+        await releasePrefix()
+        await expect(image).toHaveAttribute('src', /^data:image\/jpeg/)
+        await expect.poll(() => image.evaluate(node => (node as HTMLImageElement).naturalWidth)).toBeGreaterThan(before)
+        expect(await page.evaluate(() => Reflect.get(window, 'pdfPreviewTransition').gaps)).toBe(0)
+        await expect(page.getByTestId('pdf-page-status')).toBeHidden()
+    } finally {
+        await releasePrefix().catch(() => {})
+    }
+})
+
 test('a cold PDF renders and accepts annotations while the whole offline copy is pending', async ({ page, request, baseURL }) => {
     const bytes = onePagePdf(640, 320, 0, 1_350_000)
     const fixture = await seedSource(page, request, baseURL!, bytes)
