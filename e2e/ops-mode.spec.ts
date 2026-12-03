@@ -954,9 +954,32 @@ test("DEVICE TEXT: native shape editing creates and edits the text column", asyn
   await page.keyboard.type("Hello device");
   await page.keyboard.press("Enter");
   await page.keyboard.type("Second line");
+  // Hold the native draft before it enters the session, then exercise the
+  // actual save failure and retry. An unchanged session is not cloud synced.
+  const failDraft = await page.evaluateHandle(() => {
+    const controller = Reflect.get(window, "__weftController");
+    const prepare = controller.prepareRootTextEdit;
+    let fail!: () => void;
+    controller.prepareRootTextEdit = () => {
+      controller.prepareRootTextEdit = prepare;
+      return new Promise<void>((_resolve, reject) => {
+        fail = () => reject(new Error("Blocked local text save"));
+      });
+    };
+    return () => fail();
+  });
   // clicking far-away empty canvas commits the edit (onEditEnd)
   await page.mouse.click(emptyBox.x + 700, emptyBox.y + 500);
-  await expect(column).toContainText("Hello device", { timeout: 15_000 });
+  await expect(column.locator("svg")).toContainText("Hello device", { timeout: 15_000 });
+  await expect(page.getByTestId("sync-status")).toHaveText("saving locally…");
+  await expect(page.getByRole("button", { name: "Cloud synced", exact: true })).toHaveCount(0);
+
+  await failDraft.evaluate((fail) => fail());
+  await expect(page.getByTestId("sync-status")).toHaveText("sync problem");
+  await page.locator(".wf-sync-toggle").click();
+  const panel = page.getByTestId("sync-panel");
+  await expect(panel).toContainText("Could not save your device text in this browser.");
+  await panel.getByRole("button", { name: "Retry local save" }).click();
   await waitForSynced(page);
 
   await page.reload();

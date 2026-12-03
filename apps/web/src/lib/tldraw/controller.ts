@@ -632,7 +632,7 @@ export class StudioController {
                 onStatus: (status) => {
                     if (!this.replicaScopeCurrent()) return
                     this.lastSessionStatus = status
-                    if (!this.disposed && !this.drawStagePending && !this.drawSaveFailed && !this.deviceTextSaveFailed) this.opts.onStatus?.(status)
+                    this.publishSaveStatus()
                 },
                 onPageAvailable: () => {
                     if (this.disposed || !this.replicaScopeCurrent()) return
@@ -746,7 +746,7 @@ export class StudioController {
             if (!this.hasOnlyFreshCompletedDraws()) return
             if (this.debounce) clearTimeout(this.debounce)
             this.drawStagePending = true
-            this.opts.onStatus?.({ state: 'saving-locally', ops: this.session.pendingCount })
+            this.publishSaveStatus()
             void this.flush(true).catch(() => {})
         }
         this.editor.on('event', completeDraw)
@@ -2033,7 +2033,7 @@ export class StudioController {
         this.saveFailure = null
         if (this.drawSaveFailed) {
             this.drawSaveFailed = false
-            if (!this.drawStagePending) this.opts.onStatus?.(this.lastSessionStatus)
+            this.publishSaveStatus()
         }
     }
 
@@ -2131,7 +2131,15 @@ export class StudioController {
         if (this.disposed || !this.drawStagePending || this.drawSaveFailed ||
             this.flushing || this.hasQueuedShapeEdits) return
         this.drawStagePending = false
-        this.opts.onStatus?.(this.lastSessionStatus)
+        this.publishSaveStatus()
+    }
+
+    private publishSaveStatus(): void {
+        if (this.disposed || !this.replicaScopeCurrent() || this.drawSaveFailed || this.deviceTextSaveFailed) return
+        const status = this.drawStagePending || this.deviceTextWork
+            ? { state: 'saving-locally' as const, ops: this.session?.pendingCount ?? 0 }
+            : this.lastSessionStatus
+        this.opts.onStatus?.(status)
     }
 
     private async flushBatch(stageDraw: boolean): Promise<void> {
@@ -2607,8 +2615,11 @@ export class StudioController {
         this.deviceTextDraft = draft
         const work = this.commitDeviceTextDraft(draft)
         this.deviceTextWork = work
+        this.publishSaveStatus()
         void work.finally(() => {
-            if (this.deviceTextWork === work) this.deviceTextWork = null
+            if (this.deviceTextWork !== work) return
+            this.deviceTextWork = null
+            this.publishSaveStatus()
         }).catch(() => {})
         return work
     }
@@ -2641,14 +2652,15 @@ export class StudioController {
                 if (conflict) await this.preserveDeviceTextConflict(draft.richText, lines.map((line) => line.text).join('\n'))
             }
         } catch (error) {
-            this.deviceTextSaveFailed = true
-            if (!this.disposed) this.opts.onStatus?.({ state: 'text-save-failed', detail: String(error) })
+            if (this.deviceTextDraft === draft) {
+                this.deviceTextSaveFailed = true
+                if (!this.disposed) this.opts.onStatus?.({ state: 'text-save-failed', detail: String(error) })
+            }
             throw error
         }
-        if (this.deviceTextDraft === draft) this.deviceTextDraft = null
-        if (this.deviceTextSaveFailed) {
+        if (this.deviceTextDraft === draft) {
+            this.deviceTextDraft = null
             this.deviceTextSaveFailed = false
-            if (!this.disposed) this.opts.onStatus?.(this.lastSessionStatus)
         }
         if (!this.disposed) {
             this.requestSceneRebuild()

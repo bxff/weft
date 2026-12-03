@@ -1669,7 +1669,7 @@ export function TldrawApp({ docId, pageId, fromLibrary, coverAspect, notebookNam
                             Last contact was over a minute ago.
                         </p>}
                         {syncDetail.state === 'saving-locally' && (
-                            <>Saving this stroke to this browser. Do not reload yet.</>
+                            <>Saving changes to this browser. Do not reload yet.</>
                         )}
                         {syncDetail.state === 'local-save-failed' && (
                             <>
