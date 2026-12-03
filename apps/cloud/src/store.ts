@@ -168,7 +168,7 @@ export class CheckpointUnavailableError extends Error {
 export class UnsupportedEraseFold extends Error {}
 
 export class NativeBranchConflict extends Error {
-  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch" | "native-authority-changed") {
+  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch" | "native-authority-changed" | "native-authority-required") {
     super(reason);
   }
 }
@@ -2118,6 +2118,9 @@ export class CloudStore {
       >(`SELECT op_seq, snapshot_seq, merged FROM page_native_branch_receipts
           WHERE user_id=? AND doc=? AND page=? AND capture_id=? AND request_hash=?`)
         .get(user, doc, page, captureId, branchSha256);
+      if (!prior && !proof.authority) {
+        throw new NativeBranchConflict("native-authority-required");
+      }
       if (!prior && proof.authority && proof.authority.expected !== proof.authority.current) {
         throw new NativeBranchConflict("native-authority-changed");
       }

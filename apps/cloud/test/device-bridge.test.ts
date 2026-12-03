@@ -29,6 +29,16 @@ function freshStore(): CloudStore {
     return new CloudStore(join(mkdtempSync(join(tmpdir(), 'weft-bridge-')), 't.db'))
 }
 
+async function observeNativeBranch(port: number, token: string) {
+    const url = `http://127.0.0.1:${port}/api/documents/${D}/pages/${P}/native-branch-v2`
+    const response = await fetch(url, { headers: { 'x-device-token': token } })
+    expect(response.status).toBe(200)
+    const authority = response.headers.get('x-weft-snapshot-authority')
+    expect(authority).toBeString()
+    await response.arrayBuffer()
+    return { url, authority: authority! }
+}
+
 function liveLines(rm: Uint8Array): number {
     return (RmDocument.parse(rm).blocks as unknown as { type: string; deletedLength: number }[]).filter(
         (b) => b.type === 'sceneLineItem' && b.deletedLength === 0,
@@ -245,7 +255,6 @@ test('a separately staged ink branch merges from its pinned base, never the live
     const relay = startCloud({ experimentalNativeBranch: true, port: 0 })
     const store = relay.store
     const token = store.mintDeviceToken(U, 'test tablet')
-    const url = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`
     const hash = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
     const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
     try {
@@ -259,12 +268,14 @@ test('a separately staged ink branch merges from its pinned base, never the live
         browserLine.leftId = crdtId(0, 0)
         store.putSnapshot(U, D, P, encodeSnapshotFixture(browser.serialize()))
         const current = store.reconstructDevicePage(U, D, P)
+        const { url, authority } = await observeNativeBranch(relay.port, token)
         const native = tabletDraw(base.bytes, draw(30))
         const headers = {
             'x-device-token': token,
             'x-base-revision': base.revision,
             'x-weft-native-base-sha256': hash(base.bytes),
             'if-match': `"${current.revision}"`,
+            'x-weft-snapshot-authority': authority,
         }
         const publish = (options = {}, bytes = native) => fetch(url, {
             method: 'PUT',
@@ -305,7 +316,7 @@ test('a separately staged ink branch merges from its pinned base, never the live
         expect(accepted.status).toBe(200)
         const merged = store.reconstructDevicePage(U, D, P)
         const receipt = await accepted.json()
-        expect(receipt).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(native) })
+        expect(receipt).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(native), authority })
         const after = RmDocument.parse(merged.bytes)
         const starts = after.blocks.flatMap(block =>
             block.type === 'sceneLineItem' && block.line && block.deletedLength === 0
@@ -341,7 +352,7 @@ test('a separately staged ink branch merges from its pinned base, never the live
         const noOpAccepted = await noOp()
         expect(noOpAccepted.status).toBe(200)
         expect(await noOpAccepted.json()).toEqual({
-            revision: merged.revision, merged: false, branchSha256: hash(merged.bytes),
+            revision: merged.revision, merged: false, branchSha256: hash(merged.bytes), authority,
         })
         expect(store.usageBytes(U, 'created')).toBeGreaterThan(used)
         expect(store.changesSince(U, 0)).toEqual(settledFeed)
@@ -368,13 +379,16 @@ test('staged ink cannot reuse an item ID deleted from the relay head', async () 
         reused.line!.points = reused.line!.points.map(point => ({ ...point, x: point.x + 100 }))
         staged.blocks.push(reused)
 
-        const reply = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`, {
+        const token = store.mintDeviceToken(U, 'test tablet')
+        const { url, authority } = await observeNativeBranch(relay.port, token)
+        const reply = await fetch(url, {
             method: 'PUT',
             headers: {
-                'x-device-token': store.mintDeviceToken(U, 'test tablet'),
+                'x-device-token': token,
                 'x-base-revision': base.revision,
                 'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(base.bytes).digest('hex'),
                 'if-match': `"${current.revision}"`,
+                'x-weft-snapshot-authority': authority,
             },
             body: staged.serialize() as unknown as BodyInit,
         })
@@ -401,13 +415,15 @@ test('a staged native ink append preserves an untouched text value', async () =>
         const base = relay.store.reconstructDevicePage(U, D, P)
         const token = relay.store.mintDeviceToken(U, 'synthetic test tablet')
         const staged = tabletDraw(base.bytes, draw(30))
-        const reply = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`, {
+        const { url, authority } = await observeNativeBranch(relay.port, token)
+        const reply = await fetch(url, {
             method: 'PUT',
             headers: {
                 'x-device-token': token,
                 'x-base-revision': base.revision,
                 'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(base.bytes).digest('hex'),
                 'if-match': `"${base.revision}"`,
+                'x-weft-snapshot-authority': authority,
             },
             body: Buffer.from(staged),
         })
@@ -2395,13 +2411,15 @@ test('a staged native ink append refuses a page whose untouched wire bytes canno
         const before = relay.store.reconstructDevicePage(U, D, P)
         const changes = relay.store.changesSince(U, 0)
         const token = relay.store.mintDeviceToken(U, 'synthetic tablet')
-        const response = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/native-branch`, {
+        const { url, authority } = await observeNativeBranch(relay.port, token)
+        const response = await fetch(url, {
             method: 'PUT',
             headers: {
                 'x-device-token': token,
                 'x-base-revision': before.revision,
                 'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(before.bytes).digest('hex'),
                 'if-match': `"${before.revision}"`,
+                'x-weft-snapshot-authority': authority,
             },
             body: Buffer.from(tabletDraw(before.bytes, draw(30))),
         })

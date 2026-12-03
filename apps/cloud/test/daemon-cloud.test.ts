@@ -1168,6 +1168,7 @@ itDaemon('a fenced native capture refuses a restored relay and only replays an e
         const authority = observed.headers.get('x-weft-snapshot-authority')!
         expect(authority).toBeString()
         const baseRevision = observed.headers.get('x-rm-revision')!
+        const backup = relay.store.backup(join(root, 'backups'))
         const competing = RmDocument.parse(base)
         competing.createLayer('Preserve relay edit', { authorUuid: 'ab250001-0000-4000-a000-000000000001' })
         relay.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(competing.serialize(), { shapes: [] }))
@@ -1202,11 +1203,13 @@ itDaemon('a fenced native capture refuses a restored relay and only replays an e
         expect(writes).toEqual([endpoint])
         expect(relay.store.deviceRevision(user, DOC, PAGE)).toBe(head)
 
-        const backup = relay.store.backup(join(root, 'backups'))
         const restoredDb = join(root, 'restored.db')
         cpSync(join(backup, 'weft.db'), restoredDb)
         cpSync(join(backup, 'files'), restoredDb + '-files', { recursive: true })
         restored = startCloud({ experimentalNativeBranch: true, port: 0, db: restoredDb })
+        const fork = RmDocument.parse(base)
+        fork.createLayer('Keep this different restored layer', { authorUuid: 'ab250001-0000-4000-a000-000000000001' })
+        restored.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(fork.serialize(), { shapes: [] }))
         target = restored.port
         const remote = await read()
         expect(remote.status).toBe(200)
@@ -1214,8 +1217,12 @@ itDaemon('a fenced native capture refuses a restored relay and only replays an e
         expect(remote.headers.get('x-weft-snapshot-authority')).not.toBe(authority)
         await remote.arrayBuffer()
         const restoredBefore = restored.store.reconstructDevicePage(user, DOC, PAGE)
+        expect(restoredBefore.bytes).not.toEqual(relay.store.reconstructDevicePage(user, DOC, PAGE).bytes)
         const restoredFeed = restored.store.changesSince(user, 0)
         expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('409') })
+        writeFileSync(manifest, JSON.stringify(capture))
+        expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('422') })
+        writeFileSync(manifest, JSON.stringify(sealed))
         expect(restored.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(restoredBefore)
         expect(restored.store.changesSince(user, 0)).toEqual(restoredFeed)
 
@@ -1263,7 +1270,7 @@ itDaemon('a fenced native capture refuses a restored relay and only replays an e
         expect(relay.store.usageBytes(user, 'created')).toBe(usage)
         expect(readFileSync(join(stage, 'base.rm'))).toEqual(Buffer.from(base))
         expect(readFileSync(join(stage, 'branch.rm'))).toEqual(Buffer.from(branch))
-        expect(writes.every(path => path === endpoint)).toBe(true)
+        expect(writes.filter(path => path !== endpoint)).toEqual([endpoint.replace(/-v2$/, '')])
     } finally {
         proxy.stop(true)
         relay.stop()
@@ -1281,7 +1288,7 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
     const proxy = Bun.serve({
         port: 0, hostname: '127.0.0.1',
         async fetch(request) {
-            const isPublication = request.url.endsWith('/native-branch')
+            const isPublication = request.url.endsWith('/native-branch-v2') && request.method === 'PUT'
             if (isPublication) publicationAttempts++
             const response = await fetch(`http://127.0.0.1:${relay.port}` + new URL(request.url).pathname, {
                 method: request.method, headers: request.headers, body: request.body,
@@ -1298,8 +1305,9 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
     const user = 'staged-capture-test'
     const origin = proxy.url.origin
     const pageUrl = `${origin}/api/documents/${DOC}/pages/${PAGE}`
+    const endpoint = pageUrl + '/native-branch-v2'
     const token = relay.store.mintDeviceToken(user, 'synthetic tablet')
-    const hash = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const hash = (bytes: Uint8Array | string) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
     const config = join(root, 'cloud.json')
     const manifest = join(capture, 'capture.json')
     const liveFile = join(live, 'untouched.rm')
@@ -1329,10 +1337,18 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
         current.createLayer('Keep this relay layer', { authorUuid: 'ab250001-0000-4000-a000-000000000001' })
         relay.store.putSnapshot(user, DOC, PAGE, encodeSnapshot(current.serialize(), { shapes: [] }))
         const head = relay.store.deviceRevision(user, DOC, PAGE)
-        const data = JSON.stringify({
+        const observedHead = await fetch(endpoint, { headers: { 'x-device-token': token } })
+        expect(observedHead.status).toBe(200)
+        const authority = observedHead.headers.get('x-weft-snapshot-authority')!
+        expect(authority).toBeString()
+        await observedHead.arrayBuffer()
+        const staged = {
             doc: DOC, page: PAGE, head, baseRevision,
             baseFile: 'base.rm', branchFile: 'branch.rm',
             baseSha256: hash(base), branchSha256: hash(branch),
+        }
+        const data = JSON.stringify({
+            version: 2, destination: { url: origin, deviceSha256: hash(token), authority }, capture: staged,
         })
         writeFileSync(manifest, data)
         const wrongLocation = join(live, 'capture.json')
@@ -1357,8 +1373,21 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
         expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('502') })
         const merged = relay.store.reconstructDevicePage(user, DOC, PAGE)
         expect(originalReceipt).toEqual({
-            revision: merged.revision, merged: true, branchSha256: hash(branch),
+            revision: merged.revision, merged: true, branchSha256: hash(branch), authority,
         })
+        // Match the persisted fields from a publication accepted by an older relay.
+        const legacyCaptureId = hash(JSON.stringify([
+            hash(token), staged.baseRevision, staged.baseSha256, staged.head, staged.branchSha256,
+        ]))
+        const [, opSeq, snapshotSeq] = /^ops:(\d+)\+(\d+)$/.exec(merged.revision)!
+        const legacyDb = new Database(db)
+        try {
+            legacyDb.run(`INSERT INTO page_native_branch_receipts
+                (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,1)`,
+                [user, DOC, PAGE, legacyCaptureId, staged.branchSha256, Number(opSeq), Number(snapshotSeq)])
+        } finally { legacyDb.close() }
+        const legacyManifest = join(capture, 'legacy.json')
+        writeFileSync(legacyManifest, JSON.stringify(staged))
         const parsed = RmDocument.parse(merged.bytes)
         expect(parsed.layers().map(layer => layer.label)).toContain('Keep this relay layer')
         expect(parsed.blocks.filter(block => block.type === 'sceneLineItem' && block.deletedLength === 0)).toHaveLength(2)
@@ -1379,18 +1408,19 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
         relay.stop()
         relay = startCloud({ experimentalNativeBranch: true, port: 0, db })
 
-        const submit = (headers: Record<string, string>, bytes = branch) => fetch(pageUrl + '/native-branch', {
+        const submit = (headers: Record<string, string>, bytes = branch) => fetch(endpoint, {
             method: 'PUT', body: Buffer.from(bytes), headers: {
                 'x-device-token': token, 'x-base-revision': baseRevision,
-                'x-weft-native-base-sha256': hash(base), 'if-match': `"${head}"`, ...headers,
+                'x-weft-native-base-sha256': hash(base), 'if-match': `"${head}"`,
+                'x-weft-snapshot-authority': authority, ...headers,
             },
         })
         const sibling = relay.store.mintDeviceToken(user, 'synthetic sibling')
-        expect((await submit({ 'x-device-token': sibling })).status).toBe(412)
-        expect((await submit({ 'x-weft-native-base-sha256': hash(branch) })).status).toBe(412)
-        expect((await submit({ 'x-base-revision': head })).status).toBe(412)
-        expect((await submit({ 'if-match': `"${baseRevision}"` })).status).toBe(412)
-        expect((await submit({}, base)).status).toBe(412)
+        expect((await submit({ 'x-device-token': sibling })).status).toBe(409)
+        expect((await submit({ 'x-weft-native-base-sha256': hash(branch) })).status).toBe(409)
+        expect((await submit({ 'x-base-revision': head })).status).toBe(409)
+        expect((await submit({ 'if-match': `"${baseRevision}"` })).status).toBe(409)
+        expect((await submit({}, base)).status).toBe(409)
 
         const inspection = new Database(db, { readonly: true })
         try {
@@ -1403,7 +1433,7 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
             corrupted[corrupted.length - 1] ^= 1
             const receipts = () => inspection.query('SELECT * FROM page_native_branch_receipts').all()
             const stored = receipts()
-            expect(stored).toHaveLength(1)
+            expect(stored).toHaveLength(2)
             for (const damage of [null, corrupted]) {
                 try {
                     if (damage) writeFileSync(file, damage)
@@ -1423,6 +1453,19 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
         const retry = await run()
         expect(retry.exit, retry.err).toBe(0)
         expect(JSON.parse(retry.out)).toEqual(originalReceipt)
+        const legacyRetry = await run(legacyManifest)
+        expect(legacyRetry.exit, legacyRetry.err).toBe(0)
+        expect(JSON.parse(legacyRetry.out)).toEqual({
+            revision: merged.revision, merged: true, branchSha256: hash(branch),
+        })
+        const unrelatedLegacyRetry = await fetch(pageUrl + '/native-branch', {
+            method: 'PUT', body: Buffer.from(branch), headers: {
+                'x-device-token': sibling, 'x-base-revision': baseRevision,
+                'x-weft-native-base-sha256': hash(base), 'if-match': `"${head}"`,
+            },
+        })
+        expect(unrelatedLegacyRetry.status).toBe(422)
+        expect(await unrelatedLegacyRetry.json()).toEqual({ error: 'native-authority-required' })
         expect(relay.store.reconstructDevicePage(user, DOC, PAGE)).toEqual(undone)
         expect(relay.store.changesSince(user, 0)).toEqual(changes)
         expect(relay.store.usageBytes(user, 'created')).toBe(usage)
@@ -1440,12 +1483,13 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
         })
         let stream!: ReadableStreamDefaultController<Uint8Array>
         const abort = new AbortController()
-        const request = fetch(`http://127.0.0.1:${relay.port}/api/documents/${DOC}/pages/${PAGE}/native-branch`, {
+        const request = fetch(`http://127.0.0.1:${relay.port}/api/documents/${DOC}/pages/${PAGE}/native-branch-v2`, {
             method: 'PUT', signal: abort.signal,
             body: new ReadableStream<Uint8Array>({ start(controller) { stream = controller } }),
             headers: {
                 'x-device-token': token, 'x-base-revision': baseRevision,
                 'x-weft-native-base-sha256': hash(base), 'if-match': `"${head}"`,
+                'x-weft-snapshot-authority': authority,
             },
         })
         try {
