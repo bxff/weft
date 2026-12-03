@@ -1,10 +1,10 @@
 /**
  * Source-file (PDF/EPUB underlay) access with a bounded offline cache. Files
  * <= SMALL_MAX are cached whole in a Cache API bucket; bigger files never
- * download whole (pdf.js Range-streams them). A warm open probes one byte
- * conditionally. A cold open requests a short prefix that can contain a
- * complete small file. The etag is the file's revision, so a
- * 304 means the cached copy (or range plan) is current. The Cache API needs a
+ * use bounded, revision-checked ranges when the relay supports them. Opens
+ * request a short prefix conditionally when a cached revision is available.
+ * The prefix can contain a complete small file. The etag is the file's
+ * revision, so a 304 means the cached copy is current. The Cache API needs a
  * secure context: on plain http `caches` is undefined and everything degrades
  * to plain fetches.
  */
@@ -16,6 +16,7 @@ export const SOURCE_CACHE = 'weft-files'
 /** cache whole files up to this size; larger ones range-stream */
 export const SMALL_MAX = 20 * 1024 * 1024
 const COLD_PREFIX_BYTES = 64 * 1024
+const LARGE_PDF_TAIL_BYTES = 512 * 1024
 const INTERACTIVE_RANGE_MIN = 1024 * 1024
 /** total bucket budget; least-recently-used entries evict past it */
 export const CACHE_MAX = 300 * 1024 * 1024
@@ -143,7 +144,11 @@ async function putCache(
 export async function openSource(
     docId: string,
     prepareDecoder?: () => void,
-    { preferRanges = false, signal }: { preferRanges?: boolean; signal?: AbortSignal } = {},
+    { preferRanges = false, hasLargePdfReader, signal }: {
+        preferRanges?: boolean
+        hasLargePdfReader?: (scope: string, etag: string) => boolean
+        signal?: AbortSignal
+    } = {},
 ): Promise<SourceHandle> {
     const relay = apiBase()
     const startingScope = libraryCacheScope()
@@ -187,7 +192,7 @@ export async function openSource(
     }
     if (!activeOpen()) return changed
 
-    if (preferRanges && !cached && bucket) prepareDecoder?.()
+    if (preferRanges && !cached) prepareDecoder?.()
 
     // Validate the cache or take the first read of a cold source.
     let probe: Response
@@ -197,7 +202,7 @@ export async function openSource(
             signal,
             headers: {
                 ...headers,
-                range: cached ? 'bytes=0-0' : `bytes=0-${COLD_PREFIX_BYTES - 1}`,
+                range: cached && !preferRanges ? 'bytes=0-0' : `bytes=0-${COLD_PREFIX_BYTES - 1}`,
                 ...(cachedEtag ? { 'if-none-match': cachedEtag } : {}),
             },
         })
@@ -286,8 +291,10 @@ export async function openSource(
             prepareDecoder?.()
             return readSource(probe, etag, total)
         }
-        if (preferRanges && !cached && bucket && total >= INTERACTIVE_RANGE_MIN && total <= SMALL_MAX &&
+        if (preferRanges && (total > SMALL_MAX || (!cached && bucket)) &&
+            Number.isSafeInteger(total) && total >= INTERACTIVE_RANGE_MIN &&
             end === COLD_PREFIX_BYTES - 1 && /^"[a-f0-9]{64}"$/.test(etag)) {
+            if (cached) prepareDecoder?.()
             const readPinnedRange = async (begin: number, end: number, signal: AbortSignal) => {
                 const response = await fetch(url, {
                     headers: { ...await getHeaders(), range: `bytes=${begin}-${end - 1}` },
@@ -303,33 +310,36 @@ export async function openSource(
                 if (!owner.isCurrent() || data.byteLength !== end - begin) throw new Error('Incomplete source range')
                 return new Uint8Array(data)
             }
-            // Non-linearized PDFs usually need the final chunk for startxref.
-            // The validated prefix headers already identify the exact revision.
-            const tailStart = Math.floor((total - 1) / COLD_PREFIX_BYTES) * COLD_PREFIX_BYTES
+            // The final chunk points to the PDF index. For large files, read
+            // several adjacent chunks together so the decoder can walk the
+            // index without a network round trip for each chunk.
+            const finalChunk = Math.floor((total - 1) / COLD_PREFIX_BYTES) * COLD_PREFIX_BYTES
+            const tailStart = total > SMALL_MAX ? finalChunk + COLD_PREFIX_BYTES - LARGE_PDF_TAIL_BYTES : finalChunk
             const readAhead = new AbortController()
             const tailSignal = AbortSignal.any([readAhead.signal, AbortSignal.timeout(20_000), ...(signal ? [signal] : [])])
-            const tail = readPinnedRange(tailStart, total, tailSignal).catch(() => null)
-            let tailRetry: Promise<Uint8Array> | undefined
+            const tail = total > SMALL_MAX && scope && hasLargePdfReader?.(scope, etag)
+                ? null
+                : readPinnedRange(tailStart, total, tailSignal).catch(() => null)
             const prefix = await probe.arrayBuffer().catch(() => null)
             if (!activeOpen() || !prefix || prefix.byteLength !== COLD_PREFIX_BYTES) {
                 readAhead.abort()
-                return activeOpen() ? fullFetch(etag, total) : changed
+                if (!activeOpen()) return changed
+                return total > SMALL_MAX
+                    ? { kind: 'error', detail: 'Incomplete source prefix', retryable: true }
+                    : fullFetch(etag, total)
             }
             const readRange = async (begin: number, end: number, signal: AbortSignal) => {
-                if (begin !== tailStart || end !== total) return readPinnedRange(begin, end, signal)
+                if (begin < tailStart || end > total) return readPinnedRange(begin, end, signal)
                 signal.throwIfAborted()
                 const prefetched = await tail
                 signal.throwIfAborted()
-                readAhead.signal.throwIfAborted()
-                // If the early read failed, let the active consumer try its pinned range once.
-                const data = prefetched ?? await (tailRetry ??= readPinnedRange(begin, end, signal))
-                signal.throwIfAborted()
+                if (!prefetched) return readPinnedRange(begin, end, signal)
                 if (!owner.isCurrent()) throw new Error('The account or relay changed')
                 // PDF.js can transfer the result to its worker.
-                return data.slice()
+                return prefetched.slice(begin - tailStart, end - tailStart)
             }
             const fillOfflineCache = () => {
-                if (!owner.isCurrent() || offlineFills.has(key)) return
+                if (!bucket || total > SMALL_MAX || !owner.isCurrent() || offlineFills.has(key)) return
                 const fill = { etag, abort: new AbortController() }
                 const current = () => owner.isCurrent() && offlineFills.get(key) === fill
                 offlineFills.set(key, fill)
