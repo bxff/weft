@@ -123,6 +123,14 @@ jobs:
           exit "$result"
         env:
           PUBLIC_GUARDED_SAVES: "0"
+      - name: Retain cold and warm notebook loading benchmark
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: notebook-loading-benchmark-${{ github.run_attempt }}
+          path: test-results/default-shard-*/notebook-loading-*/notebook-loading.json
+          if-no-files-found: ignore
+          retention-days: 14
       # Both filename variants have lost their page context in CI. Retain the
       # failing synthetic fixture's full trace without rerunning its Undo.
       - name: Retain photo history navigation diagnostics

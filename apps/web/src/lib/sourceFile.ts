@@ -1,8 +1,9 @@
 /**
  * Source-file (PDF/EPUB underlay) access with a bounded offline cache. Files
  * <= SMALL_MAX are cached whole in a Cache API bucket; bigger files never
- * download whole (pdf.js Range-streams them). Each open makes one 1-byte probe
- * (Range: bytes=0-0 + If-None-Match); the etag is the file's revision, so a
+ * download whole (pdf.js Range-streams them). A warm open probes one byte
+ * conditionally. A cold open requests a short prefix that can contain a
+ * complete small file. The etag is the file's revision, so a
  * 304 means the cached copy (or range plan) is current. The Cache API needs a
  * secure context: on plain http `caches` is undefined and everything degrades
  * to plain fetches.
@@ -14,6 +15,7 @@ import { libraryCacheScope } from './library-cache'
 export const SOURCE_CACHE = 'weft-files'
 /** cache whole files up to this size; larger ones range-stream */
 export const SMALL_MAX = 20 * 1024 * 1024
+const COLD_PREFIX_BYTES = 64 * 1024
 /** total bucket budget; least-recently-used entries evict past it */
 export const CACHE_MAX = 300 * 1024 * 1024
 const INDEX_KEY = 'weft-files-index'
@@ -23,7 +25,7 @@ interface SourceOwner {
     isCurrent(): boolean
 }
 
-export type SourceHandle = { kind: 'error'; detail: string } | (SourceOwner & (
+export type SourceHandle = { kind: 'error'; detail: string; retryable?: boolean } | (SourceOwner & (
     /** full bytes in hand (small, cached, or offline fallback). `etag` is the
      *  source revision for keying a rendered-page cache; '' when unknown. */
     | { kind: 'data'; data: ArrayBuffer; etag: string }
@@ -127,9 +129,10 @@ async function putCache(
 }
 
 /** Resolve how to read a document's source file right now. */
-export async function openSource(docId: string): Promise<SourceHandle> {
+export async function openSource(docId: string, prepareDecoder?: () => void): Promise<SourceHandle> {
     const relay = apiBase()
     const startingScope = libraryCacheScope()
+    const retryableStatus = (status: number) => status === 429 || status >= 500
     const changed: SourceHandle = { kind: 'error', detail: 'The account or relay changed' }
     let headers: Record<string, string>
     try {
@@ -168,41 +171,48 @@ export async function openSource(docId: string): Promise<SourceHandle> {
     }
     if (!owner.isCurrent()) return changed
 
-    // one tiny probe: revalidates the cache and learns size+etag for the plan
+    // Validate the cache or take the first read of a cold source.
     let probe: Response
     try {
         probe = await fetch(url, {
             cache: 'no-store',
             headers: {
                 ...headers,
-                range: 'bytes=0-0',
+                range: cached ? 'bytes=0-0' : `bytes=0-${COLD_PREFIX_BYTES - 1}`,
                 ...(cachedEtag ? { 'if-none-match': cachedEtag } : {}),
             },
         })
     } catch (e) {
         if (!owner.isCurrent()) return changed
         if (cached) return readCached()
-        return { kind: 'error', detail: String(e) }
+        return { kind: 'error', detail: String(e), retryable: true }
     }
 
     if (!owner.isCurrent()) return changed
 
-    // fetch the whole file (auth valid now), cache if small
+    const readSource = async (response: Response, etag: string, expectedSize?: number): Promise<SourceHandle> => {
+        const data = await response.arrayBuffer().catch(() => null)
+        if (!owner.isCurrent()) return changed
+        if (!data || (expectedSize !== undefined && data.byteLength !== expectedSize)) {
+            return { kind: 'error', detail: 'Incomplete source response', retryable: true }
+        }
+        if (bucket && etag && data.byteLength <= SMALL_MAX) {
+            await putCache(bucket, key, data, etag, response.headers.get('content-type'))
+        }
+        return owner.isCurrent() ? { ...owner, kind: 'data', data, etag } : changed
+    }
+
+    // Download a cacheable source whose prefix did not cover the file.
     const fullFetch = async (etagHint: string): Promise<SourceHandle> => {
         try {
+            prepareDecoder?.()
             const full = await fetch(url, { headers: await getHeaders(), cache: 'no-store' })
             if (!owner.isCurrent()) return changed
             if (full.status === 204) return coldResult()
-            if (!full.ok) return { kind: 'error', detail: `file fetch ${full.status}` }
-            const data = await full.arrayBuffer()
-            if (!owner.isCurrent()) return changed
-            const etag = full.headers.get('etag') ?? etagHint
-            if (bucket && etag && data.byteLength <= SMALL_MAX) {
-                await putCache(bucket, key, data, etag, full.headers.get('content-type'))
-            }
-            return !owner.isCurrent() ? changed : { ...owner, kind: 'data', data, etag }
+            if (!full.ok) return { kind: 'error', detail: `file fetch ${full.status}`, retryable: retryableStatus(full.status) }
+            return await readSource(full, full.headers.get('etag') ?? etagHint)
         } catch (e) {
-            return { kind: 'error', detail: String(e) }
+            return owner.isCurrent() ? { kind: 'error', detail: String(e), retryable: true } : changed
         }
     }
     const coldResult = async (): Promise<SourceHandle> => {
@@ -218,31 +228,32 @@ export async function openSource(docId: string): Promise<SourceHandle> {
     if (probe.status === 304 && cached) return readCached()
     if (probe.status === 204) return coldResult()
     if (probe.status === 200) {
-        // a server that ignored the Range handed us the whole body: use it
-        const etag = probe.headers.get('etag') ?? ''
-        const data = await probe.arrayBuffer()
-        if (!owner.isCurrent()) return changed
-        if (bucket && etag && data.byteLength <= SMALL_MAX) {
-            await putCache(bucket, key, data, etag, probe.headers.get('content-type'))
-        }
-        return !owner.isCurrent() ? changed : { ...owner, kind: 'data', data, etag }
+        prepareDecoder?.()
+        return readSource(probe, probe.headers.get('etag') ?? '')
     }
     if (probe.status === 206) {
         const etag = probe.headers.get('etag') ?? ''
-        const total = Number(probe.headers.get('content-range')?.split('/')[1] ?? 0)
-        void probe.body?.cancel()
-        // the cached copy (if any) failed revalidation: it predates a re-import
+        const range = /^bytes 0-(\d+)\/(\d+)$/.exec(probe.headers.get('content-range') ?? '')
+        const end = Number(range?.[1] ?? -1)
+        const total = Number(range?.[2] ?? 0)
+        // A cached copy that failed revalidation belongs to an old revision.
         if (bucket && cached) {
             await bucket.delete(key)
             dropIndex(key)
         }
-        // total===0 means a stripped/absent content-range (proxy): fetch whole
-        // rather than hand pdf.js a size-0 range plan.
+        if (!owner.isCurrent()) {
+            void probe.body?.cancel()
+            return changed
+        }
+        if (total > 0 && total <= COLD_PREFIX_BYTES && end === total - 1) {
+            prepareDecoder?.()
+            return readSource(probe, etag, total)
+        }
+        void probe.body?.cancel()
+        // With no usable Content-Range, fall back to the whole-file path.
         if (total === 0 || total <= SMALL_MAX) return fullFetch(etag)
-        // the giant class: never download whole. Pass a header supplier so
-        // each range gets a current bearer and a long session doesn't 401.
-        return !owner.isCurrent() ? changed : { ...owner, kind: 'range', url, getHeaders, size: total, etag }
+        return { ...owner, kind: 'range', url, getHeaders, size: total, etag }
     }
     if (cached && probe.status >= 500) return readCached()
-    return { kind: 'error', detail: `file probe ${probe.status}` }
+    return { kind: 'error', detail: `file probe ${probe.status}`, retryable: retryableStatus(probe.status) }
 }

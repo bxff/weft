@@ -4,7 +4,7 @@
  */
 
 import type { LabelDraftState } from './label-drafts'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import type React from 'react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
@@ -116,7 +116,8 @@ import { useInteracting } from './use-interacting'
 import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
 import { guardedPageScope } from '../auth'
 import { apiBase } from '../settings'
-import { authHeaders, fetchBlobUrl } from '../authedAsset'
+import { assetHeadersMatchSelection, authHeaders } from '../authedAsset'
+import { libraryCacheScope } from '../library-cache'
 import { idb } from '../idb'
 import { openSource } from '../sourceFile'
 import { HistoryPanel } from './HistoryPanel'
@@ -311,68 +312,74 @@ function PageChrome({
     onPdfSize?: (w: number, h: number) => void
 }) {
     const pdfIndex = pdfSourcePageIndex(meta)
-    const [pdfImage, setPdfImage] = useState<string | null>(null)
-    const [templateSrc, setTemplateSrc] = useState<string | null>(null)
-    // source PDF is tablet-only (not on the cloud): show a banner instead of a
-    // silent blank underlay
-    const [sourceCold, setSourceCold] = useState(false)
+    const pdfSource = useMemo(() => ({ docId, docType: meta.docType, index: pdfIndex }),
+        [docId, meta.docType, pdfIndex])
+    const [pdfImage, setPdfImage] = useState<{ source: typeof pdfSource; data: string } | null>(null)
+    // A tablet-only source has no usable PDF body on the relay yet.
+    const [coldSource, setColdSource] = useState<typeof pdfSource | null>(null)
+    const templateSelection = useMemo(() => ({ name: meta.template }), [meta.template])
+    const [template, setTemplate] = useState<(
+        { selection: typeof templateSelection; dsl: RmTemplate } | { selection: typeof templateSelection; url: string }
+    ) | null>(null)
 
-    // Fetch keyed on template identity only (not geo): a template's DSL/bytes
-    // don't change as the page grows. Parsed JSON DSL is held in state and
-    // re-rendered for the current geometry in the split effect below; image
-    // templates are geo-independent and set the src directly here.
-    const [templateDsl, setTemplateDsl] = useState<RmTemplate | null>(null)
     useEffect(() => {
-        if (!meta.template) {
-            // "Blank" (or no template) must clear the underlay.
-            setTemplateDsl(null)
-            setTemplateSrc(null)
-            return
+        const { name } = templateSelection
+        if (!name) return
+        const abort = new AbortController()
+        const relay = apiBase()
+        let selected = libraryCacheScope()
+        let objectUrl: string | undefined
+        let retry: ReturnType<typeof setTimeout> | undefined
+        let failures = 0
+        const current = () => !abort.signal.aborted && apiBase() === relay && libraryCacheScope() === selected
+        const retrySoon = () => {
+            if (current() && failures < 2) retry = setTimeout(() => void load(), 750 * 2 ** failures++)
         }
-        let cancelled = false
-        void (async () => {
+        const load = async () => {
             try {
-                const resp = await fetch(
-                    `${apiBase()}/api/templates/${encodeURIComponent(meta.template!)}`,
-                    { headers: await authHeaders() },
-                )
-                if (!resp.ok) return
-                const type = resp.headers.get('content-type') ?? ''
-                if (type.includes('json')) {
-                    // Paper Pro JSON template DSL -> client-rendered SVG (below)
-                    const tpl = (await resp.json()) as RmTemplate
-                    if (!cancelled) setTemplateDsl(tpl)
-                } else {
-                    // image template: load through the API as an authed blob (a
-                    // bare <img src> would 401 in cloud mode).
-                    setTemplateDsl(null)
-                    const blob = await fetchBlobUrl(
-                        `/api/templates/${encodeURIComponent(meta.template!)}`,
-                    )
-                    if (blob && !cancelled) setTemplateSrc(blob)
+                const headers = await authHeaders(relay)
+                const scope = libraryCacheScope()
+                if ((selected !== null && selected !== scope) || !assetHeadersMatchSelection(headers, scope)) return
+                selected = scope
+                if (!current()) return
+                const response = await fetch(`${relay}/api/templates/${encodeURIComponent(name)}`, {
+                    headers, signal: abort.signal,
+                })
+                if (!current()) return
+                if (!response.ok) {
+                    if (response.status === 404 || response.status === 429 || response.status >= 500) retrySoon()
+                    return
                 }
-            } catch (e) {
-                console.warn('template underlay failed:', e)
+                if (response.headers.get('content-type')?.includes('json')) {
+                    const dsl = (await response.json()) as RmTemplate
+                    if (current()) setTemplate({ selection: templateSelection, dsl })
+                } else {
+                    const blob = await response.blob()
+                    if (!current()) return
+                    objectUrl = URL.createObjectURL(blob)
+                    setTemplate({ selection: templateSelection, url: objectUrl })
+                }
+            } catch (error) {
+                if (current()) console.warn('template underlay failed:', error)
+                retrySoon()
             }
-        })()
-        return () => {
-            cancelled = true
         }
-    }, [meta.template])
+        void load()
+        return () => {
+            abort.abort()
+            clearTimeout(retry)
+            if (objectUrl) URL.revokeObjectURL(objectUrl)
+        }
+    }, [templateSelection])
 
-    // RENDER the JSON template to an SVG for the CURRENT geometry. Re-runs on a
-    // page grow (geo.h/geo.w) but does NOT re-fetch — only re-encodes locally.
-    useEffect(() => {
-        if (!templateDsl) return
-        // Anchoring is DESIGN space (1404x1872, centered on the page): stroke-to-
-        // template alignment was verified correct there by the owner, and a
-        // surface-width anchor shifted fixed-offset items (margins, grid origins)
-        // sideways. The pattern still FILLS the whole panel: the viewport spans
-        // the page's real ink width and the renderer tiles repeats (with partial
-        // edge boxes) across it.
+    // Use the same template bytes as the sheet grows. Keep offsets anchored
+    // in the native design space while filling the new geometry.
+    const templateSrc = useMemo(() => {
+        if (!template || template.selection !== templateSelection) return null
+        if ('url' in template) return template.url
         const pageWInk = Math.round(geo.w / RM_SCALE)
         const fillHeight = Math.ceil(geo.h / RM_SCALE)
-        const svg = renderTemplateSvg(templateDsl, {
+        const svg = renderTemplateSvg(template.dsl, {
             width: 1404,
             height: 1872,
             fillHeight,
@@ -384,8 +391,8 @@ function PageChrome({
                 ? (what, err) => console.warn(`template "${meta.template}" skipped ${what}:`, err)
                 : undefined,
         })
-        setTemplateSrc(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`)
-    }, [templateDsl, geo.h, geo.w, meta.template])
+        return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+    }, [template, geo.h, geo.w, templateSelection])
 
     useEffect(() => {
         // EPUBs ride the same path: once opened on-device, xochitl writes the
@@ -393,14 +400,17 @@ function PageChrome({
         // pagination) and /file serves it with PDF preference. An epub that
         // was never opened has no conversion yet -> pdf.js throws -> no
         // underlay until the device generates it.
+        const { docId, index: pdfIndex } = pdfSource
         if (pdfIndex === null) return
         let cancelled = false
         setPdfImage(null)
-        setSourceCold(false)
+        setColdSource(null)
         let retry: ReturnType<typeof setTimeout> | undefined
         let delay = 5000
+        let failures = 0
         let waitingFor: (() => boolean) | undefined
         const load = async () => {
+            let retrying = false
             try {
                 // Resolve the source FIRST (revalidating cache access, sourceFile.ts):
                 // small files come back as whole bytes (cached, offline-capable);
@@ -408,15 +418,37 @@ function PageChrome({
                 // Running this before the rendered-image cache is what makes a
                 // re-imported PDF (new etag) refresh and a cold doc show the
                 // banner instead of a stale underlay.
-                const source = await openSource(docId)
+                let runtime: Promise<[
+                    typeof import('pdfjs-dist'),
+                    typeof import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+                ]> | undefined
+                const loadRuntime = () => runtime ??= Promise.all([
+                    import('pdfjs-dist'),
+                    import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+                ])
+                const source = await openSource(docId, () => {
+                    if (!cancelled) void loadRuntime().catch(() => {})
+                })
                 if (cancelled) return
-                if (source.kind === 'error') throw new Error(source.detail)
+                if (source.kind === 'error') {
+                    if (source.retryable && failures < 2) {
+                        const relay = apiBase()
+                        const scope = libraryCacheScope()
+                        retrying = true
+                        retry = setTimeout(() => {
+                            if (!cancelled && apiBase() === relay && libraryCacheScope() === scope) void load()
+                        }, 750 * 2 ** failures++)
+                        return
+                    }
+                    throw new Error(source.detail)
+                }
+                failures = 0
                 const { scope, isCurrent } = source
                 const active = () => !cancelled && isCurrent()
                 if (!active()) return
                 if (source.kind === 'cold') {
                     waitingFor = isCurrent
-                    setSourceCold(true)
+                    setColdSource(pdfSource)
                     setPdfImage(null)
                     return
                 }
@@ -443,13 +475,13 @@ function PageChrome({
                     }
                     onPdfSize?.(entry.w, entry.h)
                     waitingFor = undefined
-                    setSourceCold(false)
-                    setPdfImage(entry.data)
+                    setColdSource(null)
+                    setPdfImage({ source: pdfSource, data: entry.data })
                     return
                 }
-                const pdfjs = await import('pdfjs-dist')
-                const worker = (await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default
-                pdfjs.GlobalWorkerOptions.workerSrc = worker
+                const [pdfjs, worker] = await loadRuntime()
+                if (!active()) return
+                pdfjs.GlobalWorkerOptions.workerSrc = worker.default
                 const docKey = scope ? `${scope}/${docId}/${rev}` : crypto.randomUUID()
                 const openDoc = async () =>
                     source.kind === 'data'
@@ -491,8 +523,8 @@ function PageChrome({
                 if (!active()) return
                 const data = canvas.toDataURL('image/jpeg', 0.85)
                 waitingFor = undefined
-                setSourceCold(false)
-                setPdfImage(data)
+                setColdSource(null)
+                setPdfImage({ source: pdfSource, data })
                 if (!scope) return
                 try {
                     // drop any older-revision image for this page before caching
@@ -510,7 +542,7 @@ function PageChrome({
             } catch (e) {
                 console.warn('pdf underlay failed:', e)
             } finally {
-                if (waitingFor?.() && !cancelled) scheduleRetry()
+                if (!retrying && waitingFor?.() && !cancelled) scheduleRetry()
             }
         }
         // Source uploads do not broadcast an event. Probe only while this
@@ -528,7 +560,7 @@ function PageChrome({
             cancelled = true
             clearTimeout(retry)
         }
-    }, [meta.docType, pdfIndex, docId])
+    }, [pdfSource, onPdfSize])
 
     return (
         <>
@@ -565,10 +597,11 @@ function PageChrome({
                     }}
                 />
             )}
-            {pdfImage && (
+            {pdfImage?.source === pdfSource && (
                 <img
-                    src={pdfImage}
+                    src={pdfImage.data}
                     alt=""
+                    data-testid="pdf-underlay"
                     draggable={false}
                     style={{
                         position: 'absolute',
@@ -580,7 +613,7 @@ function PageChrome({
                     }}
                 />
             )}
-            {sourceCold && (
+            {coldSource === pdfSource && (
                 <div
                     data-testid="cold-source-banner"
                     style={{
@@ -613,6 +646,13 @@ function PageChrome({
             )}
         </>
     )
+}
+
+const CanvasPageContext = createContext<React.ComponentProps<typeof PageChrome> | null>(null)
+
+function CanvasPageChrome() {
+    const page = useContext(CanvasPageContext)
+    return page ? <><PageChrome {...page} /><TabletWidthGuides geo={page.geo} /></> : null
 }
 
 /** Layer list: visibility eyes + active-layer selection + add. */
@@ -850,8 +890,11 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     } | null>(null)
     const [availableController, setAvailableController] = useState<StudioController | null>(null)
     const [readyController, setReadyController] = useState<StudioController | null>(null)
-    const [geo, setGeo] = useState<PageGeometry | null>(null)
-    const [meta, setMeta] = useState<PageMeta | null>(null)
+    const [canvasPage, setCanvasPage] = useState<{
+        controller: StudioController
+        geo: PageGeometry
+        meta: PageMeta
+    } | null>(null)
     // The tldraw editor is mounted ONCE and reused across page/doc switches;
     // captured here so the session-swap effect can (re)bind to it.
     const [editor, setEditor] = useState<Editor | null>(null)
@@ -976,13 +1019,10 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         setLabelDrafts('none')
         setDraftDownloadFailed(false)
         setSyncDetail({ state: 'connecting', ops: 0, at: Date.now() })
-        setGeo(null)
-        setMeta(null)
         // metadata (template, pdf rect) arrives in the BACKGROUND — the open
         // does not block on the doclist fetch
         controller.onMetaChanged = () => {
-            setMeta(controller.pageMeta)
-            setGeo(controller.getPageGeometry())
+            setCanvasPage({ controller, meta: controller.pageMeta, geo: controller.getPageGeometry() })
         }
         // `cancelled` closes the switch-during-open window: start() resolves
         // even after this effect's cleanup ran (a fast switch, or start()'s own
@@ -999,12 +1039,12 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
             .then((started) => {
                 if (!started || cancelled || replica?.signal.aborted) return
                 const g = controller.getPageGeometry()
-                setGeo(g)
-                setMeta(controller.pageMeta)
+                setCanvasPage({ controller, geo: g, meta: controller.pageMeta })
                 // grow the page as ink arrives (device pages scroll forever)
                 grow = setInterval(() => {
                     const next = controller.getPageGeometry()
-                    setGeo((prev) => (prev && sameRect(prev, next) ? prev : next))
+                    setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, next)
+                        ? { ...prev, geo: next } : prev)
                 }, 2000)
                 // Geometry is stable from the FIRST frame (centered comes from
                 // cache/default, never from late-arriving ink), so one camera
@@ -1052,27 +1092,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     const components = useMemo(
         () => ({
             InFrontOfTheCanvas: () => <DetachedActions controller={controller} />,
-            OnTheCanvas: () =>
-                geo && meta ? (
-                    <>
-                        <PageChrome
-                            geo={geo}
-                            meta={meta}
-                            docId={docId}
-                            onPdfSize={(w, h) => {
-                                const cur = controller.pdfPtSize
-                                if (cur && Math.abs(cur.w - w) < 0.5 && Math.abs(cur.h - h) < 0.5)
-                                    return
-                                controller.pdfPtSize = { w, h }
-                                setGeo((prev) => {
-                                    const next = controller.getPageGeometry()
-                                    return prev && sameRect(prev, next) ? prev : next
-                                })
-                            }}
-                        />
-                        <TabletWidthGuides geo={geo} />
-                    </>
-                ) : null,
+            OnTheCanvas: CanvasPageChrome,
             // weft edits ONE reMarkable page per editor instance (RM pages are
             // the page model; layers are the in-page structure) — tldraw's own
             // multi-page UI would create pages that exist nowhere on the
@@ -1088,8 +1108,20 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
             // when geo/meta change.
             MainMenu: WeftMainMenu,
         }),
-        [geo, meta, docId, WeftMainMenu, controller],
+        [WeftMainMenu, controller],
     )
+
+    const onPdfSize = useCallback((w: number, h: number) => {
+        const current = controller.pdfPtSize
+        if (current && Math.abs(current.w - w) < 0.5 && Math.abs(current.h - h) < 0.5) return
+        controller.pdfPtSize = { w, h }
+        const geo = controller.getPageGeometry()
+        setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, geo)
+            ? { ...prev, geo } : prev)
+    }, [controller])
+    const underlay = useMemo(() => canvasPage?.controller === controller
+        ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize }
+        : null, [canvasPage, controller, docId, onPdfSize])
 
     return (
         <div className="wf-editor-surface fixed inset-0" data-testid="editor-root">
@@ -1099,16 +1131,18 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                 falls back to gif/webp/svg/video). Here they gate the file
                 picker/paste/drop to the only image types RM + our asset path
                 support. */}
-            <Tldraw
-                licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
-                {...weftRendererOptions}
-                assetUrls={editorAssets}
-                onMount={setEditor}
-                components={components}
-                overrides={uiOverrides}
-                acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
-                acceptedVideoMimeTypes={NO_VIDEO}
-            />
+            <CanvasPageContext.Provider value={underlay}>
+                <Tldraw
+                    licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
+                    {...weftRendererOptions}
+                    assetUrls={editorAssets}
+                    onMount={setEditor}
+                    components={components}
+                    overrides={uiOverrides}
+                    acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
+                    acceptedVideoMimeTypes={NO_VIDEO}
+                />
+            </CanvasPageContext.Provider>
             </div>
             {pageBlocked && (openProblem === null ? (
                 <div role="status" className="wf-editor-opening wf-editor-surface z-[10000]">
@@ -1220,16 +1254,18 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
             )}
             <LayersPanel controller={controller} />
             <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
-            {meta && (
+            {underlay && (
                 <TemplatePanel
                     docId={docId}
                     pageId={pageId}
-                    current={meta.template ?? null}
+                    current={underlay.meta.template ?? null}
                     onPicked={(name) =>
                         // optimistic: swap the underlay immediately; the cloud
                         // list is already updated and the daemon applies it
                         // on-device from its next doc-list pull.
-                        setMeta((m) => (m ? { ...m, template: name === 'Blank' ? null : name } : m))
+                        setCanvasPage(prev => prev?.controller === controller
+                            ? { ...prev, meta: { ...prev.meta, template: name === 'Blank' ? null : name } }
+                            : prev)
                     }
                 />
             )}
