@@ -7,7 +7,7 @@
  * round-trip verbatim as RawBlocks.
  */
 
-import { type CrdtId, crdtId, crdtIdKey, END_MARKER, RESERVED_CLOCK_FLOOR } from './crdt-id'
+import { type CrdtId, crdtId, crdtIdKey, END_MARKER, RESERVED_CLOCK_FLOOR } from './crdt-id.js'
 import {
     type RmBlock,
     type SceneLineItemBlock,
@@ -15,10 +15,10 @@ import {
     type AuthorIdsBlock,
     readBlocks,
     writeBlocks,
-} from './blocks'
-import { type Line, type Image } from './scene-items'
-import { lww, type LwwValue } from './crdt-id'
-import { SceneTree, buildTree, displayedRootTextBlock } from './scene-tree'
+} from './blocks.js'
+import { type Line, type Image } from './scene-items.js'
+import { lww, type LwwValue } from './crdt-id.js'
+import { SceneTree, buildTree, displayedRootTextBlock } from './scene-tree.js'
 
 export class RmDocument {
     readonly blocks: RmBlock[]

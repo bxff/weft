@@ -5,8 +5,8 @@
  * (not dropped), so unknown fields from newer firmware round-trip byte-exact.
  */
 
-import { DataStream, TagType, UnexpectedTagError, EofError } from './bytes'
-import { type CrdtId, type LwwValue, lww } from './crdt-id'
+import { DataStream, TagType, UnexpectedTagError, EofError } from './bytes.js'
+import { type CrdtId, type LwwValue, lww } from './crdt-id.js'
 
 export interface BlockHeader {
     offset: number

@@ -140,7 +140,7 @@ describe('POST /api/documents/new (#54)', () => {
         expect(doc.parent).toBe('somefolder')
     })
 
-    test('device/api-key callers are forbidden (containment)', async () => {
+    test('device callers are forbidden (containment)', async () => {
         // mint a device token via the session, then try to create with it
         const pr = await fetch(`${base}/api/pair`, {
             method: 'POST',

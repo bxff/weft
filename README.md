@@ -19,3 +19,12 @@ needs a valid key for its domain.
 
 The browser uses the bundled open Noto fonts for tablet text; line wrapping
 can differ from the tablet. Font notices are in [the bundled licenses](./apps/web/static/licenses).
+
+## Notebook integrations
+
+[Use the HTTP API](https://weft.page/docs/api) to create notebooks, edit text, and read page history.
+The [page codec](./packages/rm-format) reads and writes native v6 pages in JavaScript.
+
+To release the codec, bump its workspace version, merge to main, then run the
+**Publish the page codec** workflow. It tests the npm package against a real
+tablet page before publishing through npm's trusted publisher for `release-codec.yml`.

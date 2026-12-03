@@ -6,12 +6,12 @@
  * merges these like any other author's edits.
  */
 
-import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id'
-import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence'
-import type { Text } from './scene-items'
-import { expandItem, paragraphStyleWriteExtra } from './text-doc'
-import type { RmDocument } from './document'
-import { BlockType, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks'
+import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id.js'
+import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
+import type { Text } from './scene-items.js'
+import { expandItem, paragraphStyleWriteExtra } from './text-doc.js'
+import type { RmDocument } from './document.js'
+import { BlockType, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
 const ZERO = crdtId(0, 0)
 const EMPTY = new Uint8Array(0)
@@ -1154,8 +1154,8 @@ function myersScript(a: string[], b: string[], maxD: number): number[] | null {
     const m = b.length
     if (n === 0 && m === 0) return []
     const maxSteps = Math.min(maxD, n + m)
-    const offset = n + m
-    const v = new Int32Array(2 * (n + m) + 1)
+    const offset = maxSteps + 1
+    const v = new Int32Array(2 * offset + 1)
     const trace: Int32Array[] = []
     let foundD = -1
     for (let d = 0; d <= maxSteps; d++) {
