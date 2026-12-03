@@ -162,6 +162,98 @@ test('a PDF opened for one relay cannot use credentials for another', async () =
     }
 })
 
+test('a cancelled PDF probe cannot stop a newer revision from filling its offline cache', async () => {
+    localStorage.setItem('weft-dev-user', 'range-fixture')
+    const size = 1_350_000
+    const oldRequest = Promise.withResolvers<void>()
+    const oldReply = Promise.withResolvers<Response>()
+    const fullRequest = Promise.withResolvers<AbortSignal>()
+    const fullReply = Promise.withResolvers<Response>()
+    const stored = Promise.withResolvers<Response>()
+    Object.defineProperty(globalThis, 'caches', { configurable: true, value: {
+        async open() {
+            return {
+                async match() { return undefined },
+                async put(_key: string, file: Response) { stored.resolve(file) },
+            }
+        },
+    } })
+    const oldEtag = `"${'a'.repeat(64)}"`
+    const newEtag = `"${'b'.repeat(64)}"`
+    const prefix = (etag: string) => new Response(new Uint8Array(65536), {
+        status: 206, headers: { etag, 'content-range': `bytes 0-65535/${size}` },
+    })
+    let probes = 0
+    const mock = mockFetch(async (_input, init) => {
+        if (new Headers(init?.headers).has('range')) {
+            if (++probes === 1) {
+                oldRequest.resolve()
+                return oldReply.promise
+            }
+            return prefix(newEtag)
+        }
+        fullRequest.resolve(init!.signal!)
+        return fullReply.promise
+    })
+    try {
+        const lifetime = new AbortController()
+        const older = openSource('replaced-pdf', undefined, { preferRanges: true, signal: lifetime.signal })
+        await oldRequest.promise
+        const newer = await openSource('replaced-pdf', undefined, { preferRanges: true })
+        if (newer.kind !== 'partial') throw new Error('Expected a partial source')
+        newer.fillOfflineCache()
+        const fill = await fullRequest.promise
+        lifetime.abort()
+        oldReply.resolve(prefix(oldEtag))
+        expect((await older).kind).toBe('error')
+        expect(fill.aborted).toBe(false)
+        fullReply.resolve(new Response(new Uint8Array(size), { headers: { etag: newEtag } }))
+        expect((await stored.promise).headers.get('etag')).toBe(newEtag)
+    } finally {
+        mock.mockRestore()
+    }
+})
+
+test.each(['partial response', 'short same revision', 'different revision'] as const)(
+    'a whole PDF retry validates the response carrying the bytes (%s)', async mode => {
+        localStorage.setItem('weft-dev-user', 'range-fixture')
+        const older = `"${'a'.repeat(64)}"`
+        const newer = `"${'b'.repeat(64)}"`
+        const updates: string[] = []
+        Object.defineProperty(globalThis, 'caches', { configurable: true, value: {
+            async open() {
+                return {
+                    async match() { return undefined },
+                    async put(_key: string, file: Response) { updates.push(file.headers.get('etag')!) },
+                }
+            },
+        } })
+        const mock = mockFetch(async (_input, init) => {
+            if (new Headers(init?.headers).has('range')) {
+                return new Response(new Uint8Array(65536), {
+                    status: 206, headers: { etag: older, 'content-range': 'bytes 0-65535/1350000' },
+                })
+            }
+            return new Response(new Uint8Array(70), {
+                status: mode === 'partial response' ? 206 : 200,
+                headers: { etag: mode === 'different revision' ? newer : older },
+            })
+        })
+        try {
+            const result = await openSource('whole-pdf-retry')
+            if (mode === 'different revision') {
+                expect(result.kind).toBe('data')
+                expect(updates).toEqual([newer])
+            } else {
+                expect(result.kind).toBe('error')
+                expect(updates).toEqual([])
+            }
+        } finally {
+            mock.mockRestore()
+        }
+    },
+)
+
 test('a cold hosted PDF open takes its owner from the authenticated session', async () => {
     localStorage.setItem('weft-clerk-pk', 'pk_test_mock')
     const claims = { sub: 'pdf-reader', iss: 'https://fixture-issuer.test', exp: Date.now() / 1000 + 600 }
