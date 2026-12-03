@@ -11,6 +11,7 @@
 import { apiBase } from './settings'
 import { assetHeadersMatchSelection, authHeaders } from './authedAsset'
 import { libraryCacheScope } from './library-cache'
+import { pausePdfWarmup, pdfByteCache, rememberedPdfRevision, rememberPdfRevision, type PdfRevision } from './pdfByteCache'
 
 export const SOURCE_CACHE = 'weft-files'
 /** cache whole files up to this size; larger ones range-stream */
@@ -39,7 +40,7 @@ export type SourceHandle = { kind: 'error'; detail: string; retryable?: boolean 
           etag: string
           readRange(begin: number, end: number, signal: AbortSignal): Promise<Uint8Array>
           cancelReadAhead(): void
-          fillOfflineCache(): void
+          fillOfflineCache(signal?: AbortSignal): void
       }
     /** hand pdf.js the URL: it Range-streams just the pages it renders */
     | {
@@ -150,6 +151,8 @@ export async function openSource(
         signal?: AbortSignal
     } = {},
 ): Promise<SourceHandle> {
+    pausePdfWarmup()
+    const checkedAt = Date.now()
     const relay = apiBase()
     const startingScope = libraryCacheScope()
     const retryableStatus = (status: number) => status === 429 || status >= 500
@@ -183,6 +186,55 @@ export async function openSource(
     const bucket = scope ? await openBucket() : null
     const cached = bucket ? await bucket.match(key).catch(() => null) : null
     const cachedEtag = cached?.headers.get('etag') ?? null
+    const observedPdf = scope ? rememberedPdfRevision(key) : undefined
+    const hasCachedPdf = observedPdf && observedPdf.size > 0
+    const previousPdf = preferRanges && hasCachedPdf ? observedPdf : undefined
+    const fetchPinnedRange = async (
+        file: PdfRevision, begin: number, end: number, rangeSignal: AbortSignal, priority: 'auto' | 'low' = 'auto',
+    ) => {
+        const response = await fetch(url, {
+            headers: { ...await getHeaders(), range: `bytes=${begin}-${end - 1}` },
+            cache: 'no-store', signal: rangeSignal, priority,
+        })
+        if (rangeSignal.aborted || !owner.isCurrent() || response.status !== 206 ||
+            response.headers.get('etag') !== file.etag ||
+            response.headers.get('content-range') !== `bytes ${begin}-${end - 1}/${file.size}`) {
+            void response.body?.cancel()
+            throw new Error('Source range is unavailable for the original revision')
+        }
+        const data = await response.arrayBuffer()
+        rangeSignal.throwIfAborted()
+        if (!owner.isCurrent() || data.byteLength !== end - begin) throw new Error('Incomplete source range')
+        return new Uint8Array(data)
+    }
+    const localBlocks = (file: PdfRevision) => pdfByteCache(file, owner.isCurrent, (begin, end, rangeSignal) =>
+        fetchPinnedRange(file, begin, end, rangeSignal, 'low'))
+    const pinnedReader = (
+        file: PdfRevision, blocks: ReturnType<typeof pdfByteCache> | null, isCurrent = owner.isCurrent,
+    ) =>
+        async (begin: number, end: number, rangeSignal: AbortSignal) => {
+            const data = await blocks?.read(begin, end)
+            rangeSignal.throwIfAborted()
+            if (!isCurrent()) throw new Error('The source revision, account, or relay changed')
+            return data ?? fetchPinnedRange(file, begin, end, rangeSignal)
+        }
+    const readCachedPdf = async (): Promise<SourceHandle | null> => {
+        if (!previousPdf || !activeOpen()) return null
+        const current = () => {
+            const latest = rememberedPdfRevision(key)
+            return owner.isCurrent() && latest?.etag === previousPdf.etag && latest.size === previousPdf.size
+        }
+        if (!current()) return null
+        const blocks = localBlocks(previousPdf)
+        const initialData = await blocks.read(0, COLD_PREFIX_BYTES)
+        if (!initialData || !activeOpen() || !current()) return null
+        return {
+            ...owner, isCurrent: current, kind: 'partial', size: previousPdf.size, etag: previousPdf.etag, initialData,
+            readRange: pinnedReader(previousPdf, blocks, current),
+            cancelReadAhead() {},
+            fillOfflineCache() {},
+        }
+    }
     const readCached = async (): Promise<SourceHandle> => {
         if (!cached || !activeOpen()) return changed
         const data = await cached.arrayBuffer()
@@ -209,7 +261,7 @@ export async function openSource(
     } catch (e) {
         if (!activeOpen()) return changed
         if (cached) return readCached()
-        return { kind: 'error', detail: String(e), retryable: true }
+        return await readCachedPdf() ?? { kind: 'error', detail: String(e), retryable: true }
     }
 
     if (!activeOpen()) {
@@ -221,6 +273,10 @@ export async function openSource(
         probe.headers.get('etag') !== filling.etag))) {
         filling.abort.abort()
         offlineFills.delete(key)
+    }
+    if (hasCachedPdf && ([204, 401, 403, 404].includes(probe.status) ||
+        ((probe.status === 200 || probe.status === 206) && probe.headers.get('etag') !== observedPdf.etag))) {
+        rememberPdfRevision({ key, size: 0, etag: '', checkedAt }, observedPdf)
     }
 
     const readSource = async (response: Response, etag: string, expectedSize?: number): Promise<SourceHandle> => {
@@ -291,25 +347,14 @@ export async function openSource(
             prepareDecoder?.()
             return readSource(probe, etag, total)
         }
-        if (preferRanges && (total > SMALL_MAX || (!cached && bucket)) &&
+        if ((total > SMALL_MAX || (preferRanges && !cached && bucket)) &&
             Number.isSafeInteger(total) && total >= INTERACTIVE_RANGE_MIN &&
             end === COLD_PREFIX_BYTES - 1 && /^"[a-f0-9]{64}"$/.test(etag)) {
-            if (cached) prepareDecoder?.()
-            const readPinnedRange = async (begin: number, end: number, signal: AbortSignal) => {
-                const response = await fetch(url, {
-                    headers: { ...await getHeaders(), range: `bytes=${begin}-${end - 1}` },
-                    cache: 'no-store', signal,
-                })
-                if (signal.aborted || !owner.isCurrent() || response.status !== 206 || response.headers.get('etag') !== etag ||
-                    response.headers.get('content-range') !== `bytes ${begin}-${end - 1}/${total}`) {
-                    void response.body?.cancel()
-                    throw new Error('Source range is unavailable for the original revision')
-                }
-                const data = await response.arrayBuffer()
-                signal.throwIfAborted()
-                if (!owner.isCurrent() || data.byteLength !== end - begin) throw new Error('Incomplete source range')
-                return new Uint8Array(data)
-            }
+            if (cached || !preferRanges) prepareDecoder?.()
+            const file = { key, etag, size: total, checkedAt }
+            const blocks = total > SMALL_MAX && scope ? localBlocks(file) : null
+            if (blocks) rememberPdfRevision(file, observedPdf)
+            const readPinnedRange = pinnedReader(file, blocks)
             // The final chunk points to the PDF index. For large files, read
             // several adjacent chunks together so the decoder can walk the
             // index without a network round trip for each chunk.
@@ -338,14 +383,18 @@ export async function openSource(
                 // PDF.js can transfer the result to its worker.
                 return prefetched.slice(begin - tailStart, end - tailStart)
             }
-            const fillOfflineCache = () => {
-                if (!bucket || total > SMALL_MAX || !owner.isCurrent() || offlineFills.has(key)) return
+            const fillOfflineCache = (lifetime?: AbortSignal) => {
+                if (total > SMALL_MAX) {
+                    blocks?.fill(lifetime)
+                    return
+                }
+                if (!bucket || !owner.isCurrent() || offlineFills.has(key)) return
                 const fill = { etag, abort: new AbortController() }
                 const current = () => owner.isCurrent() && offlineFills.get(key) === fill
                 offlineFills.set(key, fill)
                 void (async () => {
                     const response = await fetch(url, {
-                        headers: await getHeaders(), cache: 'no-store',
+                        headers: await getHeaders(), cache: 'no-store', priority: 'low',
                         signal: AbortSignal.any([fill.abort.signal, AbortSignal.timeout(300_000)]),
                     })
                     if (!current() || response.status !== 200 || response.headers.get('etag') !== etag) {
@@ -367,6 +416,10 @@ export async function openSource(
         if (total === 0 || total <= SMALL_MAX) return fullFetch(etag, total || undefined)
         return { ...owner, kind: 'range', url, getHeaders, size: total, etag }
     }
-    if (cached && probe.status >= 500) return readCached()
+    if (probe.status >= 500) {
+        if (cached) return readCached()
+        const local = await readCachedPdf()
+        if (local) return local
+    }
     return { kind: 'error', detail: `file probe ${probe.status}`, retryable: retryableStatus(probe.status) }
 }
