@@ -2835,8 +2835,10 @@ export function startCloud(
               body.bytes,
               client,
               nativeProof !== undefined,
+              nativeProof?.historyToken,
             );
             if ("conflict" in result) {
+              if (result.authorizationChanged) return json({ error: "unauthorized" }, 401);
               if (nativeProof && (result.modeChanged || base.startsWith("ops:"))) {
                 return json({
                   reason: "missing-tablet-base", currentRevision: result.conflict,
