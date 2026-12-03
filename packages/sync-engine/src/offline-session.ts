@@ -1705,10 +1705,11 @@ export class OfflineSession {
                 // The first view may use a coherent tail fetched while the
                 // checkpoint streamed. Close that observation window before
                 // publishing local work or reporting the page as synced.
-                if ((tail === 'early' || (tail === 'live' && this.pendingOps.length)) &&
-                    gen === this.generation && !this.disposed) {
-                    await this.pullOps(gen)
+                if (tail && (tail !== 'live' || this.pendingOps.length) && gen === this.generation && !this.disposed) {
+                    const scope = tail === 'live' ? undefined : tail.scope
+                    await this.pullOps(gen, false, undefined, true, scope)
                     await this.pendingWrites
+                    this.verifyPullScope(scope)
                 }
                 if (gen !== this.generation || this.disposed || !this.pendingLocallyCommitted) return
                 // Cache-primary promotion can adopt a guarded queue during the pull.
@@ -2348,6 +2349,10 @@ export class OfflineSession {
         this.parkedRepairs.delete(patch.shapeId)
     }
 
+    private verifyPullScope(scope?: string): void {
+        if (scope !== undefined && this.opts.eraseEvidenceScope?.() !== scope) throw this.heldForRelayAuthority()
+    }
+
     /** Stage the snapshot and its operation tail before replacing the current page. */
     private async pullOps(
         gen: number,
@@ -2362,7 +2367,9 @@ export class OfflineSession {
             complete?: (snapshotOpSeq: number) => void
         },
         persistCheckpoint = true,
-    ): Promise<false | 'live' | 'early'> {
+        readScope?: string,
+    ): Promise<false | 'live' | { scope?: string }> {
+        this.verifyPullScope(readScope)
         const active = () => gen === this.generation && !this.disposed && receiptFold?.active?.() !== false
         const connection = this.transport.pageEventsConnection
         const imageScope = this.imagePrefix()
@@ -2447,7 +2454,7 @@ export class OfflineSession {
                     if (evidence) observeTail(...evidence)
                     return records
                 } }
-            })
+            }, readScope)
         // Account binding and exact-save admission need their original
         // checkpoint read, followed by its fully scoped operation proof.
         const overlapColdTail = !this.bootstrapped && !connection && !forceTail && !receiptFold && !exactScope &&
@@ -2515,16 +2522,18 @@ export class OfflineSession {
             const tailAuthorityExpected = expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined)
             if (skipTail) records = []
             else if (snap && coldTail?.seq === snap.seq && coldTail.opSeq === snap.opSeq && tailAuthorityExpected === undefined) {
+                readScope = scopeAtStart ?? readScope
                 records = await coldTail.take()
-                if (scopeAtStart && this.opts.eraseEvidenceScope?.() !== scopeAtStart) throw this.heldForRelayAuthority()
+                this.verifyPullScope(readScope)
                 earlyTail = true
             } else {
                 records = await this.transport.opsSince!(this.docId, this.pageId,
                     snap?.opSeq ?? (replayedFromStart ? 0 : this.opCursor), snap?.seq ?? (replayedFromStart ? 0 : this.lastSnapshotSeq),
-                    observeTail, tailAuthorityExpected)
+                    observeTail, tailAuthorityExpected, readScope)
             }
         } catch (e) {
             if (!active()) return false
+            this.verifyPullScope(readScope)
             if (!(e instanceof EngineFailure) || (e.error._tag !== 'OpsTruncated' && e.error._tag !== 'CheckpointChanged')) throw e
             // The checkpoint may have advanced between the snapshot and tail requests.
             resetInkHistory = true
@@ -2538,10 +2547,11 @@ export class OfflineSession {
             resetExactAuthority ||= belongsToNewExactAuthority()
             reset ||= this.bootstrapped && (belongsToNewImageAuthority() || resetExactAuthority)
             records = await this.transport.opsSince!(this.docId, this.pageId, snap?.opSeq ?? 0, snap?.seq ?? 0,
-                observeTail, expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined))
+                observeTail, expectedAuthority ?? observed ?? (resetExactAuthority ? snapshotAuthority : undefined), readScope)
         }
         while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
+        this.verifyPullScope(readScope)
         if (forcePhotoCheckpoint && !this.imagePublication && !this.photoReady(gen)) return false
         if (receiptFold?.scope && (snapshotScope !== receiptFold.scope || tailScope !== receiptFold.scope ||
             snapshotAuthority !== tailAuthority ||
@@ -2848,7 +2858,8 @@ export class OfflineSession {
                 ? this.opts.onPatchBatch([patch])
                 : this.opts.onPatch(patch))
         }
-        return earlyTail ? 'early' : skipTail ? 'live' : false
+        this.verifyPullScope(readScope)
+        return earlyTail ? { scope: readScope } : skipTail ? 'live' : false
     }
 
     /** Apply a decoded op batch: ink via the proven differ/reconcile path

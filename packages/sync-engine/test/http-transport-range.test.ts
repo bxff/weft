@@ -140,6 +140,60 @@ test('a scoped early tail cannot verify the checkpoint under a different account
     }
 })
 
+test.each(['available', 'conditional', 'rewind'] as const)(
+    'an account switch cannot put another account in the first page (%s)',
+    async cut => {
+        const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
+        const bytes = encodeSnapshot(RmDocument.empty(authorUuid).serialize(), { shapes: [] })
+        let scope = 'original'
+        let calls = 0
+        const keepSocketOffline = Promise.withResolvers<string>()
+        const status = Promise.withResolvers<string>()
+        const reads: string[] = []
+        const server = Bun.serve({
+            hostname: '127.0.0.1', port: 0,
+            fetch(request) {
+                const endpoint = new URL(request.url).pathname.split('/').at(-1)
+                const account = request.headers.get('authorization')?.slice('Bearer '.length)
+                reads.push(`${endpoint}:${account}`)
+                if (endpoint === 'snapshot') {
+                    const headers = { 'x-snapshot-seq': '2', 'x-snapshot-op-seq': '4' }
+                    if (request.headers.has('x-if-snapshot-seq-gt')) {
+                        if (cut === 'conditional') scope = 'other'
+                        return new Response(null, { status: 304, headers })
+                    }
+                    return new Response(bytes, { headers })
+                }
+                if (cut === 'rewind' && account === 'original') {
+                    scope = 'other'
+                    return Response.json({ head: 4, snapshotSeq: 3, ops: [] })
+                }
+                return Response.json({ head: 4, snapshotSeq: 2, ops: [] })
+            },
+        })
+        const transport = new HttpTransport({
+            baseUrl: server.url.origin,
+            getAuthToken: () => calls++ === 0 ? keepSocketOffline.promise : scope,
+            scopeForBearer: token => token,
+        })
+        const session = await OfflineSession.open(new MemoryStorage(), transport, 'doc', 'page', {
+            clientId: 'client', authorUuid, eraseEvidenceScope: () => scope, onPatch() {},
+            onPageAvailable: () => { if (cut === 'available') scope = 'other' },
+            onStatus: ({ state }) => status.resolve(state),
+        })
+        try {
+            expect(['offline', 'error']).toContain(await status.promise)
+            expect(reads).toEqual(cut === 'conditional'
+                ? ['snapshot:original', 'ops:original', 'snapshot:original'] : ['snapshot:original', 'ops:original'])
+        } finally {
+            session.dispose()
+            transport.close()
+            keepSocketOffline.resolve('original')
+            server.stop(true)
+        }
+    },
+)
+
 test.each(['stable', 'rewind', 'truncation', 'older relay'] as const)(
     'collecting a fixed operation range: %s',
     async (scenario) => {

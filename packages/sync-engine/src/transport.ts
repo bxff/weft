@@ -148,6 +148,7 @@ export interface Transport {
         page: string,
         ifSeqGt?: number,
         observeAuthority?: ObservePageAuthority,
+        expectedReadScope?: string,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null>
     /** Send a previously staged publication, with no legacy fallback. */
     readonly usesRelayIncarnation?: boolean
