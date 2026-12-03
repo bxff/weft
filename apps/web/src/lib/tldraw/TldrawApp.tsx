@@ -4,7 +4,7 @@
  */
 
 import type { LabelDraftState } from './label-drafts'
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
@@ -1066,6 +1066,14 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     const openProblem = fatalProblem ?? (openOffline ? 'This page is unavailable offline.'
         : syncDetail.controller === controller && syncDetail.state === 'error'
           ? (syncDetail.detail ?? 'Unable to load the page.') : null)
+    const pageKey = `${docId}/${pageId}`
+    const lastOpenedPage = useRef<string | null>(null)
+    useLayoutEffect(() => {
+        // Both the session data and the rendered canvas must be ready.
+        if (!pageBlocked) lastOpenedPage.current = pageKey
+    }, [pageBlocked, pageKey])
+    const switchingPage = pageBlocked && openProblem === null &&
+        lastOpenedPage.current !== null && lastOpenedPage.current !== pageKey
     const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null
     async function copyConflictDraft() {
         if (!conflictDraft || !navigator.clipboard) return
@@ -1214,8 +1222,14 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         : null, [canvasPage, controller, docId, onPdfSize])
 
     return (
-        <div className="wf-editor-surface fixed inset-0" data-testid="editor-root">
-            <div style={{ position: 'absolute', inset: 0 }} inert={pageBlocked}>
+        <div
+            className={`wf-editor-surface fixed inset-0${switchingPage ? ' wf-editor-switching' : ''}`}
+            data-testid="editor-root"
+        >
+            <div
+                style={{ position: 'absolute', inset: 0 }}
+                inert={pageBlocked}
+            >
             {/* acceptedImage/VideoMimeTypes are TOP-LEVEL <Tldraw> props in
                 tldraw 5 (NOT `options` — that's silently ignored and the picker
                 falls back to gif/webp/svg/video). Here they gate the file
@@ -1235,8 +1249,10 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
             </CanvasPageContext.Provider>
             </div>
             {pageBlocked && (openProblem === null ? (
-                <div role="status" className="wf-editor-opening wf-editor-surface z-[10000]">
-                    <span className="sr-only">Opening this page</span>
+                <div role="status" className={switchingPage
+                    ? 'wf-editor-opening wf-editor-opening--switch'
+                    : 'wf-editor-opening wf-editor-surface z-[10000]'}>
+                    <span className={switchingPage ? undefined : 'sr-only'}>Opening this page</span>
                 </div>
             ) : (
                 <div
