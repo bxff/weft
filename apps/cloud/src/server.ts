@@ -1422,7 +1422,7 @@ export function startCloud(
       // The daemon materializes create-marked entries on the tablet.
       if (path === "/api/documents/new" && req.method === "POST") {
         if (auth.via === "device") return json({ error: "Account credential required" }, 403);
-        const payload = await readJson(req, 16 * 1024);
+        const payload = req.body ? await readJson(req, 16 * 1024) : { text: "{}" };
         if ("error" in payload) return payload.error;
         const body = JSON.parse(payload.text);
         if (!body || typeof body !== "object" || Array.isArray(body) ||

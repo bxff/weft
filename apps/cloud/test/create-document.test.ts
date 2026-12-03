@@ -116,6 +116,12 @@ describe('POST /api/documents/new (#54)', () => {
         expect(ch!.originClientId).toBe('web-new')
     })
 
+    test('an empty POST keeps the default notebook creation behavior', async () => {
+        const response = await fetch(`${base}/api/documents/new`, { method: 'POST', headers: SESSION })
+        expect(response.status).toBe(200)
+        expect((await response.json()).doc.name).toBe('Untitled')
+    })
+
     test('creates a folder: CollectionType-ish entry with no pages', async () => {
         const r = await fetch(`${base}/api/documents/new`, {
             method: 'POST',

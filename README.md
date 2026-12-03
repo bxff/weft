@@ -25,10 +25,13 @@ can differ from the tablet. Font notices are in [the bundled licenses](./apps/we
 [Use the HTTP API](https://weft.page/docs/api) to create notebooks, edit text, and read page history.
 The [page codec](./packages/rm-format) reads and writes native v6 pages in JavaScript.
 
-For the first npm release, a maintainer of the package scope can run
-`npm run build:package --workspace @weft/rm-format` and
-`npm publish ./packages/rm-format/dist/npm --access public`. In the package’s
-npm settings, add `bxff/weft` and `release-codec.yml` as a trusted publisher
-with **Allow npm publish**. For later releases, bump the codec version, merge
-to main, and run **Publish the page codec**. The workflow publishes the
-tarball that passed the installation test.
+To release a version, bump the codec version, merge to main, and run **Publish
+the page codec**. The workflow publishes the tested npm tarball to GitHub
+Releases and prints the installation command in the release notes.
+
+For registry distribution, first publish the built package from an npm
+account with access to the scope. Run `npm run build:package --workspace
+@weft/rm-format` followed by `npm publish ./packages/rm-format/dist/npm
+--access public`. In the package’s npm settings, add `bxff/weft` and
+`release-codec.yml` as a trusted publisher with **Allow npm publish**.
+Select **Also publish to npm** on subsequent runs.
