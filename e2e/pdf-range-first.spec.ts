@@ -397,9 +397,14 @@ test('a cold PDF renders and accepts annotations while the whole offline copy is
     try {
         await page.goto(fixture.path)
         const image = page.locator('[data-testid="pdf-underlay"]')
+        const pdfStatus = page.getByTestId('pdf-page-status')
         await expect.poll(() => ranges.filter(range => range === tailRange).length).toBe(1)
+        await expect(page.getByText('Opening this page', { exact: true })).toBeHidden()
+        await expect(pdfStatus).toHaveText('Loading PDF page…')
+        await expect(image).toHaveCount(0)
         await releasePrefix()
         await expect(image).toBeVisible({ timeout: 5000 })
+        await expect(pdfStatus).toBeHidden()
         expect(ranges[0]).toBe('bytes=0-65535')
         expect(ranges.filter(range => range === tailRange)).toHaveLength(1)
         const receivedBytes = ranges.reduce((sum, range) => {
