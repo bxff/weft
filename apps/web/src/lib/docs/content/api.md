@@ -66,3 +66,21 @@ empty array means there are no newer entries in this feed.
 
 These are read examples for scripts and integrations, not a reference for the
 browser and tablet sync protocol. The API is still evolving.
+
+## Carry handwriting into a revised PDF
+
+With a user API key, POST the revised PDF bytes to
+`/api/documents/{doc}/revision/preview`. Both PDFs must be within 32 MiB and
+650 pages. The original needs a verified page map from the tablet companion.
+The response lists original notebook page IDs in order. Each entry in
+`matches` is a zero-based revised PDF page index or `null`. An automatic match
+must occur exactly once in both PDFs. Use `oldIndices` to display original PDF
+pages and `oldSourceSha256` to verify the source file ETag before comparing.
+
+After review, POST multipart form fields `pdf` (the same bytes) and `choices`
+(a JSON array in original page order) to
+`/api/documents/{doc}/revision?token={previewToken}&name={encodedName}`.
+Use a match, a manually reviewed destination for an unmatched page, or
+`null` to skip. Leave unavailable pages out. Each destination can be used once.
+The receipt contains the new document ID. Repeat the same saved request after
+a lost response. If the original changes before saving, compare it again.
