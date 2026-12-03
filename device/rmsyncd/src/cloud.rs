@@ -6006,6 +6006,7 @@ mod exclusion_tests {
             parent: parent.into(),
             kind: kind.into(),
             pages: vec![],
+            native_tags: None,
             native_deleted_pages: vec![],
             last_modified: None,
             created_time: None,

@@ -69,6 +69,24 @@ test("newer daemon metadata beats an older web edit (LWW is symmetric)", () => {
   expect(byId(merged, "a")!.name).toBe("TabletRename");
 });
 
+test("tablet tags survive web moves and older agents, and an explicit empty report clears them", () => {
+  const s = freshStore();
+  const initial = { id: "a", name: "Notes", parent: "", lastModified: 100 };
+  const tags = { document: ["Travel"], pages: { p1: ["Receipt"] } };
+  put(s, [{ ...initial, nativeTags: tags }], true);
+  put(s, [{ ...initial, name: "Renamed", lastModified: 500, nativeTags: {} }]);
+  const untouched = put(s, [{ ...initial, lastModified: 600 }], true);
+  expect(byId(untouched, "a")!.nativeTags).toEqual(tags);
+
+  const changed = { document: [], pages: { p1: ["Archive"] } };
+  const updated = put(s, [{ ...initial, lastModified: 300, nativeTags: changed }], true);
+  expect(byId(updated, "a")!.nativeTags).toEqual(changed);
+  const cleared = put(s, [{ ...initial, lastModified: 350, nativeTags: {} }], true);
+  expect(byId(cleared, "a")!.nativeTags).toEqual({});
+  const staleTablet = put(s, [{ ...initial, lastModified: 320, nativeTags: tags }], "b".repeat(64));
+  expect(byId(staleTablet, "a")!.nativeTags).toEqual({});
+});
+
 test("tie -> incoming wins (idempotent re-push is a no-op; winning fields travel whole-doc)", () => {
   const s = freshStore();
   put(s, [{ id: "a", name: "One", parent: "", lastModified: 100, zoom: { scale: 1 } }]);
