@@ -128,7 +128,10 @@ leaves the original inbox entry unchanged. A successful stage means the job is
 ready for recovery processing. The watcher records its separate acknowledgment
 after it has verified the durable archive.
 
-The staging receipt reports the directory observed as `ready` or `retained`.
+The staging receipt reports the directory observed as `ready` or `retained`
+and its exact `manifestSha256`. The digest remains the same on a successful
+retry and after the watcher archives the manifest. Persist it with the capture
+ID to identify the expected archive even after the inbox directory has moved.
 Use the capture ID to look up its current name after the watcher moves it.
 Keep retained inputs until the adapter has observed the acknowledgment and
 finished any staging retries for that ID. Before removing inputs that must
@@ -143,7 +146,8 @@ snapshot.
 ## Verify the retained archive before cleanup
 
 ```sh
-weft verify-native-capture /absolute/path/to/recovery/capture-11111111-1111-4111-a111-111111111111
+weft verify-native-capture /absolute/path/to/recovery/capture-11111111-1111-4111-a111-111111111111 \
+  --expect-manifest-sha256 "$manifest_sha256"
 ```
 
 Use the canonical path to the immutable `capture-<uuid>` directory. The
@@ -156,9 +160,10 @@ causes a nonzero exit. The archive and staged inputs are left untouched.
 On success, stdout contains one JSON object with `captureId`, `doc`, `page`,
 `manifestSha256`, and separate `local` and `incoming` results. Each branch
 reports its `pageSha256` and required `images` with their original `name` and
-verified `sha256`. A supervisor can compare the manifest digest with the
-capture it staged before cleaning up the retained input. A raw archive can be
-useful for recovery even if this check fails. Keep the retained input for
+verified `sha256`. Pass the stager's `manifestSha256` as
+`--expect-manifest-sha256` before cleaning up the retained input. The command
+requires the exact receipt digest when that option is supplied. A raw archive
+can be useful for recovery even if this check fails. Keep the retained input for
 inspection in that case.
 
 The check covers the presence and hashes of supported native image resources.

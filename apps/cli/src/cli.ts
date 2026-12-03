@@ -3,7 +3,7 @@
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
  *   weft backup --output NEW_FOLDER | --dry-run
- *   weft verify-native-capture /absolute/path/to/capture-UUID
+ *   weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]
  *   weft setup     --host root@10.11.99.1 [--cloud URL --token chd_...] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
@@ -24,19 +24,19 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const command = process.argv[2]
-const captureUsage = 'weft verify-native-capture /absolute/path/to/capture-UUID'
+const captureUsage = 'weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]'
 if (command === 'verify-native-capture') {
     try {
         const { values, positionals } = parseArgs({
             args: process.argv.slice(3), allowPositionals: true,
-            options: { help: { type: 'boolean', short: 'h' } },
+            options: { help: { type: 'boolean', short: 'h' }, 'expect-manifest-sha256': { type: 'string' } },
         })
         if (values.help) {
             console.log(`Usage: ${captureUsage}`)
         } else {
             if (positionals.length !== 1) throw Error(`Usage: ${captureUsage}`)
             const { verifyNativeCapture } = await import('./native-capture')
-            console.log(JSON.stringify(verifyNativeCapture(positionals[0]!)))
+            console.log(JSON.stringify(verifyNativeCapture(positionals[0]!, values['expect-manifest-sha256'])))
         }
     } catch (error) {
         console.error(error instanceof Error ? error.message : 'Native capture verification failed')

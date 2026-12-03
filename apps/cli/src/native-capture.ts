@@ -142,7 +142,10 @@ function referencedImages(bytes: Uint8Array, label: string) {
     }
 }
 
-export function verifyNativeCapture(directory: string) {
+export function verifyNativeCapture(directory: string, expectedManifestSha256?: string) {
+    if (expectedManifestSha256 !== undefined && !digest.test(expectedManifestSha256)) {
+        throw Error('Expected a lowercase SHA-256 manifest digest')
+    }
     const root = resolve(directory)
     if (!isAbsolute(directory) || directory !== root || realpathSync(root) !== root) {
         throw Error('Use the canonical absolute capture directory with no symlink traversal')
@@ -208,6 +211,10 @@ export function verifyNativeCapture(directory: string) {
         }
 
         const manifest = read(manifestFile, MAX_MANIFEST)
+        const manifestSha256 = sha256(manifest)
+        if (expectedManifestSha256 !== undefined && manifestSha256 !== expectedManifestSha256) {
+            throw Error('Archive manifest does not match the staged capture receipt')
+        }
         const parsed = parseManifest(manifest)
         if (parsed.version !== 1 || !identifier(parsed.captureId) || !identifier(parsed.doc) ||
             !identifier(parsed.page) || basename(root) !== 'capture-' + parsed.captureId.toLowerCase()) {
@@ -219,7 +226,7 @@ export function verifyNativeCapture(directory: string) {
         const incoming = parseBranch(parsed.incoming, 'incoming', files)
         const result = {
             captureId: parsed.captureId, doc: parsed.doc, page: parsed.page,
-            manifestSha256: sha256(manifest), local: verifyBranch(local, 'local'),
+            manifestSha256, local: verifyBranch(local, 'local'),
             incoming: verifyBranch(incoming, 'incoming'),
         }
         checkDirectory()
