@@ -105,6 +105,67 @@ test('account handoff cannot display a prior title or thumbnail for the same not
     }
 })
 
+test('queued cold and warm covers leave room to open a notebook', async ({ page, context, request, baseURL }) => {
+    const user = 'metadata-cover-queue-' + crypto.randomUUID()
+    const notebooks = Array.from({ length: 12 }, (_, index) => ({
+        id: crypto.randomUUID(), name: `Queue notebook ${index}`, type: 'notebook', parent: '',
+        lastModified: Date.now() - index, pages: [{ id: crypto.randomUUID(), template: 'Blank' }],
+    }))
+    const { id: doc, pages: [{ id: first }] } = notebooks[0]
+    const card = page.locator(`a[href="/app/${doc}/${first}"]`)
+    expect((await request.put('/api/documents', { headers: auth(user), data: { documents: notebooks } })).ok()).toBe(true)
+    await Promise.all(notebooks.map(async ({ id, pages: [{ id: pageId }] }) => {
+        expect((await request.put(`/api/documents/${id}/pages/${pageId}/thumbnail`, {
+            headers: auth(user), data: PNG,
+        })).ok()).toBe(true)
+    }))
+    await signIn(context, baseURL!, user)
+    let held = Promise.withResolvers<void>()
+    const allowEditorRoute = Promise.withResolvers<void>()
+    let coverRequests = 0
+    let canceledCovers = 0
+    let editorRouteHeld = false
+    page.on('requestfailed', (request) => {
+        if (request.url().endsWith('/thumbnail')) canceledCovers++
+    })
+    await page.route('**/api/documents/*/pages/*/thumbnail', async (route) => {
+        coverRequests++
+        await held.promise
+        await route.continue().catch(() => {}) // The library can unmount while a request is held.
+    })
+    try {
+        await page.goto('/library')
+        await expect.poll(() => coverRequests).toBe(6)
+        await page.route('**/_app/immutable/nodes/*.js', async (route) => {
+            editorRouteHeld = true
+            await allowEditorRoute.promise
+            await route.continue()
+        })
+        await card.click()
+        await expect.poll(() => editorRouteHeld).toBe(true)
+        await expect.poll(() => canceledCovers).toBe(6)
+        await expect(card).toBeVisible()
+        allowEditorRoute.resolve()
+        await expect(page.getByTestId('sync-status')).toHaveText(/^\s*synced\s*$/i)
+        expect(coverRequests).toBe(6)
+        held.resolve()
+
+        await page.goto('/library')
+        await expect(page.locator('a[href^="/app/"] img')).toHaveCount(notebooks.length)
+        coverRequests = 0
+        held = Promise.withResolvers<void>()
+        await page.reload()
+        await expect(card.locator('img')).toBeVisible()
+        await expect.poll(() => coverRequests).toBe(6)
+        await card.click()
+        await expect(page.getByTestId('sync-status')).toHaveText(/^\s*synced\s*$/i)
+        expect(coverRequests).toBe(6)
+    } finally {
+        allowEditorRoute.resolve()
+        held.resolve()
+    }
+})
+
 test('one notebook list updates the open header, page strip, and canvas without publishing a stale reply', async ({ page, context, request, baseURL }) => {
     const { doc, first, write } = notebook(request)
     const second = crypto.randomUUID()

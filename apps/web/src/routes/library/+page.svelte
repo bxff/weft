@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { page } from '$app/state'
+    import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
     import { transport, cachedDocuments, scopedDocuments, LibrarySelectionChanged } from '$lib/transport'
     import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
@@ -17,6 +17,7 @@
     let unauthorized = $state(false)
     let loaded = $state(false)
     let thumbnailRefresh = $state(0)
+    const openingNotebook = $derived(navigating.to?.route.id === '/app/[doc]/[page]')
     let beforeCoverRevalidate = $state<Promise<void> | undefined>(undefined)
     // The open folder lives in the URL (?folder=...) so leaving for a note and
     // returning lands in the same folder.
@@ -763,6 +764,7 @@
                                     <AuthImg
                                         paths={thumbPaths}
                                         refreshKey={thumbnailRefresh}
+                                        paused={openingNotebook}
                                         beforeRevalidate={beforeCoverRevalidate}
                                         {watchThumbnail}
                                         alt=""
