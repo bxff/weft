@@ -207,7 +207,12 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
     if (!(await file.exists())) return new Response(null, { status: 404, headers });
   }
 
+  // SvelteKit fingerprints these assets. The shell and runtime environment
+  // keep their existing cache policy so each deployment selects its own files.
   headers["content-type"] = file.type;
+  const assetHeaders = rel.startsWith("/_app/immutable/")
+    ? { ...headers, "cache-control": "public, max-age=31536000, immutable" }
+    : headers;
   const encodings = acceptedEncodings(req, ["br", "gzip", "identity"]);
   if (encodings[0] === "gzip" && encodings[1] === "br") {
     const offered = acceptedEncodings(req);
@@ -219,10 +224,10 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
     }
   }
   for (const encoding of encodings) {
-    if (encoding === "identity") return new Response(file, { headers });
+    if (encoding === "identity") return new Response(file, { headers: assetHeaders });
     const encoded = Bun.file(path + (encoding === "br" ? ".br" : ".gz"));
     if (await encoded.exists()) {
-      return new Response(encoded, { headers: { ...headers, "content-encoding": encoding } });
+      return new Response(encoded, { headers: { ...assetHeaders, "content-encoding": encoding } });
     }
   }
   return new Response(null, { status: 406, headers });
