@@ -147,7 +147,7 @@
         padding: var(--inset) var(--inset) var(--inset) calc(var(--inset) + var(--overlap));
         border: 1px solid #2b2d31;
         border-radius: 12px;
-        background: #171719;
+        background: #111113;
         color: var(--gray-b);
         box-shadow: 4px 0 8px #0003;
     }
@@ -165,7 +165,7 @@
         background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='144' height='144'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.43' numOctaves='3' seed='17' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath d='M0 0h144v144H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
         filter: grayscale(1) contrast(1.65);
         mix-blend-mode: soft-light;
-        opacity: .22;
+        opacity: .18;
         pointer-events: none;
         content: '';
     }
