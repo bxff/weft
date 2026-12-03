@@ -83,6 +83,7 @@ test('a visited notebook reloads with the whole browser offline and retains its 
     expect(cached).toContain('/app/shell/shell.html')
     expect(cached).toContain(FONT)
     expect(cached).toContain(STYLED_FONT)
+    expect(cached).toContain('/fonts/rm/NotoSans-Regular.woff2')
     expect(cached.every((path) => path === '/app/shell/shell.html' || path === '/_app/env.js' ||
         path.startsWith('/_app/immutable/') || path.startsWith('/fonts/'))).toBe(true)
 

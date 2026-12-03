@@ -81,7 +81,7 @@ export function withNotebookOfflineManifest(adapter) {
                 if (/\/pdf(?:\.worker\.min)?\.mjs(?:\?url)?$/.test(child)) add(child)
             }
             assets.add(`${fontPath}ShantellSans.ttf`)
-            for (const [directory, extension] of [['rm', '.ttf'], ['projection', '.woff']]) {
+            for (const [directory, extension] of [['rm', '.woff2'], ['projection', '.woff']]) {
                 for (const font of await readdir(`static/fonts/${directory}`)) {
                     if (font.endsWith(extension)) assets.add(`${fontPath}${directory}/${font}`)
                 }

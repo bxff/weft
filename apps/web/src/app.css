@@ -28,43 +28,43 @@
     font-family: 'RM Noto Sans';
     font-style: normal;
     font-weight: 400;
-    font-display: block;
-    src: url('/fonts/rm/NotoSans-Regular.ttf') format('truetype');
+    font-display: swap;
+    src: url('/fonts/rm/NotoSans-Regular.woff2') format('woff2');
 }
 @font-face {
     font-family: 'RM Noto Sans';
     font-style: normal;
     font-weight: 700;
-    font-display: block;
-    src: url('/fonts/rm/NotoSans-Bold.ttf') format('truetype');
+    font-display: swap;
+    src: url('/fonts/rm/NotoSans-Bold.woff2') format('woff2');
 }
 @font-face {
     font-family: 'RM Noto Sans';
     font-style: italic;
     font-weight: 400;
-    font-display: block;
-    src: url('/fonts/rm/NotoSans-Italic.ttf') format('truetype');
+    font-display: swap;
+    src: url('/fonts/rm/NotoSans-Italic.woff2') format('woff2');
 }
 @font-face {
     font-family: 'RM Noto Sans';
     font-style: italic;
     font-weight: 700;
-    font-display: block;
-    src: url('/fonts/rm/NotoSans-BoldItalic.ttf') format('truetype');
+    font-display: swap;
+    src: url('/fonts/rm/NotoSans-BoldItalic.woff2') format('woff2');
 }
 @font-face {
     font-family: 'RM Noto Serif';
     font-style: normal;
     font-weight: 400;
-    font-display: block;
-    src: url('/fonts/rm/NotoSerif-Regular.ttf') format('truetype');
+    font-display: swap;
+    src: url('/fonts/rm/NotoSerif-Regular.woff2') format('woff2');
 }
 @font-face {
     font-family: 'RM Noto Serif';
     font-style: normal;
     font-weight: 700;
-    font-display: block;
-    src: url('/fonts/rm/NotoSerif-Bold.ttf') format('truetype');
+    font-display: swap;
+    src: url('/fonts/rm/NotoSerif-Bold.woff2') format('woff2');
 }
 /*
  ---break---
