@@ -5,10 +5,10 @@
  * serialization; the tree is a derived view for rendering and ordering.
  */
 
-import { type CrdtId, crdtId, crdtIdKey } from './crdt-id'
-import { CrdtSequence } from './crdt-sequence'
-import { type Group, type Text, type Image, type SceneItem, isGroup } from './scene-items'
-import { type RmBlock, type RootTextBlock, toSequenceItem, bytesToUuidLE } from './blocks'
+import { type CrdtId, crdtId, crdtIdKey } from './crdt-id.js'
+import { CrdtSequence } from './crdt-sequence.js'
+import { type Group, type Text, type Image, type SceneItem, isGroup } from './scene-items.js'
+import { type RmBlock, type RootTextBlock, toSequenceItem, bytesToUuidLE } from './blocks.js'
 
 export const ROOT_ID: CrdtId = crdtId(0, 1)
 

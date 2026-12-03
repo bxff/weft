@@ -3,7 +3,7 @@
  * Little-endian throughout. Pure, no I/O.
  */
 
-import { type CrdtId, crdtId } from './crdt-id'
+import { type CrdtId, crdtId } from './crdt-id.js'
 
 export const HEADER_V6 = new TextEncoder().encode(
     'reMarkable .lines file, version=6          ',

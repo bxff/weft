@@ -12,7 +12,7 @@
         token: string; matches: (number | null)[]; pageCount: number; pageIds: string[]
         oldSourceSha256: string; oldIndices: (number | null)[]; unavailable: boolean[]
     }
-    let dialog: HTMLDialogElement
+    let title: HTMLHeadingElement
     let session: ReturnType<typeof importSession>
     let preview = $state.raw<Preview | null>(null)
     let choices = $state<(number | null)[]>([])
@@ -38,9 +38,11 @@
 
     onMount(() => {
         session = importSession(scope)
-        dialog.showModal()
+        const previous = document.activeElement
+        title.focus()
         void compare()
         return () => {
+            if (previous instanceof HTMLElement && previous.isConnected && title.closest('section')?.contains(document.activeElement)) previous.focus()
             session.abort()
             for (const task of tasks) void task.destroy().catch(() => {})
         }
@@ -129,57 +131,62 @@
     }
 </script>
 
-<dialog bind:this={dialog} oncancel={(e) => { if (busy && preview) e.preventDefault(); else close() }}
-    aria-labelledby="revision-title" class="m-auto max-h-[90vh] w-[min(52rem,94vw)] overflow-y-auto border border-gray-5 bg-[var(--gray-0)] p-6 text-sm text-gray-b backdrop:bg-black/70">
-    <h2 id="revision-title" class="text-lg text-gray-f">Carry notes into {file.name}</h2>
+<section aria-labelledby="revision-title" class="border-b border-gray-2 py-4 text-[13px] text-gray-b">
+    <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h2 bind:this={title} tabindex="-1" id="revision-title" class="text-base text-gray-f outline-none">{file.name}</h2>
+        <div class="flex items-baseline gap-4">
+            {#if preview}<button class="wf-link" disabled={busy} onclick={save}>{busy ? 'Saving…' : 'Save new draft'}</button>{/if}
+            <button class="wf-nav" disabled={busy && preview !== null} onclick={close}>Cancel</button>
+        </div>
+    </div>
     {#if preview}
-        <p class="mt-3">{preview.matches.length - unmatched.length} of {preview.matches.length} original pages have an exact, unique match.</p>
-        {#if !showAll && unmatched.length < preview.matches.length}
-            <button class="wf-link mt-2" disabled={busy} onclick={() => {
-                showAll = true
-                if (!oldPdf && preview) openComparison(preview)
-                selectOld(0)
-            }}>Review all pages</button>
-        {/if}
+        <p class="mt-1 text-gray-7">
+            {preview.matches.length - unmatched.length} of {preview.matches.length} pages matched in {original.name}.
+            {#if !reviewPages.length}The original stays in your library.{/if}
+            {#if !showAll && unmatched.length < preview.matches.length}
+                <button class="wf-nav underline" disabled={busy} onclick={() => {
+                    showAll = true
+                    if (!oldPdf && preview) openComparison(preview)
+                    selectOld(0)
+                }}>View all pages</button>
+            {/if}
+        </p>
         {#if reviewPages.length}
-            <p class="my-2">Compare the pages below. Choose a destination to copy a page’s notes at their original positions.</p>
-            <div class="my-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <section>
-                    <label>Original page in {original.name}
-                        <select class="my-2 block w-full border p-1" value={reviewing}
+            <div class="mt-4 grid max-w-4xl grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                    <div class="mb-2 flex flex-wrap items-baseline gap-2">
+                        <label for="original-revision-page">Original</label>
+                        <select id="original-revision-page" aria-label={'Original page in ' + original.name} class="border border-gray-3 bg-gray-0 px-2 py-1" value={reviewing}
                             onchange={e => selectOld(Number(e.currentTarget.value))} disabled={busy}>
-                            {#each reviewPages as i}<option value={i}>{i + 1} · {choices[i] == null ? 'Skip' : 'Carry to page ' + (choices[i]! + 1)}</option>{/each}
+                            {#each reviewPages as i}<option value={i}>Page {i + 1}</option>{/each}
                         </select>
-                    </label>
+                        <a class="wf-nav ml-auto" target="_blank" rel="noopener" href={'/app/' + original.id + '/' + preview.pageIds[reviewing]}>View ink ↗</a>
+                    </div>
                     {#if oldIndex !== null && oldPdf}
                         <RevisionPage document={oldPdf} index={oldIndex} label="Original PDF page" status={(index, state) => left = { index, state }} />
-                    {:else}<p>Notebook page without a source PDF page.</p>{/if}
-                    <a class="wf-link mt-2 inline-block" target="_blank" rel="noopener" href={'/app/' + original.id + '/' + preview.pageIds[reviewing]}>Open original with handwriting ↗</a>
-                </section>
-                <section>
-                    <label>Page in {file.name}
-                        <select class="my-2 block w-full border p-1" bind:value={candidate} disabled={busy}>
-                            {#each Array(preview.pageCount) as _, i}<option value={i}>{i + 1}</option>{/each}
+                    {:else}<p>Notebook page without a PDF background.</p>{/if}
+                </div>
+                <div>
+                    <div class="mb-2 flex flex-wrap items-baseline gap-2">
+                        <label for="new-revision-page">Revision</label>
+                        <select id="new-revision-page" aria-label={'Page in ' + file.name} class="border border-gray-3 bg-gray-0 px-2 py-1" bind:value={candidate} disabled={busy}>
+                            {#each Array(preview.pageCount) as _, i}<option value={i}>Page {i + 1}</option>{/each}
                         </select>
-                    </label>
+                    </div>
                     {#if newPdf}<RevisionPage document={newPdf} index={candidate} label="Revised PDF page" status={(index, state) => right = { index, state }} />{/if}
-                </section>
+                </div>
             </div>
-            <div class="flex flex-wrap items-center gap-3">
-                <button class="wf-link" disabled={busy || !reviewedPair || preview.unavailable[reviewing] || occupied || choices[reviewing] === candidate || (preview.matches[reviewing] != null && preview.matches[reviewing] !== candidate)}
-                    onclick={() => choices[reviewing] = candidate}>Carry notes to page {candidate + 1}</button>
-                <button class="wf-link" disabled={busy || choices[reviewing] == null} onclick={() => choices[reviewing] = null}>Skip original page {reviewing + 1}</button>
-                {#if preview.unavailable[reviewing]}<span>Weft cannot copy the native notes on this page. Sync the original and compare again, or leave this page out.</span>
-                {:else if occupied}<span>This destination already has a match.</span>{/if}
+            <div class="mt-3 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+                <span class="text-gray-7" role="status">{choices[reviewing] == null ? 'Page ' + (reviewing + 1) + ' is skipped.' : 'Notes from page ' + (reviewing + 1) + ' will carry to page ' + (choices[reviewing]! + 1) + '.'}</span>
+                {#if preview.unavailable[reviewing]}<span>Sync the original to make its notes available.</span>
+                {:else if occupied}<span>Another page uses this destination.</span>
+                {:else if choices[reviewing] !== candidate && (preview.matches[reviewing] == null || preview.matches[reviewing] === candidate)}
+                    <button class="wf-link" disabled={busy || !reviewedPair} onclick={() => choices[reviewing] = candidate}>Carry notes to page {candidate + 1}</button>
+                {/if}
+                {#if choices[reviewing] != null}<button class="wf-nav" disabled={busy} onclick={() => choices[reviewing] = null}>Skip page</button>{/if}
             </div>
         {/if}
-        <p class="mt-5">The new draft will carry notes from {choices.filter(v => v !== null).length} pages. The original stays in your library.</p>
-    {/if}
-    {#if busy}<p class="my-3" role="status">{preview ? 'Saving the new draft…' : 'Comparing PDF pages…'}</p>{/if}
-    {#if message}<p role="alert" class="my-3">{message}</p>{/if}
-    <div class="mt-4 flex gap-4">
-        {#if preview}<button class="wf-link" disabled={busy} onclick={save}>Save new draft</button>{/if}
-        {#if message || previewFailed}<button class="wf-link" disabled={busy} onclick={compare}>Compare again</button>{/if}
-        <button class="wf-nav" disabled={busy && preview !== null} onclick={close}>Cancel</button>
-    </div>
-</dialog>
+    {:else if busy}<p class="mt-1 text-gray-7" role="status">Comparing with {original.name}…</p>{/if}
+    {#if message}<p role="alert" class="mt-2">{message}</p>{/if}
+    {#if message || previewFailed}<button class="wf-link mt-2" disabled={busy} onclick={compare}>Compare again</button>{/if}
+</section>

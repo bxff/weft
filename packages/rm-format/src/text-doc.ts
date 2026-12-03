@@ -8,9 +8,9 @@
  * format codes 1/2 toggle bold, 3/4 italic.
  */
 
-import { type CrdtId, crdtId, crdtIdKey, END_MARKER } from './crdt-id'
-import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence'
-import { ParagraphStyle, type Text } from './scene-items'
+import { type CrdtId, crdtId, crdtIdKey, END_MARKER } from './crdt-id.js'
+import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence.js'
+import { ParagraphStyle, type Text } from './scene-items.js'
 
 export interface TextSpan {
     text: string
