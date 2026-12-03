@@ -93,7 +93,7 @@ test('notebook pinch stays with the canvas across page changes', async ({ page, 
         expect(headerPinch).toBe(true)
         expect(openingPinch).toBe(true)
 
-        await page.getByRole('link', { name: /Files/ }).click()
+        await page.getByRole('link', { name: 'Back to Library', exact: true }).click()
         await expect(page).toHaveURL(/\/library$/)
         expect(await sendWheel(page, 'body')).toBe(false)
     } finally {
