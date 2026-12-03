@@ -5,7 +5,7 @@ import { colorPagesPdf } from './pdf-fixture'
 test('drop a revised PDF on its original and choose where to carry unmatched notes', async ({ page, request, baseURL }) => {
     const user = 'review-' + crypto.randomUUID()
     const headers = { authorization: 'Bearer dev:' + user }
-    await page.addInitScript(([url, user]) => {
+    await page.context().addInitScript(([url, user]) => {
         localStorage.setItem('weft-server-url', url)
         localStorage.setItem('weft-dev-user', user)
         localStorage.setItem('weft-clerk-pk', '')
@@ -49,24 +49,34 @@ test('drop a revised PDF on its original and choose where to carry unmatched not
     await page.getByLabel('Choose revised PDF for Draft A').setInputFiles({
         name: 'Abandoned.pdf', mimeType: 'application/pdf', buffer: revised,
     })
-    await expect(page.getByRole('button', { name: 'Save new draft' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Review 1 page', exact: true })).toBeVisible()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
     await page.getByRole('button', { name: 'Cancel' }).click()
     expect(await docs()).toHaveLength(2)
 
     const sourcePath = '**/api/documents/' + v1.id + '/file'
     await page.route(sourcePath, route => route.fulfill({ status: 503 }))
     await card.dispatchEvent('drop', { dataTransfer: files })
-    const review = page.getByRole('region', { name: 'Draft B.pdf' })
-    await expect(review.getByText('2 of 3 pages matched in Draft A.')).toBeVisible()
-    await expect(review.getByRole('button', { name: /Carry notes to page/ })).toBeDisabled()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Review 1 page', exact: true }).click()
+    const review = page.getByRole('dialog')
+    const destination = review.getByLabel('Page in Draft B.pdf')
+    await expect(destination.locator('option:checked')).toHaveText('Choose page…')
+    await expect(review.getByRole('button', { name: 'Save new draft' })).toHaveCount(0)
     await expect(review.getByRole('button', { name: 'Compare again' })).toBeVisible()
     await page.unroute(sourcePath)
     await review.getByRole('button', { name: 'Compare again' }).click()
+    await destination.selectOption({ label: '4' })
     await expect(review.locator('canvas')).toHaveCount(2)
-    await review.getByLabel('Page in Draft B.pdf').selectOption({ label: 'Page 4' })
-    await review.getByRole('button', { name: 'Carry notes to page 4' }).click()
+    // Inspecting the source ink opens the actual editor and must leave this review valid.
+    const inkTab = page.waitForEvent('popup')
+    await review.getByRole('link', { name: /Open handwriting/ }).click()
+    const editor = await inkTab
+    await expect(editor.getByTestId('pdf-underlay')).toBeVisible()
+    await editor.close()
+    await review.getByRole('button', { name: 'Carry notes to page 4', exact: true }).click()
     await review.getByRole('button', { name: 'Save new draft' }).click()
-    await expect(page.getByRole('link', { name: /Draft B/ })).toBeVisible()
+    await expect(page.getByRole('link', { name: /Open Draft B/ })).toBeVisible()
     const v2 = (await docs()).find(d => d.name === 'Draft B')!
     expect(v2.id).not.toBe(v1.id)
     expect(v2.pages).toHaveLength(4)
@@ -75,4 +85,18 @@ test('drop a revised PDF on its original and choose where to carry unmatched not
     expect(await bytes(v2, 1)).not.toEqual(ink)
     expect(await bytes(v1, 0)).toEqual(ink)
     expect(await (await request.get('/api/documents/' + v1.id + '/file', { headers })).body()).toEqual(original)
+
+    // A pure insertion/reorder needs no UI decision or original PDF fetch.
+    const exact = colorPagesPdf(['0 0 1', '1 0 1', '1 0 0', '0 1 0'])
+    let sourceReads = 0
+    await page.route(sourcePath, async route => { sourceReads++; await route.abort() })
+    await page.getByLabel('Choose revised PDF for Draft A', { exact: true }).setInputFiles({
+        name: 'Moved pages.pdf', mimeType: 'application/pdf', buffer: exact,
+    })
+    await expect(page.getByRole('link', { name: /Moved pages/ }).first()).toBeVisible()
+    expect(sourceReads).toBe(0)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    const moved = (await docs()).find(d => d.name === 'Moved pages')!
+    expect(await bytes(moved, 2)).toEqual(ink)
+    expect(await bytes(moved, 3)).toEqual(changedPageInk)
 })

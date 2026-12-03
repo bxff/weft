@@ -29,15 +29,12 @@ You can also import a standalone reMarkable v6 `.rm` page as a one-page
 notebook. A page that references separate image files needs those files and
 cannot be imported on its own.
 
-Once your annotated PDF has synced, drop the next draft onto its library card
-or choose **Revise…**. Weft pairs pages that match exactly once in both
-PDFs, even when their order changes. Changed pages, duplicate pages, and
-inserted notebook pages are left out until you choose a destination. Compare
-the two drafts side by side and use **View ink** to see
-the notes in context.
+Drop a new draft onto its annotated original in the library, or choose **Revise…** on the original.
+Weft saves a separate draft when each original page has an exact, unique match. Inserted pages start blank.
 
-Choose **Save new draft** to create a separate document. Copied strokes keep
-their native coordinates and remain editable. A manually chosen destination
-may need repositioning when the layout has changed. PDF imports accept up to
-32 MiB and 650 pages. Syncing a new PDF to the tablet requires a Weft daemon
-with PDF import support.
+If any pages have changed or repeat, choose **Review** on the original card. Select the destination
+for each page’s notes, or skip it. **Open handwriting** opens the original page in Weft. When available,
+the comparison also shows the tablet’s last synced preview. Choose **Save new draft** when you finish.
+
+Copied handwriting stays editable at its original coordinates. Each PDF can contain up to 650 pages
+and occupy up to 32 MiB. Syncing the result to a tablet requires a Weft companion with PDF import support.
