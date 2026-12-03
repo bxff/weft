@@ -72,6 +72,7 @@ export class HttpTransport implements Transport {
     private pageConnectedHandlers = new Set<() => void>()
     private assetHandlers = new Set<(event?: PageAssetChange) => void>()
     private docListHandlers = new Set<() => void>()
+    private thumbnailHandlers = new Map<string, Set<(scope: string) => void>>()
     private ws: WebSocket | null = null
     private wsBackoff = 500
     private readonly lifetime = new AbortController()
@@ -97,9 +98,10 @@ export class HttpTransport implements Transport {
     /** Exchanges the bearer for a single-use, short-lived WS ticket so the JWT
      *  never rides in the WS URL. Null when signed out or on failure; caller
      *  then connects unauthenticated and the server 401s the upgrade. */
-    private async mintWsTicket(): Promise<string | null> {
+    private async mintWsTicket(): Promise<{ ticket: string; scope: string | null } | null> {
         const token = await this.opts.getAuthToken?.()
         if (!token || this.lifetime.signal.aborted) return null
+        const scope = this.opts.scopeForBearer?.(token) ?? null
         const r = await fetch(this.base + '/api/ws-ticket', {
             signal: AbortSignal.timeout(15_000),
             method: 'POST',
@@ -107,7 +109,7 @@ export class HttpTransport implements Transport {
         })
         if (!r.ok) return null
         const body = (await r.json()) as { ticket?: string }
-        return typeof body.ticket === 'string' ? body.ticket : null
+        return typeof body.ticket === 'string' ? { ticket: body.ticket, scope } : null
     }
 
     private async connectWs(): Promise<void> {
@@ -118,9 +120,13 @@ export class HttpTransport implements Transport {
                 : `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`) + '/ws'
         // browsers can't set headers on a WS upgrade; a long-lived JWT in the URL would
         // leak into proxy/CDN logs, so use a short-lived opaque ticket instead, minted fresh each connect
+        let ticketScope: string | null = null
         try {
-            const ticket = await this.mintWsTicket()
-            if (ticket) wsUrl += `?ticket=${encodeURIComponent(ticket)}`
+            const auth = await this.mintWsTicket()
+            if (auth) {
+                wsUrl += `?ticket=${encodeURIComponent(auth.ticket)}`
+                ticketScope = auth.scope
+            }
         } catch {
             // must not kill the reconnect loop; server 401s and onclose retries with backoff
         }
@@ -129,11 +135,16 @@ export class HttpTransport implements Transport {
         this.ws = ws
         ws.onmessage = (e) => {
             try {
-                const event = JSON.parse(String(e.data)) as PageEvent | PageAssetChange | { type: string }
+                const event = JSON.parse(String(e.data)) as PageEvent | PageAssetChange |
+                    { type: string; doc?: unknown; page?: unknown }
                 if (event.type === 'page.changed' || event.type === 'ops.appended') {
                     for (const handler of this.handlers) handler(event as PageEvent)
                 } else if (event.type === 'page.asset.changed') {
                     for (const handler of this.assetHandlers) handler(event as PageAssetChange)
+                } else if (event.type === 'page.thumbnail.changed' && ticketScope &&
+                    typeof event.doc === 'string' && typeof event.page === 'string') {
+                    const path = `/api/documents/${event.doc}/pages/${event.page}/thumbnail`
+                    for (const handler of this.thumbnailHandlers.get(path) ?? []) handler(ticketScope)
                 } else if (event.type === 'doc.list.changed') {
                     for (const handler of this.docListHandlers) handler()
                 }
@@ -687,6 +698,17 @@ export class HttpTransport implements Transport {
     subscribePageAssets(handler: (event?: PageAssetChange) => void): () => void {
         this.assetHandlers.add(handler)
         return () => this.assetHandlers.delete(handler)
+    }
+
+    /** Watch one visible cover on the account used to open the socket. */
+    subscribeThumbnail(path: string, handler: (scope: string) => void): () => void {
+        const handlers = this.thumbnailHandlers.get(path) ?? new Set()
+        handlers.add(handler)
+        this.thumbnailHandlers.set(path, handlers)
+        return () => {
+            handlers.delete(handler)
+            if (handlers.size === 0) this.thumbnailHandlers.delete(path)
+        }
     }
 
     /** Fires when the daemon/cloud reports the document list changed. */

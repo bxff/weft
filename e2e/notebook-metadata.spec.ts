@@ -248,3 +248,98 @@ for (const delayed of [false, true]) {
         }
     })
 }
+
+for (const delayed of [false, true]) {
+    test(`a thumbnail-only upload updates just its open library cover (delayed 204: ${delayed})`, async ({ page, context, request, baseURL }) => {
+        const { doc, first, write } = notebook(request)
+        const siblingDoc = crypto.randomUUID()
+        const siblingPage = crypto.randomUUID()
+        const user = 'metadata-thumbnail-only-' + doc
+        const cover = `/api/documents/${doc}/pages/${first}/thumbnail`
+        const siblingCover = `/api/documents/${siblingDoc}/pages/${siblingPage}/thumbnail`
+        expect((await request.put('/api/documents', { headers: auth(user), data: {
+            documents: [{ id: siblingDoc, name: 'Existing cover', type: 'notebook', parent: '', lastModified: Date.now(),
+                pages: [{ id: siblingPage, template: 'Blank' }] }],
+        } })).ok()).toBe(true)
+        await write(user, 'Awaiting thumbnail')
+        expect((await request.put(siblingCover, { headers: auth(user), data: PNG })).ok()).toBe(true)
+        await signIn(context, baseURL!, user)
+        await context.addInitScript(() => {
+            const NativeSocket = window.WebSocket
+            window.WebSocket = class extends NativeSocket {
+                constructor(url: string | URL, protocols?: string | string[]) {
+                    super(url, protocols)
+                    if (new URL(url).pathname === '/ws') this.addEventListener('open', () => {
+                        document.documentElement.dataset.librarySocketOpen = '1'
+                    })
+                }
+            }
+        })
+        const miss = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const delivered = Promise.withResolvers<void>()
+        let holdFirst = delayed
+        let coverReads = 0
+        let siblingReads = 0
+        let listReads = 0
+        let notifications = 0
+        page.on('websocket', socket => socket.on('framereceived', ({ payload }) => {
+            if (String(payload).includes('page.thumbnail.changed')) notifications++
+        }))
+        await page.route(`**${cover}`, async (route) => {
+            coverReads++
+            if (!holdFirst) return route.continue()
+            holdFirst = false
+            const response = await route.fetch()
+            expect(response.status()).toBe(204)
+            miss.resolve()
+            await release.promise
+            // A cover wake may have cancelled the stale fetch.
+            await route.fulfill({ response }).catch(() => {})
+            delivered.resolve()
+        })
+        await page.route(`**${siblingCover}`, route => {
+            siblingReads++
+            return route.continue()
+        })
+        await page.route('**/api/documents', route => {
+            listReads++
+            return route.continue()
+        })
+        const initial = delayed ? miss.promise
+            : page.waitForResponse(response => response.url().endsWith(cover) && response.status() === 204)
+        try {
+            await page.goto('/library')
+            await expect(page.locator('html')).toHaveAttribute('data-library-socket-open', '1')
+            await expect(page.getByText('Awaiting thumbnail', { exact: true })).toBeVisible()
+            await expect(page.locator(`a[href="/app/${siblingDoc}/${siblingPage}"] img`)).toBeVisible()
+            await initial
+            const image = page.locator(`a[href="/app/${doc}/${first}"] img`)
+            await expect(image).toHaveCount(0)
+            const reads = { cover: coverReads, sibling: siblingReads, list: listReads }
+            // Same URL on another account is an independent row and must not wake this library.
+            expect((await request.put(cover, { headers: auth(user + '-other'), data: PNG })).ok()).toBe(true)
+            expect((await request.put(cover, { headers: auth(user), data: PNG })).ok()).toBe(true)
+            await expect(image).toBeVisible()
+            release.resolve()
+            if (delayed) await delivered.promise
+            const firstUrl = await image.getAttribute('src')
+            expect(firstUrl).toBeTruthy()
+            expect(coverReads).toBe(reads.cover + 1)
+
+            // Duplicate uploads do nothing. A changed cover updates the same
+            // mounted element and still leaves the rest of the library alone.
+            expect((await request.put(cover, { headers: auth(user), data: PNG })).ok()).toBe(true)
+            const updated = Buffer.concat([PNG, Buffer.from([1])])
+            expect((await request.put(cover, { headers: auth(user), data: updated })).ok()).toBe(true)
+            await expect(image).not.toHaveAttribute('src', firstUrl!)
+            await expect(page.getByText('Awaiting thumbnail', { exact: true })).toBeVisible()
+            expect(notifications).toBe(2)
+            expect(coverReads).toBe(reads.cover + 2)
+            expect(siblingReads).toBe(reads.sibling)
+            expect(listReads).toBe(reads.list)
+        } finally {
+            release.resolve()
+        }
+    })
+}

@@ -3572,11 +3572,13 @@ export class CloudStore {
     doc: string,
     page: string,
     bytes: Uint8Array,
-  ): void {
-    this.db.run(
-      "INSERT OR REPLACE INTO thumbnails (user_id, doc, page, bytes, etag) VALUES (?, ?, ?, ?, ?)",
+  ): boolean {
+    return this.db.run(
+      `INSERT INTO thumbnails (user_id, doc, page, bytes, etag) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (user_id, doc, page) DO UPDATE SET bytes=excluded.bytes, etag=excluded.etag
+       WHERE thumbnails.etag IS NOT excluded.etag`,
       [user, doc, page, bytes, sha256hex(bytes)],
-    );
+    ).changes > 0;
   }
 
   getThumbnail(

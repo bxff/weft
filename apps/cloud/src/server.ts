@@ -1887,7 +1887,9 @@ export function startCloud(
           const body = await readBytes(req, 5 * 1024 * 1024, touchDevice);
           if ("error" in body) return body.error;
           { const g = storageGuard(user, body.bytes.length, doc); if (g) return g; }
-          store.putThumbnail(user, doc, page, body.bytes);
+          if (store.putThumbnail(user, doc, page, body.bytes)) {
+            emit(user, { type: "page.thumbnail.changed", doc, page });
+          }
           return json({ ok: true });
         }
         if (req.method === "GET") {
