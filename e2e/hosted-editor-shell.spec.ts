@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { expect, test } from '@playwright/test'
 
@@ -83,6 +84,50 @@ test('opening a notebook through the static SPA fallback does not throw', async 
     expect(errors).toEqual([])
 })
 
+test('downloads a cold notebook checkpoint while the editor runtime is held', async ({ page, baseURL }) => {
+    const manifest = JSON.parse(await readFile('apps/web/.svelte-kit/output/client/.vite/manifest.json', 'utf8')) as
+        Record<string, { file: string }>
+    const editor = '/' + manifest['src/lib/tldraw/TldrawApp.tsx']!.file
+    const doc = '22222222-2222-4222-a222-222222222222'
+    const sheet = 'bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
+    const endpoint = `/api/documents/${doc}/pages/${sheet}`
+    const release = Promise.withResolvers<void>()
+    const downloading = Promise.withResolvers<void>()
+    const snapshotRequests: string[] = []
+
+    await page.addInitScript(origin => {
+        localStorage.setItem('weft-server-url', origin)
+        localStorage.setItem('weft-dev-user', 'e2e')
+        localStorage.setItem('weft-clerk-pk', '')
+    }, baseURL!)
+    await page.route(url => url.pathname === editor, async route => {
+        downloading.resolve()
+        await release.promise
+        await route.continue()
+    })
+    await page.route(url => url.pathname === endpoint + '/snapshot', async route => {
+        snapshotRequests.push(route.request().headers()['x-if-snapshot-seq-gt'] ?? '')
+        await route.continue()
+    })
+    const firstSnapshot = page.waitForResponse(response =>
+        new URL(response.url()).pathname === endpoint + '/snapshot' && response.request().method() === 'GET')
+    const operationTail = page.waitForResponse(response =>
+        new URL(response.url()).pathname === endpoint + '/ops' && response.request().method() === 'GET')
+    try {
+        await page.goto(`/app/${doc}/${sheet}`, { waitUntil: 'commit' })
+        await downloading.promise
+        const response = await firstSnapshot
+        expect(response.status()).toBe(200)
+        expect(Number(response.headers()['x-snapshot-seq'])).toBeGreaterThan(0)
+        await expect(page.locator('.tl-canvas')).toHaveCount(0)
+    } finally {
+        release.resolve()
+    }
+    expect((await operationTail).ok()).toBe(true)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    expect(snapshotRequests.filter(conditional => conditional === '')).toHaveLength(1)
+})
+
 test('library navigation keeps the workspace light while the notebook opens', async ({ page, baseURL, request }) => {
     // Verify the static shell has a surface and a status before the editor
     // JavaScript runs. The homepage still has its own layout.
@@ -112,7 +157,7 @@ test('library navigation keeps the workspace light while the notebook opens', as
         await route.continue()
     })
 
-    const opening = page.getByRole('status').filter({ hasText: 'Opening this page' })
+    const opening = page.getByTestId('editor-root').getByRole('status').filter({ hasText: 'Opening this page' })
     const inactive = page.locator('[inert]').filter({ has: page.locator('.tl-canvas') })
     try {
         await page.goto('/library')

@@ -8,10 +8,14 @@ import { MemoryStorage } from '../src/storage'
 
 const row = (seq: number) => ({ seq, op: 'e30=', author: null, ts: 0 })
 
-test.each(['stamped', 'legacy', 'replacement'] as const)(
+test.each(['stamped', 'legacy', 'replacement', 'prefetched', 'prefetch-restart'] as const)(
     'a cold page reads the exact operation tail during its checkpoint download (%s)',
     async scenario => {
         const authorUuid = 'aaaaaaaa-0000-4000-a000-000000000001'
+        const authority = 'bbbbbbbb-0000-4000-a000-000000000001'
+        const restarted = 'bbbbbbbb-0000-4000-a000-000000000002'
+        const prefetched = scenario === 'prefetched' || scenario === 'prefetch-restart'
+        const checkpointRequested = Promise.withResolvers<void>()
         const bytes = encodeSnapshot(RmDocument.empty(authorUuid).serialize(), { shapes: [] })
         const release = Promise.withResolvers<void>()
         const tailRequested = Promise.withResolvers<void>()
@@ -38,6 +42,7 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
                     fullReads++
                     reads.push(`snapshot ${fullReads}`)
                     const first = fullReads === 1
+                    checkpointRequested.resolve()
                     const body = first ? new ReadableStream<Uint8Array<ArrayBuffer>>({
                         start(controller) {
                             controller.enqueue(bytes.slice(0, 1))
@@ -48,7 +53,9 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
                         },
                     }) : bytes
                     return new Response(body, { headers: {
-                        'x-snapshot-seq': first ? '2' : '3', 'x-snapshot-op-seq': first ? '4' : '8',
+                        'x-snapshot-seq': first || scenario === 'prefetch-restart' ? '2' : '3',
+                        'x-snapshot-op-seq': first || scenario === 'prefetch-restart' ? '4' : '8',
+                        ...(prefetched && { 'x-weft-snapshot-authority': first ? authority : restarted }),
                     } })
                 }
                 if (!url.pathname.endsWith('/ops')) return new Response(null, { status: 404 })
@@ -58,19 +65,38 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
                 if (scenario === 'replacement') return Response.json({
                     head: 9, snapshotSeq: 3, ops: [operation(9, 'replacement-tail')],
                 })
+                if (scenario === 'prefetch-restart') return Response.json({
+                    head: 5, snapshotSeq: 2, ops: [operation(5, 'replacement-tail')],
+                }, { headers: { 'x-weft-snapshot-authority': restarted } })
+                const tailHeaders = prefetched ? { 'x-weft-snapshot-authority': authority } : undefined
                 if (since === '5') return Response.json({
                     head: 6, ops: [operation(6, 'late-tail')],
-                    ...(scenario === 'stamped' && { snapshotSeq: 2 }),
-                })
+                    ...(scenario !== 'legacy' && { snapshotSeq: 2 }),
+                }, tailHeaders ? { headers: tailHeaders } : undefined)
                 return Response.json({ head: 5, ops: [operation(5, 'first-tail')],
-                    ...(scenario === 'stamped' && { snapshotSeq: 2 }) })
+                    ...(scenario !== 'legacy' && { snapshotSeq: 2 }) },
+                    tailHeaders ? { headers: tailHeaders } : undefined)
             },
         })
-        const transport = new HttpTransport({ baseUrl: server.url.origin })
+        const waitingForSocket = Promise.withResolvers<string>()
+        let authCalls = 0
+        const route = new AbortController()
+        const transport = new HttpTransport({
+            baseUrl: server.url.origin,
+            ...(prefetched && {
+                getAuthToken: () => authCalls++ === 0 ? waitingForSocket.promise : 'account',
+                scopeForBearer: () => 'account',
+            }),
+        })
         try {
+            if (prefetched) {
+                transport.prepareFirstSnapshot('doc', 'page', Promise.resolve('account'), route.signal)
+                await checkpointRequested.promise
+            }
             const session = await OfflineSession.open(new MemoryStorage(), transport, 'doc', 'page', {
                 clientId: 'client', authorUuid, onPatch() {}, onPageAvailable: available.resolve,
                 onStatus: status => { if (status.state === 'synced') synced.resolve() },
+                ...(prefetched && { eraseEvidenceScope: () => 'account' }),
             })
             try {
                 // The server blocks the checkpoint's body while the real HTTP
@@ -83,11 +109,13 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
                 release.resolve()
                 await available.promise
                 expect(session.currentOverlay.shapes.map(shape => shape.shapeId)).toEqual(
-                    [scenario === 'replacement' ? 'replacement-tail' : 'first-tail'],
+                    [scenario === 'replacement' || scenario === 'prefetch-restart' ? 'replacement-tail' : 'first-tail'],
                 )
                 await synced.promise
                 if (scenario === 'replacement') {
                     expect(reads).toEqual(['snapshot 1', 'ops 4', 'snapshot 2', 'ops 8'])
+                } else if (scenario === 'prefetch-restart') {
+                    expect(reads).toEqual(['snapshot 1', 'ops 4', 'snapshot 2', 'ops 4'])
                 } else {
                     expect(session.currentOverlay.shapes.map(shape => shape.shapeId)).toEqual(['first-tail', 'late-tail'])
                     expect(reads).toEqual(scenario === 'legacy'
@@ -99,7 +127,9 @@ test.each(['stamped', 'legacy', 'replacement'] as const)(
             }
         } finally {
             release.resolve()
+            route.abort()
             transport.close()
+            waitingForSocket.resolve('account')
             server.stop(true)
         }
     },
