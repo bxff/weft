@@ -116,11 +116,8 @@ test('library navigation keeps the workspace light while the notebook opens', as
         await started.promise
         await expect(opening).toBeVisible()
         await expect(opening).toHaveCSS('background-color', 'rgb(249, 250, 251)')
-        await expect(opening.getByText('Opening this page', { exact: true })).toHaveCSS('clip-path', 'inset(50%)')
-        expect(await opening.evaluate((element) => {
-            const paper = getComputedStyle(element, '::before')
-            return [paper.backgroundColor, paper.aspectRatio]
-        })).toEqual(['rgb(255, 255, 255)', '3 / 4'])
+        await expect(opening.getByText('Opening this page', { exact: true })).toBeVisible()
+        expect(await opening.evaluate(element => getComputedStyle(element, '::before').content)).toBe('none')
         await expect(inactive).toHaveCount(1)
         await page.getByRole('link', { name: '← Files', exact: true }).click({ trial: true })
     } finally {

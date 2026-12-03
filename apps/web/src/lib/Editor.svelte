@@ -5,6 +5,8 @@
     import type { NotebookReplica, StudioController } from './tldraw/controller'
     import { replicaLockKey, useReplica } from './replicaSweep'
     import { loadNotebookEditor } from './loadNotebookEditor'
+    import { readCachedDocumentList } from './library-cache'
+    import type { PdfPreview } from './pdf-preview'
     import type { HeldImage } from '@weft/sync-engine'
 
     let { docId, pageId, replica }: { docId: string; pageId: string; replica?: NotebookReplica } = $props()
@@ -24,6 +26,20 @@
     let root: import('react-dom/client').Root | null = null
     let createElement: typeof import('react').createElement | null = null
     let TldrawApp: typeof import('./tldraw/TldrawApp').TldrawApp | null = null
+    let pdfOpen: { key: string; abort: AbortController; preview?: Promise<PdfPreview | null> } | undefined
+    function openPdfPreview(docId: string, pageId: string) {
+        const key = `${docId}/${pageId}`
+        if (pdfOpen?.key === key) return pdfOpen.preview
+        pdfOpen?.abort.abort()
+        const abort = new AbortController()
+        const doc = readCachedDocumentList()?.find(doc => doc.id === docId)
+        const index = doc?.pages.find(page => page.id === pageId)?.fileIndex
+        const preview = (doc?.type === 'pdf' || doc?.type === 'epub') && index != null && index >= 0
+            ? import('./pdf-preview').then(({ preparePdfPreview }) => preparePdfPreview(docId, index, abort.signal)).catch(() => null)
+            : undefined
+        pdfOpen = { key, abort, preview }
+        return preview
+    }
     let controller: StudioController | null = null
     let held = $state<HeldImage[]>([])
     let legacyHeld = $state(false)
@@ -70,6 +86,7 @@
         })
     }
     const onController = (next: StudioController | null) => {
+        if (next) loadingEditor = false
         unwatchImages?.()
         controller = next
         held = []
@@ -198,13 +215,13 @@
             createElement = react.createElement
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
-            root.render(createElement(TldrawApp, { docId, pageId, replica, onController }))
-            loadingEditor = false
+            root.render(createElement(TldrawApp, { docId, pageId, replica, onController, pdfPreview: openPdfPreview(docId, pageId) }))
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
         return () => {
             cancelled = true
             gestures.abort()
+            pdfOpen?.abort.abort()
             focusObserver?.disconnect()
             focusObserver = undefined
             unwatchImages?.()
@@ -219,8 +236,9 @@
         const d = docId
         const p = pageId
         const current = replica
+        const pdfPreview = openPdfPreview(d, p)
         if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController }))
+            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, onController, pdfPreview }))
         }
     })
 </script>
@@ -247,8 +265,8 @@
 {/if}
 
 {#if loadingEditor && !downloadFailed}
-    <div role="status" class="wf-editor-opening z-10">
-        <span class="sr-only">Opening this page</span>
+    <div role="status" class="wf-editor-opening wf-editor-surface z-10">
+        <span>Opening this page</span>
     </div>
 {:else if downloadFailed}
     <div role="alert" class="fixed bottom-4 left-1/2 z-[500] -translate-x-1/2 rounded bg-white px-3 py-2 text-black">

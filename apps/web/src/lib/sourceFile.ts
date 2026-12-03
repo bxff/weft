@@ -30,6 +30,7 @@ interface SourceOwner {
 }
 
 export type SourceHandle = { kind: 'error'; detail: string; retryable?: boolean } | (SourceOwner & (
+    | { kind: 'preview'; etag: string; fillOfflineCache(signal: AbortSignal): void }
     /** full bytes in hand (small, cached, or offline fallback). `etag` is the
      *  source revision for keying a rendered-page cache; '' when unknown. */
     | { kind: 'data'; data: ArrayBuffer; etag: string }
@@ -145,9 +146,10 @@ async function putCache(
 export async function openSource(
     docId: string,
     prepareDecoder?: () => void,
-    { preferRanges = false, hasLargePdfReader, signal }: {
+    { preferRanges = false, hasLargePdfReader, previewEtag, signal }: {
         preferRanges?: boolean
         hasLargePdfReader?: (scope: string, etag: string) => boolean
+        previewEtag?: string
         signal?: AbortSignal
     } = {},
 ): Promise<SourceHandle> {
@@ -247,6 +249,7 @@ export async function openSource(
     if (preferRanges && !cached) prepareDecoder?.()
 
     // Validate the cache or take the first read of a cold source.
+    const probeEtag = previewEtag ?? cachedEtag
     let probe: Response
     try {
         probe = await fetch(url, {
@@ -254,12 +257,13 @@ export async function openSource(
             signal,
             headers: {
                 ...headers,
-                range: cached && !preferRanges ? 'bytes=0-0' : `bytes=0-${COLD_PREFIX_BYTES - 1}`,
-                ...(cachedEtag ? { 'if-none-match': cachedEtag } : {}),
+                range: previewEtag || (cached && !preferRanges) ? 'bytes=0-0' : `bytes=0-${COLD_PREFIX_BYTES - 1}`,
+                ...(probeEtag ? { 'if-none-match': probeEtag } : {}),
             },
         })
     } catch (e) {
         if (!activeOpen()) return changed
+        if (previewEtag) return { kind: 'error', detail: String(e) }
         if (cached) return readCached()
         return await readCachedPdf() ?? { kind: 'error', detail: String(e), retryable: true }
     }
@@ -277,6 +281,19 @@ export async function openSource(
     if (hasCachedPdf && ([204, 401, 403, 404].includes(probe.status) ||
         ((probe.status === 200 || probe.status === 206) && probe.headers.get('etag') !== observedPdf.etag))) {
         rememberPdfRevision({ key, size: 0, etag: '', checkedAt }, observedPdf)
+    }
+    if (previewEtag) {
+        void probe.body?.cancel()
+        if (probe.status !== 304 &&
+            (!(probe.status === 200 || probe.status === 206) || probe.headers.get('etag') !== previewEtag)) {
+            return { kind: 'error', detail: 'The rendered PDF needs reloading' }
+        }
+        const blocks = observedPdf && observedPdf.etag === previewEtag && observedPdf.size > SMALL_MAX
+            ? localBlocks(observedPdf) : null
+        return {
+            ...owner, kind: 'preview', etag: previewEtag,
+            fillOfflineCache: lifetime => blocks?.fill(lifetime),
+        }
     }
 
     const readSource = async (response: Response, etag: string, expectedSize?: number): Promise<SourceHandle> => {

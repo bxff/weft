@@ -129,6 +129,7 @@
         const relayWatcher = new AbortController()
         const reopen = () => {
             relayWatcher.abort()
+            cancelAnimationFrame(accountFrame)
             docs = []
             viewScope = null
             userLabel = null
@@ -192,8 +193,9 @@
         let firstReadSettled = false
         void refreshLibrary().finally(() => (firstReadSettled = true))
         let stopAccountWatch: void | (() => void)
+        let accountFrame = 0
         if (clerkEnabled()) {
-            void ensureClerk().then((clerk) => {
+            const watchAccount = () => void ensureClerk().then((clerk) => {
                 if (relayWatcher.signal.aborted) return
                 // The SDK can confirm the same owner before a fresh token
                 // or library GET finishes. Reuse just that owner's cache now.
@@ -202,6 +204,11 @@
             }).catch(() => {}).finally(() => {
                 if (!relayWatcher.signal.aborted) checkingAccount = false
             })
+            // A valid tab session already scopes the saved library. Let it
+            // paint before loading the account controls in that case.
+            if (viewScope && loaded) {
+                accountFrame = requestAnimationFrame(() => { accountFrame = requestAnimationFrame(watchAccount) })
+            } else watchAccount()
         } else checkingAccount = false
         const unsubscribe = source.subscribeDocList(() => {
             // New content may include thumbnails that previously 404'd.
@@ -226,6 +233,7 @@
         }, { signal })
         return () => {
             relayWatcher.abort()
+            cancelAnimationFrame(accountFrame)
             window.clearInterval(setupTimer)
             revalidateCovers()
             stopAccountWatch?.()
@@ -570,9 +578,9 @@
                  one row instead of squishing into a column -->
             <nav class="flex shrink-0 items-center gap-3 text-[1rem] sm:gap-4">
                 <span class="hidden text-gray-7 sm:inline">
-                    {userLabel ?? (checkingAccount ? 'Checking account…' : '')}
+                    {userLabel ?? ''}
                 </span>
-                <span class="hidden text-gray-6 sm:inline">|</span>
+                {#if userLabel}<span class="hidden text-gray-6 sm:inline">|</span>{/if}
                 <a href="/settings" class="wf-nav">Settings</a>
                 {#if viewScope && userLabel}
                     <button class="wf-nav cursor-pointer" onclick={leaveAccount}>

@@ -601,8 +601,7 @@
     background: hsl(210, 20%, 98%);
 }
 
-.wf-editor-paper,
-.wf-editor-opening::before {
+.wf-editor-paper {
     background: white;
     border: 1.5px solid #c9c9c9;
     border-radius: 2px;
@@ -614,18 +613,11 @@
     inset: 0;
     display: flex;
     justify-content: center;
-    align-items: flex-start;
-    padding-top: 16px;
+    align-items: center;
     overflow: hidden;
     pointer-events: none;
-}
-
-.wf-editor-opening::before {
-    content: '';
-    /* Approximate the default centered notebook at its initial zoom. */
-    width: 850px;
-    flex-shrink: 0;
-    aspect-ratio: 3 / 4;
+    color: #5b6169;
+    font-size: 0.8125rem;
 }
 
 .wf-editor-switching .tl-canvas,
@@ -643,10 +635,6 @@
     background: var(--gray-1);
     color: var(--gray-b);
     font-size: 0.75rem;
-}
-
-.wf-editor-opening--switch::before {
-    content: none;
 }
 
 /* ===== tldraw chrome -> weft dark (#60) ==================================

@@ -120,6 +120,7 @@ import { assetHeadersMatchSelection, authHeaders } from '../authedAsset'
 import { libraryCacheScope } from '../library-cache'
 import { idb } from '../idb'
 import { openSource, SMALL_MAX, type SourceHandle } from '../sourceFile'
+import type { PdfPreview } from '../pdf-preview'
 import { HistoryPanel } from './HistoryPanel'
 import { RelaySnapshotRecovery } from './RelaySnapshotRecovery'
 import { announceDockOpen, onOtherDockOpen } from './dock'
@@ -344,16 +345,23 @@ function PageChrome({
     meta,
     docId,
     onPdfSize,
+    firstPreview,
+    pdfPreview,
 }: {
     geo: PageGeometry
     meta: PageMeta
     docId: string
     onPdfSize?: (w: number, h: number) => void
+    firstPreview?: PdfPreview | null
+    pdfPreview?: Promise<PdfPreview | null>
 }) {
     const pdfIndex = pdfSourcePageIndex(meta)
     const pdfSource = useMemo(() => ({ docId, docType: meta.docType, index: pdfIndex }),
         [docId, meta.docType, pdfIndex])
     const [pdfImage, setPdfImage] = useState<{ source: typeof pdfSource; data: string } | null>(null)
+    const initialPdf = firstPreview?.docId === docId && firstPreview.index === pdfIndex && firstPreview.isCurrent()
+        ? firstPreview.data : null
+    const visiblePdf = pdfImage?.source === pdfSource ? pdfImage.data : initialPdf
     // A tablet-only source has no usable PDF body on the relay yet.
     const [coldSource, setColdSource] = useState<typeof pdfSource | null>(null)
     const templateSelection = useMemo(() => ({ name: meta.template }), [meta.template])
@@ -455,6 +463,16 @@ function PageChrome({
             let closePartial: (() => void) | undefined
             let cancelReadAhead: (() => void) | undefined
             try {
+                if (allowPartial && pdfPreview) {
+                    const preview = await pdfPreview
+                    if (cancelled) return
+                    if (preview?.docId === docId && preview.index === pdfIndex && preview.isCurrent()) {
+                        onPdfSize?.(preview.w, preview.h)
+                        setPdfImage({ source: pdfSource, data: preview.data })
+                        preview.fillOfflineCache(lifetime.signal)
+                        return
+                    }
+                }
                 // Resolve the source FIRST (revalidating cache access, sourceFile.ts):
                 // small files come back as whole bytes (cached, offline-capable);
                 // the giant class Range-streams; a tablet-only source is 'cold'.
@@ -502,6 +520,7 @@ function PageChrome({
                     setPdfImage(null)
                     return
                 }
+                if (source.kind === 'preview') return
                 if (source.kind === 'partial') {
                     cancelReadAhead = source.cancelReadAhead
                 }
@@ -658,7 +677,7 @@ function PageChrome({
             lifetime.abort()
             clearTimeout(retry)
         }
-    }, [pdfSource, onPdfSize])
+    }, [pdfSource, onPdfSize, pdfPreview])
 
     return (
         <>
@@ -695,9 +714,9 @@ function PageChrome({
                     }}
                 />
             )}
-            {pdfImage?.source === pdfSource && (
+            {visiblePdf && (
                 <img
-                    src={pdfImage.data}
+                    src={visiblePdf}
                     alt=""
                     data-testid="pdf-underlay"
                     draggable={false}
@@ -922,9 +941,10 @@ export interface TldrawAppProps {
     pageId: string
     replica?: NotebookReplica
     onController?: (controller: StudioController | null) => void
+    pdfPreview?: Promise<PdfPreview | null>
 }
 
-export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, replica, onController, pdfPreview }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -992,6 +1012,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         controller: StudioController
         geo: PageGeometry
         meta: PageMeta
+        firstPreview?: PdfPreview | null
     } | null>(null)
     // The tldraw editor is mounted ONCE and reused across page/doc switches;
     // captured here so the session-swap effect can (re)bind to it.
@@ -1128,7 +1149,10 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         // metadata (template, pdf rect) arrives in the BACKGROUND — the open
         // does not block on the doclist fetch
         controller.onMetaChanged = () => {
-            setCanvasPage({ controller, meta: controller.pageMeta, geo: controller.getPageGeometry() })
+            setCanvasPage(previous => ({
+                controller, meta: controller.pageMeta, geo: controller.getPageGeometry(),
+                firstPreview: previous?.controller === controller ? previous.firstPreview : undefined,
+            }))
         }
         // `cancelled` closes the switch-during-open window: start() resolves
         // even after this effect's cleanup ran (a fast switch, or start()'s own
@@ -1142,10 +1166,22 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
         let stopWorkerRegistration: (() => void) | undefined
         void controller
             .start(editor)
-            .then((started) => {
+            .then(async (started) => {
                 if (!started || cancelled || replica?.signal.aborted) return
+                // Give an already-started preview a short chance to join the
+                // first editor frame. A cold page stays independent of PDF IO.
+                let firstPreview: PdfPreview | null = null
+                if (pdfPreview && pdfSourcePageIndex(controller.pageMeta) !== null) {
+                    let timeout: ReturnType<typeof setTimeout> | undefined
+                    const budget = new Promise<null>(resolve => { timeout = setTimeout(() => resolve(null), 180) })
+                    firstPreview = await Promise.race([pdfPreview, budget]).finally(() => clearTimeout(timeout))
+                    if (cancelled || replica?.signal.aborted) return
+                    if (firstPreview?.index === pdfSourcePageIndex(controller.pageMeta) && firstPreview.isCurrent()) {
+                        controller.pdfPtSize = { w: firstPreview.w, h: firstPreview.h }
+                    } else firstPreview = null
+                }
                 const g = controller.getPageGeometry()
-                setCanvasPage({ controller, geo: g, meta: controller.pageMeta })
+                setCanvasPage({ controller, geo: g, meta: controller.pageMeta, firstPreview })
                 // grow the page as ink arrives (device pages scroll forever)
                 grow = setInterval(() => {
                     const next = controller.getPageGeometry()
@@ -1188,7 +1224,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
             controller.dispose()
             closeScopedTransport?.()
         }
-    }, [closeScopedTransport, controller, docId, editor, onController, pageId, relay, replica])
+    }, [closeScopedTransport, controller, docId, editor, onController, pageId, pdfPreview, relay, replica])
 
     // Stable main-menu component identity (depends only on controller+pageId),
     // so the geo/meta-driven `components` rebuild below doesn't remount the
@@ -1226,8 +1262,8 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
             ? { ...prev, geo } : prev)
     }, [controller])
     const underlay = useMemo(() => canvasPage?.controller === controller
-        ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize }
-        : null, [canvasPage, controller, docId, onPdfSize])
+        ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview, pdfPreview }
+        : null, [canvasPage, controller, docId, onPdfSize, pdfPreview])
 
     return (
         <div
@@ -1260,7 +1296,7 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
                 <div role="status" className={switchingPage
                     ? 'wf-editor-opening wf-editor-opening--switch'
                     : 'wf-editor-opening wf-editor-surface z-[10000]'}>
-                    <span className={switchingPage ? undefined : 'sr-only'}>Opening this page</span>
+                    <span>Opening this page</span>
                 </div>
             ) : (
                 <div
