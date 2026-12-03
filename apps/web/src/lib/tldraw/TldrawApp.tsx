@@ -4,7 +4,7 @@
  */
 
 import type { LabelDraftState } from './label-drafts'
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
@@ -1037,7 +1037,14 @@ export function TldrawApp({ docId, pageId, replica, onController }: TldrawAppPro
     const openProblem = fatalProblem ?? (openOffline ? 'This page is unavailable offline.'
         : syncDetail.controller === controller && syncDetail.state === 'error'
           ? (syncDetail.detail ?? 'Unable to load the page.') : null)
-    const switchingPage = pageBlocked && !openProblem && readyController !== null
+    const pageKey = `${docId}/${pageId}`
+    const lastOpenedPage = useRef<string | null>(null)
+    useLayoutEffect(() => {
+        // Both the session data and the rendered canvas must be ready.
+        if (!pageBlocked) lastOpenedPage.current = pageKey
+    }, [pageBlocked, pageKey])
+    const switchingPage = pageBlocked && openProblem === null &&
+        lastOpenedPage.current !== null && lastOpenedPage.current !== pageKey
     const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null
     async function copyConflictDraft() {
         if (!conflictDraft || !navigator.clipboard) return
