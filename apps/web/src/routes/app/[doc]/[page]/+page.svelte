@@ -346,6 +346,7 @@
         }
         .has-pages .files-link { width: 32px; }
         .has-pages .page-controls a { width: 31px; }
+        .has-pages .page-count { padding-inline: 1px; word-spacing: -0.08em; }
         .has-pages .long-count .page-total { display: none; }
     }
 </style>
