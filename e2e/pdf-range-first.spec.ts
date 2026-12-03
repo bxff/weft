@@ -302,6 +302,51 @@ test('a large PDF stays readable when disk headroom prevents background caching'
     expect(warmed).toBe(0)
 })
 
+test('a rendered PDF and its geometry are ready on the first editable reload frame', async ({ page, request, baseURL }) => {
+    const fixture = await seedSource(page, request, baseURL!, twoPageRangePdf())
+    await reportPdfStorage(page, 32 * MiB)
+    await page.addInitScript(() => {
+        const sample = () => {
+            const canvas = document.querySelector('.tl-canvas:not([inert] *)')
+            const paper = canvas?.querySelector('[data-testid="editor-page-border"]')
+            if (!paper) {
+                requestAnimationFrame(sample)
+                return
+            }
+            const pdf = canvas?.querySelector<HTMLImageElement>('[data-testid="pdf-underlay"]')
+            const box = paper.getBoundingClientRect()
+            Reflect.set(window, 'fixtureFirstEditorFrame', {
+                pdf: !!pdf?.complete && pdf.naturalWidth > 0,
+                width: box.width, height: box.height,
+            })
+        }
+        requestAnimationFrame(sample)
+    })
+    await page.goto(fixture.path)
+    await expect.poll(() => pdfDimensions(page)).toEqual([1280, 640])
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, 'fixtureStorageChecked'))).toBe(true)
+    const settled = await page.getByTestId('editor-page-border').boundingBox()
+    expect(settled).not.toBeNull()
+    const release = Promise.withResolvers<void>()
+    let probes = 0
+    await page.route(baseURL! + fixture.source, async route => {
+        if (route.request().headers()['range'] === 'bytes=0-0' && route.request().headers()['if-none-match']) probes++
+        else await release.promise
+        await route.continue().catch(() => {})
+    })
+    try {
+        await page.reload()
+        const firstFrame = () => page.evaluate(() => Reflect.get(window, 'fixtureFirstEditorFrame'))
+        await expect.poll(firstFrame).toMatchObject({ pdf: true })
+        const frame = await firstFrame()
+        expect(frame.width).toBeCloseTo(settled!.width, 1)
+        expect(frame.height).toBeCloseTo(settled!.height, 1)
+        expect(probes).toBe(1)
+    } finally {
+        release.resolve()
+    }
+})
+
 async function holdPrefixBody(page: Page, source: string) {
     await page.addInitScript(({ source }) => {
         const prefix = Promise.withResolvers<void>()
