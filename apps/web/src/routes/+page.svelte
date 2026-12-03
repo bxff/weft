@@ -76,8 +76,7 @@
             </p>
 
             <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
-                <h2 id="pricing-heading" class="text-xl text-[var(--gray-e)]">Pricing</h2>
-                <p class="mt-2 mb-4">The hosted beta is free and doesn&rsquo;t require reMarkable Connect. These plans are for launch, with prices in USD.</p>
+                <h2 id="pricing-heading" class="mb-4 text-xl text-[var(--gray-e)]">Pricing</h2>
 
                 <div class="pricing-stack">
                     <article class="plan free">
@@ -95,7 +94,7 @@
                         <div class="plan-heading">
                             <h3>Weft+</h3>
                             <p class="price">$3.99<span> / month</span></p>
-                            <p class="price-note">or $39.99/year, billed upfront</p>
+                            <p class="price-note">or $39.99/year</p>
                         </div>
                         <div class="plan-description">
                             <p>Keep your whole library ready to edit in the browser, even with your tablet off. Includes a larger storage allowance and no inactivity cutoff.</p>
