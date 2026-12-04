@@ -30,7 +30,7 @@ import {
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
+import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict, type DocumentInfo } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
@@ -38,6 +38,7 @@ import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
+import { createPdfPreviewRenderer } from "./pdf-preview";
 import { installProcessHooks, reportError } from "./telemetry";
 import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
 import { RmDocument } from "@weft/rm-format";
@@ -245,6 +246,7 @@ export function startCloud(
     testBillingProvider?: BillingProvider;
     experimentalNativeBranch?: boolean;
     nativeTextConvergence?: boolean;
+    pdfPreview?: boolean;
   } = {},
 ): CloudServer {
   const staticDir = opts.staticDir;
@@ -270,6 +272,8 @@ export function startCloud(
   const billingPreview = createBillingPreview(process.env, opts.testBillingProvider);
   const billingHeaders = { "cache-control": "private, no-store" };
   const activeExports = new Set<string>();
+  const renderPdfPreview = (opts.pdfPreview ?? (process.env.WEFT_PDF_PREVIEW === "1"))
+    ? createPdfPreviewRenderer() : null;
   // One outstanding ticket per account, consumed before its browser download.
   // Standard browser downloads cannot attach an Authorization header.
   const accountExports = new Map<string, { userId: string; expires: number }>();
@@ -1959,6 +1963,36 @@ export function startCloud(
             },
           });
         }
+      }
+
+      const previewMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/pdf-preview$/.exec(path);
+      if (previewMatch && req.method === "GET") {
+        const headers = {
+          ...CORS, "cache-control": "private, no-store", vary: "Authorization",
+          "access-control-expose-headers": "etag, x-weft-pdf-index, x-weft-pdf-width, x-weft-pdf-height",
+        };
+        const unavailable = () => new Response(null, { status: 204, headers });
+        if (!renderPdfPreview) return unavailable();
+        const { doc, page } = pageParams(previewMatch);
+        const ref = store.getFileRef(user, doc);
+        if (!ref || ref.mime !== "application/pdf" || ref.size > 128 * 1024 * 1024) return unavailable();
+        const pageIndex = () => {
+          const { documents } = JSON.parse(store.getDocuments(user)) as { documents: DocumentInfo[] };
+          const info = documents.find((entry) => entry.id === doc && entry.parent !== "trash");
+          return info?.type === "pdf" || info?.type === "epub"
+            ? info.pages?.find((entry) => entry.id === page)?.fileIndex
+            : undefined;
+        };
+        const index = pageIndex();
+        if (index === undefined || !Number.isSafeInteger(index) || index < 0) return unavailable();
+        const preview = await renderPdfPreview(user, ref.path, index, req.signal);
+        if (!preview || store.isAccountFenced(user) || store.getFileRef(user, doc)?.etag !== ref.etag ||
+            pageIndex() !== index) return unavailable();
+        return new Response(preview.jpeg, { headers: {
+          ...headers, "content-type": "image/jpeg", etag: quoteEtag(ref.etag),
+          "x-weft-pdf-index": String(index), "x-weft-pdf-width": String(preview.width),
+          "x-weft-pdf-height": String(preview.height),
+        } });
       }
 
       // Document source file (PDF / converted EPUB): the underlay the

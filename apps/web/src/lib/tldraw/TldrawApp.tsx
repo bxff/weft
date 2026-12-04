@@ -108,6 +108,7 @@ const uiOverrides: TLUiOverrides = {
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
 import { StudioController, pdfSourcePageIndex, type DeviceTextConflict, type NotebookReplica, type PageGeometry, type PageMeta } from './controller'
+import type { RemotePdfPreview } from '../remote-pdf-preview'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
@@ -348,6 +349,7 @@ function PageChrome({
     onPdfSize,
     firstPreview,
     pdfPreview,
+    remotePdf,
     loadTemplate,
 }: {
     geo: PageGeometry
@@ -356,12 +358,13 @@ function PageChrome({
     onPdfSize?: (w: number, h: number) => void
     firstPreview?: PdfPreview | null
     pdfPreview?: Promise<PdfPreview | null>
+    remotePdf?: RemotePdfPreview
     loadTemplate: PageTemplateSource
 }) {
     const pdfIndex = pdfSourcePageIndex(meta)
     const pdfSource = useMemo(() => ({ docId, docType: meta.docType, index: pdfIndex }),
         [docId, meta.docType, pdfIndex])
-    const [pdfImage, setPdfImage] = useState<{ source: typeof pdfSource; data: string } | null>(null)
+    const [pdfImage, setPdfImage] = useState<{ source: typeof pdfSource; data: string; preview?: true } | null>(null)
     const initialPdf = firstPreview?.docId === docId && firstPreview.index === pdfIndex && firstPreview.isCurrent()
         ? firstPreview.data : null
     const visiblePdf = pdfImage?.source === pdfSource ? pdfImage.data : initialPdf
@@ -431,6 +434,16 @@ function PageChrome({
         let delay = 5000
         let failures = 0
         let waitingFor: (() => boolean) | undefined
+        let completeImage = false
+        let sourceRevision: string | null | undefined
+        let previewRevision: string | undefined
+        void remotePdf?.then(preview => {
+            if (cancelled || completeImage || !preview?.isCurrent() || preview.index !== pdfIndex ||
+                (sourceRevision !== undefined && preview.etag !== sourceRevision)) return
+            previewRevision = preview.etag
+            onPdfSize?.(preview.w, preview.h)
+            setPdfImage({ source: pdfSource, data: preview.data, preview: true })
+        })
         const load = async (allowPartial = true, retryRange = true) => {
             let retrying = false
             let retryPartial: (() => boolean | undefined) | undefined
@@ -442,6 +455,7 @@ function PageChrome({
                     if (cancelled) return
                     if (preview?.docId === docId && preview.index === pdfIndex && preview.isCurrent()) {
                         onPdfSize?.(preview.w, preview.h)
+                        completeImage = true
                         setPdfImage({ source: pdfSource, data: preview.data })
                         preview.fillOfflineCache(lifetime.signal)
                         return
@@ -488,6 +502,11 @@ function PageChrome({
                 const { scope, isCurrent } = source
                 const active = () => !cancelled && isCurrent()
                 if (!active()) return
+                sourceRevision = 'etag' in source ? source.etag : null
+                if (previewRevision !== undefined && previewRevision !== sourceRevision) {
+                    previewRevision = undefined
+                    setPdfImage(current => current?.preview ? null : current)
+                }
                 if (source.kind === 'cold') {
                     waitingFor = isCurrent
                     setColdSource(pdfSource)
@@ -527,6 +546,7 @@ function PageChrome({
                     onPdfSize?.(entry.w, entry.h)
                     waitingFor = undefined
                     setColdSource(null)
+                    completeImage = true
                     setPdfImage({ source: pdfSource, data: entry.data })
                     const fill = pdfDocCache.get(docKey)?.fillOfflineCache ?? fillOfflineCache
                     fill?.(lifetime.signal)
@@ -600,8 +620,16 @@ function PageChrome({
                 }
                 if (!active()) return
                 const data = canvas.toDataURL('image/jpeg', 0.85)
+                if (previewRevision !== undefined) {
+                    // Leave the first image in place while the full-size replacement decodes.
+                    const replacement = new Image()
+                    replacement.src = data
+                    await replacement.decode()
+                    if (!active()) return
+                }
                 waitingFor = undefined
                 setColdSource(null)
+                completeImage = true
                 setPdfImage({ source: pdfSource, data })
                 fillOfflineCache?.(lifetime.signal)
                 if (!scope) return
@@ -629,7 +657,7 @@ function PageChrome({
                     return
                 }
                 if (!cancelled) {
-                    setFailedPdf(pdfSource)
+                    if (previewRevision === undefined) setFailedPdf(pdfSource)
                     console.warn('pdf underlay failed:', e)
                 }
             } finally {
@@ -654,7 +682,7 @@ function PageChrome({
             lifetime.abort()
             clearTimeout(retry)
         }
-    }, [pdfSource, onPdfSize, pdfPreview])
+    }, [pdfSource, onPdfSize, pdfPreview, remotePdf])
 
     const pdfNotice = pdfIndex === null ? null
         : coldSource === pdfSource ? 'Open this document on your connected tablet. The PDF will appear here when its source finishes syncing.'
@@ -930,10 +958,11 @@ export interface TldrawAppProps {
     replica?: NotebookReplica
     onController?: (controller: StudioController | null) => void
     pdfPreview?: Promise<PdfPreview | null>
+    remotePdf?: RemotePdfPreview
     loadTemplate: PageTemplateSource
 }
 
-export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, remotePdf, loadTemplate }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -1251,8 +1280,8 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
             ? { ...prev, geo } : prev)
     }, [controller])
     const underlay = useMemo(() => canvasPage?.controller === controller
-        ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview, pdfPreview, loadTemplate }
-        : null, [canvasPage, controller, docId, onPdfSize, pdfPreview, loadTemplate])
+        ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview, pdfPreview, remotePdf, loadTemplate }
+        : null, [canvasPage, controller, docId, onPdfSize, pdfPreview, remotePdf, loadTemplate])
 
     return (
         <div
