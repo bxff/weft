@@ -39,6 +39,11 @@ test('a future browser shape does not prevent reading and exporting the rest of 
         const since = Number(new URL(route.request().url()).searchParams.get('since') ?? 0)
         return route.fulfill({ json: { head: rows.length, ops: rows.filter(row => row.seq > since) } })
     })
+    // This fixture supplies operations through the mock, so the real relay
+    // cannot certify that its empty snapshot represents the mocked page.
+    await page.route(url => url.pathname.endsWith(`/${sheet}/snapshot`), route =>
+        route.fulfill({ status: 204 }),
+    )
 
     const shapeTypes = () => page.evaluate(([known, future]) => {
         const editor = (window as StudioWindow).__weftEditor

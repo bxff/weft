@@ -2472,7 +2472,13 @@ export function startCloud(
             ...(admitGuardedSaves && nativeTextConvergence && { "x-weft-native-text-convergence": "1" }),
             ...(accountSession && { "x-weft-recoverable-snapshot": "1" }),
           };
-          if (!snap) return new Response(null, { status: 204, headers: { ...privateHeaders, ...snapshotCapabilities } });
+          if (!snap) {
+            const complete = store.isEmptyPageCheckpoint(user, doc, page);
+            return new Response(null, { status: 204, headers: {
+              ...privateHeaders, ...snapshotCapabilities,
+              ...(complete && { "x-snapshot-complete": "1" }),
+            } });
+          }
           // conditional GET: every client reconcile polls this endpoint, and
           // unconditionally shipping the full bytes re-downloaded megabytes
           // of snapshot the client already held on EVERY tick/echo (a real

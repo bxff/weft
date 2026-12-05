@@ -4702,6 +4702,15 @@ export class CloudStore {
     })();
   }
 
+  /** A missing snapshot can still have an operation log or retained history. */
+  isEmptyPageCheckpoint(user: string, doc: string, page: string): boolean {
+    return this.db.transaction(() =>
+      this.latestSnapshotSeq(user, doc, page) === 0 &&
+      this.latestOpSeq(user, doc, page) === 0 &&
+      this.truncationFloor(user, doc, page) === 0
+    )();
+  }
+
   /** The page's truncation floor: the highest op seq retention has deleted
    *  (0 = nothing truncated — always the case for keep-all pages). An
    *  opsSince cursor BELOW the floor predates the retained log (the /ops
