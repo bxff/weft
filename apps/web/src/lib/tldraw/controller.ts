@@ -89,7 +89,7 @@ import {
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
 import { textFromNode, eraseRichTextGlyphs, canonicalRichText } from './richtext-plain'
 import {
-    NATIVE_FONT_PRELOADS,
+    nativeTextFontSpecs,
     canvasMeasure,
     layoutText,
     metricsFor,
@@ -1182,16 +1182,16 @@ export class StudioController {
      *  first render after a cold open can wrap/size against wrong metrics. Await
      *  the fonts once and re-render. No-op when fonts are cached, there is no
      *  device text, or there is no FontFaceSet (tests). */
-    private settlingDeviceFonts = false
+    private readonly settlingDeviceFonts = new Set<string>()
     private async settleDeviceFonts(): Promise<void> {
-        if (this.settlingDeviceFonts || !this.session?.document.tree().rootText ||
-            typeof document === 'undefined' || !document.fonts) return
-        // the px size is irrelevant to WHICH face loads; use a nominal one
-        const specs = NATIVE_FONT_PRELOADS
-        if (specs.every((s) => document.fonts.check(s))) return // already correct
-        this.settlingDeviceFonts = true
+        const text = this.session?.document.tree().rootText
+        if (!text || typeof document === 'undefined' || !document.fonts) return
+        const specs = [...nativeTextFontSpecs(linearizeRootText(text))]
+            .filter(spec => !this.settlingDeviceFonts.has(spec) && !document.fonts.check(spec))
+        if (!specs.length) return
+        for (const spec of specs) this.settlingDeviceFonts.add(spec)
         const loaded = await Promise.allSettled(specs.map((s) => document.fonts.load(s)))
-        this.settlingDeviceFonts = false
+        for (const spec of specs) this.settlingDeviceFonts.delete(spec)
         if (loaded.every((r) => r.status === 'rejected')) return
         // A missing optional face must not suppress reflow for the ones that did load.
         if (this.disposed || !this.session || !this.replicaScopeCurrent()) return
