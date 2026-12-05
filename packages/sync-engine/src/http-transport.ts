@@ -76,6 +76,12 @@ export class HttpTransport implements Transport {
     private ws: WebSocket | null = null
     private wsBackoff = 500
     private readonly lifetime = new AbortController()
+    private firstSnapshot?: {
+        path: string
+        cancel: AbortController
+        signal: AbortSignal
+        response: Promise<{ reply: Response; scope: string } | null>
+    }
 
     constructor(private readonly opts: HttpTransportOptions = {}) {
         this.base = (opts.baseUrl ?? '').replace(/\/$/, '')
@@ -376,6 +382,30 @@ export class HttpTransport implements Transport {
         if (expected !== undefined && actual !== expected) throw new EngineFailure({ _tag: 'Unauthorized' })
     }
 
+    /** Start the initial read before the editor mounts. Only that page and
+     * account may consume it, and the session still verifies its operation tail. */
+    prepareFirstSnapshot(doc: string, page: string, selection: Promise<string | null>, signal: AbortSignal): void {
+        if (signal.aborted) return
+        const path = `/api/documents/${doc}/pages/${page}/snapshot`
+        const cancel = new AbortController()
+        const requestSignal = AbortSignal.any([signal, cancel.signal])
+        const response = selection.then(async scope => {
+            if (!scope || requestSignal.aborted) return null
+            const reply = await this.fetchOk(path, { signal: requestSignal }, this.base, undefined,
+                actual => this.verifyReadScope(actual, scope))
+            if ((reply.status === 200 || reply.status === 204) &&
+                isImagePublicationAuthority(reply.headers.get('x-weft-snapshot-authority'))) return { reply, scope }
+            void reply.body?.cancel().catch(() => {})
+            return null
+        }).catch(() => null)
+        const prepared = { path, cancel, signal: requestSignal, response }
+        this.firstSnapshot?.cancel.abort()
+        this.firstSnapshot = prepared
+        signal.addEventListener('abort', () => {
+            if (this.firstSnapshot === prepared) delete this.firstSnapshot
+        }, { once: true })
+    }
+
     async opsSince(
         doc: string,
         page: string,
@@ -480,10 +510,26 @@ export class HttpTransport implements Transport {
         ifSeqGt?: number,
         observeAuthority?: ObservePageAuthority,
         expectedReadScope?: string,
+        prefetchScope?: string,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
         let scope: string | null = null
-        const r = await this.fetchOk(
-            `/api/documents/${doc}/pages/${page}/snapshot`,
+        const path = `/api/documents/${doc}/pages/${page}/snapshot`
+        const pending = this.firstSnapshot
+        let prepared: Response | null = null
+        if (pending?.path === path) {
+            delete this.firstSnapshot
+            if (prefetchScope && ifSeqGt === undefined &&
+                (expectedReadScope === undefined || prefetchScope === expectedReadScope)) {
+                const early = await pending.response
+                if (!pending.signal.aborted && early?.scope === prefetchScope) {
+                    prepared = early.reply
+                    scope = early.scope
+                }
+            }
+            if (!prepared) pending.cancel.abort()
+        }
+        const r = prepared ?? await this.fetchOk(
+            path,
             ifSeqGt !== undefined
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
@@ -508,7 +554,7 @@ export class HttpTransport implements Transport {
                 r.headers.get('x-weft-guarded-save') === '1', checkpoint && { ...checkpoint,
                     ...(r.headers.get('x-weft-native-text-convergence') === '1' && { nativeTextConvergence: true }),
                     ...(recoverable && { recoverableSnapshot: true }),
-                })
+                }, !!prepared)
         }
         if (r.status === 204) return null // no snapshot yet (normal bootstrap)
         if (r.status === 304) return null // conditional: nothing newer than ifSeqGt
