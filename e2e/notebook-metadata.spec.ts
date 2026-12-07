@@ -408,7 +408,7 @@ for (const delayed of [false, true]) {
     })
 }
 
-test('keyboard edits the notebook header and opens file and page creations in the right place', async ({
+test('keyboard edits notebook metadata and creates pages from the page picker', async ({
     page, context, request, baseURL,
 }) => {
     const { doc, first, write } = notebook(request)
@@ -447,17 +447,26 @@ test('keyboard edits the notebook header and opens file and page creations in th
     await pageName.fill('Observations')
     await pageName.press('Enter')
     await expect(page.getByRole('link', { name: 'Observations', exact: true })).toBeVisible()
-    await page.keyboard.press('Escape')
-    await page.getByRole('button', { name: 'New page', exact: true }).click()
+    await page.getByRole('button', { name: 'Create new page', exact: true }).press('Enter')
     await expect(page.getByRole('button', { name: 'Page 3', exact: true })).toBeVisible()
     await page.reload()
     await expect(page.getByRole('button', { name: 'Field notebook', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Page 3', exact: true }).click()
     await expect(page.getByRole('link', { name: 'Observations', exact: true })).toBeVisible()
     await page.keyboard.press('Escape')
-    await page.getByRole('button', { name: 'New file', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Untitled', exact: true })).toBeVisible()
-    expect(new URL(page.url()).pathname.split('/')[2]).not.toBe(doc)
     await page.getByRole('link', { name: 'Back to Library' }).press('Enter')
     await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible()
+})
+
+
+test('the empty Library can create and open a first notebook', async ({ page, context, baseURL }) => {
+    await signIn(context, baseURL!, 'metadata-empty-' + crypto.randomUUID())
+    await page.goto('/library')
+    await page.getByRole('button', { name: 'New notebook', exact: true }).click()
+    const name = page.getByPlaceholder('Notebook name')
+    await name.fill('First notebook')
+    await name.press('Enter')
+    await page.getByText('First notebook', { exact: true }).click()
+    await expect(page.getByRole('button', { name: 'First notebook', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'reMarkable text' })).toBeVisible()
 })

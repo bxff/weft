@@ -633,6 +633,34 @@
         </label>
     {/snippet}
 
+    {#snippet creationControls(showFolders: boolean)}
+        {#if creating}
+            <!-- svelte-ignore a11y_autofocus -->
+            <input
+                autofocus
+                bind:value={newName}
+                placeholder={creating === 'folder' ? 'Folder name' : 'Notebook name'}
+                disabled={creatingBusy}
+                onkeydown={(e) => {
+                    if (e.key === 'Enter') void submitCreate()
+                    else if (e.key === 'Escape') creating = null
+                }}
+                class="border px-2 py-1 text-[13px] outline-none focus:border-[var(--blue)]"
+                style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
+            />
+            <button class="wf-nav cursor-pointer" disabled={creatingBusy} onclick={() => void submitCreate()}>
+                Create
+            </button>
+            <button class="wf-nav cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
+        {:else}
+            {@render importPicker()}
+            <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}><NotebookPen size={16} /> New notebook</button>
+            {#if showFolders}
+                <button class="wf-library-action cursor-pointer" onclick={() => startCreate('folder')}><FolderPlus size={16} /> New folder</button>
+            {/if}
+        {/if}
+    {/snippet}
+
     {#if viewScope && (importBusy || importErrors.length)}
         <div class="mx-auto max-w-[1280px] px-4 pt-4 text-[13px]">
             {#if importBusy}<p style="color: var(--gray-7)">Importing {importBusy}…</p>{/if}
@@ -673,7 +701,7 @@
                         <button onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
                     </div>
                 {/if}
-                <div class="mt-4">{@render importPicker()}</div>
+                <div class="mt-4 flex flex-wrap items-center justify-center gap-2">{@render creationControls(false)}</div>
             </div>
         {:else if viewScope}
             {#if setupFlow}
@@ -716,29 +744,7 @@
                     </nav>
                 </div>
                 <div class="flex flex-wrap items-center gap-4 text-[13px]">
-                    {#if creating}
-                        <!-- svelte-ignore a11y_autofocus -->
-                        <input
-                            autofocus
-                            bind:value={newName}
-                            placeholder={creating === 'folder' ? 'Folder name' : 'Notebook name'}
-                            disabled={creatingBusy}
-                            onkeydown={(e) => {
-                                if (e.key === 'Enter') void submitCreate()
-                                else if (e.key === 'Escape') creating = null
-                            }}
-                            class="border px-2 py-1 text-[13px] outline-none focus:border-[var(--blue)]"
-                            style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
-                        />
-                        <button class="wf-nav cursor-pointer" disabled={creatingBusy} onclick={() => void submitCreate()}>
-                            Create
-                        </button>
-                        <button class="wf-nav cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
-                    {:else}
-                        {@render importPicker()}
-                        <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}><NotebookPen size={16} /> New notebook</button>
-                        <button class="wf-library-action cursor-pointer" onclick={() => startCreate('folder')}><FolderPlus size={16} /> New folder</button>
-                    {/if}
+                    {@render creationControls(true)}
                     <label class="flex items-center gap-2" style="color: var(--gray-7)">
                         <span>Sort</span>
                         <select
@@ -840,8 +846,7 @@
                             }}
                         >
                             <div
-                                class="relative aspect-[3/4] overflow-hidden border transition group-hover:border-[var(--gray-f)]"
-                                style="border-color: var(--gray-2); border-radius: var(--radius); background-color: var(--gray-1)"
+                                class="wf-library-cover relative aspect-[3/4] overflow-hidden transition"
                             >
                                 {#key `${viewScope}/${coverPageId}`}
                                     <AuthImg

@@ -90,8 +90,8 @@ const uiOverrides: TLUiOverrides = {
         // device text: the page's typed-text column, as a toolbar button.
         tools['device-text'] = {
             id: 'device-text',
-            label: 'Device text',
-            icon: 'tool-text',
+            label: 'reMarkable text',
+            icon: 'text-align-left',
             readonlyOk: false,
             onSelect: () => beginDeviceTextEdit(editor, true),
         }
@@ -103,7 +103,7 @@ const uiOverrides: TLUiOverrides = {
         // device text: create the typed-text column if absent, then edit it.
         actions['insert-device-text'] = {
             id: 'insert-device-text',
-            label: 'Edit device text',
+            label: 'Edit reMarkable text',
             readonlyOk: false,
             onSelect: () => beginDeviceTextEdit(editor, false),
         }

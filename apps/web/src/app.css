@@ -637,11 +637,10 @@
     font-size: 0.75rem;
 }
 
-/* Notebook and Library chrome share a light palette scoped to those routes.
+/* Light surfaces are scoped to the home page, Library, and notebook.
    A stored SDK preference drives the notebook palette through its theme class. */
-.wf-notebook, .wf-library {
+.wf-home, .wf-notebook, .wf-library {
     color-scheme: light;
-    font-family: system-ui, sans-serif;
     --gray-0: #f7f8fa;
     --gray-1: #fff;
     --gray-2: #edf0f4;
@@ -694,9 +693,51 @@
     --wf-chrome-shadow: 0 8px 28px #0006, 0 1px 3px #0004;
 }
 
-.wf-library {
-    background: radial-gradient(ellipse at 80% 0, #e9eff9 0%, transparent 36rem), var(--gray-0);
+.wf-notebook, .wf-library { font-family: system-ui, sans-serif; }
+
+.wf-home, .wf-library {
+    --gray-0: #f7f7f2;
+    --gray-1: #fffefa;
+    --gray-2: #eaeae2;
+    --gray-3: #dcded3;
+    --gray-4: #c9cdc1;
+    --gray-6: #616b61;
+    --gray-7: #535e54;
+    --gray-9: #414f45;
+    --gray-b: #39453c;
+    --gray-e: #263229;
+    --gray-f: #202b23;
+    --blue: #265ab2;
+    background: radial-gradient(ellipse at 80% 0, #ecf0e7 0%, transparent 36rem), var(--gray-0);
     color: var(--gray-b);
+}
+.wf-home .wf-topbar {
+    min-height: 3.25rem;
+    padding-bottom: 0.5rem;
+    border-bottom: 1px solid var(--gray-3);
+}
+.wf-home .wf-cta {
+    border: 1px solid var(--blue);
+    border-radius: 7px;
+    background: var(--blue);
+    color: white;
+    padding: 0.55rem 0.85rem;
+}
+.wf-home .wf-cta:hover { background: #1f488e; }
+.wf-home-artwork {
+    border-radius: 11px;
+    box-shadow: 0 0 0 1px var(--gray-3), 0 8px 24px #26322913;
+}
+.wf-library .wf-wordmark { font-family: var(--font-mono); }
+.wf-library-cover {
+    border: 1px solid var(--gray-3);
+    border-radius: 9px;
+    background: var(--gray-1);
+    box-shadow: 0 2px 7px #2632290b;
+}
+.wf-library a:is(:hover, :focus-visible) .wf-library-cover {
+    border-color: #91a9c8;
+    box-shadow: 0 3px 10px #26322918;
 }
 
 .wf-library-action {
@@ -724,18 +765,18 @@
     border-radius: 8px;
     background: hsl(210, 20%, 98%);
     color: var(--gray-f);
-    font-size: 13px;
+    font-size: 14px;
+    --wf-chrome-hover: color-mix(in srgb, var(--gray-f) 7%, transparent);
 }
 .wf-notebook:has(.tl-container.tl-theme__dark) .wf-notebook-header {
     background: hsl(240, 5%, 6.5%);
 }
-.wf-notebook-path, .wf-header-actions { display: flex; align-items: center; min-width: 0; }
-.wf-header-actions { flex: none; gap: 1px; margin-left: 6px; }
+.wf-notebook-path { display: flex; align-items: center; min-width: 0; }
 .wf-header-menu { flex: none; display: flex; }
 .wf-header-menu:empty { display: none; }
 .wf-header-menu .tlui-button { margin: 0; width: 34px; height: 34px; color: var(--gray-9); border-radius: 7px; }
 .wf-header-menu .tlui-button:is(:hover, [aria-expanded='true']) { background: var(--wf-chrome-hover); color: var(--gray-f); }
-.wf-path-divider { flex: none; padding: 0 3px; color: var(--gray-6); }
+.wf-path-divider { flex: none; padding: 0 2px; color: var(--gray-6); }
 .wf-path-button, .wf-header-input {
     height: 34px;
     min-width: 0;
@@ -751,7 +792,7 @@
 }
 .wf-path-button:is(:hover, [aria-expanded='true']) { background: var(--wf-chrome-hover); }
 .wf-notebook-title { max-width: 240px; font-weight: 650; }
-.wf-page-trigger { max-width: 168px; color: var(--gray-b); }
+.wf-page-trigger { max-width: 168px; color: var(--gray-b); font-weight: 500; }
 .wf-header-input { background: var(--gray-1); color: var(--gray-f); }
 .wf-header-error {
     position: absolute;
@@ -830,6 +871,7 @@
 .wf-page-submenu [data-highlighted] { background: var(--wf-chrome-hover); }
 
 .wf-page-actions { padding: 5px; border-top: 1px solid var(--gray-2); }
+.wf-page-actions .wf-page-row { justify-content: space-between; }
 .wf-page-row, .wf-template-row, .wf-panel-action {
     display: flex;
     align-items: center;

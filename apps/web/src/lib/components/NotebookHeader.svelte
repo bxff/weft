@@ -2,7 +2,7 @@
     import { onDestroy, tick } from 'svelte'
     import { goto } from '$app/navigation'
     import { DropdownMenu, Popover } from 'bits-ui'
-    import { ArrowLeft, BookPlus, Check, Ellipsis, FilePlus, Pencil, Plus } from '@lucide/svelte'
+    import { ArrowLeft, Check, Ellipsis, Pencil, Plus } from '@lucide/svelte'
     import type { DocumentInfo } from '@weft/sync-engine'
     import { libraryViewScope } from '$lib/auth'
     import { importSession } from '$lib/document-import'
@@ -119,30 +119,21 @@
         }
     }
 
-    async function create(kind: 'file' | 'page') {
-        if (!doc || busy || (kind === 'page' && doc.type !== 'notebook')) return
-        const { id, parent } = doc
+    async function createPage() {
+        if (doc?.type !== 'notebook' || busy) return
+        const { id } = doc
         const fromPage = pageId
         busy = true
         picker = false
         error = ''
         try {
-            let targetDoc = id
-            let targetPage: string
-            if (kind === 'file') {
-                const result = await request('/api/documents/new', 'POST', { kind: 'notebook', parent: parent === 'trash' ? '' : parent })
-                targetDoc = result.doc.id
-                targetPage = result.doc.pages[0].id
-            } else {
-                newPageId ??= crypto.randomUUID()
-                const result = await request(`/api/documents/${encodeURIComponent(id)}/pages`, 'POST', { id: newPageId })
-                targetPage = result.pageId
-                newPageId = undefined
-            }
+            newPageId ??= crypto.randomUUID()
+            const { pageId: targetPage } = await request(`/api/documents/${encodeURIComponent(id)}/pages`, 'POST', { id: newPageId })
+            newPageId = undefined
             await refresh()
-            if (!blocked && doc?.id === id && pageId === fromPage) await goto(notebookUrl(targetDoc, targetPage))
+            if (!blocked && doc?.id === id && pageId === fromPage) await goto(notebookUrl(id, targetPage))
         } catch (cause) {
-            error = cause instanceof Error ? cause.message : 'Could not create the file or page.'
+            error = cause instanceof Error ? cause.message : 'Could not create the page.'
         } finally {
             busy = false
         }
@@ -231,8 +222,8 @@
                         </nav>
                         {#if doc.type === 'notebook'}
                             <div class="wf-page-actions">
-                                <button type="button" class="wf-page-row" disabled={busy} onclick={() => void create('page')}>
-                                    <Plus size={16} /> Create new page
+                                <button type="button" class="wf-page-row" disabled={busy} onclick={() => void createPage()}>
+                                    Create new page <Plus size={16} />
                                 </button>
                             </div>
                         {/if}
@@ -240,17 +231,7 @@
                 </Popover.Root>
             {/if}
         </div>
-        <div class="wf-header-menu" bind:this={menuTarget}></div>
-        <div class="wf-header-actions">
-            <button type="button" class="wf-editor-icon" aria-label="New file" data-tooltip="New file" disabled={busy}
-                onclick={() => void create('file')}><BookPlus size={16} /></button>
-            {#if doc.type === 'notebook'}
-                <button type="button" class="wf-editor-icon" aria-label="New page" data-tooltip="New page" disabled={busy}
-                    onclick={() => void create('page')}><FilePlus size={16} /></button>
-            {/if}
-        </div>
-    {:else}
-        <div class="wf-header-menu" bind:this={menuTarget}></div>
     {/if}
+    <div class="wf-header-menu" bind:this={menuTarget}></div>
     {#if error}<p class="wf-header-error" role="alert">{error}</p>{/if}
 </header>
