@@ -53,7 +53,7 @@ Weft and its sign-in provider use browser storage for session and service functi
 
 I keep synced notebook data and revisions while they are stored in your hosted library. Disconnecting a tablet does not start a deletion or retention timer. The beta does not automatically delete inactive accounts.
 
-A deleted live copy can remain in rolling recovery backups until those backups are replaced. The relay normally keeps the latest 24 successful backups and makes them roughly hourly; a failed backup can extend that window. A request to delete hosted data is separate from deleting files from your tablet or clearing your browser.
+Weft keeps the last 24 successful hourly backups, so deleted notebooks normally leave those backups within about a day. A backup outage or a separate copy made before a server change can leave an older copy in storage longer. A request to delete hosted data is separate from deleting files from your tablet or clearing your browser.
 
 Weft keeps the deletion record after account closure so it can remove your data from a restored backup before that backup goes online. The record contains no notebook contents or email address.
 
