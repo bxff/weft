@@ -7,24 +7,16 @@ For a first installation, follow the [self-hosting guide](https://weft.page/docs
 | **web** (`apps/web`)   | SvelteKit static SPA + prerendered docs                 | **Static host** (e.g. Cloudflare Pages or Vercel)      |
 | **cloud** (`apps/cloud`) | Bun store: `bun:sqlite` + WebSockets, device-protocol API | **Bun** directly or in Docker |
 | **rmsyncd** (`device/`)  | Rust sync daemon                                        | the reMarkable tablet (shipped separately, not deployed by this infra) |
-| **GlitchTip**      | self-hosted, Sentry-compatible error telemetry          | **Docker** (optional telemetry Compose file)  |
 
 ## Operating it: what to look at
 
 Three screens answer "is everything working":
 
 1. **Uptime dashboard** — `uptime-kuma` on `127.0.0.1:3001` (ssh tunnel in).
-   Add monitors for `http://cloud:8080/api/health`, your public origin and
-   GlitchTip; it gives uptime history and alerting (email/webhook) for free.
-2. **Errors** — the reporters speak the standard Sentry protocol, so pick
-   the sink that fits your ops appetite:
-   - **Recommended (zero extra ops):** a hosted Sentry free-tier project —
-     set `CLOUD_SENTRY_DSN` for Compose or `SENTRY_DSN` for direct Bun, and
-     `PUBLIC_SENTRY_DSN` for the web build.
-   - **Fully self-hosted:** use the optional GlitchTip Compose file in step 2.
-   Either way: the cloud reports route crashes + process failures, the web
-   reports uncaught browser errors, and the sync engine's redacted failure
-   reports land in the cloud's `failure_reports` table regardless of sink.
+   Add monitors for `http://cloud:8080/api/health` and your public origin.
+2. **Errors** — the relay and web app can send errors to a Sentry-compatible service
+   when configured. The sync engine stores redacted failure reports in the relay’s
+   `failure_reports` table independently of that service.
 3. **Usage counters** — `GET /api/admin/stats` (admin users only): request /
    429 / 507 counters, per-user storage, doc counts.
 
@@ -133,7 +125,7 @@ docker compose up --build cloud
 
 The relay listens on <http://localhost:8080>. SQLite persists in the
 `cloud-data` volume at `/data/weft.db`. Starting Compose without the
-`cloud` target also starts Uptime Kuma. Caddy and GlitchTip are opt-in.
+`cloud` target also starts Uptime Kuma. Caddy is opt-in.
 
 ### Password-based self-hosting with Bun
 
@@ -148,34 +140,11 @@ directory if the relay should also serve the frontend. Use a TLS reverse
 proxy for public access rather than exposing the plaintext relay port.
 For Docker in this mode, use the same-origin quickstart above.
 
-## 2. Get a GlitchTip DSN and wire it in
+## 2. Configure optional error reporting
 
-1. Set `GLITCHTIP_POSTGRES_PASSWORD` and `GLITCHTIP_SECRET_KEY` (use hex strings
-   from `openssl rand -hex 32`), then run
-   the command below and open <http://localhost:8000>. Keep using both
-   files for telemetry operations. Include `--profile tls` if you also
-   use Caddy.
-   ```sh
-   docker compose -f docker-compose.yml -f docker-compose.telemetry.yml up -d
-   ```
-2. Register the first account with the local service. Organization creation
-   is initially enabled. After creating your organization, set
-   `GLITCHTIP_OPEN_REGISTRATION=False` and rerun the Compose command to
-   disable creation of additional organizations. This is not a sign-up gate.
-3. Create an **Organization** → **Project** (one for the cloud server, one for
-   the web app if you want them separated). Each project gives you a **DSN**.
-4. Feed the DSNs back in:
-   - Cloud server: set `CLOUD_SENTRY_DSN=<server-project-dsn>` in `.env`, then
-     recreate the relay with `up -d cloud`. With direct Bun, set
-     `SENTRY_DSN` instead and restart the relay.
-   - Web app: set `PUBLIC_SENTRY_DSN=<web-project-dsn>` in the web build environment (it's a public, browser-safe DSN baked into the static bundle).
-
-GlitchTip is published on loopback only. Set `GLITCHTIP_DOMAIN` to the
-origin that your browser and relay can reach (via your proxy if needed);
-it is used in emails and generated DSNs. This file targets fresh installs.
-For an existing GlitchTip database, back up and follow the
-[GlitchTip 7 upgrade notes](https://glitchtip.com/blog/2026-11-09-glitchtip-7-0-release/#for-self-hosted-users)
-before starting it. Do not delete your existing volumes.
+Set `CLOUD_SENTRY_DSN` in `.env` for Docker Compose or `SENTRY_DSN` for direct
+Bun. Set `PUBLIC_SENTRY_DSN` in the web build environment for browser error
+reporting. Leave these variables empty to disable reporting.
 
 ---
 

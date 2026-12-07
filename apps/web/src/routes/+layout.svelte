@@ -6,7 +6,7 @@
     const lightSite = $derived(/^\/(?:settings|login|install|join|docs|privacy|terms)(?:\/|$)/.test(page.url.pathname))
 
     onMount(() => {
-        // Crash telemetry (GlitchTip). Inert unless PUBLIC_SENTRY_DSN was set at build.
+        // Crash reporting. Inert unless PUBLIC_SENTRY_DSN was set at build.
         void import('$lib/telemetry').then((m) => m.installGlobalHandlers())
         // Pending offline edits are the one client-side thing that isn't a
         // refetchable cache: ask the browser not to evict storage under disk
