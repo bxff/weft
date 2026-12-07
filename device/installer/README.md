@@ -11,8 +11,16 @@ weft uninstall --host root@10.11.99.1
 Use the web setup page for the install command when you also want to link
 the tablet to a relay. `weft setup` installs under `/home/root/weft`, checks
 firmware compatibility, and sets up the service to take over tablet sync.
-By default it installs a boot guard; use `--no-auto-reinstall` to opt out
-of that boot-time restoration. The default editor store timeout is 500 ms.
+The boot guard checks the sync interface before Weft starts. If the check fails,
+it tries to start the stock sync service. By default, Weft also tries to restore
+its service files after a reMarkable firmware update. Use `--no-auto-reinstall`
+to turn off that repair. After a firmware update, check sync and run `weft doctor`
+over USB if the tablet does not reconnect.
+
+Companion updates are separate from firmware updates. Builds with relay updates
+enabled verify the downloaded binary’s checksum and keep the previous executable
+as `rmsyncd.prev` before switching. Builds installed from a verified GitHub
+release use [manual updates](../../SELFHOST.md#explicit-github-release-install).
 
 `weft uninstall` removes the service and editor overrides and attempts to
 restore stock sync. It leaves the files under `/home/root/weft` in place.
