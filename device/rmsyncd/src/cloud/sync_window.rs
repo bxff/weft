@@ -647,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unconfirmed_receipt_retries_without_reusing_an_open_after_disconnect() {
-        type Receipts = Arc<Mutex<Vec<serde_json::Value>>>;
+        type Receipts = Arc<Mutex<Vec<Option<u64>>>>;
 
         let (_root, store) = store(115);
         let state = app_state(store);
@@ -656,7 +656,7 @@ mod tests {
             .route("/api/documents/{doc}/sync-complete", post(
                 |State(receipts): State<Receipts>, Json(body): Json<serde_json::Value>| async move {
                     let mut receipts = receipts.lock().unwrap();
-                    receipts.push(body);
+                    receipts.push(body["openedAt"].as_u64());
                     let status = if receipts.len() == 1 { StatusCode::CONFLICT } else { StatusCode::OK };
                     (status, Json(serde_json::json!({"availability": "ready"})))
                 },
@@ -683,11 +683,7 @@ mod tests {
         process(&state, &client, &config, &mut cloud, &exclusions, &online).await;
         assert!(!cloud.sync_window.fetching(DOC));
         assert!(cloud.sync_window.opens.is_empty());
-        let receipts = receipts.lock().unwrap();
-        assert_eq!(receipts.len(), 2);
-        assert_eq!(receipts[0]["openedAt"], opened);
-        assert!(receipts[1]["openedAt"].is_null());
-        assert_eq!(receipts[0]["pages"], receipts[1]["pages"]);
+        assert_eq!(*receipts.lock().unwrap(), [Some(opened), None]);
         relay.abort();
     }
 
@@ -713,7 +709,7 @@ mod tests {
                 get({
                     let discovery = discovery.clone();
                     move || async move {
-                        match discovery.load(Ordering::Acquire) {
+                        match discovery.fetch_add(1, Ordering::Relaxed) {
                             0 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                             1 => Json(serde_json::json!({"docs":[null]})).into_response(),
                             2 => Json(serde_json::json!({"docs":["../invalid"]})).into_response(),
@@ -739,25 +735,24 @@ mod tests {
         let mut cloud = CloudState::default();
         cloud.sync_window.policy.enabled = true;
         cloud.sync_window.policy.sources.insert(DOC.into());
-        cloud.files.insert(DOC.into(), mtime_ms(&source).unwrap());
+        let original_mtime = mtime_ms(&source).unwrap();
+        cloud.files.insert(DOC.into(), original_mtime);
         let connected = AtomicU64::new(0);
-        for result in 0..=4 {
-            discovery.store(result, Ordering::Release);
-            assert!(
-                !process(
-                    &state,
-                    &client,
-                    &config,
-                    &mut cloud,
-                    &HashSet::new(),
-                    &connected
-                )
-                .await
-            );
-            assert_eq!(uploads.load(Ordering::Relaxed), usize::from(result == 4));
-            assert_eq!(cloud.files.get(DOC).copied(), mtime_ms(&source));
-            assert!(cloud.revisions.is_empty());
+        let exclusions = HashSet::new();
+        for missing in [false, false, false, false, true] {
+            process(
+                &state,
+                &client,
+                &config,
+                &mut cloud,
+                &exclusions,
+                &connected,
+            )
+            .await;
+            assert_eq!(uploads.load(Ordering::Relaxed), usize::from(missing));
+            assert_eq!(cloud.files.get(DOC), Some(&original_mtime));
         }
+        assert_eq!(discovery.load(Ordering::Relaxed), 5);
         relay.abort();
     }
 

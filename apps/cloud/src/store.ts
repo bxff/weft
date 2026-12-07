@@ -6,7 +6,7 @@
 import { ImportError, validateImportParent, type DocumentImport } from "./document-import";
 import { editPageText, pageText, PageTextError, parseTextPage } from "./page-text";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { retentionCatalogue, retentionProof, RETENTION_WINDOW_MS, type RetentionDocument, type RetentionSyncProof } from "./retention-proof";
+import { canRestorePdfPages, retentionCatalogue, retentionProof, RETENTION_WINDOW_MS, type RetentionDocument, type RetentionSyncProof } from "./retention-proof";
 import { SourceProofBusy, sourceStamp, sourceStampsMatch, verifySourcePressure,
   type SourcePressureResult, type SourceStamp } from "./source-pressure";
 import { withFullDurability } from "./sqlite-durability";
@@ -1703,7 +1703,7 @@ export class CloudStore {
             if (!header || header.kind !== CAPSULE_HEADER) return row.status;
             const entry = JSON.parse(header.bytes.toString()) as RetentionDocument;
             if (entry.id !== doc || !entry.pages || !current.pages || entry.type !== current.type) return row.status;
-            if (entry.type === "pdf" && !isDeepStrictEqual(entry.pages, current.pages)) return row.status;
+            if (entry.type === "pdf" && !canRestorePdfPages(entry, current)) return row.status;
             const activePages = new Set(current.pages.map(page => page.id));
             if (!activePages.size || activePages.size !== current.pages.length) return row.status;
             const stored = this.db.query<{ retired: string }, [string]>(

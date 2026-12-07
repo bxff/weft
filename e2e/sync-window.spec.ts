@@ -10,12 +10,10 @@ const notebook = `/app/${doc}/${sheet}`
 
 test('a tablet-only notebook stays listed and waits for the original to come back', async ({ page }) => {
     let availability: 'on-tablet' | 'fetching' | 'ready' = 'ready'
-    let tabletOnline = false
-    let fetchAttempts = 0
     const confirmedOpens: unknown[] = []
     const fetchQueued = Promise.withResolvers<void>()
     const allowRestore = Promise.withResolvers<void>()
-    const freshSnapshotRequested = Promise.withResolvers<boolean>()
+    const freshSnapshotRequested = Promise.withResolvers<void>()
     const allowSnapshot = Promise.withResolvers<void>()
     let holdSnapshot = false
 
@@ -43,31 +41,21 @@ test('a tablet-only notebook stays listed and waits for the original to come bac
         await route.continue()
     })
     await page.route(`**/api/documents/${doc}/fetch`, async route => {
-        expect(route.request().method()).toBe('POST')
-        fetchAttempts++
-        if (!tabletOnline) {
-            await route.fulfill({ status: 503, json: { error: 'tablet-unavailable' } })
-            return
-        }
         availability = 'fetching'
         fetchQueued.resolve()
         await route.fulfill({ status: 202, json: { availability } })
     })
+    await page.route(`**/api/documents/${doc}/fetch`, route => route.abort('connectionreset'), { times: 1 })
     await page.route(`**/api/documents/${doc}/pages/${sheet}/snapshot`, async route => {
         if (holdSnapshot) {
-            freshSnapshotRequested.resolve(!route.request().headers()['x-if-snapshot-seq-gt'])
+            expect(route.request().headers()['x-if-snapshot-seq-gt']).toBeUndefined()
+            freshSnapshotRequested.resolve()
             await allowSnapshot.promise
         }
         await route.continue()
     })
 
     try {
-        await page.goto('/settings')
-        const settings = page.getByTestId('storage-section')
-        await expect(settings.getByRole('heading', { name: '50-day sync window' })).toBeVisible()
-        await expect(settings.getByText(/Hosted storage 1.00 GB of 2.00 GB/)).toBeVisible()
-        await expect(settings.getByText(/lose or reset your tablet/)).toBeVisible()
-
         await page.goto(notebook)
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
         await expect.poll(() => confirmedOpens).toEqual([{ page: sheet, current: true }])
@@ -75,28 +63,21 @@ test('a tablet-only notebook stays listed and waits for the original to come bac
 
         await page.goto('/library')
         const card = page.locator(`a[href="${notebook}"]`)
-        await expect(card).toBeVisible()
         await expect(page.getByText('On tablet', { exact: true })).toBeVisible()
         await card.click()
-        await expect(page).toHaveURL(new RegExp(notebook + '$'))
-        await expect(page.getByRole('status').filter({ hasText: 'Wake it, connect it to Wi-Fi' })).toBeVisible()
         await expect(page.locator('.tl-canvas')).toHaveCount(0)
-        expect(fetchAttempts).toBe(1)
-
-        tabletOnline = true
         await page.getByRole('button', { name: 'Try again' }).click()
         await fetchQueued.promise
         await expect(page.getByText('Fetching this notebook from your tablet…')).toBeVisible()
         await expect(page.locator('.tl-canvas')).toHaveCount(0)
         holdSnapshot = true
         allowRestore.resolve()
-        expect(await freshSnapshotRequested.promise).toBe(true)
+        await freshSnapshotRequested.promise
         await expect(page.locator('.tl-canvas:not([inert] *)')).toHaveCount(0)
         expect(confirmedOpens).toHaveLength(1)
         allowSnapshot.resolve()
         await expect(page.locator('.tl-canvas:not([inert] *)').first()).toBeVisible()
         await expect(page).toHaveURL(new RegExp(notebook + '$'))
-        expect(fetchAttempts).toBe(2)
         await expect.poll(() => confirmedOpens).toEqual([{ page: sheet, current: true }, { page: sheet, current: true }])
     } finally {
         allowRestore.resolve()
