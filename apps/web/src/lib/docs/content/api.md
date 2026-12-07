@@ -9,7 +9,7 @@ Create an API key in [Settings → Devices & API keys](/settings/keys). It can r
 and change your notes. Keep it on your own machine or server. Revoke it from
 Settings when you’re done.
 
-Set `WEFT_API_KEY` in your shell. Use your own relay URL if you self-host.
+Export `WEFT_API_KEY` in your shell. Use your own relay URL if you self-host.
 
 ```sh
 WEFT_URL=https://api.weft.page
@@ -35,7 +35,12 @@ notebook list to confirm creation. Omitting `id` creates a new notebook on each 
 
 ## Edit page text
 
-Set `PAGE` to `$WEFT_URL/api/documents/$DOC_ID/pages/$PAGE_ID`.
+Set `DOC_ID` and `PAGE_ID` to the IDs from the notebook list, then export the URL.
+
+```sh
+export PAGE="$WEFT_URL/api/documents/$DOC_ID/pages/$PAGE_ID"
+```
+
 `GET $PAGE/text` returns two strings, `text` and `revision`. To edit the native
 typed column, send the revision you read and the text you want with `PUT`.
 This Python example uses the standard library.
@@ -64,10 +69,9 @@ saved = save(base, base["text"] + "\nCheck the south plot.")
 print(saved["text"])
 ```
 
-Export `PAGE` before running the example. A successful save returns the merged
-text and its revision. The relay compares your draft with the version you read
-and applies the differences to the current page. Another writer’s insertions
-survive, including when both writers insert at the same place.
+A successful save returns the merged text and its revision. The relay compares
+your draft with the version you read and applies the changes to the current page.
+If two people insert text in the same place, the relay keeps both insertions.
 
 Keep the revision with the draft. While someone is typing, you can ignore poll
 responses and save against the original revision. Allow one save at a time.
@@ -95,8 +99,7 @@ Use the same API key for these page requests. Paths beginning with `/` in the ta
 
 Download a notebook’s original PDF or EPUB with
 `GET /api/documents/{doc}/file`. A `204` means the relay has no copy.
-For local JavaScript tools, the [page codec](https://github.com/bxff/weft/tree/main/packages/rm-format)
-reads and writes native v6 pages.
+To read or write the bytes from `GET /rm` in JavaScript, use [the `@bxff/rm-format` codec](/docs/tools#read-and-write-a-rm-page).
 
 ## Follow changes and replay history
 
@@ -104,13 +107,15 @@ Poll `GET /api/changes?since=0` for page activity. It returns up to 500
 `changes` in sequence order. Pass the last entry’s `seq` on the next request.
 Refresh `/api/documents` for catalogue changes such as folder creation.
 
+The following routes are relative to `$PAGE`.
+
 - `GET /history` returns edit and checkpoint `points`, the operation `head`, and the retention `floor`. The default limit is 1,000 operations, plus retained checkpoints.
 - `GET /at?seq={seq}` returns the native page and overlay at an operation sequence in a binary snapshot. A sequence below the floor returns `410`.
 - `POST /revert` restores a history point and records a new checkpoint. Send `{"toSeq":123}` for an operation or `{"toSnapshot":456}` with a checkpoint’s `snapSeq`.
 
 ## Build a sync client
 
-The browser also uses a lower-level protocol for clients that track operations.
+The browser tracks individual operations using these routes under `$PAGE`.
 Read `GET /snapshot` for the binary checkpoint and its `x-snapshot-op-seq`
 cursor. A `204` means there is no checkpoint. Read `GET /ops?since={cursor}`
 for the tail, starting at zero if there was no checkpoint. Advance through the

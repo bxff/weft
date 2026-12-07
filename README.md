@@ -1,35 +1,18 @@
 # weft
 
-Open, local-first sync between a reMarkable tablet and [tldraw](https://tldraw.dev)
-in the browser. Draw on paper, see it in the browser; edit in the browser, watch
-it appear in e-ink, in the tablet's own `.rm` format.
+Weft syncs your reMarkable notebooks with [tldraw](https://tldraw.dev) in the browser.
+Write on either one. Your edits sync back in the tablet’s [native `.rm` format](https://weft.page/docs/tools#read-and-write-a-rm-page).
 
-```bash
+[Set up a tablet](https://weft.page/install) · [Self-host Weft](./SELFHOST.md) · [HTTP API](https://weft.page/docs/api) · [Developer tools](https://weft.page/docs/tools)
+
+On a Paper Pro, turning on Developer Mode erases the tablet. [Back up your notebooks over USB](./apps/cli/BACKUP.md) first.
+
+```sh
 bun install
-bash scripts/setup-pdf-parser.sh  # Python 3.10+ with venv, for PDF import and its tests
-bun run dev     # web app at http://localhost:5173 (docs at /docs)
-bun run test    # workspace, web, relay, and installer tests
+bash scripts/setup-pdf-parser.sh  # PDF import and tests require Python 3.10+ with venv
+bun run dev                      # http://localhost:5173
+bun run test
 ```
 
-See [self-hosting](./SELFHOST.md) for the relay, web app, and tablet setup.
-Before enabling Developer Mode on a Paper Pro, [back up your notebooks over USB](./apps/cli/BACKUP.md).
-
-Weft source is under the [MIT License](./LICENSE). The tldraw SDK uses its
-[own license](https://tldraw.dev/community/license); a public web deployment
-needs a valid key for its domain.
-
-The browser uses the bundled open Noto fonts for tablet text; line wrapping
-can differ from the tablet. Font notices are in [the bundled licenses](./apps/web/static/licenses).
-
-## Notebook integrations
-
-[Use the HTTP API](https://weft.page/docs/api) to create notebooks, edit text, and read page history.
-The [`@bxff/rm-format` page codec](./packages/rm-format) reads and writes native v6 pages in JavaScript.
-
-To release the codec, bump the version in `packages/rm-format/package.json`,
-update `bun.lock`, and merge to `main`. Each push to `main` checks npm for
-the current codec version. If it’s missing, GitHub Actions tests the packed
-codec, attaches it to a GitHub release, and publishes it using
-[trusted publishing](https://docs.npmjs.com/trusted-publishers/).
-To retry a failed release, rerun its workflow run. You can also run
-**Publish the page codec** manually on `main`.
+Weft’s source is under the [MIT License](./LICENSE). A public web deployment needs a [tldraw license key](https://tldraw.dev/community/license) for its domain.
+The browser uses [Noto fonts](./apps/web/static/licenses/noto.txt), so text can wrap differently on the tablet.

@@ -20,7 +20,7 @@ Notebook names can appear before their pages and files finish uploading.
 Read the [Privacy Notice](/privacy) to see what sync sends to the relay and
 how that data is handled. Neither applies to independently self-hosted Weft.
 
-Building your own client? [Use the API](/docs/api) to create notebooks, edit page text, and follow changes.
+Use the [HTTP API](/docs/api) to edit notebooks on the relay. For local `.rm` files and tablet testing, see [Developer tools](/docs/tools).
 
 ## Carry handwritten notes into a revised PDF
 

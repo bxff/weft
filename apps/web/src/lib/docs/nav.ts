@@ -2,4 +2,5 @@
 export const docNav = [
     { title: 'Getting started', url: '/docs' },
     { title: 'API', url: '/docs/api' },
+    { title: 'Developer tools', url: '/docs/tools' },
 ]
