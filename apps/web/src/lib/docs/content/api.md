@@ -6,7 +6,7 @@ description: Create notebooks, edit page text, and read native pages over HTTP.
 ## Connect
 
 Create a key in [Devices & API keys](/settings/keys) and export it as `WEFT_API_KEY`.
-The key can read and edit your notebooks. Keep it on your machine or server.
+Copy the key when you create it. Weft shows it in full only once. It can read and edit your notebooks, so keep it on your machine or server.
 
 List your notebooks (use your relay’s URL if you self-host).
 
@@ -86,7 +86,7 @@ Page requests use `$PAGE` as their base URL.
 | `PATCH` (page URL) | Set the template, for example `{"template":"Blank"}`. |
 
 `GET /api/documents/{doc}/file` returns the PDF behind the handwriting. For an EPUB, the tablet syncs its PDF conversion. A `204` means the relay has no copy.
-To read or write the bytes from `GET /rm` in JavaScript, use [the `@bxff/rm-format` codec](/docs/tools#read-and-write-a-rm-page).
+To read or write the bytes from `GET /rm` in JavaScript, use [the `@bxff/rm-format` codec](/docs/tools#npm-packages).
 
 ## Follow changes and replay history
 
@@ -112,7 +112,7 @@ The browser reads a checkpoint, then fetches the operations recorded after it. T
 is one base64-encoded UTF-8 JSON operation. A successful append returns
 `firstSeq` and `lastSeq`. Retrying an ordinary append records another history entry. For retry receipts, follow the editor’s guarded batch and snapshot protocol, including its capability checks.
 
-The wire definitions and the editor’s implementation live in
+In the Weft repository, `@weft/rm-ink` [converts strokes and tldraw shapes](https://github.com/bxff/weft/tree/main/packages/rm-ink). The `@weft/sync-engine` workspace package implements the editor’s sync protocol. Its wire formats and transport are in
 [ops.ts](https://github.com/bxff/weft/blob/main/packages/sync-engine/src/ops.ts),
 [snapshot.ts](https://github.com/bxff/weft/blob/main/packages/sync-engine/src/snapshot.ts),
 and [http-transport.ts](https://github.com/bxff/weft/blob/main/packages/sync-engine/src/http-transport.ts).
