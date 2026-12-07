@@ -150,9 +150,13 @@
     let windowOpen = $state<{ docId: string; state: OpenState; fresh?: boolean } | null>(null)
     let windowRetry = $state(0)
     const availability = $derived(windowOpen?.docId === docId ? windowOpen : null)
+    const waitingForAvailability = $derived(availability?.state === 'checking')
+    const showEditor = $derived(notebookReady &&
+        (!availability || waitingForAvailability || availability.state === 'ready'))
 
     $effect.pre(() => {
-        if (!notebookReady || !notebookAccountChecked || notebookReloadRequired || scopeChanged || reconnectRequired) return
+        if (!notebookReady || notebookReloadRequired || scopeChanged || reconnectRequired) return
+        const accountChecked = notebookAccountChecked
         const id = docId
         const retry = windowRetry
         const scope = libraryViewScope()
@@ -169,6 +173,12 @@
         const cached = readCachedSyncWindow(scope)
         const entry = untrack(() => readCachedDocumentList(scope)?.find(item => item.id === id))
         const cachedClosed = documentAvailability(cached, id) ?? entry?.availability
+        if (!accountChecked) {
+            // The editor can initialize its owner-neutral shell while Clerk
+            // is pending. A known tablet-only page must still wait for fetch.
+            set(cachedClosed ? 'fetching' : 'ready')
+            return
+        }
         if (!cachedClosed && syncWindowKnownInactive(scope)) {
             set('ready')
             return
@@ -282,9 +292,10 @@
 <!-- No {#key} here: a page/doc switch must not tear down and rebuild the tldraw
      editor (its mount is the dominant open cost). Editor persists across
      navigations and swaps only the page content on docId/pageId change. -->
-<div inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
-    {#if notebookReady && availability?.state === 'ready'}
-        <Editor {docId} {pageId} {replica} requireFreshBootstrap={availability.fresh}
+<div inert={scopeChanged || reconnectRequired || notebookReloadRequired || waitingForAvailability}
+    class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired || waitingForAvailability}>
+    {#if showEditor}
+        <Editor {docId} {pageId} {replica} requireFreshBootstrap={availability?.fresh ?? false}
             templateName={scopeChanged || reconnectRequired || notebookReloadRequired ? undefined : doc?.pages[pageIndex]?.template}
         />
     {/if}
@@ -315,7 +326,7 @@
     </p>
 {/if}
 
-{#if notebookReady && !scopeChanged && !reconnectRequired && !notebookReloadRequired && availability?.state !== 'ready'}
+{#if notebookReady && !scopeChanged && !reconnectRequired && !notebookReloadRequired && availability && availability.state !== 'ready'}
     <p role="status"
         class="fixed top-14 left-1/2 z-[250] w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 border px-3 py-2 text-sm"
         style="border-color: var(--gray-3); background: var(--gray-1)"
