@@ -10,8 +10,9 @@
     import type { PdfPreview } from './pdf-preview'
     import type { HeldImage } from '@weft/sync-engine'
 
-    let { docId, pageId, replica, templateName, requireFreshBootstrap }: {
-        docId: string; pageId: string; replica?: NotebookReplica; templateName?: string; requireFreshBootstrap?: boolean
+    let { docId, pageId, replica, templateName, requireFreshBootstrap, menuTarget }: {
+        docId: string; pageId: string; replica?: NotebookReplica; templateName?: string
+        requireFreshBootstrap?: boolean; menuTarget?: HTMLElement
     } = $props()
     const loadTemplate = createPageTemplateSource()
     $effect(() => {
@@ -223,7 +224,8 @@
             createElement = react.createElement
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
-            root.render(createElement(TldrawApp, { docId, pageId, replica, requireFreshBootstrap, onController, loadTemplate, pdfPreview: openPdfPreview(docId, pageId) }))
+            root.render(createElement(TldrawApp, { docId, pageId, replica, requireFreshBootstrap, menuTarget,
+                onController, loadTemplate, pdfPreview: openPdfPreview(docId, pageId) }))
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
         return () => {
@@ -245,9 +247,11 @@
         const p = pageId
         const current = replica
         const fresh = requireFreshBootstrap
+        const menu = menuTarget
         const pdfPreview = openPdfPreview(d, p)
         if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current, requireFreshBootstrap: fresh, onController, loadTemplate, pdfPreview }))
+            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current,
+                requireFreshBootstrap: fresh, menuTarget: menu, onController, loadTemplate, pdfPreview }))
         }
     })
 </script>

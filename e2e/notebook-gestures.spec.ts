@@ -55,7 +55,7 @@ test('notebook pinch stays with the canvas across page changes', async ({ page, 
         await route.continue()
     })
 
-    const header = '[data-testid="page-strip"]'
+    const header = '.wf-notebook-path'
     const canvas = '[data-testid="editor-root"] .tl-canvas'
     const opening = '[data-testid="editor-root"] .wf-editor-opening'
     try {
@@ -68,6 +68,7 @@ test('notebook pinch stays with the canvas across page changes', async ({ page, 
         expect(await sendWheel(page, canvas)).toBe(true)
         await expect.poll(async () => (await editorInput(page)).zoom).toBeGreaterThan(initialZoom)
 
+        await page.getByRole('button', { name: 'Page 1', exact: true }).click()
         await page.locator(`a[href="${nextHref}"]`).click()
         await pageRequested.promise
         await expect(page.locator(opening)).toBeAttached()
@@ -93,7 +94,7 @@ test('notebook pinch stays with the canvas across page changes', async ({ page, 
         expect(headerPinch).toBe(true)
         expect(openingPinch).toBe(true)
 
-        await page.getByRole('link', { name: /Files/ }).click()
+        await page.getByRole('link', { name: 'Back to Library' }).click()
         await expect(page).toHaveURL(/\/library$/)
         expect(await sendWheel(page, 'body')).toBe(false)
     } finally {

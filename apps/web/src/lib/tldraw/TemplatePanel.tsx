@@ -5,10 +5,12 @@
  * immediately via the optimistic onPicked callback.
  */
 import { useEffect, useState } from 'react'
+import { TldrawUiButton, TldrawUiButtonIcon, TldrawUiButtonLabel, TldrawUiInput } from 'tldraw'
 import { apiBase } from '../settings'
-import { announceDockOpen, onOtherDockOpen } from './dock'
+import { NotebookPanel, useNotebookPanel } from './NotebookPanel'
 import { authHeaders } from '../authedAsset'
-import { panelRow, rowMeta } from './panel-styles'
+import { renderTemplateSvg } from '@weft/rm-ink'
+import type { PageTemplateSource } from '../page-template'
 
 interface TemplateInfo {
     name: string
@@ -23,20 +25,77 @@ export function TemplatePanel({
     pageId,
     current,
     onPicked,
+    onPreview,
+    loadTemplate,
 }: {
     docId: string
     pageId: string
     current: string | null
+    loadTemplate: PageTemplateSource
     onPicked: (name: string) => void
+    onPreview: (name: string | null) => void
 }) {
-    const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('template', () => setOpen(false)), [])
+    const [open, setOpen] = useNotebookPanel('template')
     const [templates, setTemplates] = useState<TemplateInfo[] | null>(null)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState<string | null>(null)
+    const [query, setQuery] = useState('')
+
+    const [previewName, setPreviewName] = useState<string | null>(null)
+    const [preview, setPreview] = useState<{ name: string; src: string } | null>(null)
+    const [settledName, setSettledName] = useState<string | null>(null)
+    const applied = current ?? 'Blank'
+    const candidate = open && previewName !== applied ? previewName : null
+    const livePreview = candidate === settledName ? candidate : null
+    const selectedPreview = open ? livePreview ?? applied : null
+    const previewInfo = templates?.find(template => template.name === selectedPreview)
+    const options = templates === null ? null : [
+        { name: 'Blank', displayName: 'Blank', orientation: null },
+        ...templates.filter(template => template.kind === 'json' && template.name !== 'Blank'),
+    ].filter(template => `${template.displayName} ${template.orientation ?? ''}`
+        .toLowerCase().includes(query.trim().toLowerCase()))
+
+    useEffect(() => {
+        if (open) return
+        setQuery('')
+        setPreviewName(null)
+    }, [open])
+    useEffect(() => {
+        if (!candidate) return
+        // Ignore options the pointer is only passing over.
+        const timer = setTimeout(() => setSettledName(candidate), 120)
+        return () => {
+            clearTimeout(timer)
+            setSettledName(null)
+        }
+    }, [candidate])
+    useEffect(() => {
+        if (!livePreview) return
+        onPreview(livePreview)
+        return () => onPreview(null)
+    }, [livePreview, onPreview])
+
+    useEffect(() => {
+        if (!selectedPreview || selectedPreview === 'Blank') return
+        const read = loadTemplate(selectedPreview)
+        let active = true
+        void read.promise.then(template => {
+            if (!active || !template) return
+            try {
+                const src = 'url' in template ? template.url : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+                    renderTemplateSvg(template.dsl, { width: 1404, height: 1872 }),
+                )}`
+                setPreview({ name: selectedPreview, src })
+            } catch {
+                // The template can still be applied when its preview is unavailable.
+            }
+        })
+        return () => { active = false; read.release(); setPreview(null) }
+    }, [loadTemplate, selectedPreview])
 
     useEffect(() => {
         if (!open || templates !== null) return
+        setError(null)
         let cancelled = false
         void (async () => {
             try {
@@ -78,56 +137,46 @@ export function TemplatePanel({
     }
 
     return (
-        <>
-            <button
-                data-testid="template-toggle"
-                className="wf-dock-item"
-                data-active={open}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setOpen((o) => {
-                        if (!o) announceDockOpen('template')
-                        return !o
-                    })
-                }
-            >
-                template
-            </button>
-            {open && (
-                <div data-testid="template-panel" className="wf-panel">
-                    <div className="wf-panel-head">page template</div>
-                    <div className="wf-panel-body">
-                    {error && <div style={{ color: 'var(--red)', padding: 6 }}>{error}</div>}
-                    {templates === null && !error && (
-                        <div style={{ color: 'var(--gray-7)', padding: 6 }}>loading…</div>
-                    )}
-                    {templates !== null &&
-                        ['Blank', ...templates.filter((t) => t.kind === 'json').map((t) => t.name)].map(
-                            (name) => {
-                                const info = templates.find((t) => t.name === name)
-                                const active = name === (current ?? 'Blank')
-                                return (
-                                    <button
-                                        key={name}
-                                        data-testid={`template-pick-${name}`}
-                                        disabled={busy || active}
-                                        onClick={() => void pick(name)}
-                                        style={{
-                                            ...panelRow(active),
-                                            cursor: active ? 'default' : 'pointer',
-                                        }}
-                                    >
-                                        <span>{info?.displayName ?? name}</span>
-                                        <span style={rowMeta}>
-                                            {info?.orientation === 'landscape' ? 'LS' : ''}
-                                        </span>
-                                    </button>
-                                )
-                            },
-                        )}
-                    </div>
+        <NotebookPanel id="template" title="Page templates">
+            <div className="wf-template-search">
+                <TldrawUiInput aria-label="Search templates" placeholder="Search templates…" iconLeft="search"
+                    value={query} onValueChange={value => { setQuery(value); setPreviewName(null) }}
+                    onCancel={() => setOpen(false)} />
+            </div>
+            <div className="wf-template-picker">
+                <div className="wf-template-options" onPointerLeave={() => setPreviewName(null)}
+                    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPreviewName(null) }}>
+                    {error && <div className="wf-dock-message" role="alert">{error}</div>}
+                    {options === null && !error && <div className="wf-dock-message" role="status">Loading templates…</div>}
+                    {options?.length === 0 && <div className="wf-dock-message" role="status">No matching templates</div>}
+                    {options?.map(({ name, displayName, orientation }) => {
+                        const active = name === applied
+                        return (
+                            <TldrawUiButton type="menu" key={name} data-testid={`template-pick-${name}`}
+                                disabled={busy} aria-pressed={active}
+                                aria-label={orientation === 'landscape' ? `${displayName}, Landscape` : displayName}
+                                onPointerEnter={event => { if (event.pointerType !== 'touch') setPreviewName(name) }}
+                                onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setPreviewName(name) }}
+                                onClick={() => { if (!active) void pick(name) }}>
+                                <TldrawUiButtonIcon icon={active ? 'check' : 'none'} small />
+                                <TldrawUiButtonLabel>{displayName}</TldrawUiButtonLabel>
+                                {orientation === 'landscape' && <small>Landscape</small>}
+                            </TldrawUiButton>
+                        )
+                    })}
                 </div>
-            )}
-        </>
+                <figure className="wf-template-preview" aria-live="off">
+                    <div className={previewInfo?.orientation === 'landscape' ? 'wf-template-landscape' : undefined}>
+                        {preview && preview.name === selectedPreview && <img src={preview.src} alt="" />}
+                    </div>
+                    <figcaption>
+                        <span>{previewInfo?.displayName ?? selectedPreview}</span>
+                        <small>{previewInfo?.orientation === 'landscape'
+                            ? 'Landscape'
+                            : selectedPreview === (current ?? 'Blank') ? 'Current template' : 'Preview'}</small>
+                    </figcaption>
+                </figure>
+            </div>
+        </NotebookPanel>
     )
 }

@@ -151,7 +151,7 @@ test('an incompatible saved shape leaves neighboring shapes readable and editabl
         const editor = (window as unknown as { __weftEditor: Editor }).__weftEditor
         return ids.map(id => editor.getShape(id as TLShapeId)?.type ?? null)
     }, [invalid.shapeId, valid.shapeId])).toEqual([null, 'geo'])
-    await page.getByTestId('sync-status').click()
+    await page.getByTestId('sync-toggle').click()
     const [download] = await Promise.all([
         page.waitForEvent('download'), page.getByRole('button', { name: 'Download shape records' }).click(),
     ])

@@ -3,7 +3,7 @@
     // order until one resolves; falls back to a placeholder tile if none do.
     // Thumbnail paths go through the persistent SWR cache: cached copy renders
     // immediately (and offline), then swaps in place if the server has newer bytes.
-    import { untrack } from 'svelte'
+    import { untrack, type Snippet } from 'svelte'
     import { fetchBlobUrl, fetchThumbnail } from '$lib/authedAsset'
 
     let {
@@ -11,7 +11,7 @@
         alt = '',
         class: klass = '',
         style = '',
-        placeholder = '',
+        placeholder,
         refreshKey = 0,
         paused = false,
         beforeRevalidate,
@@ -21,7 +21,7 @@
         alt?: string
         class?: string
         style?: string
-        placeholder?: string
+        placeholder?: Snippet
         refreshKey?: number
         paused?: boolean
         beforeRevalidate?: Promise<void>
@@ -109,17 +109,5 @@
 {#if url}
     <img src={url} {alt} class={klass} {style} draggable="false" />
 {:else if placeholder}
-    <!-- shown while loading and when missing, so the grid never renders empty -->
-    <div
-        class={klass}
-        {style}
-        style:background="#fbfbfa"
-        style:display="flex"
-        style:align-items="center"
-        style:justify-content="center"
-    >
-        <span style="color: #c9c9c9; font-size: 2.2rem; font-weight: 500">
-            {placeholder.slice(0, 1).toUpperCase()}
-        </span>
-    </div>
+    {@render placeholder()}
 {/if}

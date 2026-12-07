@@ -163,7 +163,7 @@ test('a changed relay generation rejects the same saved native text request', as
     expect(updated).toContain('plus later work')
     expect(JSON.parse(updated!).publication).toEqual(JSON.parse(saved!).publication)
 
-    await page.getByTestId('sync-status').click()
+    await page.getByTestId('sync-toggle').click()
     const started = page.waitForEvent('download')
     await page.getByRole('button', { name: 'Download queued changes' }).click()
     const download = await started

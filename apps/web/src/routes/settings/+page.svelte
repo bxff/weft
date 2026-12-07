@@ -300,12 +300,15 @@
     }
 </script>
 
+<svelte:head>
+    <title>Settings · weft</title>
+</svelte:head>
+
 <div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
   <main>
-    <p class="mt-4 text-gray-7">Configuration</p>
-    <h1 class="mt-1 mb-10" style="color: var(--gray-f); font-size: 2rem; font-weight: 400; line-height: 1.1">Settings</h1>
+    <h1 class="mt-4 mb-6 text-2xl font-medium text-gray-f">Settings</h1>
 
     <!-- Account -->
     <section>
@@ -315,7 +318,7 @@
                 <p class="mt-2 text-[14px]" style="color: var(--gray-b)">
                     Signed in as <span style="color: var(--gray-f)">{userLabel}</span>
                 </p>
-                <button onclick={() => void signOut().then(refreshUser)} class="wf-link mt-4 cursor-pointer">
+                <button onclick={() => void signOut().then(refreshUser)} class="wf-link wf-account-action mt-4 cursor-pointer">
                     Sign out →
                 </button>
                 <AccountDataControls />
@@ -337,7 +340,7 @@
                 <p class="mt-2 text-[14px]" style="color: var(--gray-b)">
                     Signed in to your <span style="color: var(--gray-f)">self-hosted</span> server.
                 </p>
-                <button onclick={() => void signOut().then(refreshUser)} class="wf-link mt-4 cursor-pointer">
+                <button onclick={() => void signOut().then(refreshUser)} class="wf-link wf-account-action mt-4 cursor-pointer">
                     Sign out →
                 </button>
             {:else}

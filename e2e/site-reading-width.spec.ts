@@ -34,3 +34,25 @@ for (const width of [390, 900, 1100, 1440]) {
         }
     })
 }
+
+test('compact Docs contents expands in the reading flow and supports keyboard navigation', async ({ page }) => {
+    await page.setViewportSize({ width: 650, height: 800 })
+    await page.goto('/docs')
+    await page.evaluate(() => document.fonts.ready)
+    const article = page.locator('.wf-docs-article')
+    const top = (await article.boundingBox())!.y
+    const browse = page.locator('summary').filter({ hasText: 'Contents' })
+    const topics = page.getByRole('navigation', { name: 'Documentation' })
+    await expect(topics).toBeHidden()
+    await browse.press('Enter')
+    await expect(topics.getByRole('link', { name: 'Getting started' })).toHaveAttribute('aria-current', 'page')
+    expect((await article.boundingBox())!.y).toBeGreaterThan(top)
+    await page.keyboard.press('Escape')
+    await expect(topics).toBeHidden()
+    await expect(browse).toBeFocused()
+    expect((await article.boundingBox())!.y).toBe(top)
+    await browse.press('Enter')
+    await topics.getByRole('link', { name: 'Library and PDFs' }).press('Enter')
+    await expect(page).toHaveURL(/\/docs\/library$/)
+    await expect(topics).toBeHidden()
+})

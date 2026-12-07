@@ -154,9 +154,9 @@ test('a failed toolbar layer write stays on the page and retries without losing 
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(DOC1)
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
-    const layersToggle = page.getByRole('button', { name: 'layers', exact: true })
+    const layersToggle = page.getByRole('button', { name: 'Layers', exact: true })
     await layersToggle.click()
-    const eye = page.getByTestId('layers-panel').getByRole('button', { name: 'hide', exact: true }).first()
+    const eye = page.getByTestId('layers-panel').getByRole('button', { name: /^Hide / }).first()
     const eyeId = (await eye.getAttribute('data-testid'))!
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
@@ -176,7 +176,7 @@ test('a failed toolbar layer write stays on the page and retries without losing 
     await eye.click()
     await page.waitForFunction(() => !!(window as any).__failLayerWrite)
     await layersToggle.click()
-    await expect(layersToggle).toHaveAttribute('data-active', 'false')
+    await expect(layersToggle).toHaveAttribute('aria-expanded', 'false')
     await spaNav(page, DOC2)
     await expect(page.getByRole('alert')).toContainText('Saving your latest edits')
     await page.evaluate(() => (window as any).__failLayerWrite())
@@ -189,10 +189,10 @@ test('a failed toolbar layer write stays on the page and retries without losing 
     await activeRoute(page, DOC1)
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     await layersToggle.click()
-    await expect(page.getByTestId(eyeId)).toHaveText('show')
+    await expect(page.getByTestId(eyeId)).toHaveAccessibleName(/^Show /)
     expect(errors).toEqual([])
     await page.getByTestId(eyeId).click()
-    await expect(page.getByTestId(eyeId)).toHaveText('hide')
+    await expect(page.getByTestId(eyeId)).toHaveAccessibleName(/^Hide /)
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
 })
 
@@ -207,7 +207,7 @@ test('a completed layer write cannot repaint through a disposed controller', asy
         const setVisible = outgoing.setLayerVisible.bind(outgoing)
         outgoing.setLayerVisible = (...args: unknown[]) => w.__layerWork = setVisible(...args)
     })
-    await page.getByRole('button', { name: 'layers', exact: true }).click()
+    await page.getByRole('button', { name: 'Layers', exact: true }).click()
     await page.getByTestId('layers-panel').getByTestId(/^layer-eye-/).first().click()
     await page.waitForFunction(() => !!(window as any).__releaseStorage)
     await page.evaluate(() => {

@@ -1,17 +1,23 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import {
+        ArrowDownUp, ArrowLeft, Check, ChevronDown, ChevronRight, Download, FilePenLine, FileText,
+        FolderClosed, FolderInput, FolderPlus, Notebook, Shapes, SquarePen, Upload,
+    } from '@lucide/svelte'
+    import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
     import { transport, cachedDocuments, scopedDocuments, LibrarySelectionChanged } from '$lib/transport'
-    import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
+    import { apiBase, clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import { readCachedDocumentList } from '$lib/library-cache'
     import { loadNotebookEditor } from '$lib/loadNotebookEditor'
     import { clerkEnabled, signIn, signOut, ensureClerk, isKnownSignedOut, libraryViewScope, libraryUserLabel } from '$lib/auth'
     import { EngineFailure, type DocumentInfo } from '@weft/sync-engine'
     import DuplicateRecovery from '$lib/components/DuplicateRecovery.svelte'
     import AuthImg from '$lib/components/AuthImg.svelte'
-    import { clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
+    import { assetHeadersMatchSelection, authHeaders, clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
     import PdfRevision from '$lib/components/PdfRevision.svelte'
+    import SiteHeader from '$lib/components/SiteHeader.svelte'
     import { importName, importSession } from '$lib/document-import'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
 
@@ -69,6 +75,8 @@
         let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(start) })
         return () => cancelAnimationFrame(frame)
     })
+    let pdfDownloads = $state<string[]>([])
+    let pdfDownloadError = $state<{ id: string; message: string } | null>(null)
     let duplicateTarget = $state<DocumentInfo | null>(null)
     let checkingAccount = $state(true)
     let signingOut = $state(false)
@@ -89,6 +97,7 @@
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
             duplicateTarget = null
+            pdfDownloadError = null
             revision = null
             savedRevision = null
             upload?.abort()
@@ -391,6 +400,38 @@
     let upload: ReturnType<typeof importSession> | null = null
     const isFileDrag = (e: DragEvent) =>
         !dragId && !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')
+    async function downloadOriginalPdf(doc: DocumentInfo) {
+        const scope = viewScope
+        const relay = apiBase()
+        const current = () => !signingOut && apiBase() === relay && viewScope === scope && libraryViewScope() === scope
+        if (!scope || pdfDownloads.includes(doc.id) || !current()) return
+        pdfDownloads = [...pdfDownloads, doc.id]
+        pdfDownloadError = null
+        try {
+            const headers = await authHeaders(relay)
+            if (!current() || !assetHeadersMatchSelection(headers, scope)) return
+            const response = await fetch(`${relay}/api/documents/${encodeURIComponent(doc.id)}/file`, { headers })
+            if (!current()) return
+            if (response.status === 204 || response.status === 404) {
+                pdfDownloadError = { id: doc.id, message: 'The original PDF hasn’t synced yet.' }
+                return
+            }
+            if (!response.ok) throw new Error(`PDF download failed (${response.status})`)
+            const file = await response.blob()
+            if (!current()) return
+            const url = URL.createObjectURL(file)
+            const link = document.createElement('a')
+            link.href = url
+            link.download = /\.pdf$/i.test(doc.name) ? doc.name : `${doc.name}.pdf`
+            link.click()
+            setTimeout(() => URL.revokeObjectURL(url), 1000)
+        } catch {
+            if (current()) pdfDownloadError = { id: doc.id, message: 'Couldn’t download the PDF. Try again.' }
+        } finally {
+            pdfDownloads = pdfDownloads.filter(id => id !== doc.id)
+        }
+    }
+
     function startRevision(original: DocumentInfo, files: File[]) {
         if (original.availability) return
         if (upload || revision || !viewScope) return
@@ -537,12 +578,7 @@
         return trail
     })
 
-    function docCount(folderId: string): number {
-        return docs.filter((d) => d.parent === folderId).length
-    }
-
-    // The small caption under each card reflects the ACTIVE sort, so the
-    // ordering is legible (e.g. sorting by page count shows "12 pages").
+    // The caption shows the sort value when it adds to the page count.
     function sortCaption(doc: DocumentInfo): string {
         switch (sortMode) {
             case 'lastOpened':
@@ -552,7 +588,7 @@
             case 'name':
                 return fmtDate(doc.lastModified)
             case 'pages':
-                return `${doc.pages.length} page${doc.pages.length === 1 ? '' : 's'}`
+                return ''
             case 'size': {
                 const b = sizes.get(doc.id)
                 return b === undefined ? '' : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`
@@ -571,7 +607,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-    class="min-h-screen"
+    class="wf-library min-h-screen"
     ondragenter={(e) => {
         if (!viewScope || !isFileDrag(e)) return
         e.preventDefault()
@@ -602,35 +638,78 @@
             </div>
         </div>
     {/if}
-    <header class="border-b" style="border-color: var(--gray-2); background: var(--gray-0)">
-        <div class="mx-auto flex max-w-[1280px] items-center justify-between px-4 py-4">
-            <a href="/" class="wf-wordmark select-none">weft</a>
-            <!-- the account email is long: hide it on phones so the nav stays
-                 one row instead of squishing into a column -->
-            <nav class="flex shrink-0 items-center gap-3 text-[1rem] sm:gap-4">
-                <span class="hidden text-gray-7 sm:inline">
-                    {userLabel ?? ''}
-                </span>
-                {#if userLabel}<span class="hidden text-gray-6 sm:inline">|</span>{/if}
+    <div class="mx-auto max-w-[1280px] p-4">
+        <SiteHeader>
+            {#snippet libraryAccount()}
+                {#if userLabel}
+                    <span class="wf-library-account-label hidden truncate sm:inline" title={userLabel}>{userLabel}</span>
+                {/if}
                 <a href="/settings" class="wf-nav">Settings</a>
                 {#if viewScope && userLabel}
-                    <button class="wf-nav cursor-pointer" onclick={leaveAccount}>
-                        Sign out
-                    </button>
+                    <button type="button" class="wf-nav cursor-pointer" onclick={leaveAccount}>Sign out</button>
                 {:else if checkingAccount}
                     <span class="invisible wf-nav" aria-hidden="true">Sign out</span>
                 {/if}
-            </nav>
-        </div>
-    </header>
+            {/snippet}
+        </SiteHeader>
+    </div>
 
     {#if viewScope}<StorageBanner />{/if}
 
-    {#snippet importPicker()}
-        <label class="wf-nav cursor-pointer focus-within:underline">
-            Import files<input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision}
-                onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
-        </label>
+    {#snippet creationControls()}
+        {#if creating}
+            <!-- svelte-ignore a11y_autofocus -->
+            <input
+                autofocus
+                bind:value={newName}
+                placeholder={creating === 'folder' ? 'Folder name' : 'Notebook name'}
+                disabled={creatingBusy}
+                onkeydown={(e) => {
+                    if (e.key === 'Enter') void submitCreate()
+                    else if (e.key === 'Escape') creating = null
+                }}
+                class="max-w-full border px-2.5 py-1.5 text-sm outline-none focus:border-[var(--blue)]"
+                style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
+            />
+            <button class="wf-library-action wf-library-action--primary cursor-pointer" disabled={creatingBusy} onclick={() => void submitCreate()}>
+                Create
+            </button>
+            <button class="wf-library-action cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
+        {:else}
+            <div class="wf-library-tools" role="group" aria-label="Library tools">
+                <button class="wf-library-tool" aria-label="New notebook" data-tooltip="New notebook" onclick={() => startCreate('notebook')}>
+                    <SquarePen size={16} aria-hidden="true" />
+                </button>
+                <label class="wf-library-tool" data-tooltip="Import files">
+                    <Upload size={16} aria-hidden="true" />
+                    <input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision} aria-label="Import files"
+                        onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
+                </label>
+                <button class="wf-library-tool" aria-label="New folder" data-tooltip="New folder" onclick={() => startCreate('folder')}>
+                    <FolderPlus size={16} aria-hidden="true" />
+                </button>
+                <DropdownMenu.Root>
+                    <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" data-testid="library-sort"
+                        aria-label="Sort documents" data-tooltip="Sort documents">
+                        <ArrowDownUp size={16} aria-hidden="true" />
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                        <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
+                            <DropdownMenu.RadioGroup value={sortMode} onValueChange={value => setSort(value as SortMode)}>
+                                {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
+                                    <DropdownMenu.RadioItem value={mode}>
+                                        <span class="wf-library-sort-check" aria-hidden="true">
+                                            {#if sortMode === mode}<Check size={14} />{/if}
+                                        </span>
+                                        {label}
+                                    </DropdownMenu.RadioItem>
+                                {/each}
+                            </DropdownMenu.RadioGroup>
+                        </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+            </div>
+        {/if}
     {/snippet}
 
     {#if viewScope && (importBusy || importErrors.length)}
@@ -647,51 +726,34 @@
             <p class="py-24 text-center text-gray-7" role="status">Loading notebooks…</p>
         {:else if unauthorized}
             <div class="mx-auto mt-24 max-w-sm border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
-                <p class="text-gray-7">Signed out</p>
-                <h2 class="mt-3 text-2xl font-bold" style="color: var(--gray-f)">Sign in to see your notebooks</h2>
-                <button onclick={() => void signIn()} class="wf-link mt-6 inline-block cursor-pointer">Go to sign in &rarr;</button>
+                <h2 class="text-xl font-medium text-gray-f">Sign in to see your notebooks</h2>
+                <button onclick={() => void signIn()} class="wf-cta mt-5">Go to sign in &rarr;</button>
             </div>
         {:else if error && docs.length === 0}
             <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
                 <p class="text-gray-7">Couldn’t load your notebooks.</p>
                 <button onclick={() => checkAgain()} class="wf-link mt-5 inline-block cursor-pointer">Retry</button>
             </div>
-        {:else if viewScope && docs.length === 0}
-            <!-- A successful empty list is the setup state. -->
-            <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
-                <div role="status">
-                    <h2 class="text-2xl font-bold" style="color: var(--gray-f)">{setupMessages[setupState][0]}</h2>
-                    <p class="mt-3 text-sm leading-relaxed text-gray-7">{setupMessages[setupState][1]}</p>
-                </div>
-                {#if setupState !== 'checking'}
-                    <div class="mt-5 flex flex-wrap items-center justify-center gap-4">
-                        {#if setupState === 'active' || setupState === 'contacted'}
-                            <a href="/settings" class="wf-link">Sync settings</a>
-                        {:else}
-                            <a href="/install" class="wf-link">Setup instructions &rarr;</a>
-                        {/if}
-                        <button onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
-                    </div>
-                {/if}
-                <div class="mt-4">{@render importPicker()}</div>
-            </div>
         {:else if viewScope}
-            {#if setupFlow}
+            {#if setupFlow && docs.length}
                 <div class="flex flex-wrap items-baseline justify-between gap-2 pt-4 text-sm text-gray-7">
                     <p>Notebook names can appear before their pages and files finish uploading.</p>
                     <button onclick={finishSetupView} class="wf-link cursor-pointer">Dismiss</button>
                 </div>
             {/if}
-            <!-- title row -->
-            <div class="flex flex-wrap items-baseline justify-between gap-4 border-b py-8" style="border-color: var(--gray-2)">
-                <div class="flex items-baseline gap-4">
-                    <h1 class="text-[28px] font-bold" style="color: var(--gray-f); letter-spacing: -0.01em">
-                        {breadcrumb.length ? breadcrumb[breadcrumb.length - 1].name : 'Library'}
-                    </h1>
-                    <nav class="flex items-center gap-1.5 text-gray-7">
-                        {#if breadcrumb.length}
+            <div class="wf-library-toolbar">
+                <div class="wf-library-heading">
+                    {#if !breadcrumb.length}
+                        <a href="/" class="wf-library-tool" aria-label="Back to Home" data-tooltip="Back to Home">
+                            <ArrowLeft size={18} aria-hidden="true" />
+                        </a>
+                    {:else}
+                        <nav aria-label="Folder path" class="wf-library-path">
                             <button
-                                class="wf-nav"
+                                type="button"
+                                class={breadcrumb.length === 1 ? 'wf-library-tool' : 'wf-library-ancestor'}
+                                aria-label="Back to Library"
+                                data-tooltip={breadcrumb.length === 1 ? 'Back to Library' : undefined}
                                 style={dropTarget === '' && dragId ? 'color: var(--blue)' : ''}
                                 onclick={() => setFolder('')}
                                 ondragover={(e) => {
@@ -706,64 +768,57 @@
                                     dragId = null
                                     dropTarget = null
                                 }}
-                            >library</button>
-                            {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
-                                <span>/</span>
-                                <button class="wf-nav" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
-                            {/each}
-                            <span>/</span>
-                        {/if}
-                    </nav>
-                </div>
-                <div class="flex flex-wrap items-center gap-4 text-[13px]">
-                    {#if creating}
-                        <!-- svelte-ignore a11y_autofocus -->
-                        <input
-                            autofocus
-                            bind:value={newName}
-                            placeholder={creating === 'folder' ? 'Folder name' : 'Notebook name'}
-                            disabled={creatingBusy}
-                            onkeydown={(e) => {
-                                if (e.key === 'Enter') void submitCreate()
-                                else if (e.key === 'Escape') creating = null
-                            }}
-                            class="border px-2 py-1 text-[13px] outline-none focus:border-[var(--blue)]"
-                            style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
-                        />
-                        <button class="wf-nav cursor-pointer" disabled={creatingBusy} onclick={() => void submitCreate()}>
-                            Create
-                        </button>
-                        <button class="wf-nav cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
-                    {:else}
-                        {@render importPicker()}
-                        <button class="wf-nav cursor-pointer" onclick={() => startCreate('notebook')}>New notebook</button>
-                        <button class="wf-nav cursor-pointer" onclick={() => startCreate('folder')}>New folder</button>
+                            >
+                                {#if breadcrumb.length === 1}<ArrowLeft size={18} aria-hidden="true" />
+                                {:else}Library{/if}
+                            </button>
+                            {#if breadcrumb.length > 1}
+                                <ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />
+                                {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
+                                    <button type="button" class="wf-library-ancestor" title={crumb.name} onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
+                                    <ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />
+                                {/each}
+                            {/if}
+                        </nav>
                     {/if}
-                    <label class="flex items-center gap-2" style="color: var(--gray-7)">
-                        <span>Sort</span>
-                        <select
-                            data-testid="library-sort"
-                            value={sortMode}
-                            onchange={(e) => setSort((e.currentTarget as HTMLSelectElement).value as SortMode)}
-                            class="cursor-pointer border px-2 py-1 text-[13px] outline-none focus:border-[var(--blue)]"
-                            style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
-                        >
-                            {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
-                                <option value={mode}>{label}</option>
-                            {/each}
-                        </select>
-                    </label>
-                    <span style="color: var(--gray-7)">{notebooks.length} document{notebooks.length === 1 ? '' : 's'}</span>
+                    <h1 class="wf-library-title">
+                        {breadcrumb.at(-1)?.name ?? 'Library'}
+                    </h1>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 text-sm">
+                    {@render creationControls()}
                 </div>
             </div>
 
-            <!-- folders: compact index tabs, not cards -->
+            {#if docs.length === 0}
+                <!-- A successful empty list is the setup state. -->
+                <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
+                    <div role="status">
+                        <h2 class="text-2xl font-bold" style="color: var(--gray-f)">{setupMessages[setupState][0]}</h2>
+                        <p class="mt-3 text-sm leading-relaxed text-gray-7">{setupMessages[setupState][1]}</p>
+                    </div>
+                    {#if setupState !== 'checking'}
+                        <div class="mt-5 flex flex-wrap items-center justify-center gap-4">
+                            {#if setupState === 'active' || setupState === 'contacted'}
+                                <a href="/settings" class="wf-link">Sync settings</a>
+                            {:else}
+                                <a href="/install" class="wf-link">Setup instructions &rarr;</a>
+                            {/if}
+                            <button onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
+                        </div>
+                    {/if}
+                </div>
+            {:else if !folders.length && !notebooks.length}
+                <p class="py-12 text-sm text-gray-7">This folder is empty.</p>
+            {/if}
+
             {#if folders.length}
-                <div class="flex flex-wrap gap-2.5 border-b py-5" style="border-color: var(--gray-2)">
+                <div class="wf-library-grid wf-library-folders">
                     {#each folders as folder (folder.id)}
                         <button
-                            class="group flex items-center gap-3 border px-4 py-2.5 transition hover:border-[var(--gray-f)]"
-                            style={`border-color: ${dropTarget === folder.id ? 'var(--blue)' : 'var(--gray-3)'}; border-radius: var(--radius); background: var(--gray-1)`}
+                            class="wf-library-folder"
+                            title={folder.name}
+                            data-drop-target={dropTarget === folder.id}
                             onclick={() => setFolder(folder.id)}
                             ondragover={(e) => {
                                 if (!dragId) return
@@ -778,16 +833,14 @@
                                 dropTarget = null
                             }}
                         >
-                            <span class="text-gray-6 group-hover:text-[var(--gray-f)]">/</span>
-                            <span class="text-[13.5px]" style="color: var(--gray-b)">{folder.name}</span>
-                            <span class="text-[11px]" style="color: var(--gray-7)">{docCount(folder.id)}</span>
+                            <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
+                            <span class="wf-library-folder-name">{folder.name}</span>
                         </button>
                     {/each}
                 </div>
             {/if}
 
-            <!-- documents: the thumbnail IS the object -->
-            <div class="grid grid-cols-2 gap-x-7 gap-y-10 pt-8 sm:grid-cols-3 lg:grid-cols-5">
+            <div class="wf-library-grid">
                 {#each notebooks as doc (doc.id)}
                     {#if doc.pages.length > 0}
                         <!-- Cover = whatever page the TABLET uses as its cover:
@@ -806,8 +859,10 @@
                         {@const thumbPaths = [
                             `/api/documents/${doc.id}/pages/${coverPageId}/thumbnail`,
                         ]}
+                        {@const revisionInput = `revise-pdf-${doc.id}`}
+                        {@const caption = sortCaption(doc)}
                         <!-- svelte-ignore a11y_no_static_element_interactions -->
-                        <div class="group" class:outline={fileTarget === doc.id}
+                        <div class="wf-library-card" data-drop-target={fileTarget === doc.id}
                             ondragover={e => {
                                 if (!isFileDrag(e)) return
                                 fileTarget = !revision && !importBusy && !doc.availability && doc.type === 'pdf' ? doc.id : null
@@ -827,6 +882,7 @@
                                 startRevision(doc, files)
                             }}>
                         <a
+                            class="wf-library-card-link block"
                             href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
                             draggable={true}
                             ondragstart={(e) => {
@@ -840,10 +896,17 @@
                             }}
                         >
                             <div
-                                class="relative aspect-[3/4] overflow-hidden border transition group-hover:border-[var(--gray-f)]"
-                                style="border-color: var(--gray-2); border-radius: var(--radius); background-color: var(--gray-1)"
+                                class="wf-library-cover relative aspect-[3/4] overflow-hidden"
                             >
-                                {#if !doc.availability}
+                                {#snippet coverFallback()}
+                                    <div class="wf-library-cover-placeholder" aria-hidden="true">
+                                        {#if doc.type === 'notebook'}<Notebook size={28} strokeWidth={1.5} />
+                                        {:else}<FileText size={28} strokeWidth={1.5} />{/if}
+                                    </div>
+                                {/snippet}
+                                {#if doc.availability}
+                                    {@render coverFallback()}
+                                {:else}
                                     {#key `${viewScope}/${coverPageId}`}
                                         <AuthImg
                                             paths={thumbPaths}
@@ -853,19 +916,14 @@
                                             {watchThumbnail}
                                             alt=""
                                             class="absolute inset-0 h-full w-full object-cover object-top"
-                                            placeholder={doc.name}
+                                            placeholder={coverFallback}
                                         />
                                     {/key}
                                 {/if}
-                                {#if doc.type !== 'notebook'}
-                                    <span class="absolute top-2 right-2 border px-1.5 py-0.5 text-gray-7" style="background: var(--gray-0); border-color: var(--gray-3); border-radius: 2px; font-size: 9.5px">
-                                        {doc.type}
-                                    </span>
-                                {/if}
                             </div>
-                            <div class="mt-2.5 flex items-baseline justify-between gap-2">
-                                <span class="line-clamp-1 text-[13.5px]" style="color: var(--gray-b)">{doc.name}</span>
-                                <span class="shrink-0 text-[10.5px]" style="color: var(--gray-7)">{sortCaption(doc)}</span>
+                            <div class="wf-library-card-title" title={doc.name}>
+                                {doc.name}
+                                {#if doc.type !== 'notebook'}<span class="sr-only">({doc.type.toUpperCase()})</span>{/if}
                             </div>
                         </a>
                         {#if revision?.original.id === doc.id}
@@ -878,38 +936,57 @@
                                     }} />
                             {/key}
                         {:else}
-                        <div class="flex flex-wrap items-baseline justify-between gap-x-2">
-                            <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
-                            {#if doc.availability}
-                                <span class="text-[10.5px]" style="color: var(--gray-b)">
-                                    {doc.availability === 'fetching' ? 'Fetching from tablet' : 'On tablet'}
-                                </span>
-                            {/if}
+                        <div class="wf-library-card-detail">
+                            <div class="wf-library-card-meta">
+                                <span class="shrink-0">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
+                                {#if doc.availability}
+                                    <span class="wf-library-card-caption">
+                                        {doc.availability === 'fetching' ? 'Fetching from tablet' : 'On tablet'}
+                                    </span>
+                                {:else if caption}
+                                    <span class="wf-library-card-caption truncate">{caption}</span>
+                                {/if}
+                            </div>
                             {#if !doc.availability && doc.type === 'pdf' && !revision && !importBusy}
-                                <label class="cursor-pointer text-[10.5px] text-gray-7 hover:underline focus-within:underline">
-                                    Revise…<input class="sr-only" type="file" accept=".pdf" aria-label={'Choose revised PDF for ' + doc.name}
-                                        onchange={e => { const input = e.currentTarget; if (input.files?.length) startRevision(doc, Array.from(input.files)); input.value = '' }} />
-                                </label>
+                                <input id={revisionInput} class="sr-only" type="file" accept=".pdf" tabindex="-1"
+                                    aria-label={'Choose revised PDF for ' + doc.name}
+                                    onchange={e => { const input = e.currentTarget; if (input.files?.length) startRevision(doc, Array.from(input.files)); input.value = '' }} />
                             {/if}
-                            {#if !doc.availability && doc.type === 'notebook' && doc.pages.length <= 32}
-                                <button
-                                    class="text-[10.5px] text-gray-7 hover:underline"
-                                    aria-label={`Recover shapes for ${doc.name}`}
-                                    onclick={() => (duplicateTarget = doc)}
-                                >recover shapes…</button>
-                            {/if}
-                            <button
-                                class="wf-move-btn text-[10.5px]"
-                                style="color: var(--gray-6); background: none; border: none; cursor: pointer; padding: 0"
-                                data-testid={`move-open-${doc.id}`}
-                                onclick={(e) => {
-                                    e.preventDefault()
-                                    moveTarget = doc
-                                }}
-                            >
-                                move…
-                            </button>
+                            <DropdownMenu.Root>
+                                <DropdownMenu.Trigger class="wf-library-card-menu-button"
+                                    aria-label={`Actions for ${doc.name}`} title={`Actions for ${doc.name}`}>
+                                    <ChevronDown size={16} aria-hidden="true" />
+                                </DropdownMenu.Trigger>
+                                <DropdownMenu.Portal>
+                                    <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
+                                        {#if !doc.availability && doc.type === 'pdf'}
+                                            <DropdownMenu.Item disabled={pdfDownloads.includes(doc.id)}
+                                                onSelect={() => void downloadOriginalPdf(doc)}>
+                                                <Download size={16} aria-hidden="true" /> Download original PDF
+                                            </DropdownMenu.Item>
+                                        {/if}
+                                        <DropdownMenu.Item data-testid={`move-open-${doc.id}`}
+                                            onSelect={() => (moveTarget = doc)}>
+                                            <FolderInput size={16} aria-hidden="true" /> Move
+                                        </DropdownMenu.Item>
+                                        {#if !doc.availability && doc.type === 'notebook' && doc.pages.length <= 32}
+                                            <DropdownMenu.Item aria-label={`Recover shapes for ${doc.name}`}
+                                                onSelect={() => (duplicateTarget = doc)}>
+                                                <Shapes size={16} aria-hidden="true" /> Recover shapes
+                                            </DropdownMenu.Item>
+                                        {/if}
+                                        {#if !doc.availability && doc.type === 'pdf' && !revision && !importBusy}
+                                            <DropdownMenu.Item onSelect={() => document.getElementById(revisionInput)?.click()}>
+                                                <FilePenLine size={16} aria-hidden="true" /> Revise PDF
+                                            </DropdownMenu.Item>
+                                        {/if}
+                                    </DropdownMenu.Content>
+                                </DropdownMenu.Portal>
+                            </DropdownMenu.Root>
                         </div>
+                        {#if pdfDownloadError?.id === doc.id}
+                            <p role="alert" class="mt-1 text-xs" style="color: var(--red)">{pdfDownloadError.message}</p>
+                        {/if}
                         {#if savedRevision?.source === doc.id}
                             {@const draft = docs.find(d => d.id === savedRevision?.id)}
                             <p role="status" class="mt-1 text-[11px] text-gray-9">
