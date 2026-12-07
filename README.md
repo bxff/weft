@@ -15,4 +15,4 @@ bun run test
 ```
 
 Weft’s source is under the [MIT License](./LICENSE). A public web deployment needs a [tldraw license key](https://tldraw.dev/community/license) for its domain.
-The browser uses [Noto fonts](./apps/web/static/licenses/noto.txt), so text can wrap differently on the tablet.
+Weft follows the tablet’s text layout and line breaks. The browser uses native font metrics when a font profile is available, with [Noto fonts](./apps/web/static/licenses/noto.txt) as the open-source fallback.
