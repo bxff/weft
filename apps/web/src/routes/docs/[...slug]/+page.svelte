@@ -9,6 +9,5 @@
 </svelte:head>
 
 <h1 class="wf-docs-title">{data.title}</h1>
-{#if data.description}<p class="wf-docs-desc">{data.description}</p>{/if}
 <!-- eslint-disable-next-line svelte/no-at-html-tags (build-time rendered markdown) -->
 {@html data.html}

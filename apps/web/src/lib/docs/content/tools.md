@@ -1,6 +1,6 @@
 ---
 title: Developer tools
-description: Work with native page files, test on a tablet, and release the page codec.
+description: The reMarkable page codec, tablet setup CLI, and tools for testing on a physical tablet.
 ---
 
 ## Read and write a .rm page
@@ -20,18 +20,16 @@ console.log(page.layers().map(layer => layer.label))
 await writeFile('copy.rm', page.serialize())
 ```
 
-Notebook names, browser overlays, and linked files are stored separately. Use the [HTTP API](/docs/api) to fetch them or edit a notebook on the relay.
+Use the [HTTP API](/docs/api) for notebook names, browser overlays, and linked files.
 
 ## Tablet tools
 
-Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) to back up notebooks over USB, install the tablet companion, or check its connection. The [setup guide](/install) has the pairing command for your tablet.
+[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) backs up notebooks over USB and installs the tablet companion. The [setup page](/install) gives you the pairing command.
 
-On a private test tablet, use `weft-tablet` to take screenshots, send touch and pen input, or export a PDF. The companion `weft-notebook` command creates test notebooks and edits them through the HTTP API. See the [tablet tools README](https://github.com/bxff/weft/tree/main/tools/weft-tablet) for build and setup instructions.
+With SSH access to a private test tablet, a coding agent can use [`weft-tablet`](https://github.com/bxff/weft/tree/main/tools/weft-tablet) to see and control the reMarkable screen. It can take a screenshot, tap a button or draw a stroke, then capture the result. The `weft-notebook` command creates and edits test notebooks through the HTTP API.
 
 ## CI and releases
 
-[CI](https://github.com/bxff/weft/actions/workflows/ci.yml) tests the web app, relay, and tablet daemon. It also runs the editor in Chromium. When a push to `main` passes CI, GitHub Actions deploys the web app and relay.
+The web app and relay deploy after [CI](https://github.com/bxff/weft/actions/workflows/ci.yml) passes on `main`.
 
-To release the codec, bump the version in `packages/rm-format/package.json`, update `bun.lock`, and merge to `main`. The [publish workflow](https://github.com/bxff/weft/actions/workflows/release-codec.yml) checks npm on every push to `main`. For a new version, it tests the tarball, attaches it to a GitHub release, and publishes it to npm through trusted publishing.
-
-If a release fails, rerun it in GitHub Actions. You can also run **Publish the page codec** manually on `main`.
+To release the codec, bump the version in `packages/rm-format/package.json`, update `bun.lock`, and merge to `main`. The [release workflow](https://github.com/bxff/weft/actions/workflows/release-codec.yml) publishes the new version to npm.

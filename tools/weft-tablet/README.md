@@ -1,6 +1,6 @@
 # Weft developer tools for private tablet testing
 
-These opt-in tools are for developers running private tablet tests and CI. They live outside the regular Weft CLI and depend on a tablet in Developer Mode with an existing root SSH key. The capture and control utility works with the stock reMarkable UI. The Paper Pro opens an outbound SSH tunnel to the VPS over its existing internet connection. Each healthy tablet connection publishes an owner-only Unix socket on the VPS. OpenSSH on your computer reaches that socket through a VPS SSH session and authenticates directly to the tablet. An older connection cannot reserve the route after the tablet reconnects.
+Use `weft-tablet` to give a coding agent or CI job control of a physical test tablet. It can capture the stock reMarkable screen, tap a button, or draw with the pen. The examples below assume you have built the tool and set up SSH. On Paper Pro you need Developer Mode and an existing root SSH key.
 
 ```sh
 weft-tablet wake
@@ -30,7 +30,7 @@ weft-tablet wake --ssh-only >/dev/null
 weft-tablet status
 weft-tablet orientation
 weft-tablet screenshot - > current-view.png
-# Choose coordinates from current-view.png before running tap, hold, swipe, pen or zoom.
+# Read current-view.png to choose the coordinates for the next gesture.
 ```
 
 `status` checks authenticated SSH once and writes one JSON object to stdout. Its exit status is nonzero when SSH is unavailable. `orientation` prints the clockwise rotation of the native portrait frame. A capture sent to stdout contains only PNG bytes. SSH errors and wake progress go to stderr. Take a fresh capture after navigation or a physical rotation so the coordinates refer to the current view.
@@ -58,6 +58,8 @@ The Linux ARM binaries are the tablet helpers. Use the one for your model. The P
 Once the VPS route is up, `weft-tablet install dist/weft-tablet-paper-pro` updates the tablet helper through it. The build above strips debug symbols to reduce the upload size. The installer allows 90 seconds and checks the uploaded executable on the tablet before replacing the current helper.
 
 ## VPS setup
+
+The Paper Pro opens an outbound SSH tunnel to the VPS over its existing internet connection. Each healthy tablet connection publishes an owner-only Unix socket on the VPS. OpenSSH on your computer reaches that socket through a VPS SSH session and authenticates directly to the tablet. An older connection cannot reserve the route after the tablet reconnects.
 
 Use `weft-tablet` as the OpenSSH alias. An authorized computer can use its existing VPS and tablet SSH keys and the verified tablet host key:
 
