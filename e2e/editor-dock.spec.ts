@@ -42,6 +42,12 @@ for (const width of [1440, 1280, 720, 390]) {
             else await toggle.click()
             await expect(page.getByTestId(`${name}-panel`)).toBeHidden()
         }
+        if (width === 1440) {
+            await synced.hover()
+            const tooltip = page.getByRole('tooltip', { name: 'Sync status' })
+            await expect(tooltip).toBeVisible()
+            expect((await tooltip.boundingBox())!.x).toBeLessThan((await synced.boundingBox())!.x)
+        }
         await synced.click()
         await expect(page.getByTestId('sync-panel'))
             .toContainText('does not confirm which edits are saved on a tablet')

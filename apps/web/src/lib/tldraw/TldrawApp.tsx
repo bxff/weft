@@ -53,6 +53,7 @@ import {
     TldrawUiMenuItem,
     TldrawUiMenuToolItem,
     TldrawUiMenuSubmenu,
+    TldrawUiTooltip,
     TrapezoidToolbarItem,
     TriangleToolbarItem,
     XBoxToolbarItem,
@@ -383,36 +384,8 @@ function TabletWidthGuides({ geo }: { geo: PageGeometry }) {
     )
 }
 
-/** Template + PDF underlay + page outline, all in page space. */
-function PageChrome({
-    geo,
-    meta,
-    docId,
-    onPdfSize,
-    firstPreview,
-    pdfPreview,
-    loadTemplate,
-}: {
-    geo: PageGeometry
-    meta: PageMeta
-    docId: string
-    onPdfSize?: (w: number, h: number) => void
-    firstPreview?: PdfPreview | null
-    pdfPreview?: Promise<PdfPreview | null>
-    loadTemplate: PageTemplateSource
-}) {
-    const pdfIndex = pdfSourcePageIndex(meta)
-    const pdfSource = useMemo(() => ({ docId, docType: meta.docType, index: pdfIndex }),
-        [docId, meta.docType, pdfIndex])
-    const [pdfImage, setPdfImage] = useState<{ source: typeof pdfSource; data: string } | null>(null)
-    const initialPdf = firstPreview?.docId === docId && firstPreview.index === pdfIndex && firstPreview.isCurrent()
-        ? firstPreview.data : null
-    const visiblePdf = pdfImage?.source === pdfSource ? pdfImage.data : initialPdf
-    // A tablet-only source has no usable PDF body on the relay yet.
-    const [coldSource, setColdSource] = useState<typeof pdfSource | null>(null)
-    const [loadedPdf, setLoadedPdf] = useState<typeof pdfSource | null>(null)
-    const [failedPdf, setFailedPdf] = useState<typeof pdfSource | null>(null)
-    const templateSelection = useMemo(() => ({ name: meta.template }), [meta.template])
+function usePageTemplate(loadTemplate: PageTemplateSource, name: string | null | undefined) {
+    const templateSelection = useMemo(() => ({ name, loadTemplate }), [name, loadTemplate])
     const [template, setTemplate] = useState<{
         selection: typeof templateSelection
         ready: ReturnType<PageTemplateSource>['ready']
@@ -420,7 +393,7 @@ function PageChrome({
 
     useLayoutEffect(() => {
         const { name } = templateSelection
-        if (!name) return
+        if (!name || name === 'Blank') return
         const read = loadTemplate(name)
         let active = true
         const adopt = () => {
@@ -434,9 +407,47 @@ function PageChrome({
         }
     }, [loadTemplate, templateSelection])
 
+    return template?.selection === templateSelection ? template.ready() : null
+}
+
+/** Template + PDF underlay + page outline, all in page space. */
+function PageChrome({
+    geo,
+    meta,
+    docId,
+    onPdfSize,
+    firstPreview,
+    pdfPreview,
+    loadTemplate,
+    templatePreview,
+}: {
+    geo: PageGeometry
+    meta: PageMeta
+    docId: string
+    onPdfSize?: (w: number, h: number) => void
+    firstPreview?: PdfPreview | null
+    pdfPreview?: Promise<PdfPreview | null>
+    loadTemplate: PageTemplateSource
+    templatePreview: string | null
+}) {
+    const pdfIndex = pdfSourcePageIndex(meta)
+    const pdfSource = useMemo(() => ({ docId, docType: meta.docType, index: pdfIndex }),
+        [docId, meta.docType, pdfIndex])
+    const [pdfImage, setPdfImage] = useState<{ source: typeof pdfSource; data: string } | null>(null)
+    const initialPdf = firstPreview?.docId === docId && firstPreview.index === pdfIndex && firstPreview.isCurrent()
+        ? firstPreview.data : null
+    const visiblePdf = pdfImage?.source === pdfSource ? pdfImage.data : initialPdf
+    // A tablet-only source has no usable PDF body on the relay yet.
+    const [coldSource, setColdSource] = useState<typeof pdfSource | null>(null)
+    const [loadedPdf, setLoadedPdf] = useState<typeof pdfSource | null>(null)
+    const [failedPdf, setFailedPdf] = useState<typeof pdfSource | null>(null)
+    const committedTemplate = usePageTemplate(loadTemplate, meta.template)
+    const previewTemplate = usePageTemplate(loadTemplate, templatePreview)
+    const background = templatePreview === 'Blank' ? null : previewTemplate ?? committedTemplate
+    const backgroundName = previewTemplate ? templatePreview : meta.template
+
     // Use the same template bytes as the sheet grows. Keep offsets anchored
     // in the native design space while filling the new geometry.
-    const background = template?.selection === templateSelection ? template.ready() : null
     const templateSrc = useMemo(() => {
         if (!background) return null
         if ('url' in background) return background.url
@@ -451,11 +462,11 @@ function PageChrome({
             // renderer gaps must be VISIBLE in dev — 16/65 device templates once
             // rendered blank without a whisper
             onSkip: import.meta.env.DEV
-                ? (what, err) => console.warn(`template "${meta.template}" skipped ${what}:`, err)
+                ? (what, err) => console.warn(`template "${backgroundName}" skipped ${what}:`, err)
                 : undefined,
         })
         return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
-    }, [background, geo.h, geo.w, meta.template])
+    }, [background, backgroundName, geo.h, geo.w])
 
     useEffect(() => {
         // EPUBs ride the same path: once opened on-device, xochitl writes the
@@ -1027,6 +1038,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     // The tldraw editor is mounted ONCE and reused across page/doc switches;
     // captured here so the session-swap effect can (re)bind to it.
     const [editor, setEditor] = useState<Editor | null>(null)
+    const [templatePreview, setTemplatePreview] = useState<{ controller: StudioController; name: string } | null>(null)
 
     const { controller, relay, closeScopedTransport, recoveryScope } = useMemo(
         () => {
@@ -1273,9 +1285,18 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, geo)
             ? { ...prev, geo } : prev)
     }, [controller])
+    const previewName = templatePreview?.controller === controller ? templatePreview.name : null
+    const previewTemplate = useCallback((name: string | null) => {
+        setTemplatePreview(previous => name === null
+            ? previous?.controller === controller ? null : previous
+            : { controller, name })
+    }, [controller])
     const underlay = useMemo(() => canvasPage?.controller === controller
-        ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview, pdfPreview, loadTemplate }
-        : null, [canvasPage, controller, docId, onPdfSize, pdfPreview, loadTemplate])
+        ? {
+            geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview,
+            pdfPreview, loadTemplate, templatePreview: pdfSourcePageIndex(canvasPage.meta) === null ? previewName : null,
+        }
+        : null, [canvasPage, controller, docId, onPdfSize, pdfPreview, loadTemplate, previewName])
 
     const dock = (
         <div className="wf-dock" inert={pageBlocked}>
@@ -1311,6 +1332,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 pageId={pageId}
                 current={underlay.meta.template ?? null}
                 loadTemplate={loadTemplate}
+                onPreview={previewTemplate}
                 onPicked={(name) =>
                     // optimistic: swap the underlay immediately; the cloud
                     // list is already updated and the daemon applies it
@@ -1321,23 +1343,24 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 }
             />
         )}
-        <button
-            data-testid="sync-toggle"
-            className="wf-dock-item wf-editor-icon wf-sync-button"
-            data-active={syncOpen || !!conflictDraft}
-            data-sync={conflictDraft || labelDrafts !== 'none' ? 'attention' : status === 'synced' ? 'synced' : 'pending'}
-            disabled={!!conflictDraft}
-            aria-expanded={syncOpen}
-            aria-label={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'Cloud synced' : undefined}
-            data-tooltip="Sync status"
-            onClick={() => { if (syncOpen) setSyncOpen(false); else announceDockOpen('sync') }}
-        >
-            <DockIcon icon="sync" />
-            <span data-testid="sync-status" className={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'wf-sync-quiet' : undefined}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
-            {!conflictDraft && localSnapshots.length > 0 && <>
-                <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
-            </>}
-        </button>
+        <TldrawUiTooltip side="left" content="Sync status" disabled={syncOpen || !!conflictDraft}>
+            <button
+                data-testid="sync-toggle"
+                className="wf-dock-item wf-editor-icon wf-sync-button"
+                data-active={syncOpen || !!conflictDraft}
+                data-sync={conflictDraft || labelDrafts !== 'none' ? 'attention' : status === 'synced' ? 'synced' : 'pending'}
+                disabled={!!conflictDraft}
+                aria-expanded={syncOpen}
+                aria-label={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'Cloud synced' : undefined}
+                onClick={() => { if (syncOpen) setSyncOpen(false); else announceDockOpen('sync') }}
+            >
+                <DockIcon icon="sync" />
+                <span data-testid="sync-status" className={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'wf-sync-quiet' : undefined}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
+                {!conflictDraft && localSnapshots.length > 0 && <>
+                    <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
+                </>}
+            </button>
+        </TldrawUiTooltip>
         {tabletStale !== '' && (
             <span
                 data-testid="tablet-status"

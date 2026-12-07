@@ -25,6 +25,7 @@ export function TemplatePanel({
     pageId,
     current,
     onPicked,
+    onPreview,
     loadTemplate,
 }: {
     docId: string
@@ -32,6 +33,7 @@ export function TemplatePanel({
     current: string | null
     loadTemplate: PageTemplateSource
     onPicked: (name: string) => void
+    onPreview: (name: string | null) => void
 }) {
     const [open, setOpen] = useNotebookPanel('template')
     const [templates, setTemplates] = useState<TemplateInfo[] | null>(null)
@@ -41,7 +43,11 @@ export function TemplatePanel({
 
     const [previewName, setPreviewName] = useState<string | null>(null)
     const [preview, setPreview] = useState<{ name: string; src: string } | null>(null)
-    const selectedPreview = open ? previewName ?? current ?? 'Blank' : null
+    const [settledName, setSettledName] = useState<string | null>(null)
+    const applied = current ?? 'Blank'
+    const candidate = open && previewName !== applied ? previewName : null
+    const livePreview = candidate === settledName ? candidate : null
+    const selectedPreview = open ? livePreview ?? applied : null
     const previewInfo = templates?.find(template => template.name === selectedPreview)
     const options = templates === null ? null : [
         { name: 'Blank', displayName: 'Blank', orientation: null },
@@ -54,6 +60,21 @@ export function TemplatePanel({
         setQuery('')
         setPreviewName(null)
     }, [open])
+    useEffect(() => {
+        if (!candidate) return
+        // Ignore options the pointer is only passing over.
+        const timer = setTimeout(() => setSettledName(candidate), 120)
+        return () => {
+            clearTimeout(timer)
+            setSettledName(null)
+        }
+    }, [candidate])
+    useEffect(() => {
+        if (!livePreview) return
+        onPreview(livePreview)
+        return () => onPreview(null)
+    }, [livePreview, onPreview])
+
     useEffect(() => {
         if (!selectedPreview || selectedPreview === 'Blank') return
         const read = loadTemplate(selectedPreview)
@@ -123,19 +144,19 @@ export function TemplatePanel({
                     onCancel={() => setOpen(false)} />
             </div>
             <div className="wf-template-picker">
-                <div className="wf-template-options" onMouseLeave={() => setPreviewName(null)}
+                <div className="wf-template-options" onPointerLeave={() => setPreviewName(null)}
                     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPreviewName(null) }}>
                     {error && <div className="wf-dock-message" role="alert">{error}</div>}
                     {options === null && !error && <div className="wf-dock-message" role="status">Loading templates…</div>}
                     {options?.length === 0 && <div className="wf-dock-message" role="status">No matching templates</div>}
                     {options?.map(({ name, displayName, orientation }) => {
-                        const active = name === (current ?? 'Blank')
+                        const active = name === applied
                         return (
                             <TldrawUiButton type="menu" key={name} data-testid={`template-pick-${name}`}
                                 disabled={busy} aria-pressed={active}
-                                tooltip={orientation === 'landscape' ? `${displayName} · Landscape` : displayName}
-                                onMouseEnter={() => setPreviewName(name)}
-                                onFocus={() => setPreviewName(name)}
+                                aria-label={orientation === 'landscape' ? `${displayName}, Landscape` : displayName}
+                                onPointerEnter={event => { if (event.pointerType !== 'touch') setPreviewName(name) }}
+                                onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setPreviewName(name) }}
                                 onClick={() => { if (!active) void pick(name) }}>
                                 <TldrawUiButtonIcon icon={active ? 'check' : 'none'} small />
                                 <TldrawUiButtonLabel>{displayName}</TldrawUiButtonLabel>
