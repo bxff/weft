@@ -103,8 +103,8 @@
 <div class="mx-auto max-w-[1280px] p-4">
     <SiteHeader />
 
-    <main class="mt-4">
-        <h1 class="my-4" style="color: var(--gray-f)">Set up your reMarkable</h1>
+    <main class="wf-install">
+        <h1 class="my-4">Set up your reMarkable</h1>
 
         <p class="my-4">
             This installs the weft sync agent on your tablet so its notebooks sync to your
@@ -123,14 +123,14 @@
             the device under Settings &rsaquo; Help &rsaquo; Copyrights and licenses.
         </p>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">1. Get ready on your computer.</span>
+        <h2>1. Get ready on your computer.</h2>
+        <p class="my-2">
             Check that <code class="wf-icode">bunx --version</code> and <code class="wf-icode">ssh -V</code>
             work in your terminal. You'll need <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
             and the OpenSSH client. Sign in and generate your setup command before changing anything on the tablet.
         </p>
 
-        <p class="my-2 text-[13px]" style="color: var(--gray-7)">
+        <p class="my-2 text-sm" style="color: var(--gray-7)">
             Syncing to <span style="color: var(--gray-b)">{server || 'no server set'}</span>.
             Self-hosting? Point at your own server in
             <a href="/settings" class="wf-link">Settings → Server</a>.
@@ -147,18 +147,18 @@
         </p>
 
         {#if !ready}
-            <p class="my-2 text-[13px] text-gray-7">Checking whether you're signed in…</p>
+            <p class="my-2 text-sm text-gray-7">Checking whether you're signed in…</p>
         {:else if !token && !userLabel && clerkEnabled()}
-            <div class="my-3 flex items-center gap-3">
+            <div class="my-3 flex flex-wrap items-center gap-3">
                 <button type="button" class="wf-cta" onclick={() => void signIn('/install')}>Sign in or sign up</button>
-                <span class="text-[13px]" style="color: var(--gray-7)">
+                <span class="text-sm" style="color: var(--gray-7)">
                     to prepare your setup command.
                 </span>
             </div>
         {:else if !token && !userLabel}
-            <div class="my-3 flex items-center gap-3">
+            <div class="my-3 flex flex-wrap items-center gap-3">
                 <a href="/login?next=/install" class="wf-cta">Log in</a>
-                <span class="text-[13px]" style="color: var(--gray-7)">
+                <span class="text-sm" style="color: var(--gray-7)">
                     to your self-hosted server to prepare your setup command.
                 </span>
             </div>
@@ -172,17 +172,17 @@
                     <a href="/privacy" class="wf-link">Privacy Notice</a>
                 </div>
             {/if}
-            <div class="my-3 flex items-center gap-3">
+            <div class="my-3 flex flex-wrap items-center gap-3">
                 <button type="button" class="wf-cta disabled:opacity-50" onclick={generate} disabled={minting || (hostedPairing && !acceptTerms)} data-testid="generate-setup">
                     {minting ? 'Generating…' : 'Generate my token'}
                 </button>
-                <span class="text-[13px]" style="color: var(--gray-7)">
+                <span class="text-sm" style="color: var(--gray-7)">
                     prepares the command for your account.
                 </span>
             </div>
-            {#if mintError}<p role="alert" class="my-2 text-[13px]" style="color: var(--red)">{mintError}</p>{/if}
+            {#if mintError}<p role="alert" class="my-2 text-sm" style="color: var(--red)">{mintError}</p>{/if}
         {:else}
-            <p class="my-2 text-[12px]" style="color: var(--gray-6)">
+            <p class="my-2 text-sm" style="color: var(--gray-6)">
                 Command ready. Back up your notebooks before enabling Developer Mode on Paper Pro.
             </p>
         {/if}
@@ -190,8 +190,8 @@
         <TabletBackup bind:acknowledged={backupConfirmed} />
 
         {#if token && backupConfirmed}
-            <p class="my-4">
-                <span style="color: var(--gray-f)">3. Enable Developer Mode on Paper Pro.</span>
+            <h2>3. Enable Developer Mode on Paper Pro.</h2>
+            <p class="my-2">
                 Open <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
                 and turn on Developer Mode. <span style="color: var(--red)">This factory-resets the device.</span>
                 <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
@@ -200,15 +200,15 @@
             <p class="my-4">Generate the setup command above to see the Developer Mode steps.</p>
         {/if}
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">4. Get the SSH password.</span>
+        <h2>4. Get the SSH password.</h2>
+        <p class="my-2">
             On Paper Pro, once developer mode is on, open
             <span style="color: var(--gray-b)">Settings › General › Help › About › Copyrights and Licenses</span>
             and find the SSH username and password under “General Information.”
         </p>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">5. Connect it to this computer.</span>
+        <h2>5. Connect it to this computer.</h2>
+        <p class="my-2">
             Start with USB (<code class="wf-icode">10.11.99.1</code>). Only use the tablet's
             Wi-Fi IP if SSH over Wi-Fi is already enabled. It is off by default on Paper Pro.
         </p>
@@ -220,23 +220,21 @@
                 style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
                 bind:value={host}
             />
-            <span class="mt-1 block text-[12px]" style="color: var(--gray-6)">
+            <span class="mt-1 block text-sm" style="color: var(--gray-6)">
                 Pre-filled for USB ({host === '10.11.99.1' ? 'the standard address' : 'edited'}).
                 Only change it for Wi-Fi.
             </span>
         </label>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">Options.</span>
-            Sensible defaults; adjust only if you need to.
-        </p>
+        <h3 class="mt-4">Options</h3>
+        <p class="my-2">Sensible defaults; adjust only if you need to.</p>
         <div class="my-4 flex flex-col gap-3 text-[14px]">
-            <label class="flex items-center gap-2.5">
+            <label class="flex flex-wrap items-center gap-2.5">
                 <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
                 <span style="color: var(--gray-b)">Survive firmware updates</span>
-                <span class="text-[12px]" style="color: var(--gray-6)">(reinstalls after a reMarkable update)</span>
+                <span class="text-sm" style="color: var(--gray-6)">(reinstalls after a reMarkable update)</span>
             </label>
-            <label class="flex items-center gap-2.5">
+            <label class="flex flex-wrap items-center gap-2.5">
                 <span style="color: var(--gray-b)">Tablet → web delay</span>
                 <input
                     type="number"
@@ -247,12 +245,12 @@
                     style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
                 />
                 <span style="color: var(--gray-b)">ms</span>
-                <span class="text-[12px]" style="color: var(--gray-6)">(lower is faster but writes to the tablet more often, stock is 10s)</span>
+                <span class="text-sm" style="color: var(--gray-6)">(lower is faster but writes to the tablet more often, stock is 10s)</span>
             </label>
         </div>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">6. Run the installer.</span>
+        <h2>6. Run the installer.</h2>
+        <p class="my-2">
             After a Paper Pro reset, restore your backup and check that your notebooks open.
             Connect the tablet by USB and run the command in your terminal.
             You'll be asked for the tablet's SSH password. Keep the command private: it contains
@@ -267,8 +265,8 @@
             </button>
         </div>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">7. Check your first sync.</span>
+        <h2>7. Check your first sync.</h2>
+        <p class="my-2">
             When the installer finishes, keep the tablet awake and connected to Wi-Fi.
             <a href="/library?setup=1" class="wf-link">Check your library</a> for notebooks.
             Names can appear before their pages and files finish uploading.
