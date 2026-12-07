@@ -37,7 +37,7 @@ A notebook you sync can contain information about someone else. Weft receives th
 
 - **Netcup** hosts the notebook relay in Nürnberg, Germany.
 
-- **Cloudflare** delivers the website and proxies traffic to and from the relay. It terminates HTTPS at its network edge and can process connection information, request headers, and the contents of traffic it forwards, including synced notebook data.
+- **Cloudflare** delivers the website and proxies traffic to and from the relay. It terminates HTTPS at its network edge and can process connection information, request headers, and the contents of traffic it forwards, including synced notebook data. Cloudflare also stores an encrypted account ID and a reference for each deletion request. Weft holds the decryption key.
 
 - **Clerk** handles account authentication. If you sign in with Google, **Google** handles that part of sign-in.
 
@@ -57,11 +57,13 @@ For accounts using the [50-day sync window](/docs/library), Weft may move an ina
 
 Weft keeps the last 24 successful hourly backups, so deleted notebooks normally leave those backups within about a day. A backup outage or a separate copy made before a server change can leave an older copy in storage longer. A request to delete hosted data is separate from deleting files from your tablet or clearing your browser.
 
+Weft keeps the deletion record after account closure so it can remove your data from a restored backup before that backup goes online. The record contains no notebook contents or email address.
+
 I keep support messages and service records as needed to handle requests, diagnose problems, keep Weft secure, and meet any applicable legal obligations. The relay stores up to 200 sync failure reports per account.
 
 ## Your choices and rights
 
-You can download your visible synced notebooks in [Settings](/settings). For access to other account data, a correction, or deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). I may need to verify your identity and what the request covers. Depending on the law that applies, you may also have rights to restrict processing, object to processing based on legitimate interests, receive a portable copy, or complain to a data protection authority.
+You can download your synced notebooks or delete your hosted account in [Settings](/settings). For other account data, corrections, or help with deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). I may need to verify your identity and what the request covers. Depending on the law that applies, you may also have rights to restrict processing, object to processing based on legitimate interests, receive a portable copy, or complain to a data protection authority.
 
 Disconnecting your tablet stops syncing but does not remove the hosted copy. Deleting your Google account or clearing your browser does not delete data on the relay. Deleting hosted data does not erase your original tablet files, local browser copies on other devices, or files you exported.
 

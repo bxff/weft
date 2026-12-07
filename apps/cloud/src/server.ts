@@ -35,6 +35,8 @@ import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAut
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { HostedSyncWindow, isRetentionReceipt } from "./sync-window";
 import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
+import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
+import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateNative, type DocumentImport } from "./document-import";
@@ -238,17 +240,31 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
   return new Response(null, { status: 406, headers });
 }
 
-export function startCloud(
-  opts: {
-    port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
-    /** Constructor-only public key for a signed synthetic Clerk session. */
-    testClerkJwtKey?: string;
-    testAccountDeletionRetryMs?: number;
-    testBillingProvider?: BillingProvider;
-    experimentalNativeBranch?: boolean;
-    nativeTextConvergence?: boolean;
-  } = {},
-): CloudServer {
+type CloudOptions = {
+  port?: number; db?: string; staticDir?: string; guardedSaveEpoch?: string;
+  /** Constructor-only public key for a signed synthetic Clerk session. */
+  testClerkJwtKey?: string;
+  testAccountDeletionRetryMs?: number;
+  testBillingProvider?: BillingProvider;
+  experimentalNativeBranch?: boolean;
+  nativeTextConvergence?: boolean;
+};
+
+export function startCloud(opts: CloudOptions = {}): CloudServer {
+  if (deletionWitnessConfig(process.env)) throw new Error("Witnessed startup must reconcile before opening the relay");
+  return startPreparedCloud(opts);
+}
+
+export async function startCloudWithDeletionWitness(opts: CloudOptions = {}): Promise<CloudServer> {
+  const witness = deletionWitnessConfig(process.env);
+  if (!witness) return startPreparedCloud(opts);
+  if (!process.env.CLERK_SECRET_KEY || process.env.WEFT_PASSWORD) throw new Error("Deletion witness requires hosted Clerk mode");
+  requireWitnessEnrollment(opts.db, witness.binding);
+  const snapshot = { binding: witness.binding, rows: await witness.list() };
+  return startPreparedCloud(opts, { witness, snapshot });
+}
+
+function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWitness; snapshot: WitnessSnapshot }): CloudServer {
   const staticDir = opts.staticDir;
   const experimentalNativeBranch = opts.experimentalNativeBranch ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_BRANCH === "1");
   const nativeTextConvergence = opts.nativeTextConvergence ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_TEXT_CONVERGENCE === "1");
@@ -281,7 +297,7 @@ export function startCloud(
   let stopping = false;
   const dbPath = opts.db ?? ":memory:";
   const store = new CloudStore(dbPath, { nativeTextConvergence });
-  store.guardDeletionLedgerStartup(dbPath, process.env);
+  store.guardDeletionLedgerStartup(dbPath, process.env, prepared?.snapshot);
   const syncWindow = new HostedSyncWindow(store, process.env);
   const writes = new Map<string, number>();
   const writingAccount = new WeakMap<Request, string>();
@@ -359,6 +375,7 @@ export function startCloud(
   };
 
   const emit = (userId: string, event: object) => {
+    if (prepared && store.isAccountFenced(userId)) return;
     const set = sockets.get(userId);
     if (!set) return;
     const data = JSON.stringify(event);
@@ -371,6 +388,15 @@ export function startCloud(
     const set = sockets.get(userId);
     if (!set) return;
     for (const ws of [...set]) if (pred(ws.data)) ws.close();
+  };
+
+  const sourceStreams = new Map<string, Set<ReturnType<typeof createReadStream>>>();
+  const closeAccountAccess = (user: string) => {
+    closeSockets(user, () => true);
+    for (const source of sourceStreams.get(user) ?? []) source.destroy();
+    syncHeartbeats.delete(user);
+    for (const [ticket, identity] of wsTickets) if (identity.userId === user) wsTickets.delete(ticket);
+    for (const [ticket, grant] of accountExports) if (grant.userId === user) accountExports.delete(ticket);
   };
 
   // The API key on a request, mirroring authenticate(): x-api-key header or a
@@ -608,6 +634,8 @@ export function startCloud(
     const limit = quotaFor(user, "created");
     if (limit > 0 && after > before && after > limit) throw quotaError(user, "created", before);
   };
+  const accountClosed = () => json({ error: "account-closed" }, 410, { "cache-control": "no-store" });
+  const witnessedAccountClosed = (user: string) => prepared !== undefined && store.isAccountFenced(user);
   const withCheckpointMetadataQuota = <T>(user: string, doc: string, page: string, write: () => T): T | Response =>
     respondToAdmission(() => store.publishWithCheckpointMetadataQuota(user, doc, page, () => {
       const result = write();
@@ -620,15 +648,21 @@ export function startCloud(
   // Streamed body read with an optional per-chunk callback: a big source push
   // is one request lasting minutes, so the callback keeps the device heartbeat
   // fresh mid-upload (an arrival-only heartbeat went stale during the upload).
+  const witnessedRequestUsers = new WeakMap<Request, string>();
   const readBytes = async (
     req: Request,
     cap: number,
     onChunk?: () => void,
   ): Promise<{ bytes: Uint8Array } | { error: Response }> => {
+    const user = witnessedRequestUsers.get(req);
+    const closed = () => user !== undefined && store.isAccountFenced(user);
+    const refusal = () => ({ error: accountClosed() });
+    if (closed()) return refusal();
     if (overHeader(req, cap))
       return { error: json({ error: "too large" }, 413) };
     if (!req.body) {
       const bytes = new Uint8Array(await req.arrayBuffer());
+      if (closed()) return refusal();
       if (bytes.length > cap)
         return { error: json({ error: "too large" }, 413) };
       return { bytes };
@@ -638,6 +672,10 @@ export function startCloud(
     const reader = req.body.getReader();
     for (;;) {
       const { done, value } = await reader.read();
+      if (closed()) {
+        void reader.cancel().catch(() => {});
+        return refusal();
+      }
       if (done) break;
       if (!value) continue;
       total += value.length;
@@ -901,6 +939,9 @@ export function startCloud(
       }
       if (!auth) return json({ error: "unauthorized" }, 401);
       const user = auth.userId;
+      if (prepared && !deleteAccount) {
+        witnessedRequestUsers.set(req, user);
+      }
       const admitGuardedSaves = guardedSaves && (guardedSavesAccount === undefined ||
         (!!guardedSavesAccount && guardedSavesAccount === user));
       if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
@@ -1022,23 +1063,22 @@ export function startCloud(
         if (!deletion.ready) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
         req.signal.throwIfAborted();
         if (!store.isAccountFenced(user)) {
-          try {
-            deletion.stage(user);
-          } catch {
-            // An external commit may have survived an error. Stop the
-            // listener and close the DB before another request can write.
-            console.error("weft-cloud: halted after an uncertain account deletion; restart with the trusted ledger");
-            try { stop(); } finally { store.close(); }
+          if (prepared) {
+            store.holdAccountDeletion(user);
+            closeAccountAccess(user);
+          }
+          try { await deletion.stage(user); }
+          catch (error) {
+            if (prepared) {
+              if (error instanceof WitnessAppendRejected) store.releaseAccountDeletion(user);
+            } else {
+              // Preserve the synchronous legacy ledger's fail-closed behavior.
+              console.error("weft-cloud: halted after an uncertain account deletion; restart with the trusted ledger");
+              try { stop(); } finally { store.close(); }
+            }
             return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
           }
-          closeSockets(user, () => true);
-          syncHeartbeats.delete(user);
-          for (const [ticket, identity] of wsTickets) {
-            if (identity.userId === user) wsTickets.delete(ticket);
-          }
-          for (const [ticket, grant] of accountExports) {
-            if (grant.userId === user) accountExports.delete(ticket);
-          }
+          if (!prepared) closeAccountAccess(user);
         }
         const job = store.manualDeletion(user, deletionConfig.providerTag);
         if (!job) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
@@ -1099,6 +1139,7 @@ export function startCloud(
           bytes?: unknown;
         };
         const target = typeof body.userId === "string" ? body.userId : "";
+        if (witnessedAccountClosed(user)) return accountClosed();
         const cls = body.class;
         if (!target || (cls !== "created" && cls !== "sources")) {
           return json(
@@ -1190,6 +1231,7 @@ export function startCloud(
           return json({ error: "pairing requires sign-in" }, 403);
         }
         const body = (await req.json().catch(() => ({}))) as { label?: string };
+        if (witnessedAccountClosed(user)) return accountClosed();
         // Existing device enrollment can predate the account's first
         // counted content, or outlive an empty/rotated notebook library.
         if (CAPACITY_BYTES > 0 && store.usageTotal(user) === 0 && !store.hasPairedDevice(user)) {
@@ -1213,6 +1255,7 @@ export function startCloud(
           const body = (await req.json().catch(() => ({}))) as {
             label?: string;
           };
+          if (witnessedAccountClosed(user)) return accountClosed();
           const { id, key } = store.mintApiKey(user, body.label ?? "api key");
           // the secret is returned ONCE, on creation
           return json({ id, key });
@@ -1615,6 +1658,7 @@ export function startCloud(
               data = { ...identity, pageCount: 1, prepare: () => () => ({ native: body.bytes }) };
             } else throw new ImportError("Unsupported document format.");
           }
+          if (witnessedAccountClosed(user)) return accountClosed();
           const result = store.importDocument(user, data, (parent, created, sources) => {
             const guard = storageGuard(user, created, parent) ??
               (sources && overQuota(user, "sources", sources) ? quotaError(user, "sources") : null);
@@ -2122,7 +2166,17 @@ export function startCloud(
                 if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
                 throw error;
               }
-              stream = Readable.toWeb(createReadStream(ref.path, { fd, start, end })) as unknown as BodyInit;
+              const source = createReadStream(ref.path, { fd, start, end });
+              if (prepared) {
+                const active = sourceStreams.get(user) ?? new Set();
+                active.add(source);
+                sourceStreams.set(user, active);
+                source.once("close", () => {
+                  active.delete(source);
+                  if (!active.size) sourceStreams.delete(user);
+                });
+              }
+              stream = Readable.toWeb(source) as unknown as BodyInit;
             }
             return new Response(stream, {
               status: range ? 206 : 200,
@@ -2153,6 +2207,7 @@ export function startCloud(
         const body = (await req.json().catch(() => ({}))) as {
           page?: unknown; current?: unknown;
         };
+        if (witnessedAccountClosed(user)) return accountClosed();
         const page = typeof body.page === "string" ? body.page : "";
         if (!page || page.length > 128 || page.includes("/")) {
           return json({ error: "page required" }, 400);
@@ -2701,6 +2756,7 @@ export function startCloud(
           toSeq?: unknown;
           toSnapshot?: unknown;
         };
+        if (witnessedAccountClosed(user)) return accountClosed();
         const result = withCheckpointMetadataQuota(user, doc, page, () => {
           store.seedSnapshotFromBlob(user, doc, page);
           // Restore to a stored CHECKPOINT by its snapshot seq. Op seqs cannot
@@ -3054,14 +3110,23 @@ export function startCloud(
     // so the plaintext port never faces the internet. Default 0.0.0.0.
     ...(process.env.HOST ? { hostname: process.env.HOST } : {}),
     idleTimeout: 120,
-    fetch(req, srv) {
-      return handleRequest(req, srv).finally(() => {
+    async fetch(req, srv) {
+      try {
+        const result = await handleRequest(req, srv);
+        const owner = witnessedRequestUsers.get(req);
+        if (owner && store.isAccountFenced(owner)) {
+          void result?.body?.cancel().catch(() => {});
+          return accountClosed();
+        }
+        return result;
+      } finally {
         const user = writingAccount.get(req);
-        if (!user) return;
-        const remaining = writes.get(user)! - 1;
-        if (remaining) writes.set(user, remaining);
-        else writes.delete(user);
-      });
+        if (user) {
+          const remaining = writes.get(user)! - 1;
+          if (remaining) writes.set(user, remaining);
+          else writes.delete(user);
+        }
+      }
     },
     // Route-level crash reporting: any exception thrown while handling a
     // request lands here — report to GlitchTip (telemetry.ts) and answer a
@@ -3183,13 +3248,15 @@ export function startCloud(
     if (changesPruneTimer) clearInterval(changesPruneTimer);
     server.stop(true);
   };
-  if (deletionConfig) deletion = startAccountDeletion(store, deletionConfig, opts.testAccountDeletionRetryMs);
+  if (deletionConfig) deletion = startAccountDeletion(store, deletionConfig, opts.testAccountDeletionRetryMs, prepared && {
+    witness: prepared.witness, generation: prepared.snapshot.rows.length,
+  });
   return { port, store, stop, fetch: (request) => server.fetch(request) };
 }
 
 if (import.meta.main) {
   const staticDir = argOf("static-dir") ?? process.env.CLOUD_STATIC_DIR;
-  startCloud({
+  await startCloudWithDeletionWitness({
     port: Number(argOf("port") ?? process.env.PORT ?? 8080),
     db: argOf("db") ?? process.env.CLOUD_DB ?? "weft.db",
     ...(staticDir ? { staticDir } : {}),

@@ -14,7 +14,7 @@ import { CAPSULE_BLOB_END, CAPSULE_CHUNK, CAPSULE_HEADER, CAPSULE_ROW, RETENTION
 import { mergeNotebookCatalogue, notebookPageIds } from "./notebook-catalogue";
 import { opStorageColumn, opUsageSize, packOp, readStoredOp, storedOpSelect, type OpStorageColumn, type StoredOp } from "./op-storage";
 import { ensureUsageTriggers } from "./usage-triggers";
-import { guardDeletionLedgerStartup } from "./offline-restore-ledger";
+import { guardDeletionLedgerStartup, type WitnessSnapshot } from "./offline-restore-ledger";
 import { drainAccountPurge, durableAccountWrite, initAccountPurge, isAccountFenced, stageAccountPurge, withAccountBlobWrite } from "./account-purge";
 import {
   accessSync,
@@ -481,6 +481,7 @@ type RetainedPayloadRow = Record<string, SQLQueryBindings>;
 export class CloudStore {
   private readonly readOnly: boolean;
   private readonly dbPath: string;
+  private readonly deletionHolds = new Set<string>();
   private readonly revisionInventoryScope = crypto.randomUUID();
   private readonly hasAssetLineage: boolean;
   private readonly hasRetention: boolean;
@@ -911,12 +912,20 @@ export class CloudStore {
   }
 
   isAccountFenced(userId: string): boolean {
-    return isAccountFenced(this.db, userId);
+    return this.deletionHolds.has(userId) || isAccountFenced(this.db, userId);
   }
 
-  guardDeletionLedgerStartup(dbPath: string, env: NodeJS.ProcessEnv): void {
+  holdAccountDeletion(userId: string): void {
+    this.deletionHolds.add(userId);
+  }
+
+  releaseAccountDeletion(userId: string): void {
+    this.deletionHolds.delete(userId);
+  }
+
+  guardDeletionLedgerStartup(dbPath: string, env: NodeJS.ProcessEnv, witness?: WitnessSnapshot): void {
     try {
-      guardDeletionLedgerStartup(this.db, dbPath, this.filesDir, env);
+      guardDeletionLedgerStartup(this.db, dbPath, this.filesDir, env, witness);
     } catch (error) {
       this.db.close();
       throw error;

@@ -168,7 +168,7 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
       // the HTTP layer hasn't yet canceled its response body.
       guard = setInterval(() => {
         try {
-          if (Date.now() < deadline && snapshot.canContinue()) return;
+          if (Date.now() < deadline && !live.isAccountFenced(user) && snapshot.canContinue()) return;
         } catch { /* release the snapshot if the backing volume is unavailable */ }
         controller.error(new Error("Export snapshot expired; request a new export"));
         close();
@@ -180,7 +180,7 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
       try {
         const { done, value } = await generator.next();
         if (ended) return;
-        if (!done) controller.enqueue(value);
+        if (!done) { open(); controller.enqueue(value); }
         else { close(); controller.close(); }
       } catch (error) {
         if (ended) return;
