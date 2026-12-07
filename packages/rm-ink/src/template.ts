@@ -184,11 +184,7 @@ export function evalTemplateExpr(expr: number | string, vars: Vars): number {
 // ---------- rendering ----------
 
 export interface TemplateRenderOptions {
-    /**
-     * Template design space. xochitl evaluates the DSL with the classic
-     * file-space page 1404 x 1872 and scales the result onto the panel
-     * (x2160/1872 on Paper Pro).
-     */
+    /** Native template design space, such as 1404 × 1872 or 1620 × 2160. */
     width: number
     height: number
     /**
@@ -197,9 +193,8 @@ export interface TemplateRenderOptions {
      */
     fillHeight?: number
     /**
-     * Visible viewport in template units. The live device shows the full
-     * panel (Paper Pro: x in [-108, 1512] around the 1404 design) and
-     * template items deliberately overdraw their design width.
+     * Rendered viewport in template units. The notebook editor fills its
+     * writable page, which can extend beyond the template design width.
      */
     viewportX?: number
     viewportWidth?: number
@@ -227,10 +222,8 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
     const vars: Vars = new Map([
         ['templateWidth', opts.width],
         ['templateHeight', opts.height],
-        // Intrinsics: where the design page sits inside the physical panel
-        // (Paper Pro: panel x ∈ [-108, 1512] around the 1404 design, so the
-        // paper origin is +108 from the panel's left edge). Used by e.g.
-        // Isometric / P Dots S to center patterns across the full panel.
+        // Distances from the viewport's top left to the template origin.
+        // Isometric and P Dots S use these to position their patterns.
         ['paperOriginX', -(opts.viewportX ?? 0)],
         ['paperOriginY', 0],
     ])

@@ -402,11 +402,12 @@ function PageChrome({
         if ('url' in background) return background.url
         const pageWInk = Math.round(geo.w / RM_SCALE)
         const fillHeight = Math.ceil(geo.h / RM_SCALE)
+        const [width, height] = geo.templateSize
         const svg = renderTemplateSvg(background.dsl, {
-            width: 1404,
-            height: 1872,
+            width,
+            height,
             fillHeight,
-            viewportX: -(pageWInk - 1404) / 2,
+            viewportX: (width - pageWInk) / 2,
             viewportWidth: pageWInk,
             // renderer gaps must be VISIBLE in dev — 16/65 device templates once
             // rendered blank without a whisper
@@ -415,7 +416,7 @@ function PageChrome({
                 : undefined,
         })
         return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
-    }, [background, geo.h, geo.w, meta.template])
+    }, [background, geo.h, geo.w, geo.templateSize, meta.template])
 
     useEffect(() => {
         // EPUBs ride the same path: once opened on-device, xochitl writes the
