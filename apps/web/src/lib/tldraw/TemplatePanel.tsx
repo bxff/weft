@@ -46,7 +46,8 @@ export function TemplatePanel({
     const options = templates === null ? null : [
         { name: 'Blank', displayName: 'Blank', orientation: null },
         ...templates.filter(template => template.kind === 'json' && template.name !== 'Blank'),
-    ].filter(template => template.displayName.toLowerCase().includes(query.trim().toLowerCase()))
+    ].filter(template => `${template.displayName} ${template.orientation ?? ''}`
+        .toLowerCase().includes(query.trim().toLowerCase()))
 
     useEffect(() => {
         if (open) return
@@ -138,6 +139,7 @@ export function TemplatePanel({
                                 onClick={() => { if (!active) void pick(name) }}>
                                 <TldrawUiButtonIcon icon={active ? 'check' : 'none'} small />
                                 <TldrawUiButtonLabel>{displayName}</TldrawUiButtonLabel>
+                                {orientation === 'landscape' && <small>Landscape</small>}
                             </TldrawUiButton>
                         )
                     })}
