@@ -1,34 +1,25 @@
 ---
 title: Getting started
-description: Pair a reMarkable tablet, import pages, and keep handwritten notes when a PDF changes.
+description: Connect a reMarkable tablet to Weft and open your first synced notebook.
 ---
 
-Weft syncs handwriting, typed notes, and PDF annotations between your reMarkable and the browser.
+Weft syncs handwriting, typed notes, and PDF annotations between your reMarkable and the browser. It replaces reMarkable Cloud sync while installed, so new edits won’t appear in reMarkable’s apps.
 
 ## Connect your tablet
 
-On a Paper Pro, [back up your notebooks over USB](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) first. Turning on Developer Mode erases the tablet.
+Weft supports Paper Pro. The reMarkable 1 and 2 builds are experimental. On a Paper Pro, [back up your notebooks over USB](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) first. Turning on Developer Mode erases the tablet.
 
-For the free hosted beta, sign in and open [tablet setup](/install). Accept the [Hosted Terms](/terms) to get your pairing command. After you run it, leave the tablet awake and on Wi-Fi. Notebook names may appear in [your library](/library?setup=1) before the pages finish uploading.
+For the free hosted beta, sign in and open [tablet setup](/install). Accept the [Hosted Terms](/terms), then choose **Generate my token** for your pairing command. If you reset a Paper Pro, restore the backup and check that your notebooks open before running the installer.
 
-The hosted [Privacy Notice](/privacy) describes what the tablet uploads. To keep the notebooks on your own server, [run your own relay](https://github.com/bxff/weft/blob/main/SELFHOST.md).
+After pairing, leave the tablet awake and on Wi-Fi. Notebook names may appear in [your library](/library?setup=1) before the pages finish uploading.
 
-## Work with notebook pages
+The hosted [Privacy Notice](/privacy) describes what the tablet uploads. To run Weft on your own server, start with [Self-hosting](/docs/self-hosting).
 
-Drag a PDF into a library folder, or choose **Import files**. Weft can also import a self-contained reMarkable v6 `.rm` file as a one-page notebook. A page with linked images cannot be imported on its own.
+To disconnect a lost tablet, revoke it in [Devices & API keys](/settings/keys). To switch a tablet back to reMarkable Cloud, follow the [uninstall instructions](https://github.com/bxff/weft/blob/main/device/installer/README.md) and check that stock sync resumes.
 
-When editing a list in **Device text**, press `Tab` to nest a bullet or `Shift+Tab` to move it back one level.
+## Open a notebook
 
-## Carry handwritten notes into a revised PDF
+Open a synced notebook in [your library](/library) and select a page. [Editing and sync](/docs/editing) explains how to type on the page, check a save, or restore earlier handwriting.
 
-Drop the revised PDF onto the annotated original in your library, or choose **Revise…** on the original. Once the original pages have synced, Weft checks for exact matches. If each original page appears just once in each PDF, Weft copies the handwriting and saves a separate draft. New pages start without handwriting.
-
-For changed or repeated pages, choose **Review**. Pick a destination for each page’s notes, or skip it. Use **Open handwriting** to inspect the original. The comparison includes the tablet’s last synced preview when available. Choose **Save new draft** to finish.
-
-Your handwriting stays editable at its original coordinates. Each PDF can be up to 650 pages and 32 MiB. To sync the draft back to the tablet, install a companion version that supports PDF import.
-
-## For developers
-
-Use the [HTTP API](/docs/api) to edit notebooks, or the [page codec](/docs/tools#read-and-write-a-rm-page) to work on a local `.rm` file. The [tablet tools](/docs/tools#tablet-tools) let a coding agent inspect and control a physical test tablet.
-
-[Source and issues on GitHub](https://github.com/bxff/weft)
+<a id="carry-handwritten-notes-into-a-revised-pdf"></a>
+To import a file or copy your handwriting onto a revised PDF, see [Library and PDFs](/docs/library).

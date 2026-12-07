@@ -1,6 +1,6 @@
 # Self-hosting weft
 
-weft splits into two deployable halves plus the tablet daemon:
+For a first installation, follow the [self-hosting guide](https://weft.page/docs/self-hosting). This reference covers deployment options, upgrades, and recovery.
 
 | Piece              | What it is                                              | Where it runs            |
 | ------------------ | ------------------------------------------------------- | ------------------------ |
@@ -37,8 +37,7 @@ If you use Cloudflare Tunnel for your relay, you can leave the optional
 Caddy profile disabled.
 
 For a standalone server without a tunnel, the Compose stack includes **Caddy**: set `WEFT_DOMAIN` in `.env`, point
-the domain's DNS at the VPS, open ports 80/443, and run
-`docker compose --profile tls up --build -d`.
+the domain's DNS at the VPS, open ports 80 and 443, and start [the Caddy profile](https://weft.page/docs/self-hosting#pair-a-tablet).
 Caddy fetches and renews Let's Encrypt certificates automatically and proxies
 everything — WebSockets included — to the cloud container. The store's own
 port 8080 binds to loopback only, so the plaintext API is never on the
@@ -52,41 +51,15 @@ hardening, not a prerequisite.
 
 ## Same-origin Docker quickstart
 
-Serve the editor and relay from your own server without Clerk or hosted Weft.
-Use this from a fresh checkout:
-
-1. Run `cp .env.example .env`. Set a strong `WEFT_PASSWORD` in the root
-   `.env` and leave `CLERK_SECRET_KEY` empty. Everyone with this password
-   shares one library; use it only with people you trust.
-2. Leave `PUBLIC_CLOUD_URL` and `PUBLIC_CLERK_PUBLISHABLE_KEY` empty in
-   `apps/web/.env` or your shell's build environment. The root `.env` is
-   for Compose; it does not configure the browser build. For the editor on a
-   public domain, set your own `PUBLIC_TLDRAW_LICENSE_KEY` in
-   `apps/web/.env` or export it before building. The SDK may send tldraw a
-   license-usage request that includes the current editor URL and license
-   status. That request is not required to load the editor.
-3. Build and start:
-   ```sh
-   bun install --frozen-lockfile
-   bun run --cwd apps/web build
-   docker compose -f docker-compose.yml -f docker-compose.selfhost.yml up --build -d cloud
-   ```
-   Open <http://localhost:8080/login> to try the browser app. A tablet cannot
-   reach the relay using that URL. For tablet pairing, serve Weft at an
-   HTTPS address the tablet can reach. To use Caddy, set `WEFT_DOMAIN` in
-   the root `.env`, point DNS at your server, open ports 80 and 443, then run:
-   ```sh
-   docker compose -f docker-compose.yml -f docker-compose.selfhost.yml --profile tls up --build -d cloud caddy
-   ```
-   Open `https://<your-domain>/install` to generate the setup command.
-   If you use your own TLS proxy instead, forward HTTP and WebSockets to
-   `127.0.0.1:8080`.
+The [self-hosting guide](https://weft.page/docs/self-hosting) walks through the shared-password setup, HTTPS, and tablet pairing. An [offline copy](./apps/web/src/lib/docs/content/self-hosting.md) is included in this checkout.
 
 For separate user accounts instead of a shared library, bring your own Clerk
 instance: clear `WEFT_PASSWORD` and set `CLERK_SECRET_KEY` in the root
 `.env`. Set the matching `PUBLIC_CLERK_PUBLISHABLE_KEY` in
 `apps/web/.env` or export it before rebuilding. Leave `PUBLIC_CLOUD_URL`
 empty for same-origin hosting. Clerk is optional and not self-hosted.
+
+The tldraw SDK may send a license-usage request with the editor URL and license status. The editor can open without that request.
 
 The images and packages come from their public registries when building from
 scratch. The app serves its fonts and editor icons from your deployment.

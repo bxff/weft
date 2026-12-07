@@ -4,7 +4,7 @@ import { Marked } from 'marked'
 import matter from 'gray-matter'
 import { createHighlighter, type Highlighter } from 'shiki'
 
-const ORDER = ['index', 'api', 'tools']
+const ORDER = ['index', 'library', 'editing', 'self-hosting', 'api', 'tools']
 const raw = import.meta.glob('./content/*.md', { query: '?raw', import: 'default', eager: true }) as Record<
     string,
     string
