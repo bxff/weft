@@ -427,43 +427,6 @@ test("an archived PDF rehydrates after a relay restart and waits for the changed
   }
 });
 
-test("account closure clears the cold recovery key and physically removes its capsule", () => {
-  const dir = mkdtempSync(join(tmpdir(), "weft-retention-delete-"));
-  mkdirSync(join(dir, "primary"));
-  const external = join(dir, "cold");
-  mkdirSync(external);
-  const live = new CloudStore(join(dir, "primary", "live.db"));
-  live.setRetentionArchiveDirectory(external);
-  const doc = { id: "pdf", type: "pdf", pages: [{ id: "page", fileIndex: 0 }] };
-  const bytes = Buffer.from("%PDF capsule account deletion fixture");
-  const sourceSha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-  const proof: RetentionSyncProof = { pages: [{ id: "page", sha256: null, assets: [] }],
-    sourceSha256, openedAt: START, pendingEdits: false };
-  let verifier: CloudStore | undefined;
-  try {
-    live.putDocuments(USER, JSON.stringify({ documents: [doc] }));
-    live.putFile(USER, doc.id, bytes);
-    expect(live.recordRetentionSync(USER, doc.id, proof, START)).toBe(true);
-    const due = START + RETENTION_WINDOW_MS;
-    expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null }, due)).toBe(true);
-    const db = join(dir, "verifier.db");
-    copyBackup(live.backup(join(dir, "backups")), db);
-    verifier = new CloudStore(db, { readOnly: true });
-    expect(live.expireRetentionDocument(USER, doc.id, due, verifier)?.sources).toBe(bytes.length);
-    const capsule = join(external, readdirSync(external).find(name => /^[0-9a-f]{64}$/.test(name))!);
-    expect(readFileSync(capsule).includes(bytes)).toBe(false);
-    live.stageAccountPurge(USER);
-    expect(live.retentionState(USER, doc.id)).toBeNull();
-    expect(live.startRetentionFetch(USER, doc.id)).toBeNull();
-    expect(live.drainAccountPurge(USER)).toEqual({ removed: 1, remaining: 0 });
-    expect(existsSync(capsule)).toBe(false);
-  } finally {
-    verifier?.close();
-    live.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("capsules preserve exact replay across stopped operation storage rewrites", () => {
   const root = mkdtempSync(join(tmpdir(), "weft-retention-packed-"));
   mkdirSync(join(root, "primary"));

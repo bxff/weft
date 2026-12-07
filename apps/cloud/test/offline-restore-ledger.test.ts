@@ -235,11 +235,14 @@ test("a backup captured with pending capsule cleanup restores the neighboring ac
     expect(files).toHaveLength(1);
     const [name] = files;
     expect(name).toMatch(/^[0-9a-f]{64}$/);
+    expect(readFileSync(join(cold, name!)).includes(source)).toBe(false);
     expect(() => store["db"].run("INSERT INTO document_retention(user_id,doc,status,capsule_id) VALUES (?,?,'on-tablet',?)",
       [peer, doc, name!])).toThrow("UNIQUE constraint failed");
 
     const generation = recordDeletion(ledger, deployment, target);
     store.stageAccountPurge(target);
+    expect(store.retentionState(target, doc)).toBeNull();
+    expect(store.startRetentionFetch(target, doc)).toBeNull();
     expect(store["db"].query("SELECT name FROM account_purge_files WHERE user_id=? AND folder='capsules'").get(target))
       .toEqual({ name });
     expect(store["db"].query("SELECT capsule_key FROM document_retention WHERE user_id=?").get(target)).toBeNull();

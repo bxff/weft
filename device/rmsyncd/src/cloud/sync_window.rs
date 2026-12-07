@@ -154,6 +154,7 @@ pub(super) async fn refresh(
         // observations across this interval.
         window.confirmed_at = None;
         window.opens.clear();
+        window.policy.verify.clear();
         window.policy.sources.clear();
         return false;
     };
@@ -569,7 +570,8 @@ mod tests {
                     match calls.fetch_add(1, Ordering::Relaxed) {
                         0 | 3 => StatusCode::NOT_FOUND.into_response(),
                         1 => Json(
-                            serde_json::json!({"enabled": true, "documents": {(DOC): "on-tablet"}}),
+                            serde_json::json!({"enabled": true, "documents": {(DOC): "on-tablet"},
+                                "verify": [DOC], "sources": [DOC]}),
                         )
                         .into_response(),
                         2 => std::future::pending().await,
@@ -592,6 +594,8 @@ mod tests {
         window.inactive_until = Some(Instant::now());
         assert!(refresh(&store, &client, &config, &mut window, &online).await);
         assert!(window.holds(DOC));
+        assert!(window.policy.verify.contains(DOC));
+        assert!(window.policy.sources.contains(DOC));
         assert!(!tokio::time::timeout(
             POLICY_TIMEOUT * 2,
             refresh(&store, &client, &config, &mut window, &online)
@@ -599,6 +603,8 @@ mod tests {
         .await
         .unwrap());
         assert!(window.holds(DOC));
+        assert!(window.policy.verify.is_empty());
+        assert!(window.policy.sources.is_empty());
         assert!(!refresh(&store, &client, &config, &mut window, &online).await);
         assert!(window.holds(DOC));
         assert!(refresh(&store, &client, &config, &mut window, &online).await);
@@ -709,7 +715,9 @@ mod tests {
                     move || async move {
                         match discovery.load(Ordering::Acquire) {
                             0 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                            1 => Json(serde_json::json!({"docs":[DOC]})).into_response(),
+                            1 => Json(serde_json::json!({"docs":[null]})).into_response(),
+                            2 => Json(serde_json::json!({"docs":["../invalid"]})).into_response(),
+                            3 => Json(serde_json::json!({"docs":[DOC]})).into_response(),
                             _ => Json(serde_json::json!({"docs":[]})).into_response(),
                         }
                     }
@@ -733,7 +741,7 @@ mod tests {
         cloud.sync_window.policy.sources.insert(DOC.into());
         cloud.files.insert(DOC.into(), mtime_ms(&source).unwrap());
         let connected = AtomicU64::new(0);
-        for result in 0..=2 {
+        for result in 0..=4 {
             discovery.store(result, Ordering::Release);
             assert!(
                 !process(
@@ -746,7 +754,7 @@ mod tests {
                 )
                 .await
             );
-            assert_eq!(uploads.load(Ordering::Relaxed), usize::from(result == 2));
+            assert_eq!(uploads.load(Ordering::Relaxed), usize::from(result == 4));
             assert_eq!(cloud.files.get(DOC).copied(), mtime_ms(&source));
             assert!(cloud.revisions.is_empty());
         }

@@ -1754,11 +1754,16 @@ async fn fetch_resident_sources(
     }
     let body = r.json::<serde_json::Value>().await.ok()?;
     let docs = body.get("docs")?.as_array()?;
-    Some(
-        docs.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-    )
+    docs.iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .filter(|id| {
+                    crate::store::safe_id(id) && *id != "." && !id.chars().any(char::is_control)
+                })
+                .map(String::from)
+        })
+        .collect()
 }
 
 /// A sources-class quota refusal: HTTP 507 whose body says class=sources.
