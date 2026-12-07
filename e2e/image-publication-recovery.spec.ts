@@ -458,6 +458,7 @@ for (const switchDuringBinding of [false, true]) test(switchDuringBinding
     : 'a cold Clerk editor pins photo saves to its first verified account', async ({ context, page }) => {
     const relay = await startTestRelay({}, { staticDir: 'apps/web/build' })
     const releaseOwnerPull = Promise.withResolvers<void>()
+    const ownerPullRequested = Promise.withResolvers<void>()
     try {
         const n = await notebook(context, relay.origin, false)
         await page.addInitScript(() => {
@@ -495,12 +496,14 @@ for (const switchDuringBinding of [false, true]) test(switchDuringBinding
         // Exercise the app's Clerk owner timing against the isolated fixture
         // relay. The standalone hosted fixture covers signed token verification.
         const snapshotPath = new URL(`${n.api}/snapshot`).pathname
-        let snapshotReads = 0
+        let holdOwnerPull = false
         await page.route(`${relay.origin}/api/**`, async route => {
             const request = route.request()
             const headers = request.headers()
-            if (request.method() === 'GET' && new URL(request.url()).pathname === snapshotPath &&
-                ++snapshotReads > 1) await releaseOwnerPull.promise
+            if (holdOwnerPull && request.method() === 'GET' && new URL(request.url()).pathname === snapshotPath) {
+                ownerPullRequested.resolve()
+                await releaseOwnerPull.promise
+            }
             if (!headers.authorization?.startsWith('Bearer fixture.')) return route.continue()
             const claims = JSON.parse(Buffer.from(headers.authorization.split('.')[1]!, 'base64').toString())
             return route.continue({ headers: { ...headers, authorization: 'Bearer dev:' + claims.sub } })
@@ -513,16 +516,25 @@ for (const switchDuringBinding of [false, true]) test(switchDuringBinding
         await page.waitForFunction(() => !!(window as any).__weftController?.session)
         await page.evaluate(() => {
             const w = window as any
-            w.coldPhotoController = w.__weftController
+            const controller = w.coldPhotoController = w.__weftController
+            const bindImageOwner = controller.bindImageOwner
+            const binding = new Promise<void>(resolve => { w.releasePhotoOwnerBinding = resolve })
+            controller.bindImageOwner = async () => {
+                await binding
+                return bindImageOwner.call(controller)
+            }
             w.releasePhotoClerk()
         })
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
-        // The first read began before the editor had an owner. Hold its
-        // owner-scoped successor while the user starts the first photo save.
+        // Let bootstrap finish without an owner, even if it needs multiple
+        // reads. Then hold the owner-scoped pull during the first photo save.
+        holdOwnerPull = true
+        await page.evaluate(() => (window as any).releasePhotoOwnerBinding())
         await page.waitForFunction(() => {
             const w = window as any
             return !!w.coldPhotoController?.imageOwner && !w.coldPhotoController.session.imagePlacementAuthority
         })
+        await ownerPullRequested.promise
         await page.evaluate(() => {
             const w = window as any
             const controller = w.coldPhotoController
