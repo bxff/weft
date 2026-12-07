@@ -116,12 +116,15 @@
     </li>
 {/snippet}
 
+<svelte:head>
+    <title>Access · weft</title>
+</svelte:head>
+
 <div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
   <main>
-    <p class="mt-4 text-gray-7">Configuration</p>
-    <h1 class="mt-1 mb-10" style="color: var(--gray-f); font-size: 2rem; font-weight: 400; line-height: 1.1">Access</h1>
+    <h1 class="mt-4 mb-6 text-2xl font-medium text-gray-f">Access</h1>
 
     {#if loading}
         <p class="text-gray-7">Loading…</p>

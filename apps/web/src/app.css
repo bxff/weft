@@ -494,7 +494,11 @@
     padding: 0 0.25rem;
     color: var(--gray-b);
 }
-.wf-docs-article a code { color: inherit; }
+.wf-docs-article a code {
+    color: inherit;
+    background: none;
+    padding: 0;
+}
 /* Shiki sets the syntax colors and background via the weft-terminal theme. */
 .wf-docs-article pre {
     background: var(--gray-2);
