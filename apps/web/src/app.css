@@ -637,9 +637,10 @@
     font-size: 0.75rem;
 }
 
-/* Light surfaces are scoped to the home page, Library, and notebook.
+/* These site routes share a light palette with the Library.
    A stored SDK preference drives the notebook palette through its theme class. */
-.wf-home, .wf-notebook, .wf-library {
+.wf-notebook,
+:root:has(.wf-home, .wf-library, .wf-light-site) {
     color-scheme: light;
     --gray-0: #f7f8fa;
     --gray-1: #fff;
@@ -695,7 +696,7 @@
 
 .wf-notebook, .wf-library { font-family: system-ui, sans-serif; }
 
-.wf-home, .wf-library {
+:root:has(.wf-home, .wf-library, .wf-light-site) {
     --gray-0: #f7f7f2;
     --gray-1: #fffefa;
     --gray-2: #eaeae2;
@@ -708,22 +709,19 @@
     --gray-e: #263229;
     --gray-f: #202b23;
     --blue: #265ab2;
+}
+.wf-home, .wf-library, .wf-light-site {
     background: radial-gradient(ellipse at 80% 0, #ecf0e7 0%, transparent 36rem), var(--gray-0);
     color: var(--gray-b);
 }
-.wf-home .wf-topbar {
-    min-height: 3.25rem;
-    padding-bottom: 0.5rem;
-    border-bottom: 1px solid var(--gray-3);
-}
-.wf-home .wf-cta {
+.wf-home .wf-cta, .wf-light-site .wf-cta {
     border: 1px solid var(--blue);
     border-radius: 7px;
     background: var(--blue);
     color: white;
     padding: 0.55rem 0.85rem;
 }
-.wf-home .wf-cta:hover { background: #1f488e; }
+.wf-home .wf-cta:hover, .wf-light-site .wf-cta:hover { background: #1f488e; }
 .wf-home-artwork {
     border-radius: 11px;
     box-shadow: 0 0 0 1px var(--gray-3), 0 8px 24px #26322913;

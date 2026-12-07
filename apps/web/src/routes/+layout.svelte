@@ -1,7 +1,9 @@
 <script lang="ts">
     import '../app.css'
     import { onMount } from 'svelte'
+    import { page } from '$app/state'
     let { children } = $props()
+    const lightSite = $derived(/^\/(?:settings|login|install|join)(?:\/|$)/.test(page.url.pathname))
 
     onMount(() => {
         // Crash telemetry (GlitchTip). Inert unless PUBLIC_SENTRY_DSN was set at build.
@@ -22,4 +24,10 @@
     })
 </script>
 
-{@render children()}
+{#if lightSite}
+    <div class="wf-light-site min-h-screen">
+        {@render children()}
+    </div>
+{:else}
+    {@render children()}
+{/if}
