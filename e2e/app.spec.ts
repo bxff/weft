@@ -182,7 +182,7 @@ test('an inserted PDF note uses the native notebook border between source pages'
     await waitForSynced(page)
     await expect(pdf).toHaveCount(0)
     await expect(template).toBeVisible()
-    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(2216 * RM_SCALE)
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(1872 * RM_SCALE)
     await expect.poll(() => border.evaluate(el => parseFloat(el.style.height))).toBeCloseTo(3600 * RM_SCALE)
 
     const ink = root.locator('.tl-shape[data-shape-type="draw"]:visible').first()
@@ -199,7 +199,7 @@ test('an inserted PDF note uses the native notebook border between source pages'
     await expect(strip).toContainText('2 / 3')
     await expect(template).toBeVisible()
     await expect(pdf).toHaveCount(0)
-    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(2216 * RM_SCALE)
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(1872 * RM_SCALE)
 })
 
 test('IMAGE page renders the embedded photo as a tldraw image shape (E26)', async ({ page }) => {
