@@ -48,6 +48,39 @@ test('template underlay renders for templated pages', async ({ page }) => {
     await expect(template).toBeVisible()
 })
 
+test('template underlay leaves left margins clear and renders positioned filled cells', async ({ page }) => {
+    await page.route(url => decodeURIComponent(url.pathname) === '/api/templates/P Lines small', route => route.fulfill({
+        json: { items: [{
+            type: 'group',
+            boundingBox: { x: 'templateWidth / 2 - 120', y: 32, width: 40, height: 40 },
+            children: [{
+                type: 'group',
+                boundingBox: { x: 20, y: 8, width: 40, height: 40 },
+                repeat: { columns: 'right' },
+                children: [{ type: 'path', data: ['M', 0, 0, 'L', 20, 0, 'L', 20, 20, 'L', 0, 20, 'Z'], fillColor: '#000000' }],
+            }],
+        }] },
+    }))
+    await page.goto(`/app/${DEV_NOTEBOOK}/${DEV_PAGE}`)
+    await waitForSynced(page)
+    const underlay = page.getByTestId('template-underlay')
+    await expect(underlay).toBeVisible()
+    const [margin, first, second, above] = await underlay.evaluate(async (node: HTMLImageElement) => {
+        await node.decode()
+        const canvas = document.createElement('canvas')
+        canvas.width = node.naturalWidth
+        canvas.height = 65
+        const context = canvas.getContext('2d')!
+        context.drawImage(node, 0, 0)
+        const pixel = (x: number, y: number) => Array.from(context.getImageData(canvas.width / 2 + x, y, 1, 1).data)
+        return [pixel(-135, 45), pixel(-95, 45), pixel(-55, 45), pixel(-95, 15)]
+    })
+    expect(margin![3]).toBe(0)
+    expect(first).toEqual([0, 0, 0, 255])
+    expect(second).toEqual(first)
+    expect(above![3]).toBe(0)
+})
+
 test('TEMPLATE PICKER (#60/C): choosing Blank clears the underlay and persists via PATCH', async ({
     page,
 }) => {
