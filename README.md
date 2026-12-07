@@ -27,8 +27,9 @@ can differ from the tablet. Font notices are in [the bundled licenses](./apps/we
 The [`@bxff/rm-format` page codec](./packages/rm-format) reads and writes native v6 pages in JavaScript.
 
 To release the codec, bump the version in `packages/rm-format/package.json`,
-update `bun.lock`, and merge to `main`. GitHub Actions tests the packed
-codec, attaches it to a GitHub release, and publishes it to npm using
+update `bun.lock`, and merge to `main`. Each push to `main` checks npm for
+the current codec version. If it’s missing, GitHub Actions tests the packed
+codec, attaches it to a GitHub release, and publishes it using
 [trusted publishing](https://docs.npmjs.com/trusted-publishers/).
 To retry a failed release, rerun its workflow run. You can also run
 **Publish the page codec** manually on `main`.
