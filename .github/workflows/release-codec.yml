@@ -3,7 +3,6 @@ name: Publish the page codec
 on:
   push:
     branches: [main]
-    paths: ['packages/rm-format/package.json']
   workflow_dispatch:
     inputs:
       npm:
@@ -19,30 +18,41 @@ permissions:
   contents: read
 
 jobs:
-  package:
+  check:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 2
     outputs:
-      version_changed: ${{ steps.version.outputs.changed }}
+      unpublished: ${{ steps.registry.outputs.unpublished }}
+    steps:
+      - name: Check the codec version on npm
+        if: github.event_name == 'push'
+        id: registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          manifest="repos/$GITHUB_REPOSITORY/contents/packages/rm-format/package.json?ref=$GITHUB_SHA"
+          version=$(gh api -H 'Accept: application/vnd.github.raw+json' "$manifest" | jq -er .version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          status=$(curl -sS -o version.json -w '%{http_code}' "https://registry.npmjs.org/@bxff%2frm-format/$version")
+          case "$status" in
+            200)
+              jq -e --arg version "$version" '.name == "@bxff/rm-format" and .version == $version and
+                (.dist.integrity | strings | startswith("sha512-"))' version.json >/dev/null ;;
+            404) echo 'unpublished=true' >> "$GITHUB_OUTPUT" ;;
+            *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
+          esac
+
+  package:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' || needs.check.outputs.unpublished == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Check for a codec version change
-        if: github.event_name == 'push'
-        id: version
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          manifest=packages/rm-format/package.json
-          previous=$(git show "$BEFORE:$manifest" | jq -er .version)
-          current=$(jq -er .version "$manifest")
-          if [[ "$previous" != "$current" ]]; then
-            echo 'changed=true' >> "$GITHUB_OUTPUT"
-          fi
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -59,7 +69,6 @@ jobs:
 
   release:
     needs: package
-    if: github.event_name == 'workflow_dispatch' || needs.package.outputs.version_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
