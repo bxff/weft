@@ -23,6 +23,9 @@ export interface TemplateItem {
     position?: { x: number | string; y: number | string }
     // path
     data?: (number | string)[]
+    fillColor?: string
+    strokeColor?: string
+    strokeWidth?: number | string
     // group
     boundingBox?: {
         x: number | string
@@ -211,6 +214,14 @@ export interface TemplateRenderOptions {
 const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
+function templateColor(color: string | undefined): string | undefined {
+    if (typeof color !== 'string') return undefined
+    if (/^#[0-9a-f]{6}$/i.test(color)) return color
+    // Qt stores the alpha first, while SVG/CSS puts it last.
+    if (/^#[0-9a-f]{8}$/i.test(color)) return `#${color.slice(3)}${color.slice(1, 3)}`
+    return undefined
+}
+
 export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOptions): string {
     const fillHeight = opts.fillHeight ?? opts.height
     const vars: Vars = new Map([
@@ -281,15 +292,18 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                         originX !== 0 || originY !== 0
                             ? ` transform="translate(${originX.toFixed(1)} ${originY.toFixed(1)})"`
                             : ''
+                    const fill = templateColor(item.fillColor) ?? 'none'
+                    const outline = templateColor(item.strokeColor) ?? stroke
+                    const width = evalTemplateExpr(item.strokeWidth ?? 2, vars)
                     parts.push(
-                        `<path d="${d.join(' ')}" fill="none" stroke="${stroke}" stroke-width="2"${transform}/>`,
+                        `<path d="${d.join(' ')}" fill="${fill}" stroke="${esc(outline)}" stroke-width="${Number.isFinite(width) && width >= 0 ? width : 2}"${transform}/>`,
                     )
                     return
                 }
                 case 'group': {
                     if (!item.boundingBox || !item.children) return
-                    const bx = evalTemplateExpr(item.boundingBox.x, vars)
-                    const by = evalTemplateExpr(item.boundingBox.y, vars)
+                    const bx = originX + evalTemplateExpr(item.boundingBox.x, vars)
+                    const by = originY + evalTemplateExpr(item.boundingBox.y, vars)
                     const bh = evalTemplateExpr(item.boundingBox.height, vars)
                     const bw = evalTemplateExpr(item.boundingBox.width, vars)
                     // children may reference the group's box ("P Grid large")
@@ -322,19 +336,18 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                         }
                     }
                     if (ys.length === 0) ys.push(by)
-                    // Columns tile across the whole visible viewport, not just
-                    // the design width: the live panel is wider than the 1404
-                    // design (Paper Pro shows x in [-108, 1512]) and xochitl
-                    // fills it, so stopping at the design edge leaves blank
-                    // side bands.
+                    // Infinite columns wrap back into the left overhang of
+                    // the visible viewport. Rightward columns leave the area
+                    // before their anchor alone (for example, grid margins).
                     const vxLeft = opts.viewportX ?? 0
                     const vxRight = vxLeft + (opts.viewportWidth ?? opts.width)
                     const xs: number[] = []
                     const cols = item.repeat?.columns
                     if (cols !== undefined && bw > 0) {
                         if (cols === 'right' || cols === 'infinite') {
-                            let startX = bx
-                            while (startX > vxLeft) startX -= bw
+                            const startX = cols === 'infinite' && bx > vxLeft
+                                ? bx - Math.ceil((bx - vxLeft) / bw) * bw
+                                : bx
                             for (let x = startX; x < vxRight; x += bw) xs.push(x)
                         } else if (cols === 'left') {
                             for (let x = bx; x > vxLeft - bw; x -= bw) xs.push(x)
