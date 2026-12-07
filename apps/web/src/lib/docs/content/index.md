@@ -20,7 +20,7 @@ To import a PDF or move your handwriting onto a revised copy, see [Library and P
 
 ### Can I still sync to reMarkable Cloud?
 
-Your tablet uses one sync service at a time. While Weft handles sync, new edits go to Weft and won’t appear in reMarkable’s desktop or mobile apps. You can keep your Connect subscription. To switch back, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer) and check that a notebook syncs to the reMarkable app.
+The Weft installer turns off reMarkable Cloud sync on the tablet. New edits sync with Weft and won’t appear in reMarkable’s desktop or mobile apps. You can keep your Connect subscription. To switch back, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer) and check that a notebook syncs to the reMarkable app. Without Connect, [reMarkable Cloud has its own 50-day sync limit](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 
 ### Where are my notebooks stored?
 
@@ -46,7 +46,9 @@ Keep a current backup. If the tablet starts but syncing stops, follow the [USB t
 
 ### What happens if I leave a notebook unopened for 50 days?
 
-Weft keeps your notes. The 50-day limit applies to [reMarkable Cloud without Connect](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription). If Weft runs low on PDF storage, you may see your handwriting on a blank page in the browser. Weft can remove the server copy of an older PDF synced from the tablet. Your handwriting stays, and so does the original PDF on the tablet. Opening it on the connected tablet can bring the pages back. [Storage limits](/docs/library#storage-limits)
+In the hosted beta, your notebook can still sync after 50 days. The beta uses [storage limits](/docs/library#storage-limits).
+
+We’ve simulated a rolling 50-day window for free accounts. Opening a notebook or PDF online would restart the clock once it finished syncing. After 50 days, Weft could remove the hosted copy. The original would stay on your tablet. Weft+ would have no age cutoff.
 
 <a id="plans"></a>
 
