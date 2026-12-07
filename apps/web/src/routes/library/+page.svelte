@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { ArrowDownWideNarrow, Check, ChevronRight, Ellipsis, FileText, Folder, FolderPlus, NotebookPen, Upload } from '@lucide/svelte'
+    import { ArrowDownWideNarrow, ArrowLeft, Check, ChevronRight, Ellipsis, FileText, Folder, FolderPlus, NotebookPen, Upload } from '@lucide/svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
@@ -740,11 +740,13 @@
                 </div>
             {/if}
             <div class="flex flex-wrap items-end justify-between gap-4 pt-5 pb-5">
-                <div class="min-w-0">
+                <div class="flex min-w-0 flex-wrap items-center gap-2">
                     {#if breadcrumb.length}
-                        <nav aria-label="Folder path" class="mb-2 flex flex-wrap items-center gap-1.5 text-sm text-gray-7">
+                        <nav aria-label="Folder path" class="flex flex-wrap items-center gap-1.5 text-sm text-gray-7">
                             <button
-                                class="wf-nav cursor-pointer"
+                                class="wf-library-tool"
+                                aria-label="Back to Library"
+                                data-tooltip="Back to Library"
                                 style={dropTarget === '' && dragId ? 'color: var(--blue)' : ''}
                                 onclick={() => setFolder('')}
                                 ondragover={(e) => {
@@ -759,10 +761,10 @@
                                     dragId = null
                                     dropTarget = null
                                 }}
-                            >Library</button>
+                            ><ArrowLeft size={18} aria-hidden="true" /></button>
                             {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
-                                <ChevronRight size={13} aria-hidden="true" />
                                 <button class="wf-nav cursor-pointer" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
+                                <ChevronRight size={13} aria-hidden="true" />
                             {/each}
                         </nav>
                     {/if}
