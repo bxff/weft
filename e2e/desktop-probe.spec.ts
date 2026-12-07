@@ -77,6 +77,7 @@ test('panel consistency screenshots (visual review)', async ({ page }) => {
     await page.getByTestId('history-toggle').click()
     await page.waitForTimeout(600)
     await page.screenshot({ path: 'e2e/artifacts/panel-history.png' })
+    await page.getByRole('dialog', { name: 'Page history' }).getByRole('button', { name: 'Close', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Cloud synced', exact: true })).toBeVisible()
     await page.getByTestId('sync-toggle').click()
     await expect(page.getByTestId('sync-panel')).toContainText('does not confirm which edits are saved on a tablet')
