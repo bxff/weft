@@ -19,7 +19,7 @@ Hosted Weft is for personal notebooks. Do not use it to store clinical records o
 
 ## Keeping a copy and leaving
 
-Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Before closing your account, choose **Download synced notebooks** in [Settings](/settings). **Delete account…** closes your hosted account and removes its synced library. Your tablet originals stay on the tablet. Disconnecting the tablet alone leaves your hosted account open. The [Privacy Notice](/privacy) explains how long backup copies can remain and how to request deletion by email.
+Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Before closing your account, choose **Download synced notebooks** in [Settings](/settings). **Delete account…** closes your hosted account and removes its synced library. Your tablet originals stay on the tablet. Disconnecting the tablet alone leaves your hosted account open. If the button is unavailable, you can request deletion by email. The [Privacy Notice](/privacy) has contact details and explains how long backup copies can remain.
 
 I may pause access to address abuse, a security issue, or legal obligations. I may change or shut down the hosted service. Where reasonably possible, I’ll give affected users advance notice and a chance to export before a planned shutdown. Nothing in these terms limits rights or remedies you have under mandatory law.
 
