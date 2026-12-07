@@ -42,23 +42,23 @@
                 </p>
 
                 <!-- Primary action: sign in (hosted). -->
-                <p class="my-6 flex flex-wrap items-center gap-x-4 gap-y-2">
+                <p class="my-6">
                     {#if userLabel}
                         <a href="/library" class="wf-cta">Open your notes</a>
-                        <a href={docsUrl()} class="wf-link whitespace-nowrap">Read the docs &rarr;</a>
+                        <a href={docsUrl()} class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Read the docs &rarr;</a>
                     {:else if showSignIn}
                         <button type="button" class="wf-cta" onclick={() => void signIn()}>Sign in or sign up</button>
-                        <a href={docsUrl()} class="wf-link whitespace-nowrap">Read the docs &rarr;</a>
+                        <a href={docsUrl()} class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Read the docs &rarr;</a>
                     {:else}
                         {#if ready}<a href="/library" class="wf-cta">Open your notes</a>{/if}
-                        <a href={docsUrl()} class="wf-link whitespace-nowrap">Read the docs &rarr;</a>
+                        <a href={docsUrl()} class="wf-link" style:margin-left={ready ? '1rem' : undefined} style="display: inline-block; white-space: nowrap">Read the docs &rarr;</a>
                     {/if}
-                    <a href="https://youtu.be/hZe5F_M9wms" class="wf-link whitespace-nowrap">Demo &rarr;</a>
+                    <a href="https://youtu.be/hZe5F_M9wms" class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Demo &rarr;</a>
                 </p>
 
                 {#if heroImage}
                     <img
-                        class="wf-home-artwork my-6 block h-auto w-full"
+                        class="my-6 block h-auto w-full"
                         src={heroImage.src}
                         srcset={heroSrcset}
                         sizes="(min-width: 1280px) 1248px, calc(100vw - 32px)"

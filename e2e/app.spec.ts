@@ -57,8 +57,11 @@ test('TEMPLATE PICKER (#60/C): choosing Blank clears the underlay and persists v
     await expect(page.getByTestId('template-underlay')).toBeVisible()
 
     await page.getByTestId('template-toggle').click()
-    const preview = page.getByTestId('template-panel').locator('figure')
+    const panel = page.getByTestId('template-panel')
+    const preview = panel.locator('figure')
     await expect(preview.locator('img')).toBeVisible()
+    await panel.getByRole('textbox', { name: 'Search templates' }).fill('blank')
+    await expect(panel.locator('[data-testid^="template-pick-"]')).toHaveCount(1)
     await page.getByTestId('template-pick-Blank').hover()
     await expect(preview).toContainText('Blank')
     await expect(page.getByTestId('template-underlay')).toBeVisible()

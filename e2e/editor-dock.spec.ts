@@ -4,6 +4,22 @@ import { useCloudMode } from './cloud-mode'
 
 useCloudMode()
 
+test('notebook panels dismiss with Escape and return focus to the trigger', async ({ page }) => {
+    await page.goto('/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    const layers = page.getByRole('button', { name: 'Layers', exact: true })
+    const panel = page.getByRole('region', { name: 'Layers' })
+    await layers.press('Enter')
+    await expect(panel).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(panel).toBeHidden()
+    await expect(layers).toBeFocused()
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'Notebook', exact: true }).hover()
+    await page.getByRole('menuitem', { name: 'Layers', exact: true }).click()
+    await expect(panel).toBeVisible()
+})
+
 for (const width of [1440, 1280, 720, 390]) {
     test(`editor and toolbar controls are both clickable at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 720 })
@@ -22,7 +38,9 @@ for (const width of [1440, 1280, 720, 390]) {
             const toggle = page.getByTestId(`${name}-toggle`)
             await toggle.click()
             await expect(page.getByTestId(`${name}-panel`)).toBeVisible()
-            await toggle.click()
+            if (name === 'history') await page.keyboard.press('Escape')
+            else await toggle.click()
+            await expect(page.getByTestId(`${name}-panel`)).toBeHidden()
         }
         await synced.click()
         await expect(page.getByTestId('sync-panel'))

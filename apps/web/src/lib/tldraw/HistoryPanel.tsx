@@ -6,13 +6,17 @@
  * op-mode session re-bootstraps from the pinned checkpoint.
  */
 
+import {
+    TldrawUiButton, TldrawUiButtonIcon, TldrawUiButtonLabel,
+    TldrawUiDialogBody, TldrawUiDialogCloseButton, TldrawUiDialogFooter,
+    TldrawUiDialogHeader, TldrawUiDialogTitle, useDialogs,
+} from 'tldraw'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { announceDockOpen, watchDock } from './dock'
 import { DockIcon } from './DockIcon'
-import { useCallback, useEffect, useState } from 'react'
 import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
 import { getAuthToken, hostedAccountRequest, localPreferenceOwner, selfHostJwt } from '../auth'
 import { ago, authorLabel, groupTimeline, type HistoryPoint, type TimelineRow } from './history-timeline'
-import { panelRow, rowAction, rowMeta } from './panel-styles'
 
 type HistoryScope = { relay: string; provider: string; owner: string; revoked?: true }
 const scopeChanged = 'The account or relay changed. Reopen history before trying again.'
@@ -44,8 +48,32 @@ async function scopedHistoryHeaders(scope: HistoryScope): Promise<Record<string,
 }
 
 export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string }) {
-    const [open, setOpen] = useState(false)
-    useEffect(() => watchDock('history', setOpen), [])
+    const { addDialog, removeDialog } = useDialogs()
+    const trigger = useRef<HTMLButtonElement>(null)
+    useEffect(() => {
+        const id = 'weft-page-history'
+        const unwatch = watchDock('history', open => {
+            if (open) addDialog({
+                id,
+                onClose: () => trigger.current?.focus(),
+                component: () => <HistoryDialog docId={docId} pageId={pageId} />,
+            })
+        })
+        return () => {
+            unwatch()
+            removeDialog(id)
+        }
+    }, [addDialog, removeDialog, docId, pageId])
+
+    return (
+        <TldrawUiButton ref={trigger} type="icon" className="wf-dock-trigger" title="Page history" tooltip="Page history"
+            data-testid="history-toggle" aria-haspopup="dialog" onClick={() => announceDockOpen('history')}>
+            <DockIcon icon="history" />
+        </TldrawUiButton>
+    )
+}
+
+function HistoryDialog({ docId, pageId }: { docId: string; pageId: string }) {
     const [rows, setRows] = useState<TimelineRow[]>([])
     const [head, setHead] = useState(0)
     // Truncation floor: points below it were deleted by retention and cannot
@@ -123,9 +151,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
         }
     }, [docId, pageId, reportError])
 
-    useEffect(() => {
-        if (open) void load()
-    }, [open, load])
+    useEffect(() => { void load() }, [load])
 
     const postHistory = useCallback(async (
         scope: HistoryScope, action: 'revert' | 'clear-history',
@@ -189,139 +215,125 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
     }, [load, postHistory, reportError])
 
     return (
-        <>
-            <button
-                data-testid="history-toggle"
-                className="wf-dock-item wf-editor-icon"
-                data-active={open}
-                aria-label="Page history"
-                aria-expanded={open}
-                data-tooltip="Page history"
-                onClick={() => { if (open) setOpen(false); else announceDockOpen('history') }}
-            >
-                <DockIcon icon="history" />
-            </button>
-            {open && (
-                <div data-testid="history-panel" className="wf-panel">
-                    <div className="wf-panel-head">Page history</div>
-                    <div className="wf-panel-body">
-                    {error && (
-                        <div style={{ color: 'var(--gray-7)', padding: 6 }}>{error}</div>
-                    )}
-                    {!error && rows.length === 0 && (
-                        <div style={{ padding: 6, color: 'var(--gray-5)' }}>no history yet</div>
-                    )}
-                    {rows.map((row, i) => {
-                        // Rows with a snapshot handle (checkpoints and merged
-                        // restore rows) restore by snapshot seq: op seqs can't
-                        // tell tablet pushes apart (all seq 0), and a stored
-                        // snapshot survives op truncation, so no floor check.
-                        // Restorable unless it is the current state. Edit runs
-                        // keep the op-seq path.
-                        const restorable =
-                            row.snapSeq !== undefined
-                                ? row.snapSeq !== maxSnap || head > row.seq
-                                : row.seq < head && row.seq >= floor
-                        const busyKey = `${row.kind}-${row.snapSeq ?? row.seq}`
-                        const label = (
-                            <span>
-                                {row.kind === 'edits'
-                                    ? `edits (${row.count})`
-                                    : row.kind === 'revert'
-                                      ? 'restored ⤺'
-                                      : 'checkpoint'}
-                                {row.kind === 'edits' && (
-                                    <span style={{ ...rowMeta, marginLeft: 6 }}>
-                                        {authorLabel(row.author)}
-                                    </span>
-                                )}
+        <div data-testid="history-panel">
+            <TldrawUiDialogHeader>
+                <TldrawUiDialogTitle>Page history</TldrawUiDialogTitle>
+                <TldrawUiDialogCloseButton />
+            </TldrawUiDialogHeader>
+            <TldrawUiDialogBody className="wf-history-versions">
+            {error && (
+                <div className="wf-dock-message" role="alert">{error}</div>
+            )}
+            {!error && rows.length === 0 && (
+                <div className="wf-dock-message">No history yet</div>
+            )}
+            {rows.map((row, i) => {
+                // Rows with a snapshot handle (checkpoints and merged
+                // restore rows) restore by snapshot seq: op seqs can't
+                // tell tablet pushes apart (all seq 0), and a stored
+                // snapshot survives op truncation, so no floor check.
+                // Restorable unless it is the current state. Edit runs
+                // keep the op-seq path.
+                const restorable =
+                    row.snapSeq !== undefined
+                        ? row.snapSeq !== maxSnap || head > row.seq
+                        : row.seq < head && row.seq >= floor
+                const busyKey = `${row.kind}-${row.snapSeq ?? row.seq}`
+                const label = (
+                    <TldrawUiButtonLabel>
+                        {row.kind === 'edits'
+                            ? `edits (${row.count})`
+                            : row.kind === 'revert'
+                              ? 'restored'
+                              : 'checkpoint'}
+                        {row.kind === 'edits' && (
+                            <span className="wf-history-meta" style={{ marginLeft: 6 }}>
+                                {authorLabel(row.author)}
                             </span>
-                        )
-                        // the newest non-restorable row is the current state
-                        const isCurrent = i === 0 && !restorable
-                        const when = (
-                            <span style={rowMeta}>
-                                {busy === busyKey
-                                    ? '…'
-                                    : isCurrent
-                                      ? `current · ${ago(row.ts)}`
-                                      : ago(row.ts)}
-                            </span>
-                        )
-                        // the whole row is the control: restorable rows click
-                        // to restore, the current state sits filled and inert
-                        if (!restorable) {
-                            return (
-                                <div
-                                    key={`${row.seq}-${row.kind}-${i}`}
-                                    data-testid="history-row"
-                                    style={panelRow(isCurrent)}
-                                >
-                                    {label}
-                                    {when}
-                                </div>
+                        )}
+                    </TldrawUiButtonLabel>
+                )
+                // the newest non-restorable row is the current state
+                const isCurrent = i === 0 && !restorable
+                const when = (
+                    <span className="wf-history-meta">
+                        {busy === busyKey
+                            ? '…'
+                            : isCurrent ? 'Current' : ago(row.ts)}
+                    </span>
+                )
+                // the whole row is the control: restorable rows click
+                // to restore, the current state sits filled and inert
+                if (!restorable) {
+                    return (
+                        <div
+                            key={`${row.seq}-${row.kind}-${i}`}
+                            data-testid="history-row"
+                            className="wf-history-current"
+                        >
+                            <TldrawUiButtonIcon icon={isCurrent ? 'check' : 'none'} small />
+                            {label}
+                            {when}
+                        </div>
+                    )
+                }
+                return (
+                    <TldrawUiButton
+                        type="menu"
+                        key={`${row.seq}-${row.kind}-${i}`}
+                        data-testid="history-row"
+                        data-restore={
+                            row.snapSeq !== undefined ? `snap-${row.snapSeq}` : `${row.seq}`
+                        }
+                        disabled={busy !== null || loadedScope === null}
+                        onClick={() =>
+                            void restore(
+                                row.snapSeq !== undefined
+                                    ? { toSnapshot: row.snapSeq }
+                                    : { toSeq: row.seq },
+                                busyKey,
                             )
                         }
-                        return (
-                            <button
-                                key={`${row.seq}-${row.kind}-${i}`}
-                                data-testid="history-row"
-                                data-restore={
-                                    row.snapSeq !== undefined ? `snap-${row.snapSeq}` : `${row.seq}`
-                                }
-                                disabled={busy !== null || loadedScope === null}
-                                onClick={() =>
-                                    void restore(
-                                        row.snapSeq !== undefined
-                                            ? { toSnapshot: row.snapSeq }
-                                            : { toSeq: row.seq },
-                                        busyKey,
-                                    )
-                                }
-                                style={{
-                                    ...panelRow(),
-                                    cursor: busy === null ? 'pointer' : 'wait',
-                                }}
-                            >
-                                {label}
-                                {when}
-                            </button>
-                        )
-                    })}
-                    {rows.length > 0 && (
-                        <div style={{ padding: '8px 6px 2px', textAlign: 'right' }}>
-                            <button
-                                data-testid="history-clear"
-                                disabled={busy !== null || loadedScope === null}
-                                onClick={() => {
-                                    if (confirmClear) {
-                                        setConfirmClear(null)
-                                        void clearHistory(confirmClear)
-                                    } else if (loadedScope && stillSelected(loadedScope)) {
-                                        setConfirmClear(loadedScope)
-                                    } else {
-                                        reportError(new Error(scopeChanged))
-                                    }
-                                }}
-                                style={{
-                                    ...rowAction,
-                                    color: confirmClear ? 'var(--red)' : 'var(--gray-6)',
-                                }}
-                            >
-                                {confirmClear
-                                    ? 'remove older history? this cannot be undone'
-                                    : 'clear history…'}
-                            </button>
-                            {clearResult && (
-                                <div role="status" style={{ ...rowMeta, marginTop: 4 }}>
-                                    {clearResult}
-                                </div>
-                            )}
+                        tooltip={`Restore this version · ${ago(row.ts)}`}
+                    >
+                        <TldrawUiButtonIcon icon="undo" small />
+                        {label}
+                        {when}
+                    </TldrawUiButton>
+                )
+            })}
+            </TldrawUiDialogBody>
+            {rows.length > 0 && (
+                <TldrawUiDialogFooter className="wf-history-footer">
+                    <TldrawUiButton
+                        type={confirmClear ? 'danger' : 'normal'}
+                        data-testid="history-clear"
+                        className="wf-history-clear"
+                        data-confirm={!!confirmClear}
+                        disabled={busy !== null || loadedScope === null}
+                        onClick={() => {
+                            if (confirmClear) {
+                                setConfirmClear(null)
+                                void clearHistory(confirmClear)
+                            } else if (loadedScope && stillSelected(loadedScope)) {
+                                setConfirmClear(loadedScope)
+                            } else {
+                                reportError(new Error(scopeChanged))
+                            }
+                        }}
+                    >
+                        <TldrawUiButtonLabel>
+                            {confirmClear ? 'remove older history? this cannot be undone' : 'Clear history…'}
+                        </TldrawUiButtonLabel>
+                        <TldrawUiButtonIcon icon="trash" small />
+                    </TldrawUiButton>
+                    {clearResult && (
+                        <div role="status" className="wf-history-meta" style={{ padding: '4px 8px' }}>
+                            {clearResult}
                         </div>
                     )}
-                    </div>
-                </div>
+                </TldrawUiDialogFooter>
             )}
-        </>
+        </div>
     )
 }

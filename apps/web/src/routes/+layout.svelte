@@ -3,7 +3,7 @@
     import { onMount } from 'svelte'
     import { page } from '$app/state'
     let { children } = $props()
-    const lightSite = $derived(/^\/(?:settings|login|install|join)(?:\/|$)/.test(page.url.pathname))
+    const lightSite = $derived(/^\/(?:settings|login|install|join|docs|privacy|terms)(?:\/|$)/.test(page.url.pathname))
 
     onMount(() => {
         // Crash telemetry (GlitchTip). Inert unless PUBLIC_SENTRY_DSN was set at build.

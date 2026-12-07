@@ -20,6 +20,8 @@ import {
     AssetToolbarItem,
     CheckBoxToolbarItem,
     CloudToolbarItem,
+    DefaultKeyboardShortcutsDialog,
+    DefaultKeyboardShortcutsDialogContent,
     DefaultMainMenuContent,
     DefaultToolbar,
     DiamondToolbarItem,
@@ -42,6 +44,7 @@ import {
     Tldraw,
     TldrawUiButton,
     TldrawUiButtonIcon,
+    TldrawUiButtonLabel,
     TldrawUiDropdownMenuContent,
     TldrawUiDropdownMenuRoot,
     TldrawUiDropdownMenuTrigger,
@@ -56,6 +59,7 @@ import {
     useEditor,
     useValue,
     type Editor,
+    type TLUiKeyboardShortcutsDialogProps,
     type TLUiOverrides,
 } from 'tldraw'
 
@@ -92,6 +96,7 @@ const uiOverrides: TLUiOverrides = {
             id: 'device-text',
             label: 'reMarkable text',
             icon: 'text-align-left',
+            kbd: 'shift+t',
             readonlyOk: false,
             onSelect: () => beginDeviceTextEdit(editor, true),
         }
@@ -131,6 +136,7 @@ import { openSource, SMALL_MAX, type SourceHandle } from '../sourceFile'
 import type { PdfPreview } from '../pdf-preview'
 import type { PageTemplateSource } from '../page-template'
 import { HistoryPanel } from './HistoryPanel'
+import { NotebookPanel, useNotebookPanel } from './NotebookPanel'
 import { RelaySnapshotRecovery } from './RelaySnapshotRecovery'
 import { announceDockOpen, watchDock } from './dock'
 import { panelProse } from './panel-styles'
@@ -269,6 +275,17 @@ function WeftToolbar() {
             <ArrowDownToolbarItem />
             <LaserToolbarItem />
         </DefaultToolbar>
+    )
+}
+
+function WeftKeyboardShortcutsDialog(props: TLUiKeyboardShortcutsDialogProps) {
+    return (
+        <DefaultKeyboardShortcutsDialog {...props}>
+            <DefaultKeyboardShortcutsDialogContent />
+            <TldrawUiMenuGroup id="weft-shortcuts" label="Weft">
+                <TldrawUiMenuToolItem toolId="device-text" />
+            </TldrawUiMenuGroup>
+        </DefaultKeyboardShortcutsDialog>
     )
 }
 
@@ -779,6 +796,12 @@ function PageChrome({
     )
 }
 
+const EditorDockContext = createContext<React.ReactNode>(null)
+
+function EditorDockSlot() {
+    return useContext(EditorDockContext)
+}
+
 const CanvasPageContext = createContext<React.ComponentProps<typeof PageChrome> | null>(null)
 
 function CanvasPageChrome() {
@@ -788,8 +811,8 @@ function CanvasPageChrome() {
 
 /** Layer list: visibility eyes + active-layer selection + add. */
 function LayersPanel({ controller }: { controller: StudioController }) {
-    const [open, setOpen] = useState(false)
-    useEffect(() => watchDock('layers', setOpen), [])
+    const editor = useEditor()
+    const [, setOpen] = useNotebookPanel('layers')
     const [layers, setLayers] = useState<ReturnType<StudioController['listLayers']>>([])
     const refresh = useCallback(() => {
         try {
@@ -813,58 +836,37 @@ function LayersPanel({ controller }: { controller: StudioController }) {
     }, [controller, refresh])
 
     return (
-        <>
-            <button
-                data-testid="layers-toggle"
-                className="wf-dock-item wf-editor-icon"
-                aria-label="Layers"
-                aria-expanded={open}
-                data-tooltip="Layers"
-                data-active={open}
-                onClick={() => { if (open) setOpen(false); else announceDockOpen('layers') }}
-            >
-                <DockIcon icon="layers" />
-            </button>
-            {open && (
-        <div data-testid="layers-panel" className="wf-panel">
-            <div className="wf-panel-head">Layers</div>
-            <div className="wf-panel-body">
-            {layers.length === 0 && (
-                <div style={{ padding: 6, color: 'var(--gray-5)' }}>loading…</div>
-            )}
-            {[...layers].reverse().map((layer) => (
-                <div
-                    key={layer.key}
-                    className="wf-layer-row"
-                    data-active={layer.active}
-                    data-testid={`layer-row-${layer.label}`}
-                >
-                    <button type="button" className="wf-layer-label" aria-pressed={layer.active}
-                        onClick={() => controller.setActiveLayer(layer.ref)}>
-                        <DockIcon icon="layers" /> <span>{layer.label}</span>
-                    </button>
-                    <button
-                        data-testid={`layer-eye-${layer.label}`}
-                        className="wf-editor-icon"
-                        aria-label={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
-                        title={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
-                        onClick={() => void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})}
-                    >
-                        <DockIcon icon={layer.visible ? 'eye' : 'eyeOff'} />
-                    </button>
-                </div>
-            ))}
-            <button
-                data-testid="layer-add"
-                onClick={() => void controller.createLayer(`Layer ${layers.length + 1}`).catch(() => {})}
-                className="wf-panel-action"
-            >
-                <DockIcon icon="plus" /> New layer
-            </button>
+        <NotebookPanel id="layers" title="Layers">
+            <div className="tlui-menu__group">
+                {layers.length === 0 && <div className="wf-dock-message" role="status">Loading layers…</div>}
+                {[...layers].reverse().map((layer) => (
+                    <div key={layer.key} className="wf-layer-row" data-active={layer.active}>
+                        <TldrawUiButton type="menu" aria-pressed={layer.active} data-testid={`layer-row-${layer.label}`}
+                            onClick={() => {
+                                controller.setActiveLayer(layer.ref)
+                                setOpen(false)
+                                editor.focus()
+                            }}>
+                            <TldrawUiButtonIcon icon={layer.active ? 'check' : 'none'} small />
+                            <TldrawUiButtonLabel>{layer.label}</TldrawUiButtonLabel>
+                        </TldrawUiButton>
+                        <TldrawUiButton type="icon" data-testid={`layer-eye-${layer.label}`}
+                            aria-label={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
+                            tooltip={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
+                            onClick={() => void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})}>
+                            <DockIcon icon={layer.visible ? 'eye' : 'eyeOff'} />
+                        </TldrawUiButton>
+                    </div>
+                ))}
             </div>
-        </div>
-            )}
-        </>
+            <div className="tlui-menu__group">
+                <TldrawUiButton type="menu" data-testid="layer-add" disabled={layers.length === 0}
+                    onClick={() => void controller.createLayer(`Layer ${layers.length + 1}`).catch(() => {})}>
+                    <TldrawUiButtonLabel>New layer</TldrawUiButtonLabel>
+                    <TldrawUiButtonIcon icon="plus" small />
+                </TldrawUiButton>
+            </div>
+        </NotebookPanel>
     )
 }
 
@@ -1243,6 +1245,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         () => ({
             InFrontOfTheCanvas: () => <DetachedActions controller={controller} />,
             OnTheCanvas: CanvasPageChrome,
+            SharePanel: EditorDockSlot,
             // weft edits ONE reMarkable page per editor instance (RM pages are
             // the page model; layers are the in-page structure) — tldraw's own
             // multi-page UI would create pages that exist nowhere on the
@@ -1253,6 +1256,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
             // the default toolbar + the device-text button (typed-text
             // column entry point, discoverable like any other tool)
             Toolbar: WeftToolbar,
+            KeyboardShortcutsDialog: WeftKeyboardShortcutsDialog,
             // main menu + a native .rm download (weft's own format).
             // Stable identity (see WeftMainMenu memo) so this doesn't remount
             // when geo/meta change.
@@ -1273,6 +1277,218 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         ? { geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview, pdfPreview, loadTemplate }
         : null, [canvasPage, controller, docId, onPdfSize, pdfPreview, loadTemplate])
 
+    const dock = (
+        <div className="wf-dock" inert={pageBlocked}>
+        {conflictDraft && (
+            <div data-testid="device-text-conflict" className="wf-panel">
+                <div role="alert" className="wf-panel-head">Device text changed</div>
+                <div className="wf-panel-body" style={panelProse}>
+                    <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
+                    {!conflictDraft.saved && <p>This draft isn't saved on this device. Copy it before closing this tab.</p>}
+                    <textarea
+                        aria-label="Your unsaved device text"
+                        readOnly
+                        value={conflictDraft.text}
+                        onFocus={(event) => event.currentTarget.select()}
+                    />
+                    <div>
+                        <button type="button" onClick={() => void copyConflictDraft()}>
+                            {draftCopied ? 'Copied' : 'Copy draft'}
+                        </button>{' '}
+                        <button type="button" onClick={() => void controller.useCurrentDeviceText().catch(() => {})}>
+                            Discard my draft
+                        </button>
+                    </div>
+                </div>
+            </div>
+        )}
+        <LayersPanel controller={controller} />
+        <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
+        {underlay && (
+            <TemplatePanel
+                key={`template:${docId}/${pageId}`}
+                docId={docId}
+                pageId={pageId}
+                current={underlay.meta.template ?? null}
+                loadTemplate={loadTemplate}
+                onPicked={(name) =>
+                    // optimistic: swap the underlay immediately; the cloud
+                    // list is already updated and the daemon applies it
+                    // on-device from its next doc-list pull.
+                    setCanvasPage(prev => prev?.controller === controller
+                        ? { ...prev, meta: { ...prev.meta, template: name === 'Blank' ? null : name } }
+                        : prev)
+                }
+            />
+        )}
+        <button
+            data-testid="sync-toggle"
+            className="wf-dock-item wf-editor-icon wf-sync-button"
+            data-active={syncOpen || !!conflictDraft}
+            data-sync={conflictDraft || labelDrafts !== 'none' ? 'attention' : status === 'synced' ? 'synced' : 'pending'}
+            disabled={!!conflictDraft}
+            aria-expanded={syncOpen}
+            aria-label={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'Cloud synced' : undefined}
+            data-tooltip="Sync status"
+            onClick={() => { if (syncOpen) setSyncOpen(false); else announceDockOpen('sync') }}
+        >
+            <DockIcon icon="sync" />
+            <span data-testid="sync-status" className={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'wf-sync-quiet' : undefined}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
+            {!conflictDraft && localSnapshots.length > 0 && <>
+                <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
+            </>}
+        </button>
+        {tabletStale !== '' && (
+            <span
+                data-testid="tablet-status"
+                className="wf-dock-item"
+                title="A tablet has not checked in for over a minute. Cloud sync does not confirm what is saved on a tablet."
+                style={{ color: 'var(--yellow)', cursor: 'default' }}
+            >
+                {tabletStale}
+            </span>
+        )}
+        {syncOpen && !conflictDraft && (
+            <div data-testid="sync-panel" className="wf-panel">
+                <div className="wf-panel-head">Cloud sync</div>
+                <div className="wf-panel-body" style={panelProse}>
+                    {syncDetail.state === 'synced' && labelDrafts === 'none' && (
+                        <>
+                            This browser has no edits waiting to upload. This does
+                            not confirm which edits are saved on a tablet.
+                        </>
+                    )}
+                    {syncDetail.state === 'saving-locally' && (
+                        <>Saving this stroke to this browser. Do not reload yet.</>
+                    )}
+                    {syncDetail.state === 'local-save-failed' && (
+                        <>
+                            Could not save this stroke in this browser. Keep this tab open.{' '}
+                            <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
+                                Retry local save
+                            </button>
+                        </>
+                    )}
+                    {syncDetail.state === 'text-save-failed' && (
+                        <>
+                            Could not save your device text in this browser. Keep this tab open.{' '}
+                            <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
+                                Retry local save
+                            </button>
+                        </>
+                    )}
+                    {syncDetail.state === 'pending' && (
+                        <>
+                            Saving {syncDetail.ops || 'your latest'}{' '}
+                            {syncDetail.ops === 1 ? 'change' : 'changes'} to your
+                            account…
+                        </>
+                    )}
+                    {syncDetail.state === 'held' && (
+                        <p>{syncDetail.detail ?? 'These changes are saved in this browser. The relay cannot confirm them. ' +
+                            'Later edits on this page also stay here until the earlier changes are confirmed.'}</p>
+                    )}
+                    {syncDetail.state === 'offline' && (
+                        <>
+                            You are offline. {syncDetail.ops > 0
+                                ? controller.hasGuardedOutbox
+                                    ? 'Your queued changes are saved in this browser and are waiting for confirmation from the relay.'
+                                    : `${syncDetail.ops} ${syncDetail.ops === 1 ? 'change is' : 'changes are'} stored safely in this browser and will upload the moment you are back.`
+                                : 'Edits keep working and are stored in this browser until you are back.'}
+                        </>
+                    )}
+                    {syncDetail.state !== 'synced' &&
+                        syncDetail.state !== 'pending' &&
+                        syncDetail.state !== 'offline' &&
+                        syncDetail.state !== 'held' &&
+                        syncDetail.state !== 'saving-locally' &&
+                        syncDetail.state !== 'local-save-failed' &&
+                        syncDetail.state !== 'text-save-failed' && (
+                            <>
+                                Syncing hit a problem: {syncDetail.detail ?? 'unknown'}.
+                            </>
+                        )}
+                    {labelDrafts !== 'none' && (
+                        <p>
+                            {labelDrafts === 'failed' ? 'Some labels could not be saved or read. Download a copy before closing this tab.'
+                                : labelDrafts === 'saving' ? 'Saving the label in this browser. Keep this tab open.'
+                                : 'This browser has a copy of a label that was waiting for its font or layout.'}{' '}
+                            <button type="button" onClick={() => {
+                                setDraftDownloadFailed(false)
+                                void controller.exportLabelDrafts().then(bytes => {
+                                    if (!controller.canDownloadLabelDrafts) return
+                                    if (bytes) downloadBytes(bytes, `${pageId}-label-drafts.json`, 'application/json')
+                                    else setDraftDownloadFailed(true)
+                                }, () => { if (controller.canDownloadLabelDrafts) setDraftDownloadFailed(true) })
+                            }}>Download label drafts</button>
+                            {draftDownloadFailed && <span role="alert"> The saved label could not be read.</span>}
+                        </p>
+                    )}
+                    {controller.hasGuardedOutbox && (
+                        <p>
+                            <button type="button" onClick={() => {
+                                setDraftDownloadFailed(false)
+                                void controller.exportGuardedOutbox().then(bytes => {
+                                    if (bytes && controller.hasGuardedOutbox) {
+                                        downloadBytes(bytes, `${pageId}-queued-changes.json`, 'application/json')
+                                    } else if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
+                                }, () => {
+                                    if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
+                                })
+                            }}>Download queued changes</button>
+                            {draftDownloadFailed && <span role="alert"> The saved changes could not be read.</span>}
+                        </p>
+                    )}
+                    {localSnapshots.length > 0 && (
+                        <div>
+                            <p>Local snapshot drafts are available to download. The relay may already have received these edits.</p>
+                            {localSnapshots.map(({ id, queued }) => (
+                                <p key={id}><button type="button" onClick={() => {
+                                    setDraftDownloadFailed(false)
+                                    void controller.exportLocalSnapshotDraft(id).then(bytes => {
+                                        if (!controller.canRecoverLocalSnapshots) return
+                                        if (bytes) downloadBytes(bytes, `${pageId}-${id}.weft-snapshot`, 'application/octet-stream')
+                                        else setDraftDownloadFailed(true)
+                                    }, () => {
+                                        if (controller.canRecoverLocalSnapshots) setDraftDownloadFailed(true)
+                                    })
+                                }}>Download snapshot draft</button>
+                                {queued && <button type="button" onClick={() => {
+                                    setDraftDownloadFailed(false)
+                                    void controller.exportLocalSnapshotDraftQueue(id).then(bytes => {
+                                        if (!controller.canRecoverLocalSnapshots) return
+                                        if (bytes) downloadBytes(bytes, `${pageId}-${id}-queued-changes.json`, 'application/json')
+                                        else setDraftDownloadFailed(true)
+                                    }, () => {
+                                        if (controller.canRecoverLocalSnapshots) setDraftDownloadFailed(true)
+                                    })
+                                }}>Download queued changes</button>}</p>
+                            ))}
+                            {draftDownloadFailed && <span role="alert"> The saved draft could not be read.</span>}
+                        </div>
+                    )}
+                    {readyController === controller && recoveryScope && (
+                        <RelaySnapshotRecovery scope={recoveryScope} docId={docId} pageId={pageId}
+                            notebookSignal={replica?.signal} downloadBytes={downloadBytes} />
+                    )}
+                    {controller.hasUnreadableShapes && (
+                        <p>
+                            This version of Weft can’t display some browser shapes.
+                            Their saved records are still available.{' '}
+                            <button onClick={() => {
+                                const bytes = controller.exportUnreadableShapes()
+                                if (bytes) downloadBytes(bytes, `${pageId}-unreadable-shapes.json`, 'application/json')
+                            }}>
+                                Download shape records
+                            </button>
+                        </p>
+                    )}
+                </div>
+            </div>
+        )}
+        </div>
+    )
+
     return (
         <div
             className={`wf-editor-surface fixed inset-0${switchingPage ? ' wf-editor-switching' : ''}`}
@@ -1288,6 +1504,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 picker/paste/drop to the only image types RM + our asset path
                 support. */}
             <CanvasPageContext.Provider value={underlay}>
+                <EditorDockContext.Provider value={dock}>
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
                     {...weftRendererOptions}
@@ -1299,6 +1516,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
                     acceptedVideoMimeTypes={NO_VIDEO}
                 />
+                </EditorDockContext.Provider>
             </CanvasPageContext.Provider>
             </div>
             {pageBlocked && (openProblem === null ? (
@@ -1385,217 +1603,6 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     </div>
                 </div>
             ))}
-            {/* the weft dock: every editor overlay control in ONE cluster
-                (desktop bottom-right, phones top-right — see .wf-dock) */}
-            <div className="wf-dock" inert={pageBlocked}>
-            {conflictDraft && (
-                <div data-testid="device-text-conflict" className="wf-panel">
-                    <div role="alert" className="wf-panel-head">Device text changed</div>
-                    <div className="wf-panel-body" style={panelProse}>
-                        <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
-                        {!conflictDraft.saved && <p>This draft isn't saved on this device. Copy it before closing this tab.</p>}
-                        <textarea
-                            aria-label="Your unsaved device text"
-                            readOnly
-                            value={conflictDraft.text}
-                            onFocus={(event) => event.currentTarget.select()}
-                        />
-                        <div>
-                            <button type="button" onClick={() => void copyConflictDraft()}>
-                                {draftCopied ? 'Copied' : 'Copy draft'}
-                            </button>{' '}
-                            <button type="button" onClick={() => void controller.useCurrentDeviceText().catch(() => {})}>
-                                Discard my draft
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            )}
-            <LayersPanel controller={controller} />
-            <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
-            {underlay && (
-                <TemplatePanel
-                    key={`template:${docId}/${pageId}`}
-                    docId={docId}
-                    pageId={pageId}
-                    current={underlay.meta.template ?? null}
-                    loadTemplate={loadTemplate}
-                    onPicked={(name) =>
-                        // optimistic: swap the underlay immediately; the cloud
-                        // list is already updated and the daemon applies it
-                        // on-device from its next doc-list pull.
-                        setCanvasPage(prev => prev?.controller === controller
-                            ? { ...prev, meta: { ...prev.meta, template: name === 'Blank' ? null : name } }
-                            : prev)
-                    }
-                />
-            )}
-            <button
-                data-testid="sync-toggle"
-                className="wf-dock-item wf-editor-icon wf-sync-button"
-                data-active={syncOpen || !!conflictDraft}
-                data-sync={conflictDraft || labelDrafts !== 'none' ? 'attention' : status === 'synced' ? 'synced' : 'pending'}
-                disabled={!!conflictDraft}
-                aria-expanded={syncOpen}
-                aria-label={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'Cloud synced' : undefined}
-                data-tooltip="Sync status"
-                onClick={() => { if (syncOpen) setSyncOpen(false); else announceDockOpen('sync') }}
-            >
-                <DockIcon icon="sync" />
-                <span data-testid="sync-status" className={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'wf-sync-quiet' : undefined}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
-                {!conflictDraft && localSnapshots.length > 0 && <>
-                    <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
-                </>}
-            </button>
-            {tabletStale !== '' && (
-                <span
-                    data-testid="tablet-status"
-                    className="wf-dock-item"
-                    title="A tablet has not checked in for over a minute. Cloud sync does not confirm what is saved on a tablet."
-                    style={{ color: 'var(--yellow)', cursor: 'default' }}
-                >
-                    {tabletStale}
-                </span>
-            )}
-            {syncOpen && !conflictDraft && (
-                <div data-testid="sync-panel" className="wf-panel">
-                    <div className="wf-panel-head">Cloud sync</div>
-                    <div className="wf-panel-body" style={panelProse}>
-                        {syncDetail.state === 'synced' && labelDrafts === 'none' && (
-                            <>
-                                This browser has no edits waiting to upload. This does
-                                not confirm which edits are saved on a tablet.
-                            </>
-                        )}
-                        {syncDetail.state === 'saving-locally' && (
-                            <>Saving this stroke to this browser. Do not reload yet.</>
-                        )}
-                        {syncDetail.state === 'local-save-failed' && (
-                            <>
-                                Could not save this stroke in this browser. Keep this tab open.{' '}
-                                <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
-                                    Retry local save
-                                </button>
-                            </>
-                        )}
-                        {syncDetail.state === 'text-save-failed' && (
-                            <>
-                                Could not save your device text in this browser. Keep this tab open.{' '}
-                                <button type="button" onClick={() => void controller.saveBeforeNavigation().catch(() => {})}>
-                                    Retry local save
-                                </button>
-                            </>
-                        )}
-                        {syncDetail.state === 'pending' && (
-                            <>
-                                Saving {syncDetail.ops || 'your latest'}{' '}
-                                {syncDetail.ops === 1 ? 'change' : 'changes'} to your
-                                account…
-                            </>
-                        )}
-                        {syncDetail.state === 'held' && (
-                            <p>{syncDetail.detail ?? 'These changes are saved in this browser. The relay cannot confirm them. ' +
-                                'Later edits on this page also stay here until the earlier changes are confirmed.'}</p>
-                        )}
-                        {syncDetail.state === 'offline' && (
-                            <>
-                                You are offline. {syncDetail.ops > 0
-                                    ? controller.hasGuardedOutbox
-                                        ? 'Your queued changes are saved in this browser and are waiting for confirmation from the relay.'
-                                        : `${syncDetail.ops} ${syncDetail.ops === 1 ? 'change is' : 'changes are'} stored safely in this browser and will upload the moment you are back.`
-                                    : 'Edits keep working and are stored in this browser until you are back.'}
-                            </>
-                        )}
-                        {syncDetail.state !== 'synced' &&
-                            syncDetail.state !== 'pending' &&
-                            syncDetail.state !== 'offline' &&
-                            syncDetail.state !== 'held' &&
-                            syncDetail.state !== 'saving-locally' &&
-                            syncDetail.state !== 'local-save-failed' &&
-                            syncDetail.state !== 'text-save-failed' && (
-                                <>
-                                    Syncing hit a problem: {syncDetail.detail ?? 'unknown'}.
-                                </>
-                            )}
-                        {labelDrafts !== 'none' && (
-                            <p>
-                                {labelDrafts === 'failed' ? 'Some labels could not be saved or read. Download a copy before closing this tab.'
-                                    : labelDrafts === 'saving' ? 'Saving the label in this browser. Keep this tab open.'
-                                    : 'This browser has a copy of a label that was waiting for its font or layout.'}{' '}
-                                <button type="button" onClick={() => {
-                                    setDraftDownloadFailed(false)
-                                    void controller.exportLabelDrafts().then(bytes => {
-                                        if (!controller.canDownloadLabelDrafts) return
-                                        if (bytes) downloadBytes(bytes, `${pageId}-label-drafts.json`, 'application/json')
-                                        else setDraftDownloadFailed(true)
-                                    }, () => { if (controller.canDownloadLabelDrafts) setDraftDownloadFailed(true) })
-                                }}>Download label drafts</button>
-                                {draftDownloadFailed && <span role="alert"> The saved label could not be read.</span>}
-                            </p>
-                        )}
-                        {controller.hasGuardedOutbox && (
-                            <p>
-                                <button type="button" onClick={() => {
-                                    setDraftDownloadFailed(false)
-                                    void controller.exportGuardedOutbox().then(bytes => {
-                                        if (bytes && controller.hasGuardedOutbox) {
-                                            downloadBytes(bytes, `${pageId}-queued-changes.json`, 'application/json')
-                                        } else if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
-                                    }, () => {
-                                        if (controller.hasGuardedOutbox) setDraftDownloadFailed(true)
-                                    })
-                                }}>Download queued changes</button>
-                                {draftDownloadFailed && <span role="alert"> The saved changes could not be read.</span>}
-                            </p>
-                        )}
-                        {localSnapshots.length > 0 && (
-                            <div>
-                                <p>Local snapshot drafts are available to download. The relay may already have received these edits.</p>
-                                {localSnapshots.map(({ id, queued }) => (
-                                    <p key={id}><button type="button" onClick={() => {
-                                        setDraftDownloadFailed(false)
-                                        void controller.exportLocalSnapshotDraft(id).then(bytes => {
-                                            if (!controller.canRecoverLocalSnapshots) return
-                                            if (bytes) downloadBytes(bytes, `${pageId}-${id}.weft-snapshot`, 'application/octet-stream')
-                                            else setDraftDownloadFailed(true)
-                                        }, () => {
-                                            if (controller.canRecoverLocalSnapshots) setDraftDownloadFailed(true)
-                                        })
-                                    }}>Download snapshot draft</button>
-                                    {queued && <button type="button" onClick={() => {
-                                        setDraftDownloadFailed(false)
-                                        void controller.exportLocalSnapshotDraftQueue(id).then(bytes => {
-                                            if (!controller.canRecoverLocalSnapshots) return
-                                            if (bytes) downloadBytes(bytes, `${pageId}-${id}-queued-changes.json`, 'application/json')
-                                            else setDraftDownloadFailed(true)
-                                        }, () => {
-                                            if (controller.canRecoverLocalSnapshots) setDraftDownloadFailed(true)
-                                        })
-                                    }}>Download queued changes</button>}</p>
-                                ))}
-                                {draftDownloadFailed && <span role="alert"> The saved draft could not be read.</span>}
-                            </div>
-                        )}
-                        {readyController === controller && recoveryScope && (
-                            <RelaySnapshotRecovery scope={recoveryScope} docId={docId} pageId={pageId}
-                                notebookSignal={replica?.signal} downloadBytes={downloadBytes} />
-                        )}
-                        {controller.hasUnreadableShapes && (
-                            <p>
-                                This version of Weft can’t display some browser shapes.
-                                Their saved records are still available.{' '}
-                                <button onClick={() => {
-                                    const bytes = controller.exportUnreadableShapes()
-                                    if (bytes) downloadBytes(bytes, `${pageId}-unreadable-shapes.json`, 'application/json')
-                                }}>
-                                    Download shape records
-                                </button>
-                            </p>
-                        )}
-                    </div>
-                </div>
-            )}
-            </div>
         </div>
     )
 }
