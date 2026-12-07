@@ -76,12 +76,83 @@
                 </p>
 
                 <p class="my-4">
-                    The hosted beta is free and doesn&rsquo;t require reMarkable Connect.
+                    The hosted beta doesn&rsquo;t require reMarkable Connect.
                     The code is open source if you&rsquo;d rather run it yourself.
                 </p>
+
+                <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
+                    <h2 id="pricing-heading" class="mb-2 text-xl text-[var(--gray-f)]">Pricing</h2>
+                    <p class="mb-5">The hosted beta is free today. Paid plans are planned.</p>
+                    <div class="pricing-stack">
+                        <article class="plan free">
+                            <h3>Weft</h3>
+                            <p class="price">Free</p>
+                            <p>Sync your reMarkable notebooks and PDFs with the browser.</p>
+                            <a class="wf-cta" href="/install">Try the free beta</a>
+                        </article>
+                        <article class="plan plus">
+                            <h3>Weft+</h3>
+                            <p class="price">$3.99 <span>/ month</span></p>
+                            <p class="plan-note">or $39.99 per year</p>
+                            <p>Keep your tablet library available to edit in the browser, with up to 50 GB of storage.</p>
+                        </article>
+                        <article class="plan enterprise">
+                            <h3>Enterprise</h3>
+                            <p class="price">Custom</p>
+                            <p>Get in touch about using Weft in your organization.</p>
+                            <a class="wf-cta" href="mailto:musaab.khan@protonmail.com?subject=Weft%20Enterprise">Contact us</a>
+                        </article>
+                    </div>
+                </section>
             </div>
         </main>
 
         <SiteFooter />
     </div>
 </div>
+
+
+<style>
+    .pricing-stack {
+        --overlap: 0.75rem;
+        display: flex;
+        isolation: isolate;
+    }
+    .plan {
+        display: flex;
+        flex: 0 0 calc((100% + 2 * var(--overlap)) / 3);
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.75rem;
+        min-width: 0;
+        padding: clamp(1.125rem, 2.5vw, 1.75rem);
+        border: 1px solid var(--gray-3);
+        border-radius: 12px;
+        background: var(--gray-1);
+        box-shadow: 2px 0 5px #141d2c0b;
+    }
+    .plan + .plan {
+        margin-inline-start: calc(-1 * var(--overlap));
+        padding-inline-start: calc(clamp(1.125rem, 2.5vw, 1.75rem) + var(--overlap));
+    }
+    .free { z-index: 2; }
+    .plus {
+        z-index: 1;
+        background: color-mix(in srgb, var(--gray-1), var(--blue) 7%);
+    }
+    .enterprise { background: color-mix(in srgb, var(--gray-1), var(--blue) 3%); }
+    .plan h3 { color: var(--gray-f); font-weight: 600; }
+    .price { font-size: clamp(1.5rem, 2.6vw, 2rem); line-height: 1.15; color: var(--gray-f); }
+    .price span, .plan-note { font-size: 0.875rem; }
+    .plan a { margin-top: auto; }
+    @media (max-width: 790px) {
+        .pricing-stack { flex-direction: column; }
+        .plan { flex: auto; }
+        .plan + .plan {
+            margin-inline-start: 0;
+            margin-block-start: calc(-1 * var(--overlap));
+            padding-block-start: calc(1.125rem + var(--overlap));
+            padding-inline-start: 1.125rem;
+        }
+    }
+</style>
