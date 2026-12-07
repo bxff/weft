@@ -34,6 +34,16 @@ for (const width of [1440, 1280, 720, 390]) {
         await expect(synced).toBeVisible()
         await page.evaluate(() => document.fonts.ready.then(() => {}))
 
+        for (const name of ['layers', 'history', 'template', 'sync']) {
+            const toggle = page.getByTestId(`${name}-toggle`)
+            const bounds = (await toggle.boundingBox())!
+            expect(bounds.width).toBeGreaterThanOrEqual(40)
+            expect(bounds.height).toBe(40)
+            const icon = (await toggle.locator('svg').boundingBox())!
+            expect(icon.width).toBe(20)
+            expect(icon.height).toBe(20)
+        }
+
         for (const name of ['layers', 'history', 'template']) {
             const toggle = page.getByTestId(`${name}-toggle`)
             await toggle.click()

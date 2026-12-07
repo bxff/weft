@@ -25,8 +25,10 @@ export function NotebookPanel({ id, title, children }: { id: Panel; title: strin
     const viewport = useValue('editor panel viewport', () => editor.getViewportScreenBounds(), [editor])
     const container = trigger.current?.closest('.tl-container')?.getBoundingClientRect() ?? viewport
     const wide = container.width > 640
-    const triggerLeft = trigger.current?.getBoundingClientRect().left ?? container.right - 156
+    const triggerBounds = trigger.current?.getBoundingClientRect()
+    const triggerLeft = triggerBounds?.left ?? container.right - 156
     const offset = wide ? Math.max(8, triggerLeft - (container.right - 164)) : 8
+    const alignOffset = wide ? (triggerBounds?.height ?? 40) + 6 : 0
     return (
         <TldrawUiPopover id={`weft-${id}`} onOpenChange={open => { if (open) announceDockOpen(id) }}>
             <TldrawUiPopoverTrigger>
@@ -36,7 +38,7 @@ export function NotebookPanel({ id, title, children }: { id: Panel; title: strin
                 </TldrawUiButton>
             </TldrawUiPopoverTrigger>
             {open && <TldrawUiPopoverContent side={wide ? 'left' : 'bottom'} align={wide ? 'start' : 'end'}
-                alignOffset={wide ? 40 : 0} sideOffset={offset}
+                alignOffset={alignOffset} sideOffset={offset}
                 collisionPadding={8} autoFocusFirstButton={false}>
                 <div className="wf-dock-popover" data-panel={id} data-testid={`${id}-panel`} role="region" aria-label={title}>
                     {children}
