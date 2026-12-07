@@ -149,14 +149,14 @@
         {#if !ready}
             <p class="my-2 text-[13px] text-gray-7">Checking whether you're signed in…</p>
         {:else if !token && !userLabel && clerkEnabled()}
-            <div class="my-3 flex items-center gap-3">
+            <div class="my-3 flex flex-wrap items-center gap-3">
                 <button type="button" class="wf-cta" onclick={() => void signIn('/install')}>Sign in or sign up</button>
                 <span class="text-[13px]" style="color: var(--gray-7)">
                     to prepare your setup command.
                 </span>
             </div>
         {:else if !token && !userLabel}
-            <div class="my-3 flex items-center gap-3">
+            <div class="my-3 flex flex-wrap items-center gap-3">
                 <a href="/login?next=/install" class="wf-cta">Log in</a>
                 <span class="text-[13px]" style="color: var(--gray-7)">
                     to your self-hosted server to prepare your setup command.
@@ -172,7 +172,7 @@
                     <a href="/privacy" class="wf-link">Privacy Notice</a>
                 </div>
             {/if}
-            <div class="my-3 flex items-center gap-3">
+            <div class="my-3 flex flex-wrap items-center gap-3">
                 <button type="button" class="wf-cta disabled:opacity-50" onclick={generate} disabled={minting || (hostedPairing && !acceptTerms)} data-testid="generate-setup">
                     {minting ? 'Generating…' : 'Generate my token'}
                 </button>
@@ -230,11 +230,11 @@
             <span style="color: var(--gray-f)">Options.</span>
         </p>
         <div class="my-4 flex flex-col gap-3 text-[14px]">
-            <label class="flex items-center gap-2.5">
+            <label class="flex flex-wrap items-center gap-2.5">
                 <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
                 <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
             </label>
-            <label class="flex items-center gap-2.5">
+            <label class="flex flex-wrap items-center gap-2.5">
                 <span style="color: var(--gray-b)">Tablet → web delay</span>
                 <input
                     type="number"

@@ -1,5 +1,6 @@
 <script lang="ts">
     import { page } from '$app/stores'
+    import { ChevronDown } from '@lucide/svelte'
     import { docNav } from '$lib/docs/nav'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
@@ -7,39 +8,47 @@
     type TocItem = { title: string; url: string; depth: number }
     const toc = $derived(($page.data.toc ?? []) as TocItem[])
 
-    // Mobile drawer: the sidebar collapses below the desktop breakpoint and is
-    // revealed by the toggle.
-    let navOpen = $state(false)
-    const current = $derived(docNav.find((d) => d.url === $page.url.pathname)?.title ?? 'Docs')
+    let contents: HTMLDetailsElement
+    let contentsToggle: HTMLElement
+    function dismissContents(event: KeyboardEvent) {
+        if (event.key === 'Escape' && contents.open) {
+            contents.open = false
+            contentsToggle.focus()
+        }
+    }
 </script>
+
+{#snippet docLinks()}
+    {#each docNav as item (item.url)}
+        <a
+            href={item.url}
+            class="wf-docs-navlink"
+            class:is-active={$page.url.pathname === item.url}
+            aria-current={$page.url.pathname === item.url ? 'page' : undefined}
+            onclick={() => (contents.open = false)}
+            onkeydown={dismissContents}
+        >
+            {item.title}
+        </a>
+    {/each}
+{/snippet}
 
 <div class="wf-docs-shell">
     <SiteHeader />
 
-    <!-- mobile-only: current page + toggle for the page list -->
-    <button
-        type="button"
-        class="wf-docs-mobnav"
-        aria-expanded={navOpen}
-        onclick={() => (navOpen = !navOpen)}
-    >
-        <span>{current}</span>
-        <span class="wf-docs-mobnav-caret" class:open={navOpen}>▾</span>
-    </button>
+    <details class="wf-docs-compact-nav" bind:this={contents}>
+        <summary class="wf-docs-nav-trigger" bind:this={contentsToggle} onkeydown={dismissContents}>
+            Contents
+            <ChevronDown size={15} strokeWidth={1.7} aria-hidden="true" />
+        </summary>
+        <nav class="wf-docs-compact-links" aria-label="Documentation">
+            {@render docLinks()}
+        </nav>
+    </details>
 
     <div class="wf-docs-grid">
-        <nav class="wf-docs-sidebar" class:is-open={navOpen}>
-            {#each docNav as item (item.url)}
-                <a
-                    href={item.url}
-                    class="wf-docs-navlink"
-                    class:is-active={$page.url.pathname === item.url}
-                    aria-current={$page.url.pathname === item.url ? 'page' : undefined}
-                    onclick={() => (navOpen = false)}
-                >
-                    {item.title}
-                </a>
-            {/each}
+        <nav class="wf-docs-sidebar" aria-label="Documentation">
+            {@render docLinks()}
         </nav>
 
         <article class="wf-docs-article wf-reading-column">

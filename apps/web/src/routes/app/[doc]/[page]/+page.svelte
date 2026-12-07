@@ -3,6 +3,7 @@
     import { afterNavigate, beforeNavigate } from '$app/navigation'
     import { page } from '$app/state'
     import Editor from '$lib/Editor.svelte'
+    import NotebookHeader from '$lib/components/NotebookHeader.svelte'
     import { cachedDocuments, resetTransport, transport } from '$lib/transport'
     import { readCachedDocumentList } from '$lib/library-cache'
     import { getAuthToken, guardedPageScope, isKnownSignedOut, localPreferenceOwner, watchGuardedPageScope, type GuardedPageScope } from '$lib/auth'
@@ -124,6 +125,7 @@
         }
     })
 
+    let menuTarget = $state<HTMLElement>()
     let docs = $state<DocumentInfo[]>([])
     const doc = $derived(docs.find((d) => d.id === docId) ?? null)
     $effect(() => {
@@ -155,50 +157,25 @@
     )
 </script>
 
+<div class="wf-notebook">
 <div aria-hidden="true" class="wf-editor-surface pointer-events-none fixed inset-0"></div>
 
-<!-- top-center: tldraw owns top-left (toolbar) and top-right (style panel) -->
-<div
-    inert={scopeChanged || notebookReloadRequired || !notebookReady}
-    class:invisible={!notebookReady || notebookReloadRequired}
-    class="fixed top-2 left-1/2 z-[250] flex max-w-[calc(100vw-16px)] -translate-x-1/2 flex-nowrap items-center gap-2 overflow-hidden border px-3 py-1.5 whitespace-nowrap sm:gap-3"
-    style="border-color: var(--gray-3); border-radius: var(--radius); background: color-mix(in srgb, var(--gray-1) 96%, transparent)"
->
-    <a
-        href={backHref}
-        class="wf-nav"
-    >
-        ← Files
-    </a>
-    {#if doc}
-        <span class="h-3.5 w-px" style="background: var(--gray-3)"></span>
-        <span class="max-w-24 truncate text-[13px] sm:max-w-48" style="color: var(--gray-f)">{doc.name}</span>
-        {#if doc.pages.length > 1}
-            <nav class="flex items-center gap-2" data-testid="page-strip">
-                {#if pageIndex > 0}
-                    <a
-                        class="wf-nav px-1 text-[15px] leading-none"
-                        href={`/app/${docId}/${doc.pages[pageIndex - 1].id}`}>‹</a
-                    >
-                {/if}
-                <span class="text-[11px]" style="color: var(--gray-7)">{pageIndex + 1} / {doc.pages.length}</span>
-                {#if pageIndex >= 0 && pageIndex < doc.pages.length - 1}
-                    <a
-                        class="wf-nav px-1 text-[15px] leading-none"
-                        href={`/app/${docId}/${doc.pages[pageIndex + 1].id}`}>›</a
-                    >
-                {/if}
-            </nav>
-        {/if}
-    {/if}
-</div>
+{#key docId}
+    <NotebookHeader {doc} {pageId} {backHref} bind:menuTarget
+        blocked={scopeChanged || notebookReloadRequired || !notebookReady}
+        refresh={async () => {
+            const next = await cachedDocuments(transport(), true).catch(() => null)
+            if (next && !checkNotebookScope()) docs = next
+        }}
+    />
+{/key}
 
 <!-- No {#key} here: a page/doc switch must not tear down and rebuild the tldraw
      editor (its mount is the dominant open cost). Editor persists across
      navigations and swaps only the page content on docId/pageId change. -->
 <div inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
     {#if notebookReady}
-        <Editor {docId} {pageId} {replica}
+        <Editor {docId} {pageId} {replica} {menuTarget}
             templateName={scopeChanged || reconnectRequired || notebookReloadRequired ? undefined : doc?.pages[pageIndex]?.template}
         />
     {/if}
@@ -224,7 +201,8 @@
                 Checking notebook account…
             {/if}
         {:else}
-            Original connection selected. Switch pages or return to Files to reopen this notebook.
+            Original connection selected. Switch pages or return to the Library to reopen this notebook.
         {/if}
     </p>
 {/if}
+</div>

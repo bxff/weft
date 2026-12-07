@@ -672,7 +672,7 @@ test("HISTORY UI: a tablet-only page (zero ops, N snapshots) can restore an olde
   await expect(historyPanel.getByTestId("history-row")).toHaveCount(0);
   expect(reverts).toBe(0);
   await page.unroute(revertPath);
-  await page.getByTestId("history-toggle").click();
+  await historyPanel.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByTestId("history-toggle").click();
 
   // A fresh timeline can still restore the oldest push (one stroke).
@@ -855,7 +855,7 @@ test("DEVICE TEXT: retry a rejected local draft without syncing a partial edit",
     const b = await independent.newPage();
     await b.goto(url);
     await expect(b.locator(column)).toHaveText("Original");
-    await page.getByTestId("sync-status").click();
+    await page.getByTestId("sync-toggle").click();
     await page.getByRole("button", { name: "Retry local save" }).click();
     await waitForSynced(page);
     await expect(page.getByTestId("device-text-conflict")).toHaveCount(0);
@@ -902,7 +902,7 @@ for (const change of ["account", "relay"] as const) {
     // Reselecting the original connection does not turn the failed click
     // into permission to clear. Reopen and give a fresh two-click confirmation.
     await page.unroute("**/clear-history");
-    await page.getByTestId("history-toggle").click();
+    await panel.getByRole("button", { name: "Close", exact: true }).click();
     await page.getByTestId("history-toggle").click();
     await button.click();
     await expect(button).toHaveText("remove older history? this cannot be undone");
@@ -1362,7 +1362,7 @@ test("a rejected local pen save cannot publish before a successful retry", async
 
   // Retry the exact queue through the normal editor UI without drawing
   // anything else or relying on a second navigation to commit it.
-  await page.getByTestId("sync-status").click();
+  await page.getByTestId("sync-toggle").click();
   await page.getByRole("button", { name: "Retry local save" }).click();
   await waitForSynced(page);
   await expect.poll(() => opsCount(page, id)).toBe(2);

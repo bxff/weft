@@ -114,17 +114,18 @@ test('library navigation keeps the workspace light while the notebook opens', as
 
     const opening = page.getByRole('status').filter({ hasText: 'Opening this page' })
     const inactive = page.locator('[inert]').filter({ has: page.locator('.tl-canvas') })
+    await page.goto('/library')
+    const libraryBackground = await page.locator('.wf-library').evaluate(element => getComputedStyle(element).backgroundColor)
     try {
-        await page.goto('/library')
         await page.locator(`a[href="${path}"]`).click()
         await page.waitForURL(path)
         await started.promise
         await expect(opening).toBeVisible()
-        await expect(opening).toHaveCSS('background-color', 'rgb(249, 250, 251)')
+        await expect(opening).toHaveCSS('background-color', libraryBackground)
         await expect(opening.getByText('Opening this page', { exact: true })).toBeVisible()
         expect(await opening.evaluate(element => getComputedStyle(element, '::before').content)).toBe('none')
         await expect(inactive).toHaveCount(1)
-        await page.getByRole('link', { name: '← Files', exact: true }).click({ trial: true })
+        await page.getByRole('link', { name: 'Back to Library', exact: true }).click({ trial: true })
     } finally {
         resume.resolve()
     }
@@ -133,4 +134,5 @@ test('library navigation keeps the workspace light while the notebook opens', as
     await expect(opening).toHaveCount(0)
     await expect(inactive).toHaveCount(0)
     await expect(page.locator('.tl-canvas')).toBeVisible()
+    await expect(page.locator('.tl-background')).toHaveCSS('background-color', libraryBackground)
 })

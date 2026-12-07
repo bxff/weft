@@ -27,32 +27,32 @@ export const docNav = docSlugs.map((slug) => {
     }
 })
 
-// TextMate scopes -> ANSI palette, matches the landing's tok-* colors.
+// Terminal syntax colors with contrast against the light documentation surface.
 const weftTerminal = {
     name: 'weft-terminal',
-    type: 'dark' as const,
-    colors: { 'editor.background': '#111111', 'editor.foreground': '#bbbbbb' },
+    type: 'light' as const,
+    colors: { 'editor.background': '#edf0f4', 'editor.foreground': '#344054' },
     settings: [
-        { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: '#777777' } },
+        { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: '#526073' } },
         {
             scope: ['keyword', 'storage', 'storage.type', 'storage.modifier', 'keyword.control', 'keyword.operator.new', 'keyword.operator.expression'],
-            settings: { foreground: '#bf5af2' },
+            settings: { foreground: '#783e9a' },
         },
         {
             scope: ['string', 'string.quoted', 'string.template', 'constant.numeric', 'constant.language', 'constant.language.boolean', 'support.constant'],
-            settings: { foreground: '#ff443a' },
+            settings: { foreground: '#a32822' },
         },
         {
             scope: ['entity.name.type', 'entity.name.class', 'entity.name.namespace', 'support.type', 'support.class', 'entity.other.inherited-class'],
-            settings: { foreground: '#0a84ff' },
+            settings: { foreground: '#234cac' },
         },
         {
             scope: ['variable.other.property', 'meta.object-literal.key', 'support.type.property-name', 'entity.name.tag'],
-            settings: { foreground: '#64d3ff' },
+            settings: { foreground: '#0c6580' },
         },
-        { scope: ['keyword.operator', 'punctuation', 'variable', 'variable.other', 'meta.brace'], settings: { foreground: '#bbbbbb' } },
-        { scope: ['markup.inserted'], settings: { foreground: '#30d158' } },
-        { scope: ['markup.deleted'], settings: { foreground: '#ff443a' } },
+        { scope: ['keyword.operator', 'punctuation', 'variable', 'variable.other', 'meta.brace'], settings: { foreground: '#344054' } },
+        { scope: ['markup.inserted'], settings: { foreground: '#216b45' } },
+        { scope: ['markup.deleted'], settings: { foreground: '#a32822' } },
     ],
 }
 
