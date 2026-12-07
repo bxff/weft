@@ -45,6 +45,7 @@ test('a tablet-only notebook stays listed and waits for the original to come bac
         fetchQueued.resolve()
         await route.fulfill({ status: 202, json: { availability } })
     })
+    await page.route(`**/api/documents/${doc}/fetch`, route => route.abort('connectionreset'), { times: 1 })
     await page.route(`**/api/documents/${doc}/pages/${sheet}/snapshot`, async route => {
         if (holdSnapshot) {
             expect(route.request().headers()['x-if-snapshot-seq-gt']).toBeUndefined()
@@ -64,6 +65,8 @@ test('a tablet-only notebook stays listed and waits for the original to come bac
         const card = page.locator(`a[href="${notebook}"]`)
         await expect(page.getByText('On tablet', { exact: true })).toBeVisible()
         await card.click()
+        await expect(page.locator('.tl-canvas')).toHaveCount(0)
+        await page.getByRole('button', { name: 'Try again' }).click()
         await fetchQueued.promise
         await expect(page.getByText('Fetching this notebook from your tablet…')).toBeVisible()
         await expect(page.locator('.tl-canvas')).toHaveCount(0)
