@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { ArrowDownWideNarrow, ArrowLeft, Check, ChevronRight, Download, FileText, FileUp, Folder, FolderInput, FolderPlus, Layers, List, NotebookPen, Upload } from '@lucide/svelte'
+    import { ArrowDownWideNarrow, ArrowLeft, Check, ChevronDown, ChevronRight, Download, FileText, FileUp, Folder, FolderInput, FolderPlus, Layers, Notebook, NotebookPen } from '@lucide/svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
@@ -640,18 +640,13 @@
     <header>
         <div class="mx-auto flex max-w-[1280px] items-center justify-between px-4 py-4">
             <a href="/" class="wf-wordmark select-none">weft</a>
-            <!-- the account email is long: hide it on phones so the nav stays
-                 one row instead of squishing into a column -->
-            <nav class="flex shrink-0 items-center gap-3 text-[1rem] sm:gap-4">
-                <span class="hidden text-gray-7 sm:inline">
-                    {userLabel ?? ''}
-                </span>
-                {#if userLabel}<span class="hidden text-gray-6 sm:inline">|</span>{/if}
+            <nav class="wf-library-account" aria-label="Library account">
+                {#if userLabel}
+                    <span class="wf-library-account-label hidden truncate sm:inline">{userLabel}</span>
+                {/if}
                 <a href="/settings" class="wf-nav">Settings</a>
                 {#if viewScope && userLabel}
-                    <button class="wf-nav cursor-pointer" onclick={leaveAccount}>
-                        Sign out
-                    </button>
+                    <button type="button" class="wf-nav cursor-pointer" onclick={leaveAccount}>Sign out</button>
                 {:else if checkingAccount}
                     <span class="invisible wf-nav" aria-hidden="true">Sign out</span>
                 {/if}
@@ -663,7 +658,7 @@
 
     {#snippet importPicker(compact: boolean)}
         <label class={compact ? 'wf-library-tool' : 'wf-library-action cursor-pointer'} data-tooltip={compact ? 'Import files' : undefined}>
-            <Upload size={17} aria-hidden="true" />
+            <Download size={20} strokeWidth={1.65} aria-hidden="true" />
             {#if !compact}Import files{/if}
             <input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision} aria-label="Import files"
                 onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
@@ -690,18 +685,20 @@
             </button>
             <button class="wf-library-action cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
         {:else}
-            <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}><NotebookPen size={16} /> New notebook</button>
             {#if compact}
                 <div class="wf-library-tools" role="group" aria-label="Library tools">
+                    <button class="wf-library-tool" aria-label="New notebook" data-tooltip="New notebook" onclick={() => startCreate('notebook')}>
+                        <Notebook size={20} strokeWidth={1.65} aria-hidden="true" />
+                    </button>
                     {@render importPicker(true)}
                     <button class="wf-library-tool" aria-label="New folder" data-tooltip="New folder" onclick={() => startCreate('folder')}>
-                        <FolderPlus size={17} aria-hidden="true" />
+                        <FolderPlus size={20} strokeWidth={1.65} aria-hidden="true" />
                     </button>
                     {#if notebooks.length}
                         <DropdownMenu.Root>
                             <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" data-testid="library-sort"
                                 aria-label="Sort documents" data-tooltip="Sort documents">
-                                <ArrowDownWideNarrow size={17} aria-hidden="true" />
+                                <ArrowDownWideNarrow size={20} strokeWidth={1.65} aria-hidden="true" />
                             </DropdownMenu.Trigger>
                             <DropdownMenu.Portal>
                                 <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
@@ -721,6 +718,9 @@
                     {/if}
                 </div>
             {:else}
+                <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}>
+                    <Notebook size={20} strokeWidth={1.65} aria-hidden="true" /> New notebook
+                </button>
                 {@render importPicker(false)}
             {/if}
         {/if}
@@ -775,13 +775,14 @@
                 </div>
             {/if}
             <div class="flex flex-wrap items-end justify-between gap-4 pt-5 pb-5">
-                <div class="flex min-w-0 flex-wrap items-center gap-2">
+                <div class="wf-library-heading">
                     {#if breadcrumb.length}
-                        <nav aria-label="Folder path" class="flex flex-wrap items-center gap-1.5 text-sm text-gray-7">
+                        <nav aria-label="Folder path" class="wf-library-path">
                             <button
-                                class="wf-library-tool"
+                                type="button"
+                                class={breadcrumb.length === 1 ? 'wf-library-tool' : 'wf-library-ancestor'}
                                 aria-label="Back to Library"
-                                data-tooltip="Back to Library"
+                                data-tooltip={breadcrumb.length === 1 ? 'Back to Library' : undefined}
                                 style={dropTarget === '' && dragId ? 'color: var(--blue)' : ''}
                                 onclick={() => setFolder('')}
                                 ondragover={(e) => {
@@ -796,14 +797,20 @@
                                     dragId = null
                                     dropTarget = null
                                 }}
-                            ><ArrowLeft size={18} aria-hidden="true" /></button>
-                            {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
-                                <button class="wf-nav cursor-pointer" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
-                                <ChevronRight size={13} aria-hidden="true" />
-                            {/each}
+                            >
+                                {#if breadcrumb.length === 1}<ArrowLeft size={18} aria-hidden="true" />
+                                {:else}Library{/if}
+                            </button>
+                            {#if breadcrumb.length > 1}
+                                <ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />
+                                {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
+                                    <button type="button" class="wf-library-ancestor" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
+                                    <ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />
+                                {/each}
+                            {/if}
                         </nav>
                     {/if}
-                    <h1 class="text-2xl font-medium text-gray-f">
+                    <h1 class="wf-library-title">
                         {breadcrumb.at(-1)?.name ?? 'Library'}
                     </h1>
                 </div>
@@ -812,13 +819,12 @@
                 </div>
             </div>
 
-            <!-- folders: compact index tabs, not cards -->
             {#if folders.length}
-                <div class="flex flex-wrap gap-2.5 pb-5">
+                <div class="wf-library-grid wf-library-folders">
                     {#each folders as folder (folder.id)}
                         <button
-                            class="group flex items-center gap-3 border px-4 py-2.5 transition hover:border-[var(--gray-f)]"
-                            style={`border-color: ${dropTarget === folder.id ? 'var(--blue)' : 'var(--gray-3)'}; border-radius: var(--radius); background: var(--gray-1)`}
+                            class="wf-library-folder"
+                            data-drop-target={dropTarget === folder.id}
                             onclick={() => setFolder(folder.id)}
                             ondragover={(e) => {
                                 if (!dragId) return
@@ -833,9 +839,9 @@
                                 dropTarget = null
                             }}
                         >
-                            <Folder size={17} class="text-gray-6 group-hover:text-[var(--gray-f)]" />
-                            <span class="text-[13.5px]" style="color: var(--gray-b)">{folder.name}</span>
-                            <span class="text-[11px]" style="color: var(--gray-7)">{docCount(folder.id)}</span>
+                            <Folder size={20} strokeWidth={1.65} class="shrink-0" aria-hidden="true" />
+                            <span class="min-w-0 truncate">{folder.name}</span>
+                            <span class="ml-auto shrink-0 text-[11px] text-gray-7">{docCount(folder.id)}</span>
                         </button>
                     {/each}
                 </div>
@@ -863,7 +869,7 @@
                         {@const revisionInput = `revise-pdf-${doc.id}`}
                         {@const caption = sortCaption(doc)}
                         <!-- svelte-ignore a11y_no_static_element_interactions -->
-                        <div class="group" class:outline={fileTarget === doc.id}
+                        <div class="wf-library-card" data-drop-target={fileTarget === doc.id}
                             ondragover={e => {
                                 if (!isFileDrag(e)) return
                                 fileTarget = !revision && !importBusy && doc.type === 'pdf' ? doc.id : null
@@ -883,7 +889,7 @@
                                 startRevision(doc, files)
                             }}>
                         <a
-                            class="block"
+                            class="wf-library-card-link block"
                             href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
                             draggable={true}
                             ondragstart={(e) => {
@@ -897,7 +903,7 @@
                             }}
                         >
                             <div
-                                class="wf-library-cover relative aspect-[3/4] overflow-hidden transition"
+                                class="wf-library-cover relative aspect-[3/4] overflow-hidden"
                             >
                                 {#snippet coverFallback()}
                                     <div class="wf-library-cover-placeholder" aria-hidden="true">
@@ -917,14 +923,10 @@
                                         placeholder={coverFallback}
                                     />
                                 {/key}
-                                {#if doc.type !== 'notebook'}
-                                    <span class="absolute top-2 right-2 border px-1.5 py-0.5 text-gray-7" style="background: var(--gray-0); border-color: var(--gray-3); border-radius: 2px; font-size: 9.5px">
-                                        {doc.type}
-                                    </span>
-                                {/if}
                             </div>
-                            <div class="mt-2.5 truncate text-sm font-medium text-gray-f">
+                            <div class="wf-library-card-title truncate">
                                 {doc.name}
+                                {#if doc.type !== 'notebook'}<span class="sr-only">({doc.type.toUpperCase()})</span>{/if}
                             </div>
                         </a>
                         {#if revision?.original.id === doc.id}
@@ -937,7 +939,7 @@
                                     }} />
                             {/key}
                         {:else}
-                        <div class="flex min-w-0 items-center justify-between gap-1">
+                        <div class="wf-library-card-detail">
                             <div class="flex min-w-0 items-baseline gap-x-2.5 text-xs text-gray-7">
                                 <span class="shrink-0">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
                                 {#if caption}<span class="truncate">{caption}</span>{/if}
@@ -950,10 +952,10 @@
                             <DropdownMenu.Root>
                                 <DropdownMenu.Trigger class="wf-library-card-menu-button"
                                     aria-label={`Actions for ${doc.name}`} title={`Actions for ${doc.name}`}>
-                                    <List size={16} aria-hidden="true" />
+                                    <ChevronDown size={16} strokeWidth={1.65} aria-hidden="true" />
                                 </DropdownMenu.Trigger>
                                 <DropdownMenu.Portal>
-                                    <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={4}>
+                                    <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
                                         {#if doc.type === 'pdf'}
                                             <DropdownMenu.Item disabled={pdfDownloads.includes(doc.id)}
                                                 onSelect={() => void downloadOriginalPdf(doc)}>
