@@ -26,7 +26,11 @@ The Weft installer turns off reMarkable Cloud sync on the tablet. New edits sync
 
 Your notebooks stay on your tablet. With hosted Weft, a copy of what you sync goes to Weft’s server in Nürnberg, Germany, including handwriting, typed text, and files. Your browser may also keep copies.
 
-Disconnecting the tablet leaves the hosted copy in place. See the [privacy notice](/privacy) to request deletion or check which providers handle your data.
+Disconnecting the tablet leaves the hosted copy in place.
+
+### Can I download my notebooks or delete my account?
+
+When enabled, [Settings](/settings) has **Download synced notebooks** and **Delete account…**. The download includes your visible synced notebooks, browser edits, and available source files. Tablet-only files and edit history are excluded. If the controls are unavailable, use the contact in the [privacy notice](/privacy) to request a copy or deletion.
 
 ### Can I use my own server?
 
@@ -38,11 +42,9 @@ No. Hosted Weft uses HTTPS, but the server can read your synced notebooks. That�
 
 reMarkable Cloud uses encryption in transit and at rest. Its security guide says Google manages the cloud storage keys. That’s a different model from end-to-end encryption, where only your devices hold the keys to your notebooks. [reMarkable’s security guide](https://business.remarkable.com/security-guide)
 
-### Could a firmware update leave my tablet unusable?
+### Can I still use my tablet if an update breaks Weft sync?
 
-A tablet that won’t start after an update may need USB recovery. Weft’s automatic repair only covers sync. reMarkable installs the firmware. With automatic repair enabled, Weft checks compatibility before starting and tries to start reMarkable’s sync service if the check fails.
-
-Keep a current backup. If the tablet starts but syncing stops, follow the [USB troubleshooting steps](/install#firmware-updates). If a Paper Pro won’t start, see [reMarkable’s software recovery guide](https://support.remarkable.com/articles/Knowledge/Software-recovery).
+Yes. Weft uses reMarkable’s own notebook app (`xochitl`) and installs a separate sync service. If a firmware update changes the sync interface, Weft skips startup and tries to restore reMarkable’s sync service. You can keep writing on the tablet while Weft sync is offline. [Check sync after an update](/install#firmware-updates)
 
 ### What happens if I leave a notebook unopened for 50 days?
 

@@ -274,14 +274,13 @@
 
         <h2 id="firmware-updates" class="mt-6" style="color: var(--gray-f)">After a firmware update</h2>
         <p class="my-4">
-            reMarkable installs the firmware. With automatic repair enabled, Weft tries to restore its sync service
-            after the update and checks the tablet’s sync interface before starting.
+            reMarkable installs the firmware. Weft checks the tablet’s sync interface before starting.
+            With automatic repair enabled, Weft also tries to restore its service files after the update.
             If the check fails, Weft stops and tries to start reMarkable’s sync service.
         </p>
         <p class="my-4">
             Verify that a notebook syncs after the tablet restarts. If it doesn’t, connect the tablet by USB
-            and run <code class="wf-icode">bunx @bxff/weft doctor</code>. Keep a current backup before updating.
-            If the tablet itself won’t start, follow <a href="https://support.remarkable.com/articles/Knowledge/Software-recovery" class="wf-link">reMarkable’s software recovery guide</a>.
+            and run <code class="wf-icode">bunx @bxff/weft doctor</code>.
         </p>
     </main>
 

@@ -11,9 +11,9 @@ weft uninstall --host root@10.11.99.1
 Use the web setup page for the install command when you also want to link
 the tablet to a relay. `weft setup` installs under `/home/root/weft`, checks
 firmware compatibility, and sets up the service to take over tablet sync.
-With automatic repair enabled, Weft tries to restore its service files after a
-reMarkable firmware update and checks the sync interface before starting. If the
-check fails, it tries to start the stock sync service. Use `--no-auto-reinstall`
+Weft checks the sync interface before starting. If the check fails, it tries to
+start the stock sync service. With automatic repair enabled, Weft also tries to
+restore its service files after a firmware update. Use `--no-auto-reinstall`
 to turn off automatic repair. After a firmware update, check sync and run `weft doctor`
 over USB if the tablet does not reconnect.
 
