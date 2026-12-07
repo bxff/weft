@@ -855,7 +855,7 @@ test("DEVICE TEXT: retry a rejected local draft without syncing a partial edit",
     const b = await independent.newPage();
     await b.goto(url);
     await expect(b.locator(column)).toHaveText("Original");
-    await page.getByTestId("sync-status").click();
+    await page.getByTestId("sync-toggle").click();
     await page.getByRole("button", { name: "Retry local save" }).click();
     await waitForSynced(page);
     await expect(page.getByTestId("device-text-conflict")).toHaveCount(0);
@@ -1362,7 +1362,7 @@ test("a rejected local pen save cannot publish before a successful retry", async
 
   // Retry the exact queue through the normal editor UI without drawing
   // anything else or relying on a second navigation to commit it.
-  await page.getByTestId("sync-status").click();
+  await page.getByTestId("sync-toggle").click();
   await page.getByRole("button", { name: "Retry local save" }).click();
   await waitForSynced(page);
   await expect.poll(() => opsCount(page, id)).toBe(2);

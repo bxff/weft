@@ -57,6 +57,11 @@ test('TEMPLATE PICKER (#60/C): choosing Blank clears the underlay and persists v
     await expect(page.getByTestId('template-underlay')).toBeVisible()
 
     await page.getByTestId('template-toggle').click()
+    const preview = page.getByTestId('template-panel').locator('figure')
+    await expect(preview.locator('img')).toBeVisible()
+    await page.getByTestId('template-pick-Blank').hover()
+    await expect(preview).toContainText('Blank')
+    await expect(page.getByTestId('template-underlay')).toBeVisible()
     const patched = page.waitForResponse(
         (r) => r.url().includes(`/pages/${DEV_PAGE}`) && r.request().method() === 'PATCH',
     )
@@ -151,7 +156,7 @@ test('an inserted PDF note uses the native notebook border between source pages'
     const border = root.getByTestId('editor-page-border')
     const pdf = root.locator('img[src^="data:image/jpeg"]')
     const template = root.getByTestId('template-underlay')
-    const strip = page.getByTestId('page-strip')
+    const pageButton = (name: string) => page.getByRole('button', { name, exact: true })
     const pdfPointToInk = 227 / 72
 
     const expectSource = async (width: number, height: number) => {
@@ -177,8 +182,9 @@ test('an inserted PDF note uses the native notebook border between source pages'
     await page.goto(`/app/${PDF}/${PDF_PAGE}`)
     await expectSource(445, 594) // redir 0 must still select the first source page
 
-    await strip.getByRole('link', { name: '›' }).click()
-    await expect(strip).toContainText('2 / 3')
+    await pageButton('Page 1').click()
+    await page.getByRole('link', { name: 'Page 2', exact: true }).click()
+    await expect(pageButton('Page 2')).toBeVisible()
     await waitForSynced(page)
     await expect(pdf).toHaveCount(0)
     await expect(template).toBeVisible()
@@ -191,12 +197,14 @@ test('an inserted PDF note uses the native notebook border between source pages'
     expect(inkBox!.x).toBeGreaterThan(pageBox!.x)
     expect(inkBox!.x + inkBox!.width).toBeLessThan(pageBox!.x + pageBox!.width)
 
-    await strip.getByRole('link', { name: '›' }).click()
-    await expect(strip).toContainText('3 / 3')
+    await pageButton('Page 2').click()
+    await page.getByRole('link', { name: 'Page 3', exact: true }).click()
+    await expect(pageButton('Page 3')).toBeVisible()
     await expectSource(560, 400) // the second source page is rotated 90 degrees
 
-    await strip.getByRole('link', { name: '‹' }).click()
-    await expect(strip).toContainText('2 / 3')
+    await pageButton('Page 3').click()
+    await page.getByRole('link', { name: 'Page 2', exact: true }).click()
+    await expect(pageButton('Page 2')).toBeVisible()
     await expect(template).toBeVisible()
     await expect(pdf).toHaveCount(0)
     await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(2216 * RM_SCALE)

@@ -169,7 +169,7 @@ test('queued cold and warm covers leave room to open a notebook', async ({ page,
     }
 })
 
-test('one notebook list updates the open header, page strip, and canvas without publishing a stale reply', async ({ page, context, request, baseURL }) => {
+test('one notebook list updates the open header, page picker, and canvas without publishing a stale reply', async ({ page, context, request, baseURL }) => {
     const { doc, first, write } = notebook(request)
     const second = crypto.randomUUID()
     const user = 'metadata-live-' + doc
@@ -218,7 +218,7 @@ test('one notebook list updates the open header, page strip, and canvas without 
         resume.resolve()
         await expect(page.getByText('Current', { exact: true })).toBeVisible()
         await expect(page.getByText('Superseded', { exact: true })).toHaveCount(0)
-        await expect(page.getByTestId('page-strip')).toContainText('2 / 2')
+        await expect(page.getByRole('button', { name: 'Page 2', exact: true })).toBeVisible()
         await expect.poll(() => page.evaluate(() => (window as Window & {
             __weftController?: { pageMeta: { template: string } }
         }).__weftController?.pageMeta.template)).toBe('Grid')
@@ -231,7 +231,7 @@ test('one notebook list updates the open header, page strip, and canvas without 
         await expect(page.getByText('Current', { exact: true })).toBeVisible()
         await context.setOffline(false)
         await expect(page.getByText('Renamed while disconnected', { exact: true })).toBeVisible({ timeout: 15_000 })
-        await expect(page.getByTestId('page-strip')).toHaveCount(0)
+        await expect(page.getByRole('button', { name: 'Page 1', exact: true })).toBeVisible()
     } finally {
         resume.resolve()
     }
@@ -407,3 +407,57 @@ for (const delayed of [false, true]) {
         }
     })
 }
+
+test('keyboard edits the notebook header and opens file and page creations in the right place', async ({
+    page, context, request, baseURL,
+}) => {
+    const { doc, first, write } = notebook(request)
+    const second = crypto.randomUUID()
+    const user = 'metadata-editor-' + doc
+    await write(user, 'Field notes', 'Blank', [first, second])
+    await signIn(context, baseURL!, user)
+    await page.goto(`/app/${doc}/${first}`)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+
+    const title = page.getByRole('button', { name: 'Field notes', exact: true })
+    await title.press('Enter')
+    const input = page.getByRole('textbox', { name: 'Notebook title' })
+    await expect(input).toBeFocused()
+    await input.fill('Discarded title')
+    await input.press('Escape')
+    await expect(title).toBeFocused()
+    await title.press('Enter')
+    await input.fill('Field notebook')
+    await input.press('Enter')
+    await expect(page.getByRole('button', { name: 'Field notebook', exact: true })).toBeFocused()
+
+    const picker = page.getByRole('button', { name: 'Page 1', exact: true })
+    await picker.press('Enter')
+    await expect(page.getByRole('link', { name: 'Page 1', exact: true })).toBeFocused()
+    await page.keyboard.press('ArrowDown')
+    const next = page.getByRole('link', { name: 'Page 2', exact: true })
+    await expect(next).toBeFocused()
+    await next.press('Enter')
+    await expect(page).toHaveURL(new RegExp(second + '$'))
+    await page.getByRole('button', { name: 'Page 2', exact: true }).click()
+    await page.getByRole('button', { name: 'Actions for Page 2', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Rename page', exact: true }).click()
+    const pageName = page.getByRole('textbox', { name: 'Page name' })
+    await expect(pageName).toBeFocused()
+    await pageName.fill('Observations')
+    await pageName.press('Enter')
+    await expect(page.getByRole('link', { name: 'Observations', exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'New page', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Page 3', exact: true })).toBeVisible()
+    await page.reload()
+    await expect(page.getByRole('button', { name: 'Field notebook', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Page 3', exact: true }).click()
+    await expect(page.getByRole('link', { name: 'Observations', exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'New file', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Untitled', exact: true })).toBeVisible()
+    expect(new URL(page.url()).pathname.split('/')[2]).not.toBe(doc)
+    await page.getByRole('link', { name: 'Back to Library' }).press('Enter')
+    await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible()
+})

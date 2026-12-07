@@ -6,6 +6,8 @@
 import type { LabelDraftState } from './label-drafts'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
+import { createPortal } from 'react-dom'
+import { DockIcon } from './DockIcon'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
 import { registerNotebookWorker } from '../notebook-offline'
@@ -18,7 +20,6 @@ import {
     AssetToolbarItem,
     CheckBoxToolbarItem,
     CloudToolbarItem,
-    DefaultMainMenu,
     DefaultMainMenuContent,
     DefaultToolbar,
     DiamondToolbarItem,
@@ -39,9 +40,16 @@ import {
     StarToolbarItem,
     TextToolbarItem,
     Tldraw,
+    TldrawUiButton,
+    TldrawUiButtonIcon,
+    TldrawUiDropdownMenuContent,
+    TldrawUiDropdownMenuRoot,
+    TldrawUiDropdownMenuTrigger,
+    TldrawUiMenuContextProvider,
     TldrawUiMenuGroup,
     TldrawUiMenuItem,
     TldrawUiMenuToolItem,
+    TldrawUiMenuSubmenu,
     TrapezoidToolbarItem,
     TriangleToolbarItem,
     XBoxToolbarItem,
@@ -124,8 +132,8 @@ import type { PdfPreview } from '../pdf-preview'
 import type { PageTemplateSource } from '../page-template'
 import { HistoryPanel } from './HistoryPanel'
 import { RelaySnapshotRecovery } from './RelaySnapshotRecovery'
-import { announceDockOpen, onOtherDockOpen } from './dock'
-import { panelProse, panelRow, rowAction } from './panel-styles'
+import { announceDockOpen, watchDock } from './dock'
+import { panelProse } from './panel-styles'
 import { TemplatePanel } from './TemplatePanel'
 import { renderTemplateSvg, RM_SCALE } from '@weft/rm-ink'
 import type { TextParagraph } from '@weft/rm-format'
@@ -279,25 +287,43 @@ function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void 
 
 /** The default main menu plus a "Download .rm" item: the native reMarkable v6
  *  page file, alongside tldraw's PNG/SVG/JSON exports. */
-function weftMainMenu(controller: StudioController, pageId: string) {
+function weftMainMenu(controller: StudioController, pageId: string, target?: HTMLElement) {
     return function WeftMainMenu() {
-        return (
-            <DefaultMainMenu>
-                <TldrawUiMenuGroup id="weft-export">
-                    <TldrawUiMenuItem
-                        id="export-rm"
-                        label="Download .rm (reMarkable)"
-                        icon="share-1"
-                        readonlyOk
-                        onSelect={() => {
-                            const bytes = controller.exportRmBytes()
-                            if (!bytes) return
-                            downloadBytes(bytes, `${pageId}.rm`, 'application/octet-stream')
-                        }}
-                    />
-                </TldrawUiMenuGroup>
-                <DefaultMainMenuContent />
-            </DefaultMainMenu>
+        if (!target) return null
+        return createPortal(
+            <TldrawUiDropdownMenuRoot id="weft-editor-menu">
+                <TldrawUiDropdownMenuTrigger>
+                    <TldrawUiButton type="icon" title="Editor menu" tooltip="Editor menu" data-testid="main-menu.button">
+                        <TldrawUiButtonIcon icon="dots-vertical" small />
+                    </TldrawUiButton>
+                </TldrawUiDropdownMenuTrigger>
+                <TldrawUiDropdownMenuContent side="bottom" align="start" alignOffset={0} sideOffset={4}>
+                    <TldrawUiMenuContextProvider type="menu" sourceId="main-menu">
+                        <TldrawUiMenuGroup id="weft-document">
+                            <TldrawUiMenuSubmenu id="weft-file" label="File">
+                                <TldrawUiMenuItem
+                                    id="export-rm"
+                                    label="Download .rm (reMarkable)"
+                                    icon="share-1"
+                                    readonlyOk
+                                    onSelect={() => {
+                                        const bytes = controller.exportRmBytes()
+                                        if (bytes) downloadBytes(bytes, `${pageId}.rm`, 'application/octet-stream')
+                                    }}
+                                />
+                            </TldrawUiMenuSubmenu>
+                            <TldrawUiMenuSubmenu id="weft-notebook" label="Notebook">
+                                {([['layers', 'Layers'], ['history', 'Page history'], ['template', 'Page templates'], ['sync', 'Sync status']] as const)
+                                    .map(([id, label]) => (
+                                        <TldrawUiMenuItem key={id} id={id} label={label} readonlyOk
+                                            onSelect={() => announceDockOpen(id)} />
+                                    ))}
+                            </TldrawUiMenuSubmenu>
+                        </TldrawUiMenuGroup>
+                        <DefaultMainMenuContent />
+                    </TldrawUiMenuContextProvider>
+                </TldrawUiDropdownMenuContent>
+            </TldrawUiDropdownMenuRoot>, target,
         )
     }
 }
@@ -763,7 +789,7 @@ function CanvasPageChrome() {
 /** Layer list: visibility eyes + active-layer selection + add. */
 function LayersPanel({ controller }: { controller: StudioController }) {
     const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('layers', () => setOpen(false)), [])
+    useEffect(() => watchDock('layers', setOpen), [])
     const [layers, setLayers] = useState<ReturnType<StudioController['listLayers']>>([])
     const refresh = useCallback(() => {
         try {
@@ -790,24 +816,18 @@ function LayersPanel({ controller }: { controller: StudioController }) {
         <>
             <button
                 data-testid="layers-toggle"
-                className="wf-dock-item"
+                className="wf-dock-item wf-editor-icon"
+                aria-label="Layers"
+                aria-expanded={open}
+                data-tooltip="Layers"
                 data-active={open}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setOpen((v) => {
-                        if (!v) {
-                            announceDockOpen('layers')
-                            refresh()
-                        }
-                        return !v
-                    })
-                }
+                onClick={() => { if (open) setOpen(false); else announceDockOpen('layers') }}
             >
-                layers
+                <DockIcon icon="layers" />
             </button>
             {open && (
         <div data-testid="layers-panel" className="wf-panel">
-            <div className="wf-panel-head">layers</div>
+            <div className="wf-panel-head">Layers</div>
             <div className="wf-panel-body">
             {layers.length === 0 && (
                 <div style={{ padding: 6, color: 'var(--gray-5)' }}>loading…</div>
@@ -815,33 +835,31 @@ function LayersPanel({ controller }: { controller: StudioController }) {
             {[...layers].reverse().map((layer) => (
                 <div
                     key={layer.key}
-                    style={{
-                        ...panelRow(layer.active),
-                        cursor: 'pointer',
-                        opacity: layer.visible ? 1 : 0.45,
-                    }}
-                    onClick={() => controller.setActiveLayer(layer.ref)}
+                    className="wf-layer-row"
+                    data-active={layer.active}
                     data-testid={`layer-row-${layer.label}`}
                 >
-                    <span>{layer.label}</span>
+                    <button type="button" className="wf-layer-label" aria-pressed={layer.active}
+                        onClick={() => controller.setActiveLayer(layer.ref)}>
+                        <DockIcon icon="layers" /> <span>{layer.label}</span>
+                    </button>
                     <button
                         data-testid={`layer-eye-${layer.label}`}
-                        onClick={(e) => {
-                            e.stopPropagation()
-                            void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})
-                        }}
-                        style={rowAction}
+                        className="wf-editor-icon"
+                        aria-label={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
+                        title={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
+                        onClick={() => void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})}
                     >
-                        {layer.visible ? 'hide' : 'show'}
+                        <DockIcon icon={layer.visible ? 'eye' : 'eyeOff'} />
                     </button>
                 </div>
             ))}
             <button
                 data-testid="layer-add"
                 onClick={() => void controller.createLayer(`Layer ${layers.length + 1}`).catch(() => {})}
-                style={{ ...rowAction, marginTop: 6, width: '100%', padding: '4px 0' }}
+                className="wf-panel-action"
             >
-                + layer
+                <DockIcon icon="plus" /> New layer
             </button>
             </div>
         </div>
@@ -931,9 +949,10 @@ export interface TldrawAppProps {
     onController?: (controller: StudioController | null) => void
     pdfPreview?: Promise<PdfPreview | null>
     loadTemplate: PageTemplateSource
+    menuTarget?: HTMLElement
 }
 
-export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, loadTemplate, menuTarget }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -986,7 +1005,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     }>({ state: 'connecting', ops: 0, at: Date.now() })
     const [labelDrafts, setLabelDrafts] = useState<LabelDraftState>('none')
     const [syncOpen, setSyncOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('sync', () => setSyncOpen(false)), [])
+    useEffect(() => watchDock('sync', setSyncOpen), [])
     const [fatal, setFatal] = useState<{ controller: StudioController; detail: string } | null>(null)
     const [textConflict, setTextConflict] = useState<{ controller: StudioController; draft: DeviceTextConflict } | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
@@ -1218,7 +1237,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     // Stable main-menu component identity (depends only on controller+pageId),
     // so the geo/meta-driven `components` rebuild below doesn't remount the
     // menu. MUST be declared BEFORE `components`, which references it.
-    const WeftMainMenu = useMemo(() => weftMainMenu(controller, pageId), [controller, pageId])
+    const WeftMainMenu = useMemo(() => weftMainMenu(controller, pageId, menuTarget), [controller, pageId, menuTarget])
 
     const components = useMemo(
         () => ({
@@ -1272,6 +1291,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
                     {...weftRendererOptions}
+                    options={{ ...weftRendererOptions.options, actionShortcutsLocation: 'toolbar' }}
                     assetUrls={editorAssets}
                     onMount={setEditor}
                     components={components}
@@ -1360,7 +1380,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                                 textDecoration: 'none',
                             }}
                         >
-                            ← Back to files
+                            ← Back to Library
                         </a>
                     </div>
                 </div>
@@ -1395,9 +1415,11 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
             <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
             {underlay && (
                 <TemplatePanel
+                    key={`template:${docId}/${pageId}`}
                     docId={docId}
                     pageId={pageId}
                     current={underlay.meta.template ?? null}
+                    loadTemplate={loadTemplate}
                     onPicked={(name) =>
                         // optimistic: swap the underlay immediately; the cloud
                         // list is already updated and the daemon applies it
@@ -1409,34 +1431,18 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 />
             )}
             <button
-                className="wf-dock-item"
+                data-testid="sync-toggle"
+                className="wf-dock-item wf-editor-icon wf-sync-button"
                 data-active={syncOpen || !!conflictDraft}
+                data-sync={conflictDraft || labelDrafts !== 'none' ? 'attention' : status === 'synced' ? 'synced' : 'pending'}
                 disabled={!!conflictDraft}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setSyncOpen((v) => {
-                        if (!v) announceDockOpen('sync')
-                        return !v
-                    })
-                }
+                aria-expanded={syncOpen}
+                aria-label={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'Cloud synced' : undefined}
+                data-tooltip="Sync status"
+                onClick={() => { if (syncOpen) setSyncOpen(false); else announceDockOpen('sync') }}
             >
-                <span
-                    style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        background:
-                            conflictDraft
-                                ? 'var(--yellow)'
-                                : status === 'synced'
-                                ? 'var(--blue)'
-                                : status.startsWith('offline')
-                                  ? 'var(--gray-5)'
-                                  : 'var(--gray-7)',
-                    }}
-                />
-                {!conflictDraft && labelDrafts === 'none' && status === 'synced' && 'Cloud '}
-                <span data-testid="sync-status">{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
+                <DockIcon icon="sync" />
+                <span data-testid="sync-status" className={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'wf-sync-quiet' : undefined}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
                 {!conflictDraft && localSnapshots.length > 0 && <>
                     <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
                 </>}
@@ -1453,7 +1459,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
             )}
             {syncOpen && !conflictDraft && (
                 <div data-testid="sync-panel" className="wf-panel">
-                    <div className="wf-panel-head">sync</div>
+                    <div className="wf-panel-head">Cloud sync</div>
                     <div className="wf-panel-body" style={panelProse}>
                         {syncDetail.state === 'synced' && labelDrafts === 'none' && (
                             <>

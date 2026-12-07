@@ -11,7 +11,7 @@ export interface DocumentInfo {
     name: string
     parent: string
     type: 'notebook' | 'pdf' | 'epub' | 'folder'
-    pages: { id: string; lastModified?: number; template?: string; fileIndex?: number }[]
+    pages: { id: string; name?: string; lastModified?: number; template?: string; fileIndex?: number }[]
     lastModified?: number
     /** .metadata createdTime (epoch ms) — the tablet's "Date created" sort. */
     createdTime?: number

@@ -2096,6 +2096,40 @@ export function startCloud(
         return json(saved.state, 200, headers);
       }
 
+      const notebookTitle = /^\/api\/documents\/([^/]+)$/.exec(path);
+      const notebookPages = /^\/api\/documents\/([^/]+)\/pages$/.exec(path);
+      const pageTitle = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/name$/.exec(path);
+      if ((notebookTitle && req.method === "PATCH") || (pageTitle && req.method === "PATCH") ||
+          (notebookPages && req.method === "POST")) {
+        if (auth.via === "device") return json({ error: "Account credential required" }, 403);
+        const payload = await readJson(req, 16 * 1024);
+        if ("error" in payload) return payload.error;
+        const body = JSON.parse(payload.text);
+        if (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) return json({ error: "Unauthorized" }, 401);
+        const excluded = excludedUpload(user, (notebookPages ?? notebookTitle ?? pageTitle)?.[1]);
+        if (excluded) return excluded;
+        if (notebookPages) {
+          const id = notebookPages[1]!;
+          if (typeof body?.id !== "string" || !isAuthority(body.id)) return json({ error: "Invalid page ID" }, 400);
+          const result = store.appendNotebookPage(user, id, body.id, bytes => storageGuard(user, bytes, id));
+          if (result instanceof Response) return result;
+          if (result === 404) return json({ error: "Notebook unavailable" }, 404);
+          if (result === 409) return json({ error: "This page could not be added to the notebook" }, 409);
+          if (result === 410) return json({ error: "account-closed" }, 410);
+          if (result === 201) emit(user, { type: "doc.list.changed" });
+          return json({ pageId: body.id }, result);
+        }
+        const name = typeof body?.name === "string" ? body.name.trim() : "";
+        if (!name || name.length > 256 || !name.isWellFormed()) return json({ error: "Enter a name up to 256 characters" }, 400);
+        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410);
+        const updated = notebookTitle
+          ? store.renameNotebook(user, notebookTitle[1]!, name)
+          : store.renameNotebookPage(user, pageTitle![1]!, pageTitle![2]!, name);
+        if (!updated) return json({ error: "Notebook or page unavailable" }, 404);
+        emit(user, { type: "doc.list.changed" });
+        return json({ ok: true });
+      }
+
       const pageMetaMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)$/.exec(
         path,
       );

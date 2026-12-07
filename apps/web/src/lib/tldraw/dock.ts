@@ -1,15 +1,12 @@
-/**
- * Dock panel exclusivity: layers/history/template panels share one fixed
- * position, so opening one closes the others.
- */
-export function announceDockOpen(id: string): void {
+export type DockPanel = 'layers' | 'history' | 'template' | 'sync'
+
+/** Only one of the panels sharing the dock position can be open. */
+export function announceDockOpen(id: DockPanel): void {
     window.dispatchEvent(new CustomEvent('weft:dock-open', { detail: id }))
 }
 
-export function onOtherDockOpen(id: string, close: () => void): () => void {
-    const handler = (e: Event) => {
-        if ((e as CustomEvent).detail !== id) close()
-    }
+export function watchDock(id: DockPanel, setOpen: (open: boolean) => void): () => void {
+    const handler = (e: Event) => setOpen((e as CustomEvent<DockPanel>).detail === id)
     window.addEventListener('weft:dock-open', handler)
     return () => window.removeEventListener('weft:dock-open', handler)
 }

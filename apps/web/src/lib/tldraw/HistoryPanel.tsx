@@ -6,7 +6,8 @@
  * op-mode session re-bootstraps from the pinned checkpoint.
  */
 
-import { announceDockOpen, onOtherDockOpen } from './dock'
+import { announceDockOpen, watchDock } from './dock'
+import { DockIcon } from './DockIcon'
 import { useCallback, useEffect, useState } from 'react'
 import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
 import { getAuthToken, hostedAccountRequest, localPreferenceOwner, selfHostJwt } from '../auth'
@@ -44,7 +45,7 @@ async function scopedHistoryHeaders(scope: HistoryScope): Promise<Record<string,
 
 export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string }) {
     const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('history', () => setOpen(false)), [])
+    useEffect(() => watchDock('history', setOpen), [])
     const [rows, setRows] = useState<TimelineRow[]>([])
     const [head, setHead] = useState(0)
     // Truncation floor: points below it were deleted by retention and cannot
@@ -187,29 +188,22 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
         }
     }, [load, postHistory, reportError])
 
-    const badge: React.CSSProperties = {
-        cursor: 'pointer',
-    }
-
     return (
         <>
             <button
                 data-testid="history-toggle"
-                className="wf-dock-item"
+                className="wf-dock-item wf-editor-icon"
                 data-active={open}
-                style={badge}
-                onClick={() =>
-                    setOpen((v) => {
-                        if (!v) announceDockOpen('history')
-                        return !v
-                    })
-                }
+                aria-label="Page history"
+                aria-expanded={open}
+                data-tooltip="Page history"
+                onClick={() => { if (open) setOpen(false); else announceDockOpen('history') }}
             >
-                history
+                <DockIcon icon="history" />
             </button>
             {open && (
                 <div data-testid="history-panel" className="wf-panel">
-                    <div className="wf-panel-head">history</div>
+                    <div className="wf-panel-head">Page history</div>
                     <div className="wf-panel-body">
                     {error && (
                         <div style={{ color: 'var(--gray-7)', padding: 6 }}>{error}</div>

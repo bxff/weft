@@ -71,7 +71,7 @@ test('layers actions stay clear of the style panel in short and mobile viewports
                 expect(box.x + box.width).toBeLessThan((await rail.boundingBox())!.x)
             }
             const before = await rows.count()
-            await layers.getByRole('button', { name: '+ layer', exact: true }).click()
+            await layers.getByRole('button', { name: 'New layer', exact: true }).click()
             await expect(rows).toHaveCount(before + 1)
             await toggle.click()
         }

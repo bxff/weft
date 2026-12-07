@@ -444,7 +444,7 @@ test('a failed browser photo transaction is not presented as a saved draft and n
         })
         await drop(page)
         await expect(page.getByTestId('sync-status')).not.toHaveText('synced')
-        await page.getByTestId('sync-status').click()
+        await page.getByTestId('sync-toggle').click()
         await expect(page.getByTestId('sync-panel')).toContainText('This image was not saved in your browser. Keep the original')
         await expect(page.getByTestId('sync-panel')).not.toContainText('nothing is lost')
         await expect(page.getByTestId('held-images')).toHaveCount(0)

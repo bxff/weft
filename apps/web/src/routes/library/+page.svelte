@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { Folder, FolderPlus, NotebookPen, Upload } from '@lucide/svelte'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
     import { transport, cachedDocuments, scopedDocuments, LibrarySelectionChanged } from '$lib/transport'
@@ -570,7 +571,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-    class="min-h-screen"
+    class="wf-library min-h-screen"
     ondragenter={(e) => {
         if (!viewScope || !isFileDrag(e)) return
         e.preventDefault()
@@ -626,8 +627,8 @@
     {#if viewScope}<StorageBanner />{/if}
 
     {#snippet importPicker()}
-        <label class="wf-nav cursor-pointer focus-within:underline">
-            Import files<input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision}
+        <label class="wf-library-action cursor-pointer focus-within:underline">
+            <Upload size={16} /> Import files<input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision}
                 onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
         </label>
     {/snippet}
@@ -735,8 +736,8 @@
                         <button class="wf-nav cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
                     {:else}
                         {@render importPicker()}
-                        <button class="wf-nav cursor-pointer" onclick={() => startCreate('notebook')}>New notebook</button>
-                        <button class="wf-nav cursor-pointer" onclick={() => startCreate('folder')}>New folder</button>
+                        <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}><NotebookPen size={16} /> New notebook</button>
+                        <button class="wf-library-action cursor-pointer" onclick={() => startCreate('folder')}><FolderPlus size={16} /> New folder</button>
                     {/if}
                     <label class="flex items-center gap-2" style="color: var(--gray-7)">
                         <span>Sort</span>
@@ -777,7 +778,7 @@
                                 dropTarget = null
                             }}
                         >
-                            <span class="text-gray-6 group-hover:text-[var(--gray-f)]">/</span>
+                            <Folder size={17} class="text-gray-6 group-hover:text-[var(--gray-f)]" />
                             <span class="text-[13.5px]" style="color: var(--gray-b)">{folder.name}</span>
                             <span class="text-[11px]" style="color: var(--gray-7)">{docCount(folder.id)}</span>
                         </button>

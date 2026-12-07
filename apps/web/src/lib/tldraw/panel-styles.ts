@@ -1,11 +1,10 @@
 /**
  * Shared look for every wf-panel's contents, composed instead of ad-hoc
- * inline styles so panels stay consistent: 12px mono rows, no separators,
+ * inline styles so panels stay consistent: 12px rows, no separators,
  * active row = subtle fill, 10px muted metadata, bordered ghost actions.
  */
 import type { CSSProperties } from 'react'
 
-export const MONO = "'JetBrains Mono', ui-monospace, monospace"
 
 /** One list row. Works for <button> and <div> alike; pass `active` for the
  *  filled current-item state. */
@@ -17,12 +16,12 @@ export function panelRow(active = false): CSSProperties {
         gap: 8,
         width: '100%',
         textAlign: 'left',
-        padding: '4px 6px',
+        padding: '6px 8px',
         background: active ? 'var(--gray-2)' : 'transparent',
         color: active ? 'var(--gray-f)' : 'var(--gray-b)',
         border: 'none',
-        borderRadius: 3,
-        fontFamily: MONO,
+        borderRadius: 6,
+        fontFamily: 'inherit',
         fontSize: 12,
     }
 }
@@ -35,10 +34,10 @@ export const rowMeta: CSSProperties = {
 
 /** Small ghost action button inside/under rows (restore, hide, + layer). */
 export const rowAction: CSSProperties = {
-    fontFamily: MONO,
+    fontFamily: 'inherit',
     fontSize: 10,
     padding: '2px 8px',
-    borderRadius: 3,
+    borderRadius: 6,
     border: '1px solid var(--gray-3)',
     background: 'transparent',
     color: 'var(--gray-9)',

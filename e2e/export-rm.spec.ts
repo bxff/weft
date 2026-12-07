@@ -16,6 +16,7 @@ test('main menu downloads the current page as a native .rm file', async ({ page 
     await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30_000 })
 
     await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
     const item = page.getByText('Download .rm (reMarkable)')
     await expect(item).toBeVisible()
 

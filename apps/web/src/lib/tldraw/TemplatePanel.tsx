@@ -6,9 +6,11 @@
  */
 import { useEffect, useState } from 'react'
 import { apiBase } from '../settings'
-import { announceDockOpen, onOtherDockOpen } from './dock'
+import { announceDockOpen, watchDock } from './dock'
 import { authHeaders } from '../authedAsset'
-import { panelRow, rowMeta } from './panel-styles'
+import { renderTemplateSvg } from '@weft/rm-ink'
+import type { PageTemplateSource } from '../page-template'
+import { DockIcon } from './DockIcon'
 
 interface TemplateInfo {
     name: string
@@ -23,20 +25,44 @@ export function TemplatePanel({
     pageId,
     current,
     onPicked,
+    loadTemplate,
 }: {
     docId: string
     pageId: string
     current: string | null
+    loadTemplate: PageTemplateSource
     onPicked: (name: string) => void
 }) {
     const [open, setOpen] = useState(false)
-    useEffect(() => onOtherDockOpen('template', () => setOpen(false)), [])
+    useEffect(() => watchDock('template', setOpen), [])
     const [templates, setTemplates] = useState<TemplateInfo[] | null>(null)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState<string | null>(null)
 
+    const [previewName, setPreviewName] = useState<string | null>(null)
+    const [preview, setPreview] = useState<{ name: string; src: string } | null>(null)
+    const selectedPreview = open ? previewName ?? current ?? 'Blank' : null
+    useEffect(() => {
+        if (!selectedPreview || selectedPreview === 'Blank') return
+        const read = loadTemplate(selectedPreview)
+        let active = true
+        void read.promise.then(template => {
+            if (!active || !template) return
+            try {
+                const src = 'url' in template ? template.url : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+                    renderTemplateSvg(template.dsl, { width: 1404, height: 1872 }),
+                )}`
+                setPreview({ name: selectedPreview, src })
+            } catch {
+                // The template can still be applied when its preview is unavailable.
+            }
+        })
+        return () => { active = false; read.release(); setPreview(null) }
+    }, [loadTemplate, selectedPreview])
+
     useEffect(() => {
         if (!open || templates !== null) return
+        setError(null)
         let cancelled = false
         void (async () => {
             try {
@@ -81,22 +107,29 @@ export function TemplatePanel({
         <>
             <button
                 data-testid="template-toggle"
-                className="wf-dock-item"
+                className="wf-dock-item wf-editor-icon"
+                aria-label="Page templates"
+                aria-expanded={open}
+                data-tooltip="Page templates"
                 data-active={open}
-                style={{ cursor: 'pointer' }}
-                onClick={() =>
-                    setOpen((o) => {
-                        if (!o) announceDockOpen('template')
-                        return !o
-                    })
-                }
+                onClick={() => { if (open) setOpen(false); else announceDockOpen('template') }}
             >
-                template
+                <DockIcon icon="template" />
             </button>
             {open && (
                 <div data-testid="template-panel" className="wf-panel">
-                    <div className="wf-panel-head">page template</div>
-                    <div className="wf-panel-body">
+                    <div className="wf-panel-head">Page templates</div>
+                    <figure className="wf-template-preview" aria-live="off">
+                        <div className={templates?.find(t => t.name === selectedPreview)?.orientation === 'landscape' ? 'wf-template-landscape' : undefined}>
+                            {preview && preview.name === selectedPreview && <img src={preview.src} alt="" />}
+                        </div>
+                        <figcaption>
+                            <span>{templates?.find(t => t.name === selectedPreview)?.displayName ?? selectedPreview}</span>
+                            <small>{selectedPreview === (current ?? 'Blank') ? 'Current template' : 'Preview'}</small>
+                        </figcaption>
+                    </figure>
+                    <div className="wf-panel-body" onMouseLeave={() => setPreviewName(null)}
+                        onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPreviewName(null) }}>
                     {error && <div style={{ color: 'var(--red)', padding: 6 }}>{error}</div>}
                     {templates === null && !error && (
                         <div style={{ color: 'var(--gray-7)', padding: 6 }}>loading…</div>
@@ -110,17 +143,15 @@ export function TemplatePanel({
                                     <button
                                         key={name}
                                         data-testid={`template-pick-${name}`}
-                                        disabled={busy || active}
-                                        onClick={() => void pick(name)}
-                                        style={{
-                                            ...panelRow(active),
-                                            cursor: active ? 'default' : 'pointer',
-                                        }}
+                                        disabled={busy}
+                                        aria-pressed={active}
+                                        onMouseEnter={() => setPreviewName(name)}
+                                        onFocus={() => setPreviewName(name)}
+                                        onClick={() => { if (!active) void pick(name) }}
+                                        className="wf-template-row"
                                     >
                                         <span>{info?.displayName ?? name}</span>
-                                        <span style={rowMeta}>
-                                            {info?.orientation === 'landscape' ? 'LS' : ''}
-                                        </span>
+                                        {info?.orientation === 'landscape' && <small>Landscape</small>}
                                     </button>
                                 )
                             },

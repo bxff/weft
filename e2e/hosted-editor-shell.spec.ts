@@ -124,7 +124,7 @@ test('library navigation keeps the workspace light while the notebook opens', as
         await expect(opening.getByText('Opening this page', { exact: true })).toBeVisible()
         expect(await opening.evaluate(element => getComputedStyle(element, '::before').content)).toBe('none')
         await expect(inactive).toHaveCount(1)
-        await page.getByRole('link', { name: '← Files', exact: true }).click({ trial: true })
+        await page.getByRole('link', { name: 'Back to Library', exact: true }).click({ trial: true })
     } finally {
         resume.resolve()
     }
