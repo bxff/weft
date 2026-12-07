@@ -232,7 +232,9 @@ test("a backup captured with pending capsule cleanup restores the neighboring ac
     cpSync(join(original, "files"), verifierDb + "-files", { recursive: true });
     verifier = new CloudStore(verifierDb, { readOnly: true });
     expect(store.expireRetentionDocument(target, doc, due, verifier)).toEqual({ created: 0, sources: source.byteLength });
-    const [name] = readdirSync(cold);
+    const files = readdirSync(cold).filter(name => name !== ".weft-retention-owner");
+    expect(files).toHaveLength(1);
+    const [name] = files;
     expect(name).toMatch(/^[0-9a-f]{64}$/);
     expect(() => store["db"].run("INSERT INTO document_retention(user_id,doc,status,capsule_id) VALUES (?,?,'on-tablet',?)",
       [peer, doc, name!])).toThrow("UNIQUE constraint failed");
