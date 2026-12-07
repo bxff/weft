@@ -325,6 +325,9 @@ case "$(systemctl is-enabled rm-sync 2>/dev/null)" in
   *) systemctl mask rm-sync 2>/dev/null || true ;;
 esac
 systemctl stop rm-sync 2>/dev/null || true
+if [ "$(systemctl is-active rm-sync.service 2>/dev/null)" = failed ]; then
+  systemctl reset-failed rm-sync.service
+fi
 
 systemctl daemon-reload
 log "ok"
@@ -492,7 +495,12 @@ case "$stock_mask" in
 esac
 if [ "$stock_active" = active ]; then
     stock_stop_attempted=1
+fi
+if [ "$stock_active" != inactive ]; then
     systemctl stop rm-sync.service
+fi
+if [ "$stock_active" = failed ]; then
+    systemctl reset-failed rm-sync.service
 fi
 
 files_changed=1
