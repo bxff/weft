@@ -26,7 +26,7 @@ Notebook names, browser overlays, and linked files are stored separately. Use th
 
 Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) to back up notebooks over USB, install the tablet companion, or check its connection. The [setup guide](/install) has the pairing command for your tablet.
 
-The proposed [`weft-tablet` CLI](https://github.com/bxff/weft/pull/264) is for private test rigs. It can capture a physical tablet’s screen, send touch and pen input, and export PDFs for comparison.
+On a private test tablet, use `weft-tablet` to take screenshots, send touch and pen input, or export a PDF. The companion `weft-notebook` command creates test notebooks and edits them through the HTTP API. See the [tablet tools README](https://github.com/bxff/weft/tree/main/tools/weft-tablet) for build and setup instructions.
 
 ## CI and releases
 
