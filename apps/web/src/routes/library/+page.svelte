@@ -1,18 +1,18 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { ArrowDownWideNarrow, ArrowLeft, Check, ChevronRight, Ellipsis, FileText, Folder, FolderPlus, NotebookPen, Upload } from '@lucide/svelte'
+    import { ArrowDownWideNarrow, ArrowLeft, Check, ChevronRight, Download, FileText, FileUp, Folder, FolderInput, FolderPlus, Layers, List, NotebookPen, Upload } from '@lucide/svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
     import { transport, cachedDocuments, scopedDocuments, LibrarySelectionChanged } from '$lib/transport'
-    import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
+    import { apiBase, clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import { readCachedDocumentList } from '$lib/library-cache'
     import { loadNotebookEditor } from '$lib/loadNotebookEditor'
     import { clerkEnabled, signIn, signOut, ensureClerk, isKnownSignedOut, libraryViewScope, libraryUserLabel } from '$lib/auth'
     import { EngineFailure, type DocumentInfo } from '@weft/sync-engine'
     import DuplicateRecovery from '$lib/components/DuplicateRecovery.svelte'
     import AuthImg from '$lib/components/AuthImg.svelte'
-    import { clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
+    import { assetHeadersMatchSelection, authHeaders, clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
     import PdfRevision from '$lib/components/PdfRevision.svelte'
     import { importName, importSession } from '$lib/document-import'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
@@ -71,6 +71,8 @@
         let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(start) })
         return () => cancelAnimationFrame(frame)
     })
+    let pdfDownloads = $state<string[]>([])
+    let pdfDownloadError = $state<{ id: string; message: string } | null>(null)
     let duplicateTarget = $state<DocumentInfo | null>(null)
     let checkingAccount = $state(true)
     let signingOut = $state(false)
@@ -91,6 +93,7 @@
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
             duplicateTarget = null
+            pdfDownloadError = null
             revision = null
             savedRevision = null
             upload?.abort()
@@ -393,6 +396,38 @@
     let upload: ReturnType<typeof importSession> | null = null
     const isFileDrag = (e: DragEvent) =>
         !dragId && !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')
+    async function downloadOriginalPdf(doc: DocumentInfo) {
+        const scope = viewScope
+        const relay = apiBase()
+        const current = () => !signingOut && apiBase() === relay && viewScope === scope && libraryViewScope() === scope
+        if (!scope || pdfDownloads.includes(doc.id) || !current()) return
+        pdfDownloads = [...pdfDownloads, doc.id]
+        pdfDownloadError = null
+        try {
+            const headers = await authHeaders(relay)
+            if (!current() || !assetHeadersMatchSelection(headers, scope)) return
+            const response = await fetch(`${relay}/api/documents/${encodeURIComponent(doc.id)}/file`, { headers })
+            if (!current()) return
+            if (response.status === 204 || response.status === 404) {
+                pdfDownloadError = { id: doc.id, message: 'The original PDF hasn’t synced yet.' }
+                return
+            }
+            if (!response.ok) throw new Error(`PDF download failed (${response.status})`)
+            const file = await response.blob()
+            if (!current()) return
+            const url = URL.createObjectURL(file)
+            const link = document.createElement('a')
+            link.href = url
+            link.download = /\.pdf$/i.test(doc.name) ? doc.name : `${doc.name}.pdf`
+            link.click()
+            setTimeout(() => URL.revokeObjectURL(url), 1000)
+        } catch {
+            if (current()) pdfDownloadError = { id: doc.id, message: 'Couldn’t download the PDF. Try again.' }
+        } finally {
+            pdfDownloads = pdfDownloads.filter(id => id !== doc.id)
+        }
+    }
+
     function startRevision(original: DocumentInfo, files: File[]) {
         if (upload || revision || !viewScope) return
         if (files.length !== 1 || !/\.pdf$/i.test(files[0].name)) {
@@ -903,8 +938,9 @@
                             {/key}
                         {:else}
                         <div class="flex min-w-0 items-center justify-between gap-1">
-                            <div class="min-w-0 truncate text-xs text-gray-7">
-                                {doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}{caption ? ` · ${caption}` : ''}
+                            <div class="flex min-w-0 items-baseline gap-x-2.5 text-xs text-gray-7">
+                                <span class="shrink-0">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
+                                {#if caption}<span class="truncate">{caption}</span>{/if}
                             </div>
                             {#if doc.type === 'pdf' && !revision && !importBusy}
                                 <input id={revisionInput} class="sr-only" type="file" accept=".pdf" tabindex="-1"
@@ -914,25 +950,38 @@
                             <DropdownMenu.Root>
                                 <DropdownMenu.Trigger class="wf-library-card-menu-button"
                                     aria-label={`Actions for ${doc.name}`} title={`Actions for ${doc.name}`}>
-                                    <Ellipsis size={17} aria-hidden="true" />
+                                    <List size={16} aria-hidden="true" />
                                 </DropdownMenu.Trigger>
                                 <DropdownMenu.Portal>
                                     <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={4}>
+                                        {#if doc.type === 'pdf'}
+                                            <DropdownMenu.Item disabled={pdfDownloads.includes(doc.id)}
+                                                onSelect={() => void downloadOriginalPdf(doc)}>
+                                                <Download size={15} aria-hidden="true" /> Download original PDF
+                                            </DropdownMenu.Item>
+                                        {/if}
                                         <DropdownMenu.Item data-testid={`move-open-${doc.id}`}
-                                            onSelect={() => (moveTarget = doc)}>Move…</DropdownMenu.Item>
+                                            onSelect={() => (moveTarget = doc)}>
+                                            <FolderInput size={15} aria-hidden="true" /> Move
+                                        </DropdownMenu.Item>
                                         {#if doc.type === 'notebook' && doc.pages.length <= 32}
                                             <DropdownMenu.Item aria-label={`Recover shapes for ${doc.name}`}
-                                                onSelect={() => (duplicateTarget = doc)}>Recover shapes…</DropdownMenu.Item>
+                                                onSelect={() => (duplicateTarget = doc)}>
+                                                <Layers size={15} aria-hidden="true" /> Recover shapes
+                                            </DropdownMenu.Item>
                                         {/if}
                                         {#if doc.type === 'pdf' && !revision && !importBusy}
                                             <DropdownMenu.Item onSelect={() => document.getElementById(revisionInput)?.click()}>
-                                                Revise PDF…
+                                                <FileUp size={15} aria-hidden="true" /> Revise PDF
                                             </DropdownMenu.Item>
                                         {/if}
                                     </DropdownMenu.Content>
                                 </DropdownMenu.Portal>
                             </DropdownMenu.Root>
                         </div>
+                        {#if pdfDownloadError?.id === doc.id}
+                            <p role="alert" class="mt-1 text-xs" style="color: var(--red)">{pdfDownloadError.message}</p>
+                        {/if}
                         {#if savedRevision?.source === doc.id}
                             {@const draft = docs.find(d => d.id === savedRevision?.id)}
                             <p role="status" class="mt-1 text-[11px] text-gray-9">

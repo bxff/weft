@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import { inkRm } from './device-blob'
 import { colorPagesPdf } from './pdf-fixture'
 
@@ -47,8 +48,15 @@ test('drop a revised PDF on its original and choose where to carry unmatched not
         expect(update.ok()).toBe(true)
     }
     await page.getByRole('button', { name: 'Actions for Draft A', exact: true }).click()
+    const download = page.waitForEvent('download')
+    await page.getByRole('menuitem', { name: 'Download original PDF' }).click()
+    const file = await download
+    expect(file.suggestedFilename()).toBe('Draft A.pdf')
+    expect(await readFile(await file.path())).toEqual(original)
+
+    await page.getByRole('button', { name: 'Actions for Draft A', exact: true }).click()
     const revisionPicker = page.waitForEvent('filechooser')
-    await page.getByRole('menuitem', { name: 'Revise PDF…', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Revise PDF', exact: true }).click()
     await (await revisionPicker).setFiles({
         name: 'Abandoned.pdf', mimeType: 'application/pdf', buffer: revised,
     })
