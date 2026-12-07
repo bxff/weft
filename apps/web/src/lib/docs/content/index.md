@@ -20,13 +20,17 @@ To import a PDF or move your handwriting onto a revised copy, see [Library and P
 
 ### Can I still sync to reMarkable Cloud?
 
-Your tablet uses one sync service at a time. While Weft handles sync, new edits go to Weft and won’t appear in reMarkable’s desktop or mobile apps. You can keep your Connect subscription. To switch back, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer) and check that a notebook syncs to the reMarkable app.
+The Weft installer turns off reMarkable Cloud sync on the tablet. New edits sync with Weft and won’t appear in reMarkable’s desktop or mobile apps. You can keep your Connect subscription. To switch back, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer) and check that a notebook syncs to the reMarkable app. Without Connect, [reMarkable Cloud has its own 50-day sync limit](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 
 ### Where are my notebooks stored?
 
 Your notebooks stay on your tablet. With hosted Weft, a copy of what you sync goes to Weft’s server in Nürnberg, Germany, including handwriting, typed text, and files. Your browser may also keep copies.
 
-Disconnecting the tablet leaves the hosted copy in place. See the [privacy notice](/privacy) to request deletion or check which providers handle your data.
+Disconnecting the tablet leaves the hosted copy in place.
+
+### Can I download my notebooks or delete my account?
+
+When enabled, [Settings](/settings) has **Download synced notebooks** and **Delete account…**. The download includes your visible synced notebooks, browser edits, and available source files. Tablet-only files and edit history are excluded. If the controls are unavailable, use the contact in the [privacy notice](/privacy) to request a copy or deletion.
 
 ### Can I use my own server?
 
@@ -38,15 +42,15 @@ No. Hosted Weft uses HTTPS, but the server can read your synced notebooks. That�
 
 reMarkable Cloud uses encryption in transit and at rest. Its security guide says Google manages the cloud storage keys. That’s a different model from end-to-end encryption, where only your devices hold the keys to your notebooks. [reMarkable’s security guide](https://business.remarkable.com/security-guide)
 
-### Could a firmware update leave my tablet unusable?
+### Can I still use my tablet if an update breaks Weft sync?
 
-A tablet that won’t start after an update may need USB recovery. Weft’s automatic repair only covers sync. reMarkable installs the firmware. With automatic repair enabled, Weft checks compatibility before starting and tries to start reMarkable’s sync service if the check fails.
-
-Keep a current backup. If the tablet starts but syncing stops, follow the [USB troubleshooting steps](/install#firmware-updates). If a Paper Pro won’t start, see [reMarkable’s software recovery guide](https://support.remarkable.com/articles/Knowledge/Software-recovery).
+Yes. Weft uses reMarkable’s own notebook app (`xochitl`) and installs a separate sync service. If a firmware update changes the sync interface, Weft skips startup and tries to restore reMarkable’s sync service. You can keep writing on the tablet while Weft sync is offline. [Check sync after an update](/install#firmware-updates)
 
 ### What happens if I leave a notebook unopened for 50 days?
 
-Weft keeps your notes. The 50-day limit applies to [reMarkable Cloud without Connect](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription). If Weft runs low on PDF storage, you may see your handwriting on a blank page in the browser. Weft can remove the server copy of an older PDF synced from the tablet. Your handwriting stays, and so does the original PDF on the tablet. Opening it on the connected tablet can bring the pages back. [Storage limits](/docs/library#storage-limits)
+In the hosted beta, your notebook can still sync after 50 days. The beta uses [storage limits](/docs/library#storage-limits).
+
+We’ve simulated a rolling 50-day window for free accounts. Opening a notebook or PDF online would restart the clock once it finished syncing. After 50 days, Weft could remove the hosted copy. The original would stay on your tablet. Weft+ would have no age cutoff.
 
 <a id="plans"></a>
 
