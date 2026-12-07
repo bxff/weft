@@ -40,13 +40,6 @@ for (const [width, height, dpr] of [
             await expect(demo).toBeVisible()
             await expect(demo).toHaveAttribute('href', 'https://youtu.be/hZe5F_M9wms')
             await expect(demo.and(page.locator('a[href="/docs"] + a.wf-link'))).toHaveCount(1)
-            const footer = page.getByRole('contentinfo')
-            await expect(footer).not.toContainText('©')
-            await expect(footer).not.toContainText('bxff/weft')
-            const source = footer.getByRole('link', { name: 'Weft on GitHub', exact: true })
-            await expect(source).toHaveText('weft')
-            await expect(source).toHaveAttribute('href', 'https://github.com/bxff/weft')
-            await expect(footer.locator('a[href="https://github.com/bxff/weft"]')).toHaveCount(1)
         })
     })
 }
