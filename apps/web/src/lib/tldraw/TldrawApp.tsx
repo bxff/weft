@@ -810,12 +810,6 @@ function PageChrome({
     )
 }
 
-const EditorDockContext = createContext<React.ReactNode>(null)
-
-function EditorDockSlot() {
-    return useContext(EditorDockContext)
-}
-
 const CanvasPageContext = createContext<React.ComponentProps<typeof PageChrome> | null>(null)
 
 function CanvasPageChrome() {
@@ -1260,7 +1254,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         () => ({
             InFrontOfTheCanvas: () => <DetachedActions controller={controller} />,
             OnTheCanvas: CanvasPageChrome,
-            SharePanel: EditorDockSlot,
+            SharePanel: null,
             // weft edits ONE reMarkable page per editor instance (RM pages are
             // the page model; layers are the in-page structure) — tldraw's own
             // multi-page UI would create pages that exist nowhere on the
@@ -1306,7 +1300,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     const SyncIcon = syncNeedsAttention ? CloudAlert : cloudSynced ? CloudCheck : status === 'offline' ? CloudOff : Cloud
 
     const dock = (
-        <div className="wf-dock" inert={pageBlocked}>
+        <div className="wf-dock" role="document" inert={pageBlocked}>
         {conflictDraft && (
             <div data-testid="device-text-conflict" className="wf-panel">
                 <div role="alert" className="wf-panel-head">Device text changed</div>
@@ -1534,7 +1528,6 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 picker/paste/drop to the only image types RM + our asset path
                 support. */}
             <CanvasPageContext.Provider value={underlay}>
-                <EditorDockContext.Provider value={dock}>
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
                     {...weftRendererOptions}
@@ -1545,8 +1538,11 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                     overrides={uiOverrides}
                     acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
                     acceptedVideoMimeTypes={NO_VIDEO}
-                />
-                </EditorDockContext.Provider>
+                >
+                    {/* The SharePanel slot unmounts in focus mode. Keep Weft’s
+                        save status and recovery actions available in either mode. */}
+                    {dock}
+                </Tldraw>
             </CanvasPageContext.Provider>
             </div>
             {pageBlocked && (openProblem === null ? (

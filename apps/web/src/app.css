@@ -1080,6 +1080,7 @@
 
 .wf-dock {
     right: max(8px, env(safe-area-inset-right));
+    z-index: var(--tl-layer-panels);
     justify-content: flex-end;
     gap: 2px;
     pointer-events: auto;
@@ -1092,8 +1093,12 @@
     height: var(--wf-dock-button-size);
 }
 .wf-dock-trigger.tlui-button { padding: 0; }
-.wf-dock :is(.wf-dock-trigger, .wf-sync-button) > svg { flex: none; width: 20px; height: 20px; }
+.wf-dock :is(.wf-dock-trigger, .wf-sync-button) > svg { flex: none; width: 16px; height: 16px; }
 .wf-dock-trigger[aria-expanded='true']::after { opacity: 1; }
+.wf-notebook .tlui-focus-button {
+    margin-top: max(46px, calc(env(safe-area-inset-top) + 42px));
+    margin-inline-start: 8px;
+}
 .wf-notebook .tlui-style-panel__wrapper {
     margin-top: calc(var(--wf-dock-button-size) + 14px);
     max-height: calc(100% - var(--wf-dock-button-size) - 22px);

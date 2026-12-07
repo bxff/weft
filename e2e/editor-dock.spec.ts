@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Locator } from '@playwright/test'
 import type { Editor, TLShapeId } from 'tldraw'
 import { useCloudMode } from './cloud-mode'
 
@@ -20,6 +20,64 @@ test('notebook panels dismiss with Escape and return focus to the trigger', asyn
     await expect(panel).toBeVisible()
 })
 
+test('the editor menu runs tldraw Undo and Redo and lists Weft shortcuts', async ({ page }) => {
+    const created = await page.request.post('/api/documents/new', { data: { name: 'Editor menu test' } })
+    expect(created.ok()).toBe(true)
+    const { id, doc } = await created.json()
+    await page.goto(`/app/${id}/${doc.pages[0].id}`)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    const shapeId = 'shape:menu-undo-test' as TLShapeId
+    await page.evaluate((id) => {
+        const { __weftEditor: editor } = window as unknown as { __weftEditor: Editor }
+        editor.markHistoryStoppingPoint('menu test shape')
+        editor.createShape({ id, type: 'geo', x: 90, y: 140 })
+    }, shapeId)
+    const shapePresent = () => page.evaluate((id) => {
+        const { __weftEditor: editor } = window as unknown as { __weftEditor: Editor }
+        return !!editor.getShape(id)
+    }, shapeId)
+    const menu = page.getByTestId('main-menu.button')
+    for (const [label, present] of [['Undo', false], ['Redo', true]] as const) {
+        await menu.press('Enter')
+        const edit = page.getByRole('menuitem', { name: 'Edit', exact: true })
+        await edit.focus()
+        await edit.press('ArrowRight')
+        await page.getByRole('menuitem', { name: new RegExp(`^${label}\\b`) }).press('Enter')
+        await expect.poll(shapePresent).toBe(present)
+    }
+    await menu.click()
+    await page.getByRole('menuitem', { name: 'Keyboard shortcuts', exact: true }).click()
+    const shortcuts = page.getByRole('dialog', { name: 'Keyboard shortcuts' })
+    await expect(shortcuts.getByText('reMarkable text', { exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(shortcuts).toBeHidden()
+})
+
+for (const [width, touch] of [[1440, false], [390, true]] as const) {
+    test.describe(`focus mode at ${width}px`, () => {
+        test.use({ viewport: { width, height: 720 }, hasTouch: touch, isMobile: touch })
+
+        test('keeps notebook sync accessible and the exit button reachable', async ({ page }) => {
+            await page.goto('/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')
+            await expect(page.getByTestId('sync-status')).toHaveText('synced')
+            const tools = page.getByTestId('tools.draw')
+            const activate = (control: Locator) => touch ? control.tap() : control.click()
+            await activate(page.getByTestId('main-menu.button'))
+            const preferences = page.getByRole('menuitem', { name: 'Preferences', exact: true })
+            if (touch) await preferences.tap()
+            else await preferences.hover()
+            await activate(page.getByRole('menuitemcheckbox', { name: /^Focus mode\b/i }))
+            await expect(tools).toBeHidden()
+            const sync = page.getByTestId('sync-toggle')
+            await activate(sync)
+            await expect(page.getByTestId('sync-panel')).toBeVisible()
+            await activate(sync)
+            await activate(page.getByRole('button', { name: 'Toggle focus mode', exact: true }))
+            await expect(tools).toBeVisible()
+        })
+    })
+}
+
 for (const width of [1440, 1280, 720, 390]) {
     test(`editor and toolbar controls are both clickable at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 720 })
@@ -40,8 +98,8 @@ for (const width of [1440, 1280, 720, 390]) {
             expect(bounds.width).toBeGreaterThanOrEqual(40)
             expect(bounds.height).toBe(40)
             const icon = (await toggle.locator('svg').boundingBox())!
-            expect(icon.width).toBe(20)
-            expect(icon.height).toBe(20)
+            expect(icon.width).toBe(16)
+            expect(icon.height).toBe(16)
         }
 
         for (const name of ['layers', 'history', 'template']) {
