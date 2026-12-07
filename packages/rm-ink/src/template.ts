@@ -26,6 +26,8 @@ export interface TemplateItem {
     fillColor?: string
     strokeColor?: string
     strokeWidth?: number | string
+    strokeDashArray?: number[]
+    antialiasing?: boolean
     // group
     boundingBox?: {
         x: number | string
@@ -184,11 +186,7 @@ export function evalTemplateExpr(expr: number | string, vars: Vars): number {
 // ---------- rendering ----------
 
 export interface TemplateRenderOptions {
-    /**
-     * Template design space. xochitl evaluates the DSL with the classic
-     * file-space page 1404 x 1872 and scales the result onto the panel
-     * (x2160/1872 on Paper Pro).
-     */
+    /** Native template design space, such as 1404 × 1872 or 1620 × 2160. */
     width: number
     height: number
     /**
@@ -197,9 +195,8 @@ export interface TemplateRenderOptions {
      */
     fillHeight?: number
     /**
-     * Visible viewport in template units. The live device shows the full
-     * panel (Paper Pro: x in [-108, 1512] around the 1404 design) and
-     * template items deliberately overdraw their design width.
+     * Rendered viewport in template units. The notebook editor fills its
+     * writable page, which can extend beyond the template design width.
      */
     viewportX?: number
     viewportWidth?: number
@@ -227,11 +224,8 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
     const vars: Vars = new Map([
         ['templateWidth', opts.width],
         ['templateHeight', opts.height],
-        // Intrinsics: where the design page sits inside the physical panel
-        // (Paper Pro: panel x ∈ [-108, 1512] around the 1404 design, so the
-        // paper origin is +108 from the panel's left edge). Used by e.g.
-        // Isometric / P Dots S to center patterns across the full panel.
-        ['paperOriginX', -(opts.viewportX ?? 0)],
+        // Top-left corner of the writable paper in template coordinates.
+        ['paperOriginX', opts.viewportX ?? 0],
         ['paperOriginY', 0],
     ])
     for (const entry of template.constants ?? []) {
@@ -249,7 +243,7 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
     const textColor = opts.textColor ?? '#9a9a9a'
     const parts: string[] = []
 
-    const renderItem = (item: TemplateItem, originX: number, originY: number): void => {
+    const renderItem = (item: TemplateItem, originX: number, originY: number, rowLimit = fillHeight): void => {
         try {
             switch (item.type) {
                 case 'text': {
@@ -293,10 +287,17 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                             ? ` transform="translate(${originX.toFixed(1)} ${originY.toFixed(1)})"`
                             : ''
                     const fill = templateColor(item.fillColor) ?? 'none'
-                    const outline = templateColor(item.strokeColor) ?? stroke
+                    // Native aliased dots use the fill color for their edges.
+                    // Leave SVG sampling enabled so fractional zoom keeps every dot.
+                    const aliasedFill = item.antialiasing === false && fill !== 'none'
+                    const outline = templateColor(item.strokeColor) ?? (aliasedFill ? fill : stroke)
                     const width = evalTemplateExpr(item.strokeWidth ?? 2, vars)
+                    const dash = Array.isArray(item.strokeDashArray) && item.strokeDashArray.length
+                        && item.strokeDashArray.every(n => Number.isFinite(n) && n > 0)
+                        ? ` stroke-dasharray="${item.strokeDashArray.join(' ')}"`
+                        : ''
                     parts.push(
-                        `<path d="${d.join(' ')}" fill="${fill}" stroke="${esc(outline)}" stroke-width="${Number.isFinite(width) && width >= 0 ? width : 2}"${transform}/>`,
+                        `<path d="${d.join(' ')}" fill="${fill}" stroke="${esc(outline)}" stroke-width="${Number.isFinite(width) && width >= 0 ? width : 2}"${dash}${transform}/>`,
                     )
                     return
                 }
@@ -327,7 +328,9 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                     const rows = item.repeat?.rows
                     if (rows !== undefined && bh > 0) {
                         if (rows === 'down' || rows === 'infinite') {
-                            for (let y = by; y < fillHeight; y += bh) ys.push(y)
+                            // Nested rows repeat within their parent cell. Only
+                            // their anchors are bounded, so a rule may overhang.
+                            for (let y = by; y < rowLimit; y += bh) ys.push(y)
                         } else if (rows === 'up') {
                             for (let y = by; y > -bh; y -= bh) ys.push(y)
                         } else {
@@ -358,8 +361,9 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                     }
                     if (xs.length === 0) xs.push(bx)
                     for (const y of ys) {
+                        const cellBottom = Math.min(rowLimit, y + bh)
                         for (const x of xs) {
-                            for (const child of item.children) renderItem(child, x, y)
+                            for (const child of item.children) renderItem(child, x, y, cellBottom)
                         }
                     }
                     if (prevPW === undefined) vars.delete('parentWidth')
