@@ -1780,7 +1780,22 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
         expect(relay.store.getFileRef(free, background.id)).toBeNull()
         expect(bytesEqual(readFileSync(join(freeTablet, `${background.id}.pdf`)), pdf)).toBe(true)
         await assertBytes(free, recent, freeTablet)
-        await fetchFromTablet(background, freeTablet)
+        const tabletPdf = join(freeTablet, `${background.id}.pdf`)
+        const heldPdf = tabletPdf + '.held'
+        renameSync(tabletPdf, heldPdf)
+        try {
+            const response = await content(free, background.id, 'fetch', 'POST')
+            expect(response.status).toBe(202)
+            expect(await response.json()).toMatchObject({ availability: 'fetching' })
+            expect(relay.store.getFileRef(free, background.id)).toBeNull()
+            expect((await content(free, background.id, 'file')).status).toBe(409)
+        } finally {
+            // The same tablet source keeps its previous mtime. The daemon
+            // must still notice that its accepted upload is no longer hosted.
+            renameSync(heldPdf, tabletPdf)
+        }
+        await until(async () => relay?.store.retentionState(free, background.id) === 'ready' ? true : null)
+        await assertBytes(free, background, freeTablet)
 
         // Test a source already in the catalogue, so it relies on the normal
         // source scheduler instead of the special first-fetch retry.

@@ -13,8 +13,10 @@ import {
   readSync,
   renameSync,
   rmSync,
+  statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { requireStorageHeadroom } from "./storage-headroom";
 
 function syncPath(path: string): void {
   const fd = openSync(path, "r");
@@ -67,7 +69,7 @@ export function* backupBlobReferences(db: Database) {
 
 /** A source blob can change after the database capture. Verify the copied
  * bytes against the captured rows before making the archive visible. */
-export function publishBackup(db: Database, filesDir: string, destDir: string, capsuleDir: string | null = null): string {
+export function publishBackup(db: Database, filesDir: string, destDir: string, capsuleDir: string | null = null, reserve = 0): string {
   destDir = resolve(destDir);
   if (capsuleDir) {
     const within = (parent: string, child: string) => {
@@ -79,6 +81,18 @@ export function publishBackup(db: Database, filesDir: string, destDir: string, c
     }
   }
   const created = mkdirSync(destDir, { recursive: true });
+  if (reserve) {
+    const pages = db.query<{ page_count: number }, []>("PRAGMA page_count").get()!.page_count;
+    const pageSize = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size;
+    // Budget for the captured DB and all of its referenced blobs before
+    // staging anything. This deliberately counts allocated SQLite pages.
+    let incoming = BigInt(pages) * BigInt(pageSize);
+    for (const blob of backupBlobReferences(db)) {
+      if (!Number.isSafeInteger(blob.size) || blob.size < 0) throw new Error("Invalid backup blob size");
+      incoming += BigInt(blob.size);
+    }
+    requireStorageHeadroom(destDir, reserve, incoming);
+  }
   const staging = mkdtempSync(join(destDir, ".incomplete-"));
   try {
     const dbPath = join(staging, "weft.db");
@@ -98,7 +112,10 @@ export function publishBackup(db: Database, filesDir: string, destDir: string, c
         const copy = join(files, blob.folder, name);
         const source = blob.folder === "capsules" ? capsuleDir : join(filesDir, blob.folder);
         if (!source) throw new Error("Cold capsule storage is unavailable");
-        copyFileSync(join(source, name), copy, constants.COPYFILE_EXCL);
+        const sourcePath = join(source, name);
+        if (reserve && statSync(sourcePath).size !== blob.size) throw new Error(`Backup blob differs from its saved revision: ${name}`);
+        requireStorageHeadroom(staging, reserve, blob.size);
+        copyFileSync(sourcePath, copy, constants.COPYFILE_EXCL);
         verifyAndSyncBlob(copy, blob.size, blob.digest, buffer);
       }
     } finally {

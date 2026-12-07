@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { requireStorageHeadroom } from "./storage-headroom";
 
 export type Capsule = { id: string; key: string; size: number; digest: string };
 export type CapsuleFrame = { kind: number; bytes: Buffer };
@@ -44,7 +45,8 @@ function readAll(fd: number, bytes: Uint8Array, eof = false): boolean {
   return true;
 }
 
-export function writeCapsule(directory: string, user: string, doc: string, frames: Iterable<CapsuleFrame>): Capsule {
+export function writeCapsule(directory: string, user: string, doc: string, frames: Iterable<CapsuleFrame>, reserve = 0): Capsule {
+  requireStorageHeadroom(directory, reserve);
   const id = randomBytes(32).toString("hex");
   const key = randomBytes(32);
   const path = capsulePath(directory, id);
@@ -56,6 +58,8 @@ export function writeCapsule(directory: string, user: string, doc: string, frame
   try {
     const frame = (kind: number, bytes: Buffer) => {
       if (bytes.length + 1 > MAX_FRAME) throw new Error("Cold capsule record is too large");
+      // Four-byte length, one encrypted kind byte, and a sixteen-byte tag.
+      requireStorageHeadroom(directory, reserve, bytes.length + 21);
       const cipher = createCipheriv("aes-256-gcm", key, nonce(index++));
       cipher.setAAD(identity);
       const head = Buffer.alloc(4);

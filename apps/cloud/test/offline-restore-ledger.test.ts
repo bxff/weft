@@ -315,7 +315,10 @@ test("restored relay can fetch its capsules while protecting a newer primary arc
     relay = withStartupLedger({ path: ledger, identity: deployment, generation: 0 }, () => startCloud({ port: 0, db: relayDb }));
     expect(relay.store.getFile(user, later)).toEqual(Uint8Array.from(source));
     expect(relay.store.startRetentionFetch(user, first)).toBe("fetching");
-    expect(relay.store.getFile(user, first)).toEqual(Uint8Array.from(source));
+    expect(relay.store.getFile(user, first)).toBeNull();
+    expect(relay.store.recordRetentionSync(user, first, { ...proof, openedAt: null }, due)).toBe(false);
+    expect(relay.store.putFile(user, first, source)).toBe(true);
+    expect(relay.store.recordRetentionSync(user, first, { ...proof, openedAt: null }, due)).toBe(true);
     expect(readdirSync(cold).sort()).toEqual(originalFiles);
     expect(readdirSync(join(relayDb + "-files", "capsules"))).toEqual([]);
 
@@ -333,7 +336,10 @@ test("restored relay can fetch its capsules while protecting a newer primary arc
       fs.writeFileSync(join(newCold, capsule!), encrypted);
       promoted.setRetentionArchiveDirectory(newCold);
       expect(promoted.startRetentionFetch(user, first)).toBe("fetching");
-      expect(promoted.getFile(user, first)).toEqual(Uint8Array.from(source));
+      expect(promoted.getFile(user, first)).toBeNull();
+      expect(promoted.recordRetentionSync(user, first, { ...proof, openedAt: null }, due)).toBe(false);
+      expect(promoted.putFile(user, first, source)).toBe(true);
+      expect(promoted.recordRetentionSync(user, first, { ...proof, openedAt: null }, due)).toBe(true);
       expect(existsSync(join(newCold, capsule!))).toBe(false);
       expect(existsSync(join(local, capsule!))).toBe(true);
     } finally { promoted.close(); }

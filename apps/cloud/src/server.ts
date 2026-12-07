@@ -33,6 +33,8 @@ import {
 } from "./auth";
 import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
+import { SourceProofBusy } from "./source-pressure";
+import { HOSTED_STORAGE_RESERVE, isStorageCapacityError, StorageHeadroomError } from "./storage-headroom";
 import { HostedSyncWindow, isRetentionReceipt } from "./sync-window";
 import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
 import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
@@ -296,8 +298,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   let deletion: ReturnType<typeof startAccountDeletion> | null = null;
   let stopping = false;
   const dbPath = opts.db ?? ":memory:";
+  const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
   const store = new CloudStore(dbPath, { nativeTextConvergence });
   store.guardDeletionLedgerStartup(dbPath, process.env, prepared?.snapshot);
+  if (process.env.CLERK_SECRET_KEY || CAPACITY_BYTES > 0 || process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS?.trim() ||
+      process.env.WEFT_RETENTION_CAPSULE_DIR) {
+    store.setStorageHeadroom(HOSTED_STORAGE_RESERVE);
+  }
   const syncWindow = new HostedSyncWindow(store, process.env);
   const writes = new Map<string, number>();
   const writingAccount = new WeakMap<Request, string>();
@@ -479,8 +486,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   // Deliberately not per-user: N accounts x quota can exceed a fixed disk, and
   // a runaway storage bug grows the total regardless of account. The watermark
   // bounds both.
-  const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
-
   // WEFT_ADMIN_USERS = comma-separated user ids; /api/admin/* answers only for
   // those users (404 for everyone else, indistinguishable from a missing
   // route). Unset/empty = the endpoints don't exist.
@@ -588,7 +593,21 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       reason: "capacity",
     }, 503);
   };
-  const atCapacity = (uid: string): Response | null => {
+  const physicalCapacityPause = (): Response => {
+    counters.capacity++;
+    return json({ error: "server storage is full; try again when space is available", reason: "capacity" }, 507);
+  };
+  const seedSnapshotForRead = (user: string, doc: string, page: string): boolean => {
+    if (!store.hasDatabaseHeadroom()) return false;
+    try { store.seedSnapshotFromBlob(user, doc, page); }
+    catch (error) {
+      if (isStorageCapacityError(error)) return false;
+      throw error;
+    }
+    return true;
+  };
+  const atCapacity = (uid: string, incoming = 0): Response | null => {
+    if (!store.hasDatabaseHeadroom(incoming)) return physicalCapacityPause();
     if (CAPACITY_BYTES <= 0) return null;
     const total = store.totalUsageBytes();
     if (total >= CAPACITY_BYTES * 0.85) {
@@ -613,15 +632,15 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     doc && store.isDocExcluded(uid, doc)
       ? json({ error: "this document is excluded from sync", reason: "excluded" }, 403)
       : null;
-  const uploadGuard = (uid: string, doc?: string): Response | null =>
-    excludedUpload(uid, doc) ?? atCapacity(uid);
+  const uploadGuard = (uid: string, doc?: string, incoming = 0): Response | null =>
+    excludedUpload(uid, doc) ?? atCapacity(uid, incoming);
   const storageGuard = (
     uid: string,
     incoming: number,
     doc?: string,
     cls: StorageClass = "created",
   ): Response | null =>
-    uploadGuard(uid, doc) ??
+    uploadGuard(uid, doc, incoming) ??
     (overQuota(uid, cls, incoming) ? quotaError(uid, cls) : null);
   const respondToAdmission = <T>(write: () => T): T | Response => {
     try { return write(); }
@@ -1327,6 +1346,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if ("error" in body) return body.error;
           const report = sanitizeFailureReport(JSON.parse(body.text));
           if (!report) return json({ error: "bad report" }, 400);
+          if (!store.hasDatabaseHeadroom(Buffer.byteLength(body.text))) return physicalCapacityPause();
           store.putFailureReport(user, report);
           return json({ ok: true });
         }
@@ -2108,25 +2128,23 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const body = await readBytes(req, 128 * 1024 * 1024, touchDevice);
           if ("error" in body) return body.error;
           const mime = req.headers.get("content-type") ?? "application/pdf";
-          // source files bill the SOURCES class (their own quota). Exclusion +
-          // global-capacity guards first (LRU eviction below can't relieve
-          // those); an excluded doc 403s, a service-wide capacity stop 507s.
-          if (doc && store.isDocExcluded(user, doc)) {
-            return json(
-              { error: "this document is excluded from sync", reason: "excluded" },
-              403,
-            );
-          }
-          {
-            const cap = atCapacity(user);
-            if (cap) return cap;
-          }
-          // Per-user source replacement and any colder evictions publish together.
+          const sourceLimit = () => {
+            // Recheck the mutable gates after off-thread proof, just before
+            // the synchronous source transaction stages or retires any file.
+            if (store.isDocExcluded(user, doc)) {
+              throw json({ error: "this document is excluded from sync", reason: "excluded" }, 403);
+            }
+            const capacity = atCapacity(user);
+            if (capacity) throw capacity;
+            return quotaFor(user, "sources");
+          };
           try {
-            if (!store.putFile(user, doc, body.bytes, mime, quotaFor(user, "sources"), syncWindow.sourceArchives(user))) {
+            if (!await store.putHostedFile(user, doc, body.bytes, mime, sourceLimit, syncWindow.sourceArchives(user), req.signal)) {
               return quotaError(user, "sources");
             }
           } catch (error) {
+            if (error instanceof Response) return error;
+            if (error instanceof SourceProofBusy) return json({ error: error.message }, 503, { "retry-after": "1" });
             if (error instanceof ImportError) return json({ error: error.message }, error.status);
             throw error;
           }
@@ -2429,7 +2447,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json(range, 200, receiptHeaders);
         }
         if (endpoint === "ops" && req.method === "GET") {
-          store.seedSnapshotFromBlob(user, doc, page);
+          seedSnapshotForRead(user, doc, page);
           const since = Number(url.searchParams.get("since") ?? 0);
           // Truncation-gap signal (#52): a cursor below the page's floor (the
           // highest op seq retention deleted) predates the retained log — a
@@ -2645,7 +2663,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
           // a legacy blob page must receive its content, not a 404-empty page.
-          store.seedSnapshotFromBlob(user, doc, page);
+          if (!seedSnapshotForRead(user, doc, page)) {
+            const legacy = store.readUnseededLegacyCheckpoint(user, doc, page);
+            if (legacy) return new Response(legacy as unknown as BodyInit, { headers: {
+              "content-type": "application/octet-stream", "cache-control": "private, no-store",
+              "x-weft-snapshot-authority": snapshotAuthority, ...CORS,
+            } });
+          }
           const snap = store.latestSnapshotReference(user, doc, page, true);
           // 204, not 404: "no snapshot yet" is the NORMAL bootstrap answer
           // for ops-only and empty pages — a 404 makes the browser log a
@@ -2700,7 +2724,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/history$/.exec(path);
       if (historyMatch && req.method === "GET") {
         const { doc, page } = pageParams(historyMatch);
-        store.seedSnapshotFromBlob(user, doc, page); // 5d: legacy blob = base
+        seedSnapshotForRead(user, doc, page); // 5d: legacy blob = base
         // bounded response (keep-all logs grow forever): newest `limit` ops,
         // ascending; ?limit= clamped to [1, 5000], default 1000.
         const rawLimit = Number(url.searchParams.get("limit") ?? 1000);
@@ -2725,11 +2749,16 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       );
       if (atMatch && req.method === "GET") {
         const { doc, page } = pageParams(atMatch);
-        store.seedSnapshotFromBlob(user, doc, page); // 5d: legacy blob = base
         const seqParam = url.searchParams.get("seq");
         const seq = Number(seqParam);
         if (seqParam === null || !Number.isInteger(seq) || seq < 0) {
           return json({ error: "seq must be a non-negative integer" }, 400);
+        }
+        if (!seedSnapshotForRead(user, doc, page)) {
+          const legacy = store.readUnseededLegacyCheckpoint(user, doc, page);
+          if (legacy) return new Response(legacy as unknown as BodyInit, { headers: {
+            "content-type": "application/octet-stream", "x-snapshot-op-seq": "0", ...CORS,
+          } });
         }
         let state: ReturnType<typeof store.stateAt>;
         try {
@@ -3193,11 +3222,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (err instanceof InkIdentityConflict) {
         return json({ error: "ambiguous-tablet-ink" }, 422);
       }
-      if (err instanceof Error && "code" in err &&
-          (err.code === "ENOSPC" || err.code === "EDQUOT" || err.code === "SQLITE_FULL")) {
-        counters.capacity++;
+      if (err instanceof StorageHeadroomError) return physicalCapacityPause();
+      if (isStorageCapacityError(err)) {
         console.error("weft-cloud: storage exhausted:", err.code);
-        return json({ error: "server storage is full; try again when space is available", reason: "capacity" }, 507);
+        return physicalCapacityPause();
       }
       reportError(err, { origin: "route" });
       console.error("weft-cloud: route error:", err);

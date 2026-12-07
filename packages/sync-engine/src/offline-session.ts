@@ -2508,7 +2508,9 @@ export class OfflineSession {
         if (!active()) return false
         if (resetExactAuthority && (!checkpoint || !isImagePublicationAuthority(snapshotAuthority) ||
             exactScope !== snapshotScope)) throw this.heldForRelayAuthority()
-        if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot) {
+        // An unseeded legacy blob has no stored checkpoint sequence. A
+        // zero-cursor body can still carry current bytes while storage is paused.
+        if (snap && sinceSnapshot !== undefined && snap.seq <= sinceSnapshot && !(snap.seq === 0 && sinceSnapshot === 0)) {
             resetInkHistory = true
             snap = null
         }
@@ -2653,7 +2655,7 @@ export class OfflineSession {
             candidateSnapshot === this.lastSnapshotSeq && candidateCursor === this.opCursor
         const replacement = snap ? decodeSnapshot(snap.bytes) : null
         let replace = !!snap
-        const checkSnapshotEcho = freshOrdinarySnapshot ? !canonicalOrdinaryOverlay : verifyLegacySnapshot
+        const checkSnapshotEcho = freshOrdinarySnapshot ? !canonicalOrdinaryOverlay : verifyLegacySnapshot || snap?.seq === 0
         if (checkSnapshotEcho && !reset && !freshExactSnapshot &&
             snap && replacement && snap.seq === this.lastSnapshotSeq && !snap.revert) {
             const local = this.baseDoc.serialize()

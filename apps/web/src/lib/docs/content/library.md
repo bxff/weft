@@ -27,7 +27,7 @@ On the Free window, recent notebooks and PDFs sync as soon as you pair your tabl
 
 Opening a document online renews its 50 days once sync finishes. After that window, Weft can take the document offline if the tablet has all its pages and attachments, there are no pending edits, and a separate backup matches its editable history. If nothing can safely make room under the byte cap, the upload pauses.
 
-**On tablet** means Weft needs your tablet to open that document. Open it on the connected tablet or select it in the library to bring back the same notebook. The label only describes Weft’s copy. Before resetting your tablet, [make a USB backup](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md). A hosted export skips tablet-only files.
+**On tablet** means Weft needs your tablet to open that document. Open it on the connected tablet or select it in the library to bring back the same notebook. The tablet uploads its PDF again when Weft needs the background. The label only describes Weft’s copy. Before resetting your tablet, [make a USB backup](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md). A hosted export skips tablet-only files.
 
 ## Missing PDF background
 

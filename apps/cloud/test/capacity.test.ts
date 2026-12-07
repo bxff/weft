@@ -14,8 +14,14 @@
  *    via the admin endpoint.
  */
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { RmDocument } from "@weft/rm-format";
+import { HttpTransport, decodeSnapshot } from "@weft/sync-engine";
 import { startCloud, type CloudServer } from "../src/server";
+import { HOSTED_STORAGE_RESERVE } from "../src/storage-headroom";
 
 let server: CloudServer | null = null;
 afterEach(() => {
@@ -49,6 +55,73 @@ test("watermark disabled (default): huge totals never trip anything", async () =
   delete process.env.WEFT_CAPACITY_BYTES;
   const base = start();
   expect((await putPage(base, "u1", "d1", 50_000)).status).toBe(200);
+});
+
+test("physical headroom uses available blocks on the destination and preserves reads", async () => {
+  const root = fs.mkdtempSync(join(tmpdir(), "weft-headroom-"));
+  const database = join(root, "live.db");
+  const files = database + "-files";
+  const stat = fs.statfsSync(root, { bigint: true });
+  let constrained: "database" | "files" | undefined;
+  let blocks = BigInt(HOSTED_STORAGE_RESERVE / 4096 + 1);
+  const stats = spyOn(fs, "statfsSync").mockImplementation((path) => {
+    const target = String(path);
+    const limited = constrained === "files" ? target.startsWith(files) : constrained === "database" && !target.startsWith(files);
+    return { ...stat, bsize: 4096n, bfree: 1_000_000n,
+      bavail: limited ? blocks : 1_000_000n };
+  });
+  try {
+    process.env.CLOUD_DEV_USER = "1";
+    process.env.WEFT_CAPACITY_BYTES = "1000000";
+    server = startCloud({ db: database, port: 0 });
+    const base = `http://localhost:${server.port}`;
+    const legacy = RmDocument.empty(crypto.randomUUID()).serialize();
+    server.store.putPage("u1", "d1", "p1", "", legacy, "fixture");
+    expect(server.store.putFile("u1", "existing", Uint8Array.of(8))).toBe(true);
+
+    constrained = "database";
+    const page = await putPage(base, "u1", "d2", 8192);
+    expect(page.status).toBe(507);
+    expect(await page.json()).toMatchObject({ reason: "capacity" });
+
+    blocks -= 2n;
+    const client = new HttpTransport({ baseUrl: base, getAuthToken: () => "dev:u1" });
+    try {
+      for (const since of [undefined, 0]) {
+        const checkpoint = await client.getSnapshot("d1", "p1", since);
+        expect(checkpoint).toMatchObject({ seq: 0, opSeq: 0, complete: false });
+        expect(decodeSnapshot(checkpoint!.bytes).rm).toEqual(legacy);
+      }
+      expect(await client.opsSince("d1", "p1", 0, 0)).toEqual([]);
+    } finally { client.close(); }
+    const path = `${base}/api/documents/d1/pages/p1`;
+    const at = await fetch(path + "/at?seq=2", { headers: h("u1") });
+    expect(at.status).toBe(200);
+    expect(at.headers.get("x-snapshot-op-seq")).toBe("0");
+    expect(decodeSnapshot(new Uint8Array(await at.arrayBuffer())).rm).toEqual(legacy);
+    const history = await fetch(path + "/history", { headers: h("u1") });
+    expect(history.status).toBe(200);
+    expect(await history.json()).toEqual({ points: [], floor: 0, head: 0 });
+    expect(server.store.latestSnapshotSeq("u1", "d1", "p1")).toBe(0);
+
+    constrained = "files";
+    blocks += 2n;
+    const source = await fetch(`${base}/api/documents/existing/file`, {
+      method: "PUT", headers: h("u1"), body: new Uint8Array(8192),
+    });
+    expect(source.status).toBe(507);
+    expect(await source.json()).toMatchObject({ reason: "capacity" });
+    const read = await fetch(`${base}/api/documents/existing/file`, { headers: h("u1") });
+    expect(read.status).toBe(200);
+    expect(new Uint8Array(await read.arrayBuffer())).toEqual(Uint8Array.of(8));
+    expect(fs.readdirSync(files).filter(name => /^[a-f0-9]{64}$/.test(name))).toHaveLength(1);
+  } finally {
+    server?.stop();
+    server?.store.close();
+    server = null;
+    stats.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("85%: growing writes 507 with reason=capacity for EVERYONE; reads keep working", async () => {

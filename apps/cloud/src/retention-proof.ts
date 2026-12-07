@@ -55,7 +55,7 @@ export type RetentionSyncProof = {
 };
 
 export function retentionProof(store: CloudStore, user: string, doc: RetentionDocument, sources: number,
-  { allowBlank = false, verifySource = true } = {}) {
+  { verifySource = true } = {}) {
   if (!doc.pages?.length || new Set(doc.pages.map(page => page.id)).size !== doc.pages.length) return null;
   const ref = store.getFileRef(user, doc.id);
   const expectsSource = doc.type !== "notebook" || sources > 0;
@@ -64,7 +64,7 @@ export function retentionProof(store: CloudStore, user: string, doc: RetentionDo
   const pages = [];
   for (const page of doc.pages) {
     const body = store.readRecoveryPage(user, doc.id, page.id, null, null, { omitNativeBytes: true })?.body;
-    if ((!body && !allowBlank) || body?.missingAssets.length) return null;
+    if (body?.missingAssets.length) return null;
     const required = new Map(body?.assets.map(asset => [asset.name, asset.sha256]));
     const assets: [string, string][] = [], assetMetadata = [];
     for (const asset of store.retainedAssets(user, doc.id, page.id)) {
