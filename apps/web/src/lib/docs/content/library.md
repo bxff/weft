@@ -5,16 +5,18 @@ description: Import files and carry handwriting from one PDF draft to the next.
 
 ## Import a file
 
-In the [library](/library), open the folder where you want the file and choose **Import files**, or drag the file into the folder. A self-contained reMarkable v6 `.rm` file imports as a one-page notebook. Pages that depend on separate image files cannot be imported on their own.
-
-If handwriting appears without its PDF background, open the document on the connected tablet. In [Settings → Storage & sync](/settings), choose **Check again** to see whether the relay has the PDF. For an EPUB, the tablet sends the PDF preview it generates when you open the book.
+Drop a PDF into a folder in [your library](/library), or choose **Import files**. You can also import a single reMarkable v6 `.rm` page as a notebook if the page has no linked images.
 
 ## Carry handwritten notes into a revised PDF
 
-Drop the new PDF onto the annotated original, or choose **Revise…** on the original. Weft saves a separate draft and leaves the original in your library.
+Drop the new PDF onto the annotated original, or choose **Revise…** on the original. You get a separate draft. Your original stays in the library.
 
-Once the original pages have synced, Weft matches pages that are identical and unique in both PDFs. Inserted pages start without notes.
+Weft copies notes onto pages that match exactly and appear only once in each PDF. For a changed or repeated page, choose where its handwriting should go in **Review**, or skip it. Choose **Save new draft** when you’re done. Copied strokes stay editable at their original positions.
 
-If Weft asks you to review a page, choose **Review**. Pick the destination for its handwriting, or skip it. The comparison shows the last tablet preview when available. **Open handwriting** opens the original notes. Choose **Save new draft** when you’re done.
+Each PDF can be up to 650 pages and 32 MiB. Sync the original pages before revising the PDF. To send the draft back to the tablet, its companion must support PDF import.
 
-Notes stay editable at their original coordinates. Each PDF can contain up to 650 pages and be up to 32 MiB. Syncing the new draft to a tablet requires a companion version with PDF import support.
+## Missing PDF background
+
+If you can see the handwriting but the PDF is blank, open the document on the connected tablet. Then choose **Check again** under [Settings → Storage & sync](/settings). For EPUBs, the tablet sends a PDF preview when you open the book.
+
+Check whether the PDF or its folder is excluded from sync before waiting for it to upload.
