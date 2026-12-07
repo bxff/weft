@@ -4,9 +4,9 @@
 </script>
 
 <footer class="wf-bottombar">
-    <span class="wf-foot-brand">weft</span>
+    <a class="wf-foot-brand" href={source} aria-label="Weft on GitHub">weft</a>
     <span class="wf-foot-meta text-right">
-        <a href={source}>bxff/weft</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Hosted Terms</a> ·
+        <a href="/privacy">Privacy</a> · <a href="/terms">Hosted Terms</a> ·
         made by <a href={author}>musaab.io</a>
     </span>
 </footer>
