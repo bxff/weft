@@ -1,0 +1,25 @@
+[package]
+name = "weft-tablet"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+humantime = "2"
+libc = "0.2"
+png = "0.17"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+yamux = "0.13"
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

@@ -1,0 +1,415 @@
+use crate::{awake_duration, document_id, geometry, lease_id, process, valid_destination};
+use anyhow::{bail, ensure, Context, Result};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tempfile::NamedTempFile;
+use tokio::{io, process::Command, time::Instant};
+
+const HELPER: &str = "/home/root/.local/bin/weft-tablet";
+const SSH_OPTS: &[&str] = &[
+    "-a",
+    "-x",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ConnectionAttempts=1",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=2",
+];
+
+pub const HELP: &str =
+    "weft-tablet [--host SSH_ALIAS] [--wait 180s] [--rotate auto|0|90|180|270] COMMAND
+
+  doctor                         Report tablet, Wi-Fi wake and input capabilities
+  status                         Check SSH once and print JSON
+  orientation                    Print the current clockwise capture rotation
+  display-state                  Print Xochitl's display power state
+  power-log                      Show kernel suspend counters and recent events
+  keep-awake DURATION            Hold a temporary kernel wake lock
+  allow-suspend ID               Release a temporary kernel wake lock
+  wake [--ssh-only]              Wait for SSH and optionally wake the display
+  sleep                          Ask Xochitl for normal sleep
+  ssh [COMMAND ...]              Open a shell or run an SSH command
+  install TABLET_BINARY          Upload and verify the tablet helper
+  screenshot [FILE.png|-]        Capture the tablet's screen as PNG
+  documents [FOLDER_ID]          List native documents as JSON
+  export-pdf DOC_ID [FILE.pdf|-]  Export a PDF using the tablet's stock renderer
+  tap X Y                        Touch one point
+  hold X Y                       Press and hold
+  swipe X1 Y1 X2 Y2              Swipe between two points
+  pen X Y [X2 Y2 ...]            Draw with the emulated pen
+  zoom in|out [X Y]              Perform a two-finger pinch around a point
+
+Coordinates are fractions of the screenshot, with (0,0) at the top left.
+The default OpenSSH alias is weft-tablet. See README.md for setup and wake behavior.
+";
+
+pub struct Options {
+    host: String,
+    wait: Duration,
+    rotation: String,
+}
+
+impl Options {
+    pub fn parse(mut args: &[String]) -> Result<(Self, &[String])> {
+        let mut options = Self {
+            host: std::env::var("WEFT_TABLET_HOST")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "weft-tablet".into()),
+            wait: Duration::from_secs(180),
+            rotation: "auto".into(),
+        };
+        while let Some((argument, rest)) = args.split_first() {
+            match argument.as_str() {
+                "--" => return Ok((options, rest)),
+                "--help" | "-h" => return Ok((options, &[])),
+                _ if !argument.starts_with('-') => break,
+                _ => {}
+            }
+            let (flag, value) = if let Some((flag, value)) = argument.split_once('=') {
+                args = rest;
+                (flag, value)
+            } else {
+                let (value, tail) = rest
+                    .split_first()
+                    .with_context(|| format!("missing value for {argument}"))?;
+                args = tail;
+                (argument.as_str(), value.as_str())
+            };
+            match flag {
+                "--host" | "-host" => options.host = value.into(),
+                "--wait" | "-wait" => options.wait = humantime::parse_duration(value)?,
+                "--rotate" | "-rotate" => options.rotation = value.into(),
+                _ => bail!("unknown option {flag}"),
+            }
+        }
+        Ok((options, args))
+    }
+
+    fn ssh(&self, args: &[&str]) -> Command {
+        let mut command = process::command("ssh");
+        command.args(SSH_OPTS).args(["-T", &self.host]).args(args);
+        command
+    }
+
+    async fn check_route(&self) -> Result<()> {
+        let response = process::output(
+            process::command("ssh").args(["-G", &self.host]),
+            Duration::from_secs(4),
+        )
+        .await
+        .context("read OpenSSH configuration")?;
+        ensure!(
+            response.status.success(),
+            "read OpenSSH configuration: {}",
+            String::from_utf8_lossy(&response.stderr).trim()
+        );
+        let config = String::from_utf8_lossy(&response.stdout);
+        ensure!(
+            !config
+                .lines()
+                .any(|line| line.starts_with("hostname 10.11.99.")),
+            "use the tablet's Wi-Fi address or its VPS SSH alias"
+        );
+        Ok(())
+    }
+
+    async fn probe(&self, wait: Duration) -> Result<()> {
+        let output =
+            process::output(&mut self.ssh(&["true"]), wait.min(Duration::from_secs(14))).await?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
+    async fn wait_for_ssh(&self) -> Result<()> {
+        let started = Instant::now();
+        let mut announced = false;
+        loop {
+            let error = match self
+                .probe(self.wait.saturating_sub(started.elapsed()))
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let message = format!("{error:#}");
+            if [
+                "Host key verification failed",
+                "REMOTE HOST IDENTIFICATION HAS CHANGED",
+                "Permission denied (",
+                "no matching host key type",
+                "Could not resolve hostname",
+                "Bad configuration option",
+            ]
+            .iter()
+            .any(|reason| message.contains(reason))
+            {
+                return Err(error.context(format!("SSH setup for {}", self.host)));
+            }
+            let remaining = self.wait.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(error.context(format!(
+                    "tablet SSH unavailable after {}",
+                    humantime::format_duration(self.wait)
+                )));
+            }
+            if !announced {
+                eprintln!("Waiting for the tablet to wake and accept SSH through the VPS.");
+                announced = true;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(1250))).await;
+        }
+    }
+
+    async fn call(&self, args: &[&str]) -> Result<()> {
+        process::check(self.ssh(args).stdin(Stdio::null()), Duration::from_secs(25)).await
+    }
+
+    async fn download(
+        &self,
+        args: &[&str],
+        path: &str,
+        max: u64,
+        seconds: u64,
+        verify: fn(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        let output = Path::new(path);
+        let mut file = if path == "-" {
+            NamedTempFile::new()?
+        } else {
+            let parent = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            NamedTempFile::new_in(parent)?
+        };
+        let upload = file.reopen()?;
+        let child = self
+            .ssh(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        process::bounded(
+            child,
+            Duration::from_secs(seconds),
+            |mut child| async move {
+                let mut writer = tokio::fs::File::from_std(upload);
+                let stdout = child.stdout.take().context("missing SSH stdout")?;
+                let count =
+                    io::copy(&mut io::AsyncReadExt::take(stdout, max + 1), &mut writer).await?;
+                ensure!(count <= max, "download exceeded its size limit");
+                io::AsyncWriteExt::flush(&mut writer).await?;
+                let status = child.wait().await?;
+                ensure!(status.success(), "SSH download failed: {status}");
+                Ok::<_, anyhow::Error>(())
+            },
+        )
+        .await??;
+        let contents = file.as_file_mut();
+        contents.seek(SeekFrom::Start(0))?;
+        verify(contents)?;
+        if path == "-" {
+            contents.seek(SeekFrom::Start(0))?;
+            std::io::copy(contents, &mut std::io::stdout().lock())?;
+        } else {
+            file.persist(output)?;
+        }
+        Ok(())
+    }
+
+    async fn install(&self, path: &str) -> Result<()> {
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && (1..=32 << 20).contains(&metadata.len()),
+            "expected a tablet executable file between 1 byte and 32 MiB"
+        );
+        let script = format!(
+            r#"set -eu
+umask 077
+[ "$(id -u)" -eq 0 ]
+dir=/home/root/.local/bin
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.weft-tablet.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp"
+[ "$(wc -c <"$tmp")" -eq {} ]
+chmod 700 "$tmp"
+"$tmp" device-check
+mv -f "$tmp" "$dir/weft-tablet"
+"#,
+            metadata.len()
+        );
+        process::check(
+            self.ssh(&[&script]).stdin(Stdio::from(file)),
+            Duration::from_secs(90),
+        )
+        .await
+    }
+}
+
+pub async fn run(options: Options, command: &str, args: &[String]) -> Result<()> {
+    ensure!(
+        valid_destination(&options.host) && options.wait >= Duration::from_secs(1),
+        "a valid SSH alias and a wait of at least one second are required"
+    );
+    geometry::rotation(&options.rotation)?;
+    match command {
+        "doctor" | "sleep" | "status" | "orientation" | "display-state" | "power-log" => {
+            ensure!(args.is_empty(), "usage: {command}")
+        }
+        "keep-awake" | "allow-suspend" | "install" => {
+            ensure!(args.len() == 1, "usage: {command} ARGUMENT")
+        }
+        "wake" => ensure!(
+            args.is_empty() || args == ["--ssh-only"],
+            "usage: wake [--ssh-only]"
+        ),
+        "screenshot" => ensure!(args.len() <= 1, "usage: screenshot [FILE.png|-]"),
+        "tap" | "hold" | "swipe" | "pen" | "zoom" => {
+            geometry::points(command, args)?;
+        }
+        "documents" => ensure!(
+            args.is_empty() || (args.len() == 1 && document_id(&args[0])),
+            "usage: documents [FOLDER_ID]"
+        ),
+        "export-pdf" => ensure!(
+            (1..=2).contains(&args.len()) && document_id(&args[0]),
+            "usage: export-pdf DOC_ID [FILE.pdf|-]"
+        ),
+        "ssh" => {}
+        _ => bail!("unknown command {command}; see --help"),
+    }
+    let duration = (command == "keep-awake")
+        .then(|| awake_duration(&args[0]))
+        .transpose()?;
+    if command == "allow-suspend" {
+        ensure!(lease_id(&args[0]), "invalid wake-lock ID");
+    }
+    options.check_route().await?;
+    if command == "status" {
+        let result = options.probe(Duration::from_secs(14)).await;
+        let mut status = serde_json::json!({"host": options.host, "reachable": result.is_ok()});
+        if let Err(error) = &result {
+            status["error"] = format!("{error:#}").into();
+        }
+        println!("{status}");
+        return result.context("tablet SSH unavailable");
+    }
+    if !matches!(command, "doctor" | "sleep") {
+        options.wait_for_ssh().await?;
+    }
+    match command {
+        "doctor" => options.call(&[include_str!("diagnostics.sh")]).await,
+        "ssh" => Err(std::process::Command::new("ssh")
+            .args(SSH_OPTS)
+            .arg(&options.host)
+            .args(args)
+            .exec()
+            .into()),
+        "wake" if args.is_empty() => {
+            options.call(&[HELPER, "request-wake"]).await?;
+            println!("Tablet SSH and display are ready.");
+            Ok(())
+        }
+        "wake" => {
+            println!("Tablet SSH is ready.");
+            Ok(())
+        }
+        "sleep" => options.call(&[HELPER, "request-sleep"]).await,
+        "orientation" => options.call(&[HELPER, "read-orientation"]).await,
+        "display-state" => options.call(&[HELPER, "read-display-state"]).await,
+        "power-log" => options.call(&[HELPER, "kernel-power-log"]).await,
+        "keep-awake" => {
+            let nanoseconds = duration.context("missing duration")?.as_nanos();
+            options
+                .call(&[HELPER, "hold-kernel-awake", &format!("{nanoseconds}ns")])
+                .await
+        }
+        "allow-suspend" => {
+            options
+                .call(&[HELPER, "release-kernel-awake", &args[0]])
+                .await
+        }
+        "documents" => {
+            let mut call = vec![HELPER, "native-export", "documents"];
+            call.extend(args.iter().map(String::as_str));
+            options.call(&call).await
+        }
+        "export-pdf" => {
+            let default = format!("{}.pdf", args[0]);
+            let path = args.get(1).unwrap_or(&default);
+            options
+                .download(
+                    &[HELPER, "native-export", "pdf", &args[0]],
+                    path,
+                    256 << 20,
+                    300,
+                    validate_pdf,
+                )
+                .await
+        }
+        "screenshot" => {
+            options
+                .download(
+                    &[HELPER, "capture", &options.rotation],
+                    args.first().map_or("tablet.png", String::as_str),
+                    24 << 20,
+                    45,
+                    validate_png,
+                )
+                .await
+        }
+        "install" => options.install(&args[0]).await,
+        _ => {
+            let mut call = vec![HELPER, "input", &options.rotation, command];
+            call.extend(args.iter().map(String::as_str));
+            options.call(&call).await
+        }
+    }
+}
+
+fn validate_png(file: &mut File) -> Result<()> {
+    let mut reader = png::Decoder::new(file).read_info()?;
+    let size = reader.info().size();
+    ensure!(
+        (1..=3000).contains(&size.0) && (1..=3000).contains(&size.1),
+        "invalid screenshot dimensions"
+    );
+    reader.next_frame(&mut vec![0; reader.output_buffer_size()])?;
+    reader.finish()?;
+    Ok(())
+}
+
+fn validate_pdf(file: &mut File) -> Result<()> {
+    let mut header = [0; 5];
+    file.read_exact(&mut header)?;
+    ensure!(&header == b"%PDF-", "tablet did not return a PDF");
+    let len = file.metadata()?.len().min(4096);
+    file.seek(SeekFrom::End(-(len as i64)))?;
+    let mut trailer = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut trailer)?;
+    while trailer.last().is_some_and(u8::is_ascii_whitespace) {
+        trailer.pop();
+    }
+    ensure!(
+        trailer.ends_with(b"%%EOF"),
+        "tablet returned an incomplete PDF"
+    );
+    Ok(())
+}
