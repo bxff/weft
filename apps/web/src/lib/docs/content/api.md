@@ -1,23 +1,21 @@
 ---
 title: API
-description: Create notebooks, edit native page text, and follow changes over HTTP.
+description: Create notebooks, edit page text, and read native pages over HTTP.
 ---
 
 ## Connect
 
-Create an API key in [Settings → Devices & API keys](/settings/keys). It can read
-and change your notes. Keep it on your own machine or server. Revoke it from
-Settings when you’re done.
+Create a key in [Devices & API keys](/settings/keys) and export it as `WEFT_API_KEY`.
+The key can read and edit your notebooks. Keep it on your machine or server.
 
-Export `WEFT_API_KEY` in your shell. Use your own relay URL if you self-host.
+List your notebooks (use your relay’s URL if you self-host).
 
 ```sh
 WEFT_URL=https://api.weft.page
 curl -fsS -H "x-api-key: $WEFT_API_KEY" "$WEFT_URL/api/documents"
 ```
 
-The response contains a `documents` array. For an existing notebook, take its
-`id` and a `pages[].id` from that list.
+Use `documents[].id` for the notebook and `pages[].id` from that notebook for a page.
 
 ## Create a notebook
 
@@ -26,24 +24,20 @@ curl -fsS -H "x-api-key: $WEFT_API_KEY" -H 'Content-Type: application/json' \
   -d '{"name":"Field notes","kind":"notebook"}' "$WEFT_URL/api/documents/new"
 ```
 
-Use the returned `id` and `doc.pages[0].id` for the first page. Set `parent` to
-a folder ID to file the notebook there. To create a folder, use `"kind":"folder"`.
+The response includes the notebook ID (`id`) and its first page ID (`doc.pages[0].id`).
+To put the notebook in a folder, include the folder ID as `parent`. To create a folder, send `"kind":"folder"`.
 
-If your script retries requests, generate a lowercase UUID once and send it as
-`id` on every attempt. An existing ID returns `409`. Look up that ID in the
-notebook list to confirm creation. Omitting `id` creates a new notebook on each call.
+Without an `id`, each request creates a new notebook. For a script that retries, generate a lowercase UUID and reuse it as `id`. If a retry returns `409`, check the notebook list for that ID.
 
 ## Edit page text
 
-Set `DOC_ID` and `PAGE_ID` to the IDs from the notebook list, then export the URL.
+Set `DOC_ID` and `PAGE_ID` to the notebook and page you want to edit.
 
 ```sh
 export PAGE="$WEFT_URL/api/documents/$DOC_ID/pages/$PAGE_ID"
 ```
 
-`GET $PAGE/text` returns two strings, `text` and `revision`. To edit the native
-typed column, send the revision you read and the text you want with `PUT`.
-This Python example uses the standard library.
+Read the page’s typed text and its revision with `GET $PAGE/text`. To save an edit, send the full draft and that revision to the same URL with `PUT`.
 
 ```python
 import json
@@ -69,25 +63,19 @@ saved = save(base, base["text"] + "\nCheck the south plot.")
 print(saved["text"])
 ```
 
-A successful save returns the merged text and its revision. The relay compares
-your draft with the version you read and applies the changes to the current page.
-If two people insert text in the same place, the relay keeps both insertions.
+The relay compares your draft with the revision you read, applies your edits to the current page, and returns the merged text and revision. If two people insert text in the same place, it keeps both insertions.
 
-Keep the revision with the draft. While someone is typing, you can ignore poll
-responses and save against the original revision. Allow one save at a time.
-If its response is lost, resend the same revision and text. Use the returned
-state as the base for the next edit. If the page was restored, its base was
-pruned, or a text anchor can no longer be identified, the relay returns `409`.
-Keep the draft and read the page again before starting a new edit.
+While someone is typing, keep their draft and revision together. You can ignore incoming updates until the save finishes. Send one save at a time. If the response is lost, resend the same draft and revision. Start the next edit from the response.
 
-The JSON route accepts up to 32,768 UTF-16 code units per draft. A page with
-more than 131,072 native text positions, including deleted characters, returns
-`413`. A `422` means the relay could not safely edit the native text. For a
-large replacement that spans unchanged text, send smaller edits.
+| Status | Meaning |
+| --- | --- |
+| `409` | The page was restored, the base revision expired, or the relay lost track of where an edit belongs. Keep the draft and read the page again. |
+| `413` | A draft can contain up to 32,768 UTF-16 code units. The page can have up to 131,072 native text positions, including deleted characters. |
+| `422` | The relay could not apply the edit safely. If a large replacement spans unchanged text, split it into smaller edits. |
 
 ## Work with native pages and assets
 
-Use the same API key for these page requests. Paths beginning with `/` in the table are relative to `$PAGE`.
+Page requests use `$PAGE` as their base URL.
 
 | Request | Result |
 | --- | --- |
@@ -95,17 +83,16 @@ Use the same API key for these page requests. Paths beginning with `/` in the ta
 | `PUT /rm` | Send native bytes with `x-base-revision` from your read and an `x-client-id`. A stale blob write returns `409`. On an operation-backed page the relay reconciles native changes. |
 | `GET /overlay` | Browser shapes associated with the page. |
 | `GET /assets` | Filenames in the `files` array. Fetch each with `GET /assets/{file}`. |
-| `PATCH $PAGE` | Set a page template with `{"template":"Blank"}`. |
+| `PATCH` (page URL) | Set the template, for example `{"template":"Blank"}`. |
 
-Download a notebook’s original PDF or EPUB with
-`GET /api/documents/{doc}/file`. A `204` means the relay has no copy.
+`GET /api/documents/{doc}/file` returns the PDF behind the handwriting. For an EPUB, the tablet syncs its PDF conversion. A `204` means the relay has no copy.
 To read or write the bytes from `GET /rm` in JavaScript, use [the `@bxff/rm-format` codec](/docs/tools#read-and-write-a-rm-page).
 
 ## Follow changes and replay history
 
 Poll `GET /api/changes?since=0` for page activity. It returns up to 500
 `changes` in sequence order. Pass the last entry’s `seq` on the next request.
-Refresh `/api/documents` for catalogue changes such as folder creation.
+Fetch `GET /api/documents` again to see new folders and other changes to the notebook list.
 
 The following routes are relative to `$PAGE`.
 
@@ -115,20 +102,15 @@ The following routes are relative to `$PAGE`.
 
 ## Build a sync client
 
-The browser tracks individual operations using these routes under `$PAGE`.
-Read `GET /snapshot` for the binary checkpoint and its `x-snapshot-op-seq`
-cursor. A `204` means there is no checkpoint. Read `GET /ops?since={cursor}`
-for the tail, starting at zero if there was no checkpoint. Advance through the
-returned operation sequences until you reach the reported `head`. Compare each
-response’s `snapshotSeq` with the checkpoint’s `x-snapshot-seq` (zero for an
-empty checkpoint). If they differ or the relay returns `410`, fetch a fresh
-checkpoint and start from its cursor.
+The browser reads a checkpoint, then fetches the operations recorded after it. These requests are relative to `$PAGE`.
+
+1. Fetch `GET /snapshot`. Save the binary checkpoint, its `x-snapshot-seq`, and the operation cursor in `x-snapshot-op-seq`. If the response is `204`, start with an empty checkpoint and zero for both numbers.
+2. Fetch `GET /ops?since={cursor}`. Keep the first batch’s `head` as the endpoint for this read. If any batch’s `snapshotSeq` differs from the checkpoint’s `x-snapshot-seq`, or the request returns `410`, discard this read and start from a fresh checkpoint.
+3. Read successive batches from the last sequence you received. Apply the operations in order up to the fixed `head`. Leave newer operations for the next read.
 
 `POST /ops` accepts `{"author":"client-name","ops":[...]}`. Each array entry
 is one base64-encoded UTF-8 JSON operation. A successful append returns
-`firstSeq` and `lastSeq`. The ordinary append endpoint records a new history
-entry on retry. Clients that need retry receipts should follow the editor’s
-guarded batch and snapshot protocol, including capability checks.
+`firstSeq` and `lastSeq`. Retrying an ordinary append records another history entry. For retry receipts, follow the editor’s guarded batch and snapshot protocol, including its capability checks.
 
 The wire definitions and the editor’s implementation live in
 [ops.ts](https://github.com/bxff/weft/blob/main/packages/sync-engine/src/ops.ts),
