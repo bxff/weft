@@ -8,7 +8,7 @@ import {
     useMenuIsOpen,
     useValue,
 } from 'tldraw'
-import { DockIcon } from './DockIcon'
+import { FileText, Layers } from 'lucide-react'
 import { announceDockOpen, watchDock, type DockPanel } from './dock'
 
 type Panel = Extract<DockPanel, 'layers' | 'template'>
@@ -29,12 +29,13 @@ export function NotebookPanel({ id, title, children }: { id: Panel; title: strin
     const triggerLeft = triggerBounds?.left ?? container.right - 156
     const offset = wide ? Math.max(8, triggerLeft - (container.right - 164)) : 8
     const alignOffset = wide ? (triggerBounds?.height ?? 40) + 6 : 0
+    const Icon = id === 'layers' ? Layers : FileText
     return (
         <TldrawUiPopover id={`weft-${id}`} onOpenChange={open => { if (open) announceDockOpen(id) }}>
             <TldrawUiPopoverTrigger>
                 <TldrawUiButton ref={trigger} type="icon" className="wf-dock-trigger" title={title} tooltip={title}
                     data-testid={`${id}-toggle`}>
-                    <DockIcon icon={id} />
+                    <Icon aria-hidden="true" />
                 </TldrawUiButton>
             </TldrawUiPopoverTrigger>
             {open && <TldrawUiPopoverContent side={wide ? 'left' : 'bottom'} align={wide ? 'start' : 'end'}

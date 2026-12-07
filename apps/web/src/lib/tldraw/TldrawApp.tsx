@@ -7,7 +7,7 @@ import type { LabelDraftState } from './label-drafts'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { createPortal } from 'react-dom'
-import { DockIcon } from './DockIcon'
+import { Cloud, CloudAlert, CloudCheck, CloudOff, Eye, EyeOff } from 'lucide-react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
 import { registerNotebookWorker } from '../notebook-offline'
@@ -865,7 +865,7 @@ function LayersPanel({ controller }: { controller: StudioController }) {
                             aria-label={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
                             tooltip={`${layer.visible ? 'Hide' : 'Show'} ${layer.label}`}
                             onClick={() => void controller.setLayerVisible(layer.ref, !layer.visible).catch(() => {})}>
-                            <DockIcon icon={layer.visible ? 'eye' : 'eyeOff'} />
+                            {layer.visible ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />}
                         </TldrawUiButton>
                     </div>
                 ))}
@@ -1298,6 +1298,10 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
         }
         : null, [canvasPage, controller, docId, onPdfSize, pdfPreview, loadTemplate, previewName])
 
+    const syncNeedsAttention = !!conflictDraft || labelDrafts !== 'none'
+    const cloudSynced = status === 'synced' && !syncNeedsAttention
+    const SyncIcon = syncNeedsAttention ? CloudAlert : cloudSynced ? CloudCheck : status === 'offline' ? CloudOff : Cloud
+
     const dock = (
         <div className="wf-dock" inert={pageBlocked}>
         {conflictDraft && (
@@ -1348,14 +1352,14 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 data-testid="sync-toggle"
                 className="wf-dock-item wf-editor-icon wf-sync-button"
                 data-active={syncOpen || !!conflictDraft}
-                data-sync={conflictDraft || labelDrafts !== 'none' ? 'attention' : status === 'synced' ? 'synced' : 'pending'}
+                data-sync={syncNeedsAttention ? 'attention' : cloudSynced ? 'synced' : 'pending'}
                 disabled={!!conflictDraft}
                 aria-expanded={syncOpen}
-                aria-label={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'Cloud synced' : undefined}
+                aria-label={cloudSynced ? 'Cloud synced' : undefined}
                 onClick={() => { if (syncOpen) setSyncOpen(false); else announceDockOpen('sync') }}
             >
-                <DockIcon icon="sync" />
-                <span data-testid="sync-status" className={status === 'synced' && !conflictDraft && labelDrafts === 'none' ? 'wf-sync-quiet' : undefined}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
+                <SyncIcon aria-hidden="true" />
+                <span data-testid="sync-status" className={cloudSynced ? 'wf-sync-quiet' : undefined}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
                 {!conflictDraft && localSnapshots.length > 0 && <>
                     <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
                 </>}

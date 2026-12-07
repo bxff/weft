@@ -24,6 +24,7 @@
     "bits-ui": "^2.18.1",
     "clsx": "^2.1.1",
     "gray-matter": "^4.0.3",
+    "lucide-react": "1.21.0",
     "marked": "^18.0.5",
     "opentype.js": "^2.0.0",
     "pdfjs-dist": "^6.0.227",

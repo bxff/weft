@@ -13,7 +13,7 @@ import {
 } from 'tldraw'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { announceDockOpen, watchDock } from './dock'
-import { DockIcon } from './DockIcon'
+import { History } from 'lucide-react'
 import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
 import { getAuthToken, hostedAccountRequest, localPreferenceOwner, selfHostJwt } from '../auth'
 import { ago, authorLabel, groupTimeline, type HistoryPoint, type TimelineRow } from './history-timeline'
@@ -68,7 +68,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
     return (
         <TldrawUiButton ref={trigger} type="icon" className="wf-dock-trigger" title="Page history" tooltip="Page history"
             data-testid="history-toggle" aria-haspopup="dialog" onClick={() => announceDockOpen('history')}>
-            <DockIcon icon="history" />
+            <History aria-hidden="true" />
         </TldrawUiButton>
     )
 }
