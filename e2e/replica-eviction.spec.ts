@@ -16,6 +16,22 @@ async function setup(context: BrowserContext, baseURL: string) {
     return { active, name }
 }
 
+const indexLock = 'weft-replica-index'
+
+async function withReplicaIndexHeld(tab: Page, run: () => Promise<void>) {
+    await tab.evaluate(lock => new Promise<void>(acquired => {
+        void navigator.locks.request(lock, () => new Promise<void>(release => {
+            window.addEventListener('release-replica-index', () => release(), { once: true })
+            acquired()
+        }))
+    }), indexLock)
+    try {
+        await run()
+    } finally {
+        await tab.evaluate(() => window.dispatchEvent(new Event('release-replica-index')))
+    }
+}
+
 async function seedPressure(page: Page, active: string) {
     await page.evaluate(async active => {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -86,23 +102,14 @@ test('a second tab sweeps idle replicas and keeps an open page checkpoint', asyn
         (await navigator.locks.query()).held?.some(lock => lock.name === name), name)).toBe(true)
 
     const remaining = () => checkpointPresence(page, active)
-    const indexLock = 'weft-replica-index'
-    await editor.evaluate(lock => new Promise<void>(acquired => {
-        void navigator.locks.request(lock, () => new Promise<void>(release => {
-            window.addEventListener('release-replica-index', () => release(), { once: true })
-            acquired()
-        }))
-    }), indexLock)
-    try {
+    await withReplicaIndexHeld(editor, async () => {
         await seedPressure(page, active)
         await page.goto('/library')
         await expect.poll(() => page.evaluate(async lock =>
             (await navigator.locks.query()).pending?.some(request => request.name === lock), indexLock,
         )).toBe(true)
         expect(await remaining()).toEqual([[true, true], [true, true]])
-    } finally {
-        await editor.evaluate(() => window.dispatchEvent(new Event('release-replica-index')))
-    }
+    })
     await expect.poll(remaining).toEqual([[true, true], [false, false]])
     await editor.close()
     await page.reload()
@@ -137,7 +144,6 @@ test('a cold editor protects its checkpoint while the SDK is downloading', async
         .filter(entry => entry.name.endsWith('.js'))
         .sort((a, b) => b.decodedBodySize - a.decodedBodySize)[0]!.name)
     await page.goto('/api/health')
-    await seedPressure(page, active)
 
     const editor = await context.newPage()
     let downloading!: () => void
@@ -150,12 +156,18 @@ test('a cold editor protects its checkpoint while the SDK is downloading', async
         await route.continue().catch(() => {})
     })
     try {
-        await editor.goto(`/app/${active}`, { waitUntil: 'domcontentloaded' })
-        await started
+        await withReplicaIndexHeld(page, async () => {
+            await seedPressure(page, active)
+            await editor.goto(`/app/${active}`, { waitUntil: 'domcontentloaded' })
+            await started
+            // The shell can preload the SDK before the editor requests its lease.
+            await expect.poll(() => page.evaluate(async name =>
+                (await navigator.locks.query()).held?.some(lock => lock.name === name + '/use' && lock.mode === 'shared'),
+                name,
+            )).toBe(true)
+        })
         await page.goto('/library')
-        await expect.poll(async () => (await checkpointPresence(page, active)).flat().filter(Boolean).length)
-            .toBe(2)
-        expect(await checkpointPresence(page, active)).toEqual([[true, true], [false, false]])
+        await expect.poll(() => checkpointPresence(page, active)).toEqual([[true, true], [false, false]])
         expect(await editor.evaluate(() => '__weftEditor' in window)).toBe(false)
         await editor.getByRole('link', { name: /Files/ }).click()
         await editor.waitForURL('**/library')
