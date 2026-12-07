@@ -11,7 +11,9 @@ on:
         type: boolean
         default: true
 
-concurrency: release-page-codec
+concurrency:
+  group: release-page-codec
+  queue: max
 
 permissions:
   contents: read

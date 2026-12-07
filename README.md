@@ -30,4 +30,5 @@ To release the codec, bump the version in `packages/rm-format/package.json`,
 update `bun.lock`, and merge to `main`. GitHub Actions tests the packed
 codec, attaches it to a GitHub release, and publishes it to npm using
 [trusted publishing](https://docs.npmjs.com/trusted-publishers/).
-To retry the current version, run **Publish the page codec** on `main`.
+To retry a failed release, rerun its workflow run. You can also run
+**Publish the page codec** manually on `main`.
