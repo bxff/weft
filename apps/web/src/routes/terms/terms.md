@@ -3,7 +3,7 @@ title: Hosted Terms
 description: Terms for using Weft’s hosted editor and notebook sync service.
 ---
 
-Version: 27 November 2026.
+Version: 7 December 2026.
 
 ## What these terms cover
 
@@ -19,7 +19,7 @@ Hosted Weft is for personal notebooks. Do not use it to store clinical records o
 
 ## Keeping a copy and leaving
 
-Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Export anything you want to keep before closing your account. Disconnecting a tablet stops sync, but it does not delete the hosted copy. To request account closure or hosted data deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com).
+Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Before closing your account, choose **Download synced notebooks** in [Settings](/settings). **Delete account…** closes your hosted account and removes its synced library. Your tablet originals stay on the tablet. Disconnecting the tablet alone leaves your hosted account open. The [Privacy Notice](/privacy) explains how long backup copies can remain and how to request deletion by email.
 
 I may pause access to address abuse, a security issue, or legal obligations. I may change or shut down the hosted service. Where reasonably possible, I’ll give affected users advance notice and a chance to export before a planned shutdown. Nothing in these terms limits rights or remedies you have under mandatory law.
 

@@ -1,8 +1,10 @@
-/** Offline-only entry point. Does not start the relay or modify existing data. */
+/** Recovery entry point. The old primary must be stopped. This never starts a relay. */
 import { parseArgs } from "node:util";
-import { restoreWithLedger } from "./offline-restore-ledger";
+import { enrollDeletionWitness, restoreWithLedger } from "./offline-restore-ledger";
+import { deletionWitnessConfig } from "./deletion-witness";
 
-const usage = "bun apps/cloud/src/restore-backup.ts --offline --archive DIR --destination NEW_DIR --ledger FILE --deployment ID --minimum-generation N";
+const usage = "bun apps/cloud/src/restore-backup.ts --offline --archive DIR --destination NEW_DIR --ledger FILE --deployment ID --minimum-generation N [--witness [--adopt-witness]]";
+const enrollUsage = "bun apps/cloud/src/restore-backup.ts --offline --witness --adopt-existing-db FILE";
 
 try {
   const { values } = parseArgs({
@@ -14,17 +16,37 @@ try {
       ledger: { type: "string" },
       deployment: { type: "string" },
       "minimum-generation": { type: "string" },
+      witness: { type: "boolean" },
+      "adopt-witness": { type: "boolean" },
+      "adopt-existing-db": { type: "string" },
     },
   });
   if (values.help) {
     console.log(usage);
-    console.log("Stop the previous primary first. Supply the trusted generation from outside the archive. This command never starts the relay.");
+    console.log(enrollUsage);
+    console.log("Stop the previous primary first. Verify untagged storage provenance before adoption. Witness mode contacts the independent witness before replay.");
   } else {
-    const { offline, archive, destination, ledger, deployment, "minimum-generation": generation } = values;
-    if (!offline || !archive || !destination || !ledger || !deployment || !generation || !/^(0|[1-9][0-9]*)$/.test(generation)) {
-      throw new Error("An explicit offline confirmation and every restore input are required.");
+    const { offline, archive, destination, ledger, deployment, "minimum-generation": generation,
+      witness: useWitness, "adopt-witness": adoptWitness, "adopt-existing-db": existing } = values;
+    const witness = deletionWitnessConfig(process.env);
+    if (Boolean(witness) !== Boolean(useWitness)) throw new Error("Witnessed recovery requires --witness and its external configuration");
+    if (existing) {
+      if (!offline || !witness || archive || destination || ledger || deployment || generation || adoptWitness) {
+        throw new Error("Offline, witnessed enrollment must specify only the existing database");
+      }
+      enrollDeletionWitness(existing, process.env, { binding: witness.binding, rows: await witness.list() });
+      console.log(existing);
+    } else {
+      if (!offline || !archive || !destination || !ledger || !deployment || !generation || !/^(0|[1-9][0-9]*)$/.test(generation)) {
+        throw new Error("An explicit offline confirmation and every restore input are required.");
+      }
+      if ((adoptWitness && !witness) || (witness && witness.deployment !== deployment)) {
+        throw new Error("Archive recovery requires the matching deployment witness");
+      }
+      const snapshot = witness ? { binding: witness.binding, rows: await witness.list() } : undefined;
+      console.log(restoreWithLedger({ archive, finalDir: destination, ledger, deployment,
+        minimumGeneration: Number(generation), adoptWitness: Boolean(adoptWitness), ...(snapshot && { witness: snapshot }) }));
     }
-    console.log(restoreWithLedger({ archive, finalDir: destination, ledger, deployment, minimumGeneration: Number(generation) }));
   }
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Offline restore failed");

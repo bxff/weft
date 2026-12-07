@@ -1,0 +1,15 @@
+{
+  "name": "weft-deletion-witness",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-07",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "vars": { "WITNESS_DEPLOYMENT": "set-to-the-verified-relay-id" },
+  "d1_databases": [{
+    "binding": "WITNESS_DB",
+    "database_name": "weft-deletion-witness",
+    "database_id": "00000000-0000-0000-0000-000000000000",
+    "migrations_dir": "migrations"
+  }]
+}
