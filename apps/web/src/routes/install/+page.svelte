@@ -275,7 +275,7 @@
         <h2 id="firmware-updates" class="mt-6" style="color: var(--gray-f)">After a firmware update</h2>
         <p class="my-4">
             reMarkable installs the firmware. With automatic repair enabled, Weft tries to restore its sync service
-            after the update. Before Weft starts, it checks whether it understands the tablet’s sync interface.
+            after the update and checks the tablet’s sync interface before starting.
             If the check fails, Weft stops and tries to start reMarkable’s sync service.
         </p>
         <p class="my-4">
