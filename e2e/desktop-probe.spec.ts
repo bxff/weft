@@ -56,12 +56,16 @@ test('native Paper Pro paper size controls the border and template margin of a r
         backgroundVisible: lww(crdtId(0, 0), true), rootDocumentVisible: lww(crdtId(0, 0), true),
         paperSize: [1620, 2160],
     })
-    const pages = [crypto.randomUUID(), crypto.randomUUID()]
+    const cases = [
+        { doc: existing, width: 1404, left: 0, margin: 263, template: 'P Lines small' },
+        { doc: scene, width: 2160, left: -1080, margin: 497, template: 'P Lines small' },
+        { doc: scene, width: 2160, left: -1080, margin: 312, template: 'LS Lines small' },
+    ].map(item => ({ ...item, id: crypto.randomUUID() }))
     const listing = await (await page.request.get('/api/documents')).json() as {
         documents: { id: string; pages: { id: string; template?: string }[] }[]
     }
     const entry = listing.documents.find(item => item.id === notebook)!
-    entry.pages.push(...pages.map(id => ({ id, template: 'P Lines small' })))
+    entry.pages.push(...cases.map(({ id, template }) => ({ id, template })))
     await page.route(url => url.pathname === '/api/documents', route => route.fulfill({ json: listing }))
     await page.route(url => decodeURIComponent(url.pathname) === '/api/templates/P Lines small', route => route.fulfill({
         json: { items: [{ type: 'path', data: [
@@ -69,11 +73,13 @@ test('native Paper Pro paper size controls the border and template margin of a r
             'L', 'templateWidth', 100,
         ] }] },
     }))
-    for (const [index, doc, width, left, margin] of [
-        [0, existing, 1404, 0, 263],
-        [1, scene, 2160, -1080, 497],
-    ] as const) {
-        const id = pages[index]!
+    await page.route(url => decodeURIComponent(url.pathname) === '/api/templates/LS Lines small', route => route.fulfill({
+        json: {
+            orientation: 'landscape',
+            items: [{ type: 'path', data: ['M', 312, 100, 'L', 'templateWidth', 100] }],
+        },
+    }))
+    for (const { id, doc, width, left, margin } of cases) {
         await devicePut(token, notebook, id, doc.serialize())
         await page.goto(`/app/${notebook}/${id}`)
         await expect(page.getByTestId('sync-status')).toHaveText('synced')

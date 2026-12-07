@@ -110,6 +110,35 @@ describe('repeat directions and counts', () => {
         expect(svg).toContain('translate(0.0 252.0)')
         expect(svg).toContain('translate(420.0 252.0)')
     })
+    test('dots repeat from the writable paper origin', () => {
+        const svg = renderTemplateSvg({ items: [{
+            type: 'group',
+            boundingBox: { x: 'paperOriginX - 21', y: 0, width: 42.5, height: 42.5 },
+            repeat: { columns: 'infinite' },
+            children: [{
+                type: 'path', fillColor: '#000000', strokeWidth: 1, antialiasing: false,
+                data: ['M', 0, 0, 'L', 1, 0, 'L', 1, 1, 'L', 0, 1, 'Z'],
+            }],
+        }] }, { width: 1620, height: 2160, viewportX: -270, viewportWidth: 2160 })
+        expect(svg).toContain('translate(-248.5 0.0)')
+        expect(svg).toContain('translate(-206.0 0.0)')
+        expect(svg).toContain('stroke="#000000" stroke-width="1"')
+    })
+    test('nested row anchors stop at the parent height when they draw overhanging rules', () => {
+        const svg = renderTemplateSvg({ items: [{
+            type: 'group',
+            boundingBox: { x: 0, y: 120, width: 2160, height: 1620 },
+            children: [{
+                type: 'group',
+                boundingBox: { x: 186, y: 0, width: 'parentWidth', height: 116.5 },
+                repeat: { rows: 'infinite' },
+                children: [{ type: 'path', data: ['M', 0, 379, 'L', 'parentWidth', 379] }],
+            }],
+        }] }, { width: 2160, height: 1620, fillHeight: 3773 })
+        expect(svg.match(/<path /g)).toHaveLength(14)
+        expect(svg).toContain('d="M 0.0 379.0 L 2160.0 379.0"')
+        expect(svg).toContain('translate(186.0 1634.5)')
+    })
     test('nested repeats retain every parent offset and the immediate parent dimensions', () => {
         const svg = renderTemplateSvg({ items: [{
             type: 'group',

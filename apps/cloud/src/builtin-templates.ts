@@ -1,16 +1,20 @@
 /**
- * Fallback DSL for templates xochitl draws procedurally (no file to sync, so a
- * page using one otherwise renders a blank web underlay). Hexagon geometry is
- * device-measured: large side = 64 ink units (columns sqrt(3)*64 apart);
- * calligraphy is approximate. Same JSON dialect as on-device .template files
- * (rm-ink template.ts): group boundingBox is the repeat cell, paths in
- * cell-local coords, parentWidth/parentHeight in scope.
+ * Fallback DSL for the built-in patterns Xochitl generates without template
+ * files. Measurements are in Paper Pro ink coordinates from native exports.
  */
 
-/** Pointy-top hexagon grid, side `s` ink units. Cell = (sqrt(3)s x 3s), two
- *  hexagons; shared edges overdraw exactly, page-edge partials clip. */
-function hexagon(name: string, s: number, orientation: "portrait" | "landscape") {
-  const W = "cellW";
+type Orientation = "portrait" | "landscape";
+const ruleStroke = { strokeColor: "#bfbfbf", strokeWidth: 0.5 };
+
+function hexagon(
+  name: string,
+  orientation: Orientation,
+  side: number,
+  column: number,
+  vertexX: number,
+  top: number,
+) {
+  const half = column / 2;
   return {
     name,
     author: "weft-builtin",
@@ -18,51 +22,44 @@ function hexagon(name: string, s: number, orientation: "portrait" | "landscape")
     formatVersion: 1,
     categories: ["Grids"],
     orientation,
-    constants: [{ hexSide: s }, { cellW: s * Math.sqrt(3) }],
-    items: [
-      {
-        id: "hexes",
-        type: "group",
-        boundingBox: { x: 0, y: 0, width: W, height: "hexSide * 3" },
-        repeat: { rows: "infinite", columns: "infinite" },
-        children: [
-          {
-            id: "hexA",
-            type: "path",
-            data: [
-              "M", "parentWidth / 2", 0,
-              "L", "parentWidth", "hexSide / 2",
-              "L", "parentWidth", "hexSide * 1.5",
-              "L", "parentWidth / 2", "hexSide * 2",
-              "L", 0, "hexSide * 1.5",
-              "L", 0, "hexSide / 2",
-              "Z",
-            ],
-          },
-          {
-            id: "hexB",
-            type: "path",
-            data: [
-              "M", 0, "hexSide * 1.5",
-              "L", "parentWidth / 2", "hexSide * 2",
-              "L", "parentWidth / 2", "hexSide * 3",
-              "L", 0, "hexSide * 3.5",
-              "L", "0 - parentWidth / 2", "hexSide * 3",
-              "L", "0 - parentWidth / 2", "hexSide * 2",
-              "Z",
-            ],
-          },
+    items: [{
+      type: "group",
+      boundingBox: { x: `paperOriginX + ${vertexX}`, y: top, width: column, height: side * 3 },
+      repeat: { rows: "infinite", columns: "infinite" },
+      children: [{
+        type: "path",
+        ...ruleStroke,
+        // Each edge belongs to just one repeat cell.
+        data: [
+          "M", -half, 0, "L", 0, side / 2, "L", half, 0,
+          "M", 0, side / 2, "L", 0, side * 1.5,
+          "M", 0, side * 1.5, "L", half, side * 2, "L", column, side * 1.5,
+          "M", half, side * 2, "L", half, side * 3,
         ],
-      },
-    ],
+      }],
+    }],
   };
 }
 
-/** Calligraphy practice rules: baseline/x-height/cap triplets with slant
- *  guides. Approximate (no device render to measure against yet). */
-function calligraphy(name: string, stride: number, orientation: "portrait" | "landscape") {
-  const x = stride * 0.5; // x-height above baseline
-  const cap = stride * 0.75; // cap/ascender above baseline
+interface CalligraphyGeometry {
+  firstRule: number;
+  row: number;
+  ruleGap: number;
+  dashInset: number;
+  firstSlant: number;
+  slantRun: number;
+  slantSteps: number[];
+}
+
+function calligraphy(name: string, orientation: Orientation, geometry: CalligraphyGeometry) {
+  const { firstRule, row, ruleGap, dashInset, firstSlant, slantRun, slantSteps } = geometry;
+  const height = ruleGap * 3;
+  let slantX = 0;
+  const slants = slantSteps.map(step => {
+    const x = slantX;
+    slantX += step;
+    return ["M", x, height, "L", x + slantRun, 0];
+  }).flat();
   return {
     name,
     author: "weft-builtin",
@@ -70,48 +67,59 @@ function calligraphy(name: string, stride: number, orientation: "portrait" | "la
     formatVersion: 1,
     categories: ["Lines"],
     orientation,
-    constants: [{ stride }, { xh: x }, { cap }],
-    items: [
-      {
-        id: "rules",
-        type: "group",
-        boundingBox: { x: 0, y: 0, width: "templateWidth", height: "stride * 1.5" },
-        repeat: { rows: "infinite" },
-        children: [
-          { id: "cap", type: "path", data: ["M", 0, "cap - cap", "L", "parentWidth", "cap - cap"] },
-          { id: "xh", type: "path", data: ["M", 0, "cap - xh", "L", "parentWidth", "cap - xh"] },
-          { id: "base", type: "path", data: ["M", 0, "cap", "L", "parentWidth", "cap"] },
-        ],
+    items: [{
+      type: "group",
+      boundingBox: {
+        x: "paperOriginX", y: firstRule, height: row,
+        width: orientation === "landscape" ? "templateWidth" : "templateHeight",
       },
-      {
-        id: "slants",
-        type: "group",
-        boundingBox: { x: 0, y: 0, width: "stride * 2", height: "templateHeight" },
-        repeat: { columns: "infinite" },
-        children: [
-          {
-            id: "slant",
-            type: "path",
-            // ~52 degrees from horizontal: dx = h / tan(52deg) = h * 0.781
-            data: ["M", "parentHeight * 0.781", 0, "L", 0, "parentHeight"],
-          },
-        ],
-      },
-    ],
+      repeat: { rows: "down" },
+      children: [
+        {
+          type: "path",
+          ...ruleStroke,
+          strokeDashArray: [6.5, 8.5],
+          data: [
+            "M", dashInset, 0, "L", "parentWidth", 0,
+            "M", dashInset, ruleGap, "L", "parentWidth", ruleGap,
+            "M", dashInset, height, "L", "parentWidth", height,
+          ],
+        },
+        {
+          type: "path",
+          ...ruleStroke,
+          data: ["M", 0, ruleGap * 2, "L", "parentWidth", ruleGap * 2],
+        },
+        {
+          type: "group",
+          boundingBox: { x: firstSlant, y: 0, width: slantX, height },
+          repeat: { columns: "right" },
+          children: [{ type: "path", ...ruleStroke, data: slants }],
+        },
+      ],
+    }],
   };
 }
 
 const BUILTINS: Record<string, object> = {
-  "P Hexagon large": hexagon("Hexagon large", 64, "portrait"),
-  "P Hexagon medium": hexagon("Hexagon medium", 48, "portrait"),
-  "P Hexagon small": hexagon("Hexagon small", 32, "portrait"),
-  "LS Hexagon large": hexagon("Hexagon large", 64, "landscape"),
-  "LS Hexagon medium": hexagon("Hexagon medium", 48, "landscape"),
-  "LS Hexagon small": hexagon("Hexagon small", 32, "landscape"),
-  "P Calligraphy large": calligraphy("Calligraphy large", 104, "portrait"),
-  "P Calligraphy medium": calligraphy("Calligraphy medium", 78, "portrait"),
-  "LS Calligraphy large": calligraphy("Calligraphy large", 104, "landscape"),
-  "LS Calligraphy medium": calligraphy("Calligraphy medium", 78, "landscape"),
+  "P Hexagon large": hexagon("Hexagon large", "portrait", 64.8, 112.1, -46.05, -147.4),
+  "P Hexagon medium": hexagon("Hexagon medium", "portrait", 50.6, 87.8, 13.9, -138),
+  "P Hexagon small": hexagon("Hexagon small", "portrait", 25.3, 43.9, 13.95, -55.2),
+  "LS Hexagon large": hexagon("Hexagon large", "landscape", 64.8, 112.1, -46.05, -147.4),
+  "LS Hexagon medium": hexagon("Hexagon medium", "landscape", 50.6, 87.8, 13.9, -138),
+  "LS Hexagon small": hexagon("Hexagon small", "landscape", 25.3, 43.9, 13.95, -55.2),
+  "P Calligraphy large": calligraphy("Calligraphy large", "portrait", {
+    firstRule: 65, row: 195, ruleGap: 48, dashInset: 5, firstSlant: 21.5, slantRun: 72, slantSteps: [72],
+  }),
+  "P Calligraphy medium": calligraphy("Calligraphy medium", "portrait", {
+    firstRule: 99, row: 157.5, ruleGap: 40.2, dashInset: 0, firstSlant: -35, slantRun: 57, slantSteps: [45, 44],
+  }),
+  "LS Calligraphy large": calligraphy("Calligraphy large", "landscape", {
+    firstRule: 61, row: 195, ruleGap: 48, dashInset: 5, firstSlant: 39, slantRun: 72, slantSteps: [72],
+  }),
+  "LS Calligraphy medium": calligraphy("Calligraphy medium", "landscape", {
+    firstRule: 64, row: 159, ruleGap: 40.6, dashInset: 12, firstSlant: 0, slantRun: 57, slantSteps: [45, 44],
+  }),
 };
 
 /** The fallback DSL for a fileless built-in, or null. */

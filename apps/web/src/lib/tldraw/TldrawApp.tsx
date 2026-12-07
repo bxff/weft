@@ -402,7 +402,10 @@ function PageChrome({
         if ('url' in background) return background.url
         const pageWInk = Math.round(geo.w / RM_SCALE)
         const fillHeight = Math.ceil(geo.h / RM_SCALE)
-        const [width, height] = geo.templateSize
+        const [portraitWidth, portraitHeight] = geo.templateSize
+        const landscape = background.dsl.orientation === 'landscape'
+        const width = landscape ? portraitHeight : portraitWidth
+        const height = landscape ? portraitWidth : portraitHeight
         const svg = renderTemplateSvg(background.dsl, {
             width,
             height,

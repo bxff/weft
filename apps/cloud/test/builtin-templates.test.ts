@@ -1,8 +1,7 @@
 /**
  * The weft-authored fallbacks for xochitl's PROCEDURAL templates must render
  * through the same DSL interpreter the web underlay uses, at the geometry
- * measured from a real device render (WTT page thumbnail, 2026-07-07):
- * hexagon vertical-edge columns exactly sqrt(3)*64 ink units apart.
+ * measured from native Paper Pro exports.
  */
 import { describe, expect, test } from "bun:test";
 import { renderTemplateSvg, type RmTemplate } from "@weft/rm-ink";
@@ -20,8 +19,7 @@ describe("builtin templates", () => {
 
   test("P Hexagon large matches the device-measured column pitch", () => {
     const tpl = builtinTemplate("P Hexagon large") as RmTemplate;
-    const svg = renderTemplateSvg(tpl, { width: 1404, height: 1872 });
-    // cell translates step by the cell width = sqrt(3) * 64 = 110.85
+    const svg = renderTemplateSvg(tpl, { width: 1620, height: 2160, viewportX: -270, viewportWidth: 2160 });
     const xs = [...svg.matchAll(/translate\((-?[\d.]+) /g)]
       .map((m) => Number(m[1]))
       .sort((a, b) => a - b);
@@ -30,7 +28,20 @@ describe("builtin templates", () => {
     for (let i = 1; i < uniq.length; i++) {
       const gap = uniq[i]! - uniq[i - 1]!;
       if (gap < 1) continue; // same column
-      expect(Math.abs(gap - 64 * Math.sqrt(3))).toBeLessThan(0.5);
+      // SVG translations are rounded to a tenth of an ink unit.
+      expect(Math.abs(gap - 112.1)).toBeLessThan(0.101);
     }
+    expect(svg).toContain("translate(-316.1 -147.4)");
+  });
+
+  test("P Calligraphy large repeats the measured dashed rules and slants down the page", () => {
+    const tpl = builtinTemplate("P Calligraphy large") as RmTemplate;
+    const svg = renderTemplateSvg(tpl, {
+      width: 1620, height: 2160, viewportX: -270, viewportWidth: 2160, fillHeight: 3300,
+    });
+    expect(svg).toContain('stroke-dasharray="6.5 8.5" transform="translate(-270.0 65.0)"');
+    expect(svg).toContain('stroke-dasharray="6.5 8.5" transform="translate(-270.0 3185.0)"');
+    expect(svg).toContain('d="M 0.0 144.0 L 72.0 0.0"');
+    expect(svg).toContain('transform="translate(-248.5 65.0)"');
   });
 });
