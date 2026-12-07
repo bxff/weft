@@ -1,5 +1,5 @@
 /**
- * Minimal crash reporter for GlitchTip (Sentry-compatible store API). The store
+ * Minimal crash reporter for the Sentry-compatible store API. The store
  * endpoint accepts a plain JSON event, so this posts one directly instead of
  * pulling in the Sentry SDK: parse the DSN once, fire-and-forget, never throw,
  * drop everything when SENTRY_DSN is unset.

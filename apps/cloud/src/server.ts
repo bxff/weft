@@ -3192,7 +3192,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
     },
     // Route-level crash reporting: any exception thrown while handling a
-    // request lands here — report to GlitchTip (telemetry.ts) and answer a
+    // request lands here — report the error (telemetry.ts) and answer a
     // clean 500 instead of Bun's default HTML error page.
     error(err) {
       if (isRetentionQuotaError(err)) return json({ error: "Account storage is full", reason: "quota", class: "account" }, 507);

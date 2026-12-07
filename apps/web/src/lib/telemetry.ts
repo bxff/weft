@@ -1,5 +1,5 @@
 /**
- * Browser crash reporter for GlitchTip (Sentry store API). Reports uncaught
+ * Browser crash reporter for the Sentry-compatible store API. Reports uncaught
  * exceptions and unhandled rejections. DSN is baked at build time via
  * PUBLIC_SENTRY_DSN (a DSN is a public key by design); unset = inert.
  * Fire-and-forget, deduped per session so an error loop can't spam.
