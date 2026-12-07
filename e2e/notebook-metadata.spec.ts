@@ -459,6 +459,25 @@ test('keyboard edits notebook metadata and creates pages from the page picker', 
 })
 
 
+test('Library metadata shows a separator only when there is a second value', async ({
+    page, context, request, baseURL,
+}) => {
+    const { doc, first, write } = notebook(request)
+    const user = 'library-card-metadata-' + doc
+    await write(user, 'Field notebook', 'Blank', [first])
+    await signIn(context, baseURL!, user)
+    await page.goto('/library')
+
+    const metadata = page.locator('.wf-library-card-meta')
+    const caption = metadata.locator('.wf-library-card-caption')
+    await expect(metadata).toContainText('1 page')
+    await expect(caption).toHaveCSS('border-inline-start-width', '1px')
+    await page.getByRole('button', { name: 'Sort documents' }).press('Enter')
+    await page.getByRole('menuitemradio', { name: 'Page count' }).press('Enter')
+    await expect(caption).toHaveCount(0)
+    await expect(metadata).toHaveText('1 page')
+})
+
 test('the empty Library can create and open a first notebook', async ({ page, context, baseURL }) => {
     await signIn(context, baseURL!, 'metadata-empty-' + crypto.randomUUID())
     await page.goto('/library')

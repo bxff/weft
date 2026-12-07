@@ -1,6 +1,9 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { ArrowDownWideNarrow, ArrowLeft, Check, ChevronDown, ChevronRight, Download, FileText, FileUp, Folder, FolderInput, FolderPlus, Layers, Notebook, NotebookPen } from '@lucide/svelte'
+    import {
+        ArrowDownUp, ArrowLeft, Check, ChevronDown, ChevronRight, Download, FilePenLine, FileText,
+        FolderClosed, FolderInput, FolderPlus, Notebook, Shapes, SquarePen, Upload,
+    } from '@lucide/svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
@@ -658,7 +661,7 @@
 
     {#snippet importPicker(compact: boolean)}
         <label class={compact ? 'wf-library-tool' : 'wf-library-action cursor-pointer'} data-tooltip={compact ? 'Import files' : undefined}>
-            <Download size={20} strokeWidth={1.65} aria-hidden="true" />
+            <Upload size={20} aria-hidden="true" />
             {#if !compact}Import files{/if}
             <input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision} aria-label="Import files"
                 onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
@@ -688,17 +691,17 @@
             {#if compact}
                 <div class="wf-library-tools" role="group" aria-label="Library tools">
                     <button class="wf-library-tool" aria-label="New notebook" data-tooltip="New notebook" onclick={() => startCreate('notebook')}>
-                        <Notebook size={20} strokeWidth={1.65} aria-hidden="true" />
+                        <SquarePen size={20} aria-hidden="true" />
                     </button>
                     {@render importPicker(true)}
                     <button class="wf-library-tool" aria-label="New folder" data-tooltip="New folder" onclick={() => startCreate('folder')}>
-                        <FolderPlus size={20} strokeWidth={1.65} aria-hidden="true" />
+                        <FolderPlus size={20} aria-hidden="true" />
                     </button>
                     {#if notebooks.length}
                         <DropdownMenu.Root>
                             <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" data-testid="library-sort"
                                 aria-label="Sort documents" data-tooltip="Sort documents">
-                                <ArrowDownWideNarrow size={20} strokeWidth={1.65} aria-hidden="true" />
+                                <ArrowDownUp size={20} aria-hidden="true" />
                             </DropdownMenu.Trigger>
                             <DropdownMenu.Portal>
                                 <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
@@ -719,7 +722,7 @@
                 </div>
             {:else}
                 <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}>
-                    <Notebook size={20} strokeWidth={1.65} aria-hidden="true" /> New notebook
+                    <SquarePen size={20} aria-hidden="true" /> New notebook
                 </button>
                 {@render importPicker(false)}
             {/if}
@@ -774,7 +777,7 @@
                     <button onclick={finishSetupView} class="wf-link cursor-pointer">Dismiss</button>
                 </div>
             {/if}
-            <div class="flex flex-wrap items-end justify-between gap-4 pt-5 pb-5">
+            <div class="wf-library-toolbar">
                 <div class="wf-library-heading">
                     {#if breadcrumb.length}
                         <nav aria-label="Folder path" class="wf-library-path">
@@ -839,8 +842,8 @@
                                 dropTarget = null
                             }}
                         >
-                            <Folder size={20} strokeWidth={1.65} class="shrink-0" aria-hidden="true" />
-                            <span class="min-w-0 truncate">{folder.name}</span>
+                            <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
+                            <span class="wf-library-folder-name">{folder.name}</span>
                             <span class="ml-auto shrink-0 text-[11px] text-gray-7">{docCount(folder.id)}</span>
                         </button>
                     {/each}
@@ -907,8 +910,8 @@
                             >
                                 {#snippet coverFallback()}
                                     <div class="wf-library-cover-placeholder" aria-hidden="true">
-                                        {#if doc.type === 'notebook'}<NotebookPen size={30} strokeWidth={1.3} />
-                                        {:else}<FileText size={30} strokeWidth={1.3} />{/if}
+                                        {#if doc.type === 'notebook'}<Notebook size={28} strokeWidth={1.5} />
+                                        {:else}<FileText size={28} strokeWidth={1.5} />{/if}
                                     </div>
                                 {/snippet}
                                 {#key `${viewScope}/${coverPageId}`}
@@ -940,9 +943,9 @@
                             {/key}
                         {:else}
                         <div class="wf-library-card-detail">
-                            <div class="flex min-w-0 items-baseline gap-x-2.5 text-xs text-gray-7">
+                            <div class="wf-library-card-meta">
                                 <span class="shrink-0">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
-                                {#if caption}<span class="truncate">{caption}</span>{/if}
+                                {#if caption}<span class="wf-library-card-caption truncate">{caption}</span>{/if}
                             </div>
                             {#if doc.type === 'pdf' && !revision && !importBusy}
                                 <input id={revisionInput} class="sr-only" type="file" accept=".pdf" tabindex="-1"
@@ -952,29 +955,29 @@
                             <DropdownMenu.Root>
                                 <DropdownMenu.Trigger class="wf-library-card-menu-button"
                                     aria-label={`Actions for ${doc.name}`} title={`Actions for ${doc.name}`}>
-                                    <ChevronDown size={16} strokeWidth={1.65} aria-hidden="true" />
+                                    <ChevronDown size={16} aria-hidden="true" />
                                 </DropdownMenu.Trigger>
                                 <DropdownMenu.Portal>
                                     <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
                                         {#if doc.type === 'pdf'}
                                             <DropdownMenu.Item disabled={pdfDownloads.includes(doc.id)}
                                                 onSelect={() => void downloadOriginalPdf(doc)}>
-                                                <Download size={15} aria-hidden="true" /> Download original PDF
+                                                <Download size={16} aria-hidden="true" /> Download original PDF
                                             </DropdownMenu.Item>
                                         {/if}
                                         <DropdownMenu.Item data-testid={`move-open-${doc.id}`}
                                             onSelect={() => (moveTarget = doc)}>
-                                            <FolderInput size={15} aria-hidden="true" /> Move
+                                            <FolderInput size={16} aria-hidden="true" /> Move
                                         </DropdownMenu.Item>
                                         {#if doc.type === 'notebook' && doc.pages.length <= 32}
                                             <DropdownMenu.Item aria-label={`Recover shapes for ${doc.name}`}
                                                 onSelect={() => (duplicateTarget = doc)}>
-                                                <Layers size={15} aria-hidden="true" /> Recover shapes
+                                                <Shapes size={16} aria-hidden="true" /> Recover shapes
                                             </DropdownMenu.Item>
                                         {/if}
                                         {#if doc.type === 'pdf' && !revision && !importBusy}
                                             <DropdownMenu.Item onSelect={() => document.getElementById(revisionInput)?.click()}>
-                                                <FileUp size={15} aria-hidden="true" /> Revise PDF
+                                                <FilePenLine size={16} aria-hidden="true" /> Revise PDF
                                             </DropdownMenu.Item>
                                         {/if}
                                     </DropdownMenu.Content>
