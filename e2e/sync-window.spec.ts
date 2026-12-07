@@ -66,7 +66,7 @@ test('a tablet-only notebook stays listed and waits for the original to come bac
         const settings = page.getByTestId('storage-section')
         await expect(settings.getByRole('heading', { name: '50-day sync window' })).toBeVisible()
         await expect(settings.getByText(/Hosted storage 1.00 GB of 2.00 GB/)).toBeVisible()
-        await expect(settings.getByText(/If you lose or reset your tablet/)).toBeVisible()
+        await expect(settings.getByText(/lose or reset your tablet/)).toBeVisible()
 
         await page.goto(notebook)
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
