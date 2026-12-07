@@ -1,37 +1,31 @@
 ---
-title: Developer tools
-description: Work with native page files, test on a tablet, and release the page codec.
+title: Packages and tablet tools
+description: Use Weft’s npm packages or give a coding agent access to a physical reMarkable for testing.
 ---
-
-## Read and write a .rm page
-
-A reMarkable v6 `.rm` file holds one page. The [`@bxff/rm-format` codec](https://www.npmjs.com/package/@bxff/rm-format) reads and writes those bytes in Node.js or a browser.
-
-```sh
-npm install @bxff/rm-format
-```
-
-```js
-import { readFile, writeFile } from 'node:fs/promises'
-import { RmDocument } from '@bxff/rm-format'
-
-const page = RmDocument.parse(await readFile('page.rm'))
-console.log(page.layers().map(layer => layer.label))
-await writeFile('copy.rm', page.serialize())
-```
-
-Notebook names, browser overlays, and linked files are stored separately. Use the [HTTP API](/docs/api) to fetch them or edit a notebook on the relay.
 
 ## Tablet tools
 
-Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) to back up notebooks over USB, install the tablet companion, or check its connection. The [setup guide](/install) has the pairing command for your tablet.
+[`weft-tablet`](https://github.com/bxff/weft/tree/main/tools/weft-tablet) lets a coding agent test against the tablet’s own UI. Build the tool and set up SSH to a private test tablet using the instructions in its README. To inspect the screen from your computer:
 
-On a private test tablet, use `weft-tablet` to take screenshots, send touch and pen input, or export a PDF. The companion `weft-notebook` command creates test notebooks and edits them through the HTTP API. See the [tablet tools README](https://github.com/bxff/weft/tree/main/tools/weft-tablet) for build and setup instructions.
+```sh
+weft-tablet wake
+weft-tablet screenshot before.png
+```
 
-## CI and releases
+The agent can use that image to choose where to tap or draw. Coordinates run from 0 to 1, starting at the top left. For example, to tap the center and see what changed:
 
-[CI](https://github.com/bxff/weft/actions/workflows/ci.yml) tests the web app, relay, and tablet daemon. It also runs the editor in Chromium. When a push to `main` passes CI, GitHub Actions deploys the web app and relay.
+```sh
+weft-tablet tap 0.5 0.5
+weft-tablet screenshot after.png
+```
 
-To release the codec, bump the version in `packages/rm-format/package.json`, update `bun.lock`, and merge to `main`. The [publish workflow](https://github.com/bxff/weft/actions/workflows/release-codec.yml) checks npm on every push to `main`. For a new version, it tests the tarball, attaches it to a GitHub release, and publishes it to npm through trusted publishing.
+Run `weft-tablet doctor` to see the tablet model, software version, and available input devices. On the tablet, check the installed version under **Settings → General → Software**.
 
-If a release fails, rerun it in GitHub Actions. You can also run **Publish the page codec** manually on `main`.
+Use [`weft-notebook`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#notebook-fixtures-and-pdf-comparison) to create a scratch notebook or edit its text through the [HTTP API](/docs/api). After the tablet syncs, pass the ID returned by `weft-notebook create` to `weft-tablet export-pdf` to export the PDF rendered by the tablet.
+
+## npm packages
+
+<a id="read-and-write-a-rm-page"></a>
+[`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) is the JavaScript codec for a single reMarkable v6 page. Install it with `npm install @bxff/rm-format`. Pass the page bytes to `RmDocument.parse(bytes)` to inspect layers, strokes, or typed text. Call `serialize()` on the document to write the page back. [Node.js file example](https://github.com/bxff/weft/tree/main/packages/rm-format)
+
+[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) is the backup and setup CLI. With the tablet’s USB web interface enabled, run `bunx @bxff/weft backup --dry-run` to list the notebooks available for backup. For installation, the [setup page](/install) generates a pairing command for your account.

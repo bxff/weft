@@ -135,7 +135,7 @@
             Self-hosting? Point at your own server in
             <a href="/settings" class="wf-link">Settings → Server</a>.
             {#if !hostedPairing}
-                See the <a href="https://github.com/bxff/weft/blob/main/SELFHOST.md#install-the-tablet" class="wf-link">self-hosted tablet instructions</a>
+                See the <a href="/docs/self-hosting#pair-a-tablet" class="wf-link">self-hosted tablet instructions</a>
                 if your relay does not serve a tablet binary.
             {/if}
         </p>
