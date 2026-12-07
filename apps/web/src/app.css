@@ -745,6 +745,27 @@
 }
 .wf-library-action:hover, .wf-library-action:focus-within { background: var(--gray-2); color: var(--gray-f); }
 .wf-library-action--primary { border-color: var(--gray-4); color: var(--gray-f); }
+.wf-library-tools {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: #f5f7fa;
+}
+.wf-library-tool {
+    position: relative;
+    display: grid;
+    width: 34px;
+    height: 34px;
+    place-items: center;
+    border-radius: 6px;
+    color: var(--gray-b);
+    cursor: pointer;
+}
+.wf-library-tool:is(:hover, :focus-within, [data-state='open']) { background: var(--gray-2); color: var(--gray-f); }
+.wf-library-tool:has(input:disabled) { opacity: .5; cursor: default; }
+.wf-library-tool:has(input:focus-visible) { outline: 2px solid var(--blue); outline-offset: -2px; }
+.wf-library-tool[aria-expanded='true']::after { display: none; }
 .wf-library-card-menu-button {
     display: grid;
     flex: none;
@@ -766,8 +787,16 @@
     box-shadow: var(--wf-chrome-shadow);
     font-size: 13px;
 }
-.wf-library-card-menu [role='menuitem'] { padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+.wf-library-card-menu :is([role='menuitem'], [role='menuitemradio']) {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+}
 .wf-library-card-menu [data-highlighted] { background: var(--gray-2); }
+.wf-library-sort-check { width: 14px; }
 
 .wf-notebook { --wf-editor-control-background: hsl(210, 20%, 98%); }
 .wf-notebook:has(.tl-container.tl-theme__dark) {
@@ -851,7 +880,7 @@
 }
 .wf-editor-icon:is(:hover, [data-active='true']) { color: var(--gray-f); background: var(--wf-chrome-hover); }
 .wf-editor-icon:disabled { opacity: 0.55; cursor: default; }
-.wf-editor-icon[data-tooltip]:is(:hover, :focus-visible)::after {
+:is(.wf-editor-icon, .wf-library-tool)[data-tooltip]:is(:hover, :focus-visible, :focus-within)::after {
     content: attr(data-tooltip);
     position: absolute;
     z-index: 1;
@@ -867,6 +896,7 @@
     pointer-events: none;
 }
 .wf-notebook-header > a[data-tooltip]::after { left: 0; transform: none; }
+.wf-library-tool.wf-library-tool--end[data-tooltip]::after { left: auto; right: 0; transform: none; }
 
 .wf-page-picker {
     z-index: 255;

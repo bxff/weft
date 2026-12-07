@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { ChevronRight, Ellipsis, FileText, Folder, FolderPlus, NotebookPen, Upload } from '@lucide/svelte'
+    import { ArrowDownWideNarrow, Check, ChevronRight, Ellipsis, FileText, Folder, FolderPlus, NotebookPen, Upload } from '@lucide/svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
@@ -626,14 +626,16 @@
 
     {#if viewScope}<StorageBanner />{/if}
 
-    {#snippet importPicker()}
-        <label class="wf-library-action cursor-pointer focus-within:underline">
-            <Upload size={16} /> Import files<input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision}
+    {#snippet importPicker(compact: boolean)}
+        <label class={compact ? 'wf-library-tool' : 'wf-library-action cursor-pointer'} data-tooltip={compact ? 'Import files' : undefined}>
+            <Upload size={17} aria-hidden="true" />
+            {#if !compact}Import files{/if}
+            <input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision} aria-label="Import files"
                 onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
         </label>
     {/snippet}
 
-    {#snippet creationControls(showFolders: boolean)}
+    {#snippet creationControls(compact: boolean)}
         {#if creating}
             <!-- svelte-ignore a11y_autofocus -->
             <input
@@ -653,10 +655,38 @@
             </button>
             <button class="wf-library-action cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
         {:else}
-            {@render importPicker()}
             <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}><NotebookPen size={16} /> New notebook</button>
-            {#if showFolders}
-                <button class="wf-library-action cursor-pointer" onclick={() => startCreate('folder')}><FolderPlus size={16} /> New folder</button>
+            {#if compact}
+                <div class="wf-library-tools" role="group" aria-label="Library tools">
+                    {@render importPicker(true)}
+                    <button class="wf-library-tool" aria-label="New folder" data-tooltip="New folder" onclick={() => startCreate('folder')}>
+                        <FolderPlus size={17} aria-hidden="true" />
+                    </button>
+                    {#if notebooks.length}
+                        <DropdownMenu.Root>
+                            <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" data-testid="library-sort"
+                                aria-label="Sort documents" data-tooltip="Sort documents">
+                                <ArrowDownWideNarrow size={17} aria-hidden="true" />
+                            </DropdownMenu.Trigger>
+                            <DropdownMenu.Portal>
+                                <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
+                                    <DropdownMenu.RadioGroup value={sortMode} onValueChange={value => setSort(value as SortMode)}>
+                                        {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
+                                            <DropdownMenu.RadioItem value={mode}>
+                                                <span class="wf-library-sort-check" aria-hidden="true">
+                                                    {#if sortMode === mode}<Check size={14} />{/if}
+                                                </span>
+                                                {label}
+                                            </DropdownMenu.RadioItem>
+                                        {/each}
+                                    </DropdownMenu.RadioGroup>
+                                </DropdownMenu.Content>
+                            </DropdownMenu.Portal>
+                        </DropdownMenu.Root>
+                    {/if}
+                </div>
+            {:else}
+                {@render importPicker(false)}
             {/if}
         {/if}
     {/snippet}
@@ -774,24 +804,6 @@
                 </div>
             {/if}
 
-            {#if notebooks.length}
-                <div class="mb-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-sm text-gray-7" style="border-color: var(--gray-2)">
-                    <span>{notebooks.length} document{notebooks.length === 1 ? '' : 's'}</span>
-                    <label class="flex items-center gap-2">
-                        <span class="sr-only">Sort documents</span>
-                        <select
-                            data-testid="library-sort"
-                            value={sortMode}
-                            onchange={(e) => setSort((e.currentTarget as HTMLSelectElement).value as SortMode)}
-                            class="cursor-pointer rounded-md border border-gray-3 bg-gray-0 px-2 py-1 text-[13px] text-gray-b"
-                        >
-                            {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
-                                <option value={mode}>{label}</option>
-                            {/each}
-                        </select>
-                    </label>
-                </div>
-            {/if}
             <div class="wf-library-grid">
                 {#each notebooks as doc (doc.id)}
                     {#if doc.pages.length > 0}
