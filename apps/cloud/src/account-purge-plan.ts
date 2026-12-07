@@ -42,12 +42,17 @@ export function accountReceiptTables(db: Database): ReceiptTable[] {
   });
 }
 
+export function accountRetentionTables(db: Database): "document_retention"[] {
+  return db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='document_retention'").get()
+    ? ["document_retention"] : [];
+}
+
 const REQUIRED_TABLES = [...ACCOUNT_PURGE_ORDER, "config"];
-const TABLES = new Set<string>([...REQUIRED_TABLES, ...RECEIPT_NAMES, "account_purge_fences", "account_purge_files", "account_manual_deletions"]);
+const TABLES = new Set<string>([...REQUIRED_TABLES, ...RECEIPT_NAMES, "document_retention", "account_purge_fences", "account_purge_files", "account_manual_deletions"]);
 
 interface RelayAccountPurgePlan {
-  rows: ReadonlyArray<{ table: typeof ACCOUNT_PURGE_ORDER[number] | ReceiptTable; count: number }>;
-  blobs: ReadonlyArray<{ folder: "" | "snapshots"; name: string }>;
+  rows: ReadonlyArray<{ table: typeof ACCOUNT_PURGE_ORDER[number] | ReceiptTable | "document_retention"; count: number }>;
+  blobs: ReadonlyArray<{ folder: "" | "snapshots" | "capsules"; name: string }>;
 }
 
 /** Read-only account inventory. A plan alone is never authorization to delete.
@@ -67,13 +72,13 @@ export function planRelayAccountPurge(db: Database, userId: string): RelayAccoun
 
     // Run after parent page history so trigger-owned receipts go first, then
     // explicitly sweep orphan receipts whose page stream is already absent.
-    const rows = [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db)].map(table => ({
+    const rows = [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountRetentionTables(db)].map(table => ({
       table,
       count: db.query<{ count: number }, [string]>(
         `SELECT COUNT(*) AS count FROM ${table} WHERE user_id = ?`,
       ).get(userId)!.count,
     }));
-    const blobs = db.query<{ folder: "" | "snapshots"; path: string }, [string]>(
+    const blobs: { folder: "" | "snapshots" | "capsules"; name: string }[] = db.query<{ folder: "" | "snapshots"; path: string }, [string]>(
       `SELECT '' AS folder, path FROM files WHERE user_id = ?1
        UNION ALL SELECT 'snapshots', path FROM page_snapshots WHERE user_id = ?1`,
     ).all(userId).map(({ folder, path }) => {
@@ -81,6 +86,14 @@ export function planRelayAccountPurge(db: Database, userId: string): RelayAccoun
       if (name.length !== 64 || /[^0-9a-f]/.test(name)) throw new Error("Invalid stored relay blob name");
       return { folder, name };
     });
+    if (db.query("SELECT 1 FROM pragma_table_info('document_retention') WHERE name='capsule_id'").get()) {
+      for (const { name } of db.query<{ name: string }, [string]>(
+        "SELECT capsule_id AS name FROM document_retention WHERE user_id=? AND capsule_id IS NOT NULL",
+      ).iterate(userId)) {
+        if (!/^[0-9a-f]{64}$/.test(name)) throw new Error("Invalid queued cold capsule identifier");
+        blobs.push({ folder: "capsules", name });
+      }
+    }
     return { rows, blobs };
   })();
 }

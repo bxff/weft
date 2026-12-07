@@ -5,8 +5,7 @@
   "private": true,
   "scripts": {
     "start": "bun src/server.ts",
-    "test": "bun test",
-    "retention-shadow": "bun src/retention-shadow.ts"
+    "test": "bun test"
   },
   "dependencies": {
     "@clerk/backend": "^3.2.0",

@@ -433,6 +433,7 @@
     }
 
     function startRevision(original: DocumentInfo, files: File[]) {
+        if (original.availability) return
         if (upload || revision || !viewScope) return
         if (files.length !== 1 || !/\.pdf$/i.test(files[0].name)) {
             importErrors = ['Choose one revised PDF to compare with ' + original.name + '.']
@@ -864,14 +865,14 @@
                         <div class="wf-library-card" data-drop-target={fileTarget === doc.id}
                             ondragover={e => {
                                 if (!isFileDrag(e)) return
-                                fileTarget = !revision && !importBusy && doc.type === 'pdf' ? doc.id : null
+                                fileTarget = !revision && !importBusy && !doc.availability && doc.type === 'pdf' ? doc.id : null
                                 e.preventDefault()
                             }}
                             ondragleave={e => {
                                 if (fileTarget === doc.id && !e.currentTarget.contains(e.relatedTarget as Node | null)) fileTarget = null
                             }}
                             ondrop={e => {
-                                if (!isFileDrag(e) || doc.type !== 'pdf') return
+                                if (!isFileDrag(e) || doc.type !== 'pdf' || doc.availability) return
                                 const files = Array.from(e.dataTransfer?.files ?? [])
                                 if (!files.some(f => /\.pdf$/i.test(f.name))) return
                                 e.preventDefault()
@@ -903,18 +904,22 @@
                                         {:else}<FileText size={28} strokeWidth={1.5} />{/if}
                                     </div>
                                 {/snippet}
-                                {#key `${viewScope}/${coverPageId}`}
-                                    <AuthImg
-                                        paths={thumbPaths}
-                                        refreshKey={thumbnailRefresh}
-                                        paused={openingNotebook}
-                                        beforeRevalidate={beforeCoverRevalidate}
-                                        {watchThumbnail}
-                                        alt=""
-                                        class="absolute inset-0 h-full w-full object-cover object-top"
-                                        placeholder={coverFallback}
-                                    />
-                                {/key}
+                                {#if doc.availability}
+                                    {@render coverFallback()}
+                                {:else}
+                                    {#key `${viewScope}/${coverPageId}`}
+                                        <AuthImg
+                                            paths={thumbPaths}
+                                            refreshKey={thumbnailRefresh}
+                                            paused={openingNotebook}
+                                            beforeRevalidate={beforeCoverRevalidate}
+                                            {watchThumbnail}
+                                            alt=""
+                                            class="absolute inset-0 h-full w-full object-cover object-top"
+                                            placeholder={coverFallback}
+                                        />
+                                    {/key}
+                                {/if}
                             </div>
                             <div class="wf-library-card-title" title={doc.name}>
                                 {doc.name}
@@ -934,9 +939,15 @@
                         <div class="wf-library-card-detail">
                             <div class="wf-library-card-meta">
                                 <span class="shrink-0">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
-                                {#if caption}<span class="wf-library-card-caption truncate">{caption}</span>{/if}
+                                {#if doc.availability}
+                                    <span class="wf-library-card-caption">
+                                        {doc.availability === 'fetching' ? 'Fetching from tablet' : 'On tablet'}
+                                    </span>
+                                {:else if caption}
+                                    <span class="wf-library-card-caption truncate">{caption}</span>
+                                {/if}
                             </div>
-                            {#if doc.type === 'pdf' && !revision && !importBusy}
+                            {#if !doc.availability && doc.type === 'pdf' && !revision && !importBusy}
                                 <input id={revisionInput} class="sr-only" type="file" accept=".pdf" tabindex="-1"
                                     aria-label={'Choose revised PDF for ' + doc.name}
                                     onchange={e => { const input = e.currentTarget; if (input.files?.length) startRevision(doc, Array.from(input.files)); input.value = '' }} />
@@ -948,7 +959,7 @@
                                 </DropdownMenu.Trigger>
                                 <DropdownMenu.Portal>
                                     <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
-                                        {#if doc.type === 'pdf'}
+                                        {#if !doc.availability && doc.type === 'pdf'}
                                             <DropdownMenu.Item disabled={pdfDownloads.includes(doc.id)}
                                                 onSelect={() => void downloadOriginalPdf(doc)}>
                                                 <Download size={16} aria-hidden="true" /> Download original PDF
@@ -958,13 +969,13 @@
                                             onSelect={() => (moveTarget = doc)}>
                                             <FolderInput size={16} aria-hidden="true" /> Move
                                         </DropdownMenu.Item>
-                                        {#if doc.type === 'notebook' && doc.pages.length <= 32}
+                                        {#if !doc.availability && doc.type === 'notebook' && doc.pages.length <= 32}
                                             <DropdownMenu.Item aria-label={`Recover shapes for ${doc.name}`}
                                                 onSelect={() => (duplicateTarget = doc)}>
                                                 <Shapes size={16} aria-hidden="true" /> Recover shapes
                                             </DropdownMenu.Item>
                                         {/if}
-                                        {#if doc.type === 'pdf' && !revision && !importBusy}
+                                        {#if !doc.availability && doc.type === 'pdf' && !revision && !importBusy}
                                             <DropdownMenu.Item onSelect={() => document.getElementById(revisionInput)?.click()}>
                                                 <FilePenLine size={16} aria-hidden="true" /> Revise PDF
                                             </DropdownMenu.Item>

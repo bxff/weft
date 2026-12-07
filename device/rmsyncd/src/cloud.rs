@@ -19,6 +19,7 @@ use crate::store::{Store, WriteError};
 
 mod asset_install;
 mod pdf_import;
+mod sync_window;
 use asset_install::{AssetHead, AssetLineageBasis};
 
 const ASSET_LINEAGE: &str = "x-weft-asset-lineage";
@@ -45,6 +46,7 @@ async fn ws_wake_loop(
     wake_pages: Arc<Notify>,
     wake_docs: Arc<Notify>,
     wake_assets: Arc<Notify>,
+    online_since: Arc<std::sync::atomic::AtomicU64>,
 ) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message;
@@ -75,6 +77,7 @@ async fn ws_wake_loop(
             }
             Ok(Ok((stream, _))) => {
                 backoff = 1;
+                online_since.store(sync_window::now_ms().unwrap_or(0), std::sync::atomic::Ordering::Release);
                 eprintln!("cloud: ws connected -> {ws_url}");
                 // A reconnect may mean the server restarted with new push logic.
                 // Bust the doc-list digest so the next tick re-pushes once
@@ -131,6 +134,7 @@ async fn ws_wake_loop(
                         }
                     }
                 }
+                online_since.store(0, std::sync::atomic::Ordering::Release);
                 eprintln!("cloud: ws disconnected; reconnecting");
             }
             Ok(Err(e)) => eprintln!("cloud: ws connect failed ({e})"),
@@ -154,6 +158,8 @@ struct CloudState {
     /// suppressing every push as "already synced".
     #[serde(default)]
     cloud_identity: String,
+    #[serde(skip)]
+    sync_window: sync_window::SyncWindow,
     /// "doc/page" -> last cloud revision we are based on
     revisions: HashMap<String, String>,
     /// Exact relay bytes at an accepted revision. `pushed` tracks submitted
@@ -493,11 +499,13 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
         let wake_pages = Arc::new(Notify::new()); // page edits
         let wake_docs = Arc::new(Notify::new()); // renames/moves/templates/opens
         let wake_assets = Arc::new(Notify::new());
+        let online_since = Arc::new(std::sync::atomic::AtomicU64::new(0));
         tokio::spawn(ws_wake_loop(
             config.clone(),
             wake_pages.clone(),
             wake_docs.clone(),
             wake_assets.clone(),
+            online_since.clone(),
         ));
 
         // Initial full sync: push the doc list, then every page/thumbnail the
@@ -512,6 +520,10 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
         // permanent/battery-consuming retry loop (successful uploads dedup).
         let mut startup_sweeps_left = 2u8;
         if push_documents(&state, &client, &config, exclusions.as_ref()).await {
+            sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await;
+            if let Some(exclusions) = exclusions.as_ref() {
+                sync_window::process(&state, &client, &config, &mut cloud, exclusions, &online_since).await;
+            }
             reconcile_all(
                 &state,
                 &client,
@@ -570,7 +582,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                         sweep_etag = None;
                         wake_assets.notify_one();
                     }
-                    pull_last_opened(&state, &client, &config).await;
+                    pull_last_opened(&state, &client, &config, &mut cloud.sync_window).await;
                 }
                 _ = tick.tick() => {
                     ticks += 1;
@@ -604,11 +616,20 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     }
                     // Fold web opens into .metadata (max-register) before the
                     // doc-list push so the pushed list carries the merged recency.
-                    pull_last_opened(&state, &client, &config).await;
+                    pull_last_opened(&state, &client, &config, &mut cloud.sync_window).await;
                     // Exclusions fetch filters the doc-list push and detects
                     // re-included docs (pushed with top priority).
                     let exclusions = refresh_exclusions(&state, &client, &config, &mut cloud).await;
                     let list_ready = push_documents(&state, &client, &config, exclusions.as_ref()).await;
+                    if sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await {
+                        sweep_etag = None;
+                        wake_assets.notify_one();
+                    }
+                    let verified_sources = if let Some(exclusions) = exclusions.as_ref().filter(|_| list_ready) {
+                        sync_window::process(&state, &client, &config, &mut cloud, exclusions, &online_since).await
+                    } else {
+                        false
+                    };
                     // Periodic full reconcile catches anything a missed change
                     // event left behind. Cheap when in sync.
                     let early_sweep = startup_sweeps_left > 0 && list_ready;
@@ -624,6 +645,13 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                             };
                         }
                     } else {
+                        if verified_sources {
+                            // A fresh receipt can unblock a paused source
+                            // upload. The next periodic sweep may occur after
+                            // the receipt's validity expires.
+                            let docs = syncable_documents(&state.store, &cloud, exclusions.as_ref());
+                            reconcile_sources(&state, &client, &config, &mut cloud, &docs).await;
+                        }
                         retry_asset_uploads(&state, &client, &config, &mut cloud).await;
                         if cloud.live_assets_pending || cloud.recovery_after.is_some() {
                             // Retry interrupted asset reads after ordinary sync.
@@ -687,7 +715,12 @@ async fn refresh_exclusions(
 /// GET /api/last-opened and fold every web open into the matching doc's
 /// .metadata via the max-register merge (apply_last_opened). Idempotent and
 /// self-healing: values already at/behind the local register write nothing.
-async fn pull_last_opened(state: &AppState, client: &reqwest::Client, config: &CloudConfig) {
+async fn pull_last_opened(
+    state: &AppState,
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    window: &mut sync_window::SyncWindow,
+) {
     let url = format!("{}/api/last-opened", config.url);
     let Ok(r) = client
         .get(&url)
@@ -709,6 +742,7 @@ async fn pull_last_opened(state: &AppState, client: &reqwest::Client, config: &C
     for (doc, v) in docs {
         let page = v.get("page").and_then(|p| p.as_str()).unwrap_or_default();
         let at = v.get("at").and_then(|a| a.as_u64()).unwrap_or(0);
+        window.note_remote_open(doc, at);
         if state.store.apply_last_opened(doc, page, at) {
             eprintln!("cloud: folded web open into {doc} (lastOpened {at})");
         }
@@ -1092,6 +1126,9 @@ async fn push_page(
     doc: &str,
     page: &str,
 ) -> bool {
+    if cloud.sync_window.holds(doc) {
+        return false;
+    }
     let key = format!("{doc}/{page}");
     let Some((bytes, local_rev)) = state.store.read_page(doc, page) else {
         return true; // no file: nothing to sync
@@ -1260,6 +1297,9 @@ async fn push_assets(
     doc: &str,
     page: &str,
 ) {
+    if cloud.sync_window.holds(doc) {
+        return;
+    }
     if cloud.asset_install_intents_unavailable {
         // The local directory can contain a downloaded image whose proof is
         // temporarily unreadable. Wait before presenting any image as local.
@@ -1595,6 +1635,9 @@ async fn push_thumbnail(
     doc: &str,
     page: &str,
 ) {
+    if cloud.sync_window.holds(doc) {
+        return;
+    }
     let path = state
         .store
         .xochitl_dir
@@ -1711,11 +1754,16 @@ async fn fetch_resident_sources(
     }
     let body = r.json::<serde_json::Value>().await.ok()?;
     let docs = body.get("docs")?.as_array()?;
-    Some(
-        docs.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-    )
+    docs.iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .filter(|id| {
+                    crate::store::safe_id(id) && *id != "." && !id.chars().any(char::is_control)
+                })
+                .map(String::from)
+        })
+        .collect()
 }
 
 /// A sources-class quota refusal: HTTP 507 whose body says class=sources.
@@ -1742,6 +1790,9 @@ async fn push_file(
     doc: &str,
     budget: &mut Option<u64>,
 ) -> PushFileOutcome {
+    if cloud.sync_window.holds(doc) {
+        return PushFileOutcome::Done;
+    }
     let path = state.store.xochitl_dir.join(format!("{doc}.pdf"));
     let Some(mtime) = mtime_ms(&path) else {
         return PushFileOutcome::Done; // notebooks (no PDF) and unopened EPUBs have none
@@ -2111,7 +2162,7 @@ async fn reconcile_current_pulls(
 ) {
     let mut docs = state.store.list_documents();
     let excluded = expand_exclusions(&docs, &cloud.exclusions.iter().cloned().collect());
-    docs.retain(|d| !excluded.contains(&d.id));
+    docs.retain(|d| !excluded.contains(&d.id) && !cloud.sync_window.holds(&d.id));
     reconcile_pulls(state, client, config, cloud, &docs, etag, true).await;
 }
 
@@ -2141,14 +2192,8 @@ async fn reconcile_all(
 ) {
     cloud.transient_upload_failure = false;
     push_templates(state, client, config, cloud).await;
-    let mut docs = state.store.list_documents();
-    if let Some(raw) = exclusions {
-        if !raw.is_empty() {
-            let excluded = expand_exclusions(&docs, raw);
-            docs.retain(|d| !excluded.contains(&d.id));
-        }
-    }
-    // phase 1: created data (never goes cold, syncs unconditionally).
+    let docs = syncable_documents(&state.store, cloud, exclusions);
+    // phase 1: created data.
     // PUSH FIRST, then the pull sweep: an unpushed local edit must reach the
     // cloud (where applyDevicePut union-merges it) BEFORE any pull, or the
     // pull would overwrite it on disk with the cloud's older state. After the
@@ -2172,6 +2217,34 @@ async fn reconcile_all(
     // pushes so a local unpushed edit is never clobbered by an older cloud
     // state — it has already been union-merged server-side by now.
     reconcile_pulls(state, client, config, cloud, &docs, sweep_etag, true).await;
+    reconcile_sources(state, client, config, cloud, &docs).await;
+}
+
+fn syncable_documents(
+    store: &Store,
+    cloud: &CloudState,
+    exclusions: Option<&HashSet<String>>,
+) -> Vec<crate::store::DocEntry> {
+    let mut docs = store.list_documents();
+    if let Some(raw) = exclusions.filter(|raw| !raw.is_empty()) {
+        let excluded = expand_exclusions(&docs, raw);
+        docs.retain(|doc| !excluded.contains(&doc.id));
+    }
+    docs.retain(|doc| !cloud.sync_window.holds(&doc.id));
+    docs
+}
+
+fn source_is_missing(resident: Option<&HashSet<String>>, doc: &str) -> bool {
+    resident.is_some_and(|resident| !resident.contains(doc))
+}
+
+async fn reconcile_sources(
+    state: &AppState,
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    cloud: &mut CloudState,
+    docs: &[crate::store::DocEntry],
+) {
     // Re-push sources the cloud EVICTED (#81 LRU). The server drops the coldest
     // resident sources to fit hotter ones; our push dedup (cloud.files) would
     // otherwise never re-push an evicted-but-now-hot doc (it thinks it's synced).
@@ -2181,8 +2254,8 @@ async fn reconcile_all(
     // On a fetch error we keep the dedup as-is (a blip must not trigger a mass
     // re-push).
     let resident = fetch_resident_sources(client, config).await;
-    if let Some(ref res) = resident {
-        cloud.files.retain(|doc, _| res.contains(doc));
+    if resident.is_some() {
+        cloud.files.retain(|doc, _| !source_is_missing(resident.as_ref(), doc));
     }
     // Coldest resident source's recency (min lastOpened among docs the cloud has
     // resident). A candidate HOTTER than this can displace it, so it must be
@@ -2195,7 +2268,7 @@ async fn reconcile_all(
             .min()
     });
     // phase 2: sources, hottest first (lastOpened now includes web opens).
-    let order = source_push_order(&docs);
+    let order = source_push_order(docs);
     let mut budget = fetch_sources_budget(client, config).await;
     let mut new_sources_full = false;
     for id in order {
@@ -3389,6 +3462,12 @@ async fn pull_changes(
     let previous_since = cloud.since;
     let mut passed_deferred = false;
     for (seq, doc, page, _) in rows {
+        if cloud.sync_window.holds(doc) {
+            if !blocked {
+                cloud.since = cloud.since.max(seq);
+            }
+            continue;
+        }
         if let Some(revision) = newest.remove(&(doc, page)) {
             let key = format!("{doc}/{page}");
             if cloud.revisions.get(&key).map(String::as_str) != Some(revision) {
@@ -3493,6 +3572,7 @@ async fn push_documents(
         client
             .put(format!("{}/api/documents", config.url))
             .header("x-device-token", &config.token)
+            .header("x-weft-sync-window", "1")
             .header("content-type", "application/json")
             .body(payload)
             .send()

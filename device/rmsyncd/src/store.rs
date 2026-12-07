@@ -232,12 +232,24 @@ impl Store {
 
     /// Enumerate all documents and folders from .metadata/.content files.
     pub fn list_documents(&self) -> Vec<DocEntry> {
-        let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.xochitl_dir) else {
-            return out;
+            return Vec::new();
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        self.read_documents(entries.flatten().map(|entry| entry.path()))
+    }
+
+    /// Re-read just one document after an upload; use the inventory's parser.
+    pub(crate) fn read_document(&self, id: &str) -> Option<DocEntry> {
+        if !safe_id(id) {
+            return None;
+        }
+        let path = self.xochitl_dir.join(format!("{id}.metadata"));
+        self.read_documents(std::iter::once(path)).pop()
+    }
+
+    fn read_documents(&self, paths: impl Iterator<Item = PathBuf>) -> Vec<DocEntry> {
+        let mut out = Vec::new();
+        for path in paths {
             if path.extension().and_then(|e| e.to_str()) != Some("metadata") {
                 continue;
             }

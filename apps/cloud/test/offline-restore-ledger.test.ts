@@ -1,3 +1,4 @@
+import { copyBackup } from "./copy-backup";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -7,6 +8,7 @@ import { tmpdir } from "node:os";
 import { CloudStore } from "../src/store";
 import { startCloud } from "../src/server";
 import { provisionLedger, recordDeletion, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
+import { RETENTION_WINDOW_MS } from "../src/retention-proof";
 
 function withStartupLedger<T>(config: { path: string; identity: string; generation: number } | null, run: () => T): T {
   const keys = ["WEFT_DELETION_LEDGER_PATH", "WEFT_DELETION_DEPLOYMENT", "WEFT_DELETION_MIN_GENERATION"];
@@ -196,6 +198,180 @@ test("relay replays an externally committed intent before listening", () => {
     } finally { relay.stop(); relay.store["db"].close(); }
   } finally {
     before["db"].close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a backup captured with pending capsule cleanup restores the neighboring account", () => {
+  const root = mkdtempSync(join(tmpdir(), "weft-capsule-purge-restore-"));
+  const primary = join(root, "primary"), cold = join(root, "cold");
+  mkdirSync(primary);
+  mkdirSync(cold);
+  const store = new CloudStore(join(primary, "relay.db"));
+  const ledger = join(root, "external.sqlite"), deployment = "synthetic-capsule-purge";
+  const target = "erase", peer = "retain", doc = "shared-document-id";
+  const report = JSON.stringify({ documents: [{ id: doc, type: "pdf", pages: [{ id: "page" }] }] });
+  const source = Buffer.from("%PDF archived account source");
+  const peerSource = Buffer.from("%PDF retained account source");
+  const openedAt = 1_800_000_000_000, due = openedAt + RETENTION_WINDOW_MS;
+  let verifier: CloudStore | undefined;
+  let restored: CloudStore | undefined;
+  try {
+    provisionLedger(ledger, deployment);
+    store["db"].run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
+    store.setRetentionArchiveDirectory(cold);
+    for (const user of [target, peer]) store.putDocuments(user, report);
+    expect(store.putFile(target, doc, source)).toBe(true);
+    expect(store.putFile(peer, doc, peerSource)).toBe(true);
+    const proof = { pages: [{ id: "page", sha256: null, assets: [] }], openedAt,
+      sourceSha256: new Bun.CryptoHasher("sha256").update(source).digest("hex"), pendingEdits: false as const };
+    expect(store.recordRetentionSync(target, doc, proof, openedAt)).toBe(true);
+    expect(store.recordRetentionSync(target, doc, { ...proof, openedAt: null }, due)).toBe(true);
+    const verifierDb = join(root, "verifier.db");
+    copyBackup(store.backup(join(root, "backups")), verifierDb);
+    verifier = new CloudStore(verifierDb, { readOnly: true });
+    expect(store.expireRetentionDocument(target, doc, due, verifier)).toEqual({ created: 0, sources: source.byteLength });
+    const files = readdirSync(cold).filter(name => name !== ".weft-retention-owner");
+    expect(files).toHaveLength(1);
+    const [name] = files;
+    expect(name).toMatch(/^[0-9a-f]{64}$/);
+    expect(readFileSync(join(cold, name!)).includes(source)).toBe(false);
+    expect(() => store["db"].run("INSERT INTO document_retention(user_id,doc,status,capsule_id) VALUES (?,?,'on-tablet',?)",
+      [peer, doc, name!])).toThrow("UNIQUE constraint failed");
+
+    const generation = recordDeletion(ledger, deployment, target);
+    store.stageAccountPurge(target);
+    expect(store.retentionState(target, doc)).toBeNull();
+    expect(store.startRetentionFetch(target, doc)).toBeNull();
+    expect(store["db"].query("SELECT name FROM account_purge_files WHERE user_id=? AND folder='capsules'").get(target))
+      .toEqual({ name });
+    expect(store["db"].query("SELECT capsule_key FROM document_retention WHERE user_id=?").get(target)).toBeNull();
+    const archive = store.backup(join(root, "backups"));
+    expect(readdirSync(join(archive, "files", "capsules"))).toEqual([]);
+    const relayDb = restoreWithLedger({ archive, finalDir: join(root, "restored"), ledger, deployment,
+      minimumGeneration: generation });
+    restored = new CloudStore(relayDb);
+    expect(restored.isAccountFenced(target)).toBe(true);
+    expect(restored.getFile(target, doc)).toBeNull();
+    expect(restored["db"].query("SELECT 1 FROM account_purge_files WHERE user_id=?").get(target)).toBeNull();
+    expect(restored.getFile(peer, doc)).toEqual(Uint8Array.from(peerSource));
+    expect(existsSync(join(cold, name!))).toBe(true);
+    const bundled = join(primary, "relay.db-files", "capsules");
+    mkdirSync(bundled);
+    cpSync(join(cold, name!), join(bundled, name!));
+    const unmounted = join(root, "unmounted-cold");
+    fs.renameSync(cold, unmounted);
+    expect(store.drainAccountPurge(target)).toEqual({ removed: 0, remaining: 1 });
+    expect(existsSync(join(bundled, name!))).toBe(true);
+    expect(existsSync(join(unmounted, name!))).toBe(true);
+    fs.renameSync(unmounted, cold);
+    expect(store.drainAccountPurge(target)).toEqual({ removed: 1, remaining: 0 });
+    expect(existsSync(join(cold, name!))).toBe(false);
+  } finally {
+    restored?.close();
+    verifier?.close();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restored relay can fetch its capsules while protecting a newer primary archive", () => {
+  const root = mkdtempSync(join(tmpdir(), "weft-capsule-timeline-restore-"));
+  const primary = join(root, "primary"), cold = join(root, "cold");
+  mkdirSync(primary);
+  mkdirSync(cold);
+  const store = new CloudStore(join(primary, "relay.db"));
+  const ledger = join(root, "external.sqlite"), deployment = "synthetic-capsule-timeline";
+  const user = "account", first = "first", later = "later";
+  const docs = [first, later].map(id => ({ id, type: "pdf", pages: [{ id: "page" }] }));
+  const source = Buffer.from("%PDF retained through restore");
+  const openedAt = 1_800_000_000_000, due = openedAt + RETENTION_WINDOW_MS;
+  const previousCold = process.env.WEFT_RETENTION_CAPSULE_DIR;
+  let verifier: CloudStore | undefined;
+  let relay: ReturnType<typeof startCloud> | undefined;
+  try {
+    provisionLedger(ledger, deployment);
+    store["db"].run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
+    store.setRetentionArchiveDirectory(cold);
+    store.putDocuments(user, JSON.stringify({ documents: docs }));
+    const proof = { pages: [{ id: "page", sha256: null, assets: [] }], openedAt,
+      sourceSha256: new Bun.CryptoHasher("sha256").update(source).digest("hex"), pendingEdits: false as const };
+    for (const { id } of docs) {
+      expect(store.putFile(user, id, source)).toBe(true);
+      expect(store.recordRetentionSync(user, id, proof, openedAt)).toBe(true);
+      expect(store.recordRetentionSync(user, id, { ...proof, openedAt: null }, due)).toBe(true);
+    }
+    const verifierDb = join(root, "verifier.db");
+    copyBackup(store.backup(join(root, "backups")), verifierDb);
+    verifier = new CloudStore(verifierDb, { readOnly: true });
+    expect(store.expireRetentionDocument(user, first, due, verifier)).toEqual({ created: 0, sources: source.byteLength });
+    const archive = store.backup(join(root, "backups"));
+    expect(store.expireRetentionDocument(user, later, due, verifier)).toEqual({ created: 0, sources: source.byteLength });
+    const originalFiles = readdirSync(cold).sort();
+    expect(originalFiles).toHaveLength(3);
+    const relayDb = restoreWithLedger({ archive, finalDir: join(root, "restored"), ledger, deployment, minimumGeneration: 0 });
+
+    process.env.WEFT_RETENTION_CAPSULE_DIR = cold;
+    relay = withStartupLedger({ path: ledger, identity: deployment, generation: 0 }, () => startCloud({ port: 0, db: relayDb }));
+    expect(relay.store.getFile(user, later)).toEqual(Uint8Array.from(source));
+    expect(relay.store.startRetentionFetch(user, first)).toBe("fetching");
+    expect(relay.store.getFile(user, first)).toBeNull();
+    expect(relay.store.recordRetentionSync(user, first, { ...proof, openedAt: null }, due)).toBe(false);
+    expect(relay.store.putFile(user, first, source)).toBe(true);
+    expect(relay.store.recordRetentionSync(user, first, { ...proof, openedAt: null }, due)).toBe(true);
+    expect(readdirSync(cold).sort()).toEqual(originalFiles);
+    expect(readdirSync(join(relayDb + "-files", "capsules"))).toEqual([]);
+
+    const promotedDb = restoreWithLedger({ archive, finalDir: join(root, "promoted"), ledger, deployment, minimumGeneration: 0 });
+    const promoted = new CloudStore(promotedDb);
+    try {
+      const newCold = join(root, "new-cold");
+      mkdirSync(newCold);
+      expect(() => promoted.setRetentionArchiveDirectory(newCold)).toThrow("missing a referenced capsule");
+      const local = join(promotedDb + "-files", "capsules");
+      const [capsule] = readdirSync(local);
+      const encrypted = readFileSync(join(local, capsule!));
+      fs.writeFileSync(join(newCold, capsule!), Buffer.alloc(encrypted.byteLength, 1));
+      expect(() => promoted.setRetentionArchiveDirectory(newCold)).toThrow("Backup blob differs");
+      fs.writeFileSync(join(newCold, capsule!), encrypted);
+      promoted.setRetentionArchiveDirectory(newCold);
+      expect(promoted.startRetentionFetch(user, first)).toBe("fetching");
+      expect(promoted.getFile(user, first)).toBeNull();
+      expect(promoted.recordRetentionSync(user, first, { ...proof, openedAt: null }, due)).toBe(false);
+      expect(promoted.putFile(user, first, source)).toBe(true);
+      expect(promoted.recordRetentionSync(user, first, { ...proof, openedAt: null }, due)).toBe(true);
+      expect(existsSync(join(newCold, capsule!))).toBe(false);
+      expect(existsSync(join(local, capsule!))).toBe(true);
+    } finally { promoted.close(); }
+  } finally {
+    if (previousCold === undefined) delete process.env.WEFT_RETENTION_CAPSULE_DIR;
+    else process.env.WEFT_RETENTION_CAPSULE_DIR = previousCold;
+    relay?.stop();
+    relay?.store.close();
+    verifier?.close();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a missing configured cold mount leaves the relay available", async () => {
+  const root = mkdtempSync(join(tmpdir(), "weft-cold-offline-startup-"));
+  const previousCold = process.env.WEFT_RETENTION_CAPSULE_DIR;
+  let relay: ReturnType<typeof startCloud> | undefined;
+  try {
+    const missing = join(root, "unmounted", "capsules");
+    process.env.WEFT_RETENTION_CAPSULE_DIR = missing;
+    relay = withStartupLedger(null, () => startCloud({ port: 0, db: join(root, "relay.db") }));
+    const response = await fetch(`http://localhost:${relay.port}/api/health`);
+    expect(response.ok).toBe(true);
+    expect(relay.store.putFile("peer", "doc", Uint8Array.of(7))).toBe(true);
+    expect(relay.store.getFile("peer", "doc")).toEqual(Uint8Array.of(7));
+    expect(existsSync(missing)).toBe(false);
+  } finally {
+    if (previousCold === undefined) delete process.env.WEFT_RETENTION_CAPSULE_DIR;
+    else process.env.WEFT_RETENTION_CAPSULE_DIR = previousCold;
+    relay?.stop();
+    relay?.store.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -17,6 +17,8 @@ curl -fsS -H "x-api-key: $WEFT_API_KEY" "$WEFT_URL/api/documents"
 
 Use `documents[].id` for the notebook and `pages[].id` from that notebook for a page.
 
+If a page request returns `409` with `availability: "on-tablet"`, send `POST /api/documents/{doc}/fetch`. A `202` means the tablet still needs to sync. Check `GET /api/sync-window` and retry the page when the notebook ID disappears from the `documents` map. [How the Free sync window works](/docs/library#the-50-day-free-window)
+
 ## Create a notebook
 
 ```sh

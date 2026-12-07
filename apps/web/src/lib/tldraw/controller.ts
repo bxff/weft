@@ -159,6 +159,7 @@ export type NotebookReplica = {
 export interface ControllerOptions {
     transport: Transport
     replica?: NotebookReplica & { revoke: () => void }
+    requireFreshBootstrap?: boolean
     docId: string
     pageId: string
     clientId: string
@@ -566,7 +567,7 @@ export class StudioController {
         this.replicaMarkedInUse = true
         void noteReplicaOpened(this.opts.docId, this.opts.pageId, this.replicaSweepScope)
         if (this.replicaSweepScope) void scheduleScopedReplicaSweep(this.replicaSweepScope)
-        void this.recordWebOpen()
+        if (!this.opts.requireFreshBootstrap) void this.recordWebOpen()
         // per-tab author (a duplicated tab mints a fresh identity) + cache-
         // primary election
         const [author, cachePrimary] = await Promise.all([
@@ -603,6 +604,7 @@ export class StudioController {
                 // history timeline label; CRDT identity stays authorUuid
                 historyAuthor: 'web',
                 guardedSaves,
+                requireFreshBootstrap: this.opts.requireFreshBootstrap,
                 ...(!guardedSaves && this.opts.replica?.account.clerkAccount && {
                     snapshotRecoveryScope: () => this.snapshotRecoveryScope(),
                     ...(import.meta.env.PUBLIC_SCOPED_EXACT_SAVES === '1' && {
@@ -1024,9 +1026,18 @@ export class StudioController {
         return shapes?.length ? new TextEncoder().encode(JSON.stringify({ shapes })) : null
     }
 
+    private confirmedOpenSent = false
+
+    /** Called once the canvas can be edited from a freshly fetched checkpoint. */
+    recordConfirmedOpen(): void {
+        if (!this.opts.requireFreshBootstrap || this.confirmedOpenSent) return
+        this.confirmedOpenSent = true
+        void this.recordWebOpen(true)
+    }
+
     /** Fire-and-forget open ping. Offline/errors are fine: recency is an
      *  optimization, and the next online open records itself. */
-    private async recordWebOpen(): Promise<void> {
+    private async recordWebOpen(current = false): Promise<void> {
         try {
             const replica = this.opts.replica
             let relay: string
@@ -1036,6 +1047,13 @@ export class StudioController {
                 const bearer = await guardedBearer(replica.account)
                 if (!bearer || this.disposed || !this.replicaScopeCurrent()) return
                 headers = { authorization: `Bearer ${bearer}` }
+            } else if (current) {
+                relay = apiBase()
+                const scope = this.deviceTextScope
+                const bearer = await getAuthToken()
+                if (!scope || !bearer || this.disposed || relay !== apiBase() ||
+                    libraryViewScope() !== scope || libraryViewScope(bearer) !== scope) return
+                headers = { authorization: `Bearer ${bearer}` }
             } else {
                 const { authHeaders } = await import('../authedAsset')
                 relay = apiBase()
@@ -1044,7 +1062,7 @@ export class StudioController {
             await fetch(`${relay}/api/documents/${this.opts.docId}/open`, {
                 method: 'POST',
                 headers: { ...headers, 'content-type': 'application/json' },
-                body: JSON.stringify({ page: this.opts.pageId }),
+                body: JSON.stringify({ page: this.opts.pageId, ...(current && { current: true }) }),
                 signal: replica?.signal,
             })
         } catch {

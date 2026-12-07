@@ -12,6 +12,7 @@ import { Database } from 'bun:sqlite'
 import { RmDocument } from '@weft/rm-format'
 import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
 import { CloudStore, SNAPSHOT_KEEP } from '../src/store'
+import { HOSTED_STORAGE_RESERVE } from '../src/storage-headroom'
 
 const body = new Uint8Array(64).fill(9)
 const author = 'aaaaaaaa-0000-4000-a000-000000000001'
@@ -75,6 +76,42 @@ test('pruneBackups is a no-op when under the keep count', () => {
     const published = store.backup(dest)
     store.pruneBackups(dest, 10, published)
     expect(readdirSync(dest).length).toBe(1)
+})
+
+test('backup pressure preserves the previous archive before and during staging', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-backup-headroom-'))
+    const live = new CloudStore(join(root, 'live.db'))
+    const dest = join(root, 'archive')
+    const raw = fs.statfsSync(root, { bigint: true })
+    const bytes = BigInt(HOSTED_STORAGE_RESERVE)
+    let pressure: 'none' | 'preflight' | 'copy' = 'none'
+    let spaceForDatabaseOnly = bytes
+    const stat = spyOn(fs, 'statfsSync').mockImplementation((path) => {
+        const target = String(path)
+        const available = pressure === 'preflight' && target === dest ? spaceForDatabaseOnly
+            : pressure === 'copy' && target.includes('.incomplete-') ? bytes + 32n : bytes * 2n
+        return { ...raw, bsize: 1n, bavail: available }
+    })
+    try {
+        live.setStorageHeadroom(HOSTED_STORAGE_RESERVE)
+        live.putFile('u', 'd1', body)
+        const previous = live.backup(dest)
+        const pages = live['db'].query<{ page_count: number }, []>('PRAGMA page_count').get()!.page_count
+        const pageSize = live['db'].query<{ page_size: number }, []>('PRAGMA page_size').get()!.page_size
+        spaceForDatabaseOnly = bytes + BigInt(pages) * BigInt(pageSize)
+        for (const mode of ['preflight', 'copy'] as const) {
+            pressure = mode
+            expect(() => live.backup(dest)).toThrow('Not enough free space')
+            expect(readdirSync(dest)).toEqual([basename(previous)])
+        }
+        const restored = restoreBackup(previous, join(root, 'restored'))
+        try { expect(restored.getFile('u', 'd1')).toEqual(body) }
+        finally { restored.close() }
+    } finally {
+        stat.mockRestore()
+        live.close()
+        rmSync(root, { recursive: true, force: true })
+    }
 })
 
 test.each([['present'], ['removed']] as const)('restored relay reads its copied blobs with the original volume %s', (originalVolume) => {

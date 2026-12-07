@@ -18,6 +18,7 @@ import {
   SnapshotUnavailable,
   type NativeBranchProof,
   validAssetFilename,
+  isRetentionQuotaError,
   type AssetLineageRequest,
   type SnapshotPublication,
   type StorageClass,
@@ -32,6 +33,9 @@ import {
 } from "./auth";
 import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
+import { SourceProofBusy } from "./source-pressure";
+import { HOSTED_STORAGE_RESERVE, isStorageCapacityError, StorageHeadroomError } from "./storage-headroom";
+import { HostedSyncWindow, isRetentionReceipt } from "./sync-window";
 import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
 import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
@@ -294,8 +298,16 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   let deletion: ReturnType<typeof startAccountDeletion> | null = null;
   let stopping = false;
   const dbPath = opts.db ?? ":memory:";
+  const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
   const store = new CloudStore(dbPath, { nativeTextConvergence });
   store.guardDeletionLedgerStartup(dbPath, process.env, prepared?.snapshot);
+  if (process.env.CLERK_SECRET_KEY || CAPACITY_BYTES > 0 || process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS?.trim() ||
+      process.env.WEFT_RETENTION_CAPSULE_DIR) {
+    store.setStorageHeadroom(HOSTED_STORAGE_RESERVE);
+  }
+  const syncWindow = new HostedSyncWindow(store, process.env);
+  const writes = new Map<string, number>();
+  const writingAccount = new WeakMap<Request, string>();
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
   // so a leaked token can't live forever.
   store.pruneStaleDeviceTokens();
@@ -474,8 +486,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   // Deliberately not per-user: N accounts x quota can exceed a fixed disk, and
   // a runaway storage bug grows the total regardless of account. The watermark
   // bounds both.
-  const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
-
   // WEFT_ADMIN_USERS = comma-separated user ids; /api/admin/* answers only for
   // those users (404 for everyone else, indistinguishable from a missing
   // route). Unset/empty = the endpoints don't exist.
@@ -583,7 +593,21 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       reason: "capacity",
     }, 503);
   };
-  const atCapacity = (uid: string): Response | null => {
+  const physicalCapacityPause = (): Response => {
+    counters.capacity++;
+    return json({ error: "server storage is full; try again when space is available", reason: "capacity" }, 507);
+  };
+  const seedSnapshotForRead = (user: string, doc: string, page: string): boolean => {
+    if (!store.hasDatabaseHeadroom()) return false;
+    try { store.seedSnapshotFromBlob(user, doc, page); }
+    catch (error) {
+      if (isStorageCapacityError(error)) return false;
+      throw error;
+    }
+    return true;
+  };
+  const atCapacity = (uid: string, incoming = 0): Response | null => {
+    if (!store.hasDatabaseHeadroom(incoming)) return physicalCapacityPause();
     if (CAPACITY_BYTES <= 0) return null;
     const total = store.totalUsageBytes();
     if (total >= CAPACITY_BYTES * 0.85) {
@@ -608,15 +632,15 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     doc && store.isDocExcluded(uid, doc)
       ? json({ error: "this document is excluded from sync", reason: "excluded" }, 403)
       : null;
-  const uploadGuard = (uid: string, doc?: string): Response | null =>
-    excludedUpload(uid, doc) ?? atCapacity(uid);
+  const uploadGuard = (uid: string, doc?: string, incoming = 0): Response | null =>
+    excludedUpload(uid, doc) ?? atCapacity(uid, incoming);
   const storageGuard = (
     uid: string,
     incoming: number,
     doc?: string,
     cls: StorageClass = "created",
   ): Response | null =>
-    uploadGuard(uid, doc) ??
+    uploadGuard(uid, doc, incoming) ??
     (overQuota(uid, cls, incoming) ? quotaError(uid, cls) : null);
   const respondToAdmission = <T>(write: () => T): T | Response => {
     try { return write(); }
@@ -712,16 +736,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     return { text };
   };
 
-  const server = Bun.serve<WSData>({
-    port: opts.port ?? 8080,
-    // Bind host. Set HOST=127.0.0.1 when a tunnel/proxy is the only public path
-    // so the plaintext port never faces the internet. Default 0.0.0.0.
-    ...(process.env.HOST ? { hostname: process.env.HOST } : {}),
-    idleTimeout: 120,
-    async fetch(req, srv) {
-      let authenticatedUser: string | undefined;
-      // Recheck before publishing responses from handlers that yielded after authentication.
-      const route = async () => {
+  const handleRequest = async (req: Request, srv: Bun.Server<WSData>) => {
       const url = new URL(req.url);
       const path = url.pathname;
 
@@ -944,7 +959,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (!auth) return json({ error: "unauthorized" }, 401);
       const user = auth.userId;
       if (prepared && !deleteAccount) {
-        authenticatedUser = user;
         witnessedRequestUsers.set(req, user);
       }
       const admitGuardedSaves = guardedSaves && (guardedSavesAccount === undefined ||
@@ -979,6 +993,79 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      const freeWindow = syncWindow.free(user);
+      const retentionHeaders = { "cache-control": "private, no-store", vary: "Authorization, X-Device-Token" };
+      const docPath = /^\/api\/documents\/([^/]+)\/(.+)$/.exec(path);
+      const managedDoc = docPath && store.retentionState(user, docPath[1]!);
+      if (req.method !== "GET" && (freeWindow || managedDoc)) {
+        writes.set(user, (writes.get(user) ?? 0) + 1);
+        writingAccount.set(req, user);
+      }
+      if (path === "/api/sync-window" && req.method === "GET") {
+        const states = store.retentionStates(user);
+        if (!freeWindow && !Object.keys(states).length &&
+            (auth.via !== "device" || !store.retentionSourceRequests(user).length)) {
+          return json({ enabled: false, documents: {}, verify: [], sources: [] }, 200, retentionHeaders);
+        }
+        const docs = JSON.parse(store.visibleDocuments(user)).documents as { id: string; deleted?: boolean }[];
+        const docsHere = new Set(docs.filter(d => !d.deleted).map(d => d.id));
+        const device = deviceKeyOf(req);
+        const manifest = auth.via === "device" && device ? store.deviceManifest(user, device) : null;
+        const documents = Object.fromEntries(Object.entries(states).filter(([id]) =>
+          docsHere.has(id) && (!manifest || manifest.has(id))));
+        const sources = manifest ? store.retentionSourceRequests(user, manifest).filter(id => docsHere.has(id)) : [];
+        const enabled = freeWindow || Object.keys(documents).length > 0 || sources.length > 0;
+        const verify = freeWindow && manifest ? store.retentionNeedsProof(user, Date.now(), 10,
+          new Set([...manifest].filter(id => docsHere.has(id)))) : [];
+        return json({ enabled, documents, verify, sources, ...(freeWindow && {
+          capBytes: syncWindow.capBytes, usedBytes: store.usageTotal(user),
+        }) }, 200, retentionHeaders);
+      }
+      if (docPath) {
+        const doc = docPath[1]!;
+        const operation = docPath[2]!;
+        if (operation === "fetch" || operation === "sync-complete") {
+          if (req.method !== "POST" || (!freeWindow && !managedDoc) || store.isDocExcluded(user, doc)) {
+            return json({ error: "not found" }, 404, retentionHeaders);
+          }
+          const key = deviceKeyOf(req);
+          if (auth.via === "device" && (!key || !store.deviceManifest(user, key).has(doc))) {
+            return json({ error: "not found" }, 404, retentionHeaders);
+          }
+          if (operation === "fetch") {
+            if (!managedDoc) return json({ error: "not found" }, 404, retentionHeaders);
+            if (managedDoc === "ready" && store.requestRetentionSource(user, doc)) {
+              emit(user, { type: "doc.list.changed" });
+              return json({ availability: "ready", source: "requested" }, 202, retentionHeaders);
+            }
+            if (managedDoc === "on-tablet") {
+              const capacity = atCapacity(user);
+              if (capacity) return capacity;
+            }
+            const state = syncWindow.fetch(user, doc, { created: quotaFor(user, "created"), sources: quotaFor(user, "sources") });
+            if (state === "on-tablet") return json({ error: "restored copy or storage capacity unavailable", availability: state }, 409, retentionHeaders);
+            if (!state) return json({ error: "not found" }, 404, retentionHeaders);
+            if (state !== managedDoc) emit(user, { type: "doc.list.changed" });
+            return json({ availability: state }, state === "ready" ? 200 : 202, retentionHeaders);
+          }
+          if (auth.via !== "device") return json({ error: "tablet receipt required" }, 403, retentionHeaders);
+          const body = await readJson(req, MAX_JSON, touchDevice);
+          if ("error" in body) return body.error;
+          const proof: unknown = JSON.parse(body.text);
+          if (!isRetentionReceipt(proof)) return json({ error: "invalid sync receipt" }, 400, retentionHeaders);
+          const now = Date.now();
+          if (!store.recordRetentionSync(user, doc, proof, now)) {
+            return json({ error: "notebook has not finished syncing" }, 409, retentionHeaders);
+          }
+          const expired = writes.get(user) === 1 && syncWindow.expire(user, doc, now);
+          if (managedDoc !== "ready" || expired) emit(user, { type: "doc.list.changed" });
+          return json({ availability: expired ? "on-tablet" : "ready" }, 200, retentionHeaders);
+        }
+        if (managedDoc && managedDoc !== "ready" && !(managedDoc === "fetching" && auth.via === "device")) {
+          return json({ error: "Reconnect the tablet to fetch this notebook", availability: managedDoc }, 409, retentionHeaders);
+        }
+      }
 
       if (deleteAccount) {
         if (!deletionConfig || !deletion || auth.via !== "clerk" ||
@@ -1259,6 +1346,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if ("error" in body) return body.error;
           const report = sanitizeFailureReport(JSON.parse(body.text));
           if (!report) return json({ error: "bad report" }, 400);
+          if (!store.hasDatabaseHeadroom(Buffer.byteLength(body.text))) return physicalCapacityPause();
           store.putFailureReport(user, report);
           return json({ ok: true });
         }
@@ -1283,6 +1371,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           // never marked for creation. pdf/epub docs are NOT annotated - a
           // shell without its source would break; they stay cloud-visible
           // until source transfer exists for the device-ward direction.
+          const availability = store.retentionStates(user);
           const key = deviceKeyOf(req);
           const manifest = key ? store.deviceManifest(user, key) : new Set();
           const excluded = new Set(store.getSyncExclusions(user));
@@ -1293,6 +1382,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           for (const d of docs) {
             const id = typeof d.id === "string" ? d.id : "";
             const kind = d.type;
+            if (Object.hasOwn(availability, id)) {
+              delete d.create;
+              continue;
+            }
             if (kind === "pdf" && d.create === true && (d.deleted === true || manifest.has(id) ||
                 d.pdfPageMapVerified !== true || (excluded.size && store.isDocExcluded(user, id)))) {
               delete d.create;
@@ -1315,9 +1408,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ documents: docs });
         }
         const parsed = JSON.parse(store.visibleDocuments(user)) as {
-          documents?: { deleted?: unknown }[];
+          documents?: { id: string; deleted?: unknown; availability?: string }[];
         };
         const docs = Array.isArray(parsed.documents) ? parsed.documents : [];
+        const availability = store.retentionStates(user);
+        for (const doc of docs) {
+          if (Object.hasOwn(availability, doc.id)) doc.availability = availability[doc.id]!;
+          else delete doc.availability;
+        }
         const body = JSON.stringify({ documents: docs.filter((d) => d.deleted !== true) });
         const etag = `W/"${new Bun.CryptoHasher("sha256").update(body).digest("hex")}"`;
         const headers = { ...CORS, etag, vary: "Accept-Encoding, Authorization",
@@ -1343,11 +1441,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         // its list is the device's complete tree) removes docs by absence,
         // preserving today's tablet-delete propagation; browser/API-key
         // writers merge only and can never wipe the library.
+        const previouslyListed = freeWindow && auth.via === "device" && req.headers.get("x-weft-sync-window") === "1"
+          ? new Set<string>(JSON.parse(store.getDocuments(user)).documents.map((d: { id: string }) => d.id)) : null;
         store.mergeDocuments(
           user,
           body.text,
           auth.via === "device" ? deviceKeyOf(req) : null,
         );
+        if (previouslyListed) {
+          const submitted = JSON.parse(body.text).documents;
+          if (Array.isArray(submitted)) {
+            store.seedRetentionDocuments(user, submitted.filter(d => d && typeof d.id === "string" && !previouslyListed.has(d.id)), Date.now());
+          }
+        }
         // #83: the daemon FILTERS excluded docs out of the list, so a doc
         // excluded before the name-capture fix kept a null name forever (the
         // settings UI showed a raw uuid). The daemon now attaches a
@@ -1401,6 +1507,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         } catch (error) {
           return json({ error: error instanceof Error ? error.message : "Invalid duplicate recovery request" }, 400);
         }
+        if ([data.source, data.target].some(doc => {
+          const state = store.retentionState(user, doc);
+          return state && state !== "ready";
+        })) return json({ error: "Fetch the notebook from the tablet first" }, 409);
         let result: ReturnType<typeof store.recoverDuplicate>;
         try {
           result = store.recoverDuplicate(user, data, stage => {
@@ -2018,25 +2128,23 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const body = await readBytes(req, 128 * 1024 * 1024, touchDevice);
           if ("error" in body) return body.error;
           const mime = req.headers.get("content-type") ?? "application/pdf";
-          // source files bill the SOURCES class (their own quota). Exclusion +
-          // global-capacity guards first (LRU eviction below can't relieve
-          // those); an excluded doc 403s, a service-wide capacity stop 507s.
-          if (doc && store.isDocExcluded(user, doc)) {
-            return json(
-              { error: "this document is excluded from sync", reason: "excluded" },
-              403,
-            );
-          }
-          {
-            const cap = atCapacity(user);
-            if (cap) return cap;
-          }
-          // Per-user source replacement and any colder evictions publish together.
+          const sourceLimit = () => {
+            // Recheck the mutable gates after off-thread proof, just before
+            // the synchronous source transaction stages or retires any file.
+            if (store.isDocExcluded(user, doc)) {
+              throw json({ error: "this document is excluded from sync", reason: "excluded" }, 403);
+            }
+            const capacity = atCapacity(user);
+            if (capacity) throw capacity;
+            return quotaFor(user, "sources");
+          };
           try {
-            if (!store.putFile(user, doc, body.bytes, mime, quotaFor(user, "sources"))) {
+            if (!await store.putHostedFile(user, doc, body.bytes, mime, sourceLimit, syncWindow.sourceArchives(user), req.signal)) {
               return quotaError(user, "sources");
             }
           } catch (error) {
+            if (error instanceof Response) return error;
+            if (error instanceof SourceProofBusy) return json({ error: error.message }, 503, { "retry-after": "1" });
             if (error instanceof ImportError) return json({ error: error.message }, error.status);
             throw error;
           }
@@ -2115,13 +2223,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const openMatch = /^\/api\/documents\/([^/]+)\/open$/.exec(path);
       if (openMatch && req.method === "POST") {
         const body = (await req.json().catch(() => ({}))) as {
-          page?: unknown;
+          page?: unknown; current?: unknown;
         };
         if (witnessedAccountClosed(user)) return accountClosed();
         const page = typeof body.page === "string" ? body.page : "";
         if (!page || page.length > 128 || page.includes("/")) {
           return json({ error: "page required" }, 400);
         }
+        if (freeWindow && body.current === true && auth.via !== "device") {
+          store.requestRetentionOpen(user, openMatch[1]!, page, Date.now());
+        }
+        if (managedDoc === "ready") store.requestRetentionSource(user, openMatch[1]!);
         store.recordWebOpen(user, openMatch[1]!, page);
         // Poke the daemon over its WebSocket so the tablet's lastOpened
         // reflects this open in ~300ms (its wake_docs handler pulls
@@ -2335,7 +2447,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json(range, 200, receiptHeaders);
         }
         if (endpoint === "ops" && req.method === "GET") {
-          store.seedSnapshotFromBlob(user, doc, page);
+          seedSnapshotForRead(user, doc, page);
           const since = Number(url.searchParams.get("since") ?? 0);
           // Truncation-gap signal (#52): a cursor below the page's floor (the
           // highest op seq retention deleted) predates the retained log — a
@@ -2551,7 +2663,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
           // lazy blob->snapshot migration (5d): an op-mode client bootstrapping
           // a legacy blob page must receive its content, not a 404-empty page.
-          store.seedSnapshotFromBlob(user, doc, page);
+          if (!seedSnapshotForRead(user, doc, page)) {
+            const legacy = store.readUnseededLegacyCheckpoint(user, doc, page);
+            if (legacy) return new Response(legacy as unknown as BodyInit, { headers: {
+              "content-type": "application/octet-stream", "cache-control": "private, no-store",
+              "x-weft-snapshot-authority": snapshotAuthority, ...CORS,
+            } });
+          }
           const snap = store.latestSnapshotReference(user, doc, page, true);
           // 204, not 404: "no snapshot yet" is the NORMAL bootstrap answer
           // for ops-only and empty pages — a 404 makes the browser log a
@@ -2606,7 +2724,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/history$/.exec(path);
       if (historyMatch && req.method === "GET") {
         const { doc, page } = pageParams(historyMatch);
-        store.seedSnapshotFromBlob(user, doc, page); // 5d: legacy blob = base
+        seedSnapshotForRead(user, doc, page); // 5d: legacy blob = base
         // bounded response (keep-all logs grow forever): newest `limit` ops,
         // ascending; ?limit= clamped to [1, 5000], default 1000.
         const rawLimit = Number(url.searchParams.get("limit") ?? 1000);
@@ -2631,11 +2749,16 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       );
       if (atMatch && req.method === "GET") {
         const { doc, page } = pageParams(atMatch);
-        store.seedSnapshotFromBlob(user, doc, page); // 5d: legacy blob = base
         const seqParam = url.searchParams.get("seq");
         const seq = Number(seqParam);
         if (seqParam === null || !Number.isInteger(seq) || seq < 0) {
           return json({ error: "seq must be a non-negative integer" }, 400);
+        }
+        if (!seedSnapshotForRead(user, doc, page)) {
+          const legacy = store.readUnseededLegacyCheckpoint(user, doc, page);
+          if (legacy) return new Response(legacy as unknown as BodyInit, { headers: {
+            "content-type": "application/octet-stream", "x-snapshot-op-seq": "0", ...CORS,
+          } });
         }
         let state: ReturnType<typeof store.stateAt>;
         try {
@@ -3043,18 +3166,36 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       return new Response("not found", { status: 404, headers: CORS });
-      };
-      const result = await route();
-      if (authenticatedUser && witnessedAccountClosed(authenticatedUser)) {
-        void result?.body?.cancel().catch(() => {});
-        return accountClosed();
+  };
+  const server = Bun.serve<WSData>({
+    port: opts.port ?? 8080,
+    // Bind host. Set HOST=127.0.0.1 when a tunnel/proxy is the only public path
+    // so the plaintext port never faces the internet. Default 0.0.0.0.
+    ...(process.env.HOST ? { hostname: process.env.HOST } : {}),
+    idleTimeout: 120,
+    async fetch(req, srv) {
+      try {
+        const result = await handleRequest(req, srv);
+        const owner = witnessedRequestUsers.get(req);
+        if (owner && store.isAccountFenced(owner)) {
+          void result?.body?.cancel().catch(() => {});
+          return accountClosed();
+        }
+        return result;
+      } finally {
+        const user = writingAccount.get(req);
+        if (user) {
+          const remaining = writes.get(user)! - 1;
+          if (remaining) writes.set(user, remaining);
+          else writes.delete(user);
+        }
       }
-      return result;
     },
     // Route-level crash reporting: any exception thrown while handling a
     // request lands here — report to GlitchTip (telemetry.ts) and answer a
     // clean 500 instead of Bun's default HTML error page.
     error(err) {
+      if (isRetentionQuotaError(err)) return json({ error: "Account storage is full", reason: "quota", class: "account" }, 507);
       if (err instanceof SnapshotUnavailable) {
         return json({ error: "Current page checkpoint is unavailable" }, 503);
       }
@@ -3081,11 +3222,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (err instanceof InkIdentityConflict) {
         return json({ error: "ambiguous-tablet-ink" }, 422);
       }
-      if (err instanceof Error && "code" in err &&
-          (err.code === "ENOSPC" || err.code === "EDQUOT" || err.code === "SQLITE_FULL")) {
-        counters.capacity++;
+      if (err instanceof StorageHeadroomError) return physicalCapacityPause();
+      if (isStorageCapacityError(err)) {
         console.error("weft-cloud: storage exhausted:", err.code);
-        return json({ error: "server storage is full; try again when space is available", reason: "capacity" }, 507);
+        return physicalCapacityPause();
       }
       reportError(err, { origin: "route" });
       console.error("weft-cloud: route error:", err);
@@ -3165,6 +3305,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     if (stopping) return;
     stopping = true;
     deletion?.stop();
+    syncWindow.close();
     if (backupTimer) clearInterval(backupTimer);
     if (changesPruneTimer) clearInterval(changesPruneTimer);
     server.stop(true);

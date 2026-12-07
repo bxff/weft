@@ -10,6 +10,7 @@ export interface DocumentInfo {
     id: string
     name: string
     parent: string
+    availability?: 'on-tablet' | 'fetching'
     type: 'notebook' | 'pdf' | 'epub' | 'folder'
     pages: { id: string; name?: string; lastModified?: number; template?: string; fileIndex?: number }[]
     lastModified?: number

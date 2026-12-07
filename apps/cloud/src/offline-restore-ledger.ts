@@ -4,6 +4,7 @@ import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtemp
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { backupBlobReferences, verifyAndSyncBlob } from "./backup";
 import { drainAccountPurge, durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
+import { RETENTION_CAPSULE_STORAGE_KEY } from "./retention-capsule";
 
 export const RESTORE_WITNESS_KEY = "restore-deletion-witness-required";
 export const RESTORE_LEDGER_KEY = "restore-deletion-ledger-id";
@@ -276,6 +277,9 @@ export function restoreWithLedger(options: {
       for (const { folder, name, size, digest } of backupBlobReferences(db)) {
         verifyAndSyncBlob(join(path + "-files", folder, name), size, digest, buffer);
       }
+      // Copies restored from an older recovery point must never adopt or
+      // clean the original primary's external capsule directory.
+      db.run("INSERT OR REPLACE INTO config(key,value) VALUES (?,?)", [RETENTION_CAPSULE_STORAGE_KEY, crypto.randomUUID()]);
       db.run("PRAGMA wal_checkpoint(TRUNCATE)");
     } finally { db.close(); }
     checkTree(staging, true);

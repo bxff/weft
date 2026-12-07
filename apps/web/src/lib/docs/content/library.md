@@ -21,7 +21,13 @@ The relay has two storage limits per account. By default, notes, ink, images, an
 
 When a tablet uploads a PDF that would exceed its allowance, Weft makes room by removing server copies of backgrounds from tablet documents opened less recently than the one being uploaded, oldest first. The originals stay on the tablet. Handwriting and history stay on the relay. PDFs imported through the browser are kept. If removing eligible files wouldn’t free enough space, the relay declines the upload and keeps the existing files. A full notes allowance can also prevent new edits from uploading.
 
-Under the [proposed free-plan window](https://github.com/bxff/weft/pull/149), an inactive notebook or PDF would qualify for removal only after two checks. The tablet must have the current version with no edits waiting to sync, and a separately restored backup must match the notebook and its history. This 50-day policy hasn’t gone live.
+## The 50-day Free window
+
+On the Free window, recent notebooks and PDFs sync as soon as you pair your tablet, up to the allowance shown in [Storage & sync](/settings). You can edit them in the browser with the tablet asleep.
+
+Opening a document online renews its 50 days once sync finishes. After that window, Weft can take the document offline if the tablet has all its pages and attachments, there are no pending edits, and a separate backup matches its editable history. If nothing can safely make room under the byte cap, the upload pauses.
+
+**On tablet** means Weft needs your tablet to open that document. Open it on the connected tablet or select it in the library to bring back the same notebook. The tablet uploads its PDF again when Weft needs the background. The label only describes Weft’s copy. Before resetting your tablet, [make a USB backup](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md). A hosted export skips tablet-only files.
 
 ## Missing PDF background
 

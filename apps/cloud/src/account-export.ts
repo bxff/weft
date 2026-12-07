@@ -59,7 +59,9 @@ interface ExportDocument {
 function visibleLibrary(store: CloudStore, user: string): ExportDocument[] {
   const { documents } = JSON.parse(store.visibleDocuments(user)) as { documents: ExportDocument[] };
   const parents = new Map(documents.map(doc => [doc.id, doc]));
+  const unavailable = store.retentionStates(user);
   return documents.filter(doc => {
+    if (Object.hasOwn(unavailable, doc.id)) return false;
     const seen = new Set<string>();
     let current: ExportDocument | undefined = doc;
     while (current) {

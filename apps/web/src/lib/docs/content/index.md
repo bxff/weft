@@ -50,12 +50,10 @@ Yes. Weft uses reMarkable’s own notebook app (`xochitl`) and installs a separa
 
 ### What happens if I leave a notebook unopened for 50 days?
 
-In the hosted beta, your notebook can still sync after 50 days. The beta uses [storage limits](/docs/library#storage-limits).
-
-We’ve simulated a rolling 50-day window for free accounts. Opening a notebook or PDF online would restart the clock once it finished syncing. After 50 days, Weft could remove the hosted copy. The original would stay on your tablet. Weft+ would have no age cutoff.
+If [Storage & sync](/settings) shows a 50-day window, an older notebook or PDF may appear as **On tablet**. Open it with your tablet connected to bring it back. The 50 days start again when it finishes syncing. [How the Free window works](/docs/library#the-50-day-free-window)
 
 <a id="plans"></a>
 
 ### Is Weft free? What’s Weft+?
 
-The hosted beta is free. You don’t need a card or a Connect subscription. **Weft+** is an upcoming option for people who need more storage for notes and PDFs. Planned pricing is US$3.99 a month or US$39.99 a year through Creem.
+The hosted beta is free. You don’t need a card or a Connect subscription. **Weft+** is planned for people who want more storage and access to older notebooks in the browser while their tablet is off. There’s no 50-day cutoff on the planned subscription. Planned pricing is US$3.99 a month or US$39.99 a year through Creem.

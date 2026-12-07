@@ -13,8 +13,10 @@ import {
   readSync,
   renameSync,
   rmSync,
+  statSync,
 } from "node:fs";
-import { dirname, join, resolve, win32 } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { requireStorageHeadroom } from "./storage-headroom";
 
 function syncPath(path: string): void {
   const fd = openSync(path, "r");
@@ -53,13 +55,44 @@ export function* backupBlobReferences(db: Database) {
     }
     yield { folder: blob.folder, size: blob.size, digest: blob.digest, name };
   }
+  const capsule = db.query("SELECT 1 FROM pragma_table_info('document_retention') WHERE name='capsule_id'").get();
+  if (!capsule) return;
+  for (const { name, size, digest } of db.query<{ name: string; size: number; digest: string }, []>(
+    "SELECT capsule_id AS name, capsule_size AS size, capsule_digest AS digest FROM document_retention WHERE capsule_id IS NOT NULL",
+  ).iterate()) {
+    if (!/^[0-9a-f]{64}$/.test(name) || !/^[0-9a-f]{64}$/.test(digest) || !Number.isSafeInteger(size) || size <= 0) {
+      throw new Error("Invalid cold capsule backup record");
+    }
+    yield { folder: "capsules" as const, name, size, digest };
+  }
 }
 
 /** A source blob can change after the database capture. Verify the copied
  * bytes against the captured rows before making the archive visible. */
-export function publishBackup(db: Database, filesDir: string, destDir: string): string {
+export function publishBackup(db: Database, filesDir: string, destDir: string, capsuleDir: string | null = null, reserve = 0): string {
   destDir = resolve(destDir);
+  if (capsuleDir) {
+    const within = (parent: string, child: string) => {
+      const path = relative(parent, child);
+      return !path || path !== ".." && !path.startsWith("../") && !isAbsolute(path);
+    };
+    if (within(capsuleDir, destDir) || within(destDir, capsuleDir)) {
+      throw new Error("Backup destination must be separate from cold capsule storage");
+    }
+  }
   const created = mkdirSync(destDir, { recursive: true });
+  if (reserve) {
+    const pages = db.query<{ page_count: number }, []>("PRAGMA page_count").get()!.page_count;
+    const pageSize = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size;
+    // Budget for the captured DB and all of its referenced blobs before
+    // staging anything. This deliberately counts allocated SQLite pages.
+    let incoming = BigInt(pages) * BigInt(pageSize);
+    for (const blob of backupBlobReferences(db)) {
+      if (!Number.isSafeInteger(blob.size) || blob.size < 0) throw new Error("Invalid backup blob size");
+      incoming += BigInt(blob.size);
+    }
+    requireStorageHeadroom(destDir, reserve, incoming);
+  }
   const staging = mkdtempSync(join(destDir, ".incomplete-"));
   try {
     const dbPath = join(staging, "weft.db");
@@ -67,13 +100,22 @@ export function publishBackup(db: Database, filesDir: string, destDir: string): 
     const capture = new Database(dbPath, { readonly: true });
     const files = join(staging, "files");
     const snapshots = join(files, "snapshots");
+    const capsules = join(files, "capsules");
     try {
       mkdirSync(snapshots, { recursive: true });
+      // A captured deletion queue can still name a capsule whose key was
+      // removed. Replay needs the empty directory to confirm its absence.
+      mkdirSync(capsules, { mode: 0o700 });
       const buffer = new Uint8Array(128 * 1024);
       for (const blob of backupBlobReferences(capture)) {
         const { name } = blob;
         const copy = join(files, blob.folder, name);
-        copyFileSync(join(filesDir, blob.folder, name), copy, constants.COPYFILE_EXCL);
+        const source = blob.folder === "capsules" ? capsuleDir : join(filesDir, blob.folder);
+        if (!source) throw new Error("Cold capsule storage is unavailable");
+        const sourcePath = join(source, name);
+        if (reserve && statSync(sourcePath).size !== blob.size) throw new Error(`Backup blob differs from its saved revision: ${name}`);
+        requireStorageHeadroom(staging, reserve, blob.size);
+        copyFileSync(sourcePath, copy, constants.COPYFILE_EXCL);
         verifyAndSyncBlob(copy, blob.size, blob.digest, buffer);
       }
     } finally {
@@ -82,7 +124,7 @@ export function publishBackup(db: Database, filesDir: string, destDir: string): 
 
     // VACUUM INTO does not guarantee the copied database is fsynced. Flush
     // every staged file and then its ancestors before exposing the archive.
-    for (const path of [dbPath, snapshots, files, staging]) syncPath(path);
+    for (const path of [dbPath, snapshots, capsules, files, staging]) syncPath(path);
 
     const prefix = new Date().toISOString().replace(/[:.]/g, "-") + "-";
     let nextSeq = 0;

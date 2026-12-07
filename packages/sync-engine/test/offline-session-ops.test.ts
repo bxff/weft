@@ -588,6 +588,64 @@ describe('OfflineSession op-mode', () => {
         a2.dispose()
     })
 
+    test('a restored page stays unavailable until a fresh checkpoint and keeps offline edits', async () => {
+        const original = FakeDaemon.withBlankPage(DOC, PAGE)
+        const storage = new MemoryStorage()
+        const stalePage = RmDocument.empty(AUTHOR_B)
+        const staleOverlay = { shapes: [] }
+        applyOps(stalePage, staleOverlay, [shapeOp('shape:stale')], { authorUuid: AUTHOR_B })
+        await original.putSnapshot(DOC, PAGE, encodeSnapshot(stalePage.serialize(), staleOverlay))
+        const first = await openSession(original, storage, 'browser', AUTHOR_A)
+        try {
+            await settle(first)
+            original.getSnapshot = async () => {
+                throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Offline' })
+            }
+            await first.apply([shapeOp('shape:offline', 2)])
+            await settle(first)
+            expect(first.pendingCount).toBe(1)
+        } finally {
+            first.dispose()
+        }
+
+        const restored = FakeDaemon.withBlankPage(DOC, PAGE)
+        const restoredAuthor = 'cccccccc-0000-4000-a000-000000000003'
+        const restoredPage = RmDocument.empty(restoredAuthor)
+        const restoredOverlay = { shapes: [] }
+        applyOps(restoredPage, restoredOverlay, [shapeOp('shape:restored')], { authorUuid: restoredAuthor })
+        await restored.putSnapshot(DOC, PAGE, encodeSnapshot(restoredPage.serialize(), restoredOverlay))
+        const getSnapshot = restored.getSnapshot.bind(restored)
+        let online = false
+        const read = spyOn(restored, 'getSnapshot').mockImplementation((...args) => {
+            if (online) return getSnapshot(...args)
+            return Promise.reject(new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Offline' }))
+        })
+        let availability = 0
+        const reopened = await OfflineSession.open(storage, restored, DOC, PAGE, {
+            clientId: 'browser',
+            authorUuid: AUTHOR_A,
+            useOps: true,
+            onPageAvailable: () => { availability++ },
+            requireFreshBootstrap: true,
+            onPatch: () => {},
+        })
+        try {
+            await settle(reopened)
+            expect(availability).toBe(0)
+            expect(reopened.pendingCount).toBe(1)
+            online = true
+            await settle(reopened)
+            expect(availability).toBe(1)
+            expect(read.mock.calls[0]?.[2]).toBeUndefined()
+            expect(reopened.pendingCount).toBe(0)
+            expect(reopened.currentOverlay.shapes.map(shape => shape.shapeId).sort()).toEqual([
+                'shape:offline', 'shape:restored',
+            ])
+        } finally {
+            reopened.dispose()
+        }
+    })
+
     test('a late joiner bootstraps from snapshot + replay', async () => {
         const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
         const a = await openSession(daemon, new MemoryStorage(), 'client-A', AUTHOR_A)

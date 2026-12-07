@@ -53,6 +53,8 @@ Weft and its sign-in provider use browser storage for session and service functi
 
 I keep synced notebook data and revisions while they are stored in your hosted library. Disconnecting a tablet does not start a deletion or retention timer. The beta does not automatically delete inactive accounts.
 
+For accounts using the [50-day sync window](/docs/library), Weft may move an inactive notebook out of the browser library’s active storage. An encrypted recovery copy lets Weft bring back the editable notebook and its history when your tablet reconnects.
+
 Weft keeps the last 24 successful hourly backups, so deleted notebooks normally leave those backups within about a day. A backup outage or a separate copy made before a server change can leave an older copy in storage longer. A request to delete hosted data is separate from deleting files from your tablet or clearing your browser.
 
 Weft keeps the deletion record after account closure so it can remove your data from a restored backup before that backup goes online. The record contains no notebook contents or email address.

@@ -1,14 +1,15 @@
 <script lang="ts">
-    import { onMount } from 'svelte'
+    import { onMount, untrack } from 'svelte'
     import { afterNavigate, beforeNavigate } from '$app/navigation'
     import { page } from '$app/state'
     import Editor from '$lib/Editor.svelte'
     import NotebookHeader from '$lib/components/NotebookHeader.svelte'
     import { cachedDocuments, resetTransport, transport } from '$lib/transport'
     import { readCachedDocumentList } from '$lib/library-cache'
-    import { getAuthToken, guardedPageScope, isKnownSignedOut, localPreferenceOwner, watchGuardedPageScope, type GuardedPageScope } from '$lib/auth'
+    import { getAuthToken, guardedPageScope, isKnownSignedOut, libraryViewScope, localPreferenceOwner, watchGuardedPageScope, type GuardedPageScope } from '$lib/auth'
     import { clerkPublishableKey, connection, watchRelayChange } from '$lib/settings'
     import type { DocumentInfo } from '@weft/sync-engine'
+    import { documentAvailability, fetchFromTablet, readCachedSyncWindow, readSyncWindow, syncWindowKnownInactive } from '$lib/sync-window'
 
     const docId = $derived(page.params.doc!)
     const pageId = $derived(page.params.page!)
@@ -147,6 +148,101 @@
         }
     })
 
+    type OpenState = 'checking' | 'fetching' | 'blocked' | 'restore-unavailable' | 'ready'
+    let windowOpen = $state<{ docId: string; state: OpenState; fresh?: boolean } | null>(null)
+    let windowRetry = $state(0)
+    const availability = $derived(windowOpen?.docId === docId ? windowOpen : null)
+    const waitingForAvailability = $derived(availability?.state === 'checking')
+    const showEditor = $derived(notebookReady &&
+        (!availability || waitingForAvailability || availability.state === 'ready'))
+
+    $effect.pre(() => {
+        if (!notebookReady || notebookReloadRequired || scopeChanged || reconnectRequired) return
+        const accountChecked = notebookAccountChecked
+        const id = docId
+        const retry = windowRetry
+        const scope = libraryViewScope()
+        if (!scope) {
+            windowOpen = { docId: id, state: 'ready' }
+            return
+        }
+        const lifetime = new AbortController()
+        const { signal } = lifetime
+        const current = () => !signal.aborted && libraryViewScope() === scope && !checkNotebookScope()
+        const set = (state: OpenState, fresh = false) => {
+            if (current()) windowOpen = { docId: id, state, fresh }
+        }
+        const cached = readCachedSyncWindow(scope)
+        const entry = untrack(() => readCachedDocumentList(scope)?.find(item => item.id === id))
+        const cachedClosed = documentAvailability(cached, id) ?? entry?.availability
+        if (!accountChecked) {
+            // The editor can initialize its owner-neutral shell while Clerk
+            // is pending. A known tablet-only page must still wait for fetch.
+            set(cachedClosed ? 'fetching' : 'ready')
+            return
+        }
+        if (!cachedClosed && syncWindowKnownInactive(scope)) {
+            set('ready')
+            return
+        }
+        set(cachedClosed ? 'fetching' : 'checking')
+
+        void (async () => {
+            let status: Awaited<ReturnType<typeof readSyncWindow>>
+            try {
+                status = await readSyncWindow(scope, signal, !!cachedClosed)
+            } catch {
+                // A known ready notebook can still use its offline replica.
+                // A known closed notebook must never fall through to it.
+                set(cachedClosed || (cached?.enabled && !entry) ? 'blocked' : 'ready')
+                return
+            }
+            if (!current()) return
+            if (!status) {
+                set(cachedClosed ? 'blocked' : 'ready')
+                return
+            }
+            const closed = documentAvailability(status, id)
+
+            if (!closed) {
+                set('ready', status.enabled || !!cachedClosed)
+                return
+            }
+            set('fetching')
+            try {
+                if (closed !== 'fetching' || retry > 0) {
+                    const result = await fetchFromTablet(scope, id, signal)
+                    if (result === 'ready') {
+                        void readSyncWindow(scope, signal).catch(() => {})
+                        set('ready', true)
+                        return
+                    }
+                    if (result === 'on-tablet') {
+                        set('restore-unavailable')
+                        return
+                    }
+                }
+                for (let attempt = 0; current() && attempt < 20; attempt++) {
+                    await new Promise<void>(resolve => setTimeout(resolve, 3_000))
+                    if (!current()) return
+                    const next = await readSyncWindow(scope, signal)
+                    if (!next) break
+                    const nextAvailability = documentAvailability(next, id)
+                    if (!nextAvailability) {
+                        set('ready', true)
+                        return
+                    }
+                    // A failed transfer can return the entry to its original state.
+                    if (nextAvailability === 'on-tablet') break
+                }
+            } catch {
+                // The same notebook can be requested again when the tablet connects.
+            }
+            set('blocked')
+        })()
+        return () => lifetime.abort()
+    })
+
     const pageIndex = $derived(doc?.pages.findIndex((p) => p.id === pageId) ?? -1)
     // Back into the folder this doc lives in, not the library root ('' and
     // 'trash' mean root).
@@ -173,9 +269,11 @@
 <!-- No {#key} here: a page/doc switch must not tear down and rebuild the tldraw
      editor (its mount is the dominant open cost). Editor persists across
      navigations and swaps only the page content on docId/pageId change. -->
-<div inert={scopeChanged || reconnectRequired || notebookReloadRequired} class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired}>
-    {#if notebookReady}
-        <Editor {docId} {pageId} {replica} {menuTarget}
+<div inert={scopeChanged || reconnectRequired || notebookReloadRequired || waitingForAvailability}
+    class:invisible={scopeChanged || reconnectRequired || notebookReloadRequired || waitingForAvailability}>
+    {#if showEditor}
+        <Editor {docId} {pageId} {replica} requireFreshBootstrap={availability?.fresh ?? false}
+            menuTarget={waitingForAvailability ? undefined : menuTarget}
             templateName={scopeChanged || reconnectRequired || notebookReloadRequired ? undefined : doc?.pages[pageIndex]?.template}
         />
     {/if}
@@ -202,6 +300,26 @@
             {/if}
         {:else}
             Original connection selected. Switch pages or return to the Library to reopen this notebook.
+        {/if}
+    </p>
+{/if}
+
+{#if notebookReady && !scopeChanged && !reconnectRequired && !notebookReloadRequired && availability && availability.state !== 'ready'}
+    <p role="status"
+        class="fixed top-14 left-1/2 z-[250] w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 border px-3 py-2 text-sm"
+        style="border-color: var(--gray-3); background: var(--gray-1)"
+    >
+        {#if availability?.state === 'fetching'}
+            Fetching this notebook from your tablet… Keep it awake and connected to Wi-Fi.
+        {:else if availability?.state === 'blocked' || availability?.state === 'restore-unavailable'}
+            {#if availability.state === 'blocked'}
+                This notebook needs your tablet. Wake it, connect it to Wi-Fi, and try again.
+            {:else}
+                Weft couldn’t restore this notebook right now.
+            {/if}
+            <button class="underline" type="button" onclick={() => windowRetry++}>Try again</button>
+        {:else}
+            Checking notebook availability…
         {/if}
     </p>
 {/if}

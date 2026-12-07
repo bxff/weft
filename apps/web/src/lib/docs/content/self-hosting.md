@@ -25,6 +25,8 @@ docker compose -f docker-compose.yml -f docker-compose.selfhost.yml up --build -
 
 Open `http://localhost:8080/login` on the server and sign in with your password. Port 8080 listens on loopback. To reach a remote server from your browser, use an SSH tunnel or set up HTTPS below. The relay keeps the database and notebook files in the `cloud-data` Docker volume. [How to back up the relay](https://github.com/bxff/weft/blob/main/SELFHOST.md#back-up-and-restore-the-relay).
 
+Self-hosted notebooks stay available regardless of when you last opened them. To try the hosted Free policy on a test account, see the [50-day window setup](https://github.com/bxff/weft/blob/main/docs/free-sync-window.md).
+
 ## Pair a tablet
 
 The tablet needs an HTTPS address it can reach. To use the included Caddy proxy, point a domain at the server, set `WEFT_DOMAIN` in the root `.env`, and open ports 80 and 443. Start Caddy alongside the relay.
