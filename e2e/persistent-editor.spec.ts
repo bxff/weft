@@ -154,7 +154,8 @@ test('a failed toolbar layer write stays on the page and retries without losing 
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(DOC1)
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
-    await page.getByRole('button', { name: 'layers', exact: true }).click()
+    const layersToggle = page.getByRole('button', { name: 'layers', exact: true })
+    await layersToggle.click()
     const eye = page.getByTestId('layers-panel').getByRole('button', { name: 'hide', exact: true }).first()
     const eyeId = (await eye.getAttribute('data-testid'))!
     const errors: string[] = []
@@ -174,6 +175,8 @@ test('a failed toolbar layer write stays on the page and retries without losing 
     })
     await eye.click()
     await page.waitForFunction(() => !!(window as any).__failLayerWrite)
+    await layersToggle.click()
+    await expect(layersToggle).toHaveAttribute('data-active', 'false')
     await spaNav(page, DOC2)
     await expect(page.getByRole('alert')).toContainText('Saving your latest edits')
     await page.evaluate(() => (window as any).__failLayerWrite())
@@ -185,8 +188,7 @@ test('a failed toolbar layer write stays on the page and retries without losing 
     await spaNav(page, DOC1)
     await activeRoute(page, DOC1)
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
-    const layers = page.getByTestId('layers-panel')
-    if (!(await layers.isVisible())) await page.getByRole('button', { name: 'layers', exact: true }).click()
+    await layersToggle.click()
     await expect(page.getByTestId(eyeId)).toHaveText('show')
     expect(errors).toEqual([])
     await page.getByTestId(eyeId).click()
