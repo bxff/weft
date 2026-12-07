@@ -46,7 +46,10 @@ test('drop a revised PDF on its original and choose where to carry unmatched not
         })
         expect(update.ok()).toBe(true)
     }
-    await page.getByLabel('Choose revised PDF for Draft A').setInputFiles({
+    await page.getByRole('button', { name: 'Actions for Draft A', exact: true }).click()
+    const revisionPicker = page.waitForEvent('filechooser')
+    await page.getByRole('menuitem', { name: 'Revise PDF…', exact: true }).click()
+    await (await revisionPicker).setFiles({
         name: 'Abandoned.pdf', mimeType: 'application/pdf', buffer: revised,
     })
     await expect(page.getByRole('button', { name: 'Review 1 page', exact: true })).toBeVisible()

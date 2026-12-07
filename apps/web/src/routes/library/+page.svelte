@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { Folder, FolderPlus, NotebookPen, Upload } from '@lucide/svelte'
+    import { ChevronRight, Ellipsis, FileText, Folder, FolderPlus, NotebookPen, Upload } from '@lucide/svelte'
+    import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
     import { transport, cachedDocuments, scopedDocuments, LibrarySelectionChanged } from '$lib/transport'
@@ -541,8 +542,7 @@
         return docs.filter((d) => d.parent === folderId).length
     }
 
-    // The small caption under each card reflects the ACTIVE sort, so the
-    // ordering is legible (e.g. sorting by page count shows "12 pages").
+    // The caption shows the sort value when it adds to the page count.
     function sortCaption(doc: DocumentInfo): string {
         switch (sortMode) {
             case 'lastOpened':
@@ -552,7 +552,7 @@
             case 'name':
                 return fmtDate(doc.lastModified)
             case 'pages':
-                return `${doc.pages.length} page${doc.pages.length === 1 ? '' : 's'}`
+                return ''
             case 'size': {
                 const b = sizes.get(doc.id)
                 return b === undefined ? '' : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`
@@ -602,7 +602,7 @@
             </div>
         </div>
     {/if}
-    <header class="border-b" style="border-color: var(--gray-2); background: var(--gray-0)">
+    <header>
         <div class="mx-auto flex max-w-[1280px] items-center justify-between px-4 py-4">
             <a href="/" class="wf-wordmark select-none">weft</a>
             <!-- the account email is long: hide it on phones so the nav stays
@@ -645,13 +645,13 @@
                     if (e.key === 'Enter') void submitCreate()
                     else if (e.key === 'Escape') creating = null
                 }}
-                class="border px-2 py-1 text-[13px] outline-none focus:border-[var(--blue)]"
+                class="max-w-full border px-2.5 py-1.5 text-sm outline-none focus:border-[var(--blue)]"
                 style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
             />
-            <button class="wf-nav cursor-pointer" disabled={creatingBusy} onclick={() => void submitCreate()}>
+            <button class="wf-library-action wf-library-action--primary cursor-pointer" disabled={creatingBusy} onclick={() => void submitCreate()}>
                 Create
             </button>
-            <button class="wf-nav cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
+            <button class="wf-library-action cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
         {:else}
             {@render importPicker()}
             <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}><NotebookPen size={16} /> New notebook</button>
@@ -675,9 +675,8 @@
             <p class="py-24 text-center text-gray-7" role="status">Loading notebooks…</p>
         {:else if unauthorized}
             <div class="mx-auto mt-24 max-w-sm border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
-                <p class="text-gray-7">Signed out</p>
-                <h2 class="mt-3 text-2xl font-bold" style="color: var(--gray-f)">Sign in to see your notebooks</h2>
-                <button onclick={() => void signIn()} class="wf-link mt-6 inline-block cursor-pointer">Go to sign in &rarr;</button>
+                <h2 class="text-xl font-medium text-gray-f">Sign in to see your notebooks</h2>
+                <button onclick={() => void signIn()} class="wf-cta mt-5">Go to sign in &rarr;</button>
             </div>
         {:else if error && docs.length === 0}
             <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
@@ -710,16 +709,12 @@
                     <button onclick={finishSetupView} class="wf-link cursor-pointer">Dismiss</button>
                 </div>
             {/if}
-            <!-- title row -->
-            <div class="flex flex-wrap items-baseline justify-between gap-4 border-b py-8" style="border-color: var(--gray-2)">
-                <div class="flex items-baseline gap-4">
-                    <h1 class="text-[28px] font-bold" style="color: var(--gray-f); letter-spacing: -0.01em">
-                        {breadcrumb.length ? breadcrumb[breadcrumb.length - 1].name : 'Library'}
-                    </h1>
-                    <nav class="flex items-center gap-1.5 text-gray-7">
-                        {#if breadcrumb.length}
+            <div class="flex flex-wrap items-end justify-between gap-4 pt-5 pb-5">
+                <div class="min-w-0">
+                    {#if breadcrumb.length}
+                        <nav aria-label="Folder path" class="mb-2 flex flex-wrap items-center gap-1.5 text-sm text-gray-7">
                             <button
-                                class="wf-nav"
+                                class="wf-nav cursor-pointer"
                                 style={dropTarget === '' && dragId ? 'color: var(--blue)' : ''}
                                 onclick={() => setFolder('')}
                                 ondragover={(e) => {
@@ -734,38 +729,25 @@
                                     dragId = null
                                     dropTarget = null
                                 }}
-                            >library</button>
+                            >Library</button>
                             {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
-                                <span>/</span>
-                                <button class="wf-nav" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
+                                <ChevronRight size={13} aria-hidden="true" />
+                                <button class="wf-nav cursor-pointer" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
                             {/each}
-                            <span>/</span>
-                        {/if}
-                    </nav>
+                        </nav>
+                    {/if}
+                    <h1 class="text-2xl font-medium text-gray-f">
+                        {breadcrumb.at(-1)?.name ?? 'Library'}
+                    </h1>
                 </div>
-                <div class="flex flex-wrap items-center gap-4 text-[13px]">
+                <div class="flex flex-wrap items-center gap-2 text-sm">
                     {@render creationControls(true)}
-                    <label class="flex items-center gap-2" style="color: var(--gray-7)">
-                        <span>Sort</span>
-                        <select
-                            data-testid="library-sort"
-                            value={sortMode}
-                            onchange={(e) => setSort((e.currentTarget as HTMLSelectElement).value as SortMode)}
-                            class="cursor-pointer border px-2 py-1 text-[13px] outline-none focus:border-[var(--blue)]"
-                            style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
-                        >
-                            {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
-                                <option value={mode}>{label}</option>
-                            {/each}
-                        </select>
-                    </label>
-                    <span style="color: var(--gray-7)">{notebooks.length} document{notebooks.length === 1 ? '' : 's'}</span>
                 </div>
             </div>
 
             <!-- folders: compact index tabs, not cards -->
             {#if folders.length}
-                <div class="flex flex-wrap gap-2.5 border-b py-5" style="border-color: var(--gray-2)">
+                <div class="flex flex-wrap gap-2.5 pb-5">
                     {#each folders as folder (folder.id)}
                         <button
                             class="group flex items-center gap-3 border px-4 py-2.5 transition hover:border-[var(--gray-f)]"
@@ -792,8 +774,25 @@
                 </div>
             {/if}
 
-            <!-- documents: the thumbnail IS the object -->
-            <div class="grid grid-cols-2 gap-x-7 gap-y-10 pt-8 sm:grid-cols-3 lg:grid-cols-5">
+            {#if notebooks.length}
+                <div class="mb-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-sm text-gray-7" style="border-color: var(--gray-2)">
+                    <span>{notebooks.length} document{notebooks.length === 1 ? '' : 's'}</span>
+                    <label class="flex items-center gap-2">
+                        <span class="sr-only">Sort documents</span>
+                        <select
+                            data-testid="library-sort"
+                            value={sortMode}
+                            onchange={(e) => setSort((e.currentTarget as HTMLSelectElement).value as SortMode)}
+                            class="cursor-pointer rounded-md border border-gray-3 bg-gray-0 px-2 py-1 text-[13px] text-gray-b"
+                        >
+                            {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
+                                <option value={mode}>{label}</option>
+                            {/each}
+                        </select>
+                    </label>
+                </div>
+            {/if}
+            <div class="wf-library-grid">
                 {#each notebooks as doc (doc.id)}
                     {#if doc.pages.length > 0}
                         <!-- Cover = whatever page the TABLET uses as its cover:
@@ -812,6 +811,8 @@
                         {@const thumbPaths = [
                             `/api/documents/${doc.id}/pages/${coverPageId}/thumbnail`,
                         ]}
+                        {@const revisionInput = `revise-pdf-${doc.id}`}
+                        {@const caption = sortCaption(doc)}
                         <!-- svelte-ignore a11y_no_static_element_interactions -->
                         <div class="group" class:outline={fileTarget === doc.id}
                             ondragover={e => {
@@ -833,6 +834,7 @@
                                 startRevision(doc, files)
                             }}>
                         <a
+                            class="block"
                             href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
                             draggable={true}
                             ondragstart={(e) => {
@@ -848,6 +850,12 @@
                             <div
                                 class="wf-library-cover relative aspect-[3/4] overflow-hidden transition"
                             >
+                                {#snippet coverFallback()}
+                                    <div class="wf-library-cover-placeholder" aria-hidden="true">
+                                        {#if doc.type === 'notebook'}<NotebookPen size={30} strokeWidth={1.3} />
+                                        {:else}<FileText size={30} strokeWidth={1.3} />{/if}
+                                    </div>
+                                {/snippet}
                                 {#key `${viewScope}/${coverPageId}`}
                                     <AuthImg
                                         paths={thumbPaths}
@@ -857,7 +865,7 @@
                                         {watchThumbnail}
                                         alt=""
                                         class="absolute inset-0 h-full w-full object-cover object-top"
-                                        placeholder={doc.name}
+                                        placeholder={coverFallback}
                                     />
                                 {/key}
                                 {#if doc.type !== 'notebook'}
@@ -866,9 +874,8 @@
                                     </span>
                                 {/if}
                             </div>
-                            <div class="mt-2.5 flex items-baseline justify-between gap-2">
-                                <span class="line-clamp-1 text-[13.5px]" style="color: var(--gray-b)">{doc.name}</span>
-                                <span class="shrink-0 text-[10.5px]" style="color: var(--gray-7)">{sortCaption(doc)}</span>
+                            <div class="mt-2.5 truncate text-sm font-medium text-gray-f">
+                                {doc.name}
                             </div>
                         </a>
                         {#if revision?.original.id === doc.id}
@@ -881,32 +888,36 @@
                                     }} />
                             {/key}
                         {:else}
-                        <div class="flex flex-wrap items-baseline justify-between gap-x-2">
-                            <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
+                        <div class="flex min-w-0 items-center justify-between gap-1">
+                            <div class="min-w-0 truncate text-xs text-gray-7">
+                                {doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}{caption ? ` · ${caption}` : ''}
+                            </div>
                             {#if doc.type === 'pdf' && !revision && !importBusy}
-                                <label class="cursor-pointer text-[10.5px] text-gray-7 hover:underline focus-within:underline">
-                                    Revise…<input class="sr-only" type="file" accept=".pdf" aria-label={'Choose revised PDF for ' + doc.name}
-                                        onchange={e => { const input = e.currentTarget; if (input.files?.length) startRevision(doc, Array.from(input.files)); input.value = '' }} />
-                                </label>
+                                <input id={revisionInput} class="sr-only" type="file" accept=".pdf" tabindex="-1"
+                                    aria-label={'Choose revised PDF for ' + doc.name}
+                                    onchange={e => { const input = e.currentTarget; if (input.files?.length) startRevision(doc, Array.from(input.files)); input.value = '' }} />
                             {/if}
-                            {#if doc.type === 'notebook' && doc.pages.length <= 32}
-                                <button
-                                    class="text-[10.5px] text-gray-7 hover:underline"
-                                    aria-label={`Recover shapes for ${doc.name}`}
-                                    onclick={() => (duplicateTarget = doc)}
-                                >recover shapes…</button>
-                            {/if}
-                            <button
-                                class="wf-move-btn text-[10.5px]"
-                                style="color: var(--gray-6); background: none; border: none; cursor: pointer; padding: 0"
-                                data-testid={`move-open-${doc.id}`}
-                                onclick={(e) => {
-                                    e.preventDefault()
-                                    moveTarget = doc
-                                }}
-                            >
-                                move…
-                            </button>
+                            <DropdownMenu.Root>
+                                <DropdownMenu.Trigger class="wf-library-card-menu-button"
+                                    aria-label={`Actions for ${doc.name}`} title={`Actions for ${doc.name}`}>
+                                    <Ellipsis size={17} aria-hidden="true" />
+                                </DropdownMenu.Trigger>
+                                <DropdownMenu.Portal>
+                                    <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={4}>
+                                        <DropdownMenu.Item data-testid={`move-open-${doc.id}`}
+                                            onSelect={() => (moveTarget = doc)}>Move…</DropdownMenu.Item>
+                                        {#if doc.type === 'notebook' && doc.pages.length <= 32}
+                                            <DropdownMenu.Item aria-label={`Recover shapes for ${doc.name}`}
+                                                onSelect={() => (duplicateTarget = doc)}>Recover shapes…</DropdownMenu.Item>
+                                        {/if}
+                                        {#if doc.type === 'pdf' && !revision && !importBusy}
+                                            <DropdownMenu.Item onSelect={() => document.getElementById(revisionInput)?.click()}>
+                                                Revise PDF…
+                                            </DropdownMenu.Item>
+                                        {/if}
+                                    </DropdownMenu.Content>
+                                </DropdownMenu.Portal>
+                            </DropdownMenu.Root>
                         </div>
                         {#if savedRevision?.source === doc.id}
                             {@const draft = docs.find(d => d.id === savedRevision?.id)}

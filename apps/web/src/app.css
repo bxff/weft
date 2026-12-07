@@ -704,11 +704,30 @@
     color: var(--gray-b);
 }
 .wf-light-site .wf-code { background: var(--gray-2); }
+.wf-library-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.5rem 1rem;
+}
+@media (min-width: 640px) {
+    .wf-library-grid {
+        grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
+        gap: 1.5rem;
+    }
+}
 .wf-library-cover {
     border: 1px solid var(--gray-3);
-    border-radius: 9px;
+    border-radius: 8px;
     background: var(--gray-1);
     box-shadow: 0 2px 7px #2632290b;
+}
+.wf-library-cover-placeholder {
+    display: grid;
+    width: 100%;
+    height: 100%;
+    place-items: center;
+    background: #f8f9fb;
+    color: var(--gray-5);
 }
 .wf-library a:is(:hover, :focus-visible) .wf-library-cover {
     border-color: #91a9c8;
@@ -720,11 +739,35 @@
     align-items: center;
     gap: 0.4rem;
     padding: 0.35rem 0.6rem;
+    border: 1px solid transparent;
     border-radius: 7px;
     color: var(--gray-b);
 }
 .wf-library-action:hover, .wf-library-action:focus-within { background: var(--gray-2); color: var(--gray-f); }
-.wf-library-action--primary { background: var(--wf-chrome-selected); color: var(--blue); }
+.wf-library-action--primary { border-color: var(--gray-4); color: var(--gray-f); }
+.wf-library-card-menu-button {
+    display: grid;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    place-items: center;
+    border-radius: 6px;
+    color: var(--gray-7);
+    cursor: pointer;
+}
+.wf-library-card-menu-button:is(:hover, [data-state='open']) { background: var(--gray-2); color: var(--gray-f); }
+.wf-library-card-menu {
+    z-index: 450;
+    min-width: 144px;
+    padding: 4px;
+    border: 1px solid var(--gray-3);
+    border-radius: 8px;
+    background: var(--gray-1);
+    box-shadow: var(--wf-chrome-shadow);
+    font-size: 13px;
+}
+.wf-library-card-menu [role='menuitem'] { padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+.wf-library-card-menu [data-highlighted] { background: var(--gray-2); }
 
 .wf-notebook { --wf-editor-control-background: hsl(210, 20%, 98%); }
 .wf-notebook:has(.tl-container.tl-theme__dark) {
@@ -980,21 +1023,6 @@
 .wf-template-preview img { width: 100%; height: 100%; object-fit: contain; }
 .wf-template-preview figcaption { display: grid; gap: 3px; text-align: center; overflow-wrap: anywhere; }
 
-/* the per-card "move…" affordance: hover-revealed with a mouse, always
-   visible on touch devices (no hover there, and no reliable drag either) */
-.wf-move-btn {
-    opacity: 0;
-    transition: opacity 120ms;
-}
-.group:hover .wf-move-btn,
-.wf-move-btn:focus-visible {
-    opacity: 1;
-}
-@media (hover: none) {
-    .wf-move-btn {
-        opacity: 1;
-    }
-}
 
 /* Colors with no faithful reMarkable mapping are hidden from the picker
    (their theme values alias to the color the device actually renders —
