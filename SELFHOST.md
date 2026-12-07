@@ -14,9 +14,9 @@ Three screens answer "is everything working":
 
 1. **Uptime dashboard** — `uptime-kuma` on `127.0.0.1:3001` (ssh tunnel in).
    Add monitors for `http://cloud:8080/api/health` and your public origin.
-2. **Errors** — the relay and web app can send errors to a Sentry-compatible service
-   when configured. The sync engine stores redacted failure reports in the relay’s
-   `failure_reports` table independently of that service.
+2. **Errors** — use `docker compose logs cloud` for relay errors in Compose
+   or check the Bun process logs. Opt-in sync diagnostics are stored in the relay’s
+   `failure_reports` table.
 3. **Usage counters** — `GET /api/admin/stats` (admin users only): request /
    429 / 507 counters, per-user storage, doc counts.
 
@@ -57,8 +57,7 @@ The images and packages come from their public registries when building from
 scratch. The app serves its fonts and editor icons from your deployment.
 The tldraw SDK may fetch translations from its own CDN for non-English
 locales. The public Noto fonts are the default; the optional
-deployment-specific native font profile is not a dependency. Weft's own
-error reporting stays off unless you configure it.
+deployment-specific native font profile is not a dependency.
 
 ## Upgrade a same-origin Compose installation
 
@@ -140,22 +139,13 @@ directory if the relay should also serve the frontend. Use a TLS reverse
 proxy for public access rather than exposing the plaintext relay port.
 For Docker in this mode, use the same-origin quickstart above.
 
-## 2. Configure optional error reporting
-
-Set `CLOUD_SENTRY_DSN` in `.env` for Docker Compose or `SENTRY_DSN` for direct
-Bun. Set `PUBLIC_SENTRY_DSN` in the web build environment for browser error
-reporting. Leave these variables empty to disable reporting.
-
----
-
-## 3. Deploy the static web app
+## 2. Deploy the static web app
 
 Set these variables in `apps/web/.env` or in the frontend build environment. Do not put relay secrets such as `WEFT_PASSWORD` or `CLERK_SECRET_KEY` there:
 
 - `PUBLIC_CLOUD_URL`: the public relay origin, e.g. `https://cloud.weft.example.com`.
 - `PUBLIC_CLERK_PUBLISHABLE_KEY`: the publishable key if you use Clerk.
 - `PUBLIC_TLDRAW_LICENSE_KEY`: a valid SDK key for the editor domain.
-- `PUBLIC_SENTRY_DSN`: optional browser telemetry.
 
 From the repo root, run `bun run --cwd apps/web build` and publish
 `apps/web/build` on a static host. Configure the host to serve the SPA
@@ -209,7 +199,7 @@ supplies HTTPS, omit `--profile tls` and `caddy`. For rM1/rM2, build the
 mount and `WEFT_DAEMON_RELEASE_ARMV7` in your own override. No binary is
 served by default.
 
-## 4. Deploy the cloud server (production)
+## 3. Deploy the cloud server (production)
 
 Build from the **repo root** (workspace packages live in `packages/*`):
 
@@ -217,7 +207,6 @@ Build from the **repo root** (workspace packages live in `packages/*`):
 docker build -f apps/cloud/Dockerfile -t weft-cloud .
 docker run -p 127.0.0.1:8080:8080 \
   -e CLERK_SECRET_KEY=sk_live_... \
-  -e SENTRY_DSN=... \
   -v weft-data:/data \
   weft-cloud
 ```
@@ -230,7 +219,7 @@ Then set the web app's `PUBLIC_CLOUD_URL` to this server's public origin.
 > the repo root as its context — `docker-compose.yml` already sets
 > `context: .` for you.
 
-## 5. Ops runbook: storage, capacity, backup (#57)
+## 4. Ops runbook: storage, capacity, backup (#57)
 
 For an opt-in 50-day window on a test account, see [Rolling Free sync](docs/free-sync-window.md).
 

@@ -56,9 +56,6 @@ services:
       # Configure one sign-in method. The relay rejects both together.
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
       WEFT_PASSWORD: ${WEFT_PASSWORD:-}
-      # Optional Sentry-compatible error reporting DSN (see SELFHOST.md).
-      # Optional: leave empty to disable error reporting from the cloud server.
-      SENTRY_DSN: ${CLOUD_SENTRY_DSN:-}
     command:
       - sh
       - -ec

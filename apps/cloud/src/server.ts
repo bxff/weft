@@ -44,7 +44,6 @@ import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
-import { installProcessHooks, reportError } from "./telemetry";
 import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
 import { RmDocument } from "@weft/rm-format";
 import { createReadStream, openSync, readFileSync } from "node:fs";
@@ -3191,9 +3190,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
       }
     },
-    // Route-level crash reporting: any exception thrown while handling a
-    // request lands here — report the error (telemetry.ts) and answer a
-    // clean 500 instead of Bun's default HTML error page.
+    // Keep request failures in the relay logs and respond with JSON.
     error(err) {
       if (isRetentionQuotaError(err)) return json({ error: "Account storage is full", reason: "quota", class: "account" }, 507);
       if (err instanceof SnapshotUnavailable) {
@@ -3227,7 +3224,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         console.error("weft-cloud: storage exhausted:", err.code);
         return physicalCapacityPause();
       }
-      reportError(err, { origin: "route" });
       console.error("weft-cloud: route error:", err);
       return new Response(JSON.stringify({ error: "internal error" }), {
         status: 500,
@@ -3323,5 +3319,6 @@ if (import.meta.main) {
     db: argOf("db") ?? process.env.CLOUD_DB ?? "weft.db",
     ...(staticDir ? { staticDir } : {}),
   });
-  installProcessHooks();
+  process.on("uncaughtException", (err) => console.error("weft-cloud: uncaught exception:", err));
+  process.on("unhandledRejection", (err) => console.error("weft-cloud: unhandled rejection:", err));
 }

@@ -26,7 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export CLERK_SECRET_KEY= CLOUD_SENTRY_DSN=
+export CLERK_SECRET_KEY=
 export WEFT_PASSWORD=ci-only-shared-password
 "${compose[@]}" build cloud
 id=$("${compose[@]}" run -d --no-deps --publish 127.0.0.1::8080 cloud)
