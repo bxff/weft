@@ -55,7 +55,7 @@ I keep synced notebook data and revisions while they are stored in your hosted l
 
 For accounts using the [50-day sync window](/docs/library), Weft may move an inactive notebook out of the browser library’s active storage. An encrypted recovery copy lets Weft bring back the editable notebook and its history when your tablet reconnects.
 
-Deleted notebooks can remain in recovery backups for about 24 hours. Weft keeps the last 24 successful backups and normally makes one each hour. If backups stop, older copies stay until backups resume. A request to delete hosted data is separate from deleting files from your tablet or clearing your browser.
+Weft keeps the last 24 successful hourly backups, so deleted notebooks normally leave those backups within about a day. A backup outage or a separate copy made before a server change can leave an older copy in storage longer. A request to delete hosted data is separate from deleting files from your tablet or clearing your browser.
 
 I keep support messages and service records as needed to handle requests, diagnose problems, keep Weft secure, and meet any applicable legal obligations. The relay stores up to 200 sync failure reports per account.
 
