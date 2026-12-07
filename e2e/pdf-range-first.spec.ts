@@ -117,7 +117,8 @@ test('large PDF page turns stay on demand ranges and reuse the decoder', async (
     const firstPage = reads.length
     const middleRange = 'bytes=12582912-12648447'
     expect(reads).not.toContain(middleRange)
-    await page.getByTestId('page-strip').getByText('›').click()
+    await page.getByRole('button', { name: 'Page 1', exact: true }).click()
+    await page.getByRole('link', { name: 'Page 2', exact: true }).click()
     await page.waitForURL(fixture.nextPath!)
     await expect.poll(() => pdfDimensions(page), { timeout: 6000 }).toEqual([640, 1280])
     expect(reads.slice(firstPage)).toContain(middleRange)
@@ -278,7 +279,8 @@ test('large PDF background caching yields to a page turn', async ({ page, reques
         await page.goto(fixture.path)
         await expect.poll(() => pdfDimensions(page)).toEqual([1280, 640])
         await requested.promise
-        await page.getByTestId('page-strip').getByText('›').click()
+        await page.getByRole('button', { name: 'Page 1', exact: true }).click()
+        await page.getByRole('link', { name: 'Page 2', exact: true }).click()
         await aborted.promise
         await expect.poll(() => pdfDimensions(page)).toEqual([640, 1280])
         await expect.poll(() => backgroundStarts).toBe(2)

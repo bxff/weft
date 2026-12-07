@@ -47,7 +47,7 @@ test('relay drafts are read on demand, downloaded exactly, and removed only afte
         return route.fulfill({ status: 200, body: bytes, headers: { etag: `"${sha256}"` } })
     })
     expect(lists).toBe(0)
-    await page.getByTestId('sync-status').click()
+    await page.getByTestId('sync-toggle').click()
     const panel = page.getByRole('region', { name: 'Relay snapshot drafts' })
     const download = page.waitForEvent('download')
     await panel.getByRole('button', { name: 'Download relay draft' }).click()
@@ -72,7 +72,7 @@ test('a relay without recovery leaves a healthy sync panel usable', async ({ pag
     await open(page, baseURL!)
     await page.route(recovery + '?*', route => route.fulfill({ status: 404 }))
     const list = page.waitForResponse(response => new URL(response.url()).pathname === '/api/snapshot-recovery')
-    await page.getByTestId('sync-status').click()
+    await page.getByTestId('sync-toggle').click()
     await list
     await expect(page.getByRole('region', { name: 'Relay snapshot drafts' })).toHaveCount(0)
     await expect(page.getByTestId('sync-panel')).toContainText('This browser has no edits waiting to upload.')
@@ -89,7 +89,7 @@ test('changing accounts during removal confirmation sends no delete', async ({ p
     const otherTab = await context.newPage()
     try {
         await otherTab.goto('/')
-        await page.getByTestId('sync-status').click()
+        await page.getByTestId('sync-toggle').click()
         const panel = page.getByRole('region', { name: 'Relay snapshot drafts' })
         await panel.getByRole('button', { name: 'Remove relay draft' }).click()
         await expect(panel.getByRole('button', { name: 'Confirm removal' })).toBeVisible()
@@ -117,7 +117,7 @@ for (const change of ['account', 'relay', 'page'] as const) test(`changing the $
     })
     let downloads = 0
     page.on('download', () => { downloads++ })
-    await page.getByTestId('sync-status').click()
+    await page.getByTestId('sync-toggle').click()
     const panel = page.getByRole('region', { name: 'Relay snapshot drafts' })
     await panel.getByRole('button', { name: 'Download relay draft' }).click()
     try {

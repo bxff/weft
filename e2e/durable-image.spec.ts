@@ -112,11 +112,13 @@ for (const fault of [
             expect((await read()).count).toBe(0)
             expect(attempts).toHaveLength(0)
             if (fault === 'navigate before first placement send') {
-                await page.getByRole('link', { name: '›' }).click()
+                await page.getByRole('button', { name: 'Page 1', exact: true }).click()
+                await page.getByRole('link', { name: 'Page 2', exact: true }).click()
                 await expect(page).toHaveURL(new RegExp(`/app/${doc}/${next}$`))
                 await expect.poll(() => old.evaluate(controller => controller.disposed)).toBe(true)
                 await page.evaluate(() => (window as any).__releaseImageCommit())
-                await page.getByRole('link', { name: '‹' }).click()
+                await page.getByRole('button', { name: 'Page 2', exact: true }).click()
+                await page.getByRole('link', { name: 'Page 1', exact: true }).click()
                 await expect(page).toHaveURL(new RegExp(`${here}$`))
             } else {
                 await page.reload()

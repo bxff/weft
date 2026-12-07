@@ -90,6 +90,32 @@ test('TEMPLATE PICKER (#60/C): choosing Blank clears the underlay and persists v
     await expect(page.getByTestId('template-underlay')).toBeVisible()
 
     await page.getByTestId('template-toggle').click()
+    const panel = page.getByTestId('template-panel')
+    const preview = panel.locator('figure')
+    const underlay = page.getByTestId('template-underlay')
+    const original = await underlay.getAttribute('src')
+    await expect(preview.locator('img')).toBeVisible()
+    const hexagon = panel.getByRole('button', { name: 'Hexagon small', exact: true })
+    await hexagon.hover()
+    await expect(underlay).not.toHaveAttribute('src', original!)
+    await expect(preview).toContainText('Hexagon small')
+    await panel.getByRole('textbox', { name: 'Search templates' }).hover()
+    await expect(underlay).toHaveAttribute('src', original!)
+    await hexagon.hover()
+    await expect(underlay).not.toHaveAttribute('src', original!)
+    await page.keyboard.press('Escape')
+    await expect(panel).toBeHidden()
+    await expect(underlay).toHaveAttribute('src', original!)
+    await page.getByTestId('template-toggle').click()
+    await panel.getByRole('textbox', { name: 'Search templates' }).fill('blank')
+    await expect(panel.locator('[data-testid^="template-pick-"]')).toHaveCount(1)
+    await page.getByTestId('template-pick-Blank').hover()
+    await expect(preview).toContainText('Blank')
+    await expect(underlay).not.toBeVisible()
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    const beforePick = await page.request.get('/api/documents')
+    const beforeDocs = (await beforePick.json()).documents as { id: string; pages: { id: string; template: string }[] }[]
+    expect(beforeDocs.find(d => d.id === DEV_NOTEBOOK)?.pages.find(p => p.id === DEV_PAGE)?.template).toBe('P Lines small')
     const patched = page.waitForResponse(
         (r) => r.url().includes(`/pages/${DEV_PAGE}`) && r.request().method() === 'PATCH',
     )
@@ -184,7 +210,7 @@ test('an inserted PDF note uses the native notebook border between source pages'
     const border = root.getByTestId('editor-page-border')
     const pdf = root.locator('img[src^="data:image/jpeg"]')
     const template = root.getByTestId('template-underlay')
-    const strip = page.getByTestId('page-strip')
+    const pageButton = (name: string) => page.getByRole('button', { name, exact: true })
     const pdfPointToInk = 227 / 72
 
     const expectSource = async (width: number, height: number) => {
@@ -210,8 +236,9 @@ test('an inserted PDF note uses the native notebook border between source pages'
     await page.goto(`/app/${PDF}/${PDF_PAGE}`)
     await expectSource(445, 594) // redir 0 must still select the first source page
 
-    await strip.getByRole('link', { name: '›' }).click()
-    await expect(strip).toContainText('2 / 3')
+    await pageButton('Page 1').click()
+    await page.getByRole('link', { name: 'Page 2', exact: true }).click()
+    await expect(pageButton('Page 2')).toBeVisible()
     await waitForSynced(page)
     await expect(pdf).toHaveCount(0)
     await expect(template).toBeVisible()
@@ -224,12 +251,14 @@ test('an inserted PDF note uses the native notebook border between source pages'
     expect(inkBox!.x).toBeGreaterThan(pageBox!.x)
     expect(inkBox!.x + inkBox!.width).toBeLessThan(pageBox!.x + pageBox!.width)
 
-    await strip.getByRole('link', { name: '›' }).click()
-    await expect(strip).toContainText('3 / 3')
+    await pageButton('Page 2').click()
+    await page.getByRole('link', { name: 'Page 3', exact: true }).click()
+    await expect(pageButton('Page 3')).toBeVisible()
     await expectSource(560, 400) // the second source page is rotated 90 degrees
 
-    await strip.getByRole('link', { name: '‹' }).click()
-    await expect(strip).toContainText('2 / 3')
+    await pageButton('Page 3').click()
+    await page.getByRole('link', { name: 'Page 2', exact: true }).click()
+    await expect(pageButton('Page 2')).toBeVisible()
     await expect(template).toBeVisible()
     await expect(pdf).toHaveCount(0)
     await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(1872 * RM_SCALE)

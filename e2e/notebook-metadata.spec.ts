@@ -169,7 +169,7 @@ test('queued cold and warm covers leave room to open a notebook', async ({ page,
     }
 })
 
-test('one notebook list updates the open header, page strip, and canvas without publishing a stale reply', async ({ page, context, request, baseURL }) => {
+test('one notebook list updates the open header, page picker, and canvas without publishing a stale reply', async ({ page, context, request, baseURL }) => {
     const { doc, first, write } = notebook(request)
     const second = crypto.randomUUID()
     const user = 'metadata-live-' + doc
@@ -218,7 +218,7 @@ test('one notebook list updates the open header, page strip, and canvas without 
         resume.resolve()
         await expect(page.getByText('Current', { exact: true })).toBeVisible()
         await expect(page.getByText('Superseded', { exact: true })).toHaveCount(0)
-        await expect(page.getByTestId('page-strip')).toContainText('2 / 2')
+        await expect(page.getByRole('button', { name: 'Page 2', exact: true })).toBeVisible()
         await expect.poll(() => page.evaluate(() => (window as Window & {
             __weftController?: { pageMeta: { template: string } }
         }).__weftController?.pageMeta.template)).toBe('Grid')
@@ -231,7 +231,7 @@ test('one notebook list updates the open header, page strip, and canvas without 
         await expect(page.getByText('Current', { exact: true })).toBeVisible()
         await context.setOffline(false)
         await expect(page.getByText('Renamed while disconnected', { exact: true })).toBeVisible({ timeout: 15_000 })
-        await expect(page.getByTestId('page-strip')).toHaveCount(0)
+        await expect(page.getByRole('button', { name: 'Page 1', exact: true })).toBeVisible()
     } finally {
         resume.resolve()
     }
@@ -407,3 +407,164 @@ for (const delayed of [false, true]) {
         }
     })
 }
+
+test('keyboard edits notebook metadata and creates pages from the page picker', async ({
+    page, context, request, baseURL,
+}) => {
+    const { doc, first, write } = notebook(request)
+    const second = crypto.randomUUID()
+    const user = 'metadata-editor-' + doc
+    await write(user, 'Field notes', 'Blank', [first, second])
+    await signIn(context, baseURL!, user)
+    await page.goto(`/app/${doc}/${first}`)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+
+    const title = page.getByRole('button', { name: 'Field notes', exact: true })
+    await title.press('Enter')
+    const input = page.getByRole('textbox', { name: 'Notebook title' })
+    await expect(input).toBeFocused()
+    await input.fill('Discarded title')
+    await input.press('Escape')
+    await expect(title).toBeFocused()
+    await title.press('Enter')
+    await input.fill('Field notebook')
+    await input.press('Enter')
+    await expect(page.getByRole('button', { name: 'Field notebook', exact: true })).toBeFocused()
+
+    const picker = page.getByRole('button', { name: 'Page 1', exact: true })
+    await picker.press('Enter')
+    await expect(page.getByRole('link', { name: 'Page 1', exact: true })).toBeFocused()
+    await page.keyboard.press('ArrowDown')
+    const next = page.getByRole('link', { name: 'Page 2', exact: true })
+    await expect(next).toBeFocused()
+    await next.press('Enter')
+    await expect(page).toHaveURL(new RegExp(second + '$'))
+    await page.getByRole('button', { name: 'Page 2', exact: true }).click()
+    await page.getByRole('button', { name: 'Actions for Page 2', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Rename page', exact: true }).click()
+    const pageName = page.getByRole('textbox', { name: 'Page name' })
+    await expect(pageName).toBeFocused()
+    await pageName.fill('Observations')
+    await pageName.press('Enter')
+    await expect(page.getByRole('link', { name: 'Observations', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Create new page', exact: true }).press('Enter')
+    await expect(page.getByRole('button', { name: 'Page 3', exact: true })).toBeVisible()
+    await page.reload()
+    await expect(page.getByRole('button', { name: 'Field notebook', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Page 3', exact: true }).click()
+    await expect(page.getByRole('link', { name: 'Observations', exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.getByRole('link', { name: 'Back to Library' }).press('Enter')
+    await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible()
+})
+
+
+test('Library metadata shows a separator only when there is a second value', async ({
+    page, context, request, baseURL,
+}) => {
+    const { doc, first, write } = notebook(request)
+    const user = 'library-card-metadata-' + doc
+    await write(user, 'Field notebook', 'Blank', [first])
+    await signIn(context, baseURL!, user)
+    await page.goto('/library')
+
+    const metadata = page.locator('.wf-library-card-meta')
+    const caption = metadata.locator('.wf-library-card-caption')
+    await expect(metadata).toContainText('1 page')
+    await expect(caption).toHaveCSS('border-inline-start-width', '1px')
+    await page.getByRole('button', { name: 'Sort documents' }).press('Enter')
+    await page.getByRole('menuitemradio', { name: 'Page count' }).press('Enter')
+    await expect(caption).toHaveCount(0)
+    await expect(metadata).toHaveText('1 page')
+})
+
+test('light pages share header sizing and the notebook opens on the same background', async ({
+    page, context, request, baseURL,
+}) => {
+    const { first, doc, write } = notebook(request)
+    const user = 'shared-chrome-' + doc
+    await write(user, 'Light notebook')
+    await signIn(context, baseURL!, user)
+
+    for (const [width, fontSize] of [[1440, '16px'], [390, '14px']] as const) {
+        await page.setViewportSize({ width, height: 900 })
+        for (const url of ['/', '/docs', '/install', '/settings', '/library']) {
+            await page.goto(url)
+            const header = page.getByRole('banner')
+            await expect(header.getByRole('link', { name: 'Settings', exact: true })).toHaveCSS('font-size', fontSize)
+            await expect(page.locator(':is(.wf-home, .wf-light-site, .wf-library)')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+            if (url === '/settings') {
+                await expect(page.getByRole('main').getByRole('button', { name: /Sign out/ })).toHaveCSS('font-size', fontSize)
+            }
+        }
+        const account = page.getByRole('navigation', { name: 'Library account' })
+        await expect(account.getByRole('button', { name: 'Sign out' })).toHaveCSS('font-size', fontSize)
+        if (width === 1440) await expect(account.getByText(user)).toHaveCSS('font-size', fontSize)
+    }
+
+    await page.getByRole('link', { name: 'Light notebook', exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(`/app/${doc}/${first}$`))
+    await expect(page.locator('.wf-editor-surface').first()).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+    await expect(page.locator('.tl-background')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+})
+
+test('Library levels share the compact toolbar and contain long names on a narrow screen', async ({
+    page, context, request, baseURL,
+}) => {
+    const user = 'library-long-names-' + crypto.randomUUID()
+    const folder = crypto.randomUUID()
+    const nested = crypto.randomUUID()
+    const folderName = 'Field notes from the northern shoreline and western watershed'
+    const noteName = 'UnbrokenNotebookName'.repeat(7)
+    const response = await request.put('/api/documents', { headers: auth(user), data: { documents: [
+        { id: folder, name: folderName, type: 'folder', parent: '', pages: [] },
+        { id: nested, name: 'Empty folder', type: 'folder', parent: folder, pages: [] },
+        { id: crypto.randomUUID(), name: noteName, type: 'notebook', parent: folder, pages: [{ id: crypto.randomUUID() }] },
+    ] } })
+    expect(response.ok()).toBe(true)
+    await signIn(context, baseURL!, user)
+    await page.setViewportSize({ width: 320, height: 900 })
+    await page.goto('/library')
+    await page.addStyleTag({ content: 'html { font-size: 130%; }' })
+
+    const tools = page.getByRole('group', { name: 'Library tools' })
+    const checkLayout = async () => {
+        await expect(tools.locator('svg')).toHaveCount(4)
+        const create = tools.getByRole('button', { name: 'New notebook' })
+        await expect(create).toHaveCSS('width', '44px')
+        await expect(create.locator('svg')).toHaveCSS('width', '16px')
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    }
+
+    await expect(page.getByRole('link', { name: 'Back to Home' })).toBeVisible()
+    const folderButton = page.getByRole('button', { name: folderName, exact: true })
+    await expect(folderButton).toHaveAttribute('title', folderName)
+    await expect(folderButton).toHaveText(folderName)
+    await checkLayout()
+    await folderButton.click()
+    await expect(page.getByRole('heading', { name: folderName, exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Back to Library' })).toBeVisible()
+    await expect(page.getByRole('link', { name: noteName, exact: true }).getByText(noteName)).toHaveCSS('-webkit-line-clamp', '2')
+    await checkLayout()
+    await page.getByRole('button', { name: 'Empty folder', exact: true }).click()
+    await expect(page.getByText('This folder is empty.')).toBeVisible()
+    await expect(page.getByRole('navigation', { name: 'Folder path' }).getByRole('button', { name: folderName })).toBeVisible()
+    await checkLayout()
+})
+
+test('the empty Library can create and open a first notebook', async ({ page, context, baseURL }) => {
+    await signIn(context, baseURL!, 'metadata-empty-' + crypto.randomUUID())
+    await page.goto('/library')
+    await page.getByRole('button', { name: 'New notebook', exact: true }).click()
+    const name = page.getByPlaceholder('Notebook name')
+    await name.fill('First notebook')
+    await name.press('Enter')
+    await page.getByText('First notebook', { exact: true }).click()
+    await expect(page.getByRole('button', { name: 'First notebook', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'reMarkable text' })).toBeVisible()
+    await page.locator('.tl-canvas').click({ position: { x: 400, y: 180 } })
+    await page.keyboard.press('t')
+    await expect(page.getByTestId('tools.text')).toHaveAttribute('aria-pressed', 'true')
+    await page.keyboard.press('Shift+T')
+    await expect(page.locator('[data-shape-type="device-text"] .ProseMirror')).toBeFocused()
+})

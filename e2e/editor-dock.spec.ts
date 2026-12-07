@@ -1,8 +1,96 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Locator } from '@playwright/test'
 import type { Editor, TLShapeId } from 'tldraw'
 import { useCloudMode } from './cloud-mode'
 
 useCloudMode()
+
+test('notebook panels dismiss with Escape and return focus to the trigger', async ({ page }) => {
+    await page.goto('/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    const layers = page.getByRole('button', { name: 'Layers', exact: true })
+    const panel = page.getByRole('region', { name: 'Layers' })
+    await layers.press('Enter')
+    await expect(panel).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(panel).toBeHidden()
+    await expect(layers).toBeFocused()
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'Notebook', exact: true }).hover()
+    await page.getByRole('menuitem', { name: 'Layers', exact: true }).click()
+    await expect(panel).toBeVisible()
+})
+
+test('the editor menu runs tldraw Undo and Redo and lists Weft shortcuts', async ({ page }) => {
+    const created = await page.request.post('/api/documents/new', { data: { name: 'Editor menu test' } })
+    expect(created.ok()).toBe(true)
+    const { id, doc } = await created.json()
+    await page.goto(`/app/${id}/${doc.pages[0].id}`)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    const shapeId = 'shape:menu-undo-test' as TLShapeId
+    await page.evaluate((id) => {
+        const { __weftEditor: editor } = window as unknown as { __weftEditor: Editor }
+        editor.markHistoryStoppingPoint('menu test shape')
+        editor.createShape({ id, type: 'geo', x: 90, y: 140 })
+    }, shapeId)
+    const shapePresent = () => page.evaluate((id) => {
+        const { __weftEditor: editor } = window as unknown as { __weftEditor: Editor }
+        return !!editor.getShape(id)
+    }, shapeId)
+    const menu = page.getByTestId('main-menu.button')
+    for (const [label, present] of [['Undo', false], ['Redo', true]] as const) {
+        await menu.click()
+        await page.getByRole('menuitem', { name: 'Edit', exact: true }).hover()
+        await page.getByRole('menuitem', { name: new RegExp(`^${label}\\b`) }).click()
+        await expect(menu).toHaveAttribute('aria-expanded', 'false')
+        await expect.poll(shapePresent).toBe(present)
+    }
+    await menu.click()
+    await page.getByRole('menuitem', { name: 'Keyboard shortcuts', exact: true }).click()
+    const shortcuts = page.getByRole('dialog', { name: 'Keyboard shortcuts' })
+    await expect(shortcuts.getByText('reMarkable text', { exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(shortcuts).toBeHidden()
+})
+
+for (const [width, touch] of [[1440, false], [390, true]] as const) {
+    test.describe(`focus mode at ${width}px`, () => {
+        test.use({ viewport: { width, height: 720 }, hasTouch: touch, isMobile: touch })
+
+        test('keeps notebook sync accessible and the exit button reachable', async ({ page }) => {
+            await page.goto('/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')
+            await expect(page.getByTestId('sync-status')).toHaveText('synced')
+            const tools = page.getByTestId('tools.draw')
+            const activate = (control: Locator) => touch ? control.tap() : control.click()
+            await activate(page.getByTestId('main-menu.button'))
+            const preferences = page.getByRole('menuitem', { name: 'Preferences', exact: true })
+            if (touch) await preferences.tap()
+            else await preferences.hover()
+            await activate(page.getByRole('menuitemcheckbox', { name: /^Focus mode\b/i }))
+            await expect(tools).toBeHidden()
+            const sync = page.getByTestId('sync-toggle')
+            await activate(sync)
+            await expect(page.getByTestId('sync-panel')).toBeVisible()
+            await activate(sync)
+            if (touch) {
+                await page.route('**/translations/ar.json', route => route.fulfill({
+                    path: 'apps/web/node_modules/@tldraw/assets/translations/ar.json',
+                    headers: { 'Access-Control-Allow-Origin': '*' },
+                }))
+                await page.evaluate(() => {
+                    const { __weftEditor: editor } = window as unknown as { __weftEditor: Editor }
+                    editor.user.updateUserPreferences({ locale: 'ar' })
+                })
+                await expect(page.locator('.tl-container')).toHaveAttribute('dir', 'rtl')
+                const layers = page.getByTestId('layers-toggle')
+                await activate(layers)
+                await expect(page.getByTestId('layers-panel')).toBeVisible()
+                await activate(layers)
+            }
+            await activate(page.locator('.tlui-focus-button'))
+            await expect(tools).toBeVisible()
+        })
+    })
+}
 
 for (const width of [1440, 1280, 720, 390]) {
     test(`editor and toolbar controls are both clickable at ${width}px`, async ({ page }) => {
@@ -18,11 +106,29 @@ for (const width of [1440, 1280, 720, 390]) {
         await expect(synced).toBeVisible()
         await page.evaluate(() => document.fonts.ready.then(() => {}))
 
+        for (const name of ['layers', 'history', 'template', 'sync']) {
+            const toggle = page.getByTestId(`${name}-toggle`)
+            const bounds = (await toggle.boundingBox())!
+            expect(bounds.width).toBeGreaterThanOrEqual(40)
+            expect(bounds.height).toBe(40)
+            const icon = (await toggle.locator('svg').boundingBox())!
+            expect(icon.width).toBe(16)
+            expect(icon.height).toBe(16)
+        }
+
         for (const name of ['layers', 'history', 'template']) {
             const toggle = page.getByTestId(`${name}-toggle`)
             await toggle.click()
             await expect(page.getByTestId(`${name}-panel`)).toBeVisible()
-            await toggle.click()
+            if (name === 'history') await page.keyboard.press('Escape')
+            else await toggle.click()
+            await expect(page.getByTestId(`${name}-panel`)).toBeHidden()
+        }
+        if (width === 1440) {
+            await synced.hover()
+            const tooltip = page.getByRole('tooltip', { name: 'Sync status' })
+            await expect(tooltip).toBeVisible()
+            expect((await tooltip.boundingBox())!.x).toBeLessThan((await synced.boundingBox())!.x)
         }
         await synced.click()
         await expect(page.getByTestId('sync-panel'))
@@ -71,7 +177,7 @@ test('layers actions stay clear of the style panel in short and mobile viewports
                 expect(box.x + box.width).toBeLessThan((await rail.boundingBox())!.x)
             }
             const before = await rows.count()
-            await layers.getByRole('button', { name: '+ layer', exact: true }).click()
+            await layers.getByRole('button', { name: 'New layer', exact: true }).click()
             await expect(rows).toHaveCount(before + 1)
             await toggle.click()
         }

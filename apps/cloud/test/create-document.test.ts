@@ -240,3 +240,30 @@ describe('POST /api/documents/import (library .rm drop)', () => {
         expect(r.status).toBe(403)
     })
 })
+
+test('notebook editor metadata survives a catalogue refresh and a retried page creation', async () => {
+    const headers = { authorization: 'Bearer dev:notebook-editor-metadata', 'content-type': 'application/json' }
+    const send = (path: string, method: string, body: object) =>
+        fetch(base + path, { method, headers, body: JSON.stringify(body) })
+    const created = await send('/api/documents/new', 'POST', { name: 'Initial name' })
+    expect(created.ok).toBe(true)
+    const { doc } = await created.json()
+    const url = '/api/documents/' + doc.id
+    const original = doc.pages[0].id
+    const next = crypto.randomUUID()
+    expect((await send(url, 'PATCH', { name: 'Field notes' })).ok).toBe(true)
+    expect((await send(`${url}/pages/${original}/name`, 'PATCH', { name: 'Observations' })).ok).toBe(true)
+    const adds = await Promise.all([send(url + '/pages', 'POST', { id: next }), send(url + '/pages', 'POST', { id: next })])
+    expect(adds.map(response => response.status).sort()).toEqual([200, 201])
+    expect((await fetch(`${base}${url}/pages/${next}/rm`, { headers })).ok).toBe(true)
+
+    // Carry the updated catalogue back without labels, as legacy clients do.
+    const combined = { ...doc, name: 'Field notes', lastModified: Date.now() + 1000,
+        pages: [{ id: original, template: 'Grid' }, { id: next, template: 'Blank' }] }
+    expect((await send('/api/documents', 'PUT', { documents: [combined] })).ok).toBe(true)
+    const response = await fetch(base + '/api/documents', { headers })
+    const { documents } = await response.json()
+    expect(documents).toMatchObject([{ id: doc.id, name: 'Field notes', pages: [
+        { id: original, template: 'Grid', name: 'Observations' }, { id: next, template: 'Blank' },
+    ] }])
+})

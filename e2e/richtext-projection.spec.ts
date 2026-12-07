@@ -199,7 +199,7 @@ test('a blocked label survives hard reload as an exact downloadable draft while 
     await page.reload()
     await page.unroute(path)
     await expect(page.getByTestId('sync-status')).toHaveText('label draft saved')
-    await page.getByTestId('sync-status').click()
+    await page.getByTestId('sync-toggle').click()
     const download = page.waitForEvent('download')
     await page.getByRole('button', { name: 'Download label drafts' }).click()
     const saved = JSON.parse(await readFile((await (await download).path())!, 'utf8'))
@@ -215,7 +215,7 @@ test('a blocked label survives hard reload as an exact downloadable draft while 
     await other.goto(page.url())
     await expect(other.getByTestId('sync-status')).toHaveText('synced')
     await expect(page.getByRole('button', { name: 'Download label drafts' })).toHaveCount(0)
-    await other.getByTestId('sync-status').click()
+    await other.getByTestId('sync-toggle').click()
     await expect(other.getByRole('button', { name: 'Download label drafts' })).toHaveCount(0)
 })
 

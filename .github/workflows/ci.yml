@@ -46,7 +46,7 @@ jobs:
         env:
           PUBLIC_CLOUD_URL: ""
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
-      - run: bun test packages apps/cli apps/cloud apps/web
+      - run: bun test packages apps/cli apps/cloud apps/web infra/deletion-witness
 
   daemon:
     runs-on: ubuntu-latest

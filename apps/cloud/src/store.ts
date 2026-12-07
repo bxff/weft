@@ -11,7 +11,7 @@ import { publishBackup } from "./backup";
 import { mergeNotebookCatalogue, notebookPageIds } from "./notebook-catalogue";
 import { opStorageColumn, opUsageSize, packOp, readStoredOp, storedOpSelect, type OpStorageColumn, type StoredOp } from "./op-storage";
 import { ensureUsageTriggers } from "./usage-triggers";
-import { guardDeletionLedgerStartup } from "./offline-restore-ledger";
+import { guardDeletionLedgerStartup, type WitnessSnapshot } from "./offline-restore-ledger";
 import { drainAccountPurge, durableAccountWrite, initAccountPurge, isAccountFenced, stageAccountPurge, withAccountBlobWrite } from "./account-purge";
 import {
   accessSync,
@@ -62,6 +62,7 @@ import {
   type Op,
   type OpRef,
   type OpVersion,
+  type DocumentInfo,
   type OverlayDocument,
   type RenderedPart,
   type SnapshotBatch,
@@ -437,6 +438,7 @@ function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
 }
 
 export class CloudStore {
+  private readonly deletionHolds = new Set<string>();
   private readonly revisionInventoryScope = crypto.randomUUID();
   private readonly hasAssetLineage: boolean;
   private readonly hasDocumentImports: boolean;
@@ -845,12 +847,20 @@ export class CloudStore {
   }
 
   isAccountFenced(userId: string): boolean {
-    return isAccountFenced(this.db, userId);
+    return this.deletionHolds.has(userId) || isAccountFenced(this.db, userId);
   }
 
-  guardDeletionLedgerStartup(dbPath: string, env: NodeJS.ProcessEnv): void {
+  holdAccountDeletion(userId: string): void {
+    this.deletionHolds.add(userId);
+  }
+
+  releaseAccountDeletion(userId: string): void {
+    this.deletionHolds.delete(userId);
+  }
+
+  guardDeletionLedgerStartup(dbPath: string, env: NodeJS.ProcessEnv, witness?: WitnessSnapshot): void {
     try {
-      guardDeletionLedgerStartup(this.db, dbPath, this.filesDir, env);
+      guardDeletionLedgerStartup(this.db, dbPath, this.filesDir, env, witness);
     } catch (error) {
       this.db.close();
       throw error;
@@ -4094,6 +4104,58 @@ export class CloudStore {
     });
   }
 
+  renameNotebook(user: string, id: string, name: string): boolean {
+    return this.db.transaction(() => {
+      const list = JSON.parse(this.getDocuments(user)) as {
+        documents: (DocumentInfo & { deleted?: boolean; fieldStamps?: Record<string, number> })[]
+      };
+      const doc = list.documents.find(d => d.id === id && !d.deleted && d.parent !== "trash");
+      if (!doc || doc.type === "folder") return false;
+      if (doc.name === name) return true;
+      const stamp = Math.max(Date.now(), (Number(doc.lastModified) || 0) + 1, (doc.fieldStamps?.name ?? 0) + 1);
+      doc.name = name;
+      doc.lastModified = stamp;
+      (doc.fieldStamps ??= {}).name = stamp;
+      this.putDocuments(user, JSON.stringify(list));
+      return true;
+    }).immediate();
+  }
+
+  renameNotebookPage(user: string, id: string, page: string, name: string): boolean {
+    return this.db.transaction(() => {
+      const list = JSON.parse(this.getDocuments(user)) as { documents: (DocumentInfo & { deleted?: boolean })[] };
+      const doc = list.documents.find(d => d.id === id && !d.deleted && d.parent !== "trash");
+      const entry = doc?.pages.find(p => p.id === page);
+      if (!entry) return false;
+      entry.name = name;
+      this.putDocuments(user, JSON.stringify(list));
+      return true;
+    }).immediate();
+  }
+
+  appendNotebookPage(user: string, id: string, page: string, admit: (bytes: number) => Response | null): Response | number {
+    return this.publishPage(user, id, page, () => {
+      const list = JSON.parse(this.getDocuments(user)) as { documents: (DocumentInfo & { deleted?: boolean })[] };
+      const doc = list.documents.find(d => d.id === id && !d.deleted && d.parent !== "trash");
+      if (!doc) return 404;
+      if (doc.type !== "notebook") return 409;
+      if (doc.pages.some(p => p.id === page)) return 200;
+      if (this.isAccountFenced(user)) return 410;
+      const retired = JSON.parse(this.db.query<{ retired: string }, [string]>(
+        "SELECT retired_notebook_pages AS retired FROM documents WHERE user_id=?",
+      ).get(user)?.retired ?? "{}") as Record<string, string[]>;
+      if (retired[id]?.includes(page) || this.getPage(user, id, page)) return 409;
+      const seed = RmDocument.empty(crypto.randomUUID()).serialize();
+      const gate = admit(seed.length);
+      if (gate) return gate;
+      this.putPage(user, id, page, "", seed, "web-new");
+      doc.pages.push({ id: page, template: "Blank" });
+      doc.lastModified = Math.max(Date.now(), (Number(doc.lastModified) || 0) + 1);
+      this.putDocuments(user, JSON.stringify(list));
+      return 201;
+    });
+  }
+
   /**
    * Set one page's template in the stored doc list (#60/C: the web picker's
    * write path). Mutates the page entry's `template` and bumps the DOC's
@@ -4288,7 +4350,7 @@ export class CloudStore {
       // web setPageTemplate stamps it, a stamp-less device push claims a
       // page's template only when the VALUE changed (same carry-through
       // rule as name/parent).
-      type PageEnt = { id?: unknown; template?: unknown };
+      type PageEnt = { id?: unknown; template?: unknown; name?: unknown };
       const pagesOf = (d: Doc): Map<string, PageEnt> => {
         const arr = (d as { pages?: PageEnt[] }).pages;
         const m = new Map<string, PageEnt>();
@@ -4337,6 +4399,9 @@ export class CloudStore {
       const basePages = pagesOf(out);
       const allStamps = stamps as unknown as Record<string, number>;
       for (const [pid, basePage] of basePages) {
+        // Page labels are Weft metadata. Device catalogues carry no labels.
+        const name = prevPages.get(pid)?.name;
+        if (typeof name === "string") basePage.name = name;
         const pv = prevPages.get(pid)?.template;
         const nv = nextPages.get(pid)?.template;
         const prevHeld = tplStamp(prev, pid) ?? lm(prev);

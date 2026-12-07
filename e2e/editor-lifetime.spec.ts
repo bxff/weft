@@ -11,7 +11,7 @@ test('leaving a notebook releases its editor handles and reopening installs live
         return [!!live.__weftEditor, !!live.__weftController]
     })
     expect(await handles()).toEqual([true, true])
-    await page.getByRole('link', { name: '← Files', exact: true }).click()
+    await page.getByRole('link', { name: 'Back to Library', exact: true }).click()
     await expect(page).toHaveURL(/\/library(?:\?|$)/)
     await expect.poll(handles).toEqual([false, false])
     await page.getByText('Centered Notes', { exact: true }).click()
@@ -35,10 +35,11 @@ test('turning a PDF page keeps the toolbar visible during the edit guard', async
         await expect(page.getByTestId('pdf-underlay')).toBeVisible()
         const toolbar = page.locator('.tlui-toolbar').first()
         await expect(toolbar).toBeVisible()
-        await page.getByTestId('sync-status').click()
+        await page.getByTestId('sync-toggle').click()
         await expect(page.getByTestId('sync-panel')).toBeVisible()
         const outgoing = await toolbar.elementHandle()
-        await page.getByTestId('page-strip').getByText('›', { exact: true }).click()
+        await page.getByRole('button', { name: 'Page 1', exact: true }).click()
+        await page.getByRole('link', { name: 'Page 2', exact: true }).click()
 
         const opening = page.locator('[data-testid="editor-root"] .wf-editor-opening')
         await expect(opening).toBeVisible()
