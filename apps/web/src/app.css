@@ -691,7 +691,7 @@
     --wf-chrome-shadow: 0 8px 28px #0006, 0 1px 3px #0004;
 }
 
-.wf-notebook, .wf-library { font-family: system-ui, sans-serif; }
+.wf-notebook { font-family: system-ui, sans-serif; }
 
 :root:has(.wf-home, .wf-library, .wf-light-site) { --gray-0: #fff; }
 
@@ -700,7 +700,6 @@
     color: var(--gray-b);
 }
 .wf-light-site .wf-code { background: var(--gray-2); }
-.wf-library .wf-wordmark { font-family: var(--font-mono); }
 .wf-library-cover {
     border: 1px solid var(--gray-3);
     border-radius: 9px;
