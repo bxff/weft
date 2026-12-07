@@ -42,13 +42,15 @@ From this directory with Go 1.23 or later:
 ```sh
 mkdir -p dist
 CGO_ENABLED=0 go build -trimpath -o dist/weft-tablet .
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/weft-tablet-paper-pro .
-CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -o dist/weft-tablet-rm2 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o dist/weft-tablet-paper-pro .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags='-s -w' -o dist/weft-tablet-rm2 .
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/weft-tablet-relay .
 go test ./...
 ```
 
 The Linux ARM binaries are the tablet helpers. Use the one for your model. The Paper Pro provisioner targets Ferrari and requires Dropbear 2024.84 or later for batch mode and strict host-key checking. It was exercised on firmware 3.29.1.0 with Dropbear 2025.89. Firmware outside the tested Paper Pro configuration or a new reMarkable 2 build needs hardware validation. The helper rejects unknown models and unrecognized framebuffer layouts.
+
+Once the VPS route is up, `weft-tablet install dist/weft-tablet-paper-pro` updates the tablet helper through it. The build above strips debug symbols to reduce the upload size. The installer allows 90 seconds and checks the uploaded executable on the tablet before replacing the current helper.
 
 ## VPS setup
 
