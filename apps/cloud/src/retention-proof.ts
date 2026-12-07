@@ -1,4 +1,5 @@
 import { closeSync, openSync, readSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import type { CloudStore } from "./store";
 
 export const RETENTION_WINDOW_MS = 50 * 24 * 60 * 60 * 1000;
@@ -8,8 +9,22 @@ export type RetentionDocument = {
   type?: string;
   parent?: string;
   deleted?: boolean;
-  pages?: { id: string }[];
+  pdfPageMapVerified?: boolean;
+  pages?: { id: string; fileIndex?: number; lastModified?: number }[];
 };
+
+export function canRestorePdfPages(archived: RetentionDocument, current: RetentionDocument): boolean {
+  if (!archived.pages || !current.pages) return false;
+  const archivedIds = new Set(archived.pages.map(page => page.id));
+  const retained = [];
+  for (const page of current.pages) {
+    if (archivedIds.has(page.id)) retained.push(page);
+    // Only a verified PDF map distinguishes a new note sheet from a PDF page.
+    else if (archived.pdfPageMapVerified !== true || current.pdfPageMapVerified !== true || Object.hasOwn(page, "fileIndex")) return false;
+  }
+  const mapping = ({ lastModified, ...page }: NonNullable<RetentionDocument["pages"]>[number]) => page;
+  return isDeepStrictEqual(archived.pages.map(mapping), retained.map(mapping));
+}
 
 function digest(value: unknown): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");

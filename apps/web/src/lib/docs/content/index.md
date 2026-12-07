@@ -20,7 +20,7 @@ To import a PDF or move your handwriting onto a revised copy, see [Library and P
 
 ### Can I still sync to reMarkable Cloud?
 
-The Weft installer turns off reMarkable Cloud sync on the tablet. New edits sync with Weft and won’t appear in reMarkable’s desktop or mobile apps. You can keep your Connect subscription. To switch back, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer) and check that a notebook syncs to the reMarkable app. Without Connect, [reMarkable Cloud has its own 50-day sync limit](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
+With Weft installed, edits sync both ways between your tablet and the Weft editor. The installer pauses reMarkable Cloud sync, so new edits won’t appear in reMarkable’s desktop or mobile apps. You can keep Connect. To resume reMarkable Cloud sync, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
 
 ### Where are my notebooks stored?
 
