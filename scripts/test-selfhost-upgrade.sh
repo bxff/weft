@@ -20,7 +20,7 @@ export WEFT_UPGRADE_CHECKOUT="$scratch/deployment"
 export COMPOSE_PROJECT_NAME="weft-selfhost-upgrade-$$"
 export WEFT_COMPOSE_OVERRIDES="$scratch/compose.yml"
 export WEFT_AARCH64_RELEASE="$scratch/tablet-release"
-export CLERK_SECRET_KEY= CLOUD_SENTRY_DSN= WEFT_PASSWORD=ci-only-shared-password
+export CLERK_SECRET_KEY= WEFT_PASSWORD=ci-only-shared-password
 export PUBLIC_CLOUD_URL= PUBLIC_CLERK_PUBLISHABLE_KEY= PUBLIC_DOCS_URL= PUBLIC_TLDRAW_LICENSE_KEY=
 
 compose=(docker compose -f docker-compose.yml -f docker-compose.selfhost.yml -f "$WEFT_COMPOSE_OVERRIDES")
