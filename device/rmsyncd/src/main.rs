@@ -28,6 +28,34 @@ fn flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }
 
+fn stock_writer_excluded(show: &str) -> bool {
+    let field = |key: &str| {
+        let mut values = show.lines().filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name == key).then_some(value)
+        });
+        values.next().filter(|_| values.next().is_none())
+    };
+    matches!(field("UnitFileState"), Some("masked" | "masked-runtime"))
+        && field("ActiveState") == Some("inactive")
+        && field("MainPID") == Some("0")
+        && field("ControlPID") == Some("0")
+}
+
+fn stock_service_excluded() -> bool {
+    std::process::Command::new("/usr/bin/systemctl")
+        .args([
+            "show",
+            "--property=UnitFileState,ActiveState,MainPID,ControlPID",
+            "rm-sync.service",
+        ])
+        .output()
+        .is_ok_and(|result| {
+            result.status.success()
+                && std::str::from_utf8(&result.stdout).is_ok_and(stock_writer_excluded)
+        })
+}
+
 /// Older installed service units may still lack the boot condition.
 fn restore_stock_for_old_unit() {
     if std::env::var_os("INVOCATION_ID").is_none()
@@ -73,7 +101,24 @@ fn restore_stock_and_stop_weft(mut systemctl: impl FnMut(&[&str]) -> bool) {
 
 #[cfg(test)]
 mod incompatible_unit_tests {
-    use super::restore_stock_and_stop_weft;
+    use super::{restore_stock_and_stop_weft, stock_writer_excluded};
+
+    #[test]
+    fn stock_service_must_be_masked_and_idle() {
+        let safe = "MainPID=0\nControlPID=0\nActiveState=inactive\nUnitFileState=masked\n";
+        assert!(stock_writer_excluded(safe));
+        assert!(stock_writer_excluded(&safe.replace("masked", "masked-runtime")));
+        for unsafe_state in [
+            safe.replace("masked", "disabled"),
+            safe.replace("inactive", "deactivating"),
+            safe.replace("MainPID=0", "MainPID=500"),
+            safe.replace("ControlPID=0", "ControlPID=500"),
+            safe.replace("ControlPID=0\n", ""),
+            format!("{safe}MainPID=500\n"),
+        ] {
+            assert!(!stock_writer_excluded(&unsafe_state));
+        }
+    }
 
     #[test]
     fn fallback_leaves_stock_running_and_stops_the_old_restart_loop() {
@@ -109,8 +154,7 @@ async fn main() {
         std::process::exit(101);
     }));
     let xochitl_dir = PathBuf::from(
-        arg("--xochitl-dir")
-            .unwrap_or_else(|| "/home/root/.local/share/remarkable/xochitl".to_string()),
+        arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
     if flag("--stage-native-capture") {
         if flag("--watch-native-captures")
@@ -228,6 +272,17 @@ async fn main() {
         return;
     }
 
+    // A second apparent store could reference the live library through
+    // descendants. Keep the headless development entry point off tablets.
+    let live_root = Path::new(native_capture::LIVE_ROOT);
+    let on_tablet = xochitl_dir == live_root
+        || !std::fs::symlink_metadata(live_root)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if no_dbus && on_tablet {
+        eprintln!("rmsyncd: --no-dbus is unavailable on a tablet with a live library");
+        std::process::exit(78);
+    }
+
     let firmware = std::fs::read_to_string("/etc/version")
         .unwrap_or_default()
         .trim()
@@ -250,6 +305,10 @@ async fn main() {
                 std::process::exit(78);
             }
         };
+        if on_tablet && !stock_service_excluded() {
+            eprintln!("rmsyncd: tablet sync held because rm-sync.service is not confirmed masked and inactive");
+            std::process::exit(78);
+        }
         match dbus::start(profile).await {
             Ok(conn) => Some(conn),
             Err(error) => {

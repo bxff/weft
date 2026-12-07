@@ -142,6 +142,24 @@ async fn assert_failure(daemon: &mut Child, failure: &str) {
 }
 
 #[tokio::test]
+async fn headless_mode_refuses_the_tablet_library_before_cloud_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("cloud.json");
+    std::fs::write(&config, r#"{"url":"http://127.0.0.1:1","token":"fixture"}"#).unwrap();
+    let state = tmp.path().join("cloud-state.json");
+    std::fs::write(&state, b"pending native sync state").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rmsyncd"))
+        .args(["--no-dbus", "--port", "0", "--cloud-config"])
+        .arg(config)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--no-dbus is unavailable on a tablet"));
+    assert_eq!(std::fs::read(state).unwrap(), b"pending native sync state");
+}
+
+#[tokio::test]
 async fn explicit_no_dbus_starts_without_a_bus() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("xochitl")).unwrap();

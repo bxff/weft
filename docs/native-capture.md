@@ -183,3 +183,39 @@ inspection in that case.
 The check covers the presence and hashes of supported native image resources.
 Producer identity, common ancestry, a completed stock write, and whether an
 image decodes remain separate checks.
+
+## Retain a sealed generation
+
+For a complete stock run, start the capture watcher and use the generation tool
+from this repository. Prepare a durable, caller-owned `0700` workspace with
+six `0700` directories. Put independent sealed copies in `before` (stock before
+the run), `incoming` (stock after it), and `local` (Weft). Start with empty
+`inbox`, `spool`, and `journal` directories. The workspace must be outside the
+actual live store and have no nested mounts. Keep all input copies and the
+filesystem layout unchanged until verification finishes.
+
+Start the watcher in a separate terminal:
+
+```sh
+rmsyncd --watch-native-captures "$workspace/inbox" \
+  --capture-spool "$workspace/spool" --xochitl-dir "$live_store"
+```
+
+Then run the generation tool from the repository root:
+
+```sh
+bun --no-env-file tools/weft-tablet/retain-native-generation.ts \
+  --workspace "$workspace" --generation "$generation_uuid" \
+  --live-store "$live_store" --rmsyncd "$rmsyncd_binary"
+```
+
+Use canonical absolute paths. Keep the watcher running until verification
+returns. Use the same workspace and generation UUID on retry. The tool compares
+page and asset bytes, stages supported changes, and checks each archive against its recorded
+receipt. It reports `verified` for a complete generation and exits nonzero when
+held. Changes it cannot archive, such as document sidecars, keep the generation
+held even if individual pages were retained. The tool leaves the source copies
+in place and never publishes a merge.
+
+The [paired sync design](paired-sync.md) describes how captures would fit into a
+sync cycle with the stock reMarkable service.
