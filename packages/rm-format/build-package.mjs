@@ -14,9 +14,9 @@ const tsc = createRequire(import.meta.url).resolve('typescript/bin/tsc')
 execFileSync(process.execPath, [tsc, '-p', 'tsconfig.json', '--outDir', output,
     '--composite', 'false', '--sourceMap', 'false', '--declarationMap', 'false'], { cwd: root, stdio: 'inherit' })
 
-const { name, version, description, license, homepage, repository } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+const { version, description, license, homepage, repository } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const manifest = {
-    name, version, description, license, homepage, repository, type: 'module',
+    name: '@bxff/rm-format', version, description, license, homepage, repository, type: 'module',
     types: './index.d.ts', exports: { '.': { types: './index.d.ts', import: './index.js' } },
     publishConfig: { access: 'public' },
 }

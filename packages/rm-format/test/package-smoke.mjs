@@ -15,6 +15,7 @@ try {
     run(process.execPath, [join(root, 'build-package.mjs')])
     const packed = execFileSync('npm', ['pack', join(root, 'dist/npm'), '--offline', '--json'], { cwd: consumer })
     const [{ filename, files, name }] = Object.values(JSON.parse(packed))
+    assert.equal(name, '@bxff/rm-format')
     assert.ok(files.some(file => file.path === 'LICENSE'))
     writeFileSync(join(consumer, 'package.json'), '{"private":true,"type":"module"}')
     run('npm', ['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', './' + filename])

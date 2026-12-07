@@ -1,14 +1,19 @@
 name: Publish the page codec
 
 on:
+  push:
+    branches: [main]
+    paths: ['packages/rm-format/package.json']
   workflow_dispatch:
     inputs:
       npm:
         description: Also publish to npm using its configured trusted publisher
         type: boolean
-        default: false
+        default: true
 
-concurrency: release-page-codec
+concurrency:
+  group: release-page-codec
+  queue: max
 
 permissions:
   contents: read
@@ -18,10 +23,26 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      version_changed: ${{ steps.version.outputs.changed }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check for a codec version change
+        if: github.event_name == 'push'
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          manifest=packages/rm-format/package.json
+          previous=$(git show "$BEFORE:$manifest" | jq -er .version)
+          current=$(jq -er .version "$manifest")
+          if [[ "$previous" != "$current" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -38,6 +59,7 @@ jobs:
 
   release:
     needs: package
+    if: github.event_name == 'workflow_dispatch' || needs.package.outputs.version_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -52,7 +74,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          version=$(tar -xOzf codec.tgz package/package.json | jq -er 'select(.name == "@weft/rm-format") | .version')
+          version=$(tar -xOzf codec.tgz package/package.json | jq -er 'select(.name == "@bxff/rm-format") | .version')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="rm-format-v$version"
           file="weft-rm-format-$version.tgz"
@@ -88,7 +110,7 @@ jobs:
 
   publish:
     needs: release
-    if: inputs.npm
+    if: github.event_name == 'push' || inputs.npm
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -106,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(tar -xOzf codec.tgz package/package.json | jq -er '.version')
-          registry="https://registry.npmjs.org/@weft%2frm-format/$version"
+          registry="https://registry.npmjs.org/@bxff%2frm-format/$version"
           status=$(curl -sS -o version.json -w '%{http_code}' "$registry")
           case "$status" in
             200)
