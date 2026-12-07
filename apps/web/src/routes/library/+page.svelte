@@ -392,6 +392,7 @@
     const isFileDrag = (e: DragEvent) =>
         !dragId && !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')
     function startRevision(original: DocumentInfo, files: File[]) {
+        if (original.availability) return
         if (upload || revision || !viewScope) return
         if (files.length !== 1 || !/\.pdf$/i.test(files[0].name)) {
             importErrors = ['Choose one revised PDF to compare with ' + original.name + '.']
@@ -809,14 +810,14 @@
                         <div class="group" class:outline={fileTarget === doc.id}
                             ondragover={e => {
                                 if (!isFileDrag(e)) return
-                                fileTarget = !revision && !importBusy && doc.type === 'pdf' ? doc.id : null
+                                fileTarget = !revision && !importBusy && !doc.availability && doc.type === 'pdf' ? doc.id : null
                                 e.preventDefault()
                             }}
                             ondragleave={e => {
                                 if (fileTarget === doc.id && !e.currentTarget.contains(e.relatedTarget as Node | null)) fileTarget = null
                             }}
                             ondrop={e => {
-                                if (!isFileDrag(e) || doc.type !== 'pdf') return
+                                if (!isFileDrag(e) || doc.type !== 'pdf' || doc.availability) return
                                 const files = Array.from(e.dataTransfer?.files ?? [])
                                 if (!files.some(f => /\.pdf$/i.test(f.name))) return
                                 e.preventDefault()
@@ -842,18 +843,20 @@
                                 class="relative aspect-[3/4] overflow-hidden border transition group-hover:border-[var(--gray-f)]"
                                 style="border-color: var(--gray-2); border-radius: var(--radius); background-color: var(--gray-1)"
                             >
-                                {#key `${viewScope}/${coverPageId}`}
-                                    <AuthImg
-                                        paths={thumbPaths}
-                                        refreshKey={thumbnailRefresh}
-                                        paused={openingNotebook}
-                                        beforeRevalidate={beforeCoverRevalidate}
-                                        {watchThumbnail}
-                                        alt=""
-                                        class="absolute inset-0 h-full w-full object-cover object-top"
-                                        placeholder={doc.name}
-                                    />
-                                {/key}
+                                {#if !doc.availability}
+                                    {#key `${viewScope}/${coverPageId}`}
+                                        <AuthImg
+                                            paths={thumbPaths}
+                                            refreshKey={thumbnailRefresh}
+                                            paused={openingNotebook}
+                                            beforeRevalidate={beforeCoverRevalidate}
+                                            {watchThumbnail}
+                                            alt=""
+                                            class="absolute inset-0 h-full w-full object-cover object-top"
+                                            placeholder={doc.name}
+                                        />
+                                    {/key}
+                                {/if}
                                 {#if doc.type !== 'notebook'}
                                     <span class="absolute top-2 right-2 border px-1.5 py-0.5 text-gray-7" style="background: var(--gray-0); border-color: var(--gray-3); border-radius: 2px; font-size: 9.5px">
                                         {doc.type}
@@ -877,13 +880,18 @@
                         {:else}
                         <div class="flex flex-wrap items-baseline justify-between gap-x-2">
                             <span class="text-[10.5px]" style="color: var(--gray-7)">{doc.pages.length} {doc.pages.length === 1 ? 'page' : 'pages'}</span>
-                            {#if doc.type === 'pdf' && !revision && !importBusy}
+                            {#if doc.availability}
+                                <span class="text-[10.5px]" style="color: var(--gray-b)">
+                                    {doc.availability === 'fetching' ? 'Fetching from tablet' : 'On tablet'}
+                                </span>
+                            {/if}
+                            {#if !doc.availability && doc.type === 'pdf' && !revision && !importBusy}
                                 <label class="cursor-pointer text-[10.5px] text-gray-7 hover:underline focus-within:underline">
                                     Revise…<input class="sr-only" type="file" accept=".pdf" aria-label={'Choose revised PDF for ' + doc.name}
                                         onchange={e => { const input = e.currentTarget; if (input.files?.length) startRevision(doc, Array.from(input.files)); input.value = '' }} />
                                 </label>
                             {/if}
-                            {#if doc.type === 'notebook' && doc.pages.length <= 32}
+                            {#if !doc.availability && doc.type === 'notebook' && doc.pages.length <= 32}
                                 <button
                                     class="text-[10.5px] text-gray-7 hover:underline"
                                     aria-label={`Recover shapes for ${doc.name}`}

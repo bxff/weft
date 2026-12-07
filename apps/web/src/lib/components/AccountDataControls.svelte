@@ -117,7 +117,7 @@
             Download synced notebooks
         </button>
         <p class="mt-2 text-[13px]" style="color: var(--gray-7)">
-            Exports the visible synced library, including editable browser shapes, available source files, and synced templates. It does not include excluded or trashed notebooks, edit history, or tablet-only files.
+            Downloads synced notebooks, browser edits, available source files, and synced templates. Items marked On tablet or Fetching are omitted, along with excluded or trashed notebooks and edit history.
         </p>
         {#if status}<p class="mt-2 text-[13px]" role="status">{status}</p>{/if}
         {#if error}<p class="mt-2 text-[13px]" role="alert">{error}</p>{/if}

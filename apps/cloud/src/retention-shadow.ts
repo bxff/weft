@@ -1,18 +1,9 @@
 import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { CloudStore } from "./store";
-
-const WINDOW_MS = 50 * 24 * 60 * 60 * 1000;
+import { retentionCatalogue, retentionProof, RETENTION_WINDOW_MS } from "./retention-proof";
 
 type Plan = "free" | "plus" | "unknown";
-type Document = {
-  id: string;
-  type?: string;
-  parent?: string;
-  deleted?: boolean;
-  pages?: { id: string }[];
-};
-
 type Evidence = {
   doc: string;
   sync?: { result: "complete" | "failed"; openedOnline: boolean; openedAt: number; completedAt: number; revision: string };
@@ -32,10 +23,6 @@ export interface ShadowInput {
   restoredBackups?: string[];
 }
 
-function digest(value: unknown): string {
-  return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
 function nonnegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -50,68 +37,6 @@ function validate(input: ShadowInput) {
   if (new Set(input.evidence?.map(item => item.doc)).size !== (input.evidence?.length ?? 0)) {
     throw new Error("Provide at most one latest evidence record per document");
   }
-}
-
-function catalog(store: CloudStore, user: string) {
-  const { documents } = JSON.parse(store.visibleDocuments(user)) as { documents: Document[] };
-  const byId = new Map(documents.map(doc => [doc.id, doc]));
-  return documents.filter(doc => {
-    if (doc.type !== "notebook" && doc.type !== "pdf") return false;
-    const visited = new Set<string>();
-    for (let row: Document | undefined = doc; row; row = row.parent ? byId.get(row.parent) : undefined) {
-      if (row.deleted || row.parent === "trash" || visited.has(row.id)) return false;
-      visited.add(row.id);
-    }
-    return true;
-  });
-}
-
-async function sourceDigest(ref: NonNullable<ReturnType<CloudStore["getFileRef"]>>) {
-  const hasher = new Bun.CryptoHasher("sha256");
-  let size = 0;
-  const reader = Bun.file(ref.path).stream().getReader();
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      hasher.update(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const sha = hasher.digest("hex");
-  if (size !== ref.size || sha !== ref.etag.replace(/^"|"$/g, "")) throw new Error("Source integrity mismatch");
-  return sha;
-}
-
-async function documentState(store: CloudStore, user: string, doc: Document, sources: number) {
-  if (!doc.pages?.length || new Set(doc.pages.map(page => page.id)).size !== doc.pages.length) return null;
-  const ref = store.getFileRef(user, doc.id);
-  const expectsSource = doc.type !== "notebook" || sources > 0;
-  if (expectsSource && (!ref || ref.size <= 0 || ref.size !== sources)) return null;
-  const source = ref ? await sourceDigest(ref) : null;
-  const pages = [];
-  for (const page of doc.pages) {
-    const body = store.readRecoveryPage(user, doc.id, page.id, null, null)?.body;
-    if (!body || body.missingAssets.length) return null;
-    const required = new Map(body.assets.map(asset => [asset.name, asset.sha256]));
-    const assets = [], assetMetadata = [];
-    for (const asset of store.retainedAssets(user, doc.id, page.id)) {
-      if (required.has(asset.name) && asset.sha256 !== required.get(asset.name)) throw new Error("Page asset integrity mismatch");
-      assets.push([asset.name, asset.sha256]);
-      assetMetadata.push(asset.metadata);
-    }
-    pages.push({
-      page: page.id, native: body.nativeSha256, assets,
-      editable: [body.revision, body.overlay, assetMetadata],
-    });
-  }
-  // Tablet receipt binds exactly the native bytes and all captured assets.
-  // The independently restored relay copy must also match the editable overlay and history.
-  const native = digest([doc.type, doc.pages, source, pages.map(page => [page.native, page.assets])]);
-  const editable = digest([native, ref?.mime, pages.map(page => page.editable)]);
-  return { native, editable };
 }
 
 function completeSync(record: Evidence | undefined, revision: string | undefined, now: number) {
@@ -150,13 +75,13 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
     const needed = input.capBytes > 0 ? Math.max(0, usedBytes + growth - input.capBytes) : 0;
     const restored = backups.map(path => {
       const store = open(path);
-      return { store, catalog: new Map(catalog(store, input.user).map(doc => [doc.id, doc])), usage: store.documentUsage(input.user) };
+      return { store, catalog: new Map(retentionCatalogue(store, input.user).map(doc => [doc.id, doc])), usage: store.documentUsage(input.user) };
     });
     const byDoc = new Map((input.evidence ?? []).map(item => [item.doc, item]));
     const residentPages = live.documentStoredPages(input.user);
     const docs = [];
     const eligibleSources = new Set<string>();
-    for (const doc of catalog(live, input.user)) {
+    for (const doc of retentionCatalogue(live, input.user)) {
       const sizes = usage.get(doc.id) ?? { created: 0, sources: 0, payload: 0 };
       const archivedBytes = restored.reduce((sum, backup) => sum + bytesOf(backup.usage.get(doc.id) ?? {
         created: 0, sources: 0,
@@ -168,7 +93,7 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
       let lastCompletedAt: number | null = null;
       let browserReady = false;
       try {
-        const state = await documentState(live, input.user, doc, sizes.sources);
+        const state = retentionProof(live, input.user, doc, sizes.sources);
         if (state) {
           browserReady = true;
           revision = state.native;
@@ -176,7 +101,7 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
         lastCompletedAt = completeSync(record, revision, input.now);
         const knownPages = new Set(doc.pages?.map(page => page.id));
         const orphanedPages = [...(residentPages.get(doc.id) ?? [])].some(page => !knownPages.has(page));
-        const expired = lastCompletedAt !== null && input.now - lastCompletedAt >= WINDOW_MS;
+        const expired = lastCompletedAt !== null && input.now - lastCompletedAt >= RETENTION_WINDOW_MS;
         if (input.plan === "plus") status = "plus-no-cutoff";
         else if (input.plan === "unknown") status = "plan-unproven";
         else if (!state || orphanedPages || !bytesOf(sizes)) status = "hosted-state-unproven";
@@ -191,7 +116,7 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
             const archived = backup.catalog.get(doc.id);
             if (!archived || !isDeepStrictEqual(doc, archived)) continue;
             try {
-              const restoredState = await documentState(backup.store, input.user, archived, backup.usage.get(doc.id)?.sources ?? 0);
+              const restoredState = retentionProof(backup.store, input.user, archived, backup.usage.get(doc.id)?.sources ?? 0);
               if (restoredState?.editable === state.editable
                 && backup.store.documentHistoryDigest(input.user, doc.id) === history) {
                 if (expired) status = "window-candidate";
@@ -209,7 +134,7 @@ export async function runRetentionShadow(dbPath: string, input: ShadowInput) {
         status = "hosted-state-unproven";
         browserReady = false;
       }
-      const expiredAt = lastCompletedAt === null ? null : lastCompletedAt + WINDOW_MS;
+      const expiredAt = lastCompletedAt === null ? null : lastCompletedAt + RETENTION_WINDOW_MS;
       const offlineOpens = status !== "window-candidate" || expiredAt === null ? 0
         : (input.offlineOpens ?? []).filter(open =>
           open.doc === doc.id && nonnegativeInteger(open.at) && open.at >= expiredAt && open.at <= input.now).length;

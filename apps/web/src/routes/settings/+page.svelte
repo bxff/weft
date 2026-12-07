@@ -7,6 +7,7 @@
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import AccountDataControls from '$lib/components/AccountDataControls.svelte'
     import WeftPlusBilling from '$lib/components/WeftPlusBilling.svelte'
+    import { readCachedSyncWindow, readSyncWindow, type SyncWindow } from '$lib/sync-window'
 
     let selfHost = $state(false)
     let serverUrl = $state('')
@@ -75,6 +76,7 @@
     } | null>(
         null,
     )
+    let syncWindow = $state<SyncWindow | null>(null)
     let syncLoad = $state<'loading' | 'ready' | 'error'>('loading')
     let syncLoadAttempt = $state(0)
     let reports = $state<{ tag: string; message: string; source: string }[]>([])
@@ -225,7 +227,13 @@
         reports = []
         exclusionsBusy = false
         exclusionSaveFailed = false
-        const { relay, controller: { signal } } = context
+        const { relay, scope, controller: { signal } } = context
+        syncWindow = scope ? readCachedSyncWindow(scope) : null
+        if (scope) {
+            void readSyncWindow(scope, signal, true).then(status => {
+                if (syncContextCurrent(context)) syncWindow = status
+            }).catch(() => {})
+        }
         try {
             const { authHeaders } = await import('$lib/authedAsset')
             const headers = await authHeaders(relay)
@@ -357,6 +365,24 @@
     {#if connection().mode === 'cloud' && userLabel}
         <section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)" data-testid="storage-section">
             <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Storage &amp; sync</h2>
+            {#if syncWindow?.enabled && syncWindow.capBytes !== undefined}
+                <h3 class="mt-4 text-[15px]" style="color: var(--gray-f)">50-day sync window</h3>
+                {#if syncWindow.usedBytes !== undefined && syncWindow.capBytes !== undefined}
+                    <p class="mt-2 text-[13px]" style="color: var(--gray-b)">
+                        Hosted storage
+                        {#if syncWindow.capBytes > 0}
+                            {gb(syncWindow.usedBytes)} of {gb(syncWindow.capBytes)}
+                        {:else}
+                            {gb(syncWindow.usedBytes)} (no limit)
+                        {/if}
+                    </p>
+                {/if}
+                <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
+                    Open a notebook online and let it finish syncing to keep it here for another 50 days.
+                    Older notebooks can appear as <strong>On tablet</strong>. Open one with your tablet
+                    connected to bring it back. Keep a backup in case you lose or reset your tablet.
+                </p>
+            {/if}
             <!-- Only the sources (PDFs & books) meter: notes & ink have no
                  meaningful cap, so that meter is omitted. -->
             {#if syncLoad === 'ready' && usage}

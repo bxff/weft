@@ -227,6 +227,8 @@ export interface OfflineSessionOptions extends ApplyOptions {
     onPatchBatch?: (patches: readonly ViewPatch[]) => void
     onStatus?: (status: SyncStatus) => void
     onPageAvailable?: () => void
+    /** Wait for the current relay checkpoint before making the page editable. */
+    requireFreshBootstrap?: boolean
     /**
      * Multi-tab discipline: every tab edits with its own author uuid (two
      * sessions sharing an author would mint colliding (author, clock) CRDT
@@ -328,6 +330,7 @@ export class OfflineSession {
     private inkEraseEvidence: InkEraseEvidence | undefined
     private observedSnapshotSeq: number | undefined
     private bootstrapped = false
+    private freshBootstrapRequired = false
     private inflight: Promise<void> | null = null
     private localEdit: Promise<unknown> | null = null
     private unsubscribe: (() => void) | null = null
@@ -363,15 +366,16 @@ export class OfflineSession {
     ): Promise<OfflineSession> {
         const session = new OfflineSession(storage, transport, docId, pageId, opts)
         session.cachePrimary = opts.cachePrimary ?? true
+        session.freshBootstrapRequired = opts.requireFreshBootstrap === true
         await session.load()
         await session.adoptOrphanPending()
         // the page may have changed while NO session was watching (tablet
         // moves/erases of our rendered shapes): audit before the view binds
-        if (session.runAudit(patch => {
+        if (!session.freshBootstrapRequired && session.runAudit(patch => {
             if ((opts.guardedSaves || session.publication) && patch.type === 'shape-edited') session.emitGuardedRepair(patch)
             else opts.onPatch(patch)
         })) await session.persist()
-        if (session.bootstrapped || session.pendingOps.length) opts.onPageAvailable?.()
+        if (!session.freshBootstrapRequired && (session.bootstrapped || session.pendingOps.length)) opts.onPageAvailable?.()
         session.unsubscribe = transport.subscribe((event) => void session.onRemote(event), () => void session.reconcile())
         session.retryTimer = setInterval(
             () => {
@@ -1792,7 +1796,9 @@ export class OfflineSession {
             }
             // A page without a local checkpoint and edits waiting to be sent
             // can both use the bounded retry ahead of the regular poll.
-            if (this.pendingCount > 0 || (!this.bootstrapped && relayUnavailable)) this.scheduleQuickRetry()
+            if (this.pendingCount > 0 || ((!this.bootstrapped || this.freshBootstrapRequired) && relayUnavailable)) {
+                this.scheduleQuickRetry()
+            }
         }
     }
 
@@ -2375,6 +2381,11 @@ export class OfflineSession {
         const imageScope = this.imagePrefix()
         const cachedAuthority = this.imagePlacementAuthority
         const scopeAtStart = this.opts.eraseEvidenceScope?.()
+        const freshBootstrap = this.freshBootstrapRequired
+        if (freshBootstrap && this.opts.eraseEvidenceScope) {
+            if (!scopeAtStart) throw this.heldForRelayAuthority()
+            readScope = scopeAtStart
+        }
         const exactScope = this.opts.scopedExactSaveScope?.()
         const previousExact = this.currentExactCheckpoint(exactScope)
         const ordinaryScope = this.opts.ordinarySnapshotScope?.()
@@ -2430,7 +2441,7 @@ export class OfflineSession {
             isImagePublicationAuthority(snapshotAuthority) && snapshotAuthority !== this.scopedViewAuthority
         const verifyLegacySnapshot = !forcePhotoCheckpoint && !this.opts.guardedSaves && !receiptFold && !this.publication &&
             this.lastSnapshotSeq > 0 && this.observedSnapshotSeq !== this.lastSnapshotSeq
-        let sinceSnapshot = this.bootstrapped && !receiptFold?.requireSnapshot && !forcePhotoCheckpoint
+        let sinceSnapshot = this.bootstrapped && !freshBootstrap && !receiptFold?.requireSnapshot && !forcePhotoCheckpoint
             ? this.lastSnapshotSeq - Number(verifyLegacySnapshot) : undefined
         const verifyWarmExactCheckpoint = !!exactScope && !this.readScopedExactCheckpoint && !previousExact &&
             this.bootstrapped && !this.pendingOps.length && this.lastSnapshotSeq > 0
@@ -2486,7 +2497,7 @@ export class OfflineSession {
             (receiptFold?.scope && previousOrdinary?.scope === receiptFold.scope ? previousOrdinary.authority : null)
         const newAuthority = !!observed && knownAuthority !== observed
         let resetExactAuthority = belongsToNewExactAuthority()
-        let resetInkHistory = (newAuthority || belongsToNewImageAuthority() || resetExactAuthority) && this.bootstrapped
+        let resetInkHistory = (freshBootstrap || newAuthority || belongsToNewImageAuthority() || resetExactAuthority) && this.bootstrapped
         let reset = resetInkHistory || (forcePhotoCheckpoint && this.bootstrapped)
         if (reset && sinceSnapshot !== undefined) {
             // Sequence counters are meaningful only in their own incarnation.
@@ -2513,7 +2524,7 @@ export class OfflineSession {
             (!previousOrdinary || previousOrdinary.snapshotSeq !== 0 || previousOrdinary.authority !== snapshotAuthority)
         let replayedFromStart = !this.bootstrapped || reset || reverifyEmpty || !!reverifyOrdinaryEmpty
         // A live socket covers edits accepted after this checkpoint was read.
-        const skipTail = !forceTail && !reset && !verifyWarmExactCheckpoint && sinceSnapshot === undefined && snap?.complete === true &&
+        const skipTail = !freshBootstrap && !forceTail && !reset && !verifyWarmExactCheckpoint && sinceSnapshot === undefined && snap?.complete === true &&
             connection !== undefined && connection === this.transport.pageEventsConnection &&
             this.pendingOps.length === 0
         let records: OpRecord[]
@@ -2552,6 +2563,9 @@ export class OfflineSession {
         while (this.localEdit) await this.localEdit.catch(() => {})
         if (!active()) return false
         this.verifyPullScope(readScope)
+        if (freshBootstrap && !snap && checkpoint?.kind !== 'empty') {
+            throw new EngineFailure({ _tag: 'DeviceUnreachable', cause: 'Could not confirm the current page' })
+        }
         if (forcePhotoCheckpoint && !this.imagePublication && !this.photoReady(gen)) return false
         if (receiptFold?.scope && (snapshotScope !== receiptFold.scope || tailScope !== receiptFold.scope ||
             snapshotAuthority !== tailAuthority ||
@@ -2837,7 +2851,7 @@ export class OfflineSession {
             for (const id of this.parkedRepairs) if (!repairIds.has(id)) this.parkedRepairs.delete(id)
             for (const repair of repairs) observeConfirmed(() => this.emitGuardedRepair(repair))
         }
-        const first = !this.bootstrapped
+        const first = !this.bootstrapped || freshBootstrap
         const clearedEvidence = !this.opts.guardedSaves && previousEvidence && !this.inkEraseEvidence
         const changedCheckpoint = newAuthority || reset || snap || records.length || clearedEvidence || photoMetadataChanged
         if (persistCheckpoint && (first || this.checkpointDirty ||
@@ -2847,6 +2861,7 @@ export class OfflineSession {
         if (!active()) return false
         if (first) {
             this.bootstrapped = true
+            this.freshBootstrapRequired = false
             if (guardedView) observeConfirmed(() => this.opts.onPageAvailable?.())
             else this.opts.onPageAvailable?.()
         }

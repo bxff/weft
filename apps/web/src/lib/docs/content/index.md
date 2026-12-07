@@ -30,7 +30,7 @@ Disconnecting the tablet leaves the hosted copy in place.
 
 ### Can I download my notebooks or delete my account?
 
-When enabled, [Settings](/settings) has **Download synced notebooks** and **Delete account…**. The download includes your visible synced notebooks, browser edits, and available source files. Tablet-only files and edit history are excluded. If the controls are unavailable, use the contact in the [privacy notice](/privacy) to request a copy or deletion.
+Choose **Download synced notebooks** in [Settings](/settings) to save your visible synced notebooks, browser edits, and available source files. The download leaves out tablet-only files and edit history. To delete your account, choose **Delete account…** if it appears in Settings, or email the contact in the [privacy notice](/privacy).
 
 ### Can I use my own server?
 
@@ -48,9 +48,9 @@ Yes. Weft uses reMarkable’s own notebook app (`xochitl`) and installs a separa
 
 ### What happens if I leave a notebook unopened for 50 days?
 
-In the hosted beta, your notebook can still sync after 50 days. The beta uses [storage limits](/docs/library#storage-limits).
+Check [Storage & sync](/settings) to see whether your account uses the 50-day window. On that plan, opening a notebook or PDF online renews the window once the tablet finishes syncing it. An older file can stay in your library marked **On tablet**. Open it on the connected tablet or request it in Weft to edit the same file again.
 
-We’ve simulated a rolling 50-day window for free accounts. Opening a notebook or PDF online would restart the clock once it finished syncing. After 50 days, Weft could remove the hosted copy. The original would stay on your tablet. Weft+ would have no age cutoff.
+Accounts outside the Free window use their usual [storage limits](/docs/library#storage-limits). The planned Weft+ subscription has no inactivity cutoff.
 
 <a id="plans"></a>
 

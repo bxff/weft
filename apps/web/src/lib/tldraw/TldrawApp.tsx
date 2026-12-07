@@ -931,12 +931,13 @@ export interface TldrawAppProps {
     docId: string
     pageId: string
     replica?: NotebookReplica
+    requireFreshBootstrap?: boolean
     onController?: (controller: StudioController | null) => void
     pdfPreview?: Promise<PdfPreview | null>
     loadTemplate: PageTemplateSource
 }
 
-export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onController, pdfPreview, loadTemplate }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
@@ -1023,6 +1024,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 } } : {}),
                 docId,
                 pageId,
+                requireFreshBootstrap,
                 clientId: clientId(),
                 authorUuid: authorUuid(),
                 fontUrl: '/fonts/ShantellSans.ttf',
@@ -1061,7 +1063,7 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
                 recoveryScope: scope?.relay === sessionTransport.baseUrl ? scope : null,
             }
         },
-        [docId, pageId, replica],
+        [docId, pageId, replica, requireFreshBootstrap],
     )
 
     const refreshSnapshotDrafts = (replica?.account.clerkAccount && !replica.guardedSaves) ||
@@ -1091,8 +1093,11 @@ export function TldrawApp({ docId, pageId, replica, onController, pdfPreview, lo
     const lastOpenedPage = useRef<string | null>(null)
     useLayoutEffect(() => {
         // Both the session data and the rendered canvas must be ready.
-        if (!pageBlocked) lastOpenedPage.current = pageKey
-    }, [pageBlocked, pageKey])
+        if (!pageBlocked) {
+            lastOpenedPage.current = pageKey
+            controller.recordConfirmedOpen()
+        }
+    }, [controller, pageBlocked, pageKey])
     const switchingPage = pageBlocked && openProblem === null &&
         lastOpenedPage.current !== null && lastOpenedPage.current !== pageKey
     const conflictDraft = textConflict?.controller === controller ? textConflict.draft : null

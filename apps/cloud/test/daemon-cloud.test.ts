@@ -1593,3 +1593,298 @@ itDaemon('PDF revisions carry an editable native stroke through a tablet restart
     expect(readFileSync(first[0]!.local)).toEqual(Buffer.from(annotated))
     expect(readFileSync(join(storeDir, id + '.pdf'))).toEqual(source)
 }, 90_000)
+
+itDaemon('Free window keeps 51-day tablet documents local and fetches their actual bytes under the same IDs', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-daemon-sync-window-'))
+    const primary = join(root, 'primary')
+    mkdirSync(primary)
+    const relayPath = join(primary, 'relay.db')
+    const previousEnv = new Map([
+        'WEFT_FREE_SYNC_WINDOW_ACCOUNTS', 'WEFT_RETENTION_RESTORES', 'WEFT_RETENTION_CAPSULE_DIR',
+    ].map(key => [key, process.env[key]] as const))
+    const free = 'daemon-window-enrolled'
+    const beta = 'daemon-window-beta'
+    const olderClient = 'daemon-window-older-client'
+    let relay: CloudServer | undefined
+    const children: Subprocess[] = []
+    const logs: Promise<string>[] = []
+    const now = Date.now()
+    const day = 24 * 60 * 60 * 1000
+    const assetName = 'cc1e0001-0000-4000-a000-0000000000cc.png'
+    const photo = readFileSync(join(ROOT, 'fixtures/test-photo.png'))
+    const pdf = colorPagesPdf(['1 0 0'])
+    const fixture = (title: string, days: number, kind: 'notebook' | 'pdf', x: number) => ({
+        id: crypto.randomUUID(), page: crypto.randomUUID(), title, days, kind,
+        ink: pageWith([[x, 300, 300, 900]]),
+    })
+    const recent = fixture('49-day notes', 49, 'notebook', -800)
+    const notebook = fixture('51-day notes', 51, 'notebook', -799)
+    const background = fixture('51-day PDF', 51, 'pdf', -798)
+    const tabletOpened = fixture('51-day notes opened on the tablet', 51, 'notebook', -797)
+    const docs = [recent, notebook, background, tabletOpened]
+    const tokenFor = (user: string) => ({ authorization: `Bearer dev:${user}` })
+    let url = ''
+
+    async function windowFor(user: string) {
+        const response = await fetch(url + '/api/sync-window', { headers: tokenFor(user) })
+        expect(response.status).toBe(200)
+        return response.json() as Promise<{ enabled: boolean; documents: Record<string, string> }>
+    }
+
+    const content = (user: string, doc: string, path: string) =>
+        fetch(`${url}/api/documents/${doc}/${path}`, { headers: tokenFor(user) })
+
+    async function assertBytes(user: string, doc: (typeof docs)[number], tablet: string) {
+        const ink = await content(user, doc.id, `pages/${doc.page}/rm`)
+        expect(ink.status).toBe(200)
+        const native = new Uint8Array(await ink.arrayBuffer())
+        const onTablet = readFileSync(join(tablet, doc.id, `${doc.page}.rm`))
+        // The relay can canonicalize a native serialization. The daemon must
+        // have the exact canonical bytes by the time it completes its receipt.
+        expect(bytesEqual(native, onTablet)).toBe(true)
+        expect(RmDocument.parse(native).blocks.filter(block =>
+            block.type === 'sceneLineItem' && block.deletedLength === 0)).toHaveLength(1)
+        const asset = await content(user, doc.id, `pages/${doc.page}/assets/${assetName}`)
+        expect(asset.status).toBe(200)
+        expect(bytesEqual(new Uint8Array(await asset.arrayBuffer()), photo)).toBe(true)
+        if (doc.kind === 'pdf') {
+            const source = await content(user, doc.id, 'file')
+            expect(source.status).toBe(200)
+            expect(bytesEqual(new Uint8Array(await source.arrayBuffer()), pdf)).toBe(true)
+        }
+    }
+
+    async function startTablet(user: string) {
+        const dir = join(root, user)
+        const tablet = join(dir, 'xochitl')
+        for (const doc of docs) {
+            const at = now - doc.days * day
+            mkdirSync(join(tablet, doc.id, doc.page), { recursive: true })
+            writeFileSync(join(tablet, `${doc.id}.metadata`), JSON.stringify({
+                type: 'DocumentType', visibleName: doc.title, parent: '', lastModified: String(at),
+                createdTime: String(at), lastOpened: String(at), deleted: false,
+            }))
+            writeFileSync(join(tablet, `${doc.id}.content`), JSON.stringify({
+                fileType: doc.kind === 'pdf' ? 'pdf' : '', formatVersion: 2,
+                cPages: { pages: [{ id: doc.page, idx: { value: 'a0' }, redir: { value: 0 } }] },
+            }))
+            writeFileSync(join(tablet, doc.id, `${doc.page}.rm`), doc.ink)
+            writeFileSync(join(tablet, doc.id, doc.page, assetName), photo)
+            if (doc.kind === 'pdf') writeFileSync(join(tablet, `${doc.id}.pdf`), pdf)
+        }
+        const pair = await fetch(url + '/api/pair', { headers: tokenFor(user), method: 'POST', body: '{}' })
+        expect(pair.status).toBe(200)
+        const { token } = await pair.json() as { token: string }
+        writeFileSync(join(dir, 'cloud.json'), JSON.stringify({ url, token }))
+        const child = spawn([
+            DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', tablet,
+            '--templates-dir', join(dir, 'templates'), '--cloud-config', join(dir, 'cloud.json'),
+        ], { env: { ...process.env, CLOUD_PULL_SECS: '1' }, stderr: 'pipe', stdout: 'ignore' })
+        children.push(child)
+        logs.push(new Response(child.stderr as ReadableStream<Uint8Array>).text())
+        return tablet
+    }
+
+    try {
+        process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS = [free, olderClient].join(',')
+        process.env.WEFT_RETENTION_RESTORES = '[]'
+        process.env.WEFT_RETENTION_CAPSULE_DIR = join(root, 'retention-capsules')
+        mkdirSync(process.env.WEFT_RETENTION_CAPSULE_DIR)
+        relay = startCloud({ port: 0, db: relayPath })
+        url = `http://127.0.0.1:${relay.port}`
+        const freeTablet = await startTablet(free)
+        const betaTablet = await startTablet(beta)
+        const olderPair = await fetch(url + '/api/pair', {
+            headers: tokenFor(olderClient), method: 'POST', body: '{}',
+        })
+        const { token: olderToken } = await olderPair.json() as { token: string }
+        const olderInventory = await fetch(url + '/api/documents', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json', 'x-device-token': olderToken },
+            body: JSON.stringify({ documents: [{
+                id: notebook.id, name: notebook.title, type: 'notebook', pages: [{ id: notebook.page }],
+                lastOpened: now - notebook.days * day, lastModified: now - notebook.days * day,
+            }] }),
+        })
+        expect(olderInventory.status).toBe(200)
+        expect((await windowFor(olderClient)).documents).toEqual({})
+        await until(async () => {
+            const state = await windowFor(free)
+            return relay?.store.retentionState(free, recent.id) === 'ready' &&
+                state.documents[notebook.id] === 'on-tablet' && state.documents[background.id] === 'on-tablet' ? true : null
+        })
+        const catalogue = await fetch(url + '/api/documents', { headers: tokenFor(free) })
+        const { documents } = await catalogue.json() as { documents: { id: string; deleted?: boolean }[] }
+        expect(documents.filter(doc => !doc.deleted).map(doc => doc.id).sort()).toEqual(docs.map(doc => doc.id).sort())
+        await assertBytes(free, recent, freeTablet)
+
+        for (const doc of [notebook, background, tabletOpened]) {
+            const held = await content(free, doc.id, `pages/${doc.page}/rm`)
+            expect(held.status).toBe(409)
+            expect(relay.store.getPage(free, doc.id, doc.page)).toBeNull()
+            expect(relay.store.getFileRef(free, doc.id)).toBeNull()
+            expect(bytesEqual(readFileSync(join(freeTablet, doc.id, `${doc.page}.rm`)), doc.ink)).toBe(true)
+        }
+        expect((await content(free, background.id, 'file')).status).toBe(409)
+        expect(await windowFor(beta)).toMatchObject({ enabled: false, documents: {} })
+        await until(async () => docs.every(doc => relay?.store.getPage(beta, doc.id, doc.page)) &&
+            relay?.store.getFileRef(beta, background.id) ? true : null)
+        await until(async () => docs.every(doc => relay?.store.getAsset(beta, doc.id, doc.page, assetName)) ? true : null)
+        await assertBytes(beta, background, betaTablet)
+
+        // Model xochitl's native metadata write while the tablet daemon is
+        // connected. The input is local to the tablet, not a relay/API open.
+        const openedOnTabletAt = Date.now()
+        const tabletMetadata = join(freeTablet, `${tabletOpened.id}.metadata`)
+        writeFileSync(tabletMetadata, JSON.stringify({
+            ...JSON.parse(readFileSync(tabletMetadata, 'utf8')),
+            lastOpened: String(openedOnTabletAt),
+        }))
+        await until(async () => relay?.store.retentionState(free, tabletOpened.id) === 'ready' ? true : null)
+        await assertBytes(free, tabletOpened, freeTablet)
+        const receipts = new Database(relayPath, { readonly: true })
+        try {
+            const receipt = receipts.query<{ observed_open: number; last_opened: number }, [string, string]>(
+                'SELECT observed_open, last_opened FROM document_retention WHERE user_id=? AND doc=?',
+            ).get(free, tabletOpened.id)
+            expect(receipt?.observed_open).toBe(openedOnTabletAt)
+            expect(receipt!.last_opened).toBeGreaterThanOrEqual(openedOnTabletAt)
+        } finally {
+            receipts.close()
+        }
+
+        for (const doc of [notebook, background]) {
+            const fetched = await fetch(`${url}/api/documents/${doc.id}/fetch`, {
+                method: 'POST', headers: tokenFor(free),
+            })
+            expect(fetched.status).toBe(202)
+            expect((await fetched.json() as { availability: string }).availability).toBe('fetching')
+            await until(async () => relay?.store.retentionState(free, doc.id) === 'ready' ? true : null)
+            await assertBytes(free, doc, freeTablet)
+        }
+
+        const backup = relay.store.backup(join(root, 'backups'))
+        const restored = join(root, 'restored.db')
+        cpSync(join(backup, 'weft.db'), restored)
+        cpSync(join(backup, 'files'), restored + '-files', { recursive: true })
+        const port = relay.port
+        relay.stop()
+        const database = new Database(relayPath)
+        try {
+            // Simulate elapsed time since verified sync without changing
+            // document metadata or touching the media/archive payload.
+            const age = database.query('UPDATE document_retention SET last_opened=?, verified_at=0 WHERE user_id=? AND doc=?')
+            expect(age.run(now - 49 * day, free, recent.id).changes).toBe(1)
+            expect(age.run(now - 51 * day, free, background.id).changes).toBe(1)
+        } finally {
+            database.close()
+        }
+        process.env.WEFT_RETENTION_RESTORES = JSON.stringify([restored])
+        relay = startCloud({ port, db: relayPath })
+        await until(async () => (await windowFor(free)).documents[background.id] === 'on-tablet' ? true : null)
+        expect(relay.store.retentionState(free, recent.id)).toBe('ready')
+        expect(relay.store.getPage(free, background.id, background.page)).toBeNull()
+        expect(relay.store.getAsset(free, background.id, background.page, assetName)).toBeNull()
+        expect(relay.store.getFileRef(free, background.id)).toBeNull()
+        expect(bytesEqual(readFileSync(join(freeTablet, `${background.id}.pdf`)), pdf)).toBe(true)
+        await assertBytes(free, recent, freeTablet)
+        const revived = await fetch(`${url}/api/documents/${background.id}/fetch`, {
+            method: 'POST', headers: tokenFor(free),
+        })
+        expect(revived.status).toBe(202)
+        await until(async () => relay?.store.retentionState(free, background.id) === 'ready' ? true : null)
+        await assertBytes(free, background, freeTablet)
+
+        // Test a source already in the catalogue, so it relies on the normal
+        // source scheduler instead of the special first-fetch retry.
+        const hotDoc = crypto.randomUUID()
+        const hotPage = crypto.randomUUID()
+        const opened = Date.now()
+        const hotMetadata = { id: hotDoc, name: 'Replacement PDF', type: 'pdf', parent: '',
+            lastOpened: opened, lastModified: opened, pages: [{ id: hotPage }] }
+        const previous = JSON.parse(relay.store.getDocuments(free)) as { documents: unknown[] }
+        relay.store.putDocuments(free, JSON.stringify({ documents: [...previous.documents, hotMetadata] }))
+        const pressureBackup = relay.store.backup(join(root, 'pressure-backup'))
+        const pressureRestore = join(root, 'pressure-restored.db')
+        cpSync(join(pressureBackup, 'weft.db'), pressureRestore)
+        cpSync(join(pressureBackup, 'files'), pressureRestore + '-files', { recursive: true })
+        relay.stop()
+        const pressureDb = new Database(relayPath)
+        try {
+            pressureDb.query('UPDATE document_retention SET last_opened=?, verified_at=0 WHERE user_id=? AND doc=?')
+                .run(now - 45 * day, free, background.id)
+        } finally {
+            pressureDb.close()
+        }
+        process.env.WEFT_RETENTION_RESTORES = JSON.stringify([pressureRestore])
+        relay = startCloud({ port, db: relayPath })
+        relay.store.setUserQuota(free, 'sources', pdf.length)
+        writeFileSync(join(freeTablet, `${hotDoc}.metadata`), JSON.stringify({
+            type: 'DocumentType', visibleName: hotMetadata.name, parent: '',
+            lastOpened: String(opened), lastModified: String(opened),
+        }))
+        writeFileSync(join(freeTablet, `${hotDoc}.content`), JSON.stringify({
+            fileType: 'pdf', formatVersion: 2, cPages: { pages: [{ id: hotPage, redir: { value: 0 } }] },
+        }))
+        writeFileSync(join(freeTablet, `${hotDoc}.pdf`), pdf)
+        const { token: freeToken } = JSON.parse(readFileSync(join(root, free, 'cloud.json'), 'utf8')) as { token: string }
+        const paused = await fetch(`${url}/api/documents/${hotDoc}/file`, {
+            method: 'PUT', headers: { 'x-device-token': freeToken, 'content-type': 'application/pdf' }, body: pdf,
+        })
+        expect(paused.status).toBe(507)
+        expect(relay.store.getFileRef(free, background.id)).not.toBeNull()
+        // The daemon's full sweep is every 40 seconds here. The relay's
+        // verification request must unblock this already-paused source first.
+        await until(async () => relay?.store.getFileRef(free, hotDoc) ? true : null, 8_000)
+        expect(relay.store.getFileRef(free, background.id)).toBeNull()
+        expect(relay.store.retentionState(free, background.id)).toBe('ready')
+        expect((await content(free, background.id, `pages/${background.page}/rm`)).status).toBe(200)
+        expect((await content(free, background.id, `pages/${background.page}/assets/${assetName}`)).status).toBe(200)
+        expect(bytesEqual(readFileSync(join(freeTablet, `${background.id}.pdf`)), pdf)).toBe(true)
+        expect(bytesEqual(new Uint8Array(await (await content(free, hotDoc, 'file')).arrayBuffer()), pdf)).toBe(true)
+
+        const pagePath = `pages/${background.page}`
+        const native = new Uint8Array(await (await content(free, background.id, pagePath + '/rm')).arrayBuffer())
+        const overlay: OverlayDocument = { shapes: [{
+            shapeId: 'shape:edited-without-source', kind: 'geo', x: 10, y: 20, rotation: 0,
+            props: { geo: 'rectangle' }, rendered: [], renderRevision: '', state: 'live',
+            version: { actor: 'f73f497f-0000-4000-a000-000000000000', ts: 1 },
+        }] }
+        // The document stays writable even while its original PDF is absent.
+        const saved = await fetch(`${url}/api/documents/${background.id}/${pagePath}/snapshot`, {
+            method: 'PUT', headers: tokenFor(free), body: Buffer.from(encodeSnapshot(native, overlay)),
+        })
+        expect(saved.status, await saved.clone().text()).toBe(200)
+        const overlayBefore = await (await content(free, background.id, pagePath + '/overlay')).json() as OverlayDocument
+        expect(overlayBefore.shapes.map(shape => shape.shapeId)).toContain('shape:edited-without-source')
+        const historyBefore = relay.store.documentHistoryDigest(free, background.id)
+        relay.store.setUserQuota(free, 'sources', 2 * pdf.length)
+
+        const sourceRequest = await fetch(`${url}/api/documents/${background.id}/fetch`, {
+            method: 'POST', headers: tokenFor(free),
+        })
+        expect(sourceRequest.status).toBe(202)
+        expect(await sourceRequest.json()).toMatchObject({ availability: 'ready', source: 'requested' })
+        expect((await content(free, background.id, pagePath + '/rm')).status).toBe(200)
+        await until(async () => relay?.store.getFileRef(free, background.id) ? true : null, 8_000)
+        const restoredSource = await content(free, background.id, 'file')
+        expect(restoredSource.status).toBe(200)
+        expect(bytesEqual(new Uint8Array(await restoredSource.arrayBuffer()), pdf)).toBe(true)
+        expect(await (await content(free, background.id, pagePath + '/overlay')).json()).toEqual(overlayBefore)
+        expect(relay.store.documentHistoryDigest(free, background.id)).toBe(historyBefore)
+        expect(relay.store.retentionState(free, background.id)).toBe('ready')
+    } catch (error) {
+        for (const child of children) child.kill()
+        const output = await Promise.all(logs)
+        throw new Error(`${String(error)}\n${output.join('\n')}`, { cause: error })
+    } finally {
+        for (const child of children) child.kill()
+        await Promise.all(children.map(child => child.exited))
+        relay?.stop()
+        rmSync(root, { recursive: true, force: true })
+        for (const [key, value] of previousEnv) {
+            if (value === undefined) delete process.env[key]
+            else process.env[key] = value
+        }
+    }
+}, 60_000)
