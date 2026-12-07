@@ -1096,8 +1096,9 @@
 .wf-dock :is(.wf-dock-trigger, .wf-sync-button) > svg { flex: none; width: 16px; height: 16px; }
 .wf-dock-trigger[aria-expanded='true']::after { opacity: 1; }
 .wf-notebook .tlui-focus-button {
-    margin-top: max(46px, calc(env(safe-area-inset-top) + 42px));
-    margin-inline-start: 8px;
+    position: absolute;
+    top: max(46px, calc(env(safe-area-inset-top) + 42px));
+    left: max(8px, env(safe-area-inset-left));
 }
 .wf-notebook .tlui-style-panel__wrapper {
     margin-top: calc(var(--wf-dock-button-size) + 14px);

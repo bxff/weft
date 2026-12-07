@@ -38,11 +38,10 @@ test('the editor menu runs tldraw Undo and Redo and lists Weft shortcuts', async
     }, shapeId)
     const menu = page.getByTestId('main-menu.button')
     for (const [label, present] of [['Undo', false], ['Redo', true]] as const) {
-        await menu.press('Enter')
-        const edit = page.getByRole('menuitem', { name: 'Edit', exact: true })
-        await edit.focus()
-        await edit.press('ArrowRight')
-        await page.getByRole('menuitem', { name: new RegExp(`^${label}\\b`) }).press('Enter')
+        await menu.click()
+        await page.getByRole('menuitem', { name: 'Edit', exact: true }).hover()
+        await page.getByRole('menuitem', { name: new RegExp(`^${label}\\b`) }).click()
+        await expect(menu).toHaveAttribute('aria-expanded', 'false')
         await expect.poll(shapePresent).toBe(present)
     }
     await menu.click()
@@ -72,7 +71,22 @@ for (const [width, touch] of [[1440, false], [390, true]] as const) {
             await activate(sync)
             await expect(page.getByTestId('sync-panel')).toBeVisible()
             await activate(sync)
-            await activate(page.getByRole('button', { name: 'Toggle focus mode', exact: true }))
+            if (touch) {
+                await page.route('**/translations/ar.json', route => route.fulfill({
+                    path: 'apps/web/node_modules/@tldraw/assets/translations/ar.json',
+                    headers: { 'Access-Control-Allow-Origin': '*' },
+                }))
+                await page.evaluate(() => {
+                    const { __weftEditor: editor } = window as unknown as { __weftEditor: Editor }
+                    editor.user.updateUserPreferences({ locale: 'ar' })
+                })
+                await expect(page.locator('.tl-container')).toHaveAttribute('dir', 'rtl')
+                const layers = page.getByTestId('layers-toggle')
+                await activate(layers)
+                await expect(page.getByTestId('layers-panel')).toBeVisible()
+                await activate(layers)
+            }
+            await activate(page.locator('.tlui-focus-button'))
             await expect(tools).toBeVisible()
         })
     })
