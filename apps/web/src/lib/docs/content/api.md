@@ -44,28 +44,21 @@ import json
 import os
 from urllib.request import Request, urlopen
 
-page = os.environ["PAGE"] + "/text"
+url = os.environ["PAGE"] + "/text"
 headers = {"x-api-key": os.environ["WEFT_API_KEY"]}
+with urlopen(Request(url, headers=headers)) as response:
+    page = json.load(response)
 
-def read():
-    with urlopen(Request(page, headers=headers)) as response:
-        return json.load(response)
-
-def save(base, text):
-    body = json.dumps({"revision": base["revision"], "text": text}).encode()
-    request = Request(page, data=body, method="PUT",
-                      headers={**headers, "Content-Type": "application/json"})
-    with urlopen(request) as response:
-        return json.load(response)
-
-base = read()
-saved = save(base, base["text"] + "\nCheck the south plot.")
-print(saved["text"])
+draft = {"revision": page["revision"], "text": page["text"] + "\nCheck the south plot."}
+headers["Content-Type"] = "application/json"
+request = Request(url, method="PUT", headers=headers, data=json.dumps(draft).encode())
+with urlopen(request) as response:
+    print(json.load(response)["text"])
 ```
 
-The relay compares your draft with the revision you read, applies your edits to the current page, and returns the merged text and revision. If two people insert text in the same place, it keeps both insertions.
+The response contains the merged text and its revision. If two people add text in the same place, the relay keeps both additions.
 
-While someone is typing, keep their draft and revision together. You can ignore incoming updates until the save finishes. Send one save at a time. If the response is lost, resend the same draft and revision. Start the next edit from the response.
+Keep the revision you started typing against. You can ignore incoming updates while editing. Send one save at a time. If the response is lost, retry with the same draft and revision. Use the returned revision for your next edit.
 
 | Status | Meaning |
 | --- | --- |

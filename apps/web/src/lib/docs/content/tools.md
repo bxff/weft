@@ -5,19 +5,16 @@ description: Use Weft’s npm packages or give a coding agent access to a physic
 
 ## Tablet tools
 
-[`weft-tablet`](https://github.com/bxff/weft/tree/main/tools/weft-tablet) lets a coding agent test against the tablet’s own UI. Build the tool and set up SSH to a private test tablet using the instructions in its README. To inspect the screen from your computer:
+A coding agent can use [`weft-tablet`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#build) to test the reMarkable’s own interface. Once you’ve built the tool and set up SSH to a test tablet, the agent can capture the screen, tap a control, and check the next screenshot.
 
 ```sh
 weft-tablet wake
 weft-tablet screenshot before.png
-```
-
-The agent can use that image to choose where to tap or draw. Coordinates run from 0 to 1, starting at the top left. For example, to tap the center and see what changed:
-
-```sh
 weft-tablet tap 0.5 0.5
 weft-tablet screenshot after.png
 ```
+
+Here `0.5 0.5` taps the center. Coordinates are fractions of the screenshot measured from the top left.
 
 Run `weft-tablet doctor` to see the tablet model, software version, and available input devices. On the tablet, check the installed version under **Settings → General → Software**.
 
@@ -26,6 +23,6 @@ Use [`weft-notebook`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#n
 ## npm packages
 
 <a id="read-and-write-a-rm-page"></a>
-[`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) is the JavaScript codec for a single reMarkable v6 page. Install it with `npm install @bxff/rm-format`. Pass the page bytes to `RmDocument.parse(bytes)` to inspect layers, strokes, or typed text. Call `serialize()` on the document to write the page back. [Node.js file example](https://github.com/bxff/weft/tree/main/packages/rm-format)
+[`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) reads and writes reMarkable v6 pages in JavaScript. Install it with `npm install @bxff/rm-format`. The [Node.js example](https://github.com/bxff/weft/tree/main/packages/rm-format) reads the layers from a page and writes a copy.
 
-[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) is the backup and setup CLI. With the tablet’s USB web interface enabled, run `bunx @bxff/weft backup --dry-run` to list the notebooks available for backup. For installation, the [setup page](/install) generates a pairing command for your account.
+[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) is the backup and setup CLI. With the tablet’s USB web interface enabled, run `bunx @bxff/weft backup --dry-run` to list the notebooks available for backup.

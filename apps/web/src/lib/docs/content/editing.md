@@ -1,22 +1,22 @@
 ---
 title: Editing and sync
-description: Edit native text, check where a page was saved, and restore earlier handwriting.
+description: Check a save, recover a draft, or download your notes.
 ---
 
-## Type on the page
+## Did my edit sync?
 
-Choose **Device text** to edit the tablet’s typed column. A text label placed elsewhere on the canvas appears as strokes on the tablet. In a Device text list, press `Tab` to nest a bullet or `Shift+Tab` to move it back one level.
+**Cloud synced** means the browser has uploaded your edits. Open the page on the tablet to check that it received them.
 
-If you see **Device text changed**, another tab or device edited the same text. Choose **Copy draft** before **Discard my draft**. You can then reapply the parts you want to the current text.
+Offline edits stay in the browser where you made them until it reconnects. If you see **Retry local save**, keep the tab open and retry. Closing it now could lose the edit.
 
-## Check where an edit was saved
+If another device changed your typed text, choose **Copy draft** before discarding it. You can paste the parts you want into the current page.
 
-**Cloud synced** means this browser has finished uploading its edits to the relay. Open the page on the tablet to confirm it received the edits. If you edit offline, keep using the same browser so it can upload its saved changes when you reconnect. If the editor shows **Retry local save**, keep the tab open and retry before reloading.
+## Restore a page
 
-In [Settings → Storage & sync](/settings), uncheck a notebook to exclude it from future sync. Excluding a folder also excludes its contents. Copies already on the server stay there.
+Open **History** and select the version you want. Restoring it adds a new entry to the page’s history. Clearing history permanently removes older restore points.
 
-## Restore or download a page
+## Download your notes
 
-Open **History** on the page and select an earlier restore point to bring that version back. Weft records the restore as a new history entry. Clearing history permanently removes older restore points.
+To save one page, choose **Download .rm (reMarkable)** from the editor menu. Linked images live in separate files.
 
-For a copy of the current native page, choose **Download .rm (reMarkable)** in the editor menu. Linked images are separate files. On hosted accounts with library export enabled, **Download synced notebooks** in [Settings](/settings) includes the visible synced library and its available assets. That export excludes tablet-only files, excluded or trashed notebooks, and edit history.
+If **Download synced notebooks** appears in your hosted account’s [Settings](/settings), use it to export your library with its available files. The export skips trash, excluded notebooks, tablet-only files, and edit history.
