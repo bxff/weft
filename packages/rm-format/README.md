@@ -1,12 +1,14 @@
-# @weft/rm-format
+# @bxff/rm-format
 
 Read and write a reMarkable v6 page in Node.js or a browser. The codec has no runtime dependencies. It accepts bytes and leaves file access to the caller.
 
-Choose a [codec release](https://github.com/bxff/weft/releases?q=rm-format-v) and run its two install commands in your project directory. Keep the downloaded tarball with your lockfile so a fresh checkout can run `npm ci`.
+```sh
+npm install @bxff/rm-format
+```
 
 ```js
 import { readFile, writeFile } from 'node:fs/promises'
-import { RmDocument } from '@weft/rm-format'
+import { RmDocument } from '@bxff/rm-format'
 
 const page = RmDocument.parse(await readFile('page.rm'))
 console.log(page.layers().map(layer => layer.label))

@@ -52,7 +52,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          version=$(tar -xOzf codec.tgz package/package.json | jq -er 'select(.name == "@weft/rm-format") | .version')
+          version=$(tar -xOzf codec.tgz package/package.json | jq -er 'select(.name == "@bxff/rm-format") | .version')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="rm-format-v$version"
           file="weft-rm-format-$version.tgz"
@@ -106,7 +106,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(tar -xOzf codec.tgz package/package.json | jq -er '.version')
-          registry="https://registry.npmjs.org/@weft%2frm-format/$version"
+          registry="https://registry.npmjs.org/@bxff%2frm-format/$version"
           status=$(curl -sS -o version.json -w '%{http_code}' "$registry")
           case "$status" in
             200)

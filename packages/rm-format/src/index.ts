@@ -1,5 +1,5 @@
 /**
- * @weft/rm-format — reMarkable .rm v6 codec.
+ * reMarkable .rm v6 codec.
  *
  * Pure, isomorphic TypeScript. Round-trip safe: unknown fields and unparsable
  * blocks are preserved byte-exact (see blocks.ts).
