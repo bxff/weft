@@ -170,14 +170,13 @@ fn acquire_wake_lock(duration: Duration) -> Result<()> {
 }
 
 fn kernel_attribute(path: &str, value: &str) -> Result<()> {
-    writeln!(
-        OpenOptions::new()
-            .write(true)
-            .open(path)
-            .context("kernel wake locks are unavailable")?,
-        "{value}"
-    )
-    .context("apply kernel wake lock")
+    // sysfs interprets each write as a separate request.
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .context("kernel wake locks are unavailable")?
+        .write_all(format!("{value}\n").as_bytes())
+        .context("apply kernel wake lock")
 }
 
 async fn power_log() -> Result<()> {

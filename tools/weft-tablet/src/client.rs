@@ -392,6 +392,7 @@ fn validate_png(file: &mut File) -> Result<()> {
         "invalid screenshot dimensions"
     );
     reader.next_frame(&mut vec![0; reader.output_buffer_size()])?;
+    reader.finish()?;
     Ok(())
 }
 
