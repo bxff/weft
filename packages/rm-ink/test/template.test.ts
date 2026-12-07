@@ -100,9 +100,48 @@ describe('repeat directions and counts', () => {
         expect((svg.match(/<path /g) ?? []).length).toBe(6)
     })
     test('infinite columns fill the viewport beyond the design width', () => {
-        const svg = draw(1, 'right')
+        const svg = draw(1, 'infinite')
         expect(svg).toContain('translate(-42.0 252.0)')
         expect(svg).toContain('translate(420.0 252.0)')
+    })
+    test('rightward columns start at the anchor and preserve the left margin', () => {
+        const svg = draw(1, 'right')
+        expect(svg).not.toContain('translate(-42.0 252.0)')
+        expect(svg).toContain('translate(0.0 252.0)')
+        expect(svg).toContain('translate(420.0 252.0)')
+    })
+    test('nested repeats retain every parent offset and the immediate parent dimensions', () => {
+        const svg = renderTemplateSvg({ items: [{
+            type: 'group',
+            boundingBox: { x: 25, y: 30, width: 80, height: 120 },
+            repeat: { rows: 2 },
+            children: [{
+                type: 'group',
+                boundingBox: { x: 5, y: 7, width: 12, height: 20 },
+                repeat: { columns: 2 },
+                children: [{ type: 'path', data: ['M', 0, 0, 'L', 'parentWidth', 'parentHeight'] }],
+            }, { type: 'path', data: ['M', 0, 0, 'L', 'parentWidth', 'parentHeight'] }],
+        }] }, options)
+        expect(Array.from(svg.matchAll(/<path d="([^"]+)"[^>]+translate\(([^)]+)\)/g), match => match.slice(1)))
+            .toEqual([
+                ['M 0.0 0.0 L 12.0 20.0', '30.0 37.0'],
+                ['M 0.0 0.0 L 12.0 20.0', '42.0 37.0'],
+                ['M 0.0 0.0 L 80.0 120.0', '25.0 30.0'],
+                ['M 0.0 0.0 L 12.0 20.0', '30.0 157.0'],
+                ['M 0.0 0.0 L 12.0 20.0', '42.0 157.0'],
+                ['M 0.0 0.0 L 80.0 120.0', '25.0 150.0'],
+            ])
+    })
+    test('paths preserve explicit native fills, stroke colors and widths while keeping old defaults', () => {
+        const svg = renderTemplateSvg({
+            constants: [{ thin: 1 }],
+            items: [
+                { type: 'path', data: ['M', 0, 0, 'L', 4, 4, 'Z'], fillColor: '#000000', strokeColor: '#004285EA', strokeWidth: 'thin' },
+                { type: 'path', data: ['M', 0, 0, 'L', 4, 4] },
+            ],
+        }, options)
+        expect(svg).toContain('fill="#000000" stroke="#4285EA00" stroke-width="1"')
+        expect(svg).toContain('fill="none" stroke="#c4c4c4" stroke-width="2"')
     })
 })
 

@@ -298,9 +298,7 @@ WEFT_QUOTA_CREATED_BYTES=1073741824   # notes/ink/history — default 1 GiB, 0 =
 WEFT_QUOTA_SOURCES_BYTES=3221225472   # PDF/EPUB source files — default 3 GiB, 0 = unlimited
 ```
 
-Notes always sync; a full sources budget just leaves the coldest PDFs
-tablet-only (they upload when the user opens them again). Give one user
-more space without a redeploy:
+A full created-data budget can prevent new edits from uploading. When a tablet source upload would exceed its separate budget, the relay can rotate older tablet-synced backgrounds. See [Storage limits](https://weft.page/docs/library#storage-limits). To change one account’s limit:
 
 ```bash
 curl -X PUT "$CLOUD/api/admin/quota" \

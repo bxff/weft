@@ -121,7 +121,7 @@ const uiOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { StudioController, pdfSourcePageIndex, type DeviceTextConflict, type NotebookReplica, type PageGeometry, type PageMeta } from './controller'
+import { PAPER_PRO_SCREEN_WIDTH, StudioController, pdfSourcePageIndex, type DeviceTextConflict, type NotebookReplica, type PageGeometry, type PageMeta } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { restorePageCamera } from './page-camera'
@@ -346,20 +346,23 @@ function weftMainMenu(controller: StudioController, pageId: string, target?: HTM
     }
 }
 
-/** Dashed verticals at the tablet's visible width (±810 ink units): what fits
- *  on the physical screen inside the wider writable page. Shown only while
- *  moving/resizing shapes, like the device's own guides. */
+/** The tablet's visible width inside its wider writable page. */
 function TabletWidthGuides({ geo }: { geo: PageGeometry }) {
     const editor = useEditor()
     const interacting = useInteracting()
     // clamp the guide's y-span to the visible viewport (intersected with the
     // page): geo.h can be tens of thousands of px, and a border that tall is
     // re-rasterized every zoom frame.
-    const vp = useValue('viewport', () => editor.getViewportPageBounds(), [editor])
+    const { vp, zoom } = useValue('tablet guide viewport', () => ({
+        vp: editor.getViewportPageBounds(),
+        zoom: editor.getZoomLevel(),
+    }), [editor])
     // visible-width guide only applies to centered Paper Pro pages (legacy
     // uncentered pages span 0..1404).
     if (!interacting || !geo.centered) return null
-    const half = 810 * RM_SCALE
+    const half = PAPER_PRO_SCREEN_WIDTH * RM_SCALE / 2
+    // The native guide is two screen pixels wide, with four on and eight off.
+    const width = 2 / zoom
     const top = Math.max(geo.y, vp.y)
     const height = Math.max(0, Math.min(geo.y + geo.h, vp.y + vp.h) - top)
     if (height <= 0) return null
@@ -371,11 +374,11 @@ function TabletWidthGuides({ geo }: { geo: PageGeometry }) {
                     data-testid="tablet-width-guide"
                     style={{
                         position: 'absolute',
-                        left: x,
+                        left: x - width / 2,
                         top,
-                        width: 0,
+                        width,
                         height,
-                        borderLeft: '1.5px dashed #9a9a9a',
+                        background: `repeating-linear-gradient(to bottom, #000 0 ${4 / zoom}px, transparent ${4 / zoom}px ${12 / zoom}px)`,
                         pointerEvents: 'none',
                     }}
                 />

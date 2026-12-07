@@ -1,6 +1,8 @@
 // Desktop visual-review screenshots (authenticated, real fixtures).
 import { test, expect } from '@playwright/test'
+import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { useCloudMode } from './cloud-mode'
+import { devicePut, deviceToken, inkRm } from './device-blob'
 
 useCloudMode()
 // Keep the visual review screenshots on a wide canvas.
@@ -9,6 +11,9 @@ test.use({ viewport: { width: 1600, height: 900 } })
 test('tablet-width guides show mid-drag', async ({ page }) => {
     await page.goto('/app/22222222-2222-4222-a222-222222222222/bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb')
     await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30000 })
+    const border = page.getByTestId('editor-page-border')
+    await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(1872 * RM_SCALE)
+    await expect(page.getByTestId('tablet-width-guide')).toHaveCount(0)
     // drag from the center of the FLATTEST stroke (a near-horizontal line's
     // box center is guaranteed to sit ON the ink; a tall X-shape's isn't)
     await page.keyboard.press('v')
@@ -24,10 +29,42 @@ test('tablet-width guides show mid-drag', async ({ page }) => {
     await page.mouse.move(best!.x, best!.y)
     await page.mouse.down()
     await page.mouse.move(best!.x + 80, best!.y + 40, { steps: 8 })
-    await expect(page.getByTestId('tablet-width-guide').first()).toBeVisible()
+    const guides = page.getByTestId('tablet-width-guide')
+    await expect(guides).toHaveCount(2)
+    const measurements = await guides.evaluateAll(elements => elements.map(el => {
+        const { left, width } = (el as HTMLElement).style
+        return { center: parseFloat(left) + parseFloat(width) / 2, screenWidth: el.getBoundingClientRect().width }
+    }))
+    expect(measurements[0]!.center).toBeCloseTo(-810 * RM_SCALE, 2)
+    expect(measurements[1]!.center).toBeCloseTo(810 * RM_SCALE, 2)
+    for (const guide of measurements) expect(guide.screenWidth).toBeCloseTo(2, 1)
     await page.screenshot({ path: 'e2e/artifacts/drag-guides.png' })
     await page.mouse.up()
     await expect(page.getByTestId('tablet-width-guide')).toHaveCount(0)
+})
+
+test('native Paper Pro paper size centers a page with only right-side ink', async ({ page }) => {
+    const { RmDocument, lww, crdtId } = await import('../packages/rm-format/src/index')
+    const notebook = '11111111-1111-4111-a111-111111111111'
+    const token = await deviceToken()
+    const bytes = await inkRm(1)
+    const existing = RmDocument.parse(bytes)
+    const scene = RmDocument.parse(bytes)
+    scene.blocks.push({
+        type: 'sceneInfo', version: { min: 0, current: 1 }, extraData: new Uint8Array(),
+        currentLayer: lww(crdtId(0, 0), scene.defaultLayerId()!),
+        backgroundVisible: lww(crdtId(0, 0), true), rootDocumentVisible: lww(crdtId(0, 0), true),
+        paperSize: [1620, 2160],
+    })
+    for (const [doc, width, left] of [[existing, 1404, 0], [scene, 2160, -1080]] as const) {
+        const id = crypto.randomUUID()
+        await devicePut(token, notebook, id, doc.serialize())
+        await page.goto(`/app/${notebook}/${id}`)
+        await expect(page.getByTestId('sync-status')).toHaveText('synced')
+        const border = page.getByTestId('editor-page-border')
+        await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(width * RM_SCALE)
+        expect(await border.evaluate(el => parseFloat(el.style.left))).toBeCloseTo(left * RM_SCALE)
+    }
 })
 
 test('tablet-width guides show while ZOOMING (camera trigger)', async ({ page }) => {
