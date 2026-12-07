@@ -37,15 +37,20 @@ weft-tablet screenshot - > current-view.png
 
 ## Build
 
-From this directory with Go 1.23 or later:
+From this directory with stable Rust and the same `cargo-zigbuild` toolchain used for Weft's tablet daemon:
 
 ```sh
 mkdir -p dist
-CGO_ENABLED=0 go build -trimpath -o dist/weft-tablet .
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o dist/weft-tablet-paper-pro .
-CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags='-s -w' -o dist/weft-tablet-rm2 .
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/weft-tablet-relay .
-go test ./...
+cargo build --locked --release
+cp target/release/weft-tablet dist/weft-tablet
+rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf x86_64-unknown-linux-musl
+cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
+cargo zigbuild --locked --release --target armv7-unknown-linux-musleabihf
+cargo zigbuild --locked --release --target x86_64-unknown-linux-musl
+cp target/aarch64-unknown-linux-musl/release/weft-tablet dist/weft-tablet-paper-pro
+cp target/armv7-unknown-linux-musleabihf/release/weft-tablet dist/weft-tablet-rm2
+cp target/x86_64-unknown-linux-musl/release/weft-tablet dist/weft-tablet-relay
+cargo test --locked
 ```
 
 The Linux ARM binaries are the tablet helpers. Use the one for your model. The Paper Pro provisioner targets Ferrari and requires Dropbear 2024.84 or later for batch mode and strict host-key checking. It was exercised on firmware 3.29.1.0 with Dropbear 2025.89. Firmware outside the tested Paper Pro configuration or a new reMarkable 2 build needs hardware validation. The helper rejects unknown models and unrecognized framebuffer layouts.
@@ -81,7 +86,9 @@ The helper, tablet-to-VPS key, and saved installer live under `/home/root`. The 
 
 `sleep` uses the native short power-button path and confirms Xochitl's display state. `wake --ssh-only` waits for authenticated SSH and leaves the display alone. Use it with `ssh`, `documents`, and `export-pdf` for background work. `wake` also returns the display to its normal state when Xochitl reports that it is asleep.
 
-On the Paper Pro, the stock sleep hooks bring Wi-Fi down during system suspend. An internet packet sent while the radio is off cannot wake it. The provisioner uses the tablet's RTC and refreshes the tunnel after resume. A 35-second recovery window combines a kernel wake lock with a systemd-logind sleep inhibitor so Xochitl can postpone its next suspend request while Wi-Fi and DNS return. The VPS publishes a fresh socket after the new session answers a ping. Choose `120`, `300` or `600` seconds for the wake interval, or `0` to disable periodic RTC wakes. Set `--wait` above the interval plus time to rejoin the network. Frequent RTC wakes use additional battery. A shutdown, hibernation, missing network, or a locked first boot can require someone at the tablet. `power-log` shows kernel success and failure counts and the latest suspend and resume events. A display state named `DeepSleep` can coexist with running Linux. During kernel suspend, both Wi-Fi and the tunnel can disappear until the RTC or a physical wake source resumes Linux.
+On the Paper Pro, the stock sleep hooks bring Wi-Fi down during system suspend. An internet packet sent while the radio is off cannot wake it. The provisioner can use the tablet's RTC and refreshes the tunnel after resume. A 35-second recovery window combines a kernel wake lock with a systemd-logind sleep inhibitor so Xochitl can postpone its next suspend request while Wi-Fi and DNS return. The VPS publishes a fresh socket after verifying that the tablet's SSH service answers.
+
+Periodic RTC wake is off by default (`0`). Choose `120`, `300`, `600`, `900`, `1800` or `3600` seconds to enable it. The tablet can suspend between wake windows. A longer interval reduces how often the tablet powers up the network at the cost of a longer potential wait. For a 30-minute schedule, run `weft-tablet --wait 31m wake --ssh-only` to wait through the interval and allow time for Wi-Fi to return. A shutdown, hibernation, missing network, or a locked first boot can require someone at the tablet. `power-log` shows kernel success and failure counts and the latest suspend and resume events. A display state named `DeepSleep` can coexist with running Linux.
 
 For a bounded job, `keep-awake` takes a timed kernel wake lock and leaves the display alone. The hold expires even if the caller disconnects. It guards kernel autosleep. Firmware can still request systemd-managed sleep independently of the kernel wake lock.
 
@@ -99,7 +106,7 @@ For a continuously available development session, use the tablet's Auto sleep se
 
 ## Notebook fixtures and PDF comparison
 
-The separate `weft-notebook` command uses the Weft v6 codec and the existing HTTP API. It creates scratch notebooks, reads and appends native ink, and edits typed text with Weft's text merge path. Import uses Weft's existing atomic, session-authenticated creation endpoint. A stable request ID lets the same import be retried without a second notebook. Keep `WEFT_API_KEY` and, for standalone imports, `WEFT_SESSION_TOKEN` in private CI secrets. Use the relay your tablet is paired to.
+The separate `weft-notebook` command uses the Weft v6 codec and HTTP API. It uses `https://api.weft.page` by default. Set `WEFT_URL` to your relay's origin if you self-host. Create an API key under Weft's Settings → Devices & API keys and pass it as `WEFT_API_KEY` for listing, creating, reading, and editing notebooks. `import-rm` uses Weft's sign-in session token (`WEFT_SESSION_TOKEN`) for its existing atomic import endpoint. A stable request ID lets the same import be retried without a second notebook. `make-rm` runs offline. Use credentials for the Weft account your tablet already syncs with. The tablet control commands use SSH keys independently of these account credentials.
 
 ```sh
 bun build --compile notebook.ts --outfile dist/weft-notebook
@@ -121,7 +128,7 @@ sh compare-pdf.sh expected.pdf actual.pdf diffs
 
 `export-pdf` calls Xochitl's own document exporter from inside the tablet and transfers the PDF through SSH. Enable the stock USB web interface in the tablet's Storage settings if its renderer is unavailable. The HTTP request travels to the tablet's own local address. Keep that interface private. `compare-pdf.sh` uses Poppler and ImageMagick to compare rendered pixels at 144 DPI and returns a nonzero exit status for differences.
 
-Run the module checks with `go test ./...` and `bun test notebook.test.ts`. The notebook integration test starts an isolated relay with a synthetic fixture.
+Run the module checks with `cargo test --locked` and `bun test notebook.test.ts`. The notebook integration test starts an isolated relay with a synthetic fixture.
 
 To remove the deployed services, use a trusted tablet SSH session that can stay connected while the tunnel stops. Stop `weft-tablet-private-wake.timer` first, then stop `weft-tablet-private-resume.service`. Stop `weft-tablet-private-recovery.service`, `weft-tablet-private-wake.service`, `weft-tablet-private-tunnel.service` and `weft-tablet-private-ssh.service`. Remove their unit files from `/usr/lib/systemd/system` and their symlinks from its `multi-user.target.wants` and `sleep.target.wants` directories, then run `systemctl daemon-reload`. Remove the matching forced-command entry from the VPS authorized keys to revoke access. The helper lives at `/home/root/.local/bin/weft-tablet`.
 

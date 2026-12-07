@@ -12,8 +12,8 @@ case "$target" in
 esac
 interval=${2:-0}
 case "$interval" in
-    0|120|300|600) ;;
-    *) echo 'Wake interval must be 0, 120, 300 or 600 seconds' >&2; exit 1 ;;
+    0|120|300|600|900|1800|3600) ;;
+    *) echo 'Wake interval must be 0, 120, 300, 600, 900, 1800 or 3600 seconds' >&2; exit 1 ;;
 esac
 case "$(cat /sys/devices/soc0/machine)" in
     *Ferrari*) ;;
@@ -93,7 +93,7 @@ RemainAfterExit=yes
 RuntimeDirectory=weft-tablet-private-resume
 # A timer tick or a failed suspend must not take a new lock while sleep is starting.
 ExecStart=/bin/sh -ec 'cat /sys/power/suspend_stats/success > /run/weft-tablet-private-resume/before'
-ExecStop=/bin/sh -ec 'if [ "$$(cat /sys/power/suspend_stats/success)" -gt "$$(cat /run/weft-tablet-private-resume/before)" ]; then /usr/bin/systemctl --no-block start weft-tablet-private-recovery.service; fi'
+ExecStop=/bin/sh -ec 'if [ -s /run/weft-tablet-private-resume/before ] && [ "$$(cat /sys/power/suspend_stats/success)" -gt "$$(cat /run/weft-tablet-private-resume/before)" ]; then /usr/bin/systemctl --no-block start weft-tablet-private-recovery.service; fi'
 UNIT
 mkdir -p "$sleep_wants"
 ln -sfn ../weft-tablet-private-resume.service "$sleep_wants/weft-tablet-private-resume.service"
