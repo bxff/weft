@@ -43,7 +43,7 @@ test('tablet-width guides show mid-drag', async ({ page }) => {
     await expect(page.getByTestId('tablet-width-guide')).toHaveCount(0)
 })
 
-test('native Paper Pro paper size centers a page with only right-side ink', async ({ page }) => {
+test('native Paper Pro paper size controls the border and template margin of a right-only page', async ({ page }) => {
     const { RmDocument, lww, crdtId } = await import('../packages/rm-format/src/index')
     const notebook = '11111111-1111-4111-a111-111111111111'
     const token = await deviceToken()
@@ -56,14 +56,47 @@ test('native Paper Pro paper size centers a page with only right-side ink', asyn
         backgroundVisible: lww(crdtId(0, 0), true), rootDocumentVisible: lww(crdtId(0, 0), true),
         paperSize: [1620, 2160],
     })
-    for (const [doc, width, left] of [[existing, 1404, 0], [scene, 2160, -1080]] as const) {
-        const id = crypto.randomUUID()
+    const cases = [
+        { doc: existing, width: 1404, left: 0, margin: 263, template: 'P Lines small' },
+        { doc: scene, width: 2160, left: -1080, margin: 497, template: 'P Lines small' },
+        { doc: scene, width: 2160, left: -1080, margin: 312, template: 'LS Lines small' },
+    ].map(item => ({ ...item, id: crypto.randomUUID() }))
+    const listing = await (await page.request.get('/api/documents')).json() as {
+        documents: { id: string; pages: { id: string; template?: string }[] }[]
+    }
+    const entry = listing.documents.find(item => item.id === notebook)!
+    entry.pages.push(...cases.map(({ id, template }) => ({ id, template })))
+    await page.route(url => url.pathname === '/api/documents', route => route.fulfill({ json: listing }))
+    await page.route(url => decodeURIComponent(url.pathname) === '/api/templates/P Lines small', route => route.fulfill({
+        json: { items: [{ type: 'path', data: [
+            'M', 'templateWidth / 2 - templateHeight / 2 + 497', 100,
+            'L', 'templateWidth', 100,
+        ] }] },
+    }))
+    await page.route(url => decodeURIComponent(url.pathname) === '/api/templates/LS Lines small', route => route.fulfill({
+        json: {
+            orientation: 'landscape',
+            items: [{ type: 'path', data: ['M', 312, 100, 'L', 'templateWidth', 100] }],
+        },
+    }))
+    for (const { id, doc, width, left, margin } of cases) {
         await devicePut(token, notebook, id, doc.serialize())
         await page.goto(`/app/${notebook}/${id}`)
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
         const border = page.getByTestId('editor-page-border')
         await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(width * RM_SCALE)
         expect(await border.evaluate(el => parseFloat(el.style.left))).toBeCloseTo(left * RM_SCALE)
+        const underlay = page.getByTestId('template-underlay')
+        await expect.poll(() => underlay.evaluate(async (node: HTMLImageElement) => {
+            await node.decode()
+            const canvas = document.createElement('canvas')
+            canvas.width = node.naturalWidth
+            canvas.height = 101
+            const context = canvas.getContext('2d')!
+            context.drawImage(node, 0, 0)
+            const row = context.getImageData(0, 100, canvas.width, 1).data
+            return Math.floor(row.findIndex((value, i) => i % 4 === 3 && value > 0) / 4)
+        })).toBe(margin)
     }
 })
 

@@ -177,6 +177,8 @@ export const PAPER_PRO_SCREEN_WIDTH = 1620
 const PAPER_PRO_SCREEN_HEIGHT = 2160
 const LEGACY_NOTEBOOK_WIDTH = 1404
 const LEGACY_NOTEBOOK_HEIGHT = 1872
+const PAPER_PRO_TEMPLATE_SIZE = [PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT] as const
+const LEGACY_TEMPLATE_SIZE = [LEGACY_NOTEBOOK_WIDTH, LEGACY_NOTEBOOK_HEIGHT] as const
 
 export interface PageGeometry {
     /** Writable page rect in tldraw page-space px. */
@@ -184,9 +186,8 @@ export interface PageGeometry {
     y: number
     w: number
     h: number
-    /** Template rect: classic 1404 ink units centered, identity scale (E14). */
-    tplX: number
-    tplW: number
+    /** Portrait dimensions exposed to native template expressions, in ink units. */
+    templateSize: readonly [width: number, height: number]
     /** Paper Pro centered-x convention. */
     centered: boolean
 }
@@ -1142,7 +1143,7 @@ export class StudioController {
             const hRm = Math.max(hPage, Number.isFinite(maxY) ? maxY + 60 : 0)
             const w = wInk * s
             const x = (-wInk / 2) * s
-            return { x, y: 0, w, h: hRm * s, tplX: x, tplW: w, centered: true }
+            return { x, y: 0, w, h: hRm * s, templateSize: LEGACY_TEMPLATE_SIZE, centered: true }
         }
         // Stock Xochitl shows the long side of the stored portrait paper as
         // the writable width on centered notebooks. The 1620-wide viewport
@@ -1183,8 +1184,7 @@ export class StudioController {
             y: 0,
             w: wRm * s,
             h: hRm * s,
-            tplX: x,
-            tplW: wRm * s,
+            templateSize: isPaperProScene ? PAPER_PRO_TEMPLATE_SIZE : LEGACY_TEMPLATE_SIZE,
             centered,
         }
     }
@@ -4273,9 +4273,11 @@ export class StudioController {
                     // flashed the entire canvas on every device echo (device-text
                     // pages snapshot on each tablet save). Un-flushed local edits
                     // are preserved (pendingShapeIds is honored in the reconcile
-                    // and in renderSceneShapes); the PDF/template underlay is a
-                    // separate React layer, untouched either way.
+                    // and in renderSceneShapes).
                     this.reconcileToSessionState()
+                    // On a cold open the base can supply the native paper size
+                    // after the editor has painted the provisional page.
+                    this.onMetaChanged?.()
                     void this.settleDeviceFonts()
                     for (const [id, file] of this.nativeImageFiles) this.loadNativeImage(id, file, true)
                     break
