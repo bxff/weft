@@ -379,8 +379,8 @@
                 {/if}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
                     Open a notebook online and let it finish syncing to keep it here for another 50 days.
-                    Older notebooks can appear as <strong>On tablet</strong>. Open one with your tablet
-                    connected to bring it back. Keep a backup in case you lose or reset your tablet.
+                    <strong>On tablet</strong> means the notebook has no active copy in Weft.
+                    Open it with your tablet connected to bring it back. Keep a backup in case you lose or reset your tablet.
                 </p>
             {/if}
             <!-- Only the sources (PDFs & books) meter: notes & ink have no

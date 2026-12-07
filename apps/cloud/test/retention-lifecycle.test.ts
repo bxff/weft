@@ -1,5 +1,6 @@
+import { copyBackup } from "./copy-backup";
 import { expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Pen, PenColor, RmDocument, crdtId } from "@weft/rm-format";
@@ -37,16 +38,14 @@ test("verified expiry reclaims hosted bytes and restores the exact causal checkp
     expect(live.recordRetentionSync(USER, doc, proof, START)).toBe(true);
     expect(live.recordRetentionSync(USER, doc, proof, START + 120_000)).toBe(true);
     const due = START + RETENTION_WINDOW_MS;
-    expect(live.retentionDue(USER, due - 1)).toEqual([]);
-    expect(live.retentionDue(USER, due)).toEqual([]);
+    expect(live.retentionCanExpire(USER, doc, due)).toBe(false);
     expect(live.retentionNeedsProof(USER, due)).toEqual([doc]);
-    expect(live.recordRetentionSync(USER, doc, { ...proof, openedAt: null }, due)).toBe(true);
-    expect(live.retentionDue(USER, due)).toEqual([doc]);
+    expect(live.recordRetentionSync(USER, doc, { ...proof, openedAt: null }, due - 1)).toBe(true);
+    expect(live.retentionCanExpire(USER, doc, due - 1)).toBe(false);
+    expect(live.retentionCanExpire(USER, doc, due)).toBe(true);
     expect(live.expireRetentionDocument(USER, doc, due, live)).toBeNull();
 
-    const backup = live.backup(join(dir, "backups"));
-    cpSync(join(backup, "weft.db"), restorePath);
-    cpSync(join(backup, "files"), restorePath + "-files", { recursive: true });
+    copyBackup(live.backup(join(dir, "backups")), restorePath);
     restored = new CloudStore(restorePath, { readOnly: true });
     // A relocated row can use a different stored path for the same local blob.
     const peerSeq = live.putSnapshot("peer", doc, page, checkpoint);
@@ -58,6 +57,19 @@ test("verified expiry reclaims hosted bytes and restores the exact causal checkp
     expect(live.getPage(USER, doc, page)).toBeNull();
     expect(live.getSnapshotBytes(USER, doc, page, seq)).toBeNull();
     expect(live.getSnapshotBytes("peer", doc, page, peerSeq)).toEqual(checkpoint);
+
+    // A corrupt capsule reference must never become an empty tablet-only fetch.
+    const capsule = live["db"].query<{ id: string; key: string; size: number; digest: string }, [string, string]>(
+      `SELECT capsule_id AS id, capsule_key AS key, capsule_size AS size, capsule_digest AS digest
+       FROM document_retention WHERE user_id=? AND doc=?`,
+    ).get(USER, doc)!;
+    live["db"].run("UPDATE document_retention SET capsule_key=NULL WHERE user_id=? AND doc=?", [USER, doc]);
+    expect(live.startRetentionFetch(USER, doc)).toBe("on-tablet");
+    live["db"].run(`UPDATE document_retention SET capsule_id=NULL, capsule_size=NULL, capsule_digest=NULL
+      WHERE user_id=? AND doc=?`, [USER, doc]);
+    expect(live.startRetentionFetch(USER, doc)).toBe("on-tablet");
+    live["db"].run(`UPDATE document_retention SET capsule_id=?, capsule_key=?, capsule_size=?, capsule_digest=?
+      WHERE user_id=? AND doc=?`, [capsule.id, capsule.key, capsule.size, capsule.digest, USER, doc]);
 
     restored.close();
     restored = undefined;
@@ -78,30 +90,11 @@ test("verified expiry reclaims hosted bytes and restores the exact causal checkp
       ...proof, openedAt: null, pages: [...proof.pages, { id: "new-page", sha256, assets: [] }],
     }, due + 1)).toBe(true);
     expect(live.retentionState(USER, doc)).toBe("ready");
-    expect(live.retentionDue(USER, due + 1)).toEqual([]);
+    expect(live.retentionCanExpire(USER, doc, due + 1)).toBe(false);
   } finally {
     restored?.close();
     live.close();
     rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("cold inventory starts tablet-only and requires explicit activation", () => {
-  const live = new CloudStore();
-  try {
-    const doc = { id: "old", type: "notebook", lastOpened: START, pages: [{ id: "blank" }] };
-    const now = START + RETENTION_WINDOW_MS;
-    live.putDocuments(USER, JSON.stringify({ documents: [doc] }));
-    live.seedRetentionDocuments(USER, [doc], now);
-    const proof: RetentionSyncProof = { pages: [{ id: "blank", sha256: null, assets: [] }],
-      sourceSha256: null, openedAt: null, pendingEdits: false };
-    expect(live.retentionState(USER, doc.id)).toBe("on-tablet");
-    expect(live.recordRetentionSync(USER, doc.id, proof, now)).toBe(false);
-    expect(live.startRetentionFetch(USER, doc.id)).toBe("fetching");
-    expect(live.recordRetentionSync(USER, doc.id, proof, now)).toBe(true);
-    expect(live.retentionStates(USER)).toEqual({});
-  } finally {
-    live.close();
   }
 });
 
@@ -163,10 +156,8 @@ test("same-ID fetch only charges for the pages that will be restored", () => {
       pages: doc.pages.map(({ id }) => ({ id, sha256, assets: [] })) };
     expect(live.recordRetentionSync(USER, doc.id, proof, START)).toBe(true);
     expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null }, due)).toBe(true);
-    const backup = live.backup(join(dir, "backups"));
     const restorePath = join(dir, "restored.db");
-    cpSync(join(backup, "weft.db"), restorePath);
-    cpSync(join(backup, "files"), restorePath + "-files", { recursive: true });
+    copyBackup(live.backup(join(dir, "backups")), restorePath);
     restored = new CloudStore(restorePath, { readOnly: true });
     expect(live.expireRetentionDocument(USER, doc.id, due, restored)).toEqual({ created: charge * 2, sources: 0 });
     live.mergeDocuments(USER, JSON.stringify({ documents: [{ ...doc, pages: [{ id: "keep" }] }],
@@ -203,9 +194,7 @@ test("cohort sources rotate only with current tablet and independent archive pro
     live.putDocuments(USER, JSON.stringify({ documents: [old, hot] }));
     expect(live.putFile(USER, old.id, source)).toBe(true);
     expect(live.recordRetentionSync(USER, old.id, { ...proof, openedAt: now - 600_000 }, now - 600_000)).toBe(true);
-    const backup = live.backup(join(dir, "backups"));
-    cpSync(join(backup, "weft.db"), restorePath);
-    cpSync(join(backup, "files"), restorePath + "-files", { recursive: true });
+    copyBackup(live.backup(join(dir, "backups")), restorePath);
     restored = new CloudStore(restorePath, { readOnly: true });
     live.setRetentionCaps([USER], source.length);
     expect(() => live.putFile(USER, hot.id, source, "application/pdf", 0, [live, restored])).toThrow("weft-retention-quota");
@@ -226,16 +215,80 @@ test("cohort sources rotate only with current tablet and independent archive pro
   }
 });
 
-test("a recent inventory keeps its original open until an actual newer open", () => {
+for (const allVictims of [false, true]) {
+  test(allVictims ? "pressure retries can attest and rotate thirteen sources atomically" :
+    "rotation reaches the thirteenth candidate when colder copies do not match their restore", () => {
+    const dir = mkdtempSync(join(tmpdir(), "weft-retention-pressure-"));
+    const live = new CloudStore(join(dir, "relay.db"));
+    const restorePath = join(dir, "restored.db");
+    let restored: CloudStore | undefined;
+    try {
+      const cold = Array.from({ length: 13 }, (_, index) => `cold-${index + 1}`);
+      const last = cold[12]!;
+      const hot = "hot";
+      const source = Buffer.from("%PDF archived");
+      const changed = Buffer.from("%PDF modified");
+      const incoming = allVictims ? Buffer.concat(cold.map(() => source)) : source;
+      live.putDocuments(USER, JSON.stringify({ documents: [...cold, hot].map((id, index) => ({
+        id, type: "pdf", lastOpened: String(START + index), pages: [{ id: "page" }],
+      })) }));
+      for (const doc of cold) expect(live.putFile(USER, doc, source)).toBe(true);
+      copyBackup(live.backup(join(dir, "backups")), restorePath);
+      restored = new CloudStore(restorePath, { readOnly: true });
+      const archives = [restored];
+      const now = Date.now();
+      const attest = (doc: string, bytes: Uint8Array) => expect(live.recordRetentionSync(USER, doc, {
+        pages: [{ id: "page", sha256: null, assets: [] }], pendingEdits: false, openedAt: null,
+        sourceSha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+      }, now)).toBe(true);
+      const cap = source.length * cold.length;
+      if (allVictims) {
+        live.setRetentionCaps([USER], cap);
+        const submit = () => live.putFile(USER, hot, incoming, "application/pdf", 0, archives);
+        expect(submit).toThrow("weft-retention-quota");
+        expect(new Set(live.retentionNeedsProof(USER, Date.now(), 100))).toEqual(new Set(cold.slice(0, 12)));
+        expect(submit).toThrow("weft-retention-quota");
+        expect(live.retentionNeedsProof(USER, Date.now(), 1, new Set([last]))).toEqual([last]);
+        for (const doc of cold.slice(0, 12)) attest(doc, source);
+        expect(submit).toThrow("weft-retention-quota");
+        expect(cold.every(doc => live.getFileRef(USER, doc))).toBe(true);
+        expect(live.getFileRef(USER, hot)).toBeNull();
+      } else {
+        for (const doc of cold.slice(0, 12)) {
+          expect(live.putFile(USER, doc, changed)).toBe(true);
+          attest(doc, changed);
+        }
+        live.setRetentionCaps([USER], cap);
+      }
+      attest(last, source);
+      expect(live.putFile(USER, hot, incoming, "application/pdf", 0, archives)).toBe(true);
+      expect(live.getFile(USER, hot)).toEqual(Uint8Array.from(incoming));
+      expect(live.getFileRef(USER, last)).toBeNull();
+      for (const doc of cold.slice(0, 12)) {
+        expect(live.getFile(USER, doc)).toEqual(allVictims ? null : Uint8Array.from(changed));
+      }
+      expect(live.usageBytes(USER, "sources")).toBe(cap);
+    } finally {
+      restored?.close();
+      live.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("first sync uses the tablet open date and leaves older documents on the tablet", () => {
   const live = new CloudStore();
   try {
     const doc = { id: "recent", type: "notebook", lastOpened: START, pages: [{ id: "blank" }] };
-    live.putDocuments(USER, JSON.stringify({ documents: [doc] }));
+    const cold = { ...doc, id: "old", lastOpened: START - 10 };
+    live.putDocuments(USER, JSON.stringify({ documents: [doc, cold] }));
     const seededAt = START + RETENTION_WINDOW_MS - 10;
-    live.seedRetentionDocuments(USER, [doc], seededAt);
+    live.seedRetentionDocuments(USER, [doc, cold], seededAt);
     expect(live.retentionState(USER, doc.id)).toBe("fetching");
     const receipt: RetentionSyncProof = { pages: [{ id: "blank", sha256: null, assets: [] }],
       sourceSha256: null, openedAt: null, pendingEdits: false };
+    expect(live.retentionState(USER, cold.id)).toBe("on-tablet");
+    expect(live.recordRetentionSync(USER, cold.id, receipt, seededAt)).toBe(false);
     expect(live.recordRetentionSync(USER, doc.id, receipt, seededAt)).toBe(true);
     expect(live.retentionCanExpire(USER, doc.id, seededAt)).toBe(false);
     expect(live.retentionCanExpire(USER, doc.id, seededAt + 10)).toBe(true);
@@ -336,17 +389,14 @@ test("an archived PDF rehydrates after a relay restart and waits for the changed
     expect(live.recordRetentionSync(USER, doc.id, proof, START)).toBe(true);
     const due = START + RETENTION_WINDOW_MS;
     expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null }, due)).toBe(true);
-    const backup = live.backup(join(dir, "backups"));
-    cpSync(join(backup, "weft.db"), restorePath);
-    cpSync(join(backup, "files"), restorePath + "-files", { recursive: true });
+    copyBackup(live.backup(join(dir, "backups")), restorePath);
     restored = new CloudStore(restorePath, { readOnly: true });
     expect(live.expireRetentionDocument(USER, doc.id, due, restored)).toEqual({ created: 0, sources: original.length });
     const coldBackup = live.backup(join(dir, "backups"));
     expect(readdirSync(join(coldBackup, "files", "capsules"))).toHaveLength(1);
     live.close();
     const newPath = join(dir, "primary", "replacement.db");
-    cpSync(join(coldBackup, "weft.db"), newPath);
-    cpSync(join(coldBackup, "files"), newPath + "-files", { recursive: true });
+    copyBackup(coldBackup, newPath);
     rmSync(join(dir, "cold"), { recursive: true });
     live = new CloudStore(newPath);
     expect(live.retentionState(USER, doc.id)).toBe("on-tablet");
@@ -396,10 +446,8 @@ test("account closure clears the cold recovery key and physically removes its ca
     expect(live.recordRetentionSync(USER, doc.id, proof, START)).toBe(true);
     const due = START + RETENTION_WINDOW_MS;
     expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null }, due)).toBe(true);
-    const copied = live.backup(join(dir, "backups"));
     const db = join(dir, "verifier.db");
-    cpSync(join(copied, "weft.db"), db);
-    cpSync(join(copied, "files"), db + "-files", { recursive: true });
+    copyBackup(live.backup(join(dir, "backups")), db);
     verifier = new CloudStore(db, { readOnly: true });
     expect(live.expireRetentionDocument(USER, doc.id, due, verifier)?.sources).toBe(bytes.length);
     const capsule = join(external, readdirSync(external).find(name => /^[0-9a-f]{64}$/.test(name))!);
@@ -448,9 +496,7 @@ test("capsules preserve exact replay across stopped operation storage rewrites",
     const sha256 = live.readRecoveryPage(USER, doc, page, null, null)!.body!.nativeSha256;
     const receipt: RetentionSyncProof = { pages: [{ id: page, sha256, assets: [] }],
       sourceSha256: null, openedAt: START, pendingEdits: false };
-    const verify = live.backup(join(root, "verify"));
-    cpSync(join(verify, "weft.db"), verifierPath);
-    cpSync(join(verify, "files"), verifierPath + "-files", { recursive: true });
+    copyBackup(live.backup(join(root, "verify")), verifierPath);
     expect(rewriteOpStorage(verifierPath, "pack").rows).toBeGreaterThan(0);
     verifier = new CloudStore(verifierPath, { readOnly: true });
     expect(live.recordRetentionSync(USER, doc, receipt, START)).toBe(true);

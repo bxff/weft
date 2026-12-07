@@ -232,158 +232,164 @@ impl Store {
 
     /// Enumerate all documents and folders from .metadata/.content files.
     pub fn list_documents(&self) -> Vec<DocEntry> {
-        let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.xochitl_dir) else {
-            return out;
+            return Vec::new();
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("metadata") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
-                continue;
-            };
-            let Ok(meta_raw) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw) else {
-                continue;
-            };
-            if meta.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
-                continue;
-            }
-            let name = meta
-                .get("visibleName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("(unnamed)")
-                .to_string();
-            let parent = meta
-                .get("parent")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if parent == "trash" {
-                continue;
-            }
-            let last_modified = meta
-                .get("lastModified")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<u64>().ok());
-            let last_opened = meta
-                .get("lastOpened")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<u64>().ok());
-            let created_time = meta
-                .get("createdTime")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<u64>().ok());
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension()?.to_str()? != "metadata" {
+                    return None;
+                }
+                self.load_document(path.file_stem()?.to_str()?.to_owned(), &path)
+            })
+            .collect()
+    }
 
-            let is_collection = meta.get("type").and_then(|v| v.as_str()) == Some("CollectionType");
-            if is_collection {
-                out.push(DocEntry {
-                    id,
-                    name,
-                    parent,
-                    kind: "folder".into(),
-                    pages: vec![],
-                    pdf_page_map_verified: None,
-                    orientation: None,
-                    native_deleted_pages: vec![],
-                    last_modified,
-                    created_time,
-                    last_opened: None,
-                    last_opened_page: None,
-                    cover_page: None,
-                    zoom: None,
-                });
-                continue;
-            }
+    /// Re-read just one document after an upload; use the inventory's parser.
+    pub(crate) fn read_document(&self, id: &str) -> Option<DocEntry> {
+        if !safe_id(id) {
+            return None;
+        }
+        let path = self.xochitl_dir.join(format!("{id}.metadata"));
+        self.load_document(id.to_owned(), &path)
+    }
 
-            let content_path = self.xochitl_dir.join(format!("{id}.content"));
-            let content: serde_json::Value = std::fs::read_to_string(&content_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(serde_json::Value::Null);
-
-            let kind = match content.get("fileType").and_then(|v| v.as_str()) {
-                Some("pdf") => "pdf",
-                Some("epub") => "epub",
-                _ => "notebook",
-            }
+    fn load_document(&self, id: String, path: &Path) -> Option<DocEntry> {
+        let meta_raw = std::fs::read_to_string(path).ok()?;
+        let meta = serde_json::from_str::<serde_json::Value>(&meta_raw).ok()?;
+        if meta.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        let name = meta
+            .get("visibleName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(unnamed)")
             .to_string();
+        let parent = meta
+            .get("parent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if parent == "trash" {
+            return None;
+        }
+        let last_modified = meta
+            .get("lastModified")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok());
+        let last_opened = meta
+            .get("lastOpened")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok());
+        let created_time = meta
+            .get("createdTime")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok());
 
-            let (pages, mut pdf_page_map_verified) = list_pages(&content, &self.xochitl_dir, &id);
-            let last_opened_page = content
-                .pointer("/cPages/lastOpened/value")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            // coverPageNumber -1/absent = last-visited page, N>=0 = fixed index
-            // into visible pages.
-            let cover_page = match content.get("coverPageNumber").and_then(|v| v.as_i64()) {
-                Some(n) if n >= 0 => pages.get(n as usize).map(|p| p.id.clone()),
-                _ => last_opened_page.clone(),
-            };
-            let read_orientation = |key: &str| -> Result<Option<Orientation>, serde_json::Error> {
-                content.get(key).map(|value| Orientation::deserialize(value)).transpose()
-            };
-            let orientation = read_orientation("orientation");
-            let zoom_orientation = read_orientation("customZoomOrientation");
-            if orientation.is_err() || zoom_orientation.is_err() {
-                pdf_page_map_verified = None;
-            }
-            let orientation = (kind == "pdf").then(|| orientation.ok().flatten().unwrap_or_default());
-            let zoom = content.get("customZoomPageWidth").map(|_| ZoomInfo {
-                orientation: zoom_orientation.ok().flatten(),
-                mode: content
-                    .get("zoomMode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("bestFit")
-                    .to_string(),
-                scale: content
-                    .get("customZoomScale")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0),
-                center_x: content
-                    .get("customZoomCenterX")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-                center_y: content
-                    .get("customZoomCenterY")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(936.0),
-                page_width: content
-                    .get("customZoomPageWidth")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1404.0),
-                page_height: content
-                    .get("customZoomPageHeight")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1872.0),
-            });
-            let native_deleted_pages = if kind == "notebook" {
-                deleted_notebook_pages(&content)
-            } else {
-                Vec::new()
-            };
-            out.push(DocEntry {
+        let is_collection = meta.get("type").and_then(|v| v.as_str()) == Some("CollectionType");
+        if is_collection {
+            return Some(DocEntry {
                 id,
                 name,
                 parent,
-                kind,
-                pages,
-                pdf_page_map_verified,
-                orientation,
-                native_deleted_pages,
+                kind: "folder".into(),
+                pages: vec![],
+                pdf_page_map_verified: None,
+                orientation: None,
+                native_deleted_pages: vec![],
                 last_modified,
                 created_time,
-                last_opened,
-                last_opened_page,
-                cover_page,
-                zoom,
+                last_opened: None,
+                last_opened_page: None,
+                cover_page: None,
+                zoom: None,
             });
         }
-        out
+
+        let content_path = self.xochitl_dir.join(format!("{id}.content"));
+        let content: serde_json::Value = std::fs::read_to_string(&content_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(serde_json::Value::Null);
+
+        let kind = match content.get("fileType").and_then(|v| v.as_str()) {
+            Some("pdf") => "pdf",
+            Some("epub") => "epub",
+            _ => "notebook",
+        }
+        .to_string();
+
+        let (pages, mut pdf_page_map_verified) = list_pages(&content, &self.xochitl_dir, &id);
+        let last_opened_page = content
+            .pointer("/cPages/lastOpened/value")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        // coverPageNumber -1/absent = last-visited page, N>=0 = fixed index
+        // into visible pages.
+        let cover_page = match content.get("coverPageNumber").and_then(|v| v.as_i64()) {
+            Some(n) if n >= 0 => pages.get(n as usize).map(|p| p.id.clone()),
+            _ => last_opened_page.clone(),
+        };
+        let read_orientation = |key: &str| -> Result<Option<Orientation>, serde_json::Error> {
+            content.get(key).map(|value| Orientation::deserialize(value)).transpose()
+        };
+        let orientation = read_orientation("orientation");
+        let zoom_orientation = read_orientation("customZoomOrientation");
+        if orientation.is_err() || zoom_orientation.is_err() {
+            pdf_page_map_verified = None;
+        }
+        let orientation = (kind == "pdf").then(|| orientation.ok().flatten().unwrap_or_default());
+        let zoom = content.get("customZoomPageWidth").map(|_| ZoomInfo {
+            orientation: zoom_orientation.ok().flatten(),
+            mode: content
+                .get("zoomMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bestFit")
+                .to_string(),
+            scale: content
+                .get("customZoomScale")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0),
+            center_x: content
+                .get("customZoomCenterX")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            center_y: content
+                .get("customZoomCenterY")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(936.0),
+            page_width: content
+                .get("customZoomPageWidth")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1404.0),
+            page_height: content
+                .get("customZoomPageHeight")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1872.0),
+        });
+        let native_deleted_pages = if kind == "notebook" {
+            deleted_notebook_pages(&content)
+        } else {
+            Vec::new()
+        };
+        Some(DocEntry {
+            id,
+            name,
+            parent,
+            kind,
+            pages,
+            pdf_page_map_verified,
+            orientation,
+            native_deleted_pages,
+            last_modified,
+            created_time,
+            last_opened,
+            last_opened_page,
+            cover_page,
+            zoom,
+        })
     }
 
     /// Read a page's bytes + revision. Returns None if the page file is absent.

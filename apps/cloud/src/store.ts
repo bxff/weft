@@ -450,7 +450,6 @@ type RetentionRow = {
   last_opened: number | null;
   observed_open: number | null;
   native: string | null;
-  archive_digest: string | null;
   verified_at: number | null;
   pending_open_at: number | null;
   pending_open_digest: string | null;
@@ -461,7 +460,12 @@ type RetentionRow = {
 };
 
 const RETENTION_PROOF_FRESH_MS = 5 * 60 * 1000;
+const RETENTION_PRESSURE_BATCH = 12;
 const RETENTION_QUOTA_ERROR = "weft-retention-quota";
+
+function hasCapsuleMetadata(row: RetentionRow): boolean {
+  return row.capsule_id !== null || row.capsule_key !== null || row.capsule_size !== null || row.capsule_digest !== null;
+}
 
 export function isRetentionQuotaError(error: unknown): boolean {
   return error instanceof Error && error.message === RETENTION_QUOTA_ERROR;
@@ -809,8 +813,8 @@ export class CloudStore {
             CREATE TABLE IF NOT EXISTS document_retention (
                 user_id TEXT NOT NULL, doc TEXT NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('on-tablet', 'fetching', 'ready')),
-                last_opened INTEGER, observed_open INTEGER, native TEXT, archive_digest TEXT,
-                verified_at INTEGER, last_checked INTEGER, last_proof_requested INTEGER,
+                last_opened INTEGER, observed_open INTEGER, native TEXT,
+                verified_at INTEGER, last_proof_requested INTEGER,
                 pending_open_at INTEGER, pending_open_digest TEXT, pressure_requested_at INTEGER,
                 capsule_id TEXT, capsule_key TEXT, capsule_size INTEGER, capsule_digest TEXT,
                 source_missing INTEGER NOT NULL DEFAULT 0, source_requested INTEGER NOT NULL DEFAULT 0,
@@ -1302,7 +1306,7 @@ export class CloudStore {
   private retentionRow(user: string, doc: string): RetentionRow | null {
     if (!this.hasRetention) return null;
     return this.db.query<RetentionRow, [string, string]>(
-      "SELECT status, last_opened, observed_open, native, archive_digest, verified_at, pending_open_at, pending_open_digest, capsule_id, capsule_key, capsule_size, capsule_digest FROM document_retention WHERE user_id=? AND doc=?",
+      "SELECT status, last_opened, observed_open, native, verified_at, pending_open_at, pending_open_digest, capsule_id, capsule_key, capsule_size, capsule_digest FROM document_retention WHERE user_id=? AND doc=?",
     ).get(user, doc);
   }
 
@@ -1354,7 +1358,7 @@ export class CloudStore {
     if (proof?.pendingEdits !== false || !Array.isArray(proof.pages)) return false;
     return this.db.transaction(() => {
       const row = this.retentionRow(user, doc);
-      if (this.isAccountFenced(user) || row?.status === "on-tablet" || row?.archive_digest) return false;
+      if (this.isAccountFenced(user) || row && (row.status === "on-tablet" || hasCapsuleMetadata(row))) return false;
       const entry = retentionCatalogue(this, user).find(item => item.id === doc);
       if (!entry) return false;
       const sources = this.sourceRow(user, doc)?.size ?? 0;
@@ -1389,15 +1393,6 @@ export class CloudStore {
       [user, doc, completedAt, freshOpen ? openedAt : row?.observed_open ?? null, expected.native, now]);
       return true;
     }).immediate();
-  }
-
-  retentionDue(user: string, now: number, limit = 10): string[] {
-    return this.db.query<{ doc: string }, [string, number, number, number, number]>(
-      `SELECT doc FROM document_retention WHERE user_id=? AND status='ready' AND last_opened<=?
-       AND verified_at BETWEEN ? AND ? AND native IS NOT NULL
-       ORDER BY last_checked NULLS FIRST, last_opened, doc LIMIT ?`,
-    ).all(user, now - RETENTION_WINDOW_MS, now - RETENTION_PROOF_FRESH_MS, now,
-      Math.min(Math.max(0, Math.trunc(limit) || 0), 100)).map(row => row.doc);
   }
 
   retentionNeedsProof(user: string, now: number, limit = 10, eligible?: ReadonlySet<string>): string[] {
@@ -1491,10 +1486,10 @@ export class CloudStore {
   private compareRetentionArchive(user: string, doc: string, archive: CloudStore, native: string) {
     const current = retentionCatalogue(this, user).find(entry => entry.id === doc);
     const captured = retentionCatalogue(archive, user).find(entry => entry.id === doc);
-    if (!current || !captured || !isDeepStrictEqual(current, captured)) return null;
+    if (!current || !captured || !isDeepStrictEqual(current, captured)) return false;
     const live = this.retentionPayloadDigest(user, current);
     const copy = archive.retentionPayloadDigest(user, captured);
-    if (!live || live.native !== native || copy?.digest !== live.digest) return null;
+    if (!live || live.native !== native || copy?.digest !== live.digest) return false;
     for (const table of ["files", "page_snapshots"] as const) {
       const archived = [...archive.retentionPayloadRows(table, user, doc)];
       const liveRows = [...this.retentionPayloadRows(table, user, doc)];
@@ -1502,13 +1497,13 @@ export class CloudStore {
         const folder = table === "page_snapshots" ? "snapshots" : "";
         const thisPath = this.storedBlobPath(String(row.path), folder);
         const copyPath = archive.storedBlobPath(String(archived[index]?.path), folder);
-        if (!thisPath || !copyPath) return null;
+        if (!thisPath || !copyPath) return false;
         const a = statSync(thisPath);
         const b = statSync(copyPath);
-        if (a.dev === b.dev && a.ino === b.ino) return null;
+        if (a.dev === b.dev && a.ino === b.ino) return false;
       }
     }
-    return live.digest;
+    return true;
   }
 
   private *retentionCapsuleFrames(user: string, entry: RetentionDocument): Generator<CapsuleFrame> {
@@ -1604,7 +1599,7 @@ export class CloudStore {
 
   private expiryEvidence(user: string, doc: string, now: number): string | null {
     const row = this.retentionRow(user, doc);
-    return row?.native && row.status === "ready" && row.last_opened !== null &&
+    return row?.native && row.status === "ready" && !hasCapsuleMetadata(row) && row.last_opened !== null &&
       now - row.last_opened >= RETENTION_WINDOW_MS && row.verified_at !== null && row.verified_at <= now &&
       now - row.verified_at <= RETENTION_PROOF_FRESH_MS ? row.native : null;
   }
@@ -1623,15 +1618,12 @@ export class CloudStore {
       result = withFullDurability(this.db, () => this.db.transaction(() => {
         const native = this.expiryEvidence(user, doc, now);
         if (!native || this.isAccountFenced(user)) return null;
-        this.db.run("UPDATE document_retention SET last_checked=? WHERE user_id=? AND doc=?", [now, user, doc]);
-        let digest: string | null;
         try {
-          if (!this.independentRetentionStore(archive)) return null;
-          digest = archive.db.transaction(() => this.compareRetentionArchive(user, doc, archive, native))();
+          if (!this.independentRetentionStore(archive) ||
+            !archive.db.transaction(() => this.compareRetentionArchive(user, doc, archive, native))()) return null;
         } catch {
           return null;
         }
-        if (!digest) return null;
         const usage = this.documentUsage(user).get(doc);
         if (!usage || usage.created + usage.sources <= 0) return null;
         const entry = retentionCatalogue(this, user).find(item => item.id === doc);
@@ -1651,9 +1643,9 @@ export class CloudStore {
           created: before.created - this.usageBytes(user, "created"),
           sources: before.sources - this.usageBytes(user, "sources"),
         };
-        this.db.run(`UPDATE document_retention SET status='on-tablet', archive_digest=?, capsule_id=?, capsule_key=?,
+        this.db.run(`UPDATE document_retention SET status='on-tablet', capsule_id=?, capsule_key=?,
           capsule_size=?, capsule_digest=?, source_requested=0 WHERE user_id=? AND doc=?`,
-          [digest, capsule.id, capsule.key, capsule.size, capsule.digest, user, doc]);
+          [capsule.id, capsule.key, capsule.size, capsule.digest, user, doc]);
         return reclaimed;
       }).immediate());
     } catch {
@@ -1679,7 +1671,9 @@ export class CloudStore {
         if (row.status !== "on-tablet") return row.status;
         const current = retentionCatalogue(this, user).find(entry => entry.id === doc);
         if (!current) return null;
-        if (row.archive_digest) {
+        // An expired document keeps its last successful open. Any capsule
+        // fields, even a partial record, must also take the recovery path.
+        if (row.last_opened !== null || hasCapsuleMetadata(row)) {
           if (!directory || !row.capsule_id || !row.capsule_key || row.capsule_size === null || !row.capsule_digest) {
             return row.status;
           }
@@ -1710,7 +1704,7 @@ export class CloudStore {
             frames.return(undefined);
           }
         }
-        this.db.run(`UPDATE document_retention SET status='fetching', archive_digest=NULL, last_opened=NULL,
+        this.db.run(`UPDATE document_retention SET status='fetching', last_opened=NULL,
           capsule_id=NULL, capsule_key=NULL, capsule_size=NULL, capsule_digest=NULL WHERE user_id=? AND doc=?`, [user, doc]);
         return "fetching";
       }).immediate());
@@ -4498,11 +4492,14 @@ export class CloudStore {
         const verifiedOnly = archive !== undefined || cap !== null;
         const archives = archive instanceof CloudStore ? [archive] : archive ?? [];
         const now = Date.now();
-        const eligible = verifiedOnly && needed > 0 ? this.verifiedRetentionSources(user, candidates, archives, now) : undefined;
-        const victims = needed > 0 ? this.sourceVictims(candidates, needed, eligible) : [];
+        const canFit = candidates.reduce((total, candidate) => total + candidate.size, 0) >= needed;
+        let victims: typeof candidates | null = [];
+        if (!canFit) victims = null;
+        else if (needed > 0) victims = verifiedOnly
+          ? this.verifiedSourceVictims(user, candidates, needed, archives, now) : this.sourceVictims(candidates, needed);
         if (!victims) {
           aggregateRefused = aggregateNeeded > 0;
-          if (verifiedOnly && archives.length) this.requestRetentionSources(user, candidates, now);
+          if (canFit && verifiedOnly && archives.length) this.requestRetentionSources(user, candidates, now);
           return false;
         }
 
@@ -4674,70 +4671,85 @@ export class CloudStore {
     return size;
   }
 
-  /** A doc's lastOpened (epoch ms) from the stored doc list, or 0 (never opened
-   *  / unknown) — the recency key the source rotation ranks by. */
-  docLastOpened(user: string, doc: string): number {
+  /** Match the first catalogue entry for each document. Missing or invalid
+   * recency retains the legacy zero priority. */
+  private sourceRecency(user: string): Map<string, number> {
+    const lastOpened = new Map<string, number>();
     try {
       const list = JSON.parse(this.getDocuments(user)) as {
-        documents?: { id?: unknown; lastOpened?: unknown }[];
+        documents?: ({ id?: unknown; lastOpened?: unknown } | null)[];
       };
-      const d = (list.documents ?? []).find((x) => x.id === doc);
-      const v = d?.lastOpened;
-      const n = typeof v === "string" ? Number(v) : v;
-      return typeof n === "number" && Number.isFinite(n) ? n : 0;
-    } catch {
-      return 0;
-    }
+      for (const entry of list.documents ?? []) {
+        if (entry === null) break;
+        if (typeof entry.id !== "string" || lastOpened.has(entry.id)) continue;
+        const value = typeof entry.lastOpened === "string" ? Number(entry.lastOpened) : entry.lastOpened;
+        lastOpened.set(entry.id, typeof value === "number" && Number.isFinite(value) ? value : 0);
+      }
+    } catch {}
+    return lastOpened;
   }
 
-  private verifiedRetentionSources(user: string, candidates: readonly { doc: string }[],
-    archives: readonly CloudStore[], now: number): ReadonlySet<string> {
-    const eligible = new Set<string>();
-    if (!archives.length) return eligible;
-    const fresh = candidates.flatMap(({ doc }) => {
-      const row = this.retentionRow(user, doc);
-      return row?.status === "ready" && row.native && row.verified_at !== null &&
-        row.verified_at <= now && now - row.verified_at <= RETENTION_PROOF_FRESH_MS ? [{ doc, native: row.native }] : [];
-    }).slice(0, 12);
-    for (const archive of archives) {
-      try {
-        if (!this.independentRetentionStore(archive)) continue;
-        archive.db.transaction(() => {
-          for (const { doc, native } of fresh) {
-            if (eligible.has(doc)) continue;
-            try {
-              if (this.compareRetentionArchive(user, doc, archive, native)) eligible.add(doc);
-            } catch {}
-          }
-        })();
-      } catch {}
-      if (eligible.size === fresh.length) break;
+  private verifiedSourceVictims<T extends { doc: string; size: number }>(user: string, candidates: readonly T[],
+    needed: number, archives: readonly CloudStore[], now: number): T[] | null {
+    const independent = archives.filter(archive => {
+      try { return this.independentRetentionStore(archive); }
+      catch { return false; }
+    });
+    if (!independent.length) return null;
+    const victims: T[] = [];
+    // Verify one candidate at a time in recency order, with at most one
+    // document's proof in memory. Stop once the upload fits and keep the
+    // verified plan inside the source write transaction.
+    for (const candidate of candidates) {
+      const row = this.retentionRow(user, candidate.doc);
+      if (!row || row.status !== "ready" || !row.native || row.verified_at === null ||
+        row.verified_at > now || now - row.verified_at > RETENTION_PROOF_FRESH_MS) continue;
+      const native = row.native;
+      const source = this.sourceRow(user, candidate.doc);
+      if (!source) continue;
+      const matched = independent.some(archive => {
+        try {
+          return archive.db.transaction(() => {
+            const copy = archive.sourceRow(user, candidate.doc);
+            // Check source metadata before hashing a potentially large mismatched archive.
+            return copy?.size === source.size && copy.etag === source.etag && copy.mime === source.mime &&
+              this.compareRetentionArchive(user, candidate.doc, archive, native);
+          })();
+        } catch { return false; }
+      });
+      if (!matched) continue;
+      victims.push(candidate);
+      needed -= candidate.size;
+      if (needed <= 0) return victims;
     }
-    return eligible;
+    return null;
   }
 
   private requestRetentionSources(user: string, candidates: readonly { doc: string }[], now: number): void {
     const catalogue = new Set(retentionCatalogue(this, user).map(doc => doc.id));
     const queue = this.db.query(`INSERT INTO document_retention(user_id,doc,status,pressure_requested_at)
-      VALUES (?,?,'ready',?) ON CONFLICT(user_id,doc) DO UPDATE SET pressure_requested_at=excluded.pressure_requested_at
-      WHERE status='ready' AND (pressure_requested_at IS NULL OR pressure_requested_at<?)`);
+      VALUES (?1,?2,'ready',?3) ON CONFLICT(user_id,doc) DO UPDATE SET pressure_requested_at=excluded.pressure_requested_at
+      WHERE status='ready' AND (verified_at IS NULL OR verified_at NOT BETWEEN ?4 AND ?3)
+        AND (pressure_requested_at IS NULL OR pressure_requested_at NOT BETWEEN ?4 AND ?3)`);
     const cutoff = now - RETENTION_PROOF_FRESH_MS;
-    const stale = candidates.filter(({ doc }) => {
-      if (!catalogue.has(doc)) return false;
-      const row = this.retentionRow(user, doc);
-      return !row || row.status === "ready" && (row.verified_at === null || row.verified_at < cutoff || row.verified_at > now);
-    }).slice(0, 12);
-    for (const { doc } of stale) queue.run(user, doc, now, cutoff);
+    let queued = 0;
+    for (const { doc } of candidates) {
+      if (!catalogue.has(doc)) continue;
+      // Existing requests do not consume this retry's batch.
+      queued += queue.run(user, doc, now, cutoff).changes;
+      if (queued >= RETENTION_PRESSURE_BATCH) break;
+    }
   }
 
   private colderSourceCandidates(user: string, incomingDoc: string) {
-    const incomingLastOpened = this.docLastOpened(user, incomingDoc);
+    const lastOpened = this.sourceRecency(user);
+    const incomingLastOpened = lastOpened.get(incomingDoc) ?? 0;
     return this.db.query<{ doc: string; path: string; size: number }, [string, string]>(
       `SELECT f.doc,f.path,f.size FROM files f WHERE f.user_id=? AND f.doc!=? ${this.hasDocumentImports ?
         "AND NOT EXISTS (SELECT 1 FROM document_imports i WHERE i.user_id=f.user_id AND i.doc=f.doc AND i.pdf_sha256 IS NOT NULL)" : ""}
        ORDER BY f.doc`,
     ).all(user, incomingDoc)
-      .map(row => ({ ...row, lastOpened: this.docLastOpened(user, row.doc) }))
+      .map(row => ({ ...row, lastOpened: lastOpened.get(row.doc) ?? 0 }))
       .filter(row => row.lastOpened < incomingLastOpened)
       .sort((a, b) => a.lastOpened - b.lastOpened);
   }

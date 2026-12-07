@@ -2229,6 +2229,10 @@ fn syncable_documents(
     docs
 }
 
+fn source_is_missing(resident: Option<&HashSet<String>>, doc: &str) -> bool {
+    resident.is_some_and(|resident| !resident.contains(doc))
+}
+
 async fn reconcile_sources(
     state: &AppState,
     client: &reqwest::Client,
@@ -2245,8 +2249,8 @@ async fn reconcile_sources(
     // On a fetch error we keep the dedup as-is (a blip must not trigger a mass
     // re-push).
     let resident = fetch_resident_sources(client, config).await;
-    if let Some(ref res) = resident {
-        cloud.files.retain(|doc, _| res.contains(doc));
+    if resident.is_some() {
+        cloud.files.retain(|doc, _| !source_is_missing(resident.as_ref(), doc));
     }
     // Coldest resident source's recency (min lastOpened among docs the cloud has
     // resident). A candidate HOTTER than this can displace it, so it must be

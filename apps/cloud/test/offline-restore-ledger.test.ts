@@ -1,3 +1,4 @@
+import { copyBackup } from "./copy-backup";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -226,10 +227,8 @@ test("a backup captured with pending capsule cleanup restores the neighboring ac
       sourceSha256: new Bun.CryptoHasher("sha256").update(source).digest("hex"), pendingEdits: false as const };
     expect(store.recordRetentionSync(target, doc, proof, openedAt)).toBe(true);
     expect(store.recordRetentionSync(target, doc, { ...proof, openedAt: null }, due)).toBe(true);
-    const original = store.backup(join(root, "backups"));
     const verifierDb = join(root, "verifier.db");
-    cpSync(join(original, "weft.db"), verifierDb);
-    cpSync(join(original, "files"), verifierDb + "-files", { recursive: true });
+    copyBackup(store.backup(join(root, "backups")), verifierDb);
     verifier = new CloudStore(verifierDb, { readOnly: true });
     expect(store.expireRetentionDocument(target, doc, due, verifier)).toEqual({ created: 0, sources: source.byteLength });
     const files = readdirSync(cold).filter(name => name !== ".weft-retention-owner");
@@ -299,10 +298,8 @@ test("restored relay can fetch its capsules while protecting a newer primary arc
       expect(store.recordRetentionSync(user, id, proof, openedAt)).toBe(true);
       expect(store.recordRetentionSync(user, id, { ...proof, openedAt: null }, due)).toBe(true);
     }
-    const original = store.backup(join(root, "backups"));
     const verifierDb = join(root, "verifier.db");
-    cpSync(join(original, "weft.db"), verifierDb);
-    cpSync(join(original, "files"), verifierDb + "-files", { recursive: true });
+    copyBackup(store.backup(join(root, "backups")), verifierDb);
     verifier = new CloudStore(verifierDb, { readOnly: true });
     expect(store.expireRetentionDocument(user, first, due, verifier)).toEqual({ created: 0, sources: source.byteLength });
     const archive = store.backup(join(root, "backups"));

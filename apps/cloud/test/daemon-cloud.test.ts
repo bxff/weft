@@ -18,6 +18,7 @@ import { cpSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { spawn, type Subprocess } from 'bun'
+import { copyBackup } from './copy-backup'
 import { startCloud, type CloudServer } from '../src/server'
 import { RmDocument, Pen, PenColor, crdtId } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
@@ -1631,8 +1632,36 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
         return response.json() as Promise<{ enabled: boolean; documents: Record<string, string> }>
     }
 
-    const content = (user: string, doc: string, path: string) =>
-        fetch(`${url}/api/documents/${doc}/${path}`, { headers: tokenFor(user) })
+    const content = (user: string, doc: string, path: string, method = 'GET') =>
+        fetch(`${url}/api/documents/${doc}/${path}`, { method, headers: tokenFor(user) })
+
+    async function pair(user: string) {
+        const response = await fetch(url + '/api/pair', { headers: tokenFor(user), method: 'POST', body: '{}' })
+        expect(response.status).toBe(200)
+        return (await response.json() as { token: string }).token
+    }
+
+    async function fetchFromTablet(doc: (typeof docs)[number], tablet: string) {
+        const response = await content(free, doc.id, 'fetch', 'POST')
+        expect(response.status).toBe(202)
+        expect(await response.json()).toMatchObject({ availability: 'fetching' })
+        await until(async () => relay?.store.retentionState(free, doc.id) === 'ready' ? true : null)
+        await assertBytes(free, doc, tablet)
+    }
+
+    function restartWithRestore(ages: [string, number][]) {
+        const active = relay!
+        const backup = active.store.backup(join(root, 'backups'))
+        const restored = join(root, 'verifier-' + basename(backup) + '.db')
+        copyBackup(backup, restored)
+        active.stop()
+        // Advance the receipt clock without changing the tablet or backup.
+        const age = active.store['db'].query('UPDATE document_retention SET last_opened=?, verified_at=0 WHERE user_id=? AND doc=?')
+        for (const [id, days] of ages) expect(age.run(now - days * day, free, id).changes).toBe(1)
+        active.store.close()
+        process.env.WEFT_RETENTION_RESTORES = JSON.stringify([restored])
+        relay = startCloud({ port: active.port, db: relayPath })
+    }
 
     async function assertBytes(user: string, doc: (typeof docs)[number], tablet: string) {
         const ink = await content(user, doc.id, `pages/${doc.page}/rm`)
@@ -1672,10 +1701,7 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
             writeFileSync(join(tablet, doc.id, doc.page, assetName), photo)
             if (doc.kind === 'pdf') writeFileSync(join(tablet, `${doc.id}.pdf`), pdf)
         }
-        const pair = await fetch(url + '/api/pair', { headers: tokenFor(user), method: 'POST', body: '{}' })
-        expect(pair.status).toBe(200)
-        const { token } = await pair.json() as { token: string }
-        writeFileSync(join(dir, 'cloud.json'), JSON.stringify({ url, token }))
+        writeFileSync(join(dir, 'cloud.json'), JSON.stringify({ url, token: await pair(user) }))
         const child = spawn([
             DAEMON, '--no-dbus', '--port', '0', '--xochitl-dir', tablet,
             '--templates-dir', join(dir, 'templates'), '--cloud-config', join(dir, 'cloud.json'),
@@ -1694,10 +1720,7 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
         url = `http://127.0.0.1:${relay.port}`
         const freeTablet = await startTablet(free)
         const betaTablet = await startTablet(beta)
-        const olderPair = await fetch(url + '/api/pair', {
-            headers: tokenFor(olderClient), method: 'POST', body: '{}',
-        })
-        const { token: olderToken } = await olderPair.json() as { token: string }
+        const olderToken = await pair(olderClient)
         const olderInventory = await fetch(url + '/api/documents', {
             method: 'PUT',
             headers: { 'content-type': 'application/json', 'x-device-token': olderToken },
@@ -1742,45 +1765,14 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
         }))
         await until(async () => relay?.store.retentionState(free, tabletOpened.id) === 'ready' ? true : null)
         await assertBytes(free, tabletOpened, freeTablet)
-        const receipts = new Database(relayPath, { readonly: true })
-        try {
-            const receipt = receipts.query<{ observed_open: number; last_opened: number }, [string, string]>(
-                'SELECT observed_open, last_opened FROM document_retention WHERE user_id=? AND doc=?',
-            ).get(free, tabletOpened.id)
-            expect(receipt?.observed_open).toBe(openedOnTabletAt)
-            expect(receipt!.last_opened).toBeGreaterThanOrEqual(openedOnTabletAt)
-        } finally {
-            receipts.close()
-        }
+        const receipt = relay.store['db'].query<{ observed_open: number; last_opened: number }, [string, string]>(
+            'SELECT observed_open, last_opened FROM document_retention WHERE user_id=? AND doc=?',
+        ).get(free, tabletOpened.id)
+        expect(receipt?.observed_open).toBe(openedOnTabletAt)
+        expect(receipt!.last_opened).toBeGreaterThanOrEqual(openedOnTabletAt)
+        for (const doc of [notebook, background]) await fetchFromTablet(doc, freeTablet)
 
-        for (const doc of [notebook, background]) {
-            const fetched = await fetch(`${url}/api/documents/${doc.id}/fetch`, {
-                method: 'POST', headers: tokenFor(free),
-            })
-            expect(fetched.status).toBe(202)
-            expect((await fetched.json() as { availability: string }).availability).toBe('fetching')
-            await until(async () => relay?.store.retentionState(free, doc.id) === 'ready' ? true : null)
-            await assertBytes(free, doc, freeTablet)
-        }
-
-        const backup = relay.store.backup(join(root, 'backups'))
-        const restored = join(root, 'restored.db')
-        cpSync(join(backup, 'weft.db'), restored)
-        cpSync(join(backup, 'files'), restored + '-files', { recursive: true })
-        const port = relay.port
-        relay.stop()
-        const database = new Database(relayPath)
-        try {
-            // Simulate elapsed time since verified sync without changing
-            // document metadata or touching the media/archive payload.
-            const age = database.query('UPDATE document_retention SET last_opened=?, verified_at=0 WHERE user_id=? AND doc=?')
-            expect(age.run(now - 49 * day, free, recent.id).changes).toBe(1)
-            expect(age.run(now - 51 * day, free, background.id).changes).toBe(1)
-        } finally {
-            database.close()
-        }
-        process.env.WEFT_RETENTION_RESTORES = JSON.stringify([restored])
-        relay = startCloud({ port, db: relayPath })
+        restartWithRestore([[recent.id, 49], [background.id, 51]])
         await until(async () => (await windowFor(free)).documents[background.id] === 'on-tablet' ? true : null)
         expect(relay.store.retentionState(free, recent.id)).toBe('ready')
         expect(relay.store.getPage(free, background.id, background.page)).toBeNull()
@@ -1788,12 +1780,7 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
         expect(relay.store.getFileRef(free, background.id)).toBeNull()
         expect(bytesEqual(readFileSync(join(freeTablet, `${background.id}.pdf`)), pdf)).toBe(true)
         await assertBytes(free, recent, freeTablet)
-        const revived = await fetch(`${url}/api/documents/${background.id}/fetch`, {
-            method: 'POST', headers: tokenFor(free),
-        })
-        expect(revived.status).toBe(202)
-        await until(async () => relay?.store.retentionState(free, background.id) === 'ready' ? true : null)
-        await assertBytes(free, background, freeTablet)
+        await fetchFromTablet(background, freeTablet)
 
         // Test a source already in the catalogue, so it relies on the normal
         // source scheduler instead of the special first-fetch retry.
@@ -1804,20 +1791,7 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
             lastOpened: opened, lastModified: opened, pages: [{ id: hotPage }] }
         const previous = JSON.parse(relay.store.getDocuments(free)) as { documents: unknown[] }
         relay.store.putDocuments(free, JSON.stringify({ documents: [...previous.documents, hotMetadata] }))
-        const pressureBackup = relay.store.backup(join(root, 'pressure-backup'))
-        const pressureRestore = join(root, 'pressure-restored.db')
-        cpSync(join(pressureBackup, 'weft.db'), pressureRestore)
-        cpSync(join(pressureBackup, 'files'), pressureRestore + '-files', { recursive: true })
-        relay.stop()
-        const pressureDb = new Database(relayPath)
-        try {
-            pressureDb.query('UPDATE document_retention SET last_opened=?, verified_at=0 WHERE user_id=? AND doc=?')
-                .run(now - 45 * day, free, background.id)
-        } finally {
-            pressureDb.close()
-        }
-        process.env.WEFT_RETENTION_RESTORES = JSON.stringify([pressureRestore])
-        relay = startCloud({ port, db: relayPath })
+        restartWithRestore([[background.id, 45]])
         relay.store.setUserQuota(free, 'sources', pdf.length)
         writeFileSync(join(freeTablet, `${hotDoc}.metadata`), JSON.stringify({
             type: 'DocumentType', visibleName: hotMetadata.name, parent: '',
@@ -1881,6 +1855,7 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
         for (const child of children) child.kill()
         await Promise.all(children.map(child => child.exited))
         relay?.stop()
+        relay?.store.close()
         rmSync(root, { recursive: true, force: true })
         for (const [key, value] of previousEnv) {
             if (value === undefined) delete process.env[key]

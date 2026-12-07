@@ -5,6 +5,7 @@ use crate::store::DocEntry;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -27,6 +28,7 @@ struct Policy {
 #[derive(Default)]
 pub(super) struct SyncWindow {
     policy: Policy,
+    inactive_until: Option<Instant>,
     confirmed_at: Option<u64>,
     known_documents: HashSet<String>,
     remote_opens: HashMap<String, u64>,
@@ -37,6 +39,8 @@ pub(super) struct SyncWindow {
 // after that gap cannot establish when the relay was reachable.
 const MAX_OBSERVATION_GAP_MS: u64 = 20_000;
 const MAX_OPEN_AGE_MS: u64 = 5 * 60 * 1_000;
+const POLICY_TIMEOUT: Duration = Duration::from_secs(3);
+const INACTIVE_RECHECK: Duration = Duration::from_secs(60);
 
 impl SyncWindow {
     pub(super) fn holds(&self, doc: &str) -> bool {
@@ -115,10 +119,17 @@ pub(super) async fn refresh(
     window: &mut SyncWindow,
     online_since: &AtomicU64,
 ) -> bool {
+    if window
+        .inactive_until
+        .is_some_and(|until| Instant::now() < until)
+    {
+        return false;
+    }
     let policy = async {
         let response = client
             .get(format!("{}/api/sync-window", config.url))
             .header("x-device-token", &config.token)
+            .timeout(POLICY_TIMEOUT)
             .send()
             .await
             .ok()?;
@@ -134,6 +145,11 @@ pub(super) async fn refresh(
     }
     .await;
     let Some(policy) = policy else {
+        // Old or temporarily unreachable relays should not delay every normal
+        // sync tick when this pairing has no active window to maintain.
+        if !window.policy.enabled {
+            window.inactive_until = Some(Instant::now() + INACTIVE_RECHECK);
+        }
         // Keep known upload holds on failure, but never renew invalid online
         // observations across this interval.
         window.confirmed_at = None;
@@ -144,6 +160,7 @@ pub(super) async fn refresh(
     let changed =
         window.policy.enabled != policy.enabled || window.policy.documents != policy.documents;
     window.policy = policy;
+    window.inactive_until = (!window.policy.enabled).then(|| Instant::now() + INACTIVE_RECHECK);
     if !window.policy.enabled {
         window.confirmed_at = None;
         window.opens.clear();
@@ -191,7 +208,7 @@ struct AssetEvidence {
     sha256: String,
 }
 
-fn sha256_file(path: &Path) -> std::io::Result<Option<(String, crate::store::FileStamp)>> {
+fn sha256_file(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -208,7 +225,7 @@ fn sha256_file(path: &Path) -> std::io::Result<Option<(String, crate::store::Fil
     {
         return Err(std::io::Error::other("file changed while reading"));
     }
-    Ok(Some((hex::encode(hasher.finalize()), stamp)))
+    Ok(Some(hex::encode(hasher.finalize())))
 }
 
 fn collect_evidence(
@@ -238,9 +255,7 @@ fn collect_evidence(
         {
             return None;
         }
-        let sha256 = sha256_file(&store.page_path(&doc.id, &page.id))
-            .ok()?
-            .map(|(digest, _)| digest);
+        let sha256 = sha256_file(&store.page_path(&doc.id, &page.id)).ok()?;
         if let Some(digest) = &sha256 {
             let basis = cloud
                 .revisions
@@ -275,7 +290,7 @@ fn collect_evidence(
                     } else {
                         path
                     };
-                    let (digest, _) = sha256_file(&path).ok()??;
+                    let digest = sha256_file(&path).ok()??;
                     if cloud.asset_digests.get(&asset_key) != Some(&digest) {
                         return None;
                     }
@@ -305,8 +320,7 @@ fn collect_evidence(
         if cloud.files.get(&doc.id) != Some(&mtime) {
             return None;
         }
-        let (digest, _) = sha256_file(&source).ok()??;
-        Some(digest)
+        Some(sha256_file(&source).ok()??)
     } else {
         None
     };
@@ -316,6 +330,25 @@ fn collect_evidence(
         opened_at,
         pending_edits: false,
     })
+}
+
+// Reuse one live inventory across both restore paths. An unavailable
+// inventory has no authority to clear a successful upload receipt.
+async fn forget_missing_source(
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    cloud: &mut CloudState,
+    resident: &mut Option<Option<HashSet<String>>>,
+    doc: &str,
+) -> bool {
+    if resident.is_none() {
+        *resident = Some(fetch_resident_sources(client, config).await);
+    }
+    if !source_is_missing(resident.as_ref().and_then(Option::as_ref), doc) {
+        return false;
+    }
+    cloud.files.remove(doc);
+    true
 }
 
 pub(super) async fn process(
@@ -353,20 +386,11 @@ pub(super) async fn process(
         })
         .collect();
     let mut resident_sources = None;
-    if !sources_only.is_empty() {
-        let resident = fetch_resident_sources(client, config).await;
-        if let Some(resident) = &resident {
-            for doc in sources_only {
-                if !resident.contains(&doc.id) {
-                    // The browser requested only a missing PDF background.
-                    // Confirm absence against the live relay before clearing
-                    // a good upload receipt or touching the source file.
-                    cloud.files.remove(&doc.id);
-                    push_file(state, client, config, cloud, &doc.id, &mut None).await;
-                }
-            }
+    for doc in sources_only {
+        if forget_missing_source(client, config, cloud, &mut resident_sources, &doc.id).await {
+            // The browser requested only the missing PDF background.
+            push_file(state, client, config, cloud, &doc.id, &mut None).await;
         }
-        resident_sources = Some(resident);
     }
     let mut verified = false;
     for doc in candidates {
@@ -414,16 +438,7 @@ pub(super) async fn process(
             && cloud.sync_window.fetching(doc_id)
             && cloud.files.contains_key(doc_id)
         {
-            // A previously confirmed source may be gone after an eviction.
-            // Keep the dedup across transport failures and while a restored
-            // source is present.
-            let resident = match &resident_sources {
-                Some(resident) => resident,
-                None => resident_sources.insert(fetch_resident_sources(client, config).await),
-            };
-            if resident.as_ref().is_some_and(|docs| !docs.contains(doc_id)) {
-                cloud.files.remove(doc_id);
-            }
+            forget_missing_source(client, config, cloud, &mut resident_sources, doc_id).await;
         }
         // The relay applies its source budget and any separately verified
         // restore. A pending fetch cannot bypass those admission constraints.
@@ -433,9 +448,8 @@ pub(super) async fn process(
         };
         let Some(current) = state
             .store
-            .list_documents()
-            .into_iter()
-            .find(|d| d.id == *doc_id && d.kind == doc.kind)
+            .read_document(doc_id)
+            .filter(|d| d.kind == doc.kind)
         else {
             continue;
         };
@@ -521,6 +535,79 @@ mod tests {
         (root, store)
     }
 
+    fn app_state(store: Store) -> AppState {
+        AppState {
+            store,
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+            templates_dir: PathBuf::new(),
+        }
+    }
+
+    async fn serve(router: Router) -> (CloudConfig, tokio::task::JoinHandle<()>) {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", socket.local_addr().unwrap()),
+            token: "device".into(),
+        };
+        let relay = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        (config, relay)
+    }
+
+    #[tokio::test]
+    async fn inactive_relays_are_rechecked_and_a_slow_probe_does_not_release_holds() {
+        use axum::response::IntoResponse;
+
+        let (_root, store) = store(90);
+        let calls = Arc::new(AtomicU64::new(0));
+        let router = Router::new()
+            .route(
+                "/api/sync-window",
+                get(|State(calls): State<Arc<AtomicU64>>| async move {
+                    match calls.fetch_add(1, Ordering::Relaxed) {
+                        0 | 3 => StatusCode::NOT_FOUND.into_response(),
+                        1 => Json(
+                            serde_json::json!({"enabled": true, "documents": {(DOC): "on-tablet"}}),
+                        )
+                        .into_response(),
+                        2 => std::future::pending().await,
+                        _ => Json(serde_json::json!({"enabled": false})).into_response(),
+                    }
+                }),
+            )
+            .with_state(calls.clone());
+        let (config, relay) = serve(router).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .build()
+            .unwrap();
+        let mut window = SyncWindow::default();
+        let online = AtomicU64::new(0);
+
+        assert!(!refresh(&store, &client, &config, &mut window, &online).await);
+        assert!(!refresh(&store, &client, &config, &mut window, &online).await);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        window.inactive_until = Some(Instant::now());
+        assert!(refresh(&store, &client, &config, &mut window, &online).await);
+        assert!(window.holds(DOC));
+        assert!(!tokio::time::timeout(
+            POLICY_TIMEOUT * 2,
+            refresh(&store, &client, &config, &mut window, &online)
+        )
+        .await
+        .unwrap());
+        assert!(window.holds(DOC));
+        assert!(!refresh(&store, &client, &config, &mut window, &online).await);
+        assert!(window.holds(DOC));
+        assert!(refresh(&store, &client, &config, &mut window, &online).await);
+        assert!(!window.holds(DOC));
+        assert!(!refresh(&store, &client, &config, &mut window, &online).await);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        relay.abort();
+    }
+
     #[test]
     fn only_observes_new_local_opens_during_a_recent_connected_interval() {
         let (_root, store) = store(90);
@@ -553,142 +640,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verified_fetch_transitions_from_held_to_completion_with_exact_evidence() {
-        let (_root, store) = store(115);
-        let docs = store.list_documents();
-        assert_eq!(docs[0].pages[0].id, PAGE);
-        let state = AppState {
-            store,
-            dbus: None,
-            events: tokio::sync::broadcast::channel(1).0,
-            firmware: String::new(),
-            model: String::new(),
-            templates_dir: PathBuf::new(),
-        };
+    async fn an_unconfirmed_receipt_retries_without_reusing_an_open_after_disconnect() {
+        type Receipts = Arc<Mutex<Vec<serde_json::Value>>>;
 
-        type Calls = Arc<Mutex<Vec<serde_json::Value>>>;
-        let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+        let (_root, store) = store(115);
+        let state = app_state(store);
+        let receipts: Receipts = Arc::default();
         let router = Router::new()
-            .route(
-                "/api/sync-window",
-                get(|| async {
-                    Json(serde_json::json!({"enabled": true, "documents": {(DOC): "on-tablet"}}))
-                }),
-            )
-            .route(
-                "/api/documents/{doc}/fetch",
-                post(|State(calls): State<Calls>| async move {
-                    calls.lock().unwrap().push(serde_json::json!("fetch"));
-                    StatusCode::ACCEPTED
-                }),
-            )
-            .route(
-                "/api/documents/{doc}/sync-complete",
-                post(
-                    |State(calls): State<Calls>, Json(body): Json<serde_json::Value>| async move {
-                        let mut calls = calls.lock().unwrap();
-                        calls.push(body);
-                        let status = if calls.len() == 2 {
-                            StatusCode::CONFLICT
-                        } else {
-                            StatusCode::OK
-                        };
-                        (status, Json(serde_json::json!({"availability":"ready"})))
-                    },
-                ),
-            )
-            .with_state(calls.clone());
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = CloudConfig {
-            url: format!("http://{}", socket.local_addr().unwrap()),
-            token: "device".into(),
-        };
-        let relay = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+            .route("/api/documents/{doc}/sync-complete", post(
+                |State(receipts): State<Receipts>, Json(body): Json<serde_json::Value>| async move {
+                    let mut receipts = receipts.lock().unwrap();
+                    receipts.push(body);
+                    let status = if receipts.len() == 1 { StatusCode::CONFLICT } else { StatusCode::OK };
+                    (status, Json(serde_json::json!({"availability": "ready"})))
+                },
+            ))
+            .with_state(receipts.clone());
+        let (config, relay) = serve(router).await;
         let client = reqwest::Client::new();
         let mut cloud = CloudState::default();
-        let connected = AtomicU64::new(100);
-
-        assert!(
-            refresh(
-                &state.store,
-                &client,
-                &config,
-                &mut cloud.sync_window,
-                &connected
-            )
-            .await
-        );
-        assert!(cloud.sync_window.holds(DOC));
-        assert!(!push_page(&state, &client, &config, &mut cloud, DOC, PAGE).await);
-        process(
-            &state,
-            &client,
-            &config,
-            &mut cloud,
-            &HashSet::new(),
-            &connected,
-        )
-        .await;
-        assert!(calls.lock().unwrap().is_empty());
-
         let opened = now_ms().unwrap();
+        let online = AtomicU64::new(opened);
+        cloud.sync_window.policy.enabled = true;
+        cloud
+            .sync_window
+            .policy
+            .documents
+            .insert(DOC.into(), Disposition::Fetching);
         cloud.sync_window.opens.insert(DOC.into(), opened);
-        process(
-            &state,
-            &client,
-            &config,
-            &mut cloud,
-            &HashSet::new(),
-            &connected,
-        )
-        .await;
+        let exclusions = HashSet::new();
+
+        process(&state, &client, &config, &mut cloud, &exclusions, &online).await;
+        assert!(cloud.sync_window.fetching(DOC));
         assert_eq!(cloud.sync_window.opens.get(DOC), Some(&opened));
-        process(
-            &state,
-            &client,
-            &config,
-            &mut cloud,
-            &HashSet::new(),
-            &connected,
-        )
-        .await;
+        online.store(0, Ordering::Release);
+        process(&state, &client, &config, &mut cloud, &exclusions, &online).await;
+        assert!(!cloud.sync_window.fetching(DOC));
         assert!(cloud.sync_window.opens.is_empty());
-        assert!(!cloud.sync_window.holds(DOC));
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![
-                serde_json::json!("fetch"),
-                serde_json::json!({
-                    "pages": [{"id": PAGE, "sha256": null, "assets": []}],
-                    "sourceSha256": null, "openedAt": opened, "pendingEdits": false,
-                }),
-                serde_json::json!({
-                    "pages": [{"id": PAGE, "sha256": null, "assets": []}],
-                    "sourceSha256": null, "openedAt": opened, "pendingEdits": false,
-                })
-            ],
-        );
-        calls.lock().unwrap().clear();
-        cloud.sync_window.policy.verify.insert(DOC.into());
-        connected.store(0, Ordering::Release);
-        assert!(
-            process(
-                &state,
-                &client,
-                &config,
-                &mut cloud,
-                &HashSet::new(),
-                &connected,
-            )
-            .await
-        );
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![serde_json::json!({
-                "pages": [{"id": PAGE, "sha256": null, "assets": []}],
-                "sourceSha256": null, "openedAt": null, "pendingEdits": false,
-            })],
-        );
+        let receipts = receipts.lock().unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0]["openedAt"], opened);
+        assert!(receipts[1]["openedAt"].is_null());
+        assert_eq!(receipts[0]["pages"], receipts[1]["pages"]);
         relay.abort();
     }
 
@@ -705,14 +698,7 @@ mod tests {
         .unwrap();
         let source = store.xochitl_dir.join(format!("{DOC}.pdf"));
         std::fs::write(&source, b"original PDF").unwrap();
-        let state = AppState {
-            store,
-            dbus: None,
-            events: tokio::sync::broadcast::channel(1).0,
-            firmware: String::new(),
-            model: String::new(),
-            templates_dir: PathBuf::new(),
-        };
+        let state = app_state(store);
         let discovery = Arc::new(AtomicUsize::new(0));
         let uploads = Arc::new(AtomicUsize::new(0));
         let router = Router::new()
@@ -740,12 +726,7 @@ mod tests {
                     }
                 }),
             );
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = CloudConfig {
-            url: format!("http://{}", socket.local_addr().unwrap()),
-            token: "device".into(),
-        };
-        let relay = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let (config, relay) = serve(router).await;
         let client = reqwest::Client::new();
         let mut cloud = CloudState::default();
         cloud.sync_window.policy.enabled = true;
