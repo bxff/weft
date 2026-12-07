@@ -172,8 +172,13 @@ export interface ControllerOptions {
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
 
+export const PAPER_PRO_SCREEN_WIDTH = 1620
+const PAPER_PRO_SCREEN_HEIGHT = 2160
+const LEGACY_NOTEBOOK_WIDTH = 1404
+const LEGACY_NOTEBOOK_HEIGHT = 1872
+
 export interface PageGeometry {
-    /** Writable page rect in tldraw page-space px (Paper Pro: ±810 ink). */
+    /** Writable page rect in tldraw page-space px. */
     x: number
     y: number
     w: number
@@ -1046,19 +1051,20 @@ export class StudioController {
         }
     }
 
-    /**
-     * Page rect derived from actual ink + device convention. Paper Pro pages
-     * use centered x (±810 in RM units) and grow downward without bound.
-     */
+    /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
         let minX = Infinity
         let maxY = -Infinity
+        let isPaperProScene = false
         // text-anchored ink renders at (x + anchorX, y + anchor line Y); extents
         // must use the rendered positions or the centered latch reads the wrong
         // minX and the page bottom lands mid-drawing
         const anchorOff = this.anchorOffsetByItem()
         for (const block of this.session.document.blocks) {
-            if (block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line) {
+            if (block.type === 'sceneInfo' && block.paperSize) {
+                isPaperProScene ||= block.paperSize.includes(PAPER_PRO_SCREEN_WIDTH) &&
+                    block.paperSize.includes(PAPER_PRO_SCREEN_HEIGHT)
+            } else if (block.type === 'sceneLineItem' && block.deletedLength === 0 && block.line) {
                 const off = anchorOff.get(crdtIdKey(block.itemId))
                 const dx = off?.dx ?? 0
                 const dy = off?.dy ?? 0
@@ -1120,25 +1126,17 @@ export class StudioController {
             const x = (-wInk / 2) * s
             return { x, y: 0, w, h: hRm * s, tplX: x, tplW: w, centered: true }
         }
-        // Measured: live Paper Pro ink reaches x -1108..+1090, so the panel is
-        // ~2216 ink units wide (±1108). Template design space stays 1404
-        // centered; patterns tile outward into the margins.
-        //
-        // `centered` must be known before ink arrives or the page flips sideways
-        // mid-open. Sources, in order: (1) ink when present (authoritative,
-        // cached per page); (2) the cached verdict; (3) the device model, but in
-        // cloud mode /api/health reports 'model: cloud' not the tablet, so
-        // default centered there (every Paper Pro page is; a legacy page
-        // corrects once). Typed text is left-anchored at posX (device default
-        // -468, deep in centered space), just as authoritative as ink: folding
-        // it in stops a text-only-or-right-of-center page being misjudged as a
-        // legacy 1404 page. A finite minX also overwrites a stale cached '0'.
+        // Stock Xochitl shows the long side of the stored portrait paper as
+        // the writable width on centered notebooks. The 1620-wide viewport
+        // guides are separate. Older pages can store the classic size even
+        // when viewed on a Paper Pro, so only its explicit size proves that a
+        // right-only or empty page uses the newer centered coordinates.
         const rootTextPosX = this.session.document.tree().rootText?.posX
         if (rootTextPosX !== undefined && rootTextPosX < minX) minX = rootTextPosX
         const cacheKey = `weft-centered:${this.opts.docId}/${this.opts.pageId}`
         let centered: boolean
-        if (Number.isFinite(minX)) {
-            centered = minX < -50
+        if (isPaperProScene || Number.isFinite(minX)) {
+            centered = isPaperProScene || minX < -50
             try {
                 localStorage.setItem(cacheKey, centered ? '1' : '0')
             } catch {
@@ -1153,7 +1151,9 @@ export class StudioController {
             }
             centered = cached !== null ? cached === '1' : true
         }
-        const wRm = centered ? 2216 : 1404
+        const wRm = centered
+            ? (isPaperProScene ? PAPER_PRO_SCREEN_HEIGHT : LEGACY_NOTEBOOK_HEIGHT)
+            : LEGACY_NOTEBOOK_WIDTH
         // Pages scroll indefinitely on-device, but the box must end somewhere
         // visible: one nominal screen minimum, modest room below the last
         // stroke; growth keeps extending it.
