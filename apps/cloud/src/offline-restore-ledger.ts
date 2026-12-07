@@ -1,10 +1,11 @@
-/** Offline prototype. Not a production migration or deletion endpoint. */
+/** External intent mirror and offline replay for hosted account deletion. */
 import { Database } from "bun:sqlite";
 import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { backupBlobReferences, verifyAndSyncBlob } from "./backup";
-import { drainAccountPurge, initAccountPurge, stageAccountPurge } from "./account-purge";
+import { drainAccountPurge, durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
 
+export const RESTORE_WITNESS_KEY = "restore-deletion-witness-required";
 export const RESTORE_LEDGER_KEY = "restore-deletion-ledger-id";
 const inside = (path: string, tree: string) => {
   const rel = relative(tree, path);
@@ -74,7 +75,7 @@ export function recordDeletion(path: string, deployment: string, user: string, p
   } finally { ledger.close(); }
 }
 
-type DeletionIntent = { seq: number; user_id: string; provider_tag: string | null };
+export type DeletionIntent = { seq: number; user_id: string; provider_tag: string | null };
 const validProviderTag = (tag: string): boolean => tag.length === 64 && !/[^0-9a-f]/.test(tag);
 
 function externalLedgerPath(path: string): string {
@@ -109,6 +110,25 @@ export function readDeletionIntents(path: string, deployment: string, minimumGen
   } finally { ledger.close(); }
 }
 
+export type WitnessSnapshot = { binding: string; rows: DeletionIntent[] };
+
+function reconcileWitness(
+  path: string, deployment: string, minimumGeneration: number, witness: WitnessSnapshot,
+): DeletionIntent[] {
+  if (witness.rows.length < minimumGeneration) throw new Error("Deletion witness is below the trusted generation");
+  const local = readDeletionIntents(path, deployment, 0);
+  if (local.length > witness.rows.length || local.some((row, i) => {
+    const remote = witness.rows[i]!;
+    return row.seq !== remote.seq || row.user_id !== remote.user_id || row.provider_tag !== remote.provider_tag;
+  })) throw new Error("Local deletion ledger diverges from its witness");
+  for (const row of witness.rows.slice(local.length)) {
+    if (!row.provider_tag || recordDeletion(path, deployment, row.user_id, row.provider_tag) !== row.seq) {
+      throw new Error("Deletion witness reconciliation failed");
+    }
+  }
+  return witness.rows;
+}
+
 function replayDeletionFences(db: Database, intents: DeletionIntent[]): void {
   const approved = new Set(intents.map(row => row.user_id));
   const fenced = db.query<{ user_id: string }, []>("SELECT user_id FROM account_purge_fences").all();
@@ -123,14 +143,20 @@ function replayDeletionFences(db: Database, intents: DeletionIntent[]): void {
 
 /** Tagged deployments require an independent current ledger even when no
  * deletion handler is exposed. Never enroll or provision a ledger at boot. */
-export function guardDeletionLedgerStartup(db: Database, dbPath: string, filesDir: string, env: NodeJS.ProcessEnv): void {
+export function guardDeletionLedgerStartup(
+  db: Database, dbPath: string, filesDir: string, env: NodeJS.ProcessEnv, witness?: WitnessSnapshot, adopt = false,
+): void {
   const tagged = db.query<{ value: string }, [string]>(
     "SELECT value FROM config WHERE key=?",
   ).get(RESTORE_LEDGER_KEY)?.value;
+  const binding = db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?")
+    .get(RESTORE_WITNESS_KEY)?.value;
+  const enrollment = adopt && witness && !binding;
+  if (binding !== witness?.binding && !enrollment) throw new Error("Hosted relay requires its enrolled deletion witness");
   const path = env.WEFT_DELETION_LEDGER_PATH, deployment = env.WEFT_DELETION_DEPLOYMENT;
   const generation = env.WEFT_DELETION_MIN_GENERATION;
-  if (!tagged && !path && !deployment && generation === undefined) return;
-  if (!tagged || tagged !== deployment || !path || generation === undefined ||
+  if (!tagged && !path && !deployment && generation === undefined && !witness) return;
+  if ((tagged !== deployment && !(enrollment && tagged === undefined && deployment)) || !deployment || !path || generation === undefined ||
       !/^(0|[1-9][0-9]*)$/.test(generation) || dbPath === ":memory:") {
     throw new Error("Tagged relay requires its configured external deletion ledger and trusted generation");
   }
@@ -141,17 +167,48 @@ export function guardDeletionLedgerStartup(db: Database, dbPath: string, filesDi
       (backups && inside(ledgerPath, existsSync(backups) ? realpathSync(backups) : resolve(backups)))) {
     throw new Error("Ledger must be outside relay data and backups");
   }
-  replayDeletionFences(db, readDeletionIntents(ledgerPath, deployment, Number(generation)));
+  const floor = Number(generation);
+  if (!Number.isSafeInteger(floor)) throw new Error("Invalid trusted deletion generation");
+  replayDeletionFences(db, witness
+    ? reconcileWitness(ledgerPath, deployment, floor, witness)
+    : readDeletionIntents(ledgerPath, deployment, floor));
+  if (enrollment) durableAccountWrite(db, () => {
+    db.run("INSERT INTO config(key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING", [RESTORE_LEDGER_KEY, deployment]);
+    db.run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_WITNESS_KEY, witness.binding]);
+  });
 }
 
-/** Caller must quiesce the previous primary and independently supply the latest trusted generation. */
+/** Read-only preflight so a missing mount or an old untagged image cannot be initialized on startup. */
+export function requireWitnessEnrollment(dbPath: string | undefined, binding: string): void {
+  if (!dbPath || !lstatSync(dbPath, { throwIfNoEntry: false })?.isFile() ||
+      !lstatSync(dbPath + "-files", { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error("Hosted deletion witness requires existing relay storage");
+  }
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    if (db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(RESTORE_WITNESS_KEY)?.value !== binding) {
+      throw new Error("Hosted relay requires its enrolled deletion witness");
+    }
+  } finally { db.close(); }
+}
+
+/** Enroll an existing, independently identified deployment while its primary is stopped. */
+export function enrollDeletionWitness(dbPath: string, env: NodeJS.ProcessEnv, witness: WitnessSnapshot): void {
+  const filesDir = dbPath + "-files";
+  if (!lstatSync(dbPath).isFile() || !lstatSync(filesDir).isDirectory()) throw new Error("Expected the existing relay storage");
+  const db = new Database(dbPath, { readwrite: true, create: false });
+  try { guardDeletionLedgerStartup(db, dbPath, filesDir, env, witness, true); }
+  finally { db.close(); }
+}
+
 /**
- * Unwired. Do not start a listener until this offline step succeeds. A
- * replacement must own the deployment, including the external ledger, and
- * know its latest trusted generation independently of the chosen archive.
+ * Quiesce the previous primary before replay. Identify the deployment and
+ * trusted generation independently of the supplied archive.
  */
 export function restoreWithLedger(options: {
   archive: string; finalDir: string; ledger: string; deployment: string; minimumGeneration: number;
+  witness?: WitnessSnapshot;
+  adoptWitness?: boolean;
 }) {
   const { deployment, minimumGeneration } = options;
   const destination = resolve(options.finalDir);
@@ -180,7 +237,6 @@ export function restoreWithLedger(options: {
     staging = mkdtempSync(join(parent, ".weft-restore-"));
     const path = join(staging, "relay.db");
     // External ledger reads are one SQLite snapshot. No live primary should exist during restore.
-    const intents = readDeletionIntents(ledgerPath, deployment, minimumGeneration);
     const archiveDb = join(archive, "weft.db"), files = join(archive, "files");
     checkTree(archiveDb);
     checkTree(files);
@@ -192,8 +248,20 @@ export function restoreWithLedger(options: {
       if (check.length !== 1 || check[0]?.quick_check !== "ok") {
         throw new Error("Restored SQLite database did not pass quick_check");
       }
-      if (db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(RESTORE_LEDGER_KEY)?.value !== deployment) {
-        throw new Error("Wrong archive identity");
+      const config = db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?");
+      const archiveDeployment = config.get(RESTORE_LEDGER_KEY)?.value;
+      const archiveWitness = config.get(RESTORE_WITNESS_KEY)?.value;
+      const adoption = options.adoptWitness && options.witness && !archiveWitness;
+      if ((archiveDeployment !== deployment && !(adoption && archiveDeployment === undefined)) ||
+          (archiveWitness !== options.witness?.binding && !adoption)) {
+        throw new Error("Wrong archive identity or deletion witness");
+      }
+      const intents = options.witness
+        ? reconcileWitness(ledgerPath, deployment, minimumGeneration, options.witness)
+        : readDeletionIntents(ledgerPath, deployment, minimumGeneration);
+      if (adoption) {
+        db.run("INSERT INTO config(key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING", [RESTORE_LEDGER_KEY, deployment]);
+        db.run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_WITNESS_KEY, options.witness!.binding]);
       }
       initAccountPurge(db);
       replayDeletionFences(db, intents);
