@@ -25,6 +25,7 @@ state=/home/root/.config/weft-tablet
 [ -r /etc/dropbear/dropbear_ed25519_host_key ]
 [ -s /home/root/.ssh/authorized_keys ]
 [ -s /home/root/.ssh/known_hosts ]
+[ -x /usr/bin/systemd-inhibit ]
 helper=/home/root/.local/bin/weft-tablet
 [ -x "$helper" ]
 units=/usr/lib/systemd/system
@@ -34,7 +35,7 @@ sleep_wants="$units/sleep.target.wants"
     echo 'The vendor filesystem is read-only. Use temporary units without remounting it.' >&2
     exit 1
 }
-for unit in weft-tablet-private-ssh.service weft-tablet-private-tunnel.service weft-tablet-private-wake.service weft-tablet-private-wake.timer weft-tablet-private-resume.service; do
+for unit in weft-tablet-private-ssh.service weft-tablet-private-tunnel.service weft-tablet-private-wake.service weft-tablet-private-wake.timer weft-tablet-private-resume.service weft-tablet-private-recovery.service; do
     if [ -e "$units/$unit" ]; then
         grep -Fqx '# Managed by the private weft-tablet tool' "$units/$unit" || {
             echo "Existing unit $unit is not managed by this tool" >&2
@@ -89,18 +90,32 @@ StopWhenUnneeded=yes
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/true
-ExecStop=-/home/root/.local/bin/weft-tablet hold-kernel-awake 35s
-ExecStop=/usr/bin/systemctl --no-block try-restart weft-tablet-private-tunnel.service
+RuntimeDirectory=weft-tablet-private-resume
+# A timer tick or a failed suspend must not take a new lock while sleep is starting.
+ExecStart=/bin/sh -ec 'cat /sys/power/suspend_stats/success > /run/weft-tablet-private-resume/before'
+ExecStop=/bin/sh -ec 'if [ "$$(cat /sys/power/suspend_stats/success)" -gt "$$(cat /run/weft-tablet-private-resume/before)" ]; then /usr/bin/systemctl --no-block start weft-tablet-private-recovery.service; fi'
 UNIT
 mkdir -p "$sleep_wants"
 ln -sfn ../weft-tablet-private-resume.service "$sleep_wants/weft-tablet-private-resume.service"
 
+save "$units/weft-tablet-private-recovery.service" <<'UNIT'
+# Managed by the private weft-tablet tool
+[Unit]
+Description=Private Weft tablet network recovery window
+After=systemd-logind.service
+RequiresMountsFor=/home/root
+
+[Service]
+# Reuse one kernel wake source across reconnects.
+ExecStartPre=-/bin/sh -c 'echo weft-tablet-recovery 35000000000 > /sys/power/wake_lock'
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --mode=block --who=weft-tablet --why="Reconnecting the private VPS tunnel" /bin/sleep 35
+ExecStartPost=/usr/bin/systemctl --no-block restart weft-tablet-private-tunnel.service
+UNIT
 if [ "$interval" -ne 0 ]; then
     save "$units/weft-tablet-private-wake.service" <<'UNIT'
 # Managed by the private weft-tablet tool
 [Unit]
-Description=Private Weft tablet RTC wake window
+Description=Private Weft tablet RTC wake
 
 [Service]
 Type=oneshot

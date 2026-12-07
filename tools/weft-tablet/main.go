@@ -18,7 +18,7 @@ import (
 const deviceBinary = "/home/root/.local/bin/weft-tablet"
 const version = "0.1.0"
 
-const help = `weft-tablet [--host SSH_ALIAS] [--wait 150s] [--rotate auto|0|90|180|270] COMMAND
+const help = `weft-tablet [--host SSH_ALIAS] [--wait 180s] [--rotate auto|0|90|180|270] COMMAND
 
   doctor                          Report tablet, Wi-Fi wake and input capabilities
   status                          Check SSH once and print JSON
@@ -71,7 +71,7 @@ func run(args []string) error {
 		defaultHost = "weft-tablet"
 	}
 	host := flags.String("host", defaultHost, "tablet SSH alias")
-	wait := flags.Duration("wait", 150*time.Second, "time to wait for authenticated SSH")
+	wait := flags.Duration("wait", 180*time.Second, "time to wait for authenticated SSH")
 	rotation := flags.String("rotate", "auto", "match Xochitl orientation or rotate clockwise by 0, 90, 180 or 270 degrees")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

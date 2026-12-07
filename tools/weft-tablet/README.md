@@ -26,7 +26,7 @@ Coordinates are fractions of the PNG measured from the top left. On Paper Pro, c
 
 ```sh
 set -eu
-weft-tablet --wait 150s wake --ssh-only >/dev/null
+weft-tablet wake --ssh-only >/dev/null
 weft-tablet status
 weft-tablet orientation
 weft-tablet screenshot - > current-view.png
@@ -71,15 +71,17 @@ Bootstrap using the tablet's existing trusted SSH connection. Build the Linux ex
 restrict,command="/home/vps-user/.local/bin/weft-tablet-relay reverse-listen"
 ```
 
-Apply the tablet-side service with `sh provision-paper-pro.sh USER@VPS_HOST WAKE_INTERVAL_SECONDS`. The VPS process creates its socket under `~/.config/weft-tablet-relay` in an owner-only directory. Its forced SSH key grants only the relay command. The stock Dropbear instance used by the tool listens on tablet loopback and accepts public-key authentication. Retain the provisioner alongside the helper under `/home/root` if you need to reinstall the service units after an OS update.
+Apply the tablet-side service with `sh provision-paper-pro.sh USER@VPS_HOST WAKE_INTERVAL_SECONDS`. The VPS process creates its socket under `~/.config/weft-tablet-relay` in an owner-only directory. Its forced SSH key grants only the relay command. The stock Dropbear instance used by the tool listens on tablet loopback and accepts public-key authentication. Save a copy of the provisioner under `/home/root` for firmware recovery.
+
+The helper, tablet-to-VPS key, and saved installer live under `/home/root`. The service units are installed alongside the firmware's systemd units. A firmware update can replace those units. If the tunnel is absent after the update and first unlock, use the tablet's trusted local SSH connection to run the saved installer again. Recheck `doctor`, a screenshot, and touch calibration on the new firmware. The setup uses the stock firmware update process as shipped.
 
 ## Sleep and wake
 
 `sleep` uses the native short power-button path and confirms Xochitl's display state. `wake --ssh-only` waits for authenticated SSH and leaves the display alone. Use it with `ssh`, `documents`, and `export-pdf` for background work. `wake` also returns the display to its normal state when Xochitl reports that it is asleep.
 
-On the Paper Pro, the stock sleep hooks bring Wi-Fi down during system suspend. An internet packet sent while the radio is off cannot wake it. The provisioner uses the tablet's RTC and refreshes the tunnel after resume. A 35-second kernel hold after resume gives Wi-Fi and DNS time to recover. The VPS replaces the published socket only after the new session answers a ping. Choose `120`, `300` or `600` seconds for the wake interval, or `0` to disable it. Set `--wait` above the interval plus time to rejoin the network. Frequent RTC wakes use additional battery. A shutdown, hibernation, missing network, or a locked first boot can require someone at the tablet. `power-log` shows kernel success and failure counts and the latest suspend and resume events. A display state named `DeepSleep` can coexist with running Linux. During kernel suspend, both Wi-Fi and the tunnel can disappear until the RTC or a physical wake source resumes Linux.
+On the Paper Pro, the stock sleep hooks bring Wi-Fi down during system suspend. An internet packet sent while the radio is off cannot wake it. The provisioner uses the tablet's RTC and refreshes the tunnel after resume. A 35-second recovery window combines a kernel wake lock with a systemd-logind sleep inhibitor so Xochitl can postpone its next suspend request while Wi-Fi and DNS return. The VPS publishes a fresh socket after the new session answers a ping. Choose `120`, `300` or `600` seconds for the wake interval, or `0` to disable periodic RTC wakes. Set `--wait` above the interval plus time to rejoin the network. Frequent RTC wakes use additional battery. A shutdown, hibernation, missing network, or a locked first boot can require someone at the tablet. `power-log` shows kernel success and failure counts and the latest suspend and resume events. A display state named `DeepSleep` can coexist with running Linux. During kernel suspend, both Wi-Fi and the tunnel can disappear until the RTC or a physical wake source resumes Linux.
 
-For a bounded job, use a timed runtime wake lock. Its clock is in the kernel, so the hold expires even if the caller disconnects. It prevents kernel suspend while active and leaves the display alone. The stock pre-suspend hooks can still briefly restart Wi-Fi during a refused suspend attempt.
+For a bounded job, `keep-awake` takes a timed kernel wake lock and leaves the display alone. The hold expires even if the caller disconnects. It guards kernel autosleep. Firmware can still request systemd-managed sleep independently of the kernel wake lock.
 
 ```sh
 set -eu
@@ -99,13 +101,14 @@ The separate `weft-notebook` command uses the Weft v6 codec and the existing HTT
 
 ```sh
 bun build --compile notebook.ts --outfile dist/weft-notebook
+dist/weft-notebook create 'Empty scratch notebook' --id "$SCRATCH_NOTEBOOK_ID"
 printf '%s\n' '[{"points":[[0.15,0.2],[0.45,0.35],[0.85,0.2]],"color":"blue","width":4}]' > strokes.json
 dist/weft-notebook make-rm strokes.json page.rm
 # Use a stable request UUID when retrying the same import.
 dist/weft-notebook import-rm page.rm 'CI scratch notebook' --request-id "$IMPORT_REQUEST_ID"
 ```
 
-The import returns the notebook UUID. Use `list` to find its page UUID, then `rm-get DOC PAGE before.rm` to read the page and revision. Supply that revision to `append-strokes DOC PAGE strokes.json --revision REVISION`. The CLI checks the revision before appending, and the relay rejects stale blob writes or reconciles compatible native edits on an operation-backed page. Use one writer per page and author, with a distinct stable `WEFT_NOTEBOOK_AUTHOR` UUID for each independent writer. Wait for the paired tablet to sync the fixture before comparing what its renderer produces.
+Creation and import return the notebook UUID. Use `list` to find its page UUID, then `rm-get DOC PAGE before.rm` to read the page and revision. Supply that revision to `append-strokes DOC PAGE strokes.json --revision REVISION`. The CLI checks the revision before appending, and the relay rejects stale blob writes or reconciles compatible native edits on an operation-backed page. Use one writer per page and author, with a distinct stable `WEFT_NOTEBOOK_AUTHOR` UUID for each independent writer. For typed notes, run `text-get DOC PAGE`, then `text-put DOC PAGE notes.txt --revision REVISION`. Wait for the paired tablet to sync the fixture before comparing what its renderer produces.
 
 ```sh
 weft-tablet wake --ssh-only
@@ -118,7 +121,7 @@ sh compare-pdf.sh expected.pdf actual.pdf diffs
 
 Run the module checks with `go test ./...` and `bun test notebook.test.ts`. The notebook integration test starts an isolated relay with a synthetic fixture.
 
-To remove the deployed services, stop `weft-tablet-private-wake.timer`, `weft-tablet-private-tunnel.service` and `weft-tablet-private-ssh.service`, remove the tool-owned units from `/usr/lib/systemd/system` and their symlinks from its `multi-user.target.wants` and `sleep.target.wants` directories, then run `systemctl daemon-reload`. Remove the matching forced-command entry from the VPS authorized keys to revoke access. The helper lives at `/home/root/.local/bin/weft-tablet`.
+To remove the deployed services, use a trusted tablet SSH session that can stay connected while the tunnel stops. Stop `weft-tablet-private-wake.timer` first, then stop `weft-tablet-private-resume.service`. Stop `weft-tablet-private-recovery.service`, `weft-tablet-private-wake.service`, `weft-tablet-private-tunnel.service` and `weft-tablet-private-ssh.service`. Remove their unit files from `/usr/lib/systemd/system` and their symlinks from its `multi-user.target.wants` and `sleep.target.wants` directories, then run `systemctl daemon-reload`. Remove the matching forced-command entry from the VPS authorized keys to revoke access. The helper lives at `/home/root/.local/bin/weft-tablet`.
 
 ## Technical references
 
