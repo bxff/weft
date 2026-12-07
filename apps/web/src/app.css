@@ -105,6 +105,8 @@
     --blue: #0a84ff;
     --magenta: #bf5af2;
     --cyan: #64d3ff;
+    --wf-light-surface: #fff;
+    --wf-nav-font-size: 1rem;
 
     color-scheme: dark;
     tab-size: 2;
@@ -521,8 +523,9 @@
     grid-auto-flow: column;
     align-items: center;
     gap: 1rem; /* tangram: header nav gap-1rem */
-    font-size: 1rem;
 }
+.wf-topnav, .wf-account-action { font-size: var(--wf-nav-font-size); }
+.wf-topnav :is(a, button) { white-space: nowrap; }
 .wf-bottombar {
     display: grid;
     grid-auto-flow: column;
@@ -564,6 +567,7 @@
     border-color: var(--gray-6);
 }
 @media (max-width: 640px) {
+    :root { --wf-nav-font-size: 0.875rem; }
     .wf-topbar {
         height: auto;
         gap: 0.75rem;
@@ -573,7 +577,6 @@
         flex-wrap: wrap;
         justify-content: flex-end;
         gap: 0.5rem 0.85rem;
-        font-size: 0.875rem;
     }
 }
 
@@ -585,9 +588,9 @@
     display: none !important;
 }
 
-/* Keep the editor route and its opening states on the same light surface. */
+/* The route, opening states, and canvas surround use the same surface. */
 .wf-editor-surface {
-    background: hsl(210, 20%, 98%);
+    background: var(--wf-editor-background);
 }
 
 .wf-editor-paper {
@@ -686,7 +689,7 @@
 
 .wf-notebook { font-family: system-ui, sans-serif; }
 
-:root:has(.wf-home, .wf-library, .wf-light-site) { --gray-0: #fff; }
+:root:has(.wf-home, .wf-library, .wf-light-site) { --gray-0: var(--wf-light-surface); }
 
 .wf-home, .wf-library, .wf-light-site {
     background: var(--gray-0);
@@ -698,18 +701,10 @@
     --library-control: #edeeeb;
     --library-selection: #e5e7e2;
     --library-muted: #575d57;
-    background: #f8f8f7;
-}
-.wf-library-account {
-    display: flex;
-    min-width: 0;
-    align-items: center;
-    gap: 0.9rem;
 }
 .wf-library-account-label {
     max-width: min(28vw, 240px);
-    color: #636662;
-    font-size: 12px;
+    color: var(--gray-7);
 }
 .wf-library-toolbar {
     display: flex;
@@ -728,17 +723,25 @@
     gap: 0.5rem;
 }
 .wf-library-heading {
+    flex-wrap: nowrap;
     color: #242625;
     font-size: clamp(1.375rem, 2.3vw, 1.875rem);
     font-weight: 500;
     line-height: 1.25;
 }
+.wf-library-heading:has(.wf-library-ancestor) { flex-wrap: wrap; }
+.wf-library-heading .wf-library-tool,
+.wf-library-path:has(.wf-library-tool) { flex: none; }
 .wf-library-title { overflow-wrap: anywhere; }
 .wf-library-ancestor {
+    max-width: min(16rem, 50vw);
+    overflow: hidden;
     padding: 0 0.2rem;
     border-radius: 4px;
     color: #555954;
     cursor: pointer;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 .wf-library-ancestor:hover { background: var(--library-control); }
 .wf-library-path svg { flex: none; }
@@ -773,7 +776,7 @@
     text-align: start;
     cursor: pointer;
 }
-.wf-library-folder-name {
+.wf-library-folder-name, .wf-library-card-title {
     display: -webkit-box;
     min-width: 0;
     overflow: hidden;
@@ -923,11 +926,14 @@
 .wf-library-sort-check { width: 14px; }
 
 .wf-notebook {
-    --wf-editor-control-background: hsl(210, 20%, 98%);
+    --wf-editor-background: var(--wf-light-surface);
     --wf-dock-button-size: 40px;
 }
 .wf-notebook:has(.tl-container.tl-theme__dark) {
-    --wf-editor-control-background: hsl(240, 5%, 6.5%);
+    --wf-editor-background: hsl(240, 5%, 6.5%);
+}
+.wf-notebook .tl-container.tl-theme__light {
+    --tl-color-background: var(--wf-editor-background);
 }
 :is(.wf-notebook-header, .wf-dock) {
     position: fixed;
@@ -939,7 +945,7 @@
     align-items: center;
     padding: 2px;
     border-radius: 8px;
-    background: var(--wf-editor-control-background);
+    background: var(--wf-editor-background);
     --wf-chrome-hover: color-mix(in srgb, var(--gray-f) 7%, transparent);
 }
 .wf-notebook-header {
@@ -1024,6 +1030,7 @@
 }
 .wf-notebook-header > .wf-editor-icon[data-tooltip]::after { left: 0; transform: none; }
 .wf-library-tool.wf-library-tool--end[data-tooltip]::after { left: auto; right: 0; transform: none; }
+.wf-library-heading .wf-library-tool[data-tooltip]::after { left: 0; transform: none; }
 
 .wf-page-picker {
     z-index: 255;

@@ -310,7 +310,7 @@
                 <p class="mt-2 text-[14px]" style="color: var(--gray-b)">
                     Signed in as <span style="color: var(--gray-f)">{userLabel}</span>
                 </p>
-                <button onclick={() => void signOut().then(refreshUser)} class="wf-link mt-4 cursor-pointer">
+                <button onclick={() => void signOut().then(refreshUser)} class="wf-link wf-account-action mt-4 cursor-pointer">
                     Sign out →
                 </button>
                 <AccountDataControls />
@@ -332,7 +332,7 @@
                 <p class="mt-2 text-[14px]" style="color: var(--gray-b)">
                     Signed in to your <span style="color: var(--gray-f)">self-hosted</span> server.
                 </p>
-                <button onclick={() => void signOut().then(refreshUser)} class="wf-link mt-4 cursor-pointer">
+                <button onclick={() => void signOut().then(refreshUser)} class="wf-link wf-account-action mt-4 cursor-pointer">
                     Sign out →
                 </button>
             {:else}

@@ -478,6 +478,80 @@ test('Library metadata shows a separator only when there is a second value', asy
     await expect(metadata).toHaveText('1 page')
 })
 
+test('light pages share header sizing and the notebook opens on the same background', async ({
+    page, context, request, baseURL,
+}) => {
+    const { first, doc, write } = notebook(request)
+    const user = 'shared-chrome-' + doc
+    await write(user, 'Light notebook')
+    await signIn(context, baseURL!, user)
+
+    for (const [width, fontSize] of [[1440, '16px'], [390, '14px']] as const) {
+        await page.setViewportSize({ width, height: 900 })
+        for (const url of ['/', '/docs', '/install', '/settings', '/library']) {
+            await page.goto(url)
+            const header = page.getByRole('banner')
+            await expect(header.getByRole('link', { name: 'Settings', exact: true })).toHaveCSS('font-size', fontSize)
+            await expect(page.locator(':is(.wf-home, .wf-light-site, .wf-library)')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+            if (url === '/settings') {
+                await expect(page.getByRole('main').getByRole('button', { name: /Sign out/ })).toHaveCSS('font-size', fontSize)
+            }
+        }
+        const account = page.getByRole('navigation', { name: 'Library account' })
+        await expect(account.getByRole('button', { name: 'Sign out' })).toHaveCSS('font-size', fontSize)
+        if (width === 1440) await expect(account.getByText(user)).toHaveCSS('font-size', fontSize)
+    }
+
+    await page.getByRole('link', { name: 'Light notebook', exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(`/app/${doc}/${first}$`))
+    await expect(page.locator('.wf-editor-surface').first()).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+    await expect(page.locator('.tl-background')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+})
+
+test('Library levels share the compact toolbar and contain long names on a narrow screen', async ({
+    page, context, request, baseURL,
+}) => {
+    const user = 'library-long-names-' + crypto.randomUUID()
+    const folder = crypto.randomUUID()
+    const nested = crypto.randomUUID()
+    const folderName = 'Field notes from the northern shoreline and western watershed'
+    const noteName = 'UnbrokenNotebookName'.repeat(7)
+    const response = await request.put('/api/documents', { headers: auth(user), data: { documents: [
+        { id: folder, name: folderName, type: 'folder', parent: '', pages: [] },
+        { id: nested, name: 'Empty folder', type: 'folder', parent: folder, pages: [] },
+        { id: crypto.randomUUID(), name: noteName, type: 'notebook', parent: folder, pages: [{ id: crypto.randomUUID() }] },
+    ] } })
+    expect(response.ok()).toBe(true)
+    await signIn(context, baseURL!, user)
+    await page.setViewportSize({ width: 320, height: 900 })
+    await page.goto('/library')
+    await page.addStyleTag({ content: 'html { font-size: 130%; }' })
+
+    const tools = page.getByRole('group', { name: 'Library tools' })
+    const checkLayout = async () => {
+        await expect(tools.locator('svg')).toHaveCount(4)
+        const create = tools.getByRole('button', { name: 'New notebook' })
+        await expect(create).toHaveCSS('width', '44px')
+        await expect(create.locator('svg')).toHaveCSS('width', '16px')
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    }
+
+    await expect(page.getByRole('link', { name: 'Back to Home' })).toBeVisible()
+    const folderButton = page.getByRole('button', { name: folderName, exact: true })
+    await expect(folderButton).toHaveAttribute('title', folderName)
+    await expect(folderButton).toHaveText(folderName)
+    await checkLayout()
+    await folderButton.click()
+    await expect(page.getByRole('heading', { name: folderName, exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Back to Library' })).toBeVisible()
+    await expect(page.getByRole('link', { name: noteName, exact: true }).getByText(noteName)).toHaveCSS('-webkit-line-clamp', '2')
+    await checkLayout()
+    await page.getByRole('button', { name: 'Empty folder', exact: true }).click()
+    await expect(page.getByText('This folder is empty.')).toBeVisible()
+    await expect(page.getByRole('navigation', { name: 'Folder path' }).getByRole('button', { name: folderName })).toBeVisible()
+    await checkLayout()
+})
+
 test('the empty Library can create and open a first notebook', async ({ page, context, baseURL }) => {
     await signIn(context, baseURL!, 'metadata-empty-' + crypto.randomUUID())
     await page.goto('/library')

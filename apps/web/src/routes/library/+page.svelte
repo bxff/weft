@@ -17,6 +17,7 @@
     import AuthImg from '$lib/components/AuthImg.svelte'
     import { assetHeadersMatchSelection, authHeaders, clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
     import PdfRevision from '$lib/components/PdfRevision.svelte'
+    import SiteHeader from '$lib/components/SiteHeader.svelte'
     import { importName, importSession } from '$lib/document-import'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
 
@@ -576,10 +577,6 @@
         return trail
     })
 
-    function docCount(folderId: string): number {
-        return docs.filter((d) => d.parent === folderId).length
-    }
-
     // The caption shows the sort value when it adds to the page count.
     function sortCaption(doc: DocumentInfo): string {
         switch (sortMode) {
@@ -640,12 +637,11 @@
             </div>
         </div>
     {/if}
-    <header>
-        <div class="mx-auto flex max-w-[1280px] items-center justify-between px-4 py-4">
-            <a href="/" class="wf-wordmark select-none">weft</a>
-            <nav class="wf-library-account" aria-label="Library account">
+    <div class="mx-auto max-w-[1280px] p-4">
+        <SiteHeader>
+            {#snippet libraryAccount()}
                 {#if userLabel}
-                    <span class="wf-library-account-label hidden truncate sm:inline">{userLabel}</span>
+                    <span class="wf-library-account-label hidden truncate sm:inline" title={userLabel}>{userLabel}</span>
                 {/if}
                 <a href="/settings" class="wf-nav">Settings</a>
                 {#if viewScope && userLabel}
@@ -653,22 +649,13 @@
                 {:else if checkingAccount}
                     <span class="invisible wf-nav" aria-hidden="true">Sign out</span>
                 {/if}
-            </nav>
-        </div>
-    </header>
+            {/snippet}
+        </SiteHeader>
+    </div>
 
     {#if viewScope}<StorageBanner />{/if}
 
-    {#snippet importPicker(compact: boolean)}
-        <label class={compact ? 'wf-library-tool' : 'wf-library-action cursor-pointer'} data-tooltip={compact ? 'Import files' : undefined}>
-            <Upload size={20} aria-hidden="true" />
-            {#if !compact}Import files{/if}
-            <input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision} aria-label="Import files"
-                onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
-        </label>
-    {/snippet}
-
-    {#snippet creationControls(compact: boolean)}
+    {#snippet creationControls()}
         {#if creating}
             <!-- svelte-ignore a11y_autofocus -->
             <input
@@ -688,44 +675,39 @@
             </button>
             <button class="wf-library-action cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
         {:else}
-            {#if compact}
-                <div class="wf-library-tools" role="group" aria-label="Library tools">
-                    <button class="wf-library-tool" aria-label="New notebook" data-tooltip="New notebook" onclick={() => startCreate('notebook')}>
-                        <SquarePen size={20} aria-hidden="true" />
-                    </button>
-                    {@render importPicker(true)}
-                    <button class="wf-library-tool" aria-label="New folder" data-tooltip="New folder" onclick={() => startCreate('folder')}>
-                        <FolderPlus size={20} aria-hidden="true" />
-                    </button>
-                    {#if notebooks.length}
-                        <DropdownMenu.Root>
-                            <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" data-testid="library-sort"
-                                aria-label="Sort documents" data-tooltip="Sort documents">
-                                <ArrowDownUp size={20} aria-hidden="true" />
-                            </DropdownMenu.Trigger>
-                            <DropdownMenu.Portal>
-                                <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
-                                    <DropdownMenu.RadioGroup value={sortMode} onValueChange={value => setSort(value as SortMode)}>
-                                        {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
-                                            <DropdownMenu.RadioItem value={mode}>
-                                                <span class="wf-library-sort-check" aria-hidden="true">
-                                                    {#if sortMode === mode}<Check size={14} />{/if}
-                                                </span>
-                                                {label}
-                                            </DropdownMenu.RadioItem>
-                                        {/each}
-                                    </DropdownMenu.RadioGroup>
-                                </DropdownMenu.Content>
-                            </DropdownMenu.Portal>
-                        </DropdownMenu.Root>
-                    {/if}
-                </div>
-            {:else}
-                <button class="wf-library-action wf-library-action--primary cursor-pointer" onclick={() => startCreate('notebook')}>
-                    <SquarePen size={20} aria-hidden="true" /> New notebook
+            <div class="wf-library-tools" role="group" aria-label="Library tools">
+                <button class="wf-library-tool" aria-label="New notebook" data-tooltip="New notebook" onclick={() => startCreate('notebook')}>
+                    <SquarePen size={16} aria-hidden="true" />
                 </button>
-                {@render importPicker(false)}
-            {/if}
+                <label class="wf-library-tool" data-tooltip="Import files">
+                    <Upload size={16} aria-hidden="true" />
+                    <input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision} aria-label="Import files"
+                        onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
+                </label>
+                <button class="wf-library-tool" aria-label="New folder" data-tooltip="New folder" onclick={() => startCreate('folder')}>
+                    <FolderPlus size={16} aria-hidden="true" />
+                </button>
+                <DropdownMenu.Root>
+                    <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" data-testid="library-sort"
+                        aria-label="Sort documents" data-tooltip="Sort documents">
+                        <ArrowDownUp size={16} aria-hidden="true" />
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                        <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
+                            <DropdownMenu.RadioGroup value={sortMode} onValueChange={value => setSort(value as SortMode)}>
+                                {#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
+                                    <DropdownMenu.RadioItem value={mode}>
+                                        <span class="wf-library-sort-check" aria-hidden="true">
+                                            {#if sortMode === mode}<Check size={14} />{/if}
+                                        </span>
+                                        {label}
+                                    </DropdownMenu.RadioItem>
+                                {/each}
+                            </DropdownMenu.RadioGroup>
+                        </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+            </div>
         {/if}
     {/snippet}
 
@@ -751,27 +733,8 @@
                 <p class="text-gray-7">Couldn’t load your notebooks.</p>
                 <button onclick={() => checkAgain()} class="wf-link mt-5 inline-block cursor-pointer">Retry</button>
             </div>
-        {:else if viewScope && docs.length === 0}
-            <!-- A successful empty list is the setup state. -->
-            <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
-                <div role="status">
-                    <h2 class="text-2xl font-bold" style="color: var(--gray-f)">{setupMessages[setupState][0]}</h2>
-                    <p class="mt-3 text-sm leading-relaxed text-gray-7">{setupMessages[setupState][1]}</p>
-                </div>
-                {#if setupState !== 'checking'}
-                    <div class="mt-5 flex flex-wrap items-center justify-center gap-4">
-                        {#if setupState === 'active' || setupState === 'contacted'}
-                            <a href="/settings" class="wf-link">Sync settings</a>
-                        {:else}
-                            <a href="/install" class="wf-link">Setup instructions &rarr;</a>
-                        {/if}
-                        <button onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
-                    </div>
-                {/if}
-                <div class="mt-4 flex flex-wrap items-center justify-center gap-2">{@render creationControls(false)}</div>
-            </div>
         {:else if viewScope}
-            {#if setupFlow}
+            {#if setupFlow && docs.length}
                 <div class="flex flex-wrap items-baseline justify-between gap-2 pt-4 text-sm text-gray-7">
                     <p>Notebook names can appear before their pages and files finish uploading.</p>
                     <button onclick={finishSetupView} class="wf-link cursor-pointer">Dismiss</button>
@@ -779,7 +742,11 @@
             {/if}
             <div class="wf-library-toolbar">
                 <div class="wf-library-heading">
-                    {#if breadcrumb.length}
+                    {#if !breadcrumb.length}
+                        <a href="/" class="wf-library-tool" aria-label="Back to Home" data-tooltip="Back to Home">
+                            <ArrowLeft size={18} aria-hidden="true" />
+                        </a>
+                    {:else}
                         <nav aria-label="Folder path" class="wf-library-path">
                             <button
                                 type="button"
@@ -807,7 +774,7 @@
                             {#if breadcrumb.length > 1}
                                 <ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />
                                 {#each breadcrumb.slice(0, -1) as crumb (crumb.id)}
-                                    <button type="button" class="wf-library-ancestor" onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
+                                    <button type="button" class="wf-library-ancestor" title={crumb.name} onclick={() => setFolder(crumb.id)}>{crumb.name}</button>
                                     <ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />
                                 {/each}
                             {/if}
@@ -818,15 +785,38 @@
                     </h1>
                 </div>
                 <div class="flex flex-wrap items-center gap-2 text-sm">
-                    {@render creationControls(true)}
+                    {@render creationControls()}
                 </div>
             </div>
+
+            {#if docs.length === 0}
+                <!-- A successful empty list is the setup state. -->
+                <div class="mx-auto mt-24 max-w-md border p-10 text-center" style="border-color: var(--gray-2); border-radius: var(--radius); background: var(--gray-1)">
+                    <div role="status">
+                        <h2 class="text-2xl font-bold" style="color: var(--gray-f)">{setupMessages[setupState][0]}</h2>
+                        <p class="mt-3 text-sm leading-relaxed text-gray-7">{setupMessages[setupState][1]}</p>
+                    </div>
+                    {#if setupState !== 'checking'}
+                        <div class="mt-5 flex flex-wrap items-center justify-center gap-4">
+                            {#if setupState === 'active' || setupState === 'contacted'}
+                                <a href="/settings" class="wf-link">Sync settings</a>
+                            {:else}
+                                <a href="/install" class="wf-link">Setup instructions &rarr;</a>
+                            {/if}
+                            <button onclick={() => checkAgain()} class="wf-link cursor-pointer">Check again</button>
+                        </div>
+                    {/if}
+                </div>
+            {:else if !folders.length && !notebooks.length}
+                <p class="py-12 text-sm text-gray-7">This folder is empty.</p>
+            {/if}
 
             {#if folders.length}
                 <div class="wf-library-grid wf-library-folders">
                     {#each folders as folder (folder.id)}
                         <button
                             class="wf-library-folder"
+                            title={folder.name}
                             data-drop-target={dropTarget === folder.id}
                             onclick={() => setFolder(folder.id)}
                             ondragover={(e) => {
@@ -844,7 +834,6 @@
                         >
                             <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
                             <span class="wf-library-folder-name">{folder.name}</span>
-                            <span class="ml-auto shrink-0 text-[11px] text-gray-7">{docCount(folder.id)}</span>
                         </button>
                     {/each}
                 </div>
@@ -927,7 +916,7 @@
                                     />
                                 {/key}
                             </div>
-                            <div class="wf-library-card-title truncate">
+                            <div class="wf-library-card-title" title={doc.name}>
                                 {doc.name}
                                 {#if doc.type !== 'notebook'}<span class="sr-only">({doc.type.toUpperCase()})</span>{/if}
                             </div>
