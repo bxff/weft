@@ -15,8 +15,14 @@ Weft copies notes onto pages that match exactly and appear only once in each PDF
 
 Each PDF can be up to 650 pages and 32 MiB. Sync the original pages before revising the PDF. To send the draft back to the tablet, its companion must support PDF import.
 
+## Storage limits
+
+The relay has two storage limits per account. By default, notes, ink, images, and edit history share 1 GiB. Source PDFs and the tablet’s PDF previews of EPUBs share another 3 GiB. Operators can change both limits. Your account’s PDF and book allowance is shown in [Settings → Storage & sync](/settings).
+
+When a tablet uploads a PDF that would exceed its allowance, Weft makes room by removing server copies of backgrounds from tablet documents opened less recently than the one being uploaded, oldest first. The originals stay on the tablet. Handwriting and history stay on the relay. PDFs imported through the browser are kept. If removing eligible files wouldn’t free enough space, the relay declines the upload and keeps the existing files. A full notes allowance can also prevent new edits from uploading.
+
+A notebook can stay unopened for more than 50 days on Weft. The proposed 50-day window for free accounts has only been tested in an [offline simulation](https://github.com/bxff/weft/blob/main/docs/retention-shadow.md).
+
 ## Missing PDF background
 
-If you can see the handwriting but the PDF is blank, open the document on the connected tablet. Then choose **Check again** under [Settings → Storage & sync](/settings). For EPUBs, the tablet sends a PDF preview when you open the book.
-
-Check whether the PDF or its folder is excluded from sync before waiting for it to upload.
+If the handwriting is visible but the PDF is blank, open the document on the connected tablet so it can upload the background again. In [Storage & sync](/settings), check that the document and its folder are included, then choose **Check again** to see whether the file has reached the relay.

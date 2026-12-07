@@ -228,13 +228,11 @@
 
         <p class="my-4">
             <span style="color: var(--gray-f)">Options.</span>
-            Sensible defaults; adjust only if you need to.
         </p>
         <div class="my-4 flex flex-col gap-3 text-[14px]">
             <label class="flex items-center gap-2.5">
                 <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
-                <span style="color: var(--gray-b)">Survive firmware updates</span>
-                <span class="text-[12px]" style="color: var(--gray-6)">(reinstalls after a reMarkable update)</span>
+                <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
             </label>
             <label class="flex items-center gap-2.5">
                 <span style="color: var(--gray-b)">Tablet → web delay</span>
@@ -274,10 +272,16 @@
             Names can appear before their pages and files finish uploading.
         </p>
 
-        <p class="my-4 text-gray-7">
-            After a reMarkable software update the daemon's boot guard restores itself
-            automatically. If the app shows "tablet unreachable", run
-            <code class="wf-icode">bunx @bxff/weft doctor</code>.
+        <h2 id="firmware-updates" class="mt-6" style="color: var(--gray-f)">After a firmware update</h2>
+        <p class="my-4">
+            reMarkable installs the firmware. With automatic repair enabled, Weft tries to restore its sync service
+            after the update. Before Weft starts, it checks whether it understands the tablet’s sync interface.
+            If the check fails, Weft stops and tries to start reMarkable’s sync service.
+        </p>
+        <p class="my-4">
+            Verify that a notebook syncs after the tablet restarts. If it doesn’t, connect the tablet by USB
+            and run <code class="wf-icode">bunx @bxff/weft doctor</code>. Keep a current backup before updating.
+            If the tablet itself won’t start, follow <a href="https://support.remarkable.com/articles/Knowledge/Software-recovery" class="wf-link">reMarkable’s software recovery guide</a>.
         </p>
     </main>
 
