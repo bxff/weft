@@ -1,6 +1,5 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { Download, Trash2 } from '@lucide/svelte'
     import { connection, watchRelayChange } from '$lib/settings'
     import { guardedAccountEmail, guardedBearer, guardedPageScope, hostedAccountRequest, type GuardedPageScope } from '$lib/auth'
 
@@ -125,37 +124,34 @@
     }
 </script>
 
-{#if enabled}
+{#if enabled || canDelete}
     <div>
-        <button type="button" class="wf-account-row" aria-labelledby="account-export-label"
-            aria-describedby="account-export-description" onclick={() => void download()} disabled={busy}>
-            <Download size={17} aria-hidden="true" />
-            <span class="wf-account-row-copy">
-                <span id="account-export-label">{busy ? 'Preparing download…' : 'Download synced notebooks'}</span>
-                <span id="account-export-description" class="wf-account-description">
-                    Includes browser edits, available source files, and templates. Skips On tablet,
-                    Fetching, excluded and trashed items, and edit history.
-                </span>
-            </span>
-        </button>
-        {#if status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
-        {#if error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
-    </div>
-{/if}
-
-{#if canDelete}
-    <div>
-        <button type="button" class="wf-account-row wf-account-row--danger" aria-haspopup="dialog" onclick={beginDeletion}>
-            <Trash2 size={17} aria-hidden="true" />
-            <span>Delete account</span>
-        </button>
-        {#if emailUnavailable}
+        <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            {#if enabled}
+                <button type="button" class="wf-link cursor-pointer text-[14px] disabled:cursor-default disabled:opacity-60"
+                    onclick={() => void download()} disabled={busy}>
+                    {busy ? 'Preparing export…' : 'Export'}
+                </button>
+            {/if}
+            {#if canDelete}
+                <button type="button" class="wf-link cursor-pointer text-[14px]" style="color: var(--red)"
+                    aria-haspopup="dialog" onclick={beginDeletion}>
+                    Delete account
+                </button>
+            {/if}
+        </div>
+        {#if enabled && status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
+        {#if enabled && error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
+        {#if canDelete && emailUnavailable}
             <p class="wf-account-feedback" role="status">
                 We couldn’t verify an email for this account. You can <a class="wf-link" href="/privacy">request deletion by email</a>.
             </p>
         {/if}
-        {#if deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
+        {#if canDelete && deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
     </div>
+{/if}
+
+{#if canDelete}
     <dialog bind:this={dialog} class="wf-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
         oncancel={(event) => { if (deleting) event.preventDefault() }}
         onclose={clearConfirmation}>
