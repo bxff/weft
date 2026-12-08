@@ -101,9 +101,14 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         if (highlighter || points.length === 1 || flat) {
             const style = render ? styleAt(0) : undefined
             const rawWidth = style?.width ?? widthAt(0)
+            const localWidth = rawWidth * RM_SCALE
+            // The constant-width Fineliner exports its recorded width directly.
+            // Keep the existing minimum for a multi-point flat stroke.
             const width = flat && points.length > 1
-                ? Math.max(0.25, Math.round(Math.max(0.1, rawWidth * RM_SCALE) * wScale * 4) / 4)
-                : Math.max(0.2, rawWidth * RM_SCALE * wScale)
+                ? Math.max(0.25, meta.rmBrush === 'fineliner'
+                    ? localWidth * wScale
+                    : Math.round(Math.max(0.1, localWidth) * wScale * 4) / 4)
+                : Math.max(0.2, localWidth * wScale)
             const bounds = cachedBounds ?? Box.FromPoints(points).expandBy(width / 2)
             if (!style) return { bounds }
             const p = points[0]!
