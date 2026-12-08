@@ -1,8 +1,9 @@
 import type { ReactElement } from 'react'
 import { Box, DrawShapeUtil, getPointsFromDrawSegments, type SvgExportContext, type TLDrawShape } from 'tldraw'
 import {
-    decodeRmPointData,
+    readRmPointData,
     getStyleFn,
+    getWidthFn,
     isRmBrush,
     RM_COLORS,
     RM_SCALE,
@@ -74,11 +75,16 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
             return
         }
         if (!points.length) return
-        const rmData = decodeRmPointData(meta.rmPointData)
-        if (!rmData.length) return
+        const rmData = readRmPointData(meta.rmPointData)
+        if (!rmData) return
         const styleFn = getStyleFn(meta.rmBrush)
+        const widthFn = getWidthFn(meta.rmBrush)
         const color = typeof meta.rmColor === 'string' && Object.hasOwn(RM_COLORS, meta.rmColor) ? meta.rmColor : 'black'
         const base = RM_COLORS[color]!
+        const styleAt = (offset: number) =>
+            styleFn(base, rmData[offset + 2]! / 4, rmData[offset + 3]! / 255, rmData[offset]! / 4)
+        const widthAt = (offset: number) =>
+            widthFn(rmData[offset + 2]! / 4, rmData[offset + 3]! / 255)
 
         // Highlighter: one path per stroke, not per-segment lines. Per-segment
         // opacity would stack toward opaque at overlapping round-cap joints
@@ -87,16 +93,19 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         const highlighter = meta.rmBrush === 'highlighter'
         // These pens use a constant color and opacity. A uniform native width
         // makes the entire stroke one paint operation at every zoom level.
-        const flat = (meta.rmBrush === 'fineliner' || meta.rmBrush === 'calligraphy' ||
-            meta.rmBrush === 'marker' || meta.rmBrush === 'shader') && rmData.every(p => p.width === rmData[0]!.width)
+        let flat = meta.rmBrush === 'fineliner' || meta.rmBrush === 'calligraphy' ||
+            meta.rmBrush === 'marker' || meta.rmBrush === 'shader'
+        for (let offset = 6; flat && offset < rmData.length; offset += 4) {
+            flat = rmData[offset] === rmData[2]
+        }
         if (highlighter || points.length === 1 || flat) {
-            const rm = rmData[0]!
-            const style = styleFn(base, rm.width / 4, rm.pressure / 255, rm.speed / 4)
+            const style = render ? styleAt(0) : undefined
+            const rawWidth = style?.width ?? widthAt(0)
             const width = flat && points.length > 1
-                ? Math.max(0.25, Math.round(Math.max(0.1, style.width * RM_SCALE) * wScale * 4) / 4)
-                : Math.max(0.2, style.width * RM_SCALE * wScale)
+                ? Math.max(0.25, Math.round(Math.max(0.1, rawWidth * RM_SCALE) * wScale * 4) / 4)
+                : Math.max(0.2, rawWidth * RM_SCALE * wScale)
             const bounds = cachedBounds ?? Box.FromPoints(points).expandBy(width / 2)
-            if (!render) return { bounds }
+            if (!style) return { bounds }
             const p = points[0]!
             return { bounds, element: (
                 <svg className={highlighter ? 'weft-highlighter' : undefined}
@@ -122,12 +131,15 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         const styles: ReturnType<typeof styleFn>[] = []
         let minW = Infinity, maxW = -Infinity
         for (let i = 0; i < n; i++) {
-            const rm = rmData[Math.min(i, rmData.length - 1)]!
-            const style = styleFn(base, rm.width / 4, rm.pressure / 255, rm.speed / 4)
-            style.width = Math.max(0.1, style.width * RM_SCALE) * wScale
-            minW = Math.min(minW, style.width)
-            maxW = Math.max(maxW, style.width)
-            if (render) styles.push(style)
+            const offset = Math.min(i * 4, rmData.length - 4)
+            const style = render ? styleAt(offset) : undefined
+            const width = Math.max(0.1, (style?.width ?? widthAt(offset)) * RM_SCALE) * wScale
+            minW = Math.min(minW, width)
+            maxW = Math.max(maxW, width)
+            if (style) {
+                style.width = width
+                styles.push(style)
+            }
         }
         const wStep = Math.max(0.25, (maxW - minW) / 4)
         const paintWidth = (width: number) => Math.max(0.2, Math.round(Math.max(0.2, width) / wStep) * wStep)

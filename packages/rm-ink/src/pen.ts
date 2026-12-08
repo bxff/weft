@@ -33,8 +33,17 @@ export interface LineStyle {
 export type Rgb = [number, number, number]
 
 type StyleFn = (base: Rgb, width: number, pressure: number, speed: number) => LineStyle
+type WidthFn = (width: number, pressure: number) => number
 
 const rgb = (c: Rgb) => `rgb(${c[0]},${c[1]},${c[2]})`
+const unchangedWidth: WidthFn = (width) => width
+const markerWidth: WidthFn = (width) => width * 0.7
+const pencilWidth: WidthFn = (width) => width * 0.58
+const ballpointWidth: WidthFn = (width, pressure) => Math.max(0.5, width + (pressure - 1) * (width / 2))
+const brushWidth: WidthFn = (width, pressure) => {
+    const modWidth = width * 0.75
+    return Math.max(0.5, modWidth + (pressure - 1) * (modWidth * 0.75))
+}
 
 /** Blend toward white by (1 - factor): rmrl's pressure-shading rule. */
 function pressureBlend(base: Rgb, factor: number): string {
@@ -42,20 +51,28 @@ function pressureBlend(base: Rgb, factor: number): string {
     return `rgb(${ch(base[0])},${ch(base[1])},${ch(base[2])})`
 }
 
-export const finelinerStyle: StyleFn = (base, width) => ({ width, color: rgb(base), opacity: 1 })
+export const finelinerStyle: StyleFn = (base, width) => ({
+    width,
+    color: rgb(base),
+    opacity: 1,
+})
 export const calligraphyStyle = finelinerStyle
 
 export const ballpointStyle: StyleFn = (base, width, pressure) => ({
-    width: Math.max(0.5, width + (pressure - 1) * (width / 2)),
+    width: ballpointWidth(width, pressure),
     color: rgb(base),
     opacity: 1,
 })
 
 /** Marker renders at width * 0.7. Inverse below. */
-export const markerStyle: StyleFn = (base, width) => ({ width: width * 0.7, color: rgb(base), opacity: 1 })
+export const markerStyle: StyleFn = (base, width) => ({
+    width: markerWidth(width, 0),
+    color: rgb(base),
+    opacity: 1,
+})
 
 export const pencilStyle: StyleFn = (base, width, pressure) => ({
-    width: width * 0.58,
+    width: pencilWidth(width, 0),
     color: pressureBlend(base, pressure),
     opacity: 1,
 })
@@ -67,11 +84,9 @@ export const mechPencilStyle: StyleFn = (base, width, pressure) => ({
 })
 
 export const brushStyle: StyleFn = (base, width, pressure, speed) => {
-    const modWidth = width * 0.75
-    const delta = (pressure - 1) * (modWidth * 0.75)
     const pressMod = pressure * (2 - speed / 75)
     return {
-        width: Math.max(0.5, modWidth + delta),
+        width: brushWidth(width, pressure),
         color: pressureBlend(base, pressMod / 2),
         opacity: 1,
     }
@@ -84,7 +99,11 @@ export const highlighterStyle: StyleFn = (base, width) => ({
     opacity: 0.392,
 })
 
-export const shaderStyle: StyleFn = (base, width) => ({ width, color: rgb(base), opacity: 0.1 })
+export const shaderStyle: StyleFn = (base, width) => ({
+    width,
+    color: rgb(base),
+    opacity: 0.1,
+})
 
 const STYLE_FNS: Record<RmBrush, StyleFn> = {
     fineliner: finelinerStyle,
@@ -104,6 +123,23 @@ export function isRmBrush(value: unknown): value is RmBrush {
 
 export function getStyleFn(brush: RmBrush): StyleFn {
     return STYLE_FNS[brush] ?? finelinerStyle
+}
+
+const WIDTH_FNS: Record<RmBrush, WidthFn> = {
+    fineliner: unchangedWidth,
+    ballpoint: ballpointWidth,
+    marker: markerWidth,
+    pencil: pencilWidth,
+    mechanicalPencil: unchangedWidth,
+    brush: brushWidth,
+    calligraphy: unchangedWidth,
+    highlighter: unchangedWidth,
+    shader: unchangedWidth,
+}
+
+/** Geometry can compute stroke bounds without constructing per-point colors. */
+export function getWidthFn(brush: RmBrush): WidthFn {
+    return WIDTH_FNS[brush]
 }
 
 // ============================================================

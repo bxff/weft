@@ -6,7 +6,7 @@
  */
 
 import { compressLegacySegments, type TLDrawShape, type TLShapeId, type TLShapePartial } from 'tldraw'
-import type { Line, Point } from '@weft/rm-format'
+import type { Line } from '@weft/rm-format'
 import { RM_SCALE } from './pen'
 import { penToBrush, penColorName } from './palette'
 
@@ -17,7 +17,13 @@ export interface RmPointMeta {
     pressure: number
 }
 
-export function encodeRmPointData(data: RmPointMeta[]): string {
+// TypeScript's ES2022 library omits the newer built-ins. Keep the fallback for
+// browsers and runtimes without them.
+const byteArray = Uint8Array as typeof Uint8Array & {
+    fromBase64?: (value: string) => Uint8Array<ArrayBuffer>
+}
+
+export function encodeRmPointData(data: readonly RmPointMeta[]): string {
     const buf = new Float32Array(data.length * 4)
     for (let i = 0; i < data.length; i++) {
         buf[i * 4 + 0] = data[i]!.speed
@@ -25,41 +31,74 @@ export function encodeRmPointData(data: RmPointMeta[]): string {
         buf[i * 4 + 2] = data[i]!.width
         buf[i * 4 + 3] = data[i]!.pressure
     }
-    const bytes = new Uint8Array(buf.buffer)
+    const bytes = new Uint8Array(buf.buffer) as Uint8Array<ArrayBuffer> & {
+        toBase64?: () => string
+    }
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64()
     let binary = ''
-    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!)
+    // Chunk the fallback to stay below engine argument limits on long strokes.
+    for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+    }
     return btoa(binary)
 }
 
+/** Read packed metadata without allocating one object per point. */
+export function readRmPointData(encoded: string): Float32Array | undefined {
+    if (!encoded) return
+    let bytes: Uint8Array<ArrayBuffer>
+    try {
+        if (typeof byteArray.fromBase64 === 'function') {
+            bytes = byteArray.fromBase64(encoded)
+        } else {
+            const binary = atob(encoded)
+            bytes = new Uint8Array(binary.length)
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+        }
+    } catch {
+        return
+    }
+    if (!bytes.length || bytes.length % 16 !== 0) return
+    const buf = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)
+    if (buf.every(Number.isFinite)) return buf
+}
+
 export function decodeRmPointData(encoded: string): RmPointMeta[] {
-    if (!encoded) return []
-    let binary: string
-    try { binary = atob(encoded) } catch { return [] }
-    if (binary.length % 16 !== 0) return [] // four float32 fields per point
-    const bytes = new Uint8Array(binary.length)
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-    const buf = new Float32Array(bytes.buffer)
-    if (!buf.every(Number.isFinite)) return []
+    const buf = readRmPointData(encoded)
+    if (!buf) return []
     const out: RmPointMeta[] = []
     for (let i = 0; i < buf.length; i += 4) {
-        out.push({ speed: buf[i]!, direction: buf[i + 1]!, width: buf[i + 2]!, pressure: buf[i + 3]! })
+        out.push({
+            speed: buf[i]!,
+            direction: buf[i + 1]!,
+            width: buf[i + 2]!,
+            pressure: buf[i + 3]!,
+        })
     }
     return out
 }
 
 /** Partial tldraw shape record for one RM line. Returns null for erasers. */
-export function lineToDrawShape(shapeId: TLShapeId, line: Line): (TLShapePartial<TLDrawShape> & { x: number; y: number }) | null {
+export function lineToDrawShape(
+    shapeId: TLShapeId,
+    line: Line,
+): (TLShapePartial<TLDrawShape> & { x: number; y: number }) | null {
     const brush = penToBrush(line.tool)
     if (!brush || line.points.length === 0) return null
 
-    const scaled = line.points.map((p) => ({ x: p.x * RM_SCALE, y: p.y * RM_SCALE }))
     let minX = Infinity
     let minY = Infinity
-    for (const p of scaled) {
-        if (p.x < minX) minX = p.x
-        if (p.y < minY) minY = p.y
+    for (const p of line.points) {
+        const x = p.x * RM_SCALE,
+            y = p.y * RM_SCALE
+        if (x < minX) minX = x
+        if (y < minY) minY = y
     }
-    const rel = scaled.map((p) => ({ x: p.x - minX, y: p.y - minY, z: 0.5 }))
+    const rel = line.points.map((p) => ({
+        x: p.x * RM_SCALE - minX,
+        y: p.y * RM_SCALE - minY,
+        z: 0.5,
+    }))
     const segments = compressLegacySegments([{ type: 'free' as const, points: rel }])
 
     return {
@@ -82,14 +121,7 @@ export function lineToDrawShape(shapeId: TLShapeId, line: Line): (TLShapePartial
             rmBrush: brush,
             rmColor: penColorName(line.color),
             rmThicknessScale: line.thicknessScale,
-            rmPointData: encodeRmPointData(
-                line.points.map((p: Point) => ({
-                    speed: p.speed,
-                    direction: p.direction,
-                    width: p.width,
-                    pressure: p.pressure,
-                })),
-            ),
+            rmPointData: encodeRmPointData(line.points),
         },
     }
 }

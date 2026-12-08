@@ -1,0 +1,126 @@
+import { expect, test } from "bun:test";
+import { END_MARKER, Pen, PenColor } from "@weft/rm-format";
+import { rasterizePaperProInk, type NativeStroke } from "../src/paper-pro";
+
+const camera = { width: 160, height: 128, x: 80, y: 10, scale: 1 };
+
+function stroke(
+  tool: Pen,
+  color = PenColor.BLUE,
+  cross = false,
+  argb?: number,
+): NativeStroke {
+  return {
+    ...(argb !== undefined ? { argb } : {}),
+    line: {
+      kind: "line",
+      tool,
+      color,
+      thicknessScale: 1,
+      startingLength: 0,
+      moveId: null,
+      timestamp: END_MARKER,
+      points: Array.from({ length: 39 }, (_, i) => ({
+        x: -31 + i * 1.6,
+        y: cross ? 52 - i * 0.72 : 21 + i * 0.49 + Math.sin(i / 3) * 2,
+        width: Math.round(28 + i * 0.8),
+        pressure: 25 + Math.round((i * 220) / 38),
+        speed: 9 + i * 3,
+        direction: 20 + i,
+      })),
+    },
+  };
+}
+
+const pens = [
+  [
+    "Pencil",
+    Pen.PENCIL_2,
+    "b2ab9d5a988d180f723848e5fef64cf1da9cbdc960bfe1dbbbd455c8d9f24271",
+  ],
+  [
+    "Ballpoint",
+    Pen.BALLPOINT_2,
+    "b2ab9d5a988d180f723848e5fef64cf1da9cbdc960bfe1dbbbd455c8d9f24271",
+  ],
+  [
+    "Mechanical Pencil",
+    Pen.MECHANICAL_PENCIL_2,
+    "41793992b2caa7ee5ab9b933b839230e69acebb29e8d86ee072c884b3a9ad1ae",
+  ],
+  [
+    "Shader",
+    Pen.SHADER,
+    "c205800581ab741c8d21152315709fc93a1e8306e5ed1d73a41bbe9c93549a37",
+  ],
+  [
+    "Marker",
+    Pen.MARKER_2,
+    "3cb24a801d21252acc48bb124ac4241173afddb099d95c90f97aae31e649346f",
+  ],
+  [
+    "Highlighter",
+    Pen.HIGHLIGHTER_2,
+    "3315c6d6afc012b8f1a4cff767dde8671c68eb73adcce4818d75aa5b270e32eb",
+  ],
+  [
+    "Paintbrush",
+    Pen.PAINTBRUSH_2,
+    "1992d19530453c465c19bc5c1467a5b8b38875bc6f90df926756fb96dd8c6fbf",
+  ],
+  [
+    "Calligraphy",
+    Pen.CALLIGRAPHY,
+    "683873f9385a9d05f0e1d0ae4a29e601d752de81b1559ff31655c13b0569e537",
+  ],
+  [
+    "Fineliner",
+    Pen.FINELINER_2,
+    "683873f9385a9d05f0e1d0ae4a29e601d752de81b1559ff31655c13b0569e537",
+  ],
+] as const;
+
+function digest(strokes: readonly NativeStroke[], view = camera) {
+  const pixels = rasterizePaperProInk(strokes, view);
+  return new Bun.CryptoHasher("sha256").update(pixels).digest("hex");
+}
+
+for (const [name, tool, expected] of pens) {
+  test(`Paper Pro ${name} synthetic pressure ramp`, () => {
+    expect(digest([stroke(tool)])).toBe(expected);
+  });
+}
+
+const marker = stroke(Pen.MARKER_2);
+const highlighter = stroke(Pen.HIGHLIGHTER_2, PenColor.YELLOW, true);
+
+test("Paper Pro Marker under Highlighter", () => {
+  expect(digest([marker, highlighter])).toBe(
+    "4981cb4bddfd4f6ae460700c3df239afbe8fa219042fd3e91ba313b7f20c3e6f",
+  );
+});
+
+test("Paper Pro Highlighter under Marker", () => {
+  expect(digest([highlighter, marker])).toBe(
+    "81302e0d9a042306bc23c5bab45b4045f19b434802cf913dd0fcedeb8907b1f7",
+  );
+});
+
+test("Paper Pro Shader uses the backing bytes of a zero-alpha custom Marker", () => {
+  const custom = stroke(Pen.MARKER_2, PenColor.HIGHLIGHT, false, 0x00d65923);
+  expect(digest([custom, stroke(Pen.SHADER, PenColor.MAGENTA, true)])).toBe(
+    "449e4f6cd2ae01646eeaa54ba2fcb6245e89bd11dd7c2e75fef3fbea789c15d2",
+  );
+});
+
+test("Paper Pro Pencil at fractional zoom", () => {
+  expect(digest([stroke(Pen.PENCIL_2)], { ...camera, scale: 1.915323 })).toBe(
+    "0552e417752a69a3aa97f904ea35571e790b35fffa331e4dcfbdbcf38a2c0410",
+  );
+});
+
+test("Paper Pro Marker crosses a tile edge", () => {
+  expect(digest([marker], { ...camera, scale: 2, x: 79, y: 20 })).toBe(
+    "c55d8e7877c3b658d9261bcc46ed994a0724ec09270e7a357acdd098f3a31596",
+  );
+});

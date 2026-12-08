@@ -1,10 +1,28 @@
 // bun apps/web/bench/ink.ts; synthetic only, no application/account/tablet access.
 import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
 import { chromium } from "playwright";
 import type { Renderer, Scene } from "./ink-renderer";
 const runs = Number(process.env.WEFT_BENCH_RUNS ?? 10);
+const shapes = Number(process.env.WEFT_BENCH_SHAPES ?? 1000);
+const captures = process.env.WEFT_BENCH_CAPTURE_DIR;
+const renderers = (process.env.WEFT_BENCH_RENDERERS ?? "stock,weft").split(
+  ",",
+) as Renderer[];
+const scenes = (process.env.WEFT_BENCH_SCENES ?? "plain,native").split(
+  ",",
+) as Scene[];
 if (!Number.isInteger(runs) || runs < 1)
   throw Error("WEFT_BENCH_RUNS must be positive");
+if (
+  !Number.isInteger(shapes) ||
+  shapes < 2 ||
+  shapes > 32_768 ||
+  renderers.some((mode) => !["stock", "weft"].includes(mode)) ||
+  scenes.some((scene) => !["plain", "native"].includes(scene))
+)
+  throw Error("Invalid benchmark configuration");
+if (captures) await mkdir(captures);
 const bundle = await Bun.build({
   entrypoints: ["apps/web/bench/ink-renderer.tsx"],
   target: "browser",
@@ -59,6 +77,7 @@ try {
       arch: process.arch,
       viewport: [1280, 800],
       runs,
+      shapes,
       note: "Native scene compares identical records; stock paint does not preserve tablet pressure/brush appearance.",
     }),
   );
@@ -70,12 +89,13 @@ try {
     moveMs: number;
     panP95Ms: number;
   }[] = [];
-  for (const scene of ["plain", "native"] as const) {
+  for (const scene of scenes) {
     let expected: string | undefined;
     for (let run = 0; run < runs; run++)
-      for (const renderer of (run % 2
-        ? ["weft", "stock"]
-        : ["stock", "weft"]) as Renderer[]) {
+      for (const renderer of [
+        ...renderers.slice(run % renderers.length),
+        ...renderers.slice(0, run % renderers.length),
+      ]) {
         const context = await browser.newContext({
           viewport: { width: 1280, height: 800 },
           deviceScaleFactor: 1,
@@ -91,13 +111,34 @@ try {
           await page.goto(server.url.origin);
           await page.waitForFunction(() => !!window.inkBench);
           const { fingerprint, ...metrics } = await page.evaluate(
-            ({ renderer, scene }) => window.inkBench.run(renderer, scene),
-            { renderer, scene },
+            ({ renderer, scene, shapes, capture }) =>
+              window.inkBench.run(renderer, scene, shapes, capture),
+            { renderer, scene, shapes, capture: !!captures },
           );
           if (expected !== undefined && fingerprint !== expected)
             throw Error("Unmatched input records");
           expected = fingerprint;
+          if (captures) {
+            await page.screenshot({
+              path: join(captures, `${scene}-${renderer}-${run}-open.png`),
+              timeout: 15000,
+            });
+            await page.evaluate(
+              (y) => window.inkBench.jump(y),
+              shapes >= 10000 ? -1300 : -100,
+            );
+            await page.screenshot({
+              path: join(captures, `${scene}-${renderer}-${run}-jump.png`),
+              timeout: 15000,
+            });
+            console.log(
+              JSON.stringify({ scene, renderer, run, fingerprint, ...metrics }),
+            );
+            continue;
+          }
           const row = { scene, renderer, run, ...metrics };
+          if (row.moveMs === undefined || row.panP95Ms === undefined)
+            throw Error("Missing motion metrics");
           rows.push(row);
           console.log(JSON.stringify(row));
         } finally {
@@ -105,8 +146,8 @@ try {
         }
       }
   }
-  for (const scene of ["plain", "native"])
-    for (const renderer of ["stock", "weft"]) {
+  for (const scene of captures ? [] : scenes)
+    for (const renderer of renderers) {
       const samples = rows.filter(
         (r) => r.scene === scene && r.renderer === renderer,
       );
