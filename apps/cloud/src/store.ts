@@ -303,7 +303,7 @@ type LegacySnapshotRecovery = {
   page: string;
   baseRevision: string;
   sha256: string;
-  reason: SnapshotRefusalReason;
+  reason: SnapshotRefusalReason | "stock-native-branch" | "stock-weft-head";
   size: number;
   createdAt: number;
 };
@@ -3396,6 +3396,103 @@ export class CloudStore {
         false, undefined, { textLineage: lineage.result }),
       merged: true,
     };
+  }
+
+  stockNativeAdmission(user: string, doc: string, page: string, token: string) {
+    if (!this.observationDevice(user, token)) return "unauthorized";
+    if (this.isDocExcluded(user, doc)) return "excluded";
+    if (!this.hasVisiblePage(user, doc, page)) return "unknown-page";
+    const retention = this.retentionState(user, doc);
+    if (retention && retention !== "ready") return "retention";
+    const catalogue = this.db.query<{ retired: string }, [string]>(`
+      SELECT retired_notebook_pages AS retired FROM documents WHERE user_id=?`).get(user);
+    const retired = JSON.parse(catalogue?.retired ?? "{}") as Record<string, string[]>;
+    return retired[doc]?.includes(page) ? "unknown-page" : null;
+  }
+
+  /** Preserve an unproven stock replacement outside the accepted page stream. */
+  ingestStockNativePage(
+    user: string, doc: string, page: string, token: string, captureId: string, bytes: Uint8Array, historical: boolean,
+    admit: (size: number) => void, checkQuota: (before: number, after: number) => void,
+  ) {
+    return this.publishPage(user, doc, page, () => {
+      const refused = this.stockNativeAdmission(user, doc, page, token);
+      if (refused) return { status: refused } as const;
+      const sha256 = sha256hex(bytes);
+      const publication = "stock-native:" + captureId;
+      const receipt = this.db.query<{ request_hash: string; merged: number }, [string, string, string, string]>(`
+        SELECT request_hash, merged FROM page_snapshot_receipts
+        WHERE user_id=? AND doc=? AND page=? AND publication_id=?`).get(user, doc, page, publication);
+      if (receipt) return receipt.request_hash === sha256
+        ? { status: receipt.merged ? "held" : "accepted", sha256, changed: false } as const
+        : { status: "reused-capture" } as const;
+
+      const supportsArchive = (rm: Uint8Array): boolean => {
+        try {
+          const native = RmDocument.parse(rm);
+          if (!native.blocks.length || native.blocks.some(block => block.type === "raw")) return false;
+          const images = referencedImageFiles(native);
+          return !images.required.size && !images.missingAssets.size;
+        } catch {
+          return false;
+        }
+      };
+      if (!supportsArchive(bytes)) return { status: "unsupported-page" } as const;
+
+      const opMode = this.isOpModePage(user, doc, page);
+      const head = this.latestOpSeq(user, doc, page);
+      const state = opMode ? this.stateWithErasesAt(user, doc, page, head, true) : null;
+      const current = state ? { bytes: state.rm, revision: this.deviceRevision(user, doc, page) }
+        : this.getPage(user, doc, page);
+      const overlay = state?.overlay ?? this.overlayAtHead(user, doc, page);
+      const baseSeq = this.latestSnapshotSeq(user, doc, page);
+      const equal = !!current && Buffer.compare(current.bytes, bytes) === 0;
+      // A changed native observation gives no causal proof. Even an apparent
+      // addition can replay an older page from before a stock undo.
+      const held = historical || (!!current && !equal);
+      const before = this.usageBytes(user, "created");
+      let seq = baseSeq;
+      if (held) {
+        if (current && (!supportsArchive(current.bytes) || this.listAssets(user, doc, page).length)) {
+          return { status: "unsupported-page" } as const;
+        }
+        const archives: [Uint8Array, LegacySnapshotRecovery["reason"]][] = [
+          [encodeSnapshot(bytes, { shapes: [] }), "stock-native-branch"],
+        ];
+        if (current) {
+          const weft = encodeSnapshot(current.bytes, overlay);
+          if (Buffer.compare(archives[0]![0], weft) !== 0) archives.push([weft, "stock-weft-head"]);
+        }
+        if (archives.some(([container]) => container.length > 32 * 1024 * 1024)) {
+          return { status: "unsupported-page" } as const;
+        }
+        const archiveBytes = archives.reduce((total, [container]) => total + container.length, 0);
+        admit(archiveBytes + saveReceiptBytes(user, doc, page));
+        this.requireDatabaseHeadroom(archiveBytes);
+        // The capture ID scopes deduplication even if the exact same bytes were
+        // seen during an earlier, independently observed stock generation.
+        const scope = "stock-native:" + captureId + ":" + (current?.revision ?? "");
+        const created = Date.now();
+        for (const [container, reason] of archives) {
+          this.db.run(`INSERT INTO page_legacy_snapshot_recovery
+            (user_id, doc, page, id, base_revision, sha256, reason, created_at, bytes)
+            VALUES (?,?,?,?,?,?,?,?,?)`,
+            [user, doc, page, crypto.randomUUID(), scope, sha256hex(container), reason, created, container]);
+        }
+      } else if (!equal) {
+        const snapshot = encodeSnapshot(bytes, overlay);
+        admit(snapshot.length + saveReceiptBytes(user, doc, page));
+        seq = this.putSnapshot(user, doc, page, snapshot, false, head, state?.metadata);
+        this.recordOpChange(user, doc, page, "stock-native");
+      } else {
+        admit(saveReceiptBytes(user, doc, page));
+      }
+      this.db.run(`INSERT INTO page_snapshot_receipts
+        (user_id,doc,page,publication_id,request_hash,base_seq,seq,merged) VALUES (?,?,?,?,?,?,?,?)`,
+        [user, doc, page, publication, sha256, baseSeq, seq, Number(held)]);
+      checkQuota(before, this.usageBytes(user, "created"));
+      return { status: held ? "held" : "accepted", sha256, changed: !held && !equal } as const;
+    });
   }
 
   /** A legacy editor may discard its queue on a refused PUT. Keep its exact

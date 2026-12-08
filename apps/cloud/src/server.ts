@@ -2901,6 +2901,51 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
       }
 
+      const stockNative = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-native$/.exec(path);
+      if (stockNative && (req.method === "GET" || req.method === "PUT")) {
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        if (!token) return json({ error: "Device credential required" }, 403);
+        const { doc, page } = pageParams(stockNative);
+        const captureId = req.headers.get("x-weft-stock-capture");
+        if (!isAuthority(doc) || !isAuthority(page) || (req.method === "PUT" && !isAuthority(captureId))) {
+          return json({ error: "Invalid stock capture identity" }, 400);
+        }
+        const rejectedStockCapture = (reason: ReturnType<typeof store.stockNativeAdmission>) => {
+          if (reason === "unauthorized") return json({ error: "Unauthorized" }, 401);
+          if (reason === "excluded") return json({ error: "Document excluded from sync" }, 403);
+          if (reason === "unknown-page") return json({ error: "Unknown stock capture page" }, 404);
+          if (reason === "retention") return json({ error: "Stock capture page is not resident" }, 409);
+          return null;
+        };
+        const refusal = rejectedStockCapture(store.stockNativeAdmission(user, doc, page, token));
+        if (refusal) return refusal;
+        if (req.method === "GET") {
+          return new Response(null, { status: 204, headers: { "cache-control": "private, no-store" } });
+        }
+        if (!captureId) return json({ error: "Invalid stock capture identity" }, 400);
+        const historical = req.headers.get("x-weft-stock-historical");
+        if (historical !== null && historical !== "1") return json({ error: "Invalid stock capture mode" }, 400);
+        const body = await readBytes(req, MAX_RM, touchDevice);
+        if ("error" in body) return body.error;
+        if (body.bytes.length === 0) return json({ error: "Empty stock capture" }, 400);
+        const result = respondToAdmission(() => store.ingestStockNativePage(user, doc, page, token, captureId, body.bytes, historical === "1", size => {
+          const blocked = storageGuard(user, size, doc);
+          if (blocked) throw blocked;
+        }, checkRetainedCheckpointQuota(user)));
+        if (result instanceof Response) return result;
+        if (result.status === "unauthorized" || result.status === "excluded" ||
+            result.status === "unknown-page" || result.status === "retention") {
+          return rejectedStockCapture(result.status)!;
+        }
+        if (result.status === "reused-capture") return json({ error: "Stock capture identity reused" }, 409);
+        if (result.status === "unsupported-page") return json({ error: "Stock capture cannot be archived" }, 422);
+        if (result.changed) {
+          emit(user, { type: "page.changed", doc, page, revision: store.deviceRevision(user, doc, page),
+            origin: "xochitl", originClientId: null });
+        }
+        return json({ status: result.status, captureId, sha256: result.sha256 }, 200, { "cache-control": "private, no-store" });
+      }
+
       if (pageMatch?.[3]) {
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
