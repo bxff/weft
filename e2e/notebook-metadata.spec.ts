@@ -564,12 +564,19 @@ test('light pages share header sizing and the notebook opens on the same backgro
         for (const url of ['/', '/docs', '/install', '/settings', '/library']) {
             await page.goto(url)
             const header = page.getByRole('banner')
+            await expect(header.getByRole('link', { name: 'weft', exact: true })).toHaveCSS('font-family', /Instrument Sans/)
             await expect(header.getByRole('link', { name: 'Settings', exact: true })).toHaveCSS('font-size', fontSize)
             await expect(page.locator(':is(.wf-home, .wf-light-site, .wf-library)')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
             if (url === '/settings') {
                 await expect(page.getByRole('main').getByRole('button', { name: /Sign out/ })).toHaveCSS('font-size', fontSize)
             }
         }
+        await expect(page.getByRole('heading', { name: 'Library', exact: true })).toHaveCSS('font-family', /Instrument Sans/)
+        const displayFontLoaded = await page.evaluate(async () => {
+            const faces = await document.fonts.load('600 28px "Instrument Sans"', 'weft Library')
+            return faces.some(face => face.status === 'loaded' && face.family.includes('Instrument Sans'))
+        })
+        expect(displayFontLoaded).toBe(true)
         const account = page.getByRole('navigation', { name: 'Library account' })
         await expect(account.getByRole('button', { name: 'Sign out' })).toHaveCSS('font-size', fontSize)
         if (width === 1440) await expect(account.getByText(user)).toHaveCSS('font-size', fontSize)
