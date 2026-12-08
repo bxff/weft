@@ -551,7 +551,7 @@
     padding: 0.8rem 1rem;
     border-top: 1px solid var(--gray-3);
     color: var(--gray-f);
-    font-size: 0.875rem;
+    font-size: var(--wf-nav-font-size);
     line-height: 1.5;
     text-align: start;
     cursor: pointer;
