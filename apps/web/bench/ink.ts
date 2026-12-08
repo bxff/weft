@@ -86,6 +86,10 @@ try {
     renderer: Renderer;
     run: number;
     openMs: number;
+    projectionMs: number;
+    mountMs: number;
+    insertMs: number;
+    paintMs: number;
     moveMs: number;
     panP95Ms: number;
   }[] = [];
@@ -152,7 +156,17 @@ try {
         (r) => r.scene === scene && r.renderer === renderer,
       );
       const medians = Object.fromEntries(
-        (["openMs", "moveMs", "panP95Ms"] as const).map((key) => {
+        (
+          [
+            "openMs",
+            "projectionMs",
+            "mountMs",
+            "insertMs",
+            "paintMs",
+            "moveMs",
+            "panP95Ms",
+          ] as const
+        ).map((key) => {
           const sorted = samples.map((r) => r[key]).sort((a, b) => a - b);
           return [
             key,

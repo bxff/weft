@@ -85,7 +85,7 @@ async function open(renderer: Renderer, scene: Scene, count: number) {
   const root = createRoot(document.querySelector("#app")!);
   const begin = performance.now();
   const records = count === 1000 ? standardRecords : makeRecords(count);
-  const projectionMs = performance.now() - begin;
+  const projected = performance.now();
   const editor = await new Promise<Editor>((resolve) =>
     root.render(
       <Tldraw
@@ -96,13 +96,23 @@ async function open(renderer: Renderer, scene: Scene, count: number) {
       />,
     ),
   );
+  const mounted = performance.now();
   editor.createShapes(
     records.map((record) =>
       scene === "native" ? record : { ...record, meta: {} },
     ),
   );
   editor.setCamera({ x: 40, y: 40, z: 1 }, { immediate: true });
-  return { root, editor, begin, projectionMs };
+  const inserted = performance.now();
+  return {
+    root,
+    editor,
+    begin,
+    inserted,
+    projectionMs: projected - begin,
+    mountMs: mounted - projected,
+    insertMs: inserted - mounted,
+  };
 }
 
 async function run(
@@ -111,14 +121,16 @@ async function run(
   count = 1000,
   capture = false,
 ) {
-  const { root, editor, begin, projectionMs } = await open(
+  const { root, editor, begin, inserted, ...phases } = await open(
     renderer,
     scene,
     count,
   );
   await paint();
   if (!window.benchHasVisibleInk()) throw Error("No visible viewport ink");
-  const openMs = performance.now() - begin;
+  const visible = performance.now();
+  const openMs = visible - begin;
+  const paintMs = visible - inserted;
   const serialized = JSON.stringify([
     editor.getCamera(),
     editor.getCurrentPageShapes().map(({ id, props, meta, x, y, index }) => ({
@@ -147,7 +159,7 @@ async function run(
   if (!counts.rendered || !counts.paths) throw Error("No rendered ink");
   if (capture) {
     captureEditor = editor;
-    return { openMs, projectionMs, ...counts, fingerprint };
+    return { openMs, ...phases, paintMs, ...counts, fingerprint };
   }
   const frames: number[] = [];
   let last = await frame();
@@ -176,7 +188,8 @@ async function run(
   root.unmount();
   return {
     openMs,
-    projectionMs,
+    ...phases,
+    paintMs,
     moveMs,
     panP95Ms: frames[Math.ceil(frames.length * 0.95) - 1]!,
     panSlowFrames: frames.filter((ms) => ms > 25).length,

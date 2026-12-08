@@ -27,6 +27,8 @@ Five interleaved trials per build using tldraw 5.7.0, Chromium 159.0.8154.6 on m
 
 Both builds rendered the same editor records. At open and after the camera jump, the baseline repeat and both candidate captures each differed by zero RGB pixels from the first baseline capture. Every measured absolute channel delta was zero.
 
+A separate five-run phase breakdown of the faster path measured 97 ms for synthetic record preparation, 111 ms for editor mount, 302 ms for inserting shapes and setting the camera, and 939 ms from insertion to visible ink. The last interval includes React work, SVG creation, browser rendering and the probe's frame waits. At 10,000 shapes, the browser had 43,332 ink paths. The remaining time is concentrated after record projection.
+
 The dense open still exceeds one second. These measurements cover the current Weft paint path with faster preparation. The exact raster entry point runs independently of that path.
 
 ## Gates for the exact ink surface
