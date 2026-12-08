@@ -1,8 +1,20 @@
-import { expect, test, type Locator } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Editor, TLShapeId } from 'tldraw'
 import { useCloudMode } from './cloud-mode'
 
 useCloudMode()
+
+const panelLabels = { layers: 'Layers', history: 'Page history', template: 'Page templates' }
+
+async function openNotebookPanel(page: Page, name: keyof typeof panelLabels, touch = false) {
+    const activate = (locator: Locator) => touch ? locator.tap() : locator.click()
+    if (page.viewportSize()!.width > 460) {
+        await activate(page.getByTestId(`${name}-toggle`))
+        return
+    }
+    await activate(page.getByTestId('main-menu.button'))
+    await activate(page.getByRole('menuitem', { name: panelLabels[name], exact: true }))
+}
 
 test('notebook panels dismiss with Escape and return focus to the trigger', async ({ page }) => {
     await page.goto('/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')
@@ -81,10 +93,10 @@ for (const [width, touch] of [[1440, false], [390, true]] as const) {
                     editor.user.updateUserPreferences({ locale: 'ar' })
                 })
                 await expect(page.locator('.tl-container')).toHaveAttribute('dir', 'rtl')
-                const layers = page.getByTestId('layers-toggle')
-                await activate(layers)
+                await openNotebookPanel(page, 'layers', touch)
                 await expect(page.getByTestId('layers-panel')).toBeVisible()
-                await activate(layers)
+                await page.keyboard.press('Escape')
+                await expect(page.getByTestId('layers-panel')).toBeHidden()
             }
             await activate(page.locator('.tlui-focus-button'))
             await expect(tools).toBeVisible()
@@ -108,6 +120,10 @@ for (const width of [1440, 1280, 720, 390]) {
 
         for (const name of ['layers', 'history', 'template', 'sync']) {
             const toggle = page.getByTestId(`${name}-toggle`)
+            if (width <= 460 && name !== 'sync') {
+                await expect(toggle).toBeHidden()
+                continue
+            }
             const bounds = (await toggle.boundingBox())!
             expect(bounds.width).toBeGreaterThanOrEqual(40)
             expect(bounds.height).toBe(40)
@@ -116,13 +132,12 @@ for (const width of [1440, 1280, 720, 390]) {
             expect(icon.height).toBe(16)
         }
 
-        for (const name of ['layers', 'history', 'template']) {
-            const toggle = page.getByTestId(`${name}-toggle`)
-            await toggle.click()
+        for (const name of ['layers', 'history', 'template'] as const) {
+            await openNotebookPanel(page, name)
             await expect(page.getByTestId(`${name}-panel`)).toBeVisible()
-            if (name === 'history') await page.keyboard.press('Escape')
-            else await toggle.click()
+            await page.keyboard.press('Escape')
             await expect(page.getByTestId(`${name}-panel`)).toBeHidden()
+            if (width <= 460) await expect(page.getByTestId('main-menu.button')).toBeFocused()
         }
         if (width === 1440) {
             await synced.hover()
@@ -155,7 +170,6 @@ test('layers actions stay clear of the style panel in short and mobile viewports
     }, shape)
 
     const layers = page.getByTestId('layers-panel')
-    const toggle = page.getByTestId('layers-toggle')
     const rail = page.locator('.tlui-style-panel__wrapper')
     const rows = layers.getByTestId(/^layer-row-/)
     for (const [width, height] of [[841, 450], [840, 450], [641, 320], [390, 650]]) {
@@ -165,7 +179,7 @@ test('layers actions stay clear of the style panel in short and mobile viewports
                 const { __weftEditor: editor } = window as unknown as { __weftEditor: Editor }
                 editor.select(...ids)
             }, selection)
-            await toggle.click()
+            await openNotebookPanel(page, 'layers')
             await expect(layers).toBeVisible()
             const box = (await layers.boundingBox())!
             expect(box.x).toBeGreaterThanOrEqual(8)
@@ -179,7 +193,8 @@ test('layers actions stay clear of the style panel in short and mobile viewports
             const before = await rows.count()
             await layers.getByRole('button', { name: 'New layer', exact: true }).click()
             await expect(rows).toHaveCount(before + 1)
-            await toggle.click()
+            await page.keyboard.press('Escape')
+            await expect(layers).toBeHidden()
         }
     }
 })

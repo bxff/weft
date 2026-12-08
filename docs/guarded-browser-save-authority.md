@@ -58,7 +58,7 @@ From the repository root, build a pre-guard commit and the checked-out guarded d
 ```sh
 build_local() {
     PUBLIC_CLOUD_URL= PUBLIC_CLERK_PUBLISHABLE_KEY= PUBLIC_TLDRAW_LICENSE_KEY= \
-        PUBLIC_SENTRY_DSN= PUBLIC_WEFT_PAGES_ORIGIN= PUBLIC_GUARDED_SAVES="$1" \
+        PUBLIC_WEFT_PAGES_ORIGIN= PUBLIC_GUARDED_SAVES="$1" \
         bun run --cwd apps/web build
 }
 

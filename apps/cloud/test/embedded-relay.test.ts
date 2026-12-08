@@ -14,7 +14,7 @@ test('embedded relays leave process error handling and failure exit status to th
         throw Error('failed after stopping both relays')
     `], {
         cwd: join(import.meta.dir, '..'),
-        env: { ...process.env, CLOUD_DEV_USER: '1', CLERK_SECRET_KEY: '', WEFT_PASSWORD: '', SENTRY_DSN: '' },
+        env: { ...process.env, CLOUD_DEV_USER: '1', CLERK_SECRET_KEY: '', WEFT_PASSWORD: '' },
     })
     const counts = JSON.parse(child.stdout.toString().trim().split('\n').at(-1)!)
     expect(counts.during).toEqual(counts.before)
@@ -27,7 +27,7 @@ test('embedded relays leave process error handling and failure exit status to th
 test('standalone startup errors still exit unsuccessfully', () => {
     const child = Bun.spawnSync([process.execPath, 'src/server.ts', '--port', '0', '--db', ':memory:'], {
         cwd: join(import.meta.dir, '..'),
-        env: { ...process.env, CLERK_SECRET_KEY: 'fixture', WEFT_PASSWORD: 'fixture', SENTRY_DSN: '' },
+        env: { ...process.env, CLERK_SECRET_KEY: 'fixture', WEFT_PASSWORD: 'fixture' },
     })
     expect(child.stderr.toString()).toContain('Set only one of WEFT_PASSWORD')
     expect(child.exitCode).toBe(1)

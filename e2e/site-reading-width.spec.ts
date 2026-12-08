@@ -1,5 +1,21 @@
 import { expect, test } from '@playwright/test'
 
+test('the tab title follows navigation from Docs to the rest of the site', async ({ page }) => {
+    const header = page.getByRole('banner')
+    await page.goto('/docs/tools')
+    await expect(page).toHaveTitle('Packages and tablet tools · weft')
+    await header.getByRole('link', { name: 'weft', exact: true }).click()
+    await expect(page).toHaveURL(/\/$/)
+    await expect(page).toHaveTitle('weft')
+    await page.goBack()
+    await expect(page).toHaveTitle('Packages and tablet tools · weft')
+    await header.getByRole('link', { name: 'Settings', exact: true }).click()
+    await expect(page).toHaveTitle('Settings · weft')
+    await header.getByRole('link', { name: 'Setup', exact: true }).click()
+    await expect(page).toHaveURL(/\/install$/)
+    await expect(page).toHaveTitle('weft')
+})
+
 for (const width of [320, 390, 900, 1100, 1440]) {
     test(`homepage copy and artwork share their left and right edges at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })
@@ -57,6 +73,24 @@ test('compact Docs contents expands in the reading flow and supports keyboard na
     await expect(topics).toBeHidden()
 })
 
+test('the self-hosting guide links to published upgrade, backup and tablet instructions', async ({ page }) => {
+    await page.goto('/docs/self-hosting')
+    const guide = page.locator('.wf-docs-article')
+    const destinations = [
+        ['manual upgrades', '/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation', 'Upgrade a same-origin Compose installation'],
+        ['opt-in automatic updates', '/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates', 'Opt in to compatible self-host updates'],
+        ['backups and restore', '/docs/self-hosting-operations#back-up-and-restore-the-relay', 'Back up and restore the relay'],
+        ['tablet build and install instructions', '/docs/self-hosting#build-the-tablet-companion', 'Build the tablet companion'],
+    ] as const
+    for (const [label, url, heading] of destinations) {
+        await guide.getByRole('link', { name: label, exact: true }).click()
+        await expect(page).toHaveURL(url)
+        await expect(guide.getByRole('heading', { name: heading, exact: true })).toBeVisible()
+        await page.goBack()
+    }
+    await page.goto('/docs/tools#install-a-verified-tablet-release')
+    await expect(guide.getByRole('heading', { name: 'Install a verified tablet release' })).toBeVisible()
+})
 
 for (const width of [320, 790, 791, 1440]) {
     test(`planned pricing fits and follows reading order at ${width}px`, async ({ page }) => {
@@ -64,10 +98,13 @@ for (const width of [320, 790, 791, 1440]) {
         await page.goto('/')
         const pricing = page.getByRole('region', { name: 'Pricing' })
         const cards = pricing.getByRole('article')
-        await expect(cards.getByRole('heading')).toHaveText(['Weft', 'Weft+', 'Enterprise'])
-        await expect(pricing.getByText('The hosted beta is free today. Paid plans are planned.')).toBeVisible()
+        await expect(cards.getByRole('heading')).toHaveText(['Weft', 'Weft+', 'Organizations'])
+        await expect(pricing.getByText('The hosted beta is free. Weft+ is planned.')).toBeVisible()
         await expect(pricing.getByRole('link', { name: 'Try the free beta' })).toHaveAttribute('href', '/install')
-        await expect(cards.nth(1).getByRole('link')).toHaveCount(0)
+        const plus = cards.nth(1)
+        await expect(plus).toContainText('US$3.99')
+        await expect(plus).toContainText('US$39.99 per year')
+        await expect(plus.getByRole('link')).toHaveCount(0)
         const first = (await cards.first().boundingBox())!
         const second = (await cards.nth(1).boundingBox())!
         if (width <= 790) {

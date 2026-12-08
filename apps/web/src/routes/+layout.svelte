@@ -5,9 +5,15 @@
     let { children } = $props()
     const lightSite = $derived(/^\/(?:settings|login|install|join|docs|privacy|terms)(?:\/|$)/.test(page.url.pathname))
 
+    // The static shell has a fallback title. Update it on every client-side route change.
+    $effect(() => {
+        const route = page.route.id
+        const title = route === '/docs/[...slug]' ? page.data.title :
+            route === '/settings' ? 'Settings' : route === '/settings/keys' ? 'Access' : undefined
+        document.title = title ? `${title} · weft` : 'weft'
+    })
+
     onMount(() => {
-        // Crash telemetry (GlitchTip). Inert unless PUBLIC_SENTRY_DSN was set at build.
-        void import('$lib/telemetry').then((m) => m.installGlobalHandlers())
         // Pending offline edits are the one client-side thing that isn't a
         // refetchable cache: ask the browser not to evict storage under disk
         // pressure. Denial just leaves best-effort behavior.

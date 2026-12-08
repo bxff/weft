@@ -104,13 +104,11 @@
     <SiteHeader />
 
     <main class="mt-4">
-        <h1 class="my-4" style="color: var(--gray-f)">Set up your reMarkable</h1>
+        <h1 class="setup-title">Set up your reMarkable</h1>
 
         <p class="my-4">
-            This installs the weft sync agent on your tablet so its notebooks sync to your
-            weft account. The app itself runs here on the website, from anywhere; nothing is
-            hosted on the tablet. <span style="color: var(--gray-b)">Sign in first</span>, then
-            run the one-liner below over USB.
+            Install the sync agent on your tablet to open and edit its notebooks in the browser.
+            You’ll need a computer and a USB data cable.
         </p>
 
         <p class="my-4">
@@ -123,8 +121,8 @@
             the device under Settings &rsaquo; Help &rsaquo; Copyrights and licenses.
         </p>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">1. Get ready on your computer.</span>
+        <h2 class="setup-step">1. Get ready on your computer.</h2>
+        <p class="mt-2 mb-4">
             Check that <code class="wf-icode">bunx --version</code> and <code class="wf-icode">ssh -V</code>
             work in your terminal. You'll need <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
             and the OpenSSH client. Sign in and generate your setup command before changing anything on the tablet.
@@ -190,25 +188,25 @@
         <TabletBackup bind:acknowledged={backupConfirmed} />
 
         {#if token && backupConfirmed}
-            <p class="my-4">
-                <span style="color: var(--gray-f)">3. Enable Developer Mode on Paper Pro.</span>
+            <h2 class="setup-step">3. Enable Developer Mode on Paper Pro.</h2>
+            <p class="mt-2 mb-4">
                 Open <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
-                and turn on Developer Mode. <span style="color: var(--red)">This factory-resets the device.</span>
+                and turn on Developer Mode. <strong class="setup-warning">This factory-resets the device.</strong>
                 <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
             </p>
         {:else if backupConfirmed}
             <p class="my-4">Generate the setup command above to see the Developer Mode steps.</p>
         {/if}
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">4. Get the SSH password.</span>
+        <h2 class="setup-step">4. Get the SSH password.</h2>
+        <p class="mt-2 mb-4">
             On Paper Pro, once developer mode is on, open
             <span style="color: var(--gray-b)">Settings › General › Help › About › Copyrights and Licenses</span>
             and find the SSH username and password under “General Information.”
         </p>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">5. Connect it to this computer.</span>
+        <h2 class="setup-step">5. Connect it to this computer.</h2>
+        <p class="mt-2 mb-4">
             Start with USB (<code class="wf-icode">10.11.99.1</code>). Only use the tablet's
             Wi-Fi IP if SSH over Wi-Fi is already enabled. It is off by default on Paper Pro.
         </p>
@@ -226,31 +224,31 @@
             </span>
         </label>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">Options.</span>
-        </p>
-        <div class="my-4 flex flex-col gap-3 text-[14px]">
-            <label class="flex flex-wrap items-center gap-2.5">
-                <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
-                <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
-            </label>
-            <label class="flex flex-wrap items-center gap-2.5">
-                <span style="color: var(--gray-b)">Tablet → web delay</span>
-                <input
-                    type="number"
-                    bind:value={storeTimeout}
-                    min="500"
-                    step="100"
-                    class="w-20 border px-2 py-1 text-sm outline-none focus:border-[var(--blue)]"
-                    style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
-                />
-                <span style="color: var(--gray-b)">ms</span>
-                <span class="text-[12px]" style="color: var(--gray-6)">(lower is faster but writes to the tablet more often, stock is 10s)</span>
-            </label>
-        </div>
+        <details class="setup-options">
+            <summary>Installer options</summary>
+            <div class="mt-3 flex flex-col gap-3 text-[14px]">
+                <label class="flex flex-wrap items-center gap-2.5">
+                    <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
+                    <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
+                </label>
+                <label class="flex flex-wrap items-center gap-2.5">
+                    <span style="color: var(--gray-b)">Tablet → web delay</span>
+                    <input
+                        type="number"
+                        bind:value={storeTimeout}
+                        min="500"
+                        step="100"
+                        class="w-20 border px-2 py-1 text-sm outline-none focus:border-[var(--blue)]"
+                        style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
+                    />
+                    <span style="color: var(--gray-b)">ms</span>
+                    <span class="text-[12px]" style="color: var(--gray-6)">(lower is faster but writes to the tablet more often, stock is 10s)</span>
+                </label>
+            </div>
+        </details>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">6. Run the installer.</span>
+        <h2 class="setup-step">6. Run the installer.</h2>
+        <p class="mt-2 mb-4">
             After a Paper Pro reset, restore your backup and check that your notebooks open.
             Connect the tablet by USB and run the command in your terminal.
             You'll be asked for the tablet's SSH password. Keep the command private: it contains
@@ -258,21 +256,21 @@
         </p>
 
         <!-- The command is always visible; signing in just fills the <TOKEN>. -->
-        <div class="my-4 flex items-center gap-3">
-            <code class="installer-cmd wf-code flex-1"><span class="line">{command}</span></code>
+        <div class="my-4 flex min-w-0 items-start gap-3">
+            <code class="installer-cmd wf-code min-w-0 flex-1"><span class="line">{command}</span></code>
             <button class="wf-link cursor-pointer disabled:opacity-40" onclick={copy} disabled={!token}>
                 {copied ? 'Copied!' : 'Copy'}
             </button>
         </div>
 
-        <p class="my-4">
-            <span style="color: var(--gray-f)">7. Check your first sync.</span>
+        <h2 class="setup-step">7. Check your first sync.</h2>
+        <p class="mt-2 mb-4">
             When the installer finishes, keep the tablet awake and connected to Wi-Fi.
             <a href="/library?setup=1" class="wf-link">Check your library</a> for notebooks.
             Names can appear before their pages and files finish uploading.
         </p>
 
-        <h2 id="firmware-updates" class="mt-6" style="color: var(--gray-f)">After a firmware update</h2>
+        <h2 id="firmware-updates" class="setup-step">After a firmware update</h2>
         <p class="my-4">
             reMarkable installs the firmware. Weft checks the tablet’s sync interface before starting.
             With automatic repair enabled, Weft also tries to restore its service files after the update.
@@ -286,3 +284,34 @@
 
     <SiteFooter />
 </div>
+
+<style>
+    .setup-title {
+        margin-block: 1.25rem 1rem;
+        color: var(--gray-f);
+        font-size: clamp(1.5rem, 3vw, 2rem);
+        line-height: 1.25;
+        font-weight: 500;
+    }
+
+    .setup-step {
+        margin-top: 2rem;
+        color: var(--gray-f);
+        font-weight: 600;
+    }
+
+    .setup-warning { color: var(--red); }
+
+    .setup-options {
+        margin-block: 1rem;
+        padding: 0.625rem 0.875rem;
+        border: 1px solid var(--gray-3);
+        border-radius: var(--radius);
+        background: var(--gray-0);
+    }
+
+    .setup-options summary {
+        color: var(--gray-f);
+        cursor: pointer;
+    }
+</style>

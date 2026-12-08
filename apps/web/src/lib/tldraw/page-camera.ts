@@ -31,12 +31,40 @@ function preferencePage(relay: string, docId: string, pageId: string): string | 
     }
 }
 
+export function pageWidthCamera(editor: Editor, paper: { x: number; y: number; w: number }, maxZoom = Infinity): Camera {
+    const viewport = editor.getViewportScreenBounds()
+    const gutter = 16
+    const z = Math.min(maxZoom, Math.max(1, viewport.w - gutter * 2) / paper.w)
+    const left = viewport.x + (viewport.w - paper.w * z) / 2
+    const right = left + paper.w * z
+    let top = gutter
+    const notebook = editor.getContainer().closest('.wf-notebook')
+    for (const control of notebook?.querySelectorAll('.wf-notebook-header, .wf-dock') ?? []) {
+        const rect = control.getBoundingClientRect()
+        if (rect.left < right && rect.right > left) top = Math.max(top, rect.bottom - viewport.y + 8)
+    }
+    return {
+        x: viewport.w / 2 / z - (paper.x + paper.w / 2),
+        y: top / z - paper.y,
+        z,
+    }
+}
+
 /** Restore once at open and observe the SDK's local camera records. */
-export function restorePageCamera(editor: Editor, relay: string, docId: string, pageId: string, initial: Camera) {
+export function restorePageCamera(editor: Editor, relay: string, docId: string, pageId: string, initial: () => Camera) {
     activeCameras.get(editor)?.()
     let page = preferencePage(relay, docId, pageId)
     const saved = page ? readViews().find(row => row.page === page) : undefined
-    editor.setCamera(saved?.camera ?? initial, { immediate: true })
+    editor.setCamera(saved?.camera ?? initial(), { immediate: true })
+    let followsDefault = !saved
+    let fitting = false
+    const onResize = () => {
+        if (!followsDefault) return
+        fitting = true
+        editor.setCamera(initial(), { immediate: true })
+        fitting = false
+    }
+    editor.on('resize', onResize)
     let pending: SavedView | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     const save = () => {
@@ -54,6 +82,8 @@ export function restorePageCamera(editor: Editor, relay: string, docId: string, 
         pending = undefined
     }
     const unwatch = editor.store.sideEffects.registerAfterChangeHandler('camera', (_before, after) => {
+        if (fitting) return
+        followsDefault = false
         const currentPage = preferencePage(relay, docId, pageId)
         if (!currentPage || (page && page !== currentPage)) return
         // If the account became known after opening, only save new movement.
@@ -68,6 +98,7 @@ export function restorePageCamera(editor: Editor, relay: string, docId: string, 
         if (activeCameras.get(editor) !== stop) return
         activeCameras.delete(editor)
         unwatch()
+        editor.off('resize', onResize)
         window.removeEventListener('pagehide', save)
         save()
     }

@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const LIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
+pub(crate) const LIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const MANIFEST_NAME: &str = "capture.json";
 const READY_MANIFEST: &str = "ready.json";
 const INBOX_RESCAN: Duration = Duration::from_secs(5);

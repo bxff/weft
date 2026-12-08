@@ -242,3 +242,28 @@ test("import rejects a missing, wrong-type, trashed or excluded destination fold
   store.setSyncExclusions(user, [folder.id]);
   expect((await post("/api/documents/import?format=pdf&parent=folder", pdf([100]))).status).toBe(403);
 });
+
+test("API keys review revisions in their owner's library; import and tablet credentials stay separate", async () => {
+  const { draft, store, docs } = start();
+  const book = await draft([100, 200]);
+  const revised = pdf([200, 300, 100]);
+  const key = store.mintApiKey(user, "reviewer").key;
+  const submit = (path: string, headers: Record<string, string>, body: BodyInit = revised) =>
+    server.fetch(new Request("http://relay/api/documents/" + path, { method: "POST", headers, body }));
+  const path = book.id + "/revision";
+  const headers = { "x-api-key": key };
+  const preview = await submit(path + "/preview", headers);
+  expect(preview.status).toBe(200);
+  const plan = await preview.json();
+  expect(plan.matches).toEqual([2, 0]);
+  expect((await submit(path + "/preview", { "x-api-key": store.mintApiKey("other", "other").key })).status).toBe(404);
+  expect((await submit(path + "/preview", { "x-device-token": store.mintDeviceToken(user, "tablet") })).status).toBe(403);
+  expect((await submit("import?format=pdf", headers)).status).toBe(403);
+  const form = new FormData();
+  form.set("pdf", new Blob([revised]), "v2.pdf");
+  form.set("choices", JSON.stringify(plan.matches));
+  const saved = await submit(path + "?token=" + plan.token, headers, form);
+  expect(saved.status).toBe(200);
+  expect((await saved.json()).id).not.toBe(book.id);
+  expect(docs()).toHaveLength(2);
+});

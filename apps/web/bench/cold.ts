@@ -61,9 +61,9 @@ async function main(): Promise<void> {
             }
             return sdkAsset(path) ?? new Response(null, { status: 404 })
         } })
-        // Do not inherit deployment credentials, telemetry, backups, or quota settings.
+        // Do not inherit deployment credentials, backups, or quota settings.
         for (const key of Object.keys(process.env)) {
-            if (key === 'SENTRY_DSN' || key.startsWith('CLERK_') ||
+            if (key.startsWith('CLERK_') ||
                 (key.startsWith('WEFT_') && !key.startsWith('WEFT_BENCH_'))) delete process.env[key]
         }
         process.env.HOST = '127.0.0.1'

@@ -49,6 +49,6 @@ USER bun
 EXPOSE 8080
 
 # Bun auto-loads /app/apps/cloud/.env if present, but in prod we pass
-# CLERK_SECRET_KEY / SENTRY_DSN via the environment (see docker-compose.yml).
+# auth settings via the environment (see docker-compose.yml).
 WORKDIR /app/apps/cloud
 CMD ["bun", "src/server.ts"]

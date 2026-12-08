@@ -26,3 +26,18 @@ Use [`weft-notebook`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#n
 [`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) reads and writes reMarkable v6 pages in JavaScript. Install it with `npm install @bxff/rm-format`. The [Node.js example](https://github.com/bxff/weft/tree/main/packages/rm-format) reads the layers from a page and writes a copy.
 
 [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) is the backup and setup CLI. With the tablet’s USB web interface enabled, run `bunx @bxff/weft backup --dry-run` to list the notebooks available for backup.
+
+## Install a verified tablet release
+
+Once a stable tablet release is published, opt in from a computer with a
+trusted, signed-in GitHub CLI:
+
+```sh
+bunx @bxff/weft setup --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
+```
+
+This checks the exact binary's GitHub provenance, architecture, release tag
+and source commit before uploading it. Verified installs use the manual
+rollback path and reject older releases or changes to a previously installed
+version's source or binary. The first verified install establishes the
+version floor; legacy deployments have no verified version receipt. Use plain `setup` for a source build or a binary supplied by your relay.

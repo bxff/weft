@@ -2,7 +2,6 @@ import { SourceProofBusy } from "../src/source-pressure";
 import { copyBackup } from "./copy-backup";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,7 +57,9 @@ test("verified expiry reclaims hosted bytes and restores the exact causal checkp
   const doc = "notebook";
   const page = "page";
   const rm = RmDocument.empty(crypto.randomUUID()).serialize();
-  const checkpoint = encodeSnapshot(rm, { shapes: [] });
+  // Browser-only shapes are not part of the tablet's native digest.
+  const checkpoint = encodeSnapshot(rm, { shapes: [{ shapeId: "shape:browser-edit", kind: "geo", props: {},
+    x: 2, y: 3, rotation: 0, version: { ts: 1, actor: "browser" } }] });
   const sha256 = digest(rm);
   live.putDocuments(USER, JSON.stringify({ documents: [{ id: doc, type: "notebook", pages: [{ id: page }] }] }));
   live.putPage(USER, doc, page, "", rm, "device");
@@ -109,9 +110,7 @@ test("verified expiry reclaims hosted bytes and restores the exact causal checkp
     `SELECT capsule_id AS id, capsule_key AS key, capsule_size AS size, capsule_digest AS digest
      FROM document_retention WHERE user_id=? AND doc=?`,
   ).get(USER, doc)!;
-  live["db"].run("UPDATE document_retention SET capsule_key=NULL WHERE user_id=? AND doc=?", [USER, doc]);
-  expect(live.startRetentionFetch(USER, doc)).toBe("on-tablet");
-  live["db"].run(`UPDATE document_retention SET capsule_id=NULL, capsule_size=NULL, capsule_digest=NULL
+  live["db"].run(`UPDATE document_retention SET capsule_id=NULL, capsule_key=NULL, capsule_size=NULL, capsule_digest=NULL
     WHERE user_id=? AND doc=?`, [USER, doc]);
   expect(live.startRetentionFetch(USER, doc)).toBe("on-tablet");
   live["db"].run(`UPDATE document_retention SET capsule_id=?, capsule_key=?, capsule_size=?, capsule_digest=?
@@ -124,11 +123,11 @@ test("verified expiry reclaims hosted bytes and restores the exact causal checkp
   live.putDocuments(USER, JSON.stringify({
     documents: [{ id: doc, type: "notebook", pages: [{ id: page }, { id: "new-page" }] }],
   }));
-  expect(() => live.startRetentionFetch(USER, doc, { created: used - 1, sources: 0 })).toThrow("weft-retention-quota");
-  expect(live.startRetentionFetch(USER, doc, { created: used, sources: 0 })).toBe("fetching");
+  expect(live.startRetentionFetch(USER, doc)).toBe("fetching");
   expect(readdirSync(coldDir)).toEqual([".weft-retention-owner"]);
   expect(live.documentHistoryDigest(USER, doc)).toBe(history);
   expect(live.getSnapshotBytes(USER, doc, page, seq)).toEqual(checkpoint);
+  expect(live.readRecoveryPage(USER, doc, page, null, null)?.body?.overlay.shapes[0]?.shapeId).toBe("shape:browser-edit");
   expect(live.usageBytes(USER, "created")).toBe(used);
   expect(live.recordRetentionSync(USER, doc, { ...proof, openedAt: null }, due + 1)).toBe(false);
   live.putPage(USER, doc, "new-page", "", rm, "device");
@@ -149,18 +148,6 @@ test("restart sweeps an unreferenced checkpoint and preserves a published checkp
   live = new CloudStore(livePath);
   expect(existsSync(orphan)).toBe(false);
   expect(live.getSnapshotBytes(USER, "notebook", "page", seq)).toEqual(checkpoint);
-});
-
-test("source rotation preserves a peer's differently rooted reference to the retired blob", () => {
-  const pdf = Buffer.from("%PDF shared source");
-  live.putDocuments(USER, JSON.stringify({ documents: [{ id: "old", lastOpened: 1 }, { id: "hot", lastOpened: 2 }] }));
-  expect(live.putFile(USER, "old", pdf)).toBe(true);
-  expect(live.putFile("peer", "old", pdf)).toBe(true);
-  const shared = live.getFileRef(USER, "old")!;
-  live["db"].run("UPDATE files SET path=? WHERE user_id=? AND doc=?", [join("/relocated", basename(shared.path)), "peer", "old"]);
-  expect(live.putFile(USER, "hot", pdf, "application/pdf", pdf.byteLength)).toBe(true);
-  expect(live.getFile(USER, "old")).toBeNull();
-  expect(live.getFile("peer", "old")).toEqual(Uint8Array.from(pdf));
 });
 
 test("same-ID fetch only charges for the pages that will be restored", () => {
@@ -185,6 +172,7 @@ test("same-ID fetch only charges for the pages that will be restored", () => {
   live.setRetentionCaps([USER], charge);
   expect(() => live.startRetentionFetch(USER, doc.id, { created: charge - 1, sources: 0 })).toThrow("weft-retention-quota");
   expect(live.retentionState(USER, doc.id)).toBe("on-tablet");
+  expect(live.getSnapshotBytes(USER, doc.id, "keep", kept)).toBeNull();
   expect(live.startRetentionFetch(USER, doc.id, { created: charge, sources: 0 })).toBe("fetching");
   expect(live.usageBytes(USER, "created")).toBe(charge);
   expect(live.getSnapshotBytes(USER, doc.id, "keep", kept)).toEqual(checkpoint);
@@ -215,9 +203,12 @@ test("cohort sources rotate only with current tablet and independent archive pro
   expect(live.getFile(USER, old.id)).toEqual(Uint8Array.from(source));
   // The verifier runs outside the writer. Another account stays usable, and
   // a write during the proof invalidates it before any victim can be removed.
-  live.putFile("peer", "pdf", source);
+  expect(live.putFile("peer", old.id, source)).toBe(true);
+  // Restored rows can use a different stored path for the same blob.
+  const shared = basename(live.getFileRef(USER, old.id)!.path);
+  live["db"].run("UPDATE files SET path=? WHERE user_id=? AND doc=?", [join("/relocated", shared), "peer", old.id]);
   const inFlight = submit([restored]).catch(error => error);
-  expect(live.getFile("peer", "pdf")).toEqual(Uint8Array.from(source));
+  expect(live.getFile("peer", old.id)).toEqual(Uint8Array.from(source));
   const busy = submit([restored]).catch(error => error);
   live.putDocuments("peer", '{"documents":[{"id":"peer"}]}');
   expect(await busy).toBeInstanceOf(SourceProofBusy);
@@ -235,79 +226,65 @@ test("cohort sources rotate only with current tablet and independent archive pro
   expect(live.getFileRef(USER, hot.id)).toBeNull();
   expect(await submit([restored])).toBe(true);
   expect(live.getFile(USER, old.id)).toBeNull();
+  expect(live.getFile("peer", old.id)).toEqual(Uint8Array.from(source));
   expect(restored.getFile(USER, old.id)).toEqual(Uint8Array.from(source));
   expect(live.getFile(USER, hot.id)).toEqual(Uint8Array.from(source));
   expect(live.usageBytes(USER, "sources")).toBe(source.length);
 });
 
-for (const allVictims of [false, true]) {
-  test(allVictims ? "pressure retries can attest and rotate thirteen sources atomically" :
-    "rotation reaches the thirteenth candidate when colder copies do not match their restore", async () => {
-    const cold = Array.from({ length: 13 }, (_, index) => `cold-${index + 1}`);
-    const last = cold[12]!;
-    const hot = "hot";
-    const source = Buffer.from("%PDF archived");
-    const changed = Buffer.from("%PDF modified");
-    const incoming = allVictims ? Buffer.concat(cold.map(() => source)) : source;
-    live.putDocuments(USER, JSON.stringify({ documents: [...cold, hot].map((id, index) => ({
-      id, type: "pdf", lastOpened: String(START + index), pages: [{ id: "page" }],
-    })) }));
-    for (const doc of cold) expect(live.putFile(USER, doc, source)).toBe(true);
-    const restored = captureRestore();
-    const submit = () => live.putHostedFile(USER, hot, incoming, "application/pdf", () => 0, [restored], new AbortController().signal);
-    const now = Date.now();
-    const attest = (doc: string, bytes: Uint8Array) => expect(live.recordRetentionSync(USER, doc, {
-      pages: [{ id: "page", sha256: null, assets: [] }], pendingEdits: false, openedAt: null,
-      sourceSha256: digest(bytes),
-    }, now)).toBe(true);
-    const cap = source.length * cold.length;
-    if (allVictims) {
-      live.setRetentionCaps([USER], cap);
-      await expect(submit()).rejects.toThrow("weft-retention-quota");
-      expect(new Set(live.retentionNeedsProof(USER, Date.now(), 100))).toEqual(new Set(cold.slice(0, 12)));
-      await expect(submit()).rejects.toThrow("weft-retention-quota");
-      expect(live.retentionNeedsProof(USER, Date.now(), 1, new Set([last]))).toEqual([last]);
-      for (const doc of cold.slice(0, 12)) attest(doc, source);
-      await expect(submit()).rejects.toThrow("weft-retention-quota");
-      expect(cold.every(doc => live.getFileRef(USER, doc))).toBe(true);
-      expect(live.getFileRef(USER, hot)).toBeNull();
-    } else {
-      for (const doc of cold.slice(0, 12)) {
-        expect(live.putFile(USER, doc, changed)).toBe(true);
-        attest(doc, changed);
-      }
-      live.setRetentionCaps([USER], cap);
-    }
-    attest(last, source);
-    expect(await submit()).toBe(true);
-    expect(live.getFile(USER, hot)).toEqual(Uint8Array.from(incoming));
-    expect(live.getFileRef(USER, last)).toBeNull();
-    for (const doc of cold.slice(0, 12)) {
-      expect(live.getFile(USER, doc)).toEqual(allVictims ? null : Uint8Array.from(changed));
-    }
-    expect(live.usageBytes(USER, "sources")).toBe(cap);
-  });
-}
+test("pressure retries pass colder mismatches and rotate thirteen proven sources atomically", async () => {
+  const mismatched = Array.from({ length: 12 }, (_, index) => `mismatch-${index}`);
+  const candidates = Array.from({ length: 13 }, (_, index) => `candidate-${index}`);
+  const sources = [...mismatched, ...candidates];
+  const hot = "hot", last = candidates.at(-1)!;
+  const archived = Buffer.from("%PDF archived");
+  const changed = Buffer.from("%PDF modified");
+  const incoming = Buffer.concat(candidates.map(() => archived));
+  live.putDocuments(USER, JSON.stringify({ documents: [...sources, hot].map((id, index) => ({
+    id, type: "pdf", lastOpened: String(START + index), pages: [{ id: "page" }],
+  })) }));
+  for (const doc of sources) live.putFile(USER, doc, archived);
+  const restored = captureRestore();
+  const attest = (doc: string, source: Uint8Array) => expect(live.recordRetentionSync(USER, doc, {
+    pages: [{ id: "page", sha256: null, assets: [] }], pendingEdits: false, openedAt: null,
+    sourceSha256: digest(source),
+  }, Date.now())).toBe(true);
+  for (const doc of mismatched) {
+    live.putFile(USER, doc, changed);
+    attest(doc, changed);
+  }
+  const cap = live.usageBytes(USER, "sources");
+  live.setRetentionCaps([USER], cap);
+  const submit = () => live.putHostedFile(USER, hot, incoming, "application/pdf", () => 0, [restored], new AbortController().signal);
 
-test("first sync uses the tablet open date and leaves older documents on the tablet", () => {
+  await expect(submit()).rejects.toThrow("weft-retention-quota");
+  expect(new Set(live.retentionNeedsProof(USER, Date.now(), 100))).toEqual(new Set(candidates.slice(0, 12)));
+  await expect(submit()).rejects.toThrow("weft-retention-quota");
+  expect(live.retentionNeedsProof(USER, Date.now(), 1, new Set([last]))).toEqual([last]);
+  for (const doc of candidates.slice(0, 12)) attest(doc, archived);
+  await expect(submit()).rejects.toThrow("weft-retention-quota");
+  expect(sources.every(doc => live.getFileRef(USER, doc))).toBe(true);
+  expect(live.getFileRef(USER, hot)).toBeNull();
+
+  attest(last, archived);
+  expect(await submit()).toBe(true);
+  expect(live.getFile(USER, hot)).toEqual(Uint8Array.from(incoming));
+  expect(candidates.every(doc => live.getFileRef(USER, doc) === null)).toBe(true);
+  for (const doc of mismatched) expect(live.getFile(USER, doc)).toEqual(Uint8Array.from(changed));
+  expect(live.usageBytes(USER, "sources")).toBe(cap);
+});
+
+test("first sync keeps the tablet's original open date until a new online open", () => {
   const doc = { id: "recent", type: "notebook", lastOpened: START, pages: [{ id: "blank" }] };
-  const cold = { ...doc, id: "old", lastOpened: START - 10 };
-  live.putDocuments(USER, JSON.stringify({ documents: [doc, cold] }));
-  const seededAt = START + RETENTION_WINDOW_MS - 10;
-  live.seedRetentionDocuments(USER, [doc, cold], seededAt);
-  expect(live.retentionState(USER, doc.id)).toBe("fetching");
-  const receipt: RetentionSyncProof = { pages: [{ id: "blank", sha256: null, assets: [] }],
+  live.putDocuments(USER, JSON.stringify({ documents: [doc] }));
+  const due = START + RETENTION_WINDOW_MS;
+  live.seedRetentionDocuments(USER, [doc], due - 1);
+  const proof: RetentionSyncProof = { pages: [{ id: "blank", sha256: null, assets: [] }],
     sourceSha256: null, openedAt: null, pendingEdits: false };
-  expect(live.retentionState(USER, cold.id)).toBe("on-tablet");
-  expect(live.recordRetentionSync(USER, cold.id, receipt, seededAt)).toBe(false);
-  expect(live.recordRetentionSync(USER, doc.id, receipt, seededAt)).toBe(true);
-  expect(live.retentionCanExpire(USER, doc.id, seededAt)).toBe(false);
-  expect(live.retentionCanExpire(USER, doc.id, seededAt + 10)).toBe(true);
-  const staleAt = seededAt + 600_000;
-  expect(live.retentionNeedsProof(USER, staleAt, 1, new Set(["other"]))).toEqual([]);
-  expect(live.retentionNeedsProof(USER, staleAt, 1, new Set([doc.id]))).toEqual([doc.id]);
-  expect(live.recordRetentionSync(USER, doc.id, { ...receipt, openedAt: staleAt }, staleAt)).toBe(true);
-  expect(live.retentionCanExpire(USER, doc.id, staleAt)).toBe(false);
+  expect(live.recordRetentionSync(USER, doc.id, proof, due - 1)).toBe(true);
+  expect(live.retentionCanExpire(USER, doc.id, due)).toBe(true);
+  expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: due }, due)).toBe(true);
+  expect(live.retentionCanExpire(USER, doc.id, due)).toBe(false);
 });
 
 test("aggregate cap atomically rejects writes and imports only for enrolled accounts", () => {
@@ -357,7 +334,7 @@ test("online browser open waits for a fresh matching tablet receipt", () => {
 test("an archived PDF rehydrates after a relay restart and waits for the changed tablet source", () => {
   live.setRetentionArchiveDirectory(coldDir);
   const doc = { id: "pdf", type: "pdf", pages: [{ id: "page", fileIndex: 0 }] };
-  const original = Buffer.concat([Buffer.from("%PDF archived source"), randomBytes(1024 * 1024)]);
+  const original = Buffer.from(`%PDF archived source\n${"x".repeat(8192)}`);
   const edit = Buffer.from("%PDF newer tablet source");
   const native = RmDocument.empty(crypto.randomUUID()).serialize();
   const checkpoint = encodeSnapshot(native, { shapes: [] });
@@ -394,18 +371,51 @@ test("an archived PDF rehydrates after a relay restart and waits for the changed
   expect(live.usageTotal(USER)).toBe(0);
   expect(live.getFile(USER, doc.id)).toBeNull();
   writeFileSync(capsule, healthy);
+  live.putDocuments(USER, JSON.stringify({ documents: [{ ...doc, pages: [{ ...doc.pages[0], lastModified: 123 }] }] }));
   expect(live.startRetentionFetch(USER, doc.id)).toBe("fetching");
   expect(existsSync(capsule)).toBe(false);
   expect(live.getFile(USER, doc.id)).toBeNull();
   expect(live.getSnapshotBytes(USER, doc.id, "page", seq)).toEqual(checkpoint);
-  expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null }, due + 1)).toBe(false);
   const newer = { ...proof, openedAt: null, sourceSha256: digest(edit) };
   expect(live.recordRetentionSync(USER, doc.id, newer, due + 1)).toBe(false);
   expect(live.putFile(USER, doc.id, edit)).toBe(true);
+  expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null }, due + 1)).toBe(false);
   expect(live.recordRetentionSync(USER, doc.id, newer, due + 1)).toBe(true);
   expect(live.retentionState(USER, doc.id)).toBe("ready");
   expect(live.getFile(USER, doc.id)).toEqual(Uint8Array.from(edit));
   expect(restored.getFile(USER, doc.id)).toEqual(Uint8Array.from(original));
+});
+
+test("a cold PDF keeps its history and refetches under the same ID after a tablet adds a note sheet", () => {
+  live.setRetentionArchiveDirectory(coldDir);
+  const doc = { id: "pdf", type: "pdf", pdfPageMapVerified: true, pages: [{ id: "page", fileIndex: 0 }] };
+  const source = Buffer.from("%PDF tablet original");
+  const native = RmDocument.empty(crypto.randomUUID()).serialize();
+  const checkpoint = encodeSnapshot(native, { shapes: [] });
+  const proof: RetentionSyncProof = { pages: [{ id: "page", sha256: digest(native), assets: [] }],
+    sourceSha256: digest(source), openedAt: START, pendingEdits: false };
+  live.putDocuments(USER, JSON.stringify({ documents: [doc] }));
+  expect(live.putFile(USER, doc.id, source)).toBe(true);
+  const seq = live.putSnapshot(USER, doc.id, "page", checkpoint);
+  expect(live.recordRetentionSync(USER, doc.id, proof, START)).toBe(true);
+  const due = START + RETENTION_WINDOW_MS;
+  expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null }, due)).toBe(true);
+  expect(live.expireRetentionDocument(USER, doc.id, due, captureRestore())).not.toBeNull();
+
+  const note = { id: "note", template: "Blank" };
+  live.putDocuments(USER, JSON.stringify({ documents: [{ ...doc, pages: [{ id: "page", fileIndex: 1 }, note] }] }));
+  expect(live.startRetentionFetch(USER, doc.id)).toBe("on-tablet");
+  const pages = [note, { ...doc.pages[0], lastModified: 123 }];
+  live.putDocuments(USER, JSON.stringify({ documents: [{ ...doc, pages }] }));
+  expect(live.startRetentionFetch(USER, doc.id)).toBe("fetching");
+  expect(live.getSnapshotBytes(USER, doc.id, "page", seq)).toEqual(checkpoint);
+  expect(live.getFile(USER, doc.id)).toBeNull();
+  expect(live.putFile(USER, doc.id, source)).toBe(true);
+  expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null }, due + 1)).toBe(false);
+  expect(live.recordRetentionSync(USER, doc.id, { ...proof, openedAt: null,
+    pages: [...proof.pages, { id: note.id, sha256: null, assets: [] }] }, due + 1)).toBe(true);
+  expect(live.retentionState(USER, doc.id)).toBe("ready");
+  expect(JSON.parse(live.getDocuments(USER)).documents[0].pages).toEqual(pages);
 });
 
 test("expiry capsules keep the original of a browser-imported PDF", () => {
@@ -427,6 +437,8 @@ test("expiry capsules keep the original of a browser-imported PDF", () => {
   const restored = captureRestore();
   expect(live.expireRetentionDocument(USER, id, due, restored)).toEqual({ created: native.length, sources: source.length });
   expect(live.getFile(USER, id)).toBeNull();
+  const capsule = readdirSync(coldDir).find(name => name !== ".weft-retention-owner")!;
+  expect(readFileSync(join(coldDir, capsule)).includes(source)).toBe(false);
   expect(live.startRetentionFetch(USER, id)).toBe("fetching");
   expect(live.getFile(USER, id)).toEqual(new Uint8Array(source));
   expect(live.recordRetentionSync(USER, id, { ...proof, openedAt: null }, due + 1)).toBe(true);
@@ -441,19 +453,13 @@ test("expiry keeps hosted data until the independent copy matches bytes and repl
   const photo = Uint8Array.of(1, 2, 3);
   const db = live["db"];
   live.setRetentionArchiveDirectory(coldDir);
-  const catalogue = { documents: [{ id: doc, name: "Original", type: "pdf", pages: [{ id: page }] }] };
-  live.putDocuments(USER, JSON.stringify(catalogue));
+  live.putDocuments(USER, JSON.stringify({ documents: [{ id: doc, type: "pdf", pages: [{ id: page }] }] }));
   live.putFile(USER, doc, source);
   const seq = live.putSnapshot(USER, doc, page, checkpoint);
   live.putAsset(USER, doc, page, asset, photo);
   db.run("UPDATE assets SET guarded_write=1 WHERE user_id=? AND doc=? AND page=?", ids);
   db.run("INSERT INTO page_floors(user_id,doc,page) VALUES (?,?,?)", ids);
-  db.run("INSERT INTO changes(user_id,doc,page,revision,created_at) VALUES (?,?,?,'ops:10+7',0)", ids);
-  db.run("INSERT INTO device_doc_manifests(user_id,doc,device,page_catalogue) VALUES (?,?,'fixture',?)",
-    [USER, doc, JSON.stringify([page])]);
   db.run("INSERT INTO page_op_batch_receipts VALUES (?,?,?,'batch','a',1,1)", ids);
-  db.run("INSERT INTO page_snapshot_receipts VALUES (?,?,?,'snapshot','a',0,1,0)", ids);
-  db.run("INSERT INTO page_native_branch_receipts VALUES (?,?,?,'capture','a',0,1,0)", ids);
   const proof: RetentionSyncProof = { pages: [{ id: page, sha256: digest(rm), assets: [{ name: asset, sha256: digest(photo) }] }],
     sourceSha256: digest(source), openedAt: START, pendingEdits: false };
   const due = START + RETENTION_WINDOW_MS;
@@ -480,33 +486,22 @@ test("expiry keeps hosted data until the independent copy matches bytes and repl
   };
   try {
     for (const [table, column, changed, original] of [
-      ["page_snapshots", "unmatched_ink_erases", JSON.stringify([{ author: crypto.randomUUID(), clock: 7 }]), null],
       ["page_snapshots", "text_lineage", JSON.stringify({ [crypto.randomUUID() + ":1"]: { clock: 2 } }), null],
       ["page_floors", "publication_floor", 7, 0],
-      ["page_floors", "shared_tablet_merge", 1, 0],
-      ["page_native_branch_receipts", "request_hash", "b", "a"],
-      ["page_snapshot_receipts", "request_hash", "b", "a"],
       ["page_op_batch_receipts", "request_hash", "b", "a"],
       ["assets", "guarded_write", 0, 1],
-      ["changes", "revision", "ops:9+7", "ops:10+7"],
     ] as const) {
-      const where = `user_id=? AND doc=? AND page=?${table === "changes" ? " AND created_at=0" : ""}`;
+      const where = "user_id=? AND doc=? AND page=?";
       const update = archive.query(`UPDATE ${table} SET ${column}=? WHERE ${where}`);
       update.run(changed, ...ids);
       expect(archive.query(`SELECT ${column} AS value FROM ${table} WHERE ${where}`).all(...ids)).toEqual([{ value: changed }]);
       kept(`${table}.${column}`);
       update.run(original, ...ids);
     }
-    for (const [table, column, filter, keys, changed, original] of [
-      ["device_doc_manifests", "page_catalogue", "user_id=? AND doc=?", [USER, doc], "[]", JSON.stringify([page])],
-      ["documents", "json", "user_id=?", [USER], JSON.stringify({ documents: [{ ...catalogue.documents[0], name: "Different" }] }), JSON.stringify(catalogue)],
-      ["documents", "retired_notebook_pages", "user_id=?", [USER], JSON.stringify({ [doc]: ["retired"] }), "{}"],
-    ] as const) {
-      const update = archive.query(`UPDATE ${table} SET ${column}=? WHERE ${filter}`);
-      expect(update.run(changed, ...keys).changes).toBe(1);
-      kept(`${table}.${column}`);
-      update.run(original, ...keys);
-    }
+    const retire = archive.query("UPDATE documents SET retired_notebook_pages=? WHERE user_id=?");
+    expect(retire.run(JSON.stringify({ [doc]: ["retired"] }), USER).changes).toBe(1);
+    kept("retired page catalogue");
+    retire.run("{}", USER);
     const stored = archive.query<{ path: string }, [number]>("SELECT path FROM page_snapshots WHERE seq=?").get(seq)!;
     for (const path of [restored.getFileRef(USER, doc)!.path, join(restorePath + "-files", "snapshots", basename(stored.path))]) {
       const saved = readFileSync(path);

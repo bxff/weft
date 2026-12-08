@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['success', 'mask', 'stop', 'restart', 'health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -48,7 +48,8 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'upgrade', 'xochitl',
             writeFileSync(path('home/root/weft/firmware-mismatch'), 'original mismatch marker')
         }
         const runtimeMask = failure === 'auto-runtime-mask-health'
-        writeFileSync(path(runtimeMask ? 'stock-mask-runtime' : upgrade ? 'stock-mask' : 'stock-active'), '')
+        const stockFailed = failure === 'stock-failed-health'
+        writeFileSync(path(runtimeMask ? 'stock-mask-runtime' : upgrade ? 'stock-mask' : stockFailed ? 'stock-failed' : 'stock-active'), '')
         const fallbackBusy = failure.endsWith('-activation-busy')
         const flockBusy = failure.endsWith('-flock-busy')
         const staleActivation = failure === 'auto-stale-activation'
@@ -158,6 +159,7 @@ case "$*" in
         if { [ "$FAILURE" = upgrade ] || [ "$FAILURE" = auto-upgrade-health ]; }; then echo masked; exit 1; fi
         echo enabled ;;
     "is-active rm-sync.service")
+        if [ -f "$TABLET/stock-failed" ]; then echo failed; exit 3; fi
         if [ -f "$TABLET/stock-mask-runtime" ]; then echo inactive; exit 3; fi
         if { [ "$FAILURE" = upgrade ] || [ "$FAILURE" = auto-upgrade-health ]; }; then echo inactive; exit 3; fi
         echo active ;;
@@ -172,6 +174,7 @@ case "$*" in
     "stop rm-sync.service"|"stop rm-sync")
         rm -f "$TABLET/stock-active"
         test "$FAILURE" != stop ;;
+    "reset-failed rm-sync.service") rm -f "$TABLET/stock-failed" ;;
     "start rm-sync.service"|"start --no-block rm-sync.service") touch "$TABLET/stock-active" ;;
     "restart weft.service")
         if [ ! -e "$TABLET/incompatible" ]; then
@@ -185,7 +188,8 @@ case "$*" in
                 grep -q 'Could not lock setup activation' "$TABLET/contender.log" || exit 1 ;;
             esac
         fi
-        { test -f "$TABLET/stock-mask" || test -f "$TABLET/stock-mask-runtime"; } && test ! -f "$TABLET/stock-active" || exit 1
+        { test -f "$TABLET/stock-mask" || test -f "$TABLET/stock-mask-runtime"; } &&
+            test ! -f "$TABLET/stock-active" && test ! -f "$TABLET/stock-failed" || exit 1
         test "$FAILURE" != restart && test "$FAILURE" != upgrade || exit 1
         guard() {
             sed -e 's|profile=$(.* --check-dbus-profile)|profile=$(weft-test-profile --check-dbus-profile)|' -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" "$TABLET/home/root/weft/boot-guard.sh" | /bin/sh -s -- "$@"
@@ -244,8 +248,13 @@ esac
             }
             if (['release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft'].includes(failure)) expect(existsSync(path('scp.log'))).toBe(false)
             expect(existsSync(path('stock-mask'))).toBe(upgrade)
-            expect(existsSync(path('stock-active'))).toBe(!upgrade && !runtimeMask)
+            expect(existsSync(path('stock-active'))).toBe(!upgrade && !runtimeMask && !stockFailed)
             expect(existsSync(path('stock-mask-runtime'))).toBe(runtimeMask)
+            if (stockFailed) {
+                expect(calls).toContain('stop rm-sync.service\nreset-failed rm-sync.service\n')
+                expect(calls).toMatch(/reset-failed rm-sync\.service\n[\s\S]*restart weft\.service\n/)
+                expect(calls).not.toContain('start rm-sync.service')
+            }
             if (upgrade) {
                 expect(calls).toContain('start weft.service\n')
                 expect(calls).not.toContain('unmask rm-sync.service')

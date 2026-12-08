@@ -176,12 +176,12 @@ test('real @clerk/clerk-js lazy-loads from the key and degrades when Clerk is do
     ).toBeVisible({ timeout: 20_000 })
 })
 
-test('hosted account deletion binds the typed confirmation to the selected account', async ({ page }) => {
+test('hosted account deletion confirms the selected account email', async ({ page }) => {
     await enterClerkCloudMode(page, { mock: true })
     await page.goto('/settings')
     await page.getByRole('button', { name: /Sign in with Google/ }).click()
     await expect(page.getByText('Signed in as clerk@example.com')).toBeVisible()
-    const open = page.getByRole('button', { name: 'Delete account…', exact: true })
+    const open = page.getByRole('button', { name: 'Delete account', exact: true })
     await expect(open).toHaveCount(0)
 
     await page.route(relay.origin + '/api/health', async route => route.fulfill({
@@ -198,9 +198,25 @@ test('hosted account deletion binds the typed confirmation to the selected accou
     })
     await page.reload()
     await open.click()
-    const confirm = page.getByRole('button', { name: 'Delete account', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'Delete your hosted account?' })
+    const confirm = dialog.getByRole('button', { name: 'Delete account', exact: true })
+    const email = dialog.getByLabel('Enter your account email to confirm')
+    await expect(dialog).toBeVisible()
     await expect(confirm).toBeDisabled()
-    await page.getByLabel('Type DELETE to confirm').fill('DELETE')
+    await email.fill('DELETE')
+    await expect(confirm).toBeDisabled()
+    await email.fill('other@example.com')
+    await expect(confirm).toBeDisabled()
+    await email.fill('CLERK@example.com')
+    await expect(confirm).toBeEnabled()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(open).toBeFocused()
+    expect(deletes).toBe(0)
+
+    await open.click()
+    await expect(email).toHaveValue('')
+    await email.fill('clerk@example.com')
     await page.evaluate(() => {
         const fixture = (window as unknown as { __WEFT_CLERK_MOCK__: object }).__WEFT_CLERK_MOCK__
         Object.defineProperty(fixture, 'user', { get: () => ({ id: 'different-user' }) })
@@ -211,7 +227,7 @@ test('hosted account deletion binds the typed confirmation to the selected accou
 
     await page.reload()
     await open.click()
-    await page.getByLabel('Type DELETE to confirm').fill('DELETE')
+    await email.fill('clerk@example.com')
     await confirm.click()
     await expect(page.getByRole('status').filter({ hasText: 'Deletion is in progress' })).toBeVisible()
     expect(deletes).toBe(1)

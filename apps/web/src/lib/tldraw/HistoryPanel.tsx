@@ -12,7 +12,7 @@ import {
     TldrawUiDialogHeader, TldrawUiDialogTitle, useDialogs,
 } from 'tldraw'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { announceDockOpen, watchDock } from './dock'
+import { announceDockOpen, focusDockTrigger, watchDock } from './dock'
 import { History } from 'lucide-react'
 import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
 import { getAuthToken, hostedAccountRequest, localPreferenceOwner, selfHostJwt } from '../auth'
@@ -55,7 +55,11 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
         const unwatch = watchDock('history', open => {
             if (open) addDialog({
                 id,
-                onClose: () => trigger.current?.focus(),
+                onClose: () => {
+                    const button = trigger.current
+                    // The SDK calls onClose before removing its focus trap.
+                    requestAnimationFrame(() => requestAnimationFrame(() => focusDockTrigger(button)))
+                },
                 component: () => <HistoryDialog docId={docId} pageId={pageId} />,
             })
         })
@@ -66,7 +70,7 @@ export function HistoryPanel({ docId, pageId }: { docId: string; pageId: string 
     }, [addDialog, removeDialog, docId, pageId])
 
     return (
-        <TldrawUiButton ref={trigger} type="icon" className="wf-dock-trigger" title="Page history" tooltip="Page history"
+        <TldrawUiButton ref={trigger} type="icon" className="wf-dock-trigger wf-dock-history-trigger" title="Page history" tooltip="Page history"
             data-testid="history-toggle" aria-haspopup="dialog" onClick={() => announceDockOpen('history')}>
             <History aria-hidden="true" />
         </TldrawUiButton>

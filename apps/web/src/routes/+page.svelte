@@ -82,7 +82,7 @@
 
                 <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
                     <h2 id="pricing-heading" class="mb-2 text-xl text-[var(--gray-f)]">Pricing</h2>
-                    <p class="mb-5">The hosted beta is free today. Paid plans are planned.</p>
+                    <p class="mb-5">The hosted beta is free. Weft+ is planned.</p>
                     <div class="pricing-stack">
                         <article class="plan free">
                             <h3>Weft</h3>
@@ -92,15 +92,14 @@
                         </article>
                         <article class="plan plus">
                             <h3>Weft+</h3>
-                            <p class="price">$3.99 <span>/ month</span></p>
-                            <p class="plan-note">or $39.99 per year</p>
-                            <p>Keep your tablet library available to edit in the browser, with up to 50 GB of storage.</p>
+                            <p class="price">US$3.99 <span>/ month</span></p>
+                            <p class="plan-note">or US$39.99 per year</p>
+                            <p>More storage and access to older notebooks in the browser while your tablet is offline.</p>
                         </article>
-                        <article class="plan enterprise">
-                            <h3>Enterprise</h3>
-                            <p class="price">Custom</p>
-                            <p>Get in touch about using Weft in your organization.</p>
-                            <a class="wf-cta" href="mailto:musaab.khan@protonmail.com?subject=Weft%20Enterprise">Contact us</a>
+                        <article class="plan organizations">
+                            <h3>Organizations</h3>
+                            <p>Ask about using Weft in your organization.</p>
+                            <a class="wf-cta" href="mailto:musaab.khan@protonmail.com?subject=Weft%20for%20organizations">Contact us</a>
                         </article>
                     </div>
                 </section>
@@ -110,7 +109,6 @@
         <SiteFooter />
     </div>
 </div>
-
 
 <style>
     .pricing-stack {
@@ -140,7 +138,7 @@
         z-index: 1;
         background: color-mix(in srgb, var(--gray-1), var(--blue) 7%);
     }
-    .enterprise { background: color-mix(in srgb, var(--gray-1), var(--blue) 3%); }
+    .organizations { background: color-mix(in srgb, var(--gray-1), var(--blue) 3%); }
     .plan h3 { color: var(--gray-f); font-weight: 600; }
     .price { font-size: clamp(1.5rem, 2.6vw, 2rem); line-height: 1.15; color: var(--gray-f); }
     .price span, .plan-note { font-size: 0.875rem; }
