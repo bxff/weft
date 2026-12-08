@@ -7,9 +7,8 @@
     let busy = $state(false)
     let status = $state('')
     let error = $state('')
-
-
     let canDelete = $state(false)
+    let dialog = $state<HTMLDialogElement>()
     let confirmationOwner = $state('')
     let phrase = $state('')
     let deleting = $state(false)
@@ -18,7 +17,11 @@
         deletionMessage = ''
         phrase = ''
         confirmationOwner = guardedPageScope()?.key ?? ''
-        if (!confirmationOwner) deletionMessage = 'Sign in again to confirm which account to delete.'
+        if (!confirmationOwner) {
+            deletionMessage = 'Sign in again to confirm which account to delete.'
+            return
+        }
+        dialog?.showModal()
     }
 
     async function deleteConfirmed() {
@@ -48,6 +51,7 @@
         } finally {
             deleting = false
             confirmationOwner = phrase = ''
+            dialog?.close()
         }
     }
 
@@ -113,11 +117,12 @@
 
 {#if enabled}
     <div class="mt-5">
-        <button class="wf-link cursor-pointer" onclick={() => void download()} disabled={busy}>
-            Download synced notebooks
+        <button type="button" class="wf-settings-action" onclick={() => void download()} disabled={busy}>
+            {busy ? 'Preparing download…' : 'Download synced notebooks'}
         </button>
         <p class="mt-2 text-[13px]" style="color: var(--gray-7)">
-            Downloads synced notebooks, browser edits, available source files, and synced templates. Items marked On tablet or Fetching are omitted, along with excluded or trashed notebooks and edit history.
+            Includes synced notebooks, browser edits, available source files, and synced templates.
+            Skips items marked On tablet or Fetching, excluded or trashed notebooks, and edit history.
         </p>
         {#if status}<p class="mt-2 text-[13px]" role="status">{status}</p>{/if}
         {#if error}<p class="mt-2 text-[13px]" role="alert">{error}</p>{/if}
@@ -125,22 +130,31 @@
 {/if}
 
 {#if canDelete}
-    <div class="mt-5">
-        {#if confirmationOwner}
-            <label class="block text-[14px]">
-                Permanently delete your hosted account and synced notebooks? Copies on your tablet, in browsers,
-                and in backups may remain. Type DELETE to confirm.
-                <input aria-label="Type DELETE to confirm" class="mt-2 block border p-1" bind:value={phrase} disabled={deleting} autocomplete="off" />
-            </label>
-            <div class="mt-2 flex gap-4">
-                <button class="wf-link cursor-pointer" onclick={() => void deleteConfirmed()} disabled={deleting || phrase !== 'DELETE'}>
-                    Delete account
-                </button>
-                <button class="wf-link cursor-pointer" onclick={() => { confirmationOwner = phrase = '' }} disabled={deleting}>Cancel</button>
-            </div>
-        {:else}
-            <button class="wf-link cursor-pointer" onclick={beginDeletion}>Delete account…</button>
-        {/if}
+    <div class="mt-5 border-t border-[var(--gray-3)] pt-4">
+        <button type="button" class="wf-settings-action wf-settings-action--danger" aria-haspopup="dialog"
+            onclick={beginDeletion}>Delete account</button>
         {#if deletionMessage}<p class="mt-2 text-[13px]" role="status">{deletionMessage}</p>{/if}
     </div>
+    <dialog bind:this={dialog} class="wf-account-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
+        oncancel={(event) => { if (deleting) event.preventDefault() }}
+        onclose={() => { confirmationOwner = phrase = '' }}>
+        <h3 id="account-delete-title">Delete your hosted account?</h3>
+        <p id="account-delete-description">
+            This permanently deletes your hosted account and synced notebooks. Copies on your tablet, in browsers,
+            and in backups may remain.
+        </p>
+        <form onsubmit={(event) => { event.preventDefault(); void deleteConfirmed() }}>
+            <label class="block">
+                Type <strong>DELETE</strong> to confirm
+                <input class="wf-account-delete-input" bind:value={phrase} disabled={deleting}
+                    autocomplete="off" autocapitalize="off" spellcheck={false} />
+            </label>
+            <div class="wf-account-dialog-actions">
+                <button type="button" class="wf-settings-action" onclick={() => dialog?.close()} disabled={deleting}>Cancel</button>
+                <button type="submit" class="wf-settings-action wf-settings-action--confirm" disabled={deleting || phrase !== 'DELETE'}>
+                    {deleting ? 'Deleting account…' : 'Delete account'}
+                </button>
+            </div>
+        </form>
+    </dialog>
 {/if}

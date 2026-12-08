@@ -315,12 +315,12 @@
         <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
         {#if clerkEnabled()}
             {#if userLabel}
-                <p class="mt-2 text-[14px]" style="color: var(--gray-b)">
-                    Signed in as <span style="color: var(--gray-f)">{userLabel}</span>
-                </p>
-                <button onclick={() => void signOut().then(refreshUser)} class="wf-link wf-account-action mt-4 cursor-pointer">
-                    Sign out →
-                </button>
+                <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <p class="min-w-0 text-sm text-gray-b [overflow-wrap:anywhere]">
+                        Signed in as <span style="color: var(--gray-f)">{userLabel}</span>
+                    </p>
+                    <button type="button" onclick={() => void signOut().then(refreshUser)} class="wf-settings-action">Sign out</button>
+                </div>
                 <AccountDataControls />
                 {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
                     <WeftPlusBilling />
@@ -337,12 +337,12 @@
         {:else}
             <!-- Self-host: shared-password session (no Clerk). -->
             {#if userLabel}
-                <p class="mt-2 text-[14px]" style="color: var(--gray-b)">
-                    Signed in to your <span style="color: var(--gray-f)">self-hosted</span> server.
-                </p>
-                <button onclick={() => void signOut().then(refreshUser)} class="wf-link wf-account-action mt-4 cursor-pointer">
-                    Sign out →
-                </button>
+                <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <p class="min-w-0 text-sm text-gray-b [overflow-wrap:anywhere]">
+                        Signed in to your <span style="color: var(--gray-f)">self-hosted</span> server.
+                    </p>
+                    <button type="button" onclick={() => void signOut().then(refreshUser)} class="wf-settings-action">Sign out</button>
+                </div>
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
                     This is a self-hosted weft server. Log in with the shared password set in your

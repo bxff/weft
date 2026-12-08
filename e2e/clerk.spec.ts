@@ -181,7 +181,7 @@ test('hosted account deletion binds the typed confirmation to the selected accou
     await page.goto('/settings')
     await page.getByRole('button', { name: /Sign in with Google/ }).click()
     await expect(page.getByText('Signed in as clerk@example.com')).toBeVisible()
-    const open = page.getByRole('button', { name: 'Delete account…', exact: true })
+    const open = page.getByRole('button', { name: 'Delete account', exact: true })
     await expect(open).toHaveCount(0)
 
     await page.route(relay.origin + '/api/health', async route => route.fulfill({
@@ -198,9 +198,20 @@ test('hosted account deletion binds the typed confirmation to the selected accou
     })
     await page.reload()
     await open.click()
-    const confirm = page.getByRole('button', { name: 'Delete account', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'Delete your hosted account?' })
+    const confirm = dialog.getByRole('button', { name: 'Delete account', exact: true })
+    const phrase = dialog.getByLabel('Type DELETE to confirm')
+    await expect(dialog).toBeVisible()
     await expect(confirm).toBeDisabled()
-    await page.getByLabel('Type DELETE to confirm').fill('DELETE')
+    await phrase.fill('DELETE')
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(open).toBeFocused()
+    expect(deletes).toBe(0)
+
+    await open.click()
+    await expect(phrase).toHaveValue('')
+    await phrase.fill('DELETE')
     await page.evaluate(() => {
         const fixture = (window as unknown as { __WEFT_CLERK_MOCK__: object }).__WEFT_CLERK_MOCK__
         Object.defineProperty(fixture, 'user', { get: () => ({ id: 'different-user' }) })
@@ -211,7 +222,7 @@ test('hosted account deletion binds the typed confirmation to the selected accou
 
     await page.reload()
     await open.click()
-    await page.getByLabel('Type DELETE to confirm').fill('DELETE')
+    await phrase.fill('DELETE')
     await confirm.click()
     await expect(page.getByRole('status').filter({ hasText: 'Deletion is in progress' })).toBeVisible()
     expect(deletes).toBe(1)
