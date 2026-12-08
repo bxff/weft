@@ -402,6 +402,7 @@ fn no_assets(docdir: &File, page: &str) -> io::Result<bool> {
 fn capture_doc(
     dir: &File,
     doc: &str,
+    selected_pages: Option<&BTreeSet<String>>,
     outbox: &mut Outbox,
     known: &mut CaptureStamps,
 ) -> io::Result<()> {
@@ -412,7 +413,11 @@ fn capture_doc(
     let pinned = native.metadata()?;
     let parents = parent_header(&catalogue.ancestors);
     let context = sha256_hex(parents.as_bytes());
-    for page in &catalogue.members {
+    for page in catalogue
+        .members
+        .iter()
+        .filter(|page| selected_pages.is_none_or(|ids| ids.contains(*page)))
+    {
         let mut capture = || -> io::Result<()> {
             let name = format!("{page}.rm");
             let file = match open_at(&native, OsStr::new(&name), libc::O_RDONLY) {
@@ -461,7 +466,7 @@ fn scan(
     let docs = match wake {
         StockWake::Documents(ids) => ids,
         StockWake::FullScan => {
-            let mut ids = BTreeSet::new();
+            let mut ids = BTreeMap::new();
             for entry in fs::read_dir(store)? {
                 let name = entry?.file_name();
                 if let Some(id) = name
@@ -469,14 +474,14 @@ fn scan(
                     .and_then(|n| n.strip_suffix(".metadata"))
                     .filter(|id| uuid(id))
                 {
-                    ids.insert(id.to_string());
+                    ids.insert(id.to_string(), None);
                 }
             }
             ids
         }
     };
-    for doc in docs {
-        if let Err(e) = capture_doc(&root, &doc, outbox, known) {
+    for (doc, pages) in docs {
+        if let Err(e) = capture_doc(&root, &doc, pages.as_ref(), outbox, known) {
             eprintln!("stock observation: could not retain document {doc}: {e}");
         }
     }
@@ -659,15 +664,17 @@ pub async fn run(
     let watched_root = store.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else {
-            wake(None);
+            wake(None, None);
             return;
         };
         if event.need_rescan() {
-            wake(None);
+            wake(None, None);
             return;
         }
-        if matches!(event.kind, notify::EventKind::Access(_)) {
-            return;
+        if let notify::EventKind::Access(access) = event.kind {
+            if access != notify::event::AccessKind::Close(notify::event::AccessMode::Write) {
+                return;
+            }
         }
         for path in event.paths {
             let Ok(relative) = path.strip_prefix(&watched_root) else {
@@ -677,16 +684,28 @@ pub async fn run(
             let Some(first) = components.next().and_then(OsStr::to_str) else {
                 continue;
             };
-            // Per-document changes should not rescan an entire library.
-            let id = if components.next().is_some() {
+            let child = components.next();
+            let doc = if child.is_some() {
                 Some(first)
             } else {
                 first
                     .strip_suffix(".metadata")
                     .or_else(|| first.strip_suffix(".content"))
+                    .or_else(|| uuid(first).then_some(first))
             };
-            if let Some(id) = id.filter(|id| uuid(id)) {
-                wake(Some(id.to_owned()));
+            if let Some(doc) = doc.filter(|id| uuid(id)) {
+                let page = child
+                    .and_then(OsStr::to_str)
+                    .and_then(|name| {
+                        if components.next().is_none() {
+                            name.strip_suffix(".rm")
+                                .or_else(|| name.strip_suffix(".rm.tmp"))
+                        } else {
+                            Some(name) // page asset directory
+                        }
+                    })
+                    .filter(|id| uuid(id));
+                wake(Some(doc.to_owned()), page.map(str::to_owned));
             }
         }
     })?;
@@ -822,19 +841,41 @@ mod tests {
         let queue = fixture.path().canonicalize().unwrap().join("outbox");
         let mut outbox = Outbox::open(queue.clone()).unwrap();
         let mut known = BTreeMap::new();
-        let wake = || StockWake::Documents(BTreeSet::from([DOC.to_owned()]));
+        let wake = || StockWake::Documents(BTreeMap::from([(DOC.to_owned(), None)]));
         scan(&store, wake(), &mut outbox, &mut known).unwrap();
         assert_eq!(known.len(), 1);
         assert!(known.contains_key(&(DOC.to_owned(), PAGE.to_owned())));
         fs::write(store.join(OTHER).join(format!("{PAGE}.rm")), []).unwrap();
         scan(
             &store,
-            StockWake::Documents(BTreeSet::from([OTHER.to_owned()])),
+            StockWake::Documents(BTreeMap::from([(OTHER.to_owned(), None)])),
             &mut outbox,
             &mut known,
         )
         .unwrap();
         assert_eq!(known.len(), 1);
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
+
+        let catalogue = store.join(format!("{DOC}.content"));
+        let original_catalogue = fs::read(&catalogue).unwrap();
+        fs::write(
+            &catalogue,
+            format!(r#"{{"fileType":"notebook","pages":["{OTHER}","{PAGE}"]}}"#),
+        )
+        .unwrap();
+        fs::write(store.join(DOC).join(format!("{OTHER}.rm")), b"sibling").unwrap();
+        let mut fresh = BTreeMap::new();
+        let selected = |page: &str| {
+            StockWake::Documents(BTreeMap::from([(
+                DOC.into(),
+                Some(BTreeSet::from([page.into()])),
+            )]))
+        };
+        scan(&store, selected(PAGE), &mut outbox, &mut fresh).unwrap();
+        assert!(fresh == known);
+        fs::write(&catalogue, original_catalogue).unwrap();
+        scan(&store, selected(OTHER), &mut outbox, &mut fresh).unwrap();
+        assert!(fresh == known); // retired sibling is still on disk
         assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
 
         let gets = Arc::new(AtomicUsize::new(0));

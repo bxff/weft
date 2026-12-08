@@ -1,7 +1,7 @@
 //! Passive wakeups from the stock synchronizer. A wakeup supplies no revision
 //! or proof that the corresponding files form a coherent view.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -24,7 +24,8 @@ const RETRY: Duration = Duration::from_secs(2);
 #[derive(Debug, PartialEq, Eq)]
 pub enum StockWake {
     FullScan,
-    Documents(BTreeSet<String>),
+    // None selects the whole document, including changes to its catalogue.
+    Documents(BTreeMap<String, Option<BTreeSet<String>>>),
 }
 
 #[derive(Default)]
@@ -34,18 +35,30 @@ struct Pending {
 }
 
 impl Pending {
-    fn push(&self, document: Option<String>) {
+    fn push(&self, document: Option<String>, page: Option<String>) {
         let mut pending = self.wake.lock().unwrap();
-        match (&mut *pending, document) {
-            (Some(StockWake::FullScan), _) => return,
-            (_, None) => *pending = Some(StockWake::FullScan),
-            (None, Some(id)) => *pending = Some(StockWake::Documents(BTreeSet::from([id]))),
-            (Some(StockWake::Documents(ids)), Some(id)) => {
-                ids.insert(id);
-                if ids.len() > DOCUMENT_LIMIT {
-                    *pending = Some(StockWake::FullScan);
+        if let Some(doc) = document {
+            let StockWake::Documents(docs) =
+                pending.get_or_insert_with(|| StockWake::Documents(BTreeMap::new()))
+            else {
+                return;
+            };
+            let pages = docs.entry(doc).or_insert_with(|| Some(BTreeSet::new()));
+            match (pages.as_mut(), page) {
+                (Some(ids), Some(id)) => {
+                    ids.insert(id);
+                    if ids.len() > DOCUMENT_LIMIT {
+                        *pages = None;
+                    }
                 }
+                (_, None) => *pages = None,
+                (None, Some(_)) => (),
             }
+            if docs.len() > DOCUMENT_LIMIT {
+                *pending = Some(StockWake::FullScan);
+            }
+        } else {
+            *pending = Some(StockWake::FullScan);
         }
         self.ready.notify_one();
     }
@@ -66,9 +79,9 @@ pub struct StockEvents {
 }
 
 impl StockEvents {
-    pub fn file_waker(&self) -> impl Fn(Option<String>) + Send + 'static {
+    pub fn file_waker(&self) -> impl Fn(Option<String>, Option<String>) + Send + 'static {
         let queue = Arc::clone(&self.pending);
-        move |doc| queue.push(doc)
+        move |doc, page| queue.push(doc, page)
     }
 
     pub async fn next(&self) -> StockWake {
@@ -97,7 +110,7 @@ pub fn start(stock_binary: &Path) -> io::Result<StockEvents> {
     }
     let image = (after.dev(), after.ino());
     let pending = Arc::new(Pending::default());
-    pending.push(None);
+    pending.push(None, None);
     let queue = pending.clone();
     let worker = tokio::spawn(async move {
         loop {
@@ -106,7 +119,7 @@ pub fn start(stock_binary: &Path) -> io::Result<StockEvents> {
                 if let Err(error) = result {
                     eprintln!("stock sync events: {error}");
                 }
-                queue.push(None);
+                queue.push(None, None);
             }
             tokio::time::sleep(RETRY).await;
         }
@@ -169,19 +182,19 @@ async fn listen(
         MessageStream::for_match_rule(matches("documentFinished")?, connection, Some(32)).await?;
     let mut deletions =
         MessageStream::for_match_rule(matches("pathsDeleted")?, connection, Some(8)).await?;
-    pending.push(None);
+    pending.push(None, None);
     loop {
         tokio::select! {
             biased;
             _ = owners.next() => return Ok(()),
             message = documents.next() => {
                 let Some(message) = message else { return Ok(()) };
-                pending.push(document_id(&message?));
+                pending.push(document_id(&message?), None);
             }
             message = deletions.next() => {
                 let Some(message) = message else { return Ok(()) };
                 message?;
-                pending.push(None);
+                pending.push(None, None);
             }
         }
     }
@@ -206,14 +219,32 @@ mod tests {
     #[tokio::test]
     async fn pending_wake_deduplicates_and_bounds_documents() {
         let queue = Pending::default();
-        queue.push(Some(DOCUMENT.into()));
-        queue.push(Some(DOCUMENT.into()));
+        for page in ["a", "b", "a"] {
+            queue.push(Some(DOCUMENT.into()), Some(page.into()));
+        }
         assert_eq!(
             queue.next().await,
-            StockWake::Documents(BTreeSet::from([DOCUMENT.into()]))
+            StockWake::Documents(BTreeMap::from([(
+                DOCUMENT.into(),
+                Some(BTreeSet::from(["a".into(), "b".into()]))
+            )]))
+        );
+        queue.push(Some(DOCUMENT.into()), Some("a".into()));
+        queue.push(Some(DOCUMENT.into()), None);
+        queue.push(Some(DOCUMENT.into()), Some("b".into()));
+        assert_eq!(
+            queue.next().await,
+            StockWake::Documents(BTreeMap::from([(DOCUMENT.into(), None)]))
         );
         for number in 0..=DOCUMENT_LIMIT {
-            queue.push(Some(number.to_string()));
+            queue.push(Some(DOCUMENT.into()), Some(number.to_string()));
+        }
+        assert_eq!(
+            queue.next().await,
+            StockWake::Documents(BTreeMap::from([(DOCUMENT.into(), None)]))
+        );
+        for number in 0..=DOCUMENT_LIMIT {
+            queue.push(Some(number.to_string()), None);
         }
         assert_eq!(queue.next().await, StockWake::FullScan);
     }
@@ -288,7 +319,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 pending.next().await,
-                StockWake::Documents(BTreeSet::from([DOCUMENT.into()]))
+                StockWake::Documents(BTreeMap::from([(DOCUMENT.into(), None)]))
             );
             old.release_name(SERVICE).await.unwrap();
             Ok::<(), zbus::Error>(())
