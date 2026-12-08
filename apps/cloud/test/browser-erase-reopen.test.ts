@@ -32,6 +32,7 @@ function liveInk(doc: RmDocument) {
 
 function proxyRelay(backend: () => string, rewrite?: (path: string, reply: Response) => Promise<Response>) {
     return Bun.serve({
+        hostname: '127.0.0.1',
         port: 0,
         fetch: async (request) => {
             const url = new URL(request.url)
