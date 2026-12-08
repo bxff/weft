@@ -1,10 +1,13 @@
 # Deploy the hosted frontend
 
 For maintainers of a Cloudflare Pages Direct Upload project. This job only
-deploys the frontend and its read-only library gateway; the relay has its own
-deployment and credentials. Only the hosted browser's notebook-list GET goes
-through the gateway. It forwards the existing bearer, not cookies, and never
-caches notebook data. Tablet, self-hosted, and public API URLs are unchanged.
+deploys the frontend; the relay has its own deployment and credentials.
+By default the browser reads Library and notebook pages directly from the relay
+and the build emits no Worker. The experimental `PUBLIC_WEFT_READ_GATEWAY=1`
+switch adds a same-origin Worker for the notebook list, page snapshots, and recent
+edits. Leave it unset in production until the isolated staging checks pass.
+The Worker forwards the existing bearer, not cookies, and never caches notebook
+data. Tablet, self-hosted, and public API URLs are unchanged.
 
 Set up a GitHub Actions environment named `pages-production`, restricted to the
 `main` branch. Use a dedicated Cloudflare API token with Cloudflare Pages edit
