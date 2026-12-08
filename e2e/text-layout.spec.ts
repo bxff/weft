@@ -72,7 +72,11 @@ async function appendToDeviceText(page: Page, text: string) {
 
 test('font completion keeps the dense ink scene, selection and unfinished stroke', async ({ page, request }) => {
     const id = crypto.randomUUID()
-    const bytes = await readFile('fixtures/mako-p1.rm')
+    const { createRootText, insertText, RmDocument } = await import('../packages/rm-format/src/index')
+    const dense = RmDocument.parse(await readFile('fixtures/mako-p1.rm'))
+    if (!dense.tree().rootText) createRootText(dense)
+    insertText(dense, null, 'Native text on a dense ink page', { authorUuid: DEVICE_AUTHOR })
+    const bytes = Buffer.from(dense.serialize())
     const uploaded = await request.put(`/api/documents/${DOC}/pages/${id}/rm`, { data: bytes })
     expect(uploaded.ok()).toBe(true)
     await delayDeviceFonts(page)

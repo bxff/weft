@@ -69,3 +69,15 @@ test('a pairing token is available before acknowledging the backup', async ({ pa
     await expect(page.locator('.installer-cmd')).toContainText('chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
     await expect(reset).toHaveCount(0)
 })
+
+test('installer options stay accessible without crowding the phone layout', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 900 })
+    await page.goto('/install')
+    const options = page.getByText('Installer options', { exact: true })
+    const updates = page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' })
+    await expect(updates).toBeHidden()
+    await options.press('Enter')
+    await expect(updates).toBeVisible()
+    await expect(page.getByRole('heading', { name: '6. Run the installer.' })).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+})
