@@ -3,6 +3,8 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crc32, deflateRawSync } from 'node:zlib'
+import { nativeImage, filename as imageName } from './native-image'
+import { HEADER_V6 } from '../../../packages/rm-format/src'
 import { backupLibrary, verifyStockBackup } from '../src/backup'
 import { startBackupWizard } from '../src/desktop'
 
@@ -16,11 +18,12 @@ function entry(id: string, name: string, extra = {}) {
 }
 
 // Tiny synthetic deflated stock-shaped ZIPs; no user's notes or OS ZIP tool.
-function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc = false, page = '{}') {
+function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc = false, page: string | Uint8Array = '{}', asset?: string) {
     const local: Buffer[] = []
     const central: Buffer[] = []
     let offset = 0
     const members = [`${id}.metadata`, `${id}.content`, `${id}/old-page.rm`]
+    if (asset) members.push(asset)
     if (original && original !== 'missing-pdf') members.push(`${id}.${original}`)
     for (const name of members) {
         const filename = Buffer.from(name)
@@ -181,6 +184,44 @@ test('saves native documents byte-for-byte, handles names and does not overwrite
         expect(requests.filter((p) => p === '/documents/')).toHaveLength(2)
         await expect(backupLibrary({ output }, origin)).rejects.toThrow('Choose a new folder')
         expect(await readFile(join(output, report.documents[0].document.localPath))).toEqual(noteBytes)
+    })
+})
+
+test('keeps both complete and incomplete native image archives and verifies old backups', async () => {
+    const image = nativeImage(10).scene.serialize()
+    const good = archive(journal, undefined, false, image, journal + '/old-page/' + imageName)
+    const missing = archive(second, undefined, false, image, second + '/another-page/' + imageName)
+    await withTablet(path => path === '/documents/' ? Response.json([entry(journal, 'A'), entry(second, 'B')])
+        : new Response(path.includes(journal) ? good : missing), async (origin, output) => {
+        expect(await backupLibrary({ output, confirm: async () => true }, origin)).toBe('incomplete')
+        const manifest = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
+        expect(manifest.saved).toBe(2)
+        expect(manifest.verificationError).toContain(imageName)
+        const damaged = manifest.documents.find((d: any) => d.document.id === second)
+        expect(await readFile(join(output, damaged.document.localPath))).toEqual(missing)
+        manifest.downloadComplete = true // produced by an older verifier
+        delete manifest.verificationError
+        delete damaged.archiveIssue
+        await writeFile(join(output, 'manifest.json'), JSON.stringify(manifest))
+        const verified = await verifyStockBackup(output)
+        expect(verified.downloadComplete).toBe(false)
+        expect(verified.documents.find(d => d.document.id === journal)?.archiveIssue).toBeUndefined()
+        expect(verified.documents.find(d => d.document.id === second)?.archiveIssue).toContain(imageName)
+    })
+})
+
+test('streams large image-free pages and flags incomplete v6 frames', async () => {
+    const block = Buffer.alloc(8 + 32 * 1024 * 1024)
+    block.writeUInt32LE(block.length - 8)
+    const page = Buffer.concat([HEADER_V6, block])
+    const large = archive(journal, undefined, false, page)
+    const truncated = archive(second, undefined, false, Buffer.concat([page, Buffer.of(1)]))
+    await withTablet(path => path === '/documents/' ? Response.json([entry(journal, 'A'), entry(second, 'B')])
+        : new Response(path.includes(journal) ? large : truncated), async (origin, output) => {
+        expect(await backupLibrary({ output, confirm: async () => true }, origin)).toBe('incomplete')
+        const report = await verifyStockBackup(output)
+        expect(report.documents.find(d => d.document.id === journal)?.archiveIssue).toBeUndefined()
+        expect(report.documents.find(d => d.document.id === second)?.archiveIssue).toContain('Truncated')
     })
 })
 

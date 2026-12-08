@@ -4,34 +4,17 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { verifyNativeCapture } from '../src/native-capture'
-import { HEADER_V6, RmDocument, crdtId, lww, uuidToBytesLE } from '../../../packages/rm-format/src'
+import { HEADER_V6, RmDocument, crdtId, lww } from '../../../packages/rm-format/src'
+import { filename, nativeImage } from './native-image'
 
 const binary = process.env.WEFT_RMSYNCD
 if (binary && !isAbsolute(binary)) throw Error('Pass an absolute WEFT_RMSYNCD binary path')
 const doc = '11111111-1111-4111-a111-111111111111'
 const page = '22222222-2222-4222-a222-222222222222'
 const captureId = '33333333-3333-4333-a333-333333333333'
-const owner = 'aaaaaaaa-0000-4000-a000-000000000001'
-const image = 'bbbbbbbb-0000-4000-a000-000000000002'
-const filename = image + '.png'
 const localPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64')
 const incomingPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC', 'base64')
 const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
-
-function nativeImage(width: number, name: string | null = filename) {
-    const scene = RmDocument.empty(owner)
-    if (name !== null) scene.blocks.push({
-        type: 'sceneImageInfo', extraData: new Uint8Array(), version: { min: 1, current: 1 },
-        images: [{ uuid: image, filename: lww(crdtId(1, 11), name),
-            flags: lww(crdtId(1, 12), Uint8Array.of(17, 0)) }],
-    })
-    const placed = scene.appendImage({
-        kind: 'image', uuid: lww(crdtId(1, 12), uuidToBytesLE(image)), timestamp: crdtId(0, 0),
-        vertices: [0, 0, 0, 0, width, 0, 1, 0, width, 10, 1, 1],
-        indices: [0, 1, 2], filename: null,
-    }, { authorUuid: owner })
-    return { scene, placed }
-}
 
 async function scratch<T>(run: (directory: string) => Promise<T>) {
     const directory = realpathSync(mkdtempSync(join(tmpdir(), 'weft-archive-check-')))

@@ -7,6 +7,8 @@ import { addAbortSignal, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
 import { openPromise } from 'yauzl'
+import { BlockType, HEADER_V6 } from '../../../packages/rm-format/src'
+import { MAX_PAGE, referencedImages } from './native-capture'
 
 const USB_ORIGIN = 'http://10.11.99.1'
 const USB_IMPORT_LIMIT = 100_000_000
@@ -31,6 +33,7 @@ export type SavedDocument = {
     archiveBytes?: number
     archiveSha256?: string
     archiveType?: string
+    archiveIssue?: string
     overUsbImportLimit?: boolean
     error?: string
 }
@@ -204,10 +207,55 @@ function fingerprint(items: StockItem[]): string {
         JSON.stringify([id, kind, fileType, sourcePath, revision, modified, tabletBytes])).sort())
 }
 
-async function verifyArchive(filename: string, document: StockItem, signal?: AbortSignal): Promise<string> {
+// Read only frame headers while checksumming a page. Ordinary ink pages
+// can be arbitrarily large and need no second pass.
+class ImageProbe {
+    private header = Buffer.alloc(HEADER_V6.length)
+    private filled = 0
+    private remaining = 0
+    private state: 'prefix' | 'blocks' | 'other' | 'image' | 'invalid' = 'prefix'
+
+    write(chunk: Buffer) {
+        let offset = 0
+        while (offset < chunk.length && (this.state === 'prefix' || this.state === 'blocks')) {
+            const skip = Math.min(this.remaining, chunk.length - offset)
+            this.remaining -= skip
+            offset += skip
+            const take = Math.min(this.header.length - this.filled, chunk.length - offset)
+            chunk.copy(this.header, this.filled, offset, offset + take)
+            this.filled += take
+            offset += take
+            if (this.filled < this.header.length) continue
+            this.filled = 0
+            if (this.state === 'prefix') {
+                this.state = this.header.equals(HEADER_V6) ? 'blocks' : 'other'
+                this.header = Buffer.alloc(8)
+            } else if (this.header[4] !== 0) {
+                this.state = 'invalid'
+            } else if (this.header[7] === BlockType.SceneImageItem) {
+                this.state = 'image'
+            } else {
+                this.remaining = this.header.readUInt32LE()
+            }
+        }
+    }
+
+    finish() {
+        const cutPrefix = this.state === 'prefix' && this.filled >= 'reMarkable .lines file, version=6'.length
+            && this.header.subarray(0, this.filled).equals(HEADER_V6.subarray(0, this.filled))
+        if (cutPrefix || this.state === 'invalid' || (this.state === 'blocks' && (this.remaining || this.filled))) {
+            throw Error('Truncated native page')
+        }
+        return this.state === 'image'
+    }
+}
+
+async function verifyArchive(filename: string, document: StockItem, signal?: AbortSignal) {
     signal?.throwIfAborted()
     const zip = await openPromise(filename, { autoClose: false })
     const entries = new Map<string, number>()
+    const images = new Set<string>()
+    let archiveIssue: string | undefined
     const metadataName = `${document.id}.metadata`
     const contentName = `${document.id}.content`
     let metadata: Record<string, unknown> | undefined
@@ -216,9 +264,16 @@ async function verifyArchive(filename: string, document: StockItem, signal?: Abo
         for await (const entry of zip.eachEntry()) {
             signal?.throwIfAborted()
             if (entries.has(entry.fileName)) throw Error('Archive contains duplicate entries')
-            entries.set(entry.fileName, entry.uncompressedSize)
+            const mode = entry.versionMadeBy >>> 8 === 3 ? (entry.externalFileAttributes >>> 16) & 0o170000 : 0
+            // Image names in the native registry are ASCII. A ZIP alias or
+            // symlink cannot supply the image at that exact path.
+            const regular = (mode === 0 || mode === 0o100000) && entry.fileNameRaw.equals(Buffer.from(entry.fileName))
+            entries.set(entry.fileName, regular ? entry.uncompressedSize : 0)
             const isHeader = entry.fileName === contentName || entry.fileName === metadataName
             if (isHeader && entry.uncompressedSize > 16 * 1024 * 1024) throw Error('Native document metadata is unexpectedly large')
+            const [doc, page, nested] = entry.fileName.split('/')
+            const native = doc === document.id && nested === undefined && page?.endsWith('.rm')
+            const probe = native ? new ImageProbe() : undefined
             let checksum = 0
             const chunks: Buffer[] = []
             const stream = await zip.openReadStreamPromise(entry)
@@ -226,6 +281,7 @@ async function verifyArchive(filename: string, document: StockItem, signal?: Abo
             for await (const chunk of stream) {
                 checksum = crc32(chunk, checksum)
                 if (isHeader) chunks.push(chunk)
+                probe?.write(chunk)
             }
             if (checksum !== entry.crc32) throw Error('Archive checksum did not match')
             if (isHeader) {
@@ -233,6 +289,21 @@ async function verifyArchive(filename: string, document: StockItem, signal?: Abo
                 if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid native document metadata')
                 if (entry.fileName === contentName) content = parsed as Record<string, unknown>
                 else metadata = parsed as Record<string, unknown>
+            } else if (probe) {
+                try {
+                    if (!regular) throw Error('Invalid native page entry')
+                    if (!probe.finish()) continue
+                    if (entry.uncompressedSize > MAX_PAGE) throw Error('Image page exceeds verification limit')
+                    const page = await zip.openReadStreamPromise(entry)
+                    if (signal) addAbortSignal(signal, page)
+                    for await (const chunk of page) chunks.push(chunk)
+                    for (const image of referencedImages(Buffer.concat(chunks), entry.fileName)) {
+                        images.add(entry.fileName.slice(0, -3) + '/' + image)
+                    }
+                } catch (error) {
+                    signal?.throwIfAborted()
+                    archiveIssue ??= `Could not verify images in ${JSON.stringify(entry.fileName)}: ${describe(error)}`
+                }
             }
         }
     } finally {
@@ -249,7 +320,10 @@ async function verifyArchive(filename: string, document: StockItem, signal?: Abo
     if ((fileType === 'pdf' || fileType === 'epub') && !entries.get(`${document.id}.${fileType}`)) {
         throw Error('Archive is missing the original document')
     }
-    return typeof fileType === 'string' ? fileType : 'unknown'
+    for (const image of images) {
+        if (!entries.get(image)) archiveIssue ??= `The archive is missing image ${JSON.stringify(image)}.`
+    }
+    return { archiveType: typeof fileType === 'string' ? fileType : 'unknown', archiveIssue }
 }
 
 async function exportDocument(origin: string, output: string, document: StockItem, signal?: AbortSignal) {
@@ -266,7 +340,7 @@ async function exportDocument(origin: string, output: string, document: StockIte
         })
         await pipeline(response, checksum, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal })
         if (!response.complete) throw Error('USB response was interrupted')
-        const archiveType = await verifyArchive(temporary, document, signal)
+        const checked = await verifyArchive(temporary, document, signal)
         signal?.throwIfAborted()
         const file = await open(temporary, 'r+')
         let measured: number
@@ -277,7 +351,7 @@ async function exportDocument(origin: string, output: string, document: StockIte
             await file.close()
         }
         await rename(temporary, destination)
-        return { archiveBytes: measured, archiveType, archiveSha256: hash.digest('hex') }
+        return { archiveBytes: measured, ...checked, archiveSha256: hash.digest('hex') }
     } finally {
         await rm(temporary, { force: true })
     }
@@ -385,7 +459,7 @@ export async function saveStockBackup(options: {
         }
         progress?.(results.at(-1)!)
     }
-    let verificationError: string | undefined
+    let verificationError = results.find(entry => entry.archiveIssue)?.archiveIssue
     if (signal?.aborted) verificationError = 'The backup was canceled.'
     else if (saved === documents.length) {
         try {
@@ -476,7 +550,7 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             const hash = createHash('sha256')
             for await (const chunk of createReadStream(filename, { signal })) hash.update(chunk)
             if (hash.digest('hex') !== prior.archiveSha256) throw Error('The saved archive checksum no longer matches')
-            const archiveType = await verifyArchive(filename, document, signal)
+            const checked = await verifyArchive(filename, document, signal)
             // The checksum and ZIP reader open the path separately. Confirm
             // they checked the file that still occupies this backup slot.
             const currentPath = await realpath(filename)
@@ -487,15 +561,16 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             }
             signal?.throwIfAborted()
             totalArchiveBytes += archiveBytes
-            documents.push({ ...prior, archiveType, overUsbImportLimit: archiveBytes > USB_IMPORT_LIMIT })
+            documents.push({ ...prior, ...checked, overUsbImportLimit: archiveBytes > USB_IMPORT_LIMIT })
         } catch (error) {
             documents.push({ document, error: describe(error) })
         }
     }
     const saved = documents.filter(doc => !doc.error).length
+    const verificationError = manifest.verificationError ?? documents.find(entry => entry.archiveIssue)?.archiveIssue
     return {
-        ...manifest, totalArchiveBytes, documents, saved,
-        downloadComplete: manifest.downloadComplete === true && saved > 0 && saved === documents.length,
+        ...manifest, totalArchiveBytes, documents, saved, verificationError,
+        downloadComplete: manifest.downloadComplete === true && saved > 0 && saved === documents.length && !verificationError,
         overUsbImportLimit: documents.filter(doc => doc.overUsbImportLimit).length,
     }
 }

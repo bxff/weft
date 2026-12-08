@@ -6,7 +6,7 @@ import { basename, isAbsolute, join, resolve } from 'node:path'
 import { bytesToUuidLE, crdtIdKey, readBlocks, type SceneImageItemBlock } from '../../../packages/rm-format/src'
 
 const MAX_MANIFEST = 64 * 1024
-const MAX_PAGE = 32 * 1024 * 1024
+export const MAX_PAGE = 32 * 1024 * 1024
 const MAX_ASSET = 20 * 1024 * 1024
 const manifestFile = 'capture.json'
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -98,7 +98,7 @@ function sameFile(left: BigIntStats, right: BigIntStats) {
         left.mtimeNs === right.mtimeNs && right.isFile() && right.nlink === 1n
 }
 
-function referencedImages(bytes: Uint8Array, label: string) {
+export function referencedImages(bytes: Uint8Array, label: string) {
     const referenced = new Set<string>()
     try {
         const registry = new Map<string, string | null>()

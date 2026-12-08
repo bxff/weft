@@ -57,7 +57,9 @@ compatibility still need validation.
    total. The destination contains editable native `.rmdoc` archives under
    `library/`, and `manifest.json` records their original names, paths, IDs and
    any failures. `downloadComplete` covers export and archive checks only;
-   it does not mean every file can be restored over stock USB.
+   it does not mean every file can be restored over stock USB. If a page is
+   missing a linked image, Weft keeps the archive and names the missing file
+   in the report.
 3. If the command reports failures, finds no files, or detects a change to the
    library listing, **do not reset based on this run**. If the destination fills
    up, already-finished archives stay in place, but the backup is incomplete.
