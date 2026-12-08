@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { END_MARKER, Pen, PenColor, RmDocument, ROOT_ID, type SceneLineItemBlock } from '@weft/rm-format'
+import { createRootText, END_MARKER, insertText, Pen, PenColor, RmDocument, ROOT_ID, writeBlocks, type SceneLineItemBlock } from '@weft/rm-format'
 import { encodeOp, encodeSnapshot, lineBlockToAddOp } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 
@@ -28,7 +28,7 @@ function pen(before: Uint8Array, x: number) {
 
 test('native ink requires a scoped current-editor grant and retains receipts across restart', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'weft-native-origin-relay-'))
-    const opts = { db: join(directory, 'relay.db'), port: 0, experimentalNativeBranch: true }
+    const opts = { db: join(directory, 'relay.db'), port: 0, experimentalNativeBranch: true, nativeTextConvergence: true }
     let authority = crypto.randomUUID()
     let relay = startCloud({ ...opts, guardedSaveEpoch: authority })
     const tablet = relay.store.mintDeviceToken(account, 'paired tablet')
@@ -45,8 +45,15 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
     ] })
     try {
         relay.store.putDocuments(account, catalogue)
-        const baseline = pen(RmDocument.empty(author).serialize(), 1)
-        relay.store.putSnapshot(account, doc, page, encodeSnapshot(baseline, { shapes: [] }))
+        const initial = RmDocument.empty(author)
+        createRootText(initial)
+        insertText(initial, null, 'fixture', { authorUuid: author })
+        const textClock = initial.rootTextBlock!.textItems[0]!.itemId.part2
+        const textKey = `${author}:${textClock}`
+        const textLineage = { [textKey]: { clock: textClock + 100 } }
+        const baseline = pen(initial.serialize(), 1)
+        relay.store.putSnapshot(account, doc, page, encodeSnapshot(baseline, { shapes: [] }),
+            false, undefined, { textLineage })
         const base = primary()
         const enrollment = { requestId: crypto.randomUUID(), journalAnchor: crypto.randomUUID(),
             baseRevision: base.revision, baseSha256: hash(base.bytes), authority }
@@ -103,6 +110,10 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
         expect(receipt).toEqual({ status: 'merged', captureId: witness.captureId, sha256: hash(capture),
             revision: primary().revision, nativeSha256: hash(primary().bytes) })
         const published = primary()
+        expect(writeBlocks([RmDocument.parse(published.bytes).rootTextBlock!]))
+            .toEqual(writeBlocks([initial.rootTextBlock!]))
+        expect(relay.store.guardedTextAliases(account, doc, page, Number(published.revision.split('+')[1])))
+            .toEqual({ [`${author}@${textClock}`]: `${author}@${textClock + 100}` })
         expect([...RmDocument.parse(published.bytes).tree().walk()].flatMap(([, b]) =>
             b.kind === 'line' ? [b.points[0]!.x] : []).sort((a, b) => a - b)).toEqual([1, 2, 3])
 
@@ -193,6 +204,21 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
         expect((await send('PATCH', detached)).status).toBe(409)
         expect(await (await send('GET', undefined, headers)).json()).toEqual(receipt)
         expect(primary()).toEqual(afterRevert)
+
+        const latest = await enrollCurrent()
+        const reissue = await send('POST', { ...enrollment, authority, requestId: latest.enrollmentId,
+            baseRevision: afterRevert.revision, baseSha256: hash(afterRevert.bytes) })
+        const nextBytes = pen(new Uint8Array(await reissue.arrayBuffer()), 5)
+        const next = { ...latest, captureId: crypto.randomUUID(), captureSha256: hash(nextBytes) }
+        const granted = await (await send('PATCH', next)).json()
+        relay.store.putSnapshot(account, doc, page, encodeSnapshot(afterRevert.bytes, { shapes: [] }),
+            false, undefined, { textLineage: { [textKey]: { clock: textClock + 200 } } })
+        const changedLineage = primary()
+        expect(hash(changedLineage.bytes)).toBe(hash(afterRevert.bytes))
+        expect((await send('PUT', nextBytes, { 'x-weft-native-enrollment': next.enrollmentId,
+            'x-weft-native-grant': granted.grantId, 'x-weft-stock-capture': next.captureId,
+            'x-weft-stock-sha256': next.captureSha256 })).status).toBe(422)
+        expect(primary()).toEqual(changedLineage)
     } finally {
         relay.stop()
         relay.store.close()

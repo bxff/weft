@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { END_MARKER, Pen, PenColor, RmDocument, ROOT_ID, type SceneLineItemBlock } from '@weft/rm-format'
+import { createRootText, encodeStyleExtra, END_MARKER, insertText, ParagraphStyle, Pen, PenColor, RmDocument, ROOT_ID, writeBlocks, type SceneLineItemBlock } from '@weft/rm-format'
 import { applyRemoteOps, lineBlockToAddOp } from '@weft/sync-engine'
 import type { NativeInkPublication } from '../src/native-ink-origin-protocol'
 import { createNativeInkOrigin, mergeNativeInkOrigin } from '../src/native-ink-origin'
@@ -115,4 +115,53 @@ test('enrollment leaves a forked preimage untouched', () => {
     stroke(base, 2)
     stroke(base, 3, web).leftId = root.itemId
     expect(createNativeInkOrigin(base.serialize(), origin)).toBeNull()
+})
+
+test('native ink preserves exact root text and rejects competing typed changes', () => {
+    const typist = 'a99a75a0-e33e-40a3-b16f-aa7d6c597c18'
+    const initial = RmDocument.empty(tablet)
+    stroke(initial, 10)
+    createRootText(initial)
+    insertText(initial, null, 'root 🪶 text', { authorUuid: typist })
+    const styleOrigin = initial.rootTextBlock!.textItems[0]!.itemId
+    const style = { timestamp: styleOrigin, value: ParagraphStyle.BASIC, extra: encodeStyleExtra({ size: 2, indent: 1 }) }
+    initial.rootTextBlock!.text.styles.set(`${styleOrigin.part1}:600`, style)
+    const opaque = RmDocument.parse(initial.serialize())
+    const opaqueStyle = { ...style, extra: Uint8Array.of(0x21, 9, 0x34, 0, 0, 0, 0) }
+    opaque.rootTextBlock!.text.styles.set(`${styleOrigin.part1}:600`, opaqueStyle)
+    expect(createNativeInkOrigin(opaque.serialize(), origin)).toBeNull()
+    const base = initial.serialize()
+    const marked = createNativeInkOrigin(base, origin)!
+    expect(marked.hasRootText).toBe(true)
+    expect(marked.clock).toBeGreaterThan(Math.max(600, initial.maxClock()))
+
+    const native = RmDocument.parse(marked.bytes)
+    const authored = stroke(native, 30)
+    authored.itemId = { part1: authored.itemId.part1, part2: marked.clock + 1 }
+    const browser = RmDocument.parse(base)
+    stroke(browser, 20, web)
+    const expected = writeBlocks([browser.rootTextBlock!])
+    const current = browser.serialize()
+    const merge = (branch: Uint8Array, head = current) => mergeNativeInkOrigin(
+        marked.bytes, branch, head, { author: origin, clock: marked.clock }, [], new Map(),
+    )
+    const combined = merge(native.serialize())!
+    expect(ink(combined.bytes)).toEqual([[tablet, 10], [web, 20], [tablet, 30]])
+    expect(writeBlocks([RmDocument.parse(combined.bytes).rootTextBlock!])).toEqual(expected)
+    expect(writeBlocks([native.rootTextBlock!])).toEqual(writeBlocks([initial.rootTextBlock!]))
+
+    // Matching wire does not establish unchanged text if its author slot was
+    // rebound. This guard intentionally also holds any numeric slot rewiring.
+    const rebound = RmDocument.parse(current)
+    const slot = rebound.rootTextBlock!.textItems[0]!.itemId.part1
+    const table = rebound.blocks.find(block => block.type === 'authorIds' && block.authors.has(slot))!
+    if (table.type !== 'authorIds') throw new Error('fixture author table absent')
+    table.authors.set(slot, crypto.randomUUID())
+    expect(merge(native.serialize(), rebound.serialize())).toBeNull()
+
+    const edited = RmDocument.parse(current)
+    insertText(edited, null, 'concurrent', { authorUuid: web })
+    expect(merge(native.serialize(), edited.serialize())).toBeNull()
+    insertText(native, null, 'different', { authorUuid: tablet })
+    expect(merge(native.serialize())).toBeNull()
 })

@@ -1,7 +1,7 @@
 import {
   ANCHOR_TEXT_START, END_MARKER, Pen, PenColor, ROOT_ID, RmDocument,
-  crdtIdEquals, crdtIdKey, isEndMarker, writeBlocks,
-  type CrdtId, type RmBlock, type SceneLineItemBlock,
+  crdtId, crdtIdEquals, crdtIdKey, isEndMarker, parseStyleExtra, writeBlocks,
+  type CrdtId, type RmBlock, type RootTextBlock, type SceneLineItemBlock,
 } from "@weft/rm-format";
 import type { OpRef } from "@weft/sync-engine";
 import { readExactStagedNative } from "./native-branch";
@@ -15,6 +15,42 @@ const compare = (a: RmBlock[], b: RmBlock[]) => Buffer.compare(writeBlocks(a), w
 
 function requireProof(value: unknown): asserts value {
   if (!value) throw new Error("Unproven native ink origin");
+}
+
+function rootTextBasis(block: RootTextBlock, authors: ReadonlyMap<number, string>) {
+  requireProof(isEndMarker(block.blockId) && block.version.min === 1 && block.version.current === 1);
+  const slots = new Set<number>();
+  const check = (id: CrdtId) => {
+    if (!id.part1) return;
+    requireProof(authors.has(id.part1));
+    slots.add(id.part1);
+  };
+  for (const item of block.textItems) {
+    requireProof(!item.valueWire);
+    check(item.itemId);
+    check(item.leftId);
+    check(item.rightId);
+  }
+  let styleClock = 0;
+  for (const [key, style] of block.text.styles) {
+    const [slot, clock] = key.split(":").map(Number);
+    requireProof(Number.isSafeInteger(slot) && Number.isSafeInteger(clock));
+    const extra = (style as { extra?: Uint8Array }).extra;
+    if (extra?.length) {
+      const properties = parseStyleExtra(extra);
+      // Size and indent are scalar-only seven-byte records. The decoder
+      // ignores unknown or repeated fields; require it consumed everything.
+      requireProof(extra.length === 7 * properties.size &&
+        [...properties.keys()].every(property => property === 2 || property === 3));
+    }
+    check(crdtId(slot!, clock!));
+    check(style.timestamp);
+    if (clock! < ANCHOR_TEXT_START.part2) styleClock = Math.max(styleClock, clock!);
+  }
+  const width = block.widthData;
+  requireProof(!width?.extraData.length && !width?.register?.extraData.length);
+  if (width?.register) check(width.register.timestamp);
+  return { slots, styleClock };
 }
 
 function readInkPage(bytes: Uint8Array) {
@@ -48,9 +84,10 @@ function readInkPage(bytes: Uint8Array) {
     trees.length === 1 && crdtIdEquals(trees[0]!.treeId, layer.nodeId) &&
     crdtIdEquals(trees[0]!.parentId, ROOT_ID) &&
     links.length === 1 && crdtIdEquals(links[0]!.parentId, ROOT_ID));
-  requireProof(doc.blocks.filter(b => b.type === "pageInfo").length <= 1 &&
+  const text = doc.blocks.filter(b => b.type === "rootText");
+  requireProof(text.length <= 1 && doc.blocks.filter(b => b.type === "pageInfo").length <= 1 &&
     doc.blocks.every(b => ["authorIds", "migrationInfo", "pageInfo", "sceneInfo",
-      "sceneTree", "treeNode", "sceneGroupItem", "sceneLineItem"].includes(b.type)));
+      "sceneTree", "treeNode", "sceneGroupItem", "sceneLineItem", "rootText"].includes(b.type)));
 
   const lines = new Map<string, SceneLineItemBlock>();
   const key = (id: CrdtId) => {
@@ -59,6 +96,8 @@ function readInkPage(bytes: Uint8Array) {
     requireProof(author);
     return `${author}:${id.part2}`;
   };
+  const rootText = text[0];
+  const textBasis = rootText && rootTextBasis(rootText, authors);
   const knownReferences = (value: unknown): void => {
     if (!value || typeof value !== "object" || ArrayBuffer.isView(value)) return;
     if ("part1" in value && "part2" in value && typeof value.part1 === "number") {
@@ -71,6 +110,7 @@ function readInkPage(bytes: Uint8Array) {
     // Stock preserves sceneInfo extensions verbatim on the witnessed save.
     // Retain the head's opaque extension; all other unknown bytes are held.
     requireProof(block.type === "sceneInfo" || !block.extraData.length);
+    if (block.type === "rootText") continue;
     if (block.type !== "sceneLineItem") {
       if ("extraValueData" in block) requireProof(!block.extraValueData.length);
       knownReferences(block);
@@ -93,7 +133,7 @@ function readInkPage(bytes: Uint8Array) {
       requireProof(isEndMarker(anchor) || lines.has(key(anchor)));
     }
   }
-  return { doc, layer, nodes, trees, links, lines, authors, slots, tables, order, key };
+  return { doc, layer, nodes, trees, links, lines, authors, slots, tables, order, key, rootText, textBasis };
 }
 
 function register(page: InkPage, author: string): number {
@@ -113,7 +153,17 @@ function consolidateAuthors(page: InkPage) {
   }
 }
 
-export function createNativeInkOrigin(base: Uint8Array, author: string): { bytes: Uint8Array; clock: number } | null {
+function pageClock(page: InkPage): number {
+  return Math.max(page.doc.maxClock(), page.textBasis?.styleClock ?? 0);
+}
+
+function sameRootText(source: InkPage, target: InkPage): boolean {
+  if (!source.rootText || !target.rootText) return source.rootText === target.rootText;
+  return compare([source.rootText], [target.rootText]) &&
+    [...source.textBasis!.slots].every(slot => source.authors.get(slot) === target.authors.get(slot));
+}
+
+export function createNativeInkOrigin(base: Uint8Array, author: string): { bytes: Uint8Array; clock: number; hasRootText: boolean } | null {
   try {
     const page = readInkPage(base);
     author = author.toLowerCase();
@@ -126,7 +176,7 @@ export function createNativeInkOrigin(base: Uint8Array, author: string): { bytes
         (index === 0 ? isEndMarker(line.leftId) : crdtIdEquals(line.leftId, page.order[index - 1]!));
     }));
     const previous = page.order.at(-1) ?? END_MARKER;
-    const clock = page.doc.maxClock() + 1;
+    const clock = pageClock(page) + 1;
     requireProof(clock < ANCHOR_TEXT_START.part2 &&
       crdtIdEquals(previous, page.doc.appendFrontier(page.layer.nodeId)));
 
@@ -143,7 +193,8 @@ export function createNativeInkOrigin(base: Uint8Array, author: string): { bytes
     const marked = readInkPage(bytes);
     requireProof(crdtIdEquals(marked.order.at(-1)!, id) &&
       marked.order.slice(0, -1).every((item, i) => crdtIdEquals(item, page.order[i]!)));
-    return { bytes, clock };
+    requireProof(sameRootText(page, marked));
+    return { bytes, clock, hasRootText: page.rootText !== undefined };
   } catch {
     return null;
   }
@@ -183,7 +234,7 @@ function authorClocks(page: InkPage) {
     if (b.type === "sceneLineItem") {
       for (const id of [b.parentId, b.leftId, b.rightId, b.line?.timestamp, b.line?.moveId]) visit(id);
       record(b.itemId.part1, b.itemId.part2 + Math.max(b.deletedLength, 1) - 1);
-    } else visit(b);
+    } else if (b.type !== "rootText") visit(b);
   }
   return clocks;
 }
@@ -203,7 +254,7 @@ export function mergeNativeInkOrigin(
     const origin = base.lines.get(markerKey);
     requireProof(origin && !origin.line && origin.deletedLength === 1 && !origin.extraData.length &&
       !origin.extraValueData.length && isEndMarker(origin.rightId) && base.key(base.order.at(-1)!) === markerKey);
-    const baseClock = base.doc.maxClock();
+    const baseClock = pageClock(base);
     requireProof(marker.clock === baseClock && marker.clock < ANCHOR_TEXT_START.part2 &&
       [...base.authors].every(([slot, author]) => incoming.authors.get(slot) === author));
     const introduced = new Map([...incoming.lines].filter(([id]) => !base.lines.has(id)));
@@ -239,6 +290,7 @@ export function mergeNativeInkOrigin(
       requireProof(author);
       return { part1: register(current, author), part2: id.part2 };
     };
+    requireProof(sameRootText(base, current));
     // Retain the exact target layer and root link. Branch-side metadata never
     // wins a merge, even when its marker-linked geometry is eligible.
     requireProof(compare(base.nodes, current.nodes) && compare(base.trees, current.trees) &&
@@ -299,6 +351,7 @@ export function mergeNativeInkOrigin(
     for (const block of inserted) current.doc.blocks.push(block);
     const bytes = current.doc.serialize();
     const merged = readInkPage(bytes);
+    requireProof(sameRootText(current, merged));
     const expected = current.order.map(current.key);
     const newIds = new Set(inserted.map(block => merged.key(block.itemId)));
     const actual = merged.order.map(merged.key).filter(id => !newIds.has(id));

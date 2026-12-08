@@ -270,6 +270,14 @@ type CheckpointMetadata = {
   textLineage?: RootTextLineage | undefined;
 };
 
+type StoredNativeInkOrigin = NativeInkOriginState & { textLineageDigest?: string };
+
+function nativeInkTextLineageDigest(lineage: RootTextLineage | undefined): string {
+  const projections = Object.keys(lineage ?? {}).sort().map(key =>
+    [key, retainedFields({ ...lineage?.[key] })]);
+  return sha256hex(Buffer.from(JSON.stringify(projections)));
+}
+
 function understoodRootText(doc: RmDocument) {
   const roots = doc.blocks.filter(block => block.type === "rootText" ||
     (block.type === "raw" && block.blockType === BlockType.RootText));
@@ -3588,7 +3596,7 @@ export class CloudStore {
       { active: number; state: string; size: number }, [string, string, string, string, string]
     >(`SELECT active, state, size FROM page_native_ink_origins
       WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`).get(user, doc, page, device, enrollment);
-    return row && { ...row, state: JSON.parse(row.state) as NativeInkOriginState };
+    return row && { ...row, state: JSON.parse(row.state) as StoredNativeInkOrigin };
   }
 
   private nativeInkOriginBytes(key: readonly [string, string, string, string, string], sha256: string): Uint8Array {
@@ -3630,8 +3638,10 @@ export class CloudStore {
       const markerAuthor = crypto.randomUUID();
       const marked = createNativeInkOrigin(current.bytes, markerAuthor);
       if (!marked) return { status: "unsupported-page" } as const;
-      const state: NativeInkOriginState = {
+      const state: StoredNativeInkOrigin = {
         enrollment: request, marker: { author: markerAuthor, clock: marked.clock },
+        ...(marked.hasRootText && { textLineageDigest: nativeInkTextLineageDigest(
+          this.checkpointTextLineage(user, doc, page, current.revision)) }),
         markedSha256: sha256hex(marked.bytes), generation: 0,
       };
       const serialized = JSON.stringify(state);
@@ -3733,6 +3743,11 @@ export class CloudStore {
       if (!grant) return { status: "stale-origin" } as const;
       const marked = this.nativeInkOriginBytes(key, row.state.markedSha256);
       const current = this.reconstructDevicePage(user, doc, page, true);
+      const textLineage = this.checkpointTextLineage(user, doc, page, current.revision);
+      if (row.state.textLineageDigest !== undefined &&
+          row.state.textLineageDigest !== nativeInkTextLineageDigest(textLineage)) {
+        return { status: "unsupported-page" } as const;
+      }
       const published = new Map(this.db.query<
         { ink_id: string; geometry: string | null; erased: number }, [string, string, string, string, string]
       >(`SELECT ink_id, geometry, erased FROM page_native_ink_origin_seen
@@ -3751,7 +3766,7 @@ export class CloudStore {
         admit(snapshot.length + saveReceiptBytes(user, doc, page));
         this.putSnapshot(user, doc, page, snapshot, false, opSeq, {
           unmatchedErases: current.unmatchedErases,
-          textLineage: this.checkpointTextLineage(user, doc, page, current.revision),
+          textLineage,
         });
         this.recordOpChange(user, doc, page, "native-ink-origin");
       }
