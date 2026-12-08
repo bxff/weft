@@ -56,8 +56,6 @@ function isSequence(value: unknown, minimum: number): value is number {
 export interface HttpTransportOptions {
     /** e.g. "http://10.11.99.1:9000" — defaults to same-origin. */
     baseUrl?: string
-    /** Alternate same-origin gateway for the browser's read-only manifest. */
-    documentListBaseUrl?: string
     /** Bearer token supplier (Clerk JWT) for hosted mode. */
     getAuthToken?: () => Promise<string | null> | string | null
     /** Local account and relay scope, verified against the bearer being sent. */
@@ -244,10 +242,9 @@ export class HttpTransport implements Transport {
     async listDocuments(canSend?: (token: string | null | undefined) => boolean): Promise<DocumentInfo[]> {
         const init: RequestInit = {
             cache: 'no-store',
-            ...(this.opts.documentListBaseUrl !== undefined && { credentials: 'omit' }),
         }
         const read = { scope: null as string | null, cached: null as typeof this.catalogue }
-        const r = await this.fetchOk('/api/documents', init, this.opts.documentListBaseUrl, canSend, scope => {
+        const r = await this.fetchOk('/api/documents', init, this.base, canSend, scope => {
             read.scope = scope
             if (scope !== null && this.catalogue?.scope === scope) {
                 read.cached = this.catalogue
