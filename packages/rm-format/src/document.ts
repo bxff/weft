@@ -193,7 +193,19 @@ export class RmDocument {
             }
             for (const v of Object.values(obj)) visit(v)
         }
-        for (const block of this.blocks) visit(block)
+        for (const block of this.blocks) {
+            if (block.type === 'sceneLineItem') {
+                // Point samples contain geometry only, never CRDT references.
+                visit(block.itemId)
+                visit(block.parentId)
+                visit(block.leftId)
+                visit(block.rightId)
+                visit(block.line?.timestamp)
+                visit(block.line?.moveId)
+            } else {
+                visit(block)
+            }
+        }
         // Root-text runs occupy IMPLICIT per-char ids (itemId.part2 .. +len-1)
         // that exist nowhere as stored CrdtIds. Ignoring them let a fresh
         // edit mint a clock BELOW its own left reference; xochitl enforces

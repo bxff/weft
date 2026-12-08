@@ -25,21 +25,25 @@ export function preservesStagedInk(
     && additions.every(op => afterInk.has(keyOf(op.id)));
 }
 
+export function readExactStagedNative(bytes: Uint8Array): RmDocument | null {
+  try {
+    const page = RmDocument.parse(bytes);
+    return page.blocks.some(block => block.type === "raw") || Buffer.compare(page.serialize(), bytes) !== 0
+      ? null : page;
+  } catch {
+    return null;
+  }
+}
+
 /** Only publish new strokes from a separately captured page. An exact base
  * digest verifies the starting bytes, but doesn't establish the provenance
  * of a missing stroke or authorize replacing concurrent page structure. */
 export function stagedInkAdditions(
-  base: Uint8Array,
-  branch: Uint8Array,
+  original: RmDocument,
+  incoming: RmDocument,
   head: RmDocument,
 ): { operations: AddItemOp[]; newInk: Uint8Array } | null {
   try {
-    const original = RmDocument.parse(base);
-    const incoming = RmDocument.parse(branch);
-    if ([original, incoming].some(doc => doc.blocks.some(block => block.type === "raw"))) return null;
-    // A lossy read can make two different native values appear identical.
-    if (Buffer.compare(original.serialize(), base) !== 0 ||
-        Buffer.compare(incoming.serialize(), branch) !== 0) return null;
     const authors = incoming.authorTable();
     const originalAuthors = original.authorTable();
     for (const [slot, author] of originalAuthors) {

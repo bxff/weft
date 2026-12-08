@@ -43,7 +43,7 @@ import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
 import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
-import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
+import { preservesStagedInk, readExactStagedNative, stagedInkAdditions } from "./native-branch";
 import { stagedNativeInkCheckpoint } from "./native-anchored-ink";
 import {
   reconstructRm,
@@ -2822,8 +2822,12 @@ export class CloudStore {
       if (Buffer.compare(head.serialize(), current.bytes) !== 0) {
         throw new NativeBranchConflict("unsupported-native-branch");
       }
-      const staged = stagedInkAdditions(base, bytes, head);
-      const checkpoint = staged ? null : stagedNativeInkCheckpoint(base, bytes, current.bytes, current.unmatchedErases);
+      const original = readExactStagedNative(base);
+      const incoming = readExactStagedNative(bytes);
+      if (!original || !incoming) throw new NativeBranchConflict("unsupported-native-branch");
+      const staged = stagedInkAdditions(original, incoming, head);
+      const checkpoint = staged ? null : stagedNativeInkCheckpoint(base, bytes, current.bytes, current.unmatchedErases,
+        { original, incoming, current: head });
       if (!staged && !checkpoint) {
         throw new NativeBranchConflict("unsupported-native-branch");
       }

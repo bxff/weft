@@ -4,7 +4,7 @@ import {
   type SceneLineItemBlock, type SceneTreeBlock, type TreeNodeBlock,
 } from "@weft/rm-format";
 import type { OpRef } from "@weft/sync-engine";
-import { classifyWitnessedNativeEdit } from "./witnessed-native-edit";
+import { exactTrailingNativeInk } from "./witnessed-native-edit";
 
 type SceneBlock = Extract<RmBlock, { itemId: CrdtId }>;
 type Remap = (id: CrdtId) => CrdtId;
@@ -190,9 +190,12 @@ function spliceIntoHead(blocks: readonly RmBlock[], changes: ReadonlyMap<RmBlock
  * line timestamps. A bare stock snapshot never enters this path. */
 export function stagedNativeInkCheckpoint(
   base: Uint8Array, branch: Uint8Array, head: Uint8Array, unmatchedErases: readonly OpRef[],
+  decoded?: { original: RmDocument; incoming: RmDocument; current: RmDocument },
 ): Uint8Array | null {
   try {
-    const original = exactDocument(base), incoming = exactDocument(branch), current = exactDocument(head);
+    const { original, incoming, current } = decoded ??
+      { original: exactDocument(base), incoming: exactDocument(branch), current: exactDocument(head) };
+    requireProof(!current.blocks.some(block => block.type === "raw"));
     const before = indexScene(original), after = indexScene(incoming), now = indexScene(current);
     const remap = retainedAuthorRefs(incoming, current);
     const lines = incoming.blocks.filter((block): block is SceneLineItemBlock =>
@@ -205,8 +208,8 @@ export function stagedNativeInkCheckpoint(
     if (target && !target.anchorId) {
       // A stock pen stroke has a root timestamp, which the ink operation log
       // cannot reproduce. Keep the native block in the merged checkpoint.
-      const edit = classifyWitnessedNativeEdit(base, branch);
-      requireProof(lines.length === 1 && edit?.kind === "add");
+      requireProof(lines.length === 1 && exactTrailingNativeInk(base, branch, original, incoming) === first);
+      const author = incoming.authorTable().get(first.itemId.part1)!.toLowerCase();
       const mapped = remapScene(first, remap);
       const layer = before.nodes.get(parentKey), layerLink = before.links.get(parentKey);
       const targetLayer = crdtIdKey(mapped.parentId);
@@ -214,8 +217,8 @@ export function stagedNativeInkCheckpoint(
         sameBlock(remapNode(layer, remap), now.nodes.get(targetLayer)) &&
         sameBlock(remapScene(layerLink, remap), now.links.get(targetLayer)));
       requireProof(mapped.itemId.part2 > latestClock(current, mapped.itemId.part1) &&
-        !unmatchedErases.some(ref => ref.author?.toLowerCase() === edit.operation.id.author?.toLowerCase() &&
-          ref.clock === edit.operation.id.clock));
+        !unmatchedErases.some(ref => ref.author?.toLowerCase() === author &&
+          ref.clock === first.itemId.part2));
       if (!isEndMarker(first.leftId)) {
         const origin = before.items.get(crdtIdKey(first.leftId));
         requireProof(origin?.type === "sceneLineItem" && origin.line && !origin.deletedLength &&
