@@ -353,3 +353,63 @@ test("a missing configured cold mount leaves the relay available", async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test.each(["before Creem", "before invoice reversals"] as const)(
+  "offline restore replays account deletion against a backup from %s", (schema) => {
+    const root = mkdtempSync(join(tmpdir(), "weft-restore-old-billing-"));
+    const store = new CloudStore(join(root, "live.db"));
+    const ledger = join(root, "external.sqlite");
+    const finalDir = join(root, "restored");
+    const deployment = "synthetic-old-backup";
+    const target = "synthetic-deleted", peer = "synthetic-peer", doc = "pdf";
+    const peerSource = Uint8Array.of(4, 5, 6);
+    try {
+      store["db"].run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
+      store.putFile(target, doc, Uint8Array.of(1, 2, 3));
+      store.putFile(peer, doc, peerSource);
+      const targetFile = basename(store.getFileRef(target, doc)!.path);
+      const peerFile = basename(store.getFileRef(peer, doc)!.path);
+      for (const user of [target, peer]) {
+        store.creem.publish({
+          id: "sub_" + user, user_id: user, customer: "cust_" + user, period: "month",
+          updated: Date.now(), status: "expired", paid_until: 0,
+        }, undefined, () => true);
+      }
+      const archive = store.backup(join(root, "archives"));
+      const archiveDb = join(archive, "weft.db");
+      const old = new Database(archiveDb);
+      try {
+        old.run("DROP TABLE creem_invoice_reversals");
+        if (schema === "before Creem") {
+          old.run("DROP TABLE creem_checkouts; DROP TABLE creem_subscriptions");
+        } else {
+          old.run("ALTER TABLE creem_subscriptions DROP COLUMN invoice_id");
+          old.run("ALTER TABLE creem_subscriptions DROP COLUMN invoice_period_start");
+        }
+      } finally { old.close(); }
+      provisionLedger(ledger, deployment);
+      const minimumGeneration = recordDeletion(ledger, deployment, target);
+      const options = { archive, finalDir, ledger, deployment, minimumGeneration };
+      const original = readFileSync(archiveDb);
+      const restored = restoreWithLedger(options);
+      const db = new Database(restored, { readonly: true });
+      try {
+        expect(db.query("SELECT user_id FROM account_purge_fences").all()).toEqual([{ user_id: target }]);
+        expect(db.query("SELECT user_id FROM files").all()).toEqual([{ user_id: peer }]);
+        expect(db.query("SELECT user_id FROM creem_subscriptions").all())
+          .toEqual(schema === "before Creem" ? [] : [{ user_id: peer }]);
+      } finally { db.close(); }
+      expect(existsSync(join(restored + "-files", targetFile))).toBe(false);
+      expect(new Uint8Array(readFileSync(join(restored + "-files", peerFile)))).toEqual(peerSource);
+      expect(readFileSync(archiveDb)).toEqual(original);
+      expect(existsSync(join(archive, "files", targetFile))).toBe(true);
+
+      const unreviewed = new Database(archiveDb);
+      try { unreviewed.run("CREATE TABLE unreviewed_archive_table (user_id TEXT NOT NULL)"); }
+      finally { unreviewed.close(); }
+      const rejectedDir = join(root, "rejected");
+      expect(() => restoreWithLedger({ ...options, finalDir: rejectedDir })).toThrow("Relay schema changed");
+      expect(existsSync(rejectedDir)).toBe(false);
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+  },
+);

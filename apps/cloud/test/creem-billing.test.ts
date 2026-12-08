@@ -1,0 +1,472 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { createHmac, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Pen, PenColor, RmDocument, crdtId } from "@weft/rm-format";
+import { startCloud } from "../src/server";
+import { creemLedger, type CreemProvider } from "../src/creem-billing";
+
+const origin = "https://weft-fixture.example";
+const issuer = "https://clerk-fixture.example";
+const secret = "fixture-webhook-verifier";
+const owner = "user_own";
+const stranger = "user_stranger";
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+
+function notebookPage() {
+  const author = crypto.randomUUID();
+  const page = RmDocument.empty(author);
+  page.appendLine({
+    kind: "line", tool: Pen.BALLPOINT_2, color: PenColor.BLACK, moveId: null,
+    startingLength: 0, thicknessScale: 1, timestamp: crdtId(0, 0),
+    points: [0, 25].map(x => ({ x, y: 10, width: 6, speed: 0, direction: 0, pressure: 128 })),
+  }, { authorUuid: author });
+  return page.serialize();
+}
+
+function auth(sub = owner, claims: Record<string, string> = {}) {
+  const encode = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const iat = Math.floor(Date.now() / 1000);
+  const token = encode({ alg: "RS256", typ: "JWT", kid: "fixture" }) + "." +
+    encode({ sub, sid: "sess_fixture", iat, nbf: iat - 10, exp: iat + 90, iss: issuer, azp: origin, ...claims });
+  return "Bearer " + token + "." + sign("RSA-SHA256", Buffer.from(token), privateKey).toString("base64url");
+}
+
+function fixture(flags: NodeJS.ProcessEnv = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "weft-creem-test-"));
+  const rawEnv: NodeJS.ProcessEnv = {
+    HOST: "127.0.0.1", WEFT_PASSWORD: undefined, CLERK_SECRET_KEY: "sk_test_fixture",
+    WEFT_ACCOUNT_AUTHORIZED_ORIGIN: origin, WEFT_ACCOUNT_PROVIDER_ISSUER: issuer,
+    WEFT_BILLING_PREVIEW: "0", WEFT_CREEM_ENABLED: "1", WEFT_CREEM_CHECKOUT_ENABLED: "1",
+    WEFT_CREEM_MODE: "test", WEFT_CREEM_API_KEY: "fixture-api-token", WEFT_CREEM_WEBHOOK_SECRET: secret,
+    WEFT_CREEM_MONTHLY_PRODUCT_ID: "prod_monthly", WEFT_CREEM_ANNUAL_PRODUCT_ID: "prod_annual",
+    ...flags,
+  };
+  const savedEnv = { ...process.env };
+  const set = (k: string, v: string | undefined) => { if (v === undefined) delete process.env[k]; else process.env[k] = v; };
+  for (const [k, v] of Object.entries(rawEnv)) set(k, v);
+  type Data = Record<string, unknown>;
+  const checkouts = new Map<string, Data>();
+  const requests = new Map<string, string>();
+  const calls: { path: string; body?: Data }[] = [];
+  const from = Date.now() - 60_000;
+  const end = Date.now() + 86400_000;
+  const sub: Data = {
+    id: "sub_fixture", product: "prod_monthly", customer: "cust_fixture", mode: "test",
+    status: "active", current_period_end_date: new Date(end).toISOString(),
+    last_transaction_id: "tran_fixture", updated_at: new Date().toISOString(),
+  };
+  const tx: Data = {
+    id: "tran_fixture", subscription: "sub_fixture", customer: "cust_fixture", mode: "test",
+    currency: "USD", amount: 399, type: "invoice", status: "paid", period_start: from, period_end: end,
+  };
+  const faults = { wrongPrice: false, lostCheckout: false, providerDown: false, outbound: false };
+  const fakeProvider: CreemProvider = async (path, body) => {
+    calls.push({ path, body });
+    if (faults.providerDown) throw new Error("fixture provider is offline");
+    if (path.startsWith("products?")) {
+      const id = path.split("=")[1];
+      const monthly = id === "prod_monthly";
+      return { id, mode: "test", status: "active", currency: "USD", price: faults.wrongPrice ? 1 : monthly ? 399 : 3999,
+        billing_type: "recurring", billing_period: monthly ? "every-month" : "every-year" };
+    }
+    if (path === "checkouts") {
+      const request = body!.request_id as string;
+      let id = requests.get(request);
+      if (!id) {
+        id = (body!.product_id === "prod_annual" ? "chk" : "ch") + "_fixture_" + (requests.size + 1);
+        requests.set(request, id);
+        checkouts.set(id, { id, request_id: request, product: body!.product_id, mode: "test", status: "pending",
+          checkout_url: faults.outbound ? "https://checkout.creem.io.example.invalid/" : "https://checkout.creem.io/" + id, });
+      }
+      if (faults.lostCheckout) { faults.lostCheckout = false; throw new Error("fixture lost checkout response"); }
+      return checkouts.get(id)!;
+    }
+    if (path.startsWith("checkouts?")) return checkouts.get(path.split("=")[1]!);
+    if (path.startsWith("subscriptions?")) return { ...sub };
+    if (path.startsWith("transactions?")) return { ...tx };
+    if (path === "customers/billing") return { customer_portal_link: "https://creem.io/portal/fixture-only" };
+    throw new Error("Unexpected fixture call");
+  };
+  const start = () => startCloud({ port: 0, db: join(dir, "relay.db"), testClerkJwtKey: publicPem, testCreemProvider: fakeProvider });
+  let relay = start();
+  function request(path: string, payload?: unknown, bearer = auth(), from = origin) {
+    return fetch("http://127.0.0.1:" + relay.port + "/api/account/creem/" + path, {
+      method: "POST", body: payload === undefined ? undefined : JSON.stringify(payload),
+      headers: { origin: from, authorization: bearer },
+    });
+  }
+  function event(type: string, payload: unknown, valid = true, id = "evt_fixture") {
+    const body = JSON.stringify({ id, eventType: type, object: payload });
+    const signature = createHmac("sha256", valid ? secret : "wrong-fixture-secret").update(body).digest("hex");
+    return fetch("http://127.0.0.1:" + relay.port + "/api/creem/webhook", {
+      method: "POST", body, headers: { "creem-signature": signature },
+    });
+  }
+  function complete(id = [...checkouts.keys()].at(-1)!) {
+    const checkout = checkouts.get(id)!;
+    checkout.status = "completed";
+    checkout.subscription = sub.id;
+    sub.metadata = { referenceId: checkout.request_id };
+    sub.product = checkout.product;
+    tx.amount = checkout.product === "prod_annual" ? 3999 : 399;
+    return { id, request_id: checkout.request_id };
+  }
+  return { request, event, complete, sub, tx, calls, faults, checkouts, requests, end,
+    raw(path: string, method = "GET", body?: string | Uint8Array<ArrayBuffer>, bearer = auth()) {
+      return fetch("http://127.0.0.1:" + relay.port + path, {
+        method, body, headers: { authorization: bearer },
+      });
+    },
+    restart() { relay.stop(); relay.store.close(); relay = start(); },
+    close() { relay.stop(); relay.store.close(); rmSync(dir, { recursive: true, force: true }); for (const k of Object.keys(rawEnv)) set(k, savedEnv[k]); },
+  };
+}
+
+test("disabled billing neither contacts Creem nor exposes UI authority", async () => {
+  const f = fixture({ WEFT_CREEM_ENABLED: "0" });
+  try {
+    expect((await f.request("status")).status).toBe(404);
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(404);
+    expect(f.calls).toHaveLength(0);
+  } finally { f.close(); }
+});
+
+test("checkout requires Clerk origin and exact planned product; retry is one durable checkout", async () => {
+  const f = fixture();
+  try {
+    for (const [token, from, status] of [
+      [auth(), "https://other.example", 404],
+      [auth(owner, { iss: "https://other-issuer.example" }), origin, 404],
+      [auth(owner, { azp: "https://other.example" }), origin, 404],
+      [auth(owner, { act: "fixture-delegated" }), origin, 404],
+      ["Bearer dev:someone", origin, 401],
+    ] as const) expect((await f.request("checkout", { period: "month" }, token, from)).status).toBe(status);
+    expect((await f.request("checkout", { period: "bogus" })).status).toBe(400);
+    expect(f.calls).toHaveLength(0);
+    f.faults.wrongPrice = true;
+    expect((await f.request("checkout", { period: "month" })).status).toBe(503);
+    expect(f.requests.size).toBe(0);
+    f.faults.wrongPrice = false;
+    f.faults.lostCheckout = true;
+    expect((await f.request("checkout", { period: "month" })).status).toBe(503);
+    f.restart();
+    expect(await (await f.request("checkout", { period: "annual" })).json()).toMatchObject({ period: "month" });
+    const repeats = f.calls.filter(c => c.path === "checkouts").map(c => c.body);
+    expect(repeats).toHaveLength(2);
+    expect(repeats[0]).toEqual(repeats[1]);
+    expect(f.requests.size).toBe(1);
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(200);
+    expect(f.requests.size).toBe(1);
+    const checkout = f.checkouts.get("ch_fixture_1")!;
+    checkout.status = "expired";
+    expect(await (await f.request("checkout", { period: "annual" })).json()).toMatchObject({ period: "annual" });
+    expect(f.requests.size).toBe(2);
+  } finally { f.close(); }
+});
+
+test("signed announcements resolve only linked payments, renewals, scheduled cancellation and revoked periods", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "month" });
+    const completed = f.complete();
+    expect((await f.event("checkout.completed", completed, false)).status).toBe(401);
+    expect((await f.event("subscription.paid", { id: "sub_wrong", metadata: { referenceId: "arbitrary" } })).status).toBe(204);
+    expect(f.calls.filter(c => c.path.startsWith("subscriptions?"))).toHaveLength(0);
+    f.sub.status = "trialing";
+    expect((await f.event("checkout.completed", completed)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: false });
+    f.sub.status = "active";
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", period: "month", paidThrough: f.end });
+    expect(await (await f.request("status", undefined, auth(stranger))).json()).toMatchObject({ plan: "free", manage: false });
+    expect(await (await f.request("portal", undefined, auth(stranger))).json()).toEqual({});
+    expect(await (await f.request("portal")).json()).toMatchObject({ url: "https://creem.io/portal/fixture-only" });
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(409);
+    f.sub.status = "scheduled_cancel";
+    const renewal = f.end + 86400_000;
+    f.sub.current_period_end_date = new Date(renewal).toISOString();
+    f.tx.period_end = renewal;
+    expect((await f.event("subscription.scheduled_cancel", f.sub)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", paidThrough: renewal, ending: true });
+    f.tx.status = "refunded";
+    expect((await f.event("refund.created", { subscription: { id: f.sub.id } })).status).toBe(204);
+    // Manual resend has a new event ID and may carry an old paid snapshot.
+    expect((await f.event("subscription.paid", { ...f.sub, status: "active" }, true, "evt_manual_resend")).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: false });
+    f.sub.status = "canceled";
+    expect((await f.event("subscription.canceled", f.sub)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: true });
+  } finally { f.close(); }
+});
+
+test("a webhook arriving before checkout.completed binds annual billing and persists across restart", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "annual" });
+    f.complete();
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+    f.restart();
+    f.faults.providerDown = true;
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(503);
+    expect((await f.request("status")).status).toBe(503);
+    f.faults.providerDown = false;
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", period: "annual" });
+  } finally { f.close(); }
+});
+
+test("copied checkout return parameters cannot grant either account access", async () => {
+  const f = fixture();
+  try {
+    expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+    const checkout = f.checkouts.get("ch_fixture_1")!;
+    const callback = "status?" + new URLSearchParams({
+      checkout_id: String(checkout.id), request_id: String(checkout.request_id),
+      subscription_id: String(f.sub.id), product_id: "prod_monthly", signature: "fixture-browser-signature",
+    });
+    expect(await (await f.request(callback)).json()).toMatchObject({ plan: "free", pendingPeriod: "month" });
+
+    const completed = f.complete();
+    const previousCalls = f.calls.length;
+    expect(await (await f.request(callback, undefined, auth(stranger))).json()).toMatchObject({ plan: "free", manage: false });
+    expect(f.calls).toHaveLength(previousCalls);
+    expect((await f.event("checkout.completed", completed, false)).status).toBe(401);
+    expect((await f.event("checkout.completed", completed)).status).toBe(204);
+    expect(await (await f.request(callback)).json()).toMatchObject({ plan: "plus", paidThrough: f.end });
+    expect(await (await f.request(callback, undefined, auth(stranger))).json()).toMatchObject({ plan: "free", manage: false });
+  } finally { f.close(); }
+});
+
+test("a signed checkout needs an authoritative invoice for the matching product and current period", async () => {
+  const f = fixture({ WEFT_QUOTA_SOURCES_BYTES: "15", WEFT_CREEM_PLUS_CREATED_BYTES: "200", WEFT_CREEM_PLUS_SOURCES_BYTES: "60" });
+  try {
+    expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+    const completed = f.complete();
+    const invoice = { ...f.tx };
+    for (const mismatch of [
+      { type: "payment" }, { currency: "EUR" }, { amount: 3999 }, { subscription: "sub_other" },
+      { customer: "cust_other" }, { mode: "prod" },
+    ]) {
+      Object.assign(f.tx, invoice, mismatch);
+      expect((await f.event("checkout.completed", completed)).status).toBe(503);
+      expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit: 15 } });
+    }
+
+    Object.assign(f.tx, invoice, { period_start: Date.now() - 120_000, period_end: Date.now() - 60_000 });
+    expect((await f.event("checkout.completed", completed)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free" });
+
+    Object.assign(f.tx, invoice);
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", paidThrough: f.end });
+    expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit: 60 } });
+  } finally { f.close(); }
+});
+
+test("duplicate and old invoices cannot revoke a newer period, while a current chargeback can", async () => {
+  const f = fixture({ WEFT_QUOTA_SOURCES_BYTES: "15", WEFT_CREEM_PLUS_CREATED_BYTES: "200", WEFT_CREEM_PLUS_SOURCES_BYTES: "60" });
+  try {
+    expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+    expect((await f.event("checkout.completed", f.complete())).status).toBe(204);
+    const firstSubscription = { ...f.sub };
+    const firstInvoice = { ...f.tx };
+    const nextEnd = f.end + 86400_000;
+    f.tx.id = f.sub.last_transaction_id = "tran_renewal";
+    f.sub.updated_at = Date.now() + 1000;
+    f.sub.current_period_end_date = new Date(nextEnd).toISOString();
+    f.tx.period_end = nextEnd;
+
+    const renewalEvent = () => f.event("subscription.paid", f.sub, true, "evt_renewal");
+    expect((await renewalEvent()).status).toBe(204);
+    expect((await renewalEvent()).status).toBe(204);
+    expect((await f.event("refund.created", {
+      subscription: firstSubscription, transaction: { ...firstInvoice, status: "refunded" },
+    }, true, "evt_old_refund")).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", paidThrough: nextEnd });
+
+    f.tx.status = "partialRefund";
+    expect((await f.event("refund.created", { transaction: f.tx }, true, "evt_partial")).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", paidThrough: nextEnd });
+
+    f.tx.status = "chargedBack";
+    expect((await f.event("dispute.created", { transaction: f.tx }, true, "evt_chargeback")).status).toBe(204);
+    // A replayed paid notification reads the current invoice, even without a subscription timestamp change.
+    expect((await renewalEvent()).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free" });
+    expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit: 15 } });
+  } finally { f.close(); }
+});
+
+test.each(["refunded", "chargedBack"] as const)(
+  "a stale provider read cannot restore the %s invoice, even after restarting", async reversal => {
+    const f = fixture({
+      WEFT_QUOTA_SOURCES_BYTES: "15", WEFT_CREEM_PLUS_CREATED_BYTES: "200", WEFT_CREEM_PLUS_SOURCES_BYTES: "60",
+    });
+    try {
+      expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+      expect((await f.event("checkout.completed", f.complete())).status).toBe(204);
+      const subscription = { ...f.sub };
+      const invoice = { ...f.tx };
+      const usage = async () => (await f.raw("/api/usage")).json();
+      expect(await usage()).toMatchObject({ sources: { limit: 60 } });
+
+      f.tx.status = reversal;
+      if (reversal === "chargedBack") f.sub.updated_at = Date.parse(String(subscription.updated_at)) - 1000;
+      const eventType = reversal === "refunded" ? "refund.created" : "dispute.created";
+      expect((await f.event(eventType, { transaction: f.tx })).status).toBe(204);
+      expect(await usage()).toMatchObject({ sources: { limit: 15 } });
+
+      f.restart();
+      Object.assign(f.sub, subscription);
+      Object.assign(f.tx, invoice);
+      expect((await f.event("subscription.paid", subscription)).status).toBe(204);
+      expect(await usage()).toMatchObject({ sources: { limit: 15 } });
+      expect(await (await f.request("status")).json()).toMatchObject({ plan: "free" });
+
+      const nextEnd = f.end + 86400_000;
+      f.sub.last_transaction_id = f.tx.id = "tran_new_invoice";
+      f.sub.current_period_end_date = new Date(nextEnd).toISOString();
+      f.tx.period_start = Date.now() - 30_000;
+      f.tx.period_end = nextEnd;
+      expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+      expect(await usage()).toMatchObject({ sources: { limit: 60 } });
+
+      Object.assign(f.sub, subscription);
+      Object.assign(f.tx, invoice);
+      expect((await f.event("subscription.paid", subscription)).status).toBe(204);
+      expect(await usage()).toMatchObject({ sources: { limit: 60 } });
+      expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", paidThrough: nextEnd });
+    } finally { f.close(); }
+  },
+);
+
+test("upgrading the ledger preserves paid access and can record an invoice reversal", () => {
+  const db = new Database(":memory:");
+  try {
+    const subscription = {
+      id: "sub_old", user_id: owner, customer: "cust_old", period: "month" as const,
+      updated: Date.now(), status: "active", paid_until: Date.now() + 60_000,
+    };
+    db.run(`CREATE TABLE creem_subscriptions (
+      id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, customer TEXT NOT NULL, period TEXT NOT NULL,
+      updated INTEGER NOT NULL, status TEXT NOT NULL, paid_until INTEGER NOT NULL
+    )`);
+    db.run("INSERT INTO creem_subscriptions VALUES (?,?,?,?,?,?,?)", Object.values(subscription));
+    const ledger = creemLedger(db);
+    ledger.initialize();
+    ledger.initialize();
+    expect(ledger.forUser(owner)).toEqual([expect.objectContaining(subscription)]);
+    const invoice = { id: "tran_old", periodStart: Date.now() - 60_000, reversed: true };
+    ledger.publish({ ...subscription, paid_until: 0 }, undefined, () => true, invoice);
+    ledger.publish(subscription, undefined, () => true, { ...invoice, reversed: false });
+    expect(ledger.forUser(owner)).toEqual([expect.objectContaining({ paid_until: 0 })]);
+  } finally { db.close(); }
+});
+
+test("checkout enable switch and provider link allowlist block unsafe browser redirects", async () => {
+  const f = fixture({ WEFT_CREEM_CHECKOUT_ENABLED: "0" });
+  try {
+    expect((await f.request("checkout", { period: "month" })).status).toBe(409);
+    expect(f.calls).toHaveLength(0);
+  } finally { f.close(); }
+  const enabled = fixture();
+  try {
+    enabled.faults.outbound = true;
+    expect((await enabled.request("checkout", { period: "month" })).status).toBe(503);
+  } finally { enabled.close(); }
+});
+
+test("paid storage limits revert after expiry without evicting existing over-limit source files", async () => {
+  const f = fixture({
+    WEFT_QUOTA_SOURCES_BYTES: "15", WEFT_CREEM_PLUS_CREATED_BYTES: "200", WEFT_CREEM_PLUS_SOURCES_BYTES: "60",
+  });
+  try {
+    expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit: 15 } });
+    await f.request("checkout", { period: "month" });
+    await f.event("checkout.completed", f.complete());
+    expect(await (await f.raw("/api/usage")).json()).toMatchObject({ created: { limit: 200 }, sources: { limit: 60 } });
+    const first = "/api/documents/first/file";
+    const source = "0123456789".repeat(2);
+    expect((await f.raw(first, "PUT", source)).status).toBe(200);
+    f.sub.status = "expired";
+    expect((await f.event("subscription.expired", f.sub)).status).toBe(204);
+    expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit: 15, bytes: 20 } });
+    expect((await f.raw("/api/documents/second/file", "PUT", "new")).status).toBe(507);
+    expect(await (await f.raw(first)).text()).toBe(source);
+  } finally { f.close(); }
+});
+
+test.each(["active", "expired", "refunded", "canceled"] as const)(
+  "a source that exceeds the %s account's storage cap preserves the stored PDFs and notes", async state => {
+    const f = fixture({
+      WEFT_QUOTA_SOURCES_BYTES: "15", WEFT_CREEM_PLUS_CREATED_BYTES: "1000000", WEFT_CREEM_PLUS_SOURCES_BYTES: "60",
+    });
+    try {
+      expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+      expect((await f.event("checkout.completed", f.complete())).status).toBe(204);
+      const documents = [
+        { id: "cold", name: "Older PDF", type: "pdf", lastOpened: 1 },
+        { id: "hot", name: "Newer PDF", type: "pdf", lastOpened: 2 },
+        { id: "notes", name: "Notebook", type: "notebook", pages: [{ id: "one" }, { id: "two" }] },
+      ];
+      expect((await f.raw("/api/documents", "PUT", JSON.stringify({ documents }))).status).toBe(200);
+      const first = "/api/documents/cold/file";
+      const second = "/api/documents/hot/file";
+      const note = "/api/documents/notes/pages/one/rm";
+      const native = notebookPage();
+      const limit = state === "active" ? 60 : 15;
+      const original = "a".repeat(limit);
+      expect((await f.raw(first, "PUT", original)).status).toBe(200);
+      expect((await f.raw(note, "PUT", native)).status).toBe(200);
+      if (state === "refunded") {
+        f.tx.status = "refunded";
+        expect((await f.event("refund.created", { transaction: f.tx })).status).toBe(204);
+      } else if (state !== "active") {
+        f.sub.status = state;
+        expect((await f.event("subscription." + state, f.sub)).status).toBe(204);
+      }
+      f.restart();
+      expect(await (await f.raw("/api/usage")).json()).toMatchObject({ sources: { limit, bytes: limit } });
+      const initial = await f.raw(first);
+      const etag = initial.headers.get("etag");
+      expect(etag).toBeTruthy();
+      expect(await initial.text()).toBe(original);
+
+      const upload = await f.raw(second, "PUT", "b");
+      expect(upload.status).toBe(507);
+      expect(await upload.json()).toMatchObject({ reason: "quota", class: "sources", usage: limit, limit });
+      const previous = await f.raw(first);
+      expect(previous.headers.get("etag")).toBe(etag);
+      expect(await previous.text()).toBe(original);
+      expect((await f.raw(second)).status).toBe(204);
+      expect(new Uint8Array(await (await f.raw(note)).arrayBuffer())).toEqual(native);
+      expect((await f.raw("/api/documents/notes/pages/two/rm", "PUT", native)).status).toBe(200);
+
+      expect((await f.raw(first, "PUT", "c".repeat(limit - 1))).status).toBe(200);
+      expect((await f.raw(second, "PUT", "bb")).status).toBe(507);
+      expect((await f.raw(second, "PUT", "b")).status).toBe(200);
+      expect(await (await f.raw(first)).text()).toBe("c".repeat(limit - 1));
+      expect(await (await f.raw(second)).text()).toBe("b");
+    } finally { f.close(); }
+  },
+);
+
+test("an unrelated Free account and a pending checkout keep existing source eviction", async () => {
+  const f = fixture({ WEFT_QUOTA_SOURCES_BYTES: "15" });
+  try {
+    expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+    const documents = [{ id: "cold", lastOpened: 1 }, { id: "hot", lastOpened: 2 }];
+    for (const bearer of [auth(), auth(stranger)]) {
+      const cold = "/api/documents/cold/file";
+      const hot = "/api/documents/hot/file";
+      expect((await f.raw("/api/documents", "PUT", JSON.stringify({ documents }), bearer)).status).toBe(200);
+      expect((await f.raw(cold, "PUT", "a".repeat(15), bearer)).status).toBe(200);
+      expect((await f.raw(hot, "PUT", "b", bearer)).status).toBe(200);
+      expect((await f.raw(cold, "GET", undefined, bearer)).status).toBe(204);
+      expect(await (await f.raw(hot, "GET", undefined, bearer)).text()).toBe("b");
+    }
+  } finally { f.close(); }
+});

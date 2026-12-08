@@ -40,6 +40,7 @@ import { accountDeletionConfig, startAccountDeletion } from "./account-deletion"
 import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
+import { createCreemBilling, type CreemProvider } from "./creem-billing";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
@@ -247,6 +248,7 @@ type CloudOptions = {
   testClerkJwtKey?: string;
   testAccountDeletionRetryMs?: number;
   testBillingProvider?: BillingProvider;
+  testCreemProvider?: CreemProvider;
   experimentalNativeBranch?: boolean;
   nativeTextConvergence?: boolean;
 };
@@ -287,7 +289,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
     !!process.env.CLERK_SECRET_KEY && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
   const billingPreview = createBillingPreview(process.env, opts.testBillingProvider);
-  const billingHeaders = { "cache-control": "private, no-store" };
+  const billingHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
   const activeExports = new Set<string>();
   // One outstanding ticket per account, consumed before its browser download.
   // Standard browser downloads cannot attach an Authorization header.
@@ -307,6 +309,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const syncWindow = new HostedSyncWindow(store, process.env);
   const writes = new Map<string, number>();
   const writingAccount = new WeakMap<Request, string>();
+  const creem = createCreemBilling(process.env, store.creem, user => !store.isAccountFenced(user), dbPath !== ":memory:", opts.testCreemProvider);
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
   // so a leaked token can't live forever.
   store.pruneStaleDeviceTokens();
@@ -485,6 +488,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   // Deliberately not per-user: N accounts x quota can exceed a fixed disk, and
   // a runaway storage bug grows the total regardless of account. The watermark
   // bounds both.
+  if (creem?.mode === "live" && creem.plusLimits &&
+      (!CAPACITY_BYTES || Object.entries(creem.plusLimits).some(([cls, limit]) =>
+        limit < QUOTA_DEFAULTS[cls as StorageClass] || limit >= CAPACITY_BYTES))) {
+    throw new Error("Weft+ storage limits must fit within configured hosted capacity and cover the free per-class limits");
+  }
+
   // WEFT_ADMIN_USERS = comma-separated user ids; /api/admin/* answers only for
   // those users (404 for everyone else, indistinguishable from a missing
   // route). Unset/empty = the endpoints don't exist.
@@ -560,7 +569,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   // A small overshoot is possible if two writes race the check (TOCTOU);
   // bounded by the per-route body caps.
   const quotaFor = (uid: string, cls: StorageClass) =>
-    store.userQuotaOverride(uid, cls) ?? QUOTA_DEFAULTS[cls];
+    store.userQuotaOverride(uid, cls) ??
+    ((creem?.plusLimits && creem.hasPlus(uid)) ? creem.plusLimits[cls] : QUOTA_DEFAULTS[cls]);
   const overQuota = (uid: string, cls: StorageClass, incoming: number) => {
     const limit = quotaFor(uid, cls);
     return limit > 0 && store.usageBytes(uid, cls) + incoming > limit;
@@ -741,6 +751,21 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
 
       if (req.method === "OPTIONS")
         return new Response(null, { status: 204, headers: CORS });
+      if (path === "/api/creem/webhook" && req.method === "POST") {
+        if (!creem) return json({ error: "not found" }, 404, billingHeaders);
+        const ip = srv.requestIP(req)?.address ?? "unknown";
+        const limited = rateLimited(`billing:${ip}`, 5, 40);
+        if (limited !== null) return rateError(limited);
+        const body = await readBytes(req, 256 * 1024);
+        if ("error" in body) return body.error;
+        try {
+          const status = await creem.event(body.bytes, req.headers.get("creem-signature"));
+          return new Response(null, { status, headers: billingHeaders });
+        } catch {
+          // Do not report upstream payloads, customer details or API errors.
+          return new Response(null, { status: 503, headers: billingHeaders });
+        }
+      }
       if (path === "/api/health") {
         // Advertise the login mode so the web app shows the right door:
         // 'password' = self-host (shared password), else Clerk/hosted.
@@ -894,6 +919,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
 
       const billingStatus = path === "/api/account/billing/status";
       const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
+      const creemOperation = /^\/api\/account\/creem\/(status|checkout|portal)$/.exec(path)?.[1];
+      const creemPath = req.method === "POST" && !!creemOperation;
+      if (creemPath && (!creem || req.headers.get("origin") !== creem.origin)) {
+        return json({ error: "not found" }, 404, billingHeaders);
+      }
       if (billingPath && (!billingPreview || req.headers.get("origin") !== billingPreview.origin)) {
         return json({ error: "not found" }, 404, billingHeaders);
       }
@@ -1080,6 +1110,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (!isRecentClerkSession(auth)) return json({ error: "recent-sign-in-required" }, 403, deletionHeaders);
         if (!deletion.ready) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
         req.signal.throwIfAborted();
+        if (store.creem.checkoutFor(user) || store.creem.forUser(user).some(row =>
+          (row.status !== "canceled" && row.status !== "expired") || row.paid_until > Date.now()
+        )) return json({ error: "resolve-billing-before-deletion" }, 409, deletionHeaders);
         if (!store.isAccountFenced(user)) {
           if (prepared) {
             store.holdAccountDeletion(user);
@@ -1102,6 +1135,28 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (!job) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
         if (!job.completed) return json({ status: "pending" }, 202, deletionHeaders);
         return new Response(null, { status: 204, headers: { ...CORS, ...deletionHeaders } });
+      }
+
+      if (creemPath && creem) {
+        if (auth.via !== "clerk" || auth.clerkDelegated || auth.clerkAuthorizedParty !== creem.origin ||
+            auth.clerkIssuer !== creem.issuer) return json({ error: "not found" }, 404, billingHeaders);
+        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+        try {
+          if (creemOperation === "checkout") {
+            if (newAccountWatermark()) return newAccountPause();
+            const body = await readJson(req, 64);
+            if ("error" in body) return body.error;
+            const period: unknown = JSON.parse(body.text)?.period;
+            if (period !== "month" && period !== "annual") return json({ error: "invalid period" }, 400, billingHeaders);
+            const checkout = await creem.checkout(user, period);
+            return json(checkout, checkout.url ? 200 : 409, billingHeaders);
+          }
+          const state = creemOperation === "portal" ? await creem.portal(user) : await creem.refresh(user);
+          if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+          return json(state, 200, billingHeaders);
+        } catch {
+          return json({ error: "billing unavailable" }, 503, billingHeaders);
+        }
       }
 
       if (billingPath && billingPreview) {

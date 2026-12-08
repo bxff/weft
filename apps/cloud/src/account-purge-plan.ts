@@ -9,6 +9,7 @@ export const ACCOUNT_PURGE_ORDER = [
   "templates", "thumbnails", "overlays", "assets", "page_asset_lineage", "page_asset_observations",
   "pages", "page_floors", "page_ops", "page_snapshots", "page_native_observations", "page_legacy_snapshot_recovery", "files", "user_quotas",
   "recovery_imports", "duplicate_recoveries", "document_imports", "recovery_epochs", "user_usage",
+  "creem_checkouts", "creem_invoice_reversals", "creem_subscriptions",
 ] as const;
 // Guarded publications may add these tables even when disabled at runtime.
 const RECEIPT_TABLES = {

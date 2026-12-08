@@ -232,3 +232,20 @@ test("refuses to erase against a receipt table with an unreviewed schema", () =>
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("account purge removes only the owner's Creem invoice reversals", () => {
+  const root = mkdtempSync(join(tmpdir(), "weft-account-creem-reversals-"));
+  const store = new CloudStore(join(root, "relay.db"));
+  const db = connection(store);
+  try {
+    for (const user of [target, other]) {
+      db.run("INSERT INTO creem_invoice_reversals VALUES (?,?,?)", [user, "sub_fixture", "tran_fixture"]);
+    }
+    expect(planRelayAccountPurge(db, target).rows).toContainEqual({ table: "creem_invoice_reversals", count: 1 });
+    store.stageAccountPurge(target);
+    expect(db.query("SELECT user_id FROM creem_invoice_reversals").all()).toEqual([{ user_id: other }]);
+  } finally {
+    close(store);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

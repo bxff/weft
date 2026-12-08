@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { backupBlobReferences, verifyAndSyncBlob } from "./backup";
 import { drainAccountPurge, durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
 import { RETENTION_CAPSULE_STORAGE_KEY } from "./retention-capsule";
+import { creemLedger } from "./creem-billing";
 
 export const RESTORE_WITNESS_KEY = "restore-deletion-witness-required";
 export const RESTORE_LEDGER_KEY = "restore-deletion-ledger-id";
@@ -264,6 +265,9 @@ export function restoreWithLedger(options: {
         db.run("INSERT INTO config(key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING", [RESTORE_LEDGER_KEY, deployment]);
         db.run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_WITNESS_KEY, options.witness!.binding]);
       }
+      // Older archives need the same billing schema as normal relay startup
+      // before purge can install fences on its reviewed tables.
+      creemLedger(db).initialize();
       initAccountPurge(db);
       replayDeletionFences(db, intents);
       for (const { user_id } of intents) {

@@ -9,6 +9,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { canRestorePdfPages, retentionCatalogue, retentionProof, RETENTION_WINDOW_MS, type RetentionDocument, type RetentionSyncProof } from "./retention-proof";
 import { SourceProofBusy, sourceStamp, sourceStampsMatch, verifySourcePressure,
   type SourcePressureResult, type SourceStamp } from "./source-pressure";
+import { creemLedger } from "./creem-billing";
 import { withFullDurability } from "./sqlite-durability";
 import { hasStorageHeadroom, isStorageCapacityError, requireStorageHeadroom, StorageHeadroomError } from "./storage-headroom";
 import { publishBackup, verifyAndSyncBlob } from "./backup";
@@ -507,6 +508,7 @@ export class CloudStore {
   private readonly hasDocumentImports: boolean;
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
+  readonly creem: ReturnType<typeof creemLedger>;
   private readonly opColumn: OpStorageColumn;
   private stagedPageFiles: string[] | null = null;
   private retiredPageFiles: string[] | null = null;
@@ -518,6 +520,7 @@ export class CloudStore {
     this.readOnly = readOnly;
     this.dbPath = path;
     this.db = new Database(path, readOnly ? { readonly: true } : undefined);
+    this.creem = creemLedger(this.db);
     this.nativeTextConvergence = nativeTextConvergence;
     this.opColumn = opStorageColumn(this.db);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
@@ -923,6 +926,7 @@ export class CloudStore {
       }
     }
     this.initUsageTracking();
+    this.creem.initialize();
     initAccountPurge(this.db);
     this.reclaimOrphanBlobs();
   }
@@ -4500,13 +4504,13 @@ export class CloudStore {
     archives: readonly CloudStore[] | undefined, signal: AbortSignal,
   ): Promise<boolean> {
     const limit = sourceLimit();
-    if (!archives?.length) return this.putFile(user, doc, bytes, mime, limit, archives);
+    if (!archives?.length) return this.putFile(user, doc, bytes, mime, sourceLimit, archives);
     const { needed } = this.sourceAdmission(user, doc, bytes.length, limit);
-    if (needed <= 0) return this.putFile(user, doc, bytes, mime, limit, archives);
+    if (needed <= 0) return this.putFile(user, doc, bytes, mime, sourceLimit, archives);
     requireStorageHeadroom(this.filesDir, this.storageReserve, bytes.length);
     if (this.pressureVerificationActive) throw new SourceProofBusy("Another source proof is running; retry the upload");
     if (this.isAccountFenced(user)) throw new Error("Account is fenced");
-    if (this.dbPath === ":memory:") return this.putFile(user, doc, bytes, mime, limit, archives);
+    if (this.dbPath === ":memory:") return this.putFile(user, doc, bytes, mime, sourceLimit, archives);
     const db = resolve(this.dbPath);
     const observer = new Database(db, { readonly: true });
     const dataVersion = () => observer.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
@@ -4522,7 +4526,7 @@ export class CloudStore {
       verifier = verifySourcePressure({ db, archives: archivePaths, user, doc, needed }, signal);
       const result = await verifier.result;
       signal.throwIfAborted();
-      return this.putFile(user, doc, bytes, mime, sourceLimit(), archives, {
+      return this.putFile(user, doc, bytes, mime, sourceLimit, archives, {
         result,
         check() {
           if (dataVersion() !== version || liveSourceDatabaseIdentity(db) !== identity || !sourceStampsMatch(databases) ||
@@ -4558,7 +4562,7 @@ export class CloudStore {
     doc: string,
     bytes: Uint8Array,
     mime = "application/pdf",
-    limit = 0,
+    limit: number | (() => number) = 0,
     archives?: readonly CloudStore[],
     checked?: { result: SourcePressureResult; check(): void },
   ): boolean {
@@ -4575,7 +4579,9 @@ export class CloudStore {
         if (imported && (etag !== imported.pdf_sha256 || mime !== "application/pdf")) {
           throw new ImportError("An imported PDF source is immutable. Import the new revision separately.", 409);
         }
-        const { old, cap, aggregateNeeded, needed } = this.sourceAdmission(user, doc, bytes.length, limit);
+        const { old, cap, aggregateNeeded, needed } = this.sourceAdmission(user, doc, bytes.length, typeof limit === "function" ? limit() : limit);
+        // An account with billing history keeps its current sources after downgrade.
+        if (needed > 0 && this.creem.hasSubscription(user)) return false;
         const candidates = needed > 0 ? this.colderSourceCandidates(user, doc) : [];
         const verifiedOnly = archives !== undefined || cap !== null;
         const now = Date.now();
