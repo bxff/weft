@@ -301,7 +301,7 @@
 </script>
 
 {#snippet signOutAction()}
-    <button type="button" class="wf-link shrink-0 cursor-pointer text-[14px]"
+    <button type="button" class="wf-link shrink-0 cursor-pointer text-[length:var(--wf-nav-font-size)]"
         onclick={() => void signOut().then(refreshUser)}>
         Sign out
     </button>
