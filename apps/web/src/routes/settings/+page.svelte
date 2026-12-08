@@ -1,6 +1,5 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { LogOut } from '@lucide/svelte'
     import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange, clerkPublishableKey } from '$lib/settings'
     import { libraryCacheScope } from '$lib/library-cache'
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
@@ -301,10 +300,10 @@
     }
 </script>
 
-{#snippet signOutRow()}
-    <button type="button" class="wf-account-row" onclick={() => void signOut().then(refreshUser)}>
-        <LogOut size={17} aria-hidden="true" />
-        <span>Sign out</span>
+{#snippet signOutAction()}
+    <button type="button" class="wf-link shrink-0 cursor-pointer text-[14px]"
+        onclick={() => void signOut().then(refreshUser)}>
+        Sign out
     </button>
 {/snippet}
 
@@ -319,12 +318,11 @@
         <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
         {#if clerkEnabled()}
             {#if userLabel}
-                <div class="wf-account-card">
+                <div class="mt-2 flex flex-wrap items-baseline gap-x-6 gap-y-1">
                     <p class="wf-account-identity">
                         Signed in as <span>{userLabel}</span>
                     </p>
-                    {@render signOutRow()}
-                    <AccountDataControls />
+                    {@render signOutAction()}
                 </div>
                 {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
                     <WeftPlusBilling />
@@ -341,11 +339,11 @@
         {:else}
             <!-- Self-host: shared-password session (no Clerk). -->
             {#if userLabel}
-                <div class="wf-account-card">
+                <div class="mt-2 flex flex-wrap items-baseline gap-x-6 gap-y-1">
                     <p class="wf-account-identity">
                         Signed in to your <span>self-hosted</span> server.
                     </p>
-                    {@render signOutRow()}
+                    {@render signOutAction()}
                 </div>
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
@@ -562,6 +560,10 @@
             {saved ? 'Saved, reloading…' : 'Save & reload →'}
         </button>
     </section>
+
+    {#if clerkEnabled() && userLabel}
+        <AccountDataControls />
+    {/if}
   </main>
 
   <SiteFooter />
