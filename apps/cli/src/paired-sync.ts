@@ -40,7 +40,7 @@ function openPrivateDatabase(root: string, name: string, readOnly = false) {
         const info = fstatSync(fd)
         if (!info.isFile() || info.nlink !== 1 || info.uid !== st.uid || (info.mode & 0o077)) throw Error('Unsafe page journal')
     } finally { closeSync(fd) }
-    return new Database(file, { readonly: readOnly })
+    return new Database(file, readOnly ? { readonly: true } : { readwrite: true })
 }
 
 export function limitPairedState(db: Database, maxBytes = stateCap) {
