@@ -34,10 +34,10 @@ export const MARKER_BASELINE_DROP_INK = 0.40625
 
 /** additive paragraph-step model: step(prev,cur) = STEP_D[prev] + STEP_A[cur],
  *  keyed by em, gauged A(32)=0. */
-const STEP_D: Record<number, number> = { 32: 69.546875, 64: 70.390625, 36: 63.296875, 46: 66.046875 }
+const STEP_D: Record<number, number> = { 32: 69.546875, 64: 70.40625, 36: 63.296875, 46: 66.046875 }
 const STEP_A: Record<number, number> = { 32: 0, 64: 93.609375, 36: 19.703125, 46: 44.953125 }
 /** first-line baseline from the column top. */
-const FIRST_BASELINE: Record<number, number> = { 32: 33.59375, 64: 63.203125, 36: 37.296875, 46: 46.546875 }
+const FIRST_BASELINE: Record<number, number> = { 32: 33.59375, 64: 63.1875, 36: 37.296875, 46: 46.546875 }
 
 export function paraStepInk(prevEm: number, curEm: number): number {
     return (STEP_D[prevEm] ?? STEP_D[32]!) + (STEP_A[curEm] ?? STEP_A[32]!)
