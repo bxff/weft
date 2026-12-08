@@ -459,6 +459,69 @@ test('keyboard edits notebook metadata and creates pages from the page picker', 
 })
 
 
+test('Library card actions rename a notebook and move it into a nested folder', async ({
+    page, context, request, baseURL,
+}) => {
+    const { doc, first, write } = notebook(request)
+    const user = 'library-card-actions-' + doc
+    const original = 'Field notebook'
+    const renamed = 'Creek survey notes'
+    const archive = crypto.randomUUID()
+    const surveys = crypto.randomUUID()
+    await write(user, original)
+    const response = await request.put('/api/documents', { headers: auth(user), data: { documents: [
+        { id: archive, name: 'Archive', type: 'folder', parent: '', pages: [], lastModified: Date.now() },
+        { id: surveys, name: 'Past surveys', type: 'folder', parent: archive, pages: [], lastModified: Date.now() },
+    ] } })
+    expect(response.ok()).toBe(true)
+    await signIn(context, baseURL!, user)
+    await page.goto('/library')
+
+    const actionsFor = (title: string) => page.getByRole('button', { name: `Actions for ${title}`, exact: true })
+    const renameDialog = page.getByRole('dialog', { name: 'Rename notebook' })
+    const name = renameDialog.getByRole('textbox', { name: 'Name' })
+    const rename = page.getByRole('menuitem', { name: 'Rename', exact: true })
+    await actionsFor(original).press('Enter')
+    await rename.click()
+    await expect(name).toBeFocused()
+    await expect(name).toHaveValue(original)
+    await name.fill('   ')
+    await expect(renameDialog.getByRole('button', { name: 'Rename' })).toBeDisabled()
+    await name.press('Escape')
+    await expect(renameDialog).toBeHidden()
+    await expect(actionsFor(original)).toBeFocused()
+    await actionsFor(original).click()
+    await rename.click()
+    await name.fill(` ${renamed} `)
+    await name.press('Enter')
+    await expect(renameDialog).toBeHidden()
+    const card = page.getByRole('link', { name: renamed, exact: true })
+    await expect(card).toBeVisible()
+    await page.reload()
+    await expect(card).toBeVisible()
+
+    const move = page.getByRole('menuitem', { name: 'Move', exact: true })
+    const moveDialog = page.getByRole('dialog', { name: 'Move to folder' })
+    await actionsFor(renamed).click()
+    await move.click()
+    await expect(moveDialog.getByTestId('move-dest-root')).toBeDisabled()
+    await moveDialog.getByRole('button', { name: 'Expand Archive' }).click()
+    await expect(moveDialog.getByRole('button', { name: 'Past surveys', exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(moveDialog).toBeHidden()
+    await expect(actionsFor(renamed)).toBeFocused()
+    await actionsFor(renamed).click()
+    await move.click()
+    await moveDialog.getByRole('button', { name: 'Past surveys', exact: true }).click()
+    await expect(card).toBeHidden()
+    await page.getByRole('button', { name: 'Archive', exact: true }).click()
+    await page.getByRole('button', { name: 'Past surveys', exact: true }).click()
+    await expect(card).toBeVisible()
+    await card.click()
+    await expect(page).toHaveURL(new RegExp(`/app/${doc}/${first}$`))
+    await expect(page.getByRole('button', { name: renamed, exact: true })).toBeVisible()
+})
+
 test('Library metadata shows a separator only when there is a second value', async ({
     page, context, request, baseURL,
 }) => {
@@ -472,8 +535,8 @@ test('Library metadata shows a separator only when there is a second value', asy
     const caption = metadata.locator('.wf-library-card-caption')
     await expect(metadata).toContainText('1 page')
     await expect(caption).toHaveCSS('border-inline-start-width', '1px')
-    await page.getByRole('button', { name: 'Sort documents' }).press('Enter')
-    await page.getByRole('menuitemradio', { name: 'Page count' }).press('Enter')
+    await page.getByRole('button', { name: 'Sort documents' }).click()
+    await page.getByRole('menuitemradio', { name: 'Page count' }).click()
     await expect(caption).toHaveCount(0)
     await expect(metadata).toHaveText('1 page')
 })

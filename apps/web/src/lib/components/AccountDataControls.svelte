@@ -156,7 +156,7 @@
         {/if}
         {#if deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
     </div>
-    <dialog bind:this={dialog} class="wf-account-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
+    <dialog bind:this={dialog} class="wf-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
         oncancel={(event) => { if (deleting) event.preventDefault() }}
         onclose={clearConfirmation}>
         <h3 id="account-delete-title">Delete your hosted account?</h3>
@@ -167,13 +167,13 @@
         <form onsubmit={(event) => { event.preventDefault(); void deleteConfirmed() }}>
             <label class="block">
                 Enter your account email to confirm
-                <input class="wf-account-delete-input" type="email" bind:value={emailInput} disabled={deleting}
+                <input class="wf-dialog-input" type="email" bind:value={emailInput} disabled={deleting}
                     aria-describedby="account-delete-email" autocomplete="off" autocapitalize="off" spellcheck={false} />
                 <span id="account-delete-email" class="wf-account-description mt-2 block">{confirmation?.email}</span>
             </label>
-            <div class="wf-account-dialog-actions">
-                <button type="button" class="wf-settings-action" onclick={() => dialog?.close()} disabled={deleting}>Cancel</button>
-                <button type="submit" class="wf-settings-action wf-settings-action--confirm" disabled={deleting || !emailMatches}>
+            <div class="wf-dialog-actions">
+                <button type="button" class="wf-dialog-button" onclick={() => dialog?.close()} disabled={deleting}>Cancel</button>
+                <button type="submit" class="wf-dialog-button wf-dialog-button--confirm" disabled={deleting || !emailMatches}>
                     {deleting ? 'Deleting account…' : 'Delete account'}
                 </button>
             </div>

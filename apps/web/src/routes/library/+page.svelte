@@ -1,8 +1,8 @@
 <script lang="ts">
-    import { onMount } from 'svelte'
+    import { onMount, tick } from 'svelte'
     import {
         ArrowDownUp, ArrowLeft, Check, ChevronDown, ChevronRight, Download, FilePenLine, FileText,
-        FolderClosed, FolderInput, FolderPlus, Notebook, Shapes, SquarePen, Upload,
+        FolderClosed, FolderInput, FolderPlus, Notebook, Pencil, Shapes, SquarePen, Upload,
     } from '@lucide/svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
@@ -96,6 +96,7 @@
         if (scope !== null && scope === rejectedScope) return
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
+            closeCardDialog()
             duplicateTarget = null
             pdfDownloadError = null
             revision = null
@@ -133,6 +134,7 @@
             const wasUnauthorized = failure instanceof EngineFailure && failure.error._tag === 'Unauthorized'
             unauthorized = wasUnauthorized
             if (wasUnauthorized) {
+                closeCardDialog()
                 rejectedScope = libraryViewScope()
                 docs = []
                 viewScope = null
@@ -146,6 +148,7 @@
     onMount(() => {
         const relayWatcher = new AbortController()
         const reopen = () => {
+            closeCardDialog()
             upload?.abort()
             relayWatcher.abort()
             cancelAnimationFrame(accountFrame)
@@ -155,6 +158,7 @@
             location.reload()
         }
         leaving = () => {
+            closeCardDialog()
             upload?.abort()
             relayWatcher.abort()
         }
@@ -254,6 +258,7 @@
             if (setupFlow && !docs.length && !document.hidden) void refreshLibrary()
         }, { signal })
         return () => {
+            renameSession?.abort()
             upload?.abort()
             relayWatcher.abort()
             cancelAnimationFrame(accountFrame)
@@ -332,9 +337,13 @@
     // next pull.
     let dragId = $state<string | null>(null)
     let dropTarget = $state<string | null>(null)
-    // "Move to…" dialog: works at any folder depth and on touch devices, where
-    // drag-and-drop can't reach nested targets.
-    let moveTarget = $state<DocumentInfo | null>(null)
+    let cardDialog: HTMLDialogElement | undefined = $state()
+    let renameField: HTMLInputElement | undefined = $state()
+    let cardAction = $state<{ kind: 'rename' | 'move'; doc: DocumentInfo } | null>(null)
+    let renameValue = $state('')
+    let renameError = $state('')
+    let renameBusy = $state(false)
+    let renameSession: ReturnType<typeof importSession> | undefined
     let moveExpanded = $state<Set<string>>(new Set())
     const folderChildren = $derived.by(() => {
         const m = new Map<string, DocumentInfo[]>()
@@ -354,10 +363,59 @@
         else next.add(id)
         moveExpanded = next
     }
+
+    async function openCardDialog(kind: 'rename' | 'move', doc: DocumentInfo) {
+        const scope = viewScope
+        cardAction = { kind, doc }
+        renameValue = doc.name
+        renameError = ''
+        await tick()
+        if (!cardAction || scope !== viewScope || scope !== libraryViewScope()) return
+        cardDialog?.showModal()
+        if (kind === 'rename') {
+            renameField?.focus()
+            renameField?.select()
+        }
+    }
+
+    function closeCardDialog() {
+        const action = cardAction
+        renameSession?.abort()
+        cardDialog?.close()
+        cardAction = null
+        if (action) document.getElementById(`library-card-actions-${action.doc.id}`)?.focus()
+    }
+
+    async function renameDocument() {
+        const scope = viewScope
+        const action = cardAction
+        const name = renameValue.trim()
+        if (!scope || action?.kind !== 'rename' || renameBusy || !name || name === action.doc.name) return
+        const session = renameSession = importSession(scope)
+        renameBusy = true
+        renameError = ''
+        try {
+            const response = await session.request(`/api/documents/${encodeURIComponent(action.doc.id)}`, {
+                method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }),
+            })
+            await response.json()
+            if (!session.current()) return
+            docs = docs.map(doc => doc.id === action.doc.id ? { ...doc, name } : doc)
+            closeCardDialog()
+            void loadDocuments(transport(), true)
+        } catch (cause) {
+            if (session.current()) renameError = cause instanceof Error ? cause.message : 'Could not rename this file.'
+        } finally {
+            session.abort()
+            renameSession = undefined
+            renameBusy = false
+        }
+    }
+
     async function pickMoveDestination(parent: string) {
-        const doc = moveTarget
-        moveTarget = null
-        if (doc) await moveDoc(doc.id, parent)
+        const action = cardAction
+        closeCardDialog()
+        if (action?.kind === 'move' && viewScope === libraryViewScope()) await moveDoc(action.doc.id, parent)
     }
 
     // New notebook / folder via an inline name field. The daemon materializes
@@ -954,11 +1012,15 @@
                             {/if}
                             <DropdownMenu.Root>
                                 <DropdownMenu.Trigger class="wf-library-card-menu-button"
+                                    id={`library-card-actions-${doc.id}`}
                                     aria-label={`Actions for ${doc.name}`} title={`Actions for ${doc.name}`}>
                                     <ChevronDown size={16} aria-hidden="true" />
                                 </DropdownMenu.Trigger>
                                 <DropdownMenu.Portal>
                                     <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
+                                        <DropdownMenu.Item onSelect={() => void openCardDialog('rename', doc)}>
+                                            <Pencil size={16} aria-hidden="true" /> Rename
+                                        </DropdownMenu.Item>
                                         {#if !doc.availability && doc.type === 'pdf'}
                                             <DropdownMenu.Item disabled={pdfDownloads.includes(doc.id)}
                                                 onSelect={() => void downloadOriginalPdf(doc)}>
@@ -966,7 +1028,7 @@
                                             </DropdownMenu.Item>
                                         {/if}
                                         <DropdownMenu.Item data-testid={`move-open-${doc.id}`}
-                                            onSelect={() => (moveTarget = doc)}>
+                                            onSelect={() => void openCardDialog('move', doc)}>
                                             <FolderInput size={16} aria-hidden="true" /> Move
                                         </DropdownMenu.Item>
                                         {#if !doc.availability && doc.type === 'notebook' && doc.pages.length <= 32}
@@ -1008,71 +1070,76 @@
             <DuplicateRecovery scope={viewScope} target={duplicateTarget} documents={docs} close={() => (duplicateTarget = null)} />
         {/key}
     {/if}
-    {#if viewScope && moveTarget}
-        {#snippet moveNode(items: DocumentInfo[], depth: number)}
-            {#each items as f (f.id)}
-                <div class="flex items-center gap-1" style={`padding-left: ${depth * 16}px`}>
-                    {#if folderChildren.get(f.id)?.length}
-                        <button
-                            class="w-4 shrink-0 cursor-pointer text-left"
-                            style="color: var(--gray-6); background: none; border: none; padding: 0"
-                            onclick={() => toggleMoveExpanded(f.id)}
-                        >
-                            {moveExpanded.has(f.id) ? '▾' : '▸'}
+    {#if viewScope}
+        <dialog bind:this={cardDialog} class="wf-dialog" aria-labelledby="library-action-title"
+            data-testid={cardAction?.kind === 'move' ? 'move-dialog' : undefined}
+            oncancel={event => {
+                event.preventDefault()
+                if (!renameBusy) closeCardDialog()
+            }}
+            onpointerdown={event => {
+                if (renameBusy || event.target !== cardDialog) return
+                const bounds = cardDialog.getBoundingClientRect()
+                if (event.clientX < bounds.left || event.clientX > bounds.right ||
+                    event.clientY < bounds.top || event.clientY > bounds.bottom) closeCardDialog()
+            }}>
+            {#if cardAction?.kind === 'rename'}
+                <h3 id="library-action-title">Rename {cardAction.doc.type === 'notebook' ? 'notebook' : 'file'}</h3>
+                <form onsubmit={event => { event.preventDefault(); void renameDocument() }}>
+                    <label class="block">
+                        Name
+                        <input bind:this={renameField} bind:value={renameValue} class="wf-dialog-input"
+                            maxlength={256} readonly={renameBusy} required />
+                    </label>
+                    {#if renameError}<p class="mt-2" role="alert">{renameError}</p>{/if}
+                    <div class="wf-dialog-actions">
+                        <button type="button" class="wf-dialog-button" onclick={closeCardDialog} disabled={renameBusy}>Cancel</button>
+                        <button type="submit" class="wf-dialog-button" disabled={renameBusy || !renameValue.trim() || renameValue.trim() === cardAction.doc.name}>
+                            {renameBusy ? 'Renaming…' : 'Rename'}
                         </button>
-                    {:else}
-                        <span class="w-4 shrink-0"></span>
-                    {/if}
-                    <button
-                        class="flex-1 cursor-pointer truncate rounded px-2 py-1.5 text-left text-[13px] hover:bg-[var(--gray-2)]"
-                        style={`background: none; border: none; color: ${moveTarget?.parent === f.id ? 'var(--gray-5)' : 'var(--gray-b)'}`}
-                        disabled={moveTarget?.parent === f.id}
-                        data-testid={`move-dest-${f.id}`}
-                        onclick={() => void pickMoveDestination(f.id)}
-                    >
-                        {f.name}/
-                    </button>
+                    </div>
+                </form>
+            {:else if cardAction?.kind === 'move'}
+                <h3 id="library-action-title">Move to folder</h3>
+                <p class="wf-library-move-name">{cardAction.doc.name}</p>
+                {#snippet moveDestination(id: string, name: string, depth: number)}
+                    {@const children = folderChildren.get(id) ?? []}
+                    {@const expanded = moveExpanded.has(id)}
+                    <li>
+                        <div class="wf-library-move-row" style:--folder-depth={depth}>
+                            {#if id && children.length}
+                                <button type="button" class="wf-library-move-expand" aria-expanded={expanded}
+                                    aria-label={`${expanded ? 'Collapse' : 'Expand'} ${name}`}
+                                    onclick={() => toggleMoveExpanded(id)}>
+                                    {#if expanded}<ChevronDown size={16} />{:else}<ChevronRight size={16} />{/if}
+                                </button>
+                            {:else}
+                                <span></span>
+                            {/if}
+                            <button type="button" class="wf-library-move-destination" title={name}
+                                disabled={cardAction?.doc.parent === id} data-testid={`move-dest-${id || 'root'}`}
+                                onclick={() => void pickMoveDestination(id)}>
+                                <FolderClosed size={18} aria-hidden="true" />
+                                <span class="truncate">{name}</span>
+                                {#if cardAction?.doc.parent === id}<span class="ml-auto text-xs">Current</span>{/if}
+                            </button>
+                        </div>
+                        {#if !id || expanded}
+                            <ul>
+                                {#each children as folder (folder.id)}
+                                    {@render moveDestination(folder.id, folder.name, depth + 1)}
+                                {/each}
+                            </ul>
+                        {/if}
+                    </li>
+                {/snippet}
+                <ul class="wf-library-move-list" aria-label="Destination folders">
+                    {@render moveDestination('', 'Library', 0)}
+                </ul>
+                <div class="wf-dialog-actions">
+                    <button type="button" class="wf-dialog-button" onclick={closeCardDialog}>Cancel</button>
                 </div>
-                {#if moveExpanded.has(f.id) && folderChildren.get(f.id)?.length}
-                    {@render moveNode(folderChildren.get(f.id)!, depth + 1)}
-                {/if}
-            {/each}
-        {/snippet}
-        <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-        <div
-            class="fixed inset-0 z-[500] flex items-center justify-center p-4"
-            style="background: rgba(0,0,0,0.6)"
-            onclick={() => (moveTarget = null)}
-            data-testid="move-dialog"
-        >
-            <div
-                class="flex max-h-[70vh] w-full max-w-sm flex-col overflow-hidden border"
-                style="background: var(--gray-1); border-color: var(--gray-3); border-radius: var(--radius)"
-                onclick={(e) => e.stopPropagation()}
-            >
-                <div class="border-b px-4 py-3 text-[13px]" style="border-color: var(--gray-2); color: var(--gray-c)">
-                    Move “<span style="color: var(--gray-f)">{moveTarget.name}</span>” to…
-                </div>
-                <div class="flex-1 overflow-y-auto p-2">
-                    <button
-                        class="w-full cursor-pointer truncate rounded px-2 py-1.5 text-left text-[13px] hover:bg-[var(--gray-2)]"
-                        style={`background: none; border: none; color: ${!moveTarget.parent ? 'var(--gray-5)' : 'var(--gray-b)'}`}
-                        disabled={!moveTarget.parent}
-                        data-testid="move-dest-root"
-                        onclick={() => void pickMoveDestination('')}
-                    >
-                        My files
-                    </button>
-                    {@render moveNode(folderChildren.get('') ?? [], 1)}
-                </div>
-                <button
-                    class="cursor-pointer border-t px-4 py-2.5 text-left text-[12px]"
-                    style="border-color: var(--gray-2); color: var(--gray-7); background: none"
-                    onclick={() => (moveTarget = null)}
-                >
-                    Cancel
-                </button>
-            </div>
-        </div>
+            {/if}
+        </dialog>
     {/if}
 </div>
