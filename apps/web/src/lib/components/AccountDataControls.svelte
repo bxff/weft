@@ -125,28 +125,21 @@
 </script>
 
 {#if enabled}
-    <div class="mt-4">
+    <div>
         <button type="button" class="wf-link cursor-pointer text-[14px] disabled:cursor-default disabled:opacity-60"
             aria-describedby="account-export-description" onclick={() => void download()} disabled={busy}>
             {busy ? 'Preparing download…' : 'Download synced notebooks'}
         </button>
         <p id="account-export-description" class="mt-1 text-[13px] leading-relaxed text-gray-7">
-            Exports notebooks stored on Weft. Tablet-only items and edit history aren’t included.
+            Includes synced notebooks, browser edits, available source files, and templates. No edit history.
         </p>
-        <details class="mt-1.5 max-w-[62ch] text-[13px] text-gray-7">
-            <summary class="w-fit cursor-pointer">What’s included?</summary>
-            <p class="mt-2 leading-relaxed">
-                Includes browser edits, available source files, and templates. Skips On tablet,
-                Fetching, excluded and trashed items, and edit history.
-            </p>
-        </details>
         {#if status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
         {#if error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
     </div>
 {/if}
 
 {#if canDelete}
-    <div class="mt-4">
+    <div>
         <button type="button" class="wf-link cursor-pointer text-[14px]" style="color: var(--red)"
             aria-haspopup="dialog" onclick={beginDeletion}>
             Delete account

@@ -318,13 +318,15 @@
         <h2 id="settings-account-title" style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
         {#if clerkEnabled()}
             {#if userLabel}
-                <div class="mt-2 flex flex-wrap items-baseline gap-x-6 gap-y-1">
-                    <p class="wf-account-identity">
-                        Signed in as <span>{userLabel}</span>
-                    </p>
-                    {@render signOutAction()}
+                <div class="mt-2 grid gap-3">
+                    <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+                        <p class="wf-account-identity">
+                            Signed in as <span>{userLabel}</span>
+                        </p>
+                        {@render signOutAction()}
+                    </div>
+                    <AccountDataControls />
                 </div>
-                <AccountDataControls />
                 {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
                     <WeftPlusBilling />
                 {/if}
@@ -340,7 +342,7 @@
         {:else}
             <!-- Self-host: shared-password session (no Clerk). -->
             {#if userLabel}
-                <div class="mt-2 flex flex-wrap items-baseline gap-x-6 gap-y-1">
+                <div class="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
                     <p class="wf-account-identity">
                         Signed in to your <span>self-hosted</span> server.
                     </p>
