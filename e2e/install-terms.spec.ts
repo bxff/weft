@@ -27,7 +27,7 @@ test('a new signed-in hosted account can generate a pairing token after agreeing
     await expect(page.getByText("Only use the tablet's Wi-Fi IP if SSH over Wi-Fi is already enabled")).toBeVisible()
     const backup = page.getByRole('region', { name: '2. Back up your notebooks over USB.' })
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
-    const resetPath = page.getByText('Settings › General › Paper Tablet › Software › Advanced')
+    const resetPath = page.getByRole('group', { name: 'Developer Mode screens' })
     await expect(resetPath).toHaveCount(0)
     const generate = page.getByRole('button', { name: 'Generate my token' })
     await expect(generate).toBeDisabled()
