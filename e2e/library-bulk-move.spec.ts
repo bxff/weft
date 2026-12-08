@@ -1,0 +1,143 @@
+import { expect, test, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test'
+
+type Item = { id: string; name: string; type: 'folder' | 'notebook' | 'pdf'; parent: string; pages: { id: string }[]; lastModified: number }
+
+async function fixture(request: APIRequestContext, context: BrowserContext, origin: string) {
+    const user = 'bulk-library-' + crypto.randomUUID()
+    const headers = { authorization: 'Bearer dev:' + user }
+    const item = (name: string, type: Item['type'], parent = ''): Item => ({
+        id: crypto.randomUUID(), name, type, parent, lastModified: Date.now(),
+        pages: type === 'folder' ? [] : [{ id: crypto.randomUUID() }],
+    })
+    const source = item('Fieldwork', 'folder')
+    const child = item('Survey sheets', 'folder', source.id)
+    const archive = item('Archive', 'folder')
+    const destination = item('2026', 'folder', archive.id)
+    const notebook = item('Field notebook', 'notebook')
+    const reference = item('Site plan', 'pdf')
+    const nestedNotebook = item('Measurements', 'notebook', child.id)
+    const untouched = item('Daily notes', 'notebook')
+    const documents = [source, child, archive, destination, notebook, reference, nestedNotebook, untouched]
+    expect((await request.put('/api/documents', { headers, data: { documents } })).ok()).toBe(true)
+    await context.addInitScript(({ origin, user }) => {
+        localStorage.setItem('weft-server-url', origin)
+        localStorage.setItem('weft-clerk-pk', '')
+        if (!localStorage.getItem('weft-dev-user')) localStorage.setItem('weft-dev-user', user)
+    }, { origin, user })
+    async function parents() {
+        const response = await request.get('/api/documents', { headers })
+        expect(response.ok()).toBe(true)
+        return Object.fromEntries((await response.json()).documents.map((doc: Item) => [doc.id, doc.parent]))
+    }
+    return { source, child, archive, destination, notebook, reference, nestedNotebook, untouched, headers, parents }
+}
+
+async function begin(page: Page) {
+    await page.goto('/library')
+    const select = page.getByRole('button', { name: 'Select', exact: true })
+    await select.click()
+    const tools = page.getByRole('group', { name: 'Selection tools' })
+    return { select, tools, move: tools.getByRole('button', { name: 'Move', exact: true }) }
+}
+
+const named = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+
+test('selects folders, notebooks and a PDF; moves them together without flattening descendants', async ({
+    request, context, page, baseURL,
+}) => {
+    const fx = await fixture(request, context, baseURL!)
+    const { select, tools, move } = await begin(page)
+    await expect(move).toBeDisabled()
+    await tools.getByRole('button', { name: 'Select all' }).click()
+    await expect(tools.getByRole('status')).toHaveText('5 selected')
+    await tools.getByRole('button', { name: 'Deselect all' }).click()
+    await named(page, fx.source.name).press('Space')
+    await named(page, fx.notebook.name).click()
+    await named(page, fx.reference.name).click()
+    await expect(named(page, fx.source.name)).toHaveAttribute('aria-pressed', 'true')
+    await expect(named(page, fx.notebook.name)).toHaveAttribute('aria-pressed', 'true')
+    await expect(named(page, fx.reference.name)).toHaveAttribute('aria-pressed', 'true')
+    await expect(tools.getByRole('status')).toHaveText('3 selected')
+    await expect(page).toHaveURL(/\/library$/)
+    if (process.env.WEFT_BULK_SCREENSHOT) {
+        await page.screenshot({ path: `${process.env.WEFT_BULK_SCREENSHOT}/selection.png`, animations: 'disabled' })
+    }
+
+    await move.click()
+    const dialog = page.getByRole('dialog', { name: 'Move 3 items' })
+    const moveHere = dialog.getByRole('button', { name: 'Move here' })
+    await expect(dialog.getByRole('button', { name: fx.source.name })).toBeDisabled()
+    await expect(moveHere).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(move).toBeFocused()
+    await expect(tools.getByRole('status')).toHaveText('3 selected')
+
+    await move.click()
+    await dialog.getByRole('button', { name: fx.archive.name }).click()
+    await dialog.getByRole('button', { name: fx.destination.name }).click()
+    if (process.env.WEFT_BULK_SCREENSHOT) {
+        await page.screenshot({ path: `${process.env.WEFT_BULK_SCREENSHOT}/destination.png`, animations: 'disabled' })
+    }
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/documents' && r.request().method() === 'PUT')
+    await moveHere.click()
+    const batch = await response
+    expect(batch.ok()).toBe(true)
+    expect(batch.request().postDataJSON().documents.map((doc: Item) => doc.id).sort()).toEqual(
+        [fx.source.id, fx.notebook.id, fx.reference.id].sort(),
+    )
+    await expect(dialog).toBeHidden()
+    await expect(page.getByRole('status').filter({ hasText: 'Moved 3 items to 2026.' })).toBeVisible()
+    await expect(select).toBeFocused()
+    expect(await fx.parents()).toMatchObject({
+        [fx.source.id]: fx.destination.id,
+        [fx.notebook.id]: fx.destination.id,
+        [fx.reference.id]: fx.destination.id,
+        [fx.child.id]: fx.source.id,
+        [fx.nestedNotebook.id]: fx.child.id,
+        [fx.untouched.id]: '',
+    })
+    await page.reload()
+    await named(page, fx.archive.name).click()
+    await named(page, fx.destination.name).click()
+    await expect(named(page, fx.source.name)).toBeVisible()
+    await expect(page.getByRole('link', { name: fx.notebook.name, exact: true })).toBeVisible()
+})
+
+test('does not claim all items moved when one parent write did not stick', async ({ request, context, page, baseURL }) => {
+    const fx = await fixture(request, context, baseURL!)
+    const { move } = await begin(page)
+    await named(page, fx.notebook.name).click()
+    await named(page, fx.reference.name).click()
+    await page.route('**/api/documents', async route => {
+        if (route.request().method() !== 'PUT') return route.continue()
+        const { documents } = route.request().postDataJSON()
+        const response = await route.fetch({ postData: { documents: [documents[0]] } })
+        await route.fulfill({ response })
+    })
+    await move.click()
+    const dialog = page.getByRole('dialog', { name: 'Move 2 items' })
+    await dialog.getByRole('button', { name: fx.archive.name }).click()
+    await dialog.getByRole('button', { name: 'Move here' }).click()
+    await expect(page.getByRole('alert').filter({ hasText: 'Only 1 of 2 items are in Archive.' })).toBeVisible()
+    expect(Object.values(await fx.parents()).filter(parent => parent === fx.archive.id)).toHaveLength(2)
+})
+
+test('refreshes selected items before writing and does not move items that have left the source', async ({
+    request, context, page, baseURL,
+}) => {
+    const fx = await fixture(request, context, baseURL!)
+    const { move } = await begin(page)
+    await named(page, fx.notebook.name).click()
+    await named(page, fx.reference.name).click()
+    await move.click()
+    const dialog = page.getByRole('dialog', { name: 'Move 2 items' })
+    await dialog.getByRole('button', { name: fx.archive.name }).click()
+    expect((await request.put('/api/documents', {
+        headers: fx.headers,
+        data: { documents: [{ ...fx.reference, parent: fx.source.id, lastModified: Date.now() }] },
+    })).ok()).toBe(true)
+    await dialog.getByRole('button', { name: 'Move here' }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(/no longer in this folder/)
+    expect(await fx.parents()).toMatchObject({ [fx.reference.id]: fx.source.id, [fx.notebook.id]: '' })
+})

@@ -2,7 +2,7 @@
     import { onMount, tick } from 'svelte'
     import {
         ArrowDownUp, ArrowLeft, Check, ChevronDown, ChevronRight, Download, FilePenLine, FileText,
-        FolderClosed, FolderInput, FolderPlus, Notebook, Pencil, Shapes, SquarePen, Upload,
+        FolderClosed, FolderInput, FolderPlus, Notebook, Pencil, Shapes, SquareCheck, SquarePen, Upload,
     } from '@lucide/svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
@@ -33,6 +33,8 @@
     let currentFolder = $state(page.url.searchParams.get('folder') ?? '')
     const setFolder = (id: string) => {
         revision = null
+        finishSelection()
+        bulkFeedback = null
         currentFolder = id
         const url = new URL(page.url)
         if (id) url.searchParams.set('folder', id)
@@ -97,6 +99,8 @@
         userLabel = libraryUserLabel(scope)
         if (viewScope !== scope) {
             closeCardDialog()
+            finishSelection()
+            bulkFeedback = null
             duplicateTarget = null
             pdfDownloadError = null
             revision = null
@@ -135,6 +139,8 @@
             unauthorized = wasUnauthorized
             if (wasUnauthorized) {
                 closeCardDialog()
+                finishSelection()
+                bulkFeedback = null
                 rejectedScope = libraryViewScope()
                 docs = []
                 viewScope = null
@@ -259,6 +265,7 @@
         }, { signal })
         return () => {
             renameSession?.abort()
+            bulkMoveSession?.abort()
             upload?.abort()
             relayWatcher.abort()
             cancelAnimationFrame(accountFrame)
@@ -339,19 +346,160 @@
     let dropTarget = $state<string | null>(null)
     let cardDialog: HTMLDialogElement | undefined = $state()
     let renameField: HTMLInputElement | undefined = $state()
-    let cardAction = $state<{ kind: 'rename' | 'move'; doc: DocumentInfo } | null>(null)
+    let cardAction = $state<
+        { kind: 'rename' | 'move'; doc: DocumentInfo } | { kind: 'bulk-move'; ids: string[] } | null
+    >(null)
+    let selecting = $state(false)
+    let selected = $state<string[]>([])
+    let selectButton: HTMLButtonElement | undefined = $state()
+    let doneButton: HTMLButtonElement | undefined = $state()
+    let bulkMoveButton: HTMLButtonElement | undefined = $state()
+    let bulkMoveBusy = $state(false)
+    let bulkMoveSession: ReturnType<typeof importSession> | undefined
+    let bulkError = $state('')
+    let bulkFeedback = $state<{ message: string; warning: boolean } | null>(null)
+    const selectables = $derived(docs.filter(doc => doc.parent === currentFolder &&
+        (doc.type === 'folder' || doc.pages.length > 0)))
+    const visibleSelected = $derived(selectables.filter(doc => selected.includes(doc.id)))
+    const allSelected = $derived(selectables.length > 0 && visibleSelected.length === selectables.length)
+
+    function toggleItem(id: string) {
+        selected = selected.includes(id) ? selected.filter(existing => existing !== id) : [...selected, id]
+    }
+
+    async function startSelection() {
+        if (!selectables.length || revision || importBusy) return
+        selected = []
+        bulkFeedback = null
+        selecting = true
+        await tick()
+        doneButton?.focus()
+    }
+
+    function finishSelection() {
+        selecting = false
+        selected = []
+    }
+
+    async function exitSelection() {
+        finishSelection()
+        await tick()
+        selectButton?.focus()
+    }
+
+    function canMoveInto(parent: string, ids: readonly string[], library: DocumentInfo[]) {
+        const byId = new Map(library.map(doc => [doc.id, doc]))
+        const blocked = new Set(ids)
+        let at = parent
+        while (at) {
+            if (blocked.has(at)) return false
+            blocked.add(at)
+            const folder = byId.get(at)
+            if (folder?.type !== 'folder') return false
+            at = folder.parent
+        }
+        return true
+    }
+
+    async function openBulkMove() {
+        const scope = viewScope
+        const ids = visibleSelected.map(doc => doc.id)
+        if (!scope || !ids.length) return
+        cardAction = { kind: 'bulk-move', ids }
+        bulkError = ''
+        moveFolder = folderPath(currentFolder).at(-1)?.id ?? ''
+        await tick()
+        if (cardAction?.kind !== 'bulk-move' || scope !== viewScope || scope !== libraryViewScope()) return
+        cardDialog?.showModal()
+        moveLocation?.focus()
+    }
+
+    async function submitBulkMove(parent: string) {
+        const scope = viewScope
+        const action = cardAction
+        if (!scope || action?.kind !== 'bulk-move' || bulkMoveBusy) return
+        const session = bulkMoveSession = importSession(scope)
+        const sourceFolder = currentFolder
+        bulkMoveBusy = true
+        bulkError = ''
+        let writeStarted = false
+        try {
+            // A fresh, same-account read is required. Do not move from an offline cache.
+            const readList = async () => {
+                const response = await session.request('/api/documents', { cache: 'no-store' })
+                return (await response.json() as { documents: DocumentInfo[] }).documents
+            }
+            const fresh = await readList()
+            if (!session.current()) return
+            const items = fresh.filter(doc => action.ids.includes(doc.id) && doc.parent === sourceFolder)
+            if (items.length !== action.ids.length) {
+                bulkError = 'Some selected items are no longer in this folder. Close this dialog and select them again.'
+                void loadDocuments(transport(), true)
+                return
+            }
+            if (parent === sourceFolder || !canMoveInto(parent, action.ids, fresh)) {
+                bulkError = 'Choose a different folder. The selected items cannot be moved here.'
+                return
+            }
+            // One transaction at the relay. Claim only the parent fields; the
+            // accompanying metadata comes from the fresh list, not the grid cache.
+            const now = Date.now()
+            writeStarted = true
+            await session.request('/api/documents', {
+                method: 'PUT', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ documents: items.map(doc => ({
+                    ...doc, parent, lastModified: now, fieldStamps: { parent: now },
+                })) }),
+            })
+            const verified = await readList()
+            if (!session.current()) return
+            const destination = parent ? verified.find(doc => doc.id === parent)?.name ?? 'the destination' : 'Library'
+            const moved = verified.filter(doc => action.ids.includes(doc.id) && doc.parent === parent).length
+            const wanted = action.ids.length
+            docs = verified
+            closeCardDialog()
+            await exitSelection()
+            if (viewScope !== scope || libraryViewScope() !== scope) return
+            bulkFeedback = moved === wanted
+                ? { message: `Moved ${moved} ${moved === 1 ? 'item' : 'items'} to ${destination}.`, warning: false }
+                : { message: `Only ${moved} of ${wanted} items are in ${destination}. Check the Library before retrying.`, warning: true }
+        } catch (cause) {
+            if (!session.current()) return
+            bulkError = writeStarted
+                ? 'Could not confirm the move. Check the Library before retrying.'
+                : cause instanceof Error ? cause.message : 'Could not load the current Library.'
+            if (writeStarted) {
+                // A lost response is not proof that the operation failed.
+                closeCardDialog()
+                await exitSelection()
+                if (viewScope !== scope || libraryViewScope() !== scope) return
+                bulkFeedback = { message: bulkError, warning: true }
+                void loadDocuments(transport(), true)
+            }
+        } finally {
+            session.abort()
+            if (bulkMoveSession === session) {
+                bulkMoveSession = undefined
+                bulkMoveBusy = false
+            }
+        }
+    }
     let renameValue = $state('')
     let renameError = $state('')
     let renameBusy = $state(false)
     let renameSession: ReturnType<typeof importSession> | undefined
     let moveFolder = $state('')
     let moveLocation: HTMLSpanElement | undefined = $state()
+    const movingIds = $derived(cardAction?.kind === 'bulk-move' ? cardAction.ids :
+        cardAction?.kind === 'move' ? [cardAction.doc.id] : [])
+    const canUseMoveFolder = $derived(canMoveInto(moveFolder, movingIds, docs))
     const movePath = $derived([{ id: '', name: 'Library' }, ...folderPath(moveFolder)])
     const moveFolders = $derived(docs.filter(doc => doc.type === 'folder' && (
         doc.parent === moveFolder || (!moveFolder && !docs.some(parent => parent.id === doc.parent))
     )).sort((a, b) => a.name.localeCompare(b.name)))
 
     async function browseMoveFolder(id: string) {
+        if (bulkMoveBusy || !canMoveInto(id, movingIds, docs)) return
         moveFolder = id
         await tick()
         moveLocation?.focus()
@@ -375,9 +523,11 @@
     function closeCardDialog() {
         const action = cardAction
         renameSession?.abort()
+        bulkMoveSession?.abort()
         cardDialog?.close()
         cardAction = null
-        if (action) document.getElementById(`library-card-actions-${action.doc.id}`)?.focus()
+        if (action?.kind === 'bulk-move') bulkMoveButton?.focus()
+        else if (action) document.getElementById(`library-card-actions-${action.doc.id}`)?.focus()
     }
 
     async function renameDocument() {
@@ -666,7 +816,7 @@
 <div
     class="wf-library min-h-screen"
     ondragenter={(e) => {
-        if (!viewScope || !isFileDrag(e)) return
+        if (!viewScope || selecting || !isFileDrag(e)) return
         e.preventDefault()
         fileDragDepth += 1
     }}
@@ -685,7 +835,7 @@
         fileDragDepth = 0
         fileTarget = null
         const files = Array.from(e.dataTransfer?.files ?? [])
-        if (files.length) void importFiles(files)
+        if (!selecting && files.length) void importFiles(files)
     }}
 >
     {#if fileDragDepth > 0 && !revision && !importBusy}
@@ -842,10 +992,34 @@
                         {breadcrumb.at(-1)?.name ?? 'Library'}
                     </h1>
                 </div>
-                <div class="flex flex-wrap items-center gap-2 text-sm">
-                    {@render creationControls()}
-                </div>
+                {#if selecting}
+                    <div class="bulk-toolbar" role="group" aria-label="Selection tools">
+                        <span role="status">{visibleSelected.length} selected</span>
+                        <button type="button" class="bulk-action" onclick={() => selected = allSelected ? [] : selectables.map(doc => doc.id)}>
+                            {allSelected ? 'Deselect all' : 'Select all'}
+                        </button>
+                        <button type="button" class="bulk-action bulk-primary" bind:this={bulkMoveButton}
+                            disabled={!visibleSelected.length} onclick={() => void openBulkMove()}>
+                            <FolderInput size={16} aria-hidden="true" /> Move
+                        </button>
+                        <button type="button" class="bulk-action" bind:this={doneButton} onclick={() => void exitSelection()}>Done</button>
+                    </div>
+                {:else}
+                    <div class="flex flex-wrap items-center gap-2 text-sm">
+                        {@render creationControls()}
+                        {#if selectables.length && !creating}
+                            <button type="button" class="bulk-action bulk-start" bind:this={selectButton}
+                                disabled={!!revision || !!importBusy} onclick={() => void startSelection()}>
+                                <SquareCheck size={17} aria-hidden="true" /> Select
+                            </button>
+                        {/if}
+                    </div>
+                {/if}
             </div>
+
+            {#if bulkFeedback}
+                <p class="bulk-feedback" role={bulkFeedback.warning ? 'alert' : 'status'}>{bulkFeedback.message}</p>
+            {/if}
 
             {#if docs.length === 0}
                 <!-- A successful empty list is the setup state. -->
@@ -876,7 +1050,9 @@
                             class="wf-library-folder"
                             title={folder.name}
                             data-drop-target={dropTarget === folder.id}
-                            onclick={() => setFolder(folder.id)}
+                            data-bulk-selected={selecting && selected.includes(folder.id)}
+                            aria-pressed={selecting ? selected.includes(folder.id) : undefined}
+                            onclick={() => selecting ? toggleItem(folder.id) : setFolder(folder.id)}
                             ondragover={(e) => {
                                 if (!dragId) return
                                 e.preventDefault()
@@ -892,6 +1068,11 @@
                         >
                             <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
                             <span class="wf-library-folder-name">{folder.name}</span>
+                            {#if selecting}
+                                <span class="bulk-check bulk-folder-check" data-checked={selected.includes(folder.id)} aria-hidden="true">
+                                    {#if selected.includes(folder.id)}<Check size={14} strokeWidth={2.5} />{/if}
+                                </span>
+                            {/if}
                         </button>
                     {/each}
                 </div>
@@ -920,8 +1101,9 @@
                         {@const caption = sortCaption(doc)}
                         <!-- svelte-ignore a11y_no_static_element_interactions -->
                         <div class="wf-library-card" data-drop-target={fileTarget === doc.id}
+                            data-bulk-selected={selecting && selected.includes(doc.id)}
                             ondragover={e => {
-                                if (!isFileDrag(e)) return
+                                if (selecting || !isFileDrag(e)) return
                                 fileTarget = !revision && !importBusy && !doc.availability && doc.type === 'pdf' ? doc.id : null
                                 e.preventDefault()
                             }}
@@ -929,7 +1111,7 @@
                                 if (fileTarget === doc.id && !e.currentTarget.contains(e.relatedTarget as Node | null)) fileTarget = null
                             }}
                             ondrop={e => {
-                                if (!isFileDrag(e) || doc.type !== 'pdf' || doc.availability) return
+                                if (selecting || !isFileDrag(e) || doc.type !== 'pdf' || doc.availability) return
                                 const files = Array.from(e.dataTransfer?.files ?? [])
                                 if (!files.some(f => /\.pdf$/i.test(f.name))) return
                                 e.preventDefault()
@@ -941,7 +1123,8 @@
                         <a
                             class="wf-library-card-link block"
                             href={`/app/${doc.id}/${doc.lastOpenedPage && doc.pages.some((p) => p.id === doc.lastOpenedPage) ? doc.lastOpenedPage : doc.pages[0].id}`}
-                            draggable={true}
+                            inert={selecting}
+                            draggable={!selecting}
                             ondragstart={(e) => {
                                 dragId = doc.id
                                 e.dataTransfer?.setData('text/plain', doc.id)
@@ -983,6 +1166,14 @@
                                 {#if doc.type !== 'notebook'}<span class="sr-only">({doc.type.toUpperCase()})</span>{/if}
                             </div>
                         </a>
+                        {#if selecting}
+                            <button type="button" class="bulk-card-select" aria-label={doc.name}
+                                aria-pressed={selected.includes(doc.id)} onclick={() => toggleItem(doc.id)}>
+                                <span class="bulk-check" data-checked={selected.includes(doc.id)} aria-hidden="true">
+                                    {#if selected.includes(doc.id)}<Check size={14} strokeWidth={2.5} />{/if}
+                                </span>
+                            </button>
+                        {/if}
                         {#if revision?.original.id === doc.id}
                             {#key revision}
                                 <PdfRevision scope={viewScope} original={revision.original} file={revision.file}
@@ -1004,6 +1195,7 @@
                                     <span class="wf-library-card-caption truncate">{caption}</span>
                                 {/if}
                             </div>
+                            {#if !selecting}
                             {#if !doc.availability && doc.type === 'pdf' && !revision && !importBusy}
                                 <input id={revisionInput} class="sr-only" type="file" accept=".pdf" tabindex="-1"
                                     aria-label={'Choose revised PDF for ' + doc.name}
@@ -1044,6 +1236,7 @@
                                     </DropdownMenu.Content>
                                 </DropdownMenu.Portal>
                             </DropdownMenu.Root>
+                            {/if}
                         </div>
                         {#if pdfDownloadError?.id === doc.id}
                             <p role="alert" class="mt-1 text-xs" style="color: var(--red)">{pdfDownloadError.message}</p>
@@ -1071,13 +1264,13 @@
     {/if}
     {#if viewScope}
         <dialog bind:this={cardDialog} class="wf-dialog wf-library-dialog" aria-labelledby="library-action-title"
-            data-testid={cardAction?.kind === 'move' ? 'move-dialog' : undefined}
+            data-testid={cardAction && cardAction.kind !== 'rename' ? 'move-dialog' : undefined}
             oncancel={event => {
                 event.preventDefault()
-                if (!renameBusy) closeCardDialog()
+                if (!renameBusy && !bulkMoveBusy) closeCardDialog()
             }}
             onpointerdown={event => {
-                if (renameBusy || event.target !== cardDialog) return
+                if (renameBusy || bulkMoveBusy || event.target !== cardDialog) return
                 const bounds = cardDialog.getBoundingClientRect()
                 if (event.clientX < bounds.left || event.clientX > bounds.right ||
                     event.clientY < bounds.top || event.clientY > bounds.bottom) closeCardDialog()
@@ -1098,16 +1291,22 @@
                         </button>
                     </div>
                 </form>
-            {:else if cardAction?.kind === 'move'}
-                <h3 id="library-action-title">Move {cardAction.doc.type === 'notebook' ? 'notebook' : 'file'}</h3>
-                <p class="wf-library-move-name" title={cardAction.doc.name}>{cardAction.doc.name}</p>
+            {:else if cardAction}
+                {@const bulk = cardAction.kind === 'bulk-move'}
+                <h3 id="library-action-title">Move {cardAction.kind === 'bulk-move'
+                    ? `${cardAction.ids.length} ${cardAction.ids.length === 1 ? 'item' : 'items'}`
+                    : cardAction.doc.type === 'notebook' ? 'notebook' : 'file'}</h3>
+                {#if cardAction.kind === 'move'}
+                    <p class="wf-library-move-name" title={cardAction.doc.name}>{cardAction.doc.name}</p>
+                {/if}
                 <nav class="wf-library-move-path" aria-label="Destination path">
                     {#each movePath as folder, index (folder.id)}
                         {#if index > 0}<ChevronRight size={14} aria-hidden="true" />{/if}
                         {#if index === movePath.length - 1}
                             <span bind:this={moveLocation} tabindex="-1" aria-current="location" title={folder.name}>{folder.name}</span>
                         {:else}
-                            <button type="button" onclick={() => void browseMoveFolder(folder.id)} title={folder.name}>{folder.name}</button>
+                            <button type="button" disabled={bulkMoveBusy || !canMoveInto(folder.id, movingIds, docs)}
+                                onclick={() => void browseMoveFolder(folder.id)} title={folder.name}>{folder.name}</button>
                         {/if}
                     {/each}
                 </nav>
@@ -1116,6 +1315,7 @@
                         {#each moveFolders as folder (folder.id)}
                             <li>
                                 <button type="button" class="wf-library-folder" title={folder.name}
+                                    disabled={bulkMoveBusy || !canMoveInto(folder.id, movingIds, docs)}
                                     onclick={() => void browseMoveFolder(folder.id)}>
                                     <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
                                     <span class="wf-library-folder-name">{folder.name}</span>
@@ -1127,13 +1327,57 @@
                 {:else}
                     <p class="wf-library-move-empty">No subfolders</p>
                 {/if}
+                {#if bulk && bulkError}<p class="mt-2" role="alert">{bulkError}</p>{/if}
                 <div class="wf-dialog-actions">
-                    <button type="button" class="wf-dialog-button" onclick={closeCardDialog}>Cancel</button>
+                    <button type="button" class="wf-dialog-button" onclick={closeCardDialog} disabled={bulkMoveBusy}>Cancel</button>
                     <button type="button" class="wf-dialog-button wf-library-dialog-primary"
-                        disabled={cardAction.doc.parent === moveFolder}
-                        onclick={() => void pickMoveDestination(moveFolder)}>Move here</button>
+                        disabled={bulkMoveBusy || !canUseMoveFolder || moveFolder === (cardAction.kind === 'bulk-move' ? currentFolder : cardAction.doc.parent)}
+                        onclick={() => void (bulk ? submitBulkMove(moveFolder) : pickMoveDestination(moveFolder))}>
+                        {bulkMoveBusy ? 'Moving…' : 'Move here'}
+                    </button>
                 </div>
             {/if}
         </dialog>
     {/if}
 </div>
+
+
+<style>
+    .bulk-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; font: 500 0.875rem system-ui, sans-serif; }
+    .bulk-toolbar > span { margin-right: 0.5rem; color: var(--library-muted); }
+    .bulk-action {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.375rem;
+        min-height: 44px;
+        padding-inline: 0.75rem;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        color: #30342e;
+        cursor: pointer;
+    }
+    .bulk-action:enabled:hover { background: var(--library-selection); }
+    .bulk-action:disabled, .wf-library-move-list button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .bulk-start, .bulk-primary { background: var(--library-control); }
+    .bulk-feedback { margin-bottom: 1rem; font-size: 0.875rem; color: var(--library-muted); }
+    .bulk-feedback[role='alert'] { color: #8c321e; }
+    .bulk-card-select { position: absolute; inset: 0; z-index: 1; width: 100%; border-radius: 8px; cursor: pointer; }
+    .bulk-card-select:focus-visible, .bulk-action:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+    .bulk-check {
+        display: grid;
+        place-items: center;
+        flex: none;
+        width: 1.25rem;
+        height: 1.25rem;
+        border: 1px solid #6e756d;
+        border-radius: 5px;
+        background: #fff;
+        color: #fff;
+    }
+    .bulk-card-select .bulk-check { position: absolute; top: 0.5rem; right: 0.5rem; }
+    .bulk-folder-check { margin-inline-start: auto; }
+    .bulk-check[data-checked='true'] { border-color: #34463b; background: #34463b; }
+    .wf-library-folder[data-bulk-selected='true'] { border-color: #647469; background: var(--library-selection); }
+    .wf-library-card[data-bulk-selected='true'] .wf-library-cover { outline: 2px solid #647469; outline-offset: 2px; }
+</style>
