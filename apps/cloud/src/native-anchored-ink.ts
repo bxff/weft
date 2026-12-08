@@ -4,6 +4,7 @@ import {
   type SceneLineItemBlock, type SceneTreeBlock, type TreeNodeBlock,
 } from "@weft/rm-format";
 import type { OpRef } from "@weft/sync-engine";
+import { classifyWitnessedNativeEdit } from "./witnessed-native-edit";
 
 type SceneBlock = Extract<RmBlock, { itemId: CrdtId }>;
 type Remap = (id: CrdtId) => CrdtId;
@@ -185,10 +186,9 @@ function spliceIntoHead(blocks: readonly RmBlock[], changes: ReadonlyMap<RmBlock
   return next;
 }
 
-/** Preserve the native end-of-text group and root-stamped strokes in a new
- * checkpoint. The optimistic branch only contributes proved additions and
- * the two observed same-value anchor-clock updates. */
-export function stagedAnchoredInkCheckpoint(
+/** Apply additions from an exact-base native branch without rewriting native
+ * line timestamps. A bare stock snapshot never enters this path. */
+export function stagedNativeInkCheckpoint(
   base: Uint8Array, branch: Uint8Array, head: Uint8Array, unmatchedErases: readonly OpRef[],
 ): Uint8Array | null {
   try {
@@ -198,10 +198,32 @@ export function stagedAnchoredInkCheckpoint(
     const lines = incoming.blocks.filter((block): block is SceneLineItemBlock =>
       block.type === "sceneLineItem" && !before.items.has(crdtIdKey(block.itemId)));
     const first = lines[0];
-    requireProof(first && [original, current].every(doc => doc.blocks.filter(block => block.type === "rootText").length === 1));
+    requireProof(first);
     const parent = first.parentId;
     const parentKey = crdtIdKey(parent);
     const target = after.nodes.get(parentKey);
+    if (target && !target.anchorId) {
+      // A stock pen stroke has a root timestamp, which the ink operation log
+      // cannot reproduce. Keep the native block in the merged checkpoint.
+      const edit = classifyWitnessedNativeEdit(base, branch);
+      requireProof(lines.length === 1 && edit?.kind === "add");
+      const mapped = remapScene(first, remap);
+      const layer = before.nodes.get(parentKey), layerLink = before.links.get(parentKey);
+      const targetLayer = crdtIdKey(mapped.parentId);
+      requireProof(layer && layerLink && crdtIdEquals(layerLink.parentId, ROOT_ID) &&
+        sameBlock(remapNode(layer, remap), now.nodes.get(targetLayer)) &&
+        sameBlock(remapScene(layerLink, remap), now.links.get(targetLayer)));
+      requireProof(mapped.itemId.part2 > latestClock(current, mapped.itemId.part1) &&
+        !unmatchedErases.some(ref => ref.author?.toLowerCase() === edit.operation.id.author?.toLowerCase() &&
+          ref.clock === edit.operation.id.clock));
+      if (!isEndMarker(first.leftId)) {
+        const origin = before.items.get(crdtIdKey(first.leftId));
+        requireProof(origin?.type === "sceneLineItem" && origin.line && !origin.deletedLength &&
+          sameBlock(remapScene(origin, remap), now.items.get(crdtIdKey(mapped.leftId))));
+      }
+      return checkpointWithAddedItems(current, new Map(), [mapped], new Map([[crdtIdKey(mapped.itemId), "line"]]));
+    }
+    requireProof([original, current].every(doc => doc.blocks.filter(block => block.type === "rootText").length === 1));
     const tree = after.trees.get(parentKey), link = after.links.get(parentKey);
     requireProof(parent.part1 !== 0 && isObservedAnchor(target) && tree && link &&
       version(tree, 1, 1) && tree.isUpdate && isEndMarker(tree.nodeId) &&
@@ -287,15 +309,22 @@ export function stagedAnchoredInkCheckpoint(
       addedItems.set(crdtIdKey(mapped.itemId), "line");
     }
 
-    const checkpoint = writeBlocks(spliceIntoHead(current.blocks, changes, imported));
-    const headOrder = sceneOrder(current), checkpointOrder = sceneOrder(exactDocument(checkpoint));
-    requireProof(checkpointOrder.size === headOrder.size + addedItems.size);
-    for (const [id, kind] of addedItems) requireProof(checkpointOrder.get(id) === kind);
-    const preserved = [...checkpointOrder].filter(([id]) => !addedItems.has(id));
-    requireProof([...headOrder].every(([id, kind], index) =>
-      preserved[index]?.[0] === id && preserved[index]?.[1] === kind));
-    return checkpoint;
+    return checkpointWithAddedItems(current, changes, imported, addedItems);
   } catch {
     return null;
   }
+}
+
+function checkpointWithAddedItems(
+  current: RmDocument, changes: ReadonlyMap<RmBlock, RmBlock>, imported: readonly RmBlock[],
+  addedItems: ReadonlyMap<string, string>,
+) {
+  const checkpoint = writeBlocks(spliceIntoHead(current.blocks, changes, imported));
+  const headOrder = sceneOrder(current), checkpointOrder = sceneOrder(exactDocument(checkpoint));
+  requireProof(checkpointOrder.size === headOrder.size + addedItems.size);
+  for (const [id, kind] of addedItems) requireProof(checkpointOrder.get(id) === kind);
+  const preserved = [...checkpointOrder].filter(([id]) => !addedItems.has(id));
+  requireProof([...headOrder].every(([id, kind], index) =>
+    preserved[index]?.[0] === id && preserved[index]?.[1] === kind));
+  return checkpoint;
 }

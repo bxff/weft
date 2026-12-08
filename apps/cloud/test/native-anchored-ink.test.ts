@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ANCHOR_TEXT_END, crdtId, createRootText, END_MARKER, insertText, Pen, PenColor, RmDocument, writeBlocks } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
-import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
+import { encodeOp, encodeSnapshot, lineBlockToAddOp } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
-import { stagedAnchoredInkCheckpoint } from '../src/native-anchored-ink'
+import { stagedNativeInkCheckpoint } from '../src/native-anchored-ink'
 
 const tablet = '8b605240-a52d-4a72-bbd8-f6b5057e221c'
 const web = '908e2540-e957-43ac-8224-864268d80f0b'
@@ -190,6 +190,50 @@ test.each([false, true])('a staged anchor edit preserves a concurrent page and s
     }
 })
 
+test('a staged ordinary native stroke retains its wire timestamp and concurrent ink', async () => {
+    const authority = crypto.randomUUID()
+    const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, guardedSaveEpoch: authority, port: 0 })
+    try {
+        const key = [user, docId, pageId] as const
+        const { store } = relay
+        const seed = RmDocument.empty(tablet)
+        draw(seed, 10, tablet)
+        store.putSnapshot(...key, encodeSnapshot(seed.serialize(), { shapes: [] }))
+        const base = store.reconstructDevicePage(...key)
+
+        const incoming = RmDocument.parse(base.bytes)
+        const native = draw(incoming, 30, tablet)
+        native.line!.timestamp = lineTimestamp
+        native.version = { min: 2, current: 2 }
+        const branch = incoming.serialize()
+
+        const browser = RmDocument.parse(base.bytes)
+        const concurrent = draw(browser, 20, web)
+        store.appendOps(...key, [encodeOp(lineBlockToAddOp(browser, concurrent))], web)
+        const head = store.reconstructDevicePage(...key)
+        const token = store.mintDeviceToken(user, 'tablet')
+        const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v2`
+        const response = await fetch(endpoint, {
+            method: 'PUT', body: Buffer.from(branch), headers: {
+                'x-device-token': token, 'x-base-revision': base.revision,
+                'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${head.revision}"`,
+                'x-weft-snapshot-authority': authority,
+            },
+        })
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({ merged: true, branchSha256: hash(branch), authority })
+
+        const merged = RmDocument.parse(store.reconstructDevicePage(...key).bytes)
+        const added = merged.blocks.find(block =>
+            block.type === 'sceneLineItem' && block.line?.points[0]?.x === 30)
+        expect(added).toEqual(native)
+        expect(writeBlocks(merged.blocks.filter(block => block !== added))).toEqual(head.bytes)
+    } finally {
+        relay.stop()
+        relay.store.close()
+    }
+})
+
 test('a staged anchor edit cannot checkpoint past an unknown live operation', async () => {
     const authority = crypto.randomUUID()
     const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, guardedSaveEpoch: authority, port: 0 })
@@ -225,5 +269,5 @@ test.each([0, 2])('a staged anchor edit requires one unambiguous root text on it
     else base.blocks.push(structuredClone(base.rootTextBlock!))
     const bytes = base.serialize()
     const branch = branchFrom(bytes, false)
-    expect(stagedAnchoredInkCheckpoint(bytes, branch, head.serialize(), [])).toBeNull()
+    expect(stagedNativeInkCheckpoint(bytes, branch, head.serialize(), [])).toBeNull()
 })
