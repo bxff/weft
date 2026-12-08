@@ -1,7 +1,8 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { Download, Trash2 } from '@lucide/svelte'
     import { connection, watchRelayChange } from '$lib/settings'
-    import { guardedBearer, guardedPageScope, hostedAccountRequest } from '$lib/auth'
+    import { guardedAccountEmail, guardedBearer, guardedPageScope, hostedAccountRequest, type GuardedPageScope } from '$lib/auth'
 
     let enabled = $state(false)
     let busy = $state(false)
@@ -9,37 +10,46 @@
     let error = $state('')
     let canDelete = $state(false)
     let dialog = $state<HTMLDialogElement>()
-    let confirmationOwner = $state('')
-    let phrase = $state('')
+    let confirmation = $state<{ scope: GuardedPageScope; email: string } | null>(null)
+    let emailInput = $state('')
     let deleting = $state(false)
     let deletionMessage = $state('')
+    let emailUnavailable = $state(false)
+
+    const emailMatches = $derived(confirmation !== null &&
+        emailInput.trim().toLowerCase() === confirmation.email.toLowerCase())
+
+    function clearConfirmation() {
+        confirmation = null
+        emailInput = ''
+    }
+
     function beginDeletion() {
         deletionMessage = ''
-        phrase = ''
-        confirmationOwner = guardedPageScope()?.key ?? ''
-        if (!confirmationOwner) {
-            deletionMessage = 'Sign in again to confirm which account to delete.'
-            return
-        }
+        clearConfirmation()
+        const scope = guardedPageScope()
+        const email = scope && guardedAccountEmail(scope)
+        emailUnavailable = !email
+        if (!scope || !email) return
+        confirmation = { scope, email }
         dialog?.showModal()
     }
 
     async function deleteConfirmed() {
-        if (deleting || !canDelete || !confirmationOwner || phrase !== 'DELETE') return
+        if (deleting || !canDelete || !confirmation || !emailMatches) return
         deleting = true
-        const owner = confirmationOwner
-        const current = () => canDelete && guardedPageScope()?.key === owner
+        const { scope, email } = confirmation
+        const current = () => canDelete && guardedAccountEmail(scope) === email
         try {
-            const scope = guardedPageScope()
-            const token = scope?.key === owner && scope.clerkAccount ? await guardedBearer(scope) : null
-            if (!scope || !token || !current()) {
+            const token = current() ? await guardedBearer(scope) : null
+            if (!token || !current()) {
                 deletionMessage = 'The account or server changed. Reopen the confirmation to try again.'
                 return
             }
             const response = await fetch(scope.relay + '/api/account', {
                 method: 'DELETE', redirect: 'error',
                 headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-                body: JSON.stringify({ confirm: phrase }),
+                body: JSON.stringify({ confirm: 'DELETE' }),
             })
             if (!current()) return
             if (response.status === 202) deletionMessage = 'Deletion is in progress. You can close this page.'
@@ -50,7 +60,7 @@
             if (current()) deletionMessage = 'Deletion could not be confirmed. Please try again.'
         } finally {
             deleting = false
-            confirmationOwner = phrase = ''
+            clearConfirmation()
             dialog?.close()
         }
     }
@@ -116,28 +126,39 @@
 </script>
 
 {#if enabled}
-    <div class="mt-5">
-        <button type="button" class="wf-settings-action" onclick={() => void download()} disabled={busy}>
-            {busy ? 'Preparing download…' : 'Download synced notebooks'}
+    <div>
+        <button type="button" class="wf-account-row" aria-labelledby="account-export-label"
+            aria-describedby="account-export-description" onclick={() => void download()} disabled={busy}>
+            <Download size={17} aria-hidden="true" />
+            <span class="wf-account-row-copy">
+                <span id="account-export-label">{busy ? 'Preparing download…' : 'Download synced notebooks'}</span>
+                <span id="account-export-description" class="wf-account-description">
+                    Includes browser edits, available source files, and templates. Skips On tablet,
+                    Fetching, excluded and trashed items, and edit history.
+                </span>
+            </span>
         </button>
-        <p class="mt-2 text-[13px]" style="color: var(--gray-7)">
-            Includes synced notebooks, browser edits, available source files, and synced templates.
-            Skips items marked On tablet or Fetching, excluded or trashed notebooks, and edit history.
-        </p>
-        {#if status}<p class="mt-2 text-[13px]" role="status">{status}</p>{/if}
-        {#if error}<p class="mt-2 text-[13px]" role="alert">{error}</p>{/if}
+        {#if status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
+        {#if error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
     </div>
 {/if}
 
 {#if canDelete}
-    <div class="mt-5 border-t border-[var(--gray-3)] pt-4">
-        <button type="button" class="wf-settings-action wf-settings-action--danger" aria-haspopup="dialog"
-            onclick={beginDeletion}>Delete account</button>
-        {#if deletionMessage}<p class="mt-2 text-[13px]" role="status">{deletionMessage}</p>{/if}
+    <div>
+        <button type="button" class="wf-account-row wf-account-row--danger" aria-haspopup="dialog" onclick={beginDeletion}>
+            <Trash2 size={17} aria-hidden="true" />
+            <span>Delete account</span>
+        </button>
+        {#if emailUnavailable}
+            <p class="wf-account-feedback" role="status">
+                We couldn’t verify an email for this account. You can <a class="wf-link" href="/privacy">request deletion by email</a>.
+            </p>
+        {/if}
+        {#if deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
     </div>
-    <dialog bind:this={dialog} class="wf-account-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
+    <dialog bind:this={dialog} class="wf-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
         oncancel={(event) => { if (deleting) event.preventDefault() }}
-        onclose={() => { confirmationOwner = phrase = '' }}>
+        onclose={clearConfirmation}>
         <h3 id="account-delete-title">Delete your hosted account?</h3>
         <p id="account-delete-description">
             This permanently deletes your hosted account and synced notebooks. Copies on your tablet, in browsers,
@@ -145,13 +166,14 @@
         </p>
         <form onsubmit={(event) => { event.preventDefault(); void deleteConfirmed() }}>
             <label class="block">
-                Type <strong>DELETE</strong> to confirm
-                <input class="wf-account-delete-input" bind:value={phrase} disabled={deleting}
-                    autocomplete="off" autocapitalize="off" spellcheck={false} />
+                Enter your account email to confirm
+                <input class="wf-dialog-input" type="email" bind:value={emailInput} disabled={deleting}
+                    aria-describedby="account-delete-email" autocomplete="off" autocapitalize="off" spellcheck={false} />
+                <span id="account-delete-email" class="wf-account-description mt-2 block">{confirmation?.email}</span>
             </label>
-            <div class="wf-account-dialog-actions">
-                <button type="button" class="wf-settings-action" onclick={() => dialog?.close()} disabled={deleting}>Cancel</button>
-                <button type="submit" class="wf-settings-action wf-settings-action--confirm" disabled={deleting || phrase !== 'DELETE'}>
+            <div class="wf-dialog-actions">
+                <button type="button" class="wf-dialog-button" onclick={() => dialog?.close()} disabled={deleting}>Cancel</button>
+                <button type="submit" class="wf-dialog-button wf-dialog-button--confirm" disabled={deleting || !emailMatches}>
                     {deleting ? 'Deleting account…' : 'Delete account'}
                 </button>
             </div>

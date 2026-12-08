@@ -10,3 +10,12 @@ export function watchDock(id: DockPanel, setOpen: (open: boolean) => void): () =
     window.addEventListener('weft:dock-open', handler)
     return () => window.removeEventListener('weft:dock-open', handler)
 }
+
+/** Compact layouts open the same panels from the editor menu. */
+export function focusDockTrigger(trigger: HTMLButtonElement | null): void {
+    if (!trigger?.isConnected) return
+    const target = getComputedStyle(trigger).visibility === 'hidden'
+        ? trigger.closest('.wf-notebook')?.querySelector<HTMLButtonElement>('.wf-header-menu button')
+        : trigger
+    target?.focus()
+}

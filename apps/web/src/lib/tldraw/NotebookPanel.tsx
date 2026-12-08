@@ -9,7 +9,7 @@ import {
     useValue,
 } from 'tldraw'
 import { FileText, Layers } from 'lucide-react'
-import { announceDockOpen, watchDock, type DockPanel } from './dock'
+import { announceDockOpen, focusDockTrigger, watchDock, type DockPanel } from './dock'
 
 type Panel = Extract<DockPanel, 'layers' | 'template'>
 
@@ -21,6 +21,19 @@ export function NotebookPanel({ id, title, children }: { id: Panel; title: strin
     const trigger = useRef<HTMLButtonElement>(null)
     const [open, setOpen] = useNotebookPanel(id)
     useEffect(() => watchDock(id, setOpen), [id, setOpen])
+    useEffect(() => {
+        const button = trigger.current
+        if (!open || !button) return
+        // On phones the SDK anchor is hidden, so return keyboard focus to
+        // the visible menu instead when Escape dismisses the panel.
+        const restoreOnEscape = (event: KeyboardEvent) => {
+            if (event.key === 'Escape' && getComputedStyle(button).visibility === 'hidden') {
+                requestAnimationFrame(() => focusDockTrigger(button))
+            }
+        }
+        window.addEventListener('keydown', restoreOnEscape, true)
+        return () => window.removeEventListener('keydown', restoreOnEscape, true)
+    }, [open])
     const editor = useEditor()
     const viewport = useValue('editor panel viewport', () => editor.getViewportScreenBounds(), [editor])
     const container = trigger.current?.closest('.tl-container')?.getBoundingClientRect() ?? viewport
@@ -31,7 +44,7 @@ export function NotebookPanel({ id, title, children }: { id: Panel; title: strin
     const alignOffset = wide ? (triggerBounds?.height ?? 40) + 6 : 0
     const Icon = id === 'layers' ? Layers : FileText
     return (
-        <TldrawUiPopover id={`weft-${id}`} onOpenChange={open => { if (open) announceDockOpen(id) }}>
+        <TldrawUiPopover id={`weft-${id}`} className="wf-dock-popover-anchor" onOpenChange={open => { if (open) announceDockOpen(id) }}>
             <TldrawUiPopoverTrigger>
                 <TldrawUiButton ref={trigger} type="icon" className="wf-dock-trigger" title={title} tooltip={title}
                     data-testid={`${id}-toggle`}>
