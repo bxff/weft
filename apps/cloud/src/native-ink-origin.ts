@@ -246,7 +246,7 @@ export function mergeNativeInkOrigin(
   markedBase: Uint8Array, branch: Uint8Array, head: Uint8Array,
   marker: Marker, unmatchedErases: readonly OpRef[], previouslyPublished: ReadonlyMap<string, NativeInkPublication>,
   pendingUndo?: NativeInkUndo,
-): { bytes: Uint8Array; changed: boolean; published: Map<string, NativeInkPublication>; undo?: NativeInkUndo } | null {
+): { bytes: Uint8Array; published: Map<string, NativeInkPublication>; undo?: NativeInkUndo } | null {
   try {
     const base = readInkPage(markedBase), incoming = readInkPage(branch), current = readInkPage(head);
     const markerAuthor = marker.author.toLowerCase();
@@ -356,7 +356,7 @@ export function mergeNativeInkOrigin(
     const newIds = new Set(inserted.map(block => merged.key(block.itemId)));
     const actual = merged.order.map(merged.key).filter(id => !newIds.has(id));
     requireProof(expected.length === actual.length && expected.every((id, i) => id === actual[i]));
-    return { bytes, changed: true, published, ...(retired && { undo: retired.undo }) };
+    return { bytes, published, ...(retired && { undo: retired.undo }) };
   } catch {
     return null;
   }

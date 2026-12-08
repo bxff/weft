@@ -1,20 +1,7 @@
 import {
   ANCHOR_TEXT_START, Pen, PenColor, RmDocument, ROOT_ID, crdtIdEquals, crdtIdKey,
-  isEndMarker, writeBlocks, type RmBlock, type SceneLineItemBlock, type SceneTree,
+  isEndMarker, writeBlocks, type SceneLineItemBlock, type SceneTree,
 } from "@weft/rm-format";
-import { idToOpRef, lineBlockToAddOp, type AddItemOp, type TombstoneOp } from "@weft/sync-engine";
-
-export type WitnessedNativeEdit =
-  | { kind: "add" | "redo"; operation: AddItemOp }
-  | { kind: "undo"; operation: TombstoneOp };
-
-const sameBlocks = (a: RmBlock[], b: RmBlock[]) => Buffer.compare(writeBlocks(a), writeBlocks(b)) === 0;
-
-function exactNativePage(bytes: Uint8Array) {
-  const doc = RmDocument.parse(bytes);
-  if (doc.blocks.some(block => block.type === "raw") || Buffer.compare(doc.serialize(), bytes) !== 0) return null;
-  return unambiguousPage(doc) ? doc : null;
-}
 
 function unambiguousPage(doc: RmDocument): boolean {
   const authors = doc.blocks.filter(block => block.type === "authorIds");
@@ -70,19 +57,6 @@ export function nativeInkGeometry(block: SceneLineItemBlock): string | null {
   return new Bun.CryptoHasher("sha256").update(writeBlocks([normalized])).digest("hex");
 }
 
-function undoLine(before: RmDocument, after: RmDocument): SceneLineItemBlock | null {
-  if (before.blocks.length !== after.blocks.length) return null;
-  let undone: SceneLineItemBlock | null = null;
-  for (const [i, block] of before.blocks.entries()) {
-    const next = after.blocks[i]!;
-    if (sameBlocks([block], [next])) continue;
-    if (undone || block.type !== "sceneLineItem" || !supportedLiveLine(before, block) ||
-        !sameBlocks([nativeInkTombstone(block)], [next])) return null;
-    undone = block;
-  }
-  return undone;
-}
-
 // The caller supplies the same exact pages it already parsed and round-tripped.
 function trailingNativeLine(
   beforeBytes: Uint8Array, afterBytes: Uint8Array, before: RmDocument, after: RmDocument,
@@ -111,37 +85,4 @@ export function exactTrailingNativeInk(
   if (!unambiguousPage(before) || !unambiguousPage(after)) return null;
   const line = trailingNativeLine(beforeBytes, afterBytes, before, after);
   return line?.line && !line.line.moveId ? line : null;
-}
-
-/** Classify an already witnessed editor save. This does not authenticate the
- * writer or attest ancestry. Redo requires the preimage of the immediately
- * preceding witnessed Undo, since its native tombstone stores no geometry.
- * Operations describe the semantic change; the caller must keep the exact
- * after bytes because replay can encode native line timestamps differently. */
-export function classifyWitnessedNativeEdit(
-  beforeBytes: Uint8Array, afterBytes: Uint8Array, beforeUndoBytes?: Uint8Array,
-): WitnessedNativeEdit | null {
-  try {
-    const before = exactNativePage(beforeBytes);
-    const after = exactNativePage(afterBytes);
-    if (!before || !after) return null;
-    if (before.blocks.length === after.blocks.length) {
-      const undone = undoLine(before, after);
-      return undone ? { kind: "undo", operation: { op: "tombstone", id: idToOpRef(before, undone.itemId) } } : null;
-    }
-
-    const line = trailingNativeLine(beforeBytes, afterBytes, before, after);
-    if (!line?.line) return null;
-    if (!line.line.moveId) return { kind: "add", operation: lineBlockToAddOp(after, line) };
-    if (!beforeUndoBytes) return null;
-    const beforeUndo = exactNativePage(beforeUndoBytes);
-    const original = beforeUndo && undoLine(beforeUndo, before);
-    if (!original?.line || original.itemId.part1 !== line.itemId.part1 ||
-        !crdtIdEquals(line.leftId, original.itemId) || !crdtIdEquals(line.line.moveId, original.itemId) ||
-        !crdtIdEquals(original.parentId, line.parentId) ||
-        nativeInkGeometry(original) !== nativeInkGeometry(line)) return null;
-    return { kind: "redo", operation: lineBlockToAddOp(after, line) };
-  } catch {
-    return null;
-  }
 }

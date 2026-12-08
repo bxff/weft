@@ -105,7 +105,7 @@ test('undo compares published geometry, and redo requires the durable tombstone 
     compacted.blocks.pop()
     expect(merge(native.serialize(), compacted.serialize(), erased.published, erased.undo)).toBeNull()
     expect(merge(native.serialize(), erased.bytes, erased.published)).toBeNull()
-    expect(merge(native.serialize(), erased.bytes, erased.published, erased.undo)?.changed).toBe(true)
+    expect(merge(native.serialize(), erased.bytes, erased.published, erased.undo)).not.toBeNull()
 })
 
 

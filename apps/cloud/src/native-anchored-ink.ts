@@ -4,6 +4,7 @@ import {
   type SceneLineItemBlock, type SceneTreeBlock, type TreeNodeBlock,
 } from "@weft/rm-format";
 import type { OpRef } from "@weft/sync-engine";
+import { readExactStagedNative } from "./native-branch";
 import { exactTrailingNativeInk } from "./witnessed-native-edit";
 
 type SceneBlock = Extract<RmBlock, { itemId: CrdtId }>;
@@ -20,8 +21,8 @@ function requireProof(value: unknown): asserts value {
 }
 
 function exactDocument(bytes: Uint8Array): RmDocument {
-  const doc = RmDocument.parse(bytes);
-  requireProof(!doc.blocks.some(block => block.type === "raw") && Buffer.compare(doc.serialize(), bytes) === 0);
+  const doc = readExactStagedNative(bytes);
+  requireProof(doc);
   return doc;
 }
 

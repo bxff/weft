@@ -191,15 +191,9 @@ fn document_id(message: &zbus::Message) -> Option<String> {
     type Entry = (Vec<u8>,);
     type Paths = (Vec<Vec<u8>>,);
     let ((id,), _, _) = message.body().deserialize::<(Entry, Paths, Paths)>().ok()?;
-    if id.len() != 36
-        || !id.iter().enumerate().all(|(i, byte)| match i {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(byte),
-        })
-    {
-        return None;
-    }
-    String::from_utf8(id).ok()
+    String::from_utf8(id)
+        .ok()
+        .filter(|id| crate::stock_intake::uuid(id))
 }
 
 #[cfg(test)]

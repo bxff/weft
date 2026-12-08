@@ -3755,21 +3755,19 @@ export class CloudStore {
         .map(item => [item.ink_id, { geometry: item.geometry, erased: item.erased === 1 }]));
       const merge = mergeNativeInkOrigin(marked, bytes, current.bytes, row.state.marker,
         current.unmatchedErases, published, row.state.undo);
-      if (!merge?.published.size) return { status: "unsupported-page" } as const;
+      if (!merge) return { status: "unsupported-page" } as const;
       if (grant.expiresAt <= Date.now()) return { status: "stale-origin" } as const;
       const opSeq = this.latestOpSeq(user, doc, page);
       const usage = this.usageBytes(user, "created");
       const nativeSha256 = sha256hex(merge.bytes);
-      if (merge.changed) {
-        const overlay = this.overlayAtHead(user, doc, page, true);
-        const snapshot = encodeSnapshot(merge.bytes, overlay);
-        admit(snapshot.length + saveReceiptBytes(user, doc, page));
-        this.putSnapshot(user, doc, page, snapshot, false, opSeq, {
-          unmatchedErases: current.unmatchedErases,
-          textLineage,
-        });
-        this.recordOpChange(user, doc, page, "native-ink-origin");
-      }
+      const overlay = this.overlayAtHead(user, doc, page, true);
+      const snapshot = encodeSnapshot(merge.bytes, overlay);
+      admit(snapshot.length + saveReceiptBytes(user, doc, page));
+      this.putSnapshot(user, doc, page, snapshot, false, opSeq, {
+        unmatchedErases: current.unmatchedErases,
+        textLineage,
+      });
+      this.recordOpChange(user, doc, page, "native-ink-origin");
       const receipt: NativeInkReceipt = {
         status: "merged", captureId: request.capture, sha256: request.sha256,
         revision: this.deviceRevision(user, doc, page), nativeSha256,
@@ -3791,11 +3789,11 @@ export class CloudStore {
       const remember = this.db.query(`INSERT INTO page_native_ink_origin_seen
         (user_id,doc,page,device,enrollment,ink_id,geometry) VALUES (?,?,?,?,?,?,?)`);
       for (const [id, ink] of merge.published) if (!published.has(id)) remember.run(...key, id, ink.geometry);
-      if (merge.changed && merge.undo) this.db.run(`UPDATE page_native_ink_origin_seen SET erased=1
+      if (merge.undo) this.db.run(`UPDATE page_native_ink_origin_seen SET erased=1
         WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=? AND ink_id=?`,
         [...key, merge.undo.id]);
       checkQuota(usage, this.usageBytes(user, "created"));
-      return { ...receipt, changed: merge.changed };
+      return { ...receipt, changed: true };
     });
   }
 
