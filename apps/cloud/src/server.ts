@@ -1465,7 +1465,7 @@ export function startCloud(
 
       const revision = /^\/api\/documents\/([^/]+)\/revision(\/preview)?$/.exec(path);
       if ((path === "/api/documents/import" || revision) && req.method === "POST") {
-        if (auth.via === "apikey" || auth.via === "device") {
+        if (auth.via === "device" || (auth.via === "apikey" && !revision)) {
           return json({ error: "importing documents requires sign-in" }, 403);
         }
         const name = url.searchParams.get("name")?.trim().slice(0, 256) || "Imported";
@@ -1494,6 +1494,10 @@ export function startCloud(
                 throw new ImportError("Send a PDF and its reviewed page choices.", 400);
               }
             }
+            const key = auth.via === "apikey" ? apiKeyOf(req) : null;
+            const keyRevoked = () => key !== null && store.userForApiKey(key) !== user;
+            // Reading the body and inspecting a PDF both yield to key revocation.
+            if (keyRevoked()) return json({ error: "unauthorized" }, 401);
             // A lost acknowledgement can be recovered even if the original
             // was moved, excluded or evicted after the committed revision.
             if (apply) {
@@ -1501,6 +1505,7 @@ export function startCloud(
               if (prior) return json({ id: prior });
             }
             const plan = await preparePdfRevision(store, user, revision[1]!, pdf);
+            if (keyRevoked()) return json({ error: "unauthorized" }, 401);
             if (!apply) return json(plan.preview());
             data = plan.apply(token, choices, name);
           } else {
