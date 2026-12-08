@@ -30,9 +30,6 @@
             <div class="device">
                 <div class="display">
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
-                    {#if screen === 'settings-entry'}
-                        <span class="settings-menu-tone" aria-hidden="true"></span>
-                    {/if}
                     <span
                         class="tap"
                         aria-hidden="true"
@@ -125,14 +122,6 @@
         height: 100%;
         /* Match the homepage tablet's #ddd paper white without grading the case or tap marker. */
         filter: brightness(87%);
-    }
-
-    /* Tone down only the three menu rows on this capture (x 0–179, y 904–1095). */
-    .settings-menu-tone {
-        position: absolute;
-        inset: 82.56% 78.43% 0 0;
-        backdrop-filter: brightness(95%);
-        pointer-events: none;
     }
 
     .tap {
