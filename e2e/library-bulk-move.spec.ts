@@ -34,10 +34,11 @@ async function fixture(request: APIRequestContext, context: BrowserContext, orig
 
 async function begin(page: Page) {
     await page.goto('/library')
-    const select = page.getByRole('button', { name: 'Select', exact: true })
-    await select.click()
+    await page.getByRole('button', { name: 'Actions for Daily notes' }).click()
+    await page.getByRole('menuitem', { name: 'Select items', exact: true }).click()
     const tools = page.getByRole('group', { name: 'Selection tools' })
-    return { select, tools, move: tools.getByRole('button', { name: 'Move', exact: true }) }
+    await named(page, 'Daily notes').click()
+    return { select: page.getByRole('button', { name: 'Actions for Daily notes' }), tools, move: tools.getByRole('button', { name: 'Move', exact: true }) }
 }
 
 const named = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
@@ -140,4 +141,61 @@ test('refreshes selected items before writing and does not move items that have 
     await dialog.getByRole('button', { name: 'Move here' }).click()
     await expect(dialog.getByRole('alert')).toHaveText(/no longer in this folder/)
     expect(await fx.parents()).toMatchObject({ [fx.reference.id]: fx.source.id, [fx.notebook.id]: '' })
+})
+
+
+test('adds selection through existing menus without replacing or moving normal controls', async ({
+    request, context, page, baseURL,
+}) => {
+    const fx = await fixture(request, context, baseURL!)
+    await page.goto('/library')
+    const normalTools = page.getByRole('group', { name: 'Library tools' })
+    const selectionTools = page.getByRole('group', { name: 'Selection tools' })
+    const card = page.getByRole('link', { name: fx.notebook.name, exact: true })
+    const cardActions = page.getByRole('button', { name: `Actions for ${fx.notebook.name}` })
+    await expect(card).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Select', exact: true })).toHaveCount(0)
+    const toolsBefore = await normalTools.boundingBox()
+    const cardBefore = await card.boundingBox()
+    if (process.env.WEFT_BULK_SCREENSHOT) {
+        await page.screenshot({ path: `${process.env.WEFT_BULK_SCREENSHOT}/normal.png`, animations: 'disabled' })
+    }
+    await cardActions.press('Enter')
+    await page.getByRole('menuitem', { name: 'Select items', exact: true }).click()
+    await expect(selectionTools.getByRole('status')).toHaveText('1 selected')
+    await expect(named(page, fx.notebook.name)).toHaveAttribute('aria-pressed', 'true')
+    expect(await normalTools.boundingBox()).toEqual(toolsBefore)
+    await selectionTools.getByRole('button', { name: 'Done' }).click()
+    await expect(cardActions).toBeFocused()
+    await expect(selectionTools).toHaveCount(0)
+    expect(await normalTools.boundingBox()).toEqual(toolsBefore)
+    expect(await card.boundingBox()).toEqual(cardBefore)
+})
+
+
+test.describe('folder selection on touch', () => {
+    test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } })
+
+    test('touch and hold selects a folder without navigating or deselecting on release', async ({
+        request, context, page, baseURL,
+    }) => {
+        const fx = await fixture(request, context, baseURL!)
+        await page.goto('/library')
+        const folder = named(page, fx.source.name)
+        await expect(folder).toBeVisible()
+        const actual = await folder.boundingBox()
+        if (!actual) throw Error('Folder is not displayed')
+        const cdp = await context.newCDPSession(page)
+        await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchStart', touchPoints: [{ x: actual.x + 24, y: actual.y + actual.height / 2 }],
+        })
+        const tools = page.getByRole('group', { name: 'Selection tools' })
+        await expect(tools.getByRole('status')).toHaveText('1 selected')
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+        await expect(tools.getByRole('status')).toHaveText('1 selected')
+        await expect(page).toHaveURL(/\/library$/)
+        await tools.getByRole('button', { name: 'Done' }).tap()
+        await folder.tap()
+        await expect(page).toHaveURL(new RegExp(`[?]folder=${fx.source.id}$`))
+    })
 })

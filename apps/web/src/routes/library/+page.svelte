@@ -267,6 +267,7 @@
             renameSession?.abort()
             bulkMoveSession?.abort()
             upload?.abort()
+            cancelFolderHold()
             relayWatcher.abort()
             cancelAnimationFrame(accountFrame)
             window.clearInterval(setupTimer)
@@ -351,7 +352,7 @@
     >(null)
     let selecting = $state(false)
     let selected = $state<string[]>([])
-    let selectButton: HTMLButtonElement | undefined = $state()
+    let selectionTrigger: string | null = null
     let doneButton: HTMLButtonElement | undefined = $state()
     let bulkMoveButton: HTMLButtonElement | undefined = $state()
     let bulkMoveBusy = $state(false)
@@ -367,24 +368,67 @@
         selected = selected.includes(id) ? selected.filter(existing => existing !== id) : [...selected, id]
     }
 
-    async function startSelection() {
-        if (!selectables.length || revision || importBusy) return
-        selected = []
+    async function startSelection(initialId: string, trigger = `library-card-actions-${initialId}`) {
+        if (!selectables.length || revision || importBusy || selecting) return
+        selectionTrigger = trigger
+        selected = [initialId]
         bulkFeedback = null
         selecting = true
         await tick()
         doneButton?.focus()
     }
 
+    // Long press lets touch users select a folder without adding any permanent
+    // touch target to the Library grid. Ignore holds that become scroll gestures.
+    let folderHold: ReturnType<typeof setTimeout> | undefined
+    let folderHoldStart: { x: number; y: number } | undefined
+    let consumedHold: string | undefined
+    function cancelFolderHold() {
+        clearTimeout(folderHold)
+        folderHoldStart = undefined
+    }
+
+    function startFolderHold(event: PointerEvent, id: string) {
+        cancelFolderHold()
+        consumedHold = undefined
+        if (event.pointerType !== 'touch' || selecting || revision || importBusy) return
+        folderHoldStart = { x: event.clientX, y: event.clientY }
+        folderHold = setTimeout(() => {
+            consumedHold = id
+            void startSelection(id, `library-folder-${id}`)
+        }, 500)
+    }
+
+    function checkFolderHold(event: PointerEvent) {
+        if (folderHoldStart && Math.hypot(event.clientX - folderHoldStart.x, event.clientY - folderHoldStart.y) > 10) {
+            cancelFolderHold()
+        }
+    }
+
+    function clickFolder(id: string) {
+        if (consumedHold === id) {
+            consumedHold = undefined
+            return
+        }
+        if (selecting) toggleItem(id)
+        else setFolder(id)
+    }
+
     function finishSelection() {
         selecting = false
         selected = []
+        consumedHold = undefined
+        cancelFolderHold()
     }
 
     async function exitSelection() {
         finishSelection()
         await tick()
-        selectButton?.focus()
+        const trigger = selectionTrigger && document.getElementById(selectionTrigger)
+        const fallback = document.getElementById('library-sort-trigger')
+        if (trigger) trigger.focus()
+        else fallback?.focus()
+        selectionTrigger = null
     }
 
     function canMoveInto(parent: string, ids: readonly string[], library: DocumentInfo[]) {
@@ -896,7 +940,7 @@
                     <FolderPlus size={16} aria-hidden="true" />
                 </button>
                 <DropdownMenu.Root>
-                    <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" data-testid="library-sort"
+                    <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" id="library-sort-trigger" data-testid="library-sort"
                         aria-label="Sort documents" data-tooltip="Sort documents">
                         <ArrowDownUp size={16} aria-hidden="true" />
                     </DropdownMenu.Trigger>
@@ -992,30 +1036,24 @@
                         {breadcrumb.at(-1)?.name ?? 'Library'}
                     </h1>
                 </div>
-                {#if selecting}
-                    <div class="bulk-toolbar" role="group" aria-label="Selection tools">
-                        <span role="status">{visibleSelected.length} selected</span>
-                        <button type="button" class="bulk-action" onclick={() => selected = allSelected ? [] : selectables.map(doc => doc.id)}>
-                            {allSelected ? 'Deselect all' : 'Select all'}
-                        </button>
-                        <button type="button" class="bulk-action bulk-primary" bind:this={bulkMoveButton}
-                            disabled={!visibleSelected.length} onclick={() => void openBulkMove()}>
-                            <FolderInput size={16} aria-hidden="true" /> Move
-                        </button>
-                        <button type="button" class="bulk-action" bind:this={doneButton} onclick={() => void exitSelection()}>Done</button>
-                    </div>
-                {:else}
-                    <div class="flex flex-wrap items-center gap-2 text-sm">
-                        {@render creationControls()}
-                        {#if selectables.length && !creating}
-                            <button type="button" class="bulk-action bulk-start" bind:this={selectButton}
-                                disabled={!!revision || !!importBusy} onclick={() => void startSelection()}>
-                                <SquareCheck size={17} aria-hidden="true" /> Select
-                            </button>
-                        {/if}
-                    </div>
-                {/if}
+                <div class="flex flex-wrap items-center gap-2 text-sm">
+                    {@render creationControls()}
+                </div>
             </div>
+
+            {#if selecting}
+                <div class="bulk-toolbar" role="group" aria-label="Selection tools">
+                    <span role="status">{visibleSelected.length} selected</span>
+                    <button type="button" class="bulk-action" onclick={() => selected = allSelected ? [] : selectables.map(doc => doc.id)}>
+                        {allSelected ? 'Deselect all' : 'Select all'}
+                    </button>
+                    <button type="button" class="bulk-action bulk-primary" bind:this={bulkMoveButton}
+                        disabled={!visibleSelected.length} onclick={() => void openBulkMove()}>
+                        <FolderInput size={16} aria-hidden="true" /> Move
+                    </button>
+                    <button type="button" class="bulk-action" bind:this={doneButton} onclick={() => void exitSelection()}>Done</button>
+                </div>
+            {/if}
 
             {#if bulkFeedback}
                 <p class="bulk-feedback" role={bulkFeedback.warning ? 'alert' : 'status'}>{bulkFeedback.message}</p>
@@ -1046,34 +1084,50 @@
             {#if folders.length}
                 <div class="wf-library-grid wf-library-folders">
                     {#each folders as folder (folder.id)}
-                        <button
-                            class="wf-library-folder"
-                            title={folder.name}
-                            data-drop-target={dropTarget === folder.id}
-                            data-bulk-selected={selecting && selected.includes(folder.id)}
-                            aria-pressed={selecting ? selected.includes(folder.id) : undefined}
-                            onclick={() => selecting ? toggleItem(folder.id) : setFolder(folder.id)}
-                            ondragover={(e) => {
-                                if (!dragId) return
-                                e.preventDefault()
-                                dropTarget = folder.id
-                            }}
-                            ondragleave={() => (dropTarget = null)}
-                            ondrop={(e) => {
-                                e.preventDefault()
-                                if (dragId) void moveDoc(dragId, folder.id)
-                                dragId = null
-                                dropTarget = null
-                            }}
-                        >
-                            <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
-                            <span class="wf-library-folder-name">{folder.name}</span>
-                            {#if selecting}
-                                <span class="bulk-check bulk-folder-check" data-checked={selected.includes(folder.id)} aria-hidden="true">
-                                    {#if selected.includes(folder.id)}<Check size={14} strokeWidth={2.5} />{/if}
-                                </span>
+                        <div class="bulk-folder-wrap">
+                            <button
+                                class="wf-library-folder bulk-folder"
+                                id={`library-folder-${folder.id}`}
+                                title={folder.name}
+                                data-drop-target={dropTarget === folder.id}
+                                data-bulk-selected={selecting && selected.includes(folder.id)}
+                                aria-pressed={selecting ? selected.includes(folder.id) : undefined}
+                                onclick={() => clickFolder(folder.id)}
+                                onpointerdown={event => startFolderHold(event, folder.id)}
+                                onpointermove={checkFolderHold}
+                                onpointerup={cancelFolderHold}
+                                onpointercancel={cancelFolderHold}
+                                oncontextmenu={event => {
+                                    if (folderHoldStart || consumedHold === folder.id) event.preventDefault()
+                                }}
+                                ondragover={(e) => {
+                                    if (!dragId) return
+                                    e.preventDefault()
+                                    dropTarget = folder.id
+                                }}
+                                ondragleave={() => (dropTarget = null)}
+                                ondrop={(e) => {
+                                    e.preventDefault()
+                                    if (dragId) void moveDoc(dragId, folder.id)
+                                    dragId = null
+                                    dropTarget = null
+                                }}
+                            >
+                                <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
+                                <span class="wf-library-folder-name">{folder.name}</span>
+                                {#if selecting}
+                                    <span class="bulk-check bulk-folder-check" data-checked={selected.includes(folder.id)} aria-hidden="true">
+                                        {#if selected.includes(folder.id)}<Check size={14} strokeWidth={2.5} />{/if}
+                                    </span>
+                                {/if}
+                            </button>
+                            {#if !selecting && !revision && !importBusy}
+                                <button type="button" class="bulk-folder-entry" aria-label={`Select ${folder.name}`}
+                                    onclick={() => void startSelection(folder.id, `library-folder-${folder.id}`)}>
+                                    <SquareCheck size={17} aria-hidden="true" />
+                                </button>
                             {/if}
-                        </button>
+                        </div>
                     {/each}
                 </div>
             {/if}
@@ -1218,6 +1272,9 @@
                                                 <Download size={16} aria-hidden="true" /> Download original PDF
                                             </DropdownMenu.Item>
                                         {/if}
+                                        <DropdownMenu.Item disabled={!!revision || !!importBusy} onSelect={() => void startSelection(doc.id)}>
+                                            <SquareCheck size={16} aria-hidden="true" /> Select items
+                                        </DropdownMenu.Item>
                                         <DropdownMenu.Item data-testid={`move-open-${doc.id}`}
                                             onSelect={() => void openCardDialog('move', doc)}>
                                             <FolderInput size={16} aria-hidden="true" /> Move
@@ -1343,8 +1400,27 @@
 
 
 <style>
-    .bulk-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; font: 500 0.875rem system-ui, sans-serif; }
-    .bulk-toolbar > span { margin-right: 0.5rem; color: var(--library-muted); }
+    .bulk-toolbar {
+        position: fixed;
+        z-index: 20;
+        inset-block-end: max(1rem, env(safe-area-inset-bottom));
+        inset-inline-start: 50%;
+        transform: translateX(-50%);
+        display: flex;
+        width: max-content;
+        max-width: calc(100% - 1.5rem);
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 0.25rem;
+        padding: 0.25rem;
+        border: 1px solid var(--library-edge);
+        border-radius: 12px;
+        background: var(--gray-0);
+        box-shadow: 0 6px 24px #2426251c;
+        font: 500 0.875rem system-ui, sans-serif;
+    }
+    .bulk-toolbar > span { margin-inline: 0.5rem; color: var(--library-muted); }
     .bulk-action {
         display: inline-flex;
         align-items: center;
@@ -1359,9 +1435,35 @@
     }
     .bulk-action:enabled:hover { background: var(--library-selection); }
     .bulk-action:disabled, .wf-library-move-list button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .bulk-start, .bulk-primary { background: var(--library-control); }
+    .bulk-primary { background: var(--library-control); }
     .bulk-feedback { margin-bottom: 1rem; font-size: 0.875rem; color: var(--library-muted); }
     .bulk-feedback[role='alert'] { color: #8c321e; }
+    .bulk-folder-wrap { position: relative; min-width: 0; }
+    .bulk-folder { width: 100%; -webkit-touch-callout: none; }
+    .bulk-folder-entry {
+        position: absolute;
+        inset-block: 0;
+        inset-inline-end: 0;
+        display: grid;
+        width: 2.5rem;
+        place-items: center;
+        border-radius: 8px;
+        background: var(--library-control);
+        color: #30342e;
+        opacity: 0;
+        pointer-events: none;
+        cursor: pointer;
+    }
+    .bulk-folder-entry:focus-visible {
+        opacity: 1;
+        outline: 2px solid var(--blue);
+        outline-offset: -2px;
+        pointer-events: auto;
+    }
+    @media (hover: hover) {
+        .bulk-folder-wrap:is(:hover, :focus-within) .bulk-folder-entry { opacity: 1; pointer-events: auto; }
+        .bulk-folder-entry:hover { background: var(--library-selection); }
+    }
     .bulk-card-select { position: absolute; inset: 0; z-index: 1; width: 100%; border-radius: 8px; cursor: pointer; }
     .bulk-card-select:focus-visible, .bulk-action:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
     .bulk-check {
