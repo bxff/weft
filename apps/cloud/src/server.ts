@@ -932,6 +932,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
       }
 
+      const nativeInkOrigin = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/native-ink-origin$/.exec(path);
+      const nativeOriginHeaders = { "cache-control": "private, no-store" };
+      if (nativeInkOrigin && !experimentalNativeBranch) {
+        return json({ error: "native-origin-disabled" }, 403, nativeOriginHeaders);
+      }
       const stockNative = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-native$/.exec(path);
       const stockReceiptHeaders = { "cache-control": "private, no-store" };
       const pageMatch =
@@ -957,7 +962,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
         }
       }
-      if (!auth) return json({ error: "unauthorized" }, 401, stockNative ? stockReceiptHeaders : undefined);
+      if (!auth) return json({ error: "unauthorized" }, 401, stockNative ? stockReceiptHeaders : nativeInkOrigin ? nativeOriginHeaders : undefined);
       const user = auth.userId;
       if (prepared && !deleteAccount) {
         witnessedRequestUsers.set(req, user);
@@ -2945,6 +2950,100 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           originClientId: null,
         });
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
+      }
+
+      if (nativeInkOrigin && ["GET", "POST", "PATCH", "PUT"].includes(req.method)) {
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const { doc, page } = pageParams(nativeInkOrigin);
+        const respond = <T>(data: T, status = 200) => json(data, status, nativeOriginHeaders);
+        const refuse = (status: string) => respond({ error: status },
+          status === "unauthorized" ? 401 : status === "excluded" ? 403 :
+          status === "unknown-page" ? 404 : status === "closed" ? 410 : status === "unsupported-page" ? 422 : 409);
+        const digest = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+        const uuid = (value: unknown): value is string => typeof value === "string" && isAuthority(value);
+        const admit = (size: number) => {
+          const blocked = storageGuard(user, size, doc);
+          if (blocked) throw blocked;
+        };
+        if (!token) return refuse("excluded");
+        if (!uuid(doc) || !uuid(page)) return respond({ error: "Invalid native origin path" }, 400);
+
+        if (req.method === "GET" || req.method === "PUT") {
+          const enrollment = req.headers.get("x-weft-native-enrollment");
+          const capture = req.headers.get("x-weft-stock-capture");
+          const sha256 = req.headers.get("x-weft-stock-sha256");
+          if (!uuid(enrollment) || !uuid(capture) || !digest(sha256)) {
+            return respond({ error: "Invalid native origin capture" }, 400);
+          }
+          // A committed receipt is a historical acknowledgement. It can be
+          // looked up after restart without asserting a fresh editor save.
+          if (req.method === "GET") {
+            const receipt = store.readNativeInkOriginReceipt(user, doc, page, token, enrollment, capture, sha256);
+            if (!receipt) return new Response(null, { status: 204, headers: nativeOriginHeaders });
+            return receipt.status === "merged" ? respond(receipt) : refuse(receipt.status);
+          }
+          const grant = req.headers.get("x-weft-native-grant");
+          if (!uuid(grant)) return respond({ error: "Native editor witness required" }, 400);
+          const captureRequest = { enrollment, grant, capture, sha256 };
+          const blocked = store.preflightWitnessedNativeInk(user, doc, page, token, captureRequest, snapshotAuthority);
+          if (blocked) return refuse(blocked);
+          const body = await readBytes(req, MAX_RM, touchDevice);
+          if ("error" in body) return body.error;
+          if (!body.bytes.length) return respond({ error: "Empty native origin capture" }, 400);
+          const result = respondToAdmission(() => store.publishWitnessedNativeInk(
+            user, doc, page, token, captureRequest, body.bytes, snapshotAuthority,
+            admit, checkRetainedCheckpointQuota(user)));
+          if (result instanceof Response) return result;
+          if (result.status !== "merged") return refuse(result.status);
+          const { changed, ...receipt } = result;
+          if (changed) emit(user, { type: "page.changed", doc, page, revision: receipt.revision,
+            origin: "xochitl", originClientId: null });
+          return respond(receipt);
+        }
+
+        const body = await readJson(req, 4096, touchDevice);
+        if ("error" in body) return body.error;
+        let data: Record<string, unknown>;
+        try {
+          data = JSON.parse(body.text);
+          if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+        } catch { return respond({ error: "Invalid native origin request" }, 400); }
+        if (!uuid(data.authority) || !uuid(data.journalAnchor)) {
+          return respond({ error: "Invalid native origin authority" }, 400);
+        }
+        const { authority, journalAnchor } = data;
+        if (req.method === "POST") {
+          if (!uuid(data.requestId) || typeof data.baseRevision !== "string" ||
+              !/^ops:\d+\+\d+$/.test(data.baseRevision) || !digest(data.baseSha256)) {
+            return respond({ error: "Invalid native origin enrollment" }, 400);
+          }
+          const request = { requestId: data.requestId, journalAnchor,
+            baseRevision: data.baseRevision, baseSha256: data.baseSha256, authority };
+          const result = respondToAdmission(() => store.enrollNativeInkOrigin(
+            user, doc, page, token, request, snapshotAuthority, admit));
+          if (result instanceof Response) return result;
+          if (result.status !== "enrolled") return refuse(result.status);
+          return new Response(result.bytes as unknown as BodyInit, { headers: {
+            ...nativeOriginHeaders, "content-type": "application/octet-stream",
+            "x-weft-native-enrollment": request.requestId, "x-weft-native-marked-sha256": result.sha256,
+            "x-weft-snapshot-authority": authority, "x-rm-revision": request.baseRevision,
+          } });
+        }
+
+        // The companion attests a currently observed, editor-attributed save
+        // and an uninterrupted journal. Relay sequencing cannot verify disk
+        // freshness; a stock arrival or unknown gap must use held intake.
+        if (!uuid(data.enrollmentId) || !uuid(data.captureId) || !digest(data.captureSha256) ||
+            typeof data.generation !== "number" || !Number.isSafeInteger(data.generation) || data.generation < 1 ||
+            data.witness !== "editor-current-v1") {
+          return respond({ error: "Invalid native editor witness" }, 400);
+        }
+        const result = store.grantNativeInkWitness(user, doc, page, token, {
+          enrollmentId: data.enrollmentId, journalAnchor, captureId: data.captureId,
+          captureSha256: data.captureSha256, generation: data.generation, authority, witness: data.witness,
+        }, snapshotAuthority);
+        return result.status === "granted" ? respond({ grantId: result.grantId, expiresAt: result.expiresAt })
+          : refuse(result.status);
       }
 
       if (stockNative && (req.method === "GET" || req.method === "PUT")) {

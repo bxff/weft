@@ -43,6 +43,9 @@ import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
 import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { createNativeInkOrigin, mergeNativeInkOrigin } from "./native-ink-origin";
+import { NATIVE_INK_GRANT_MS, type NativeInkEnrollment, type NativeInkOriginState,
+  type NativeInkReceipt, type NativeInkWitness } from "./native-ink-origin-protocol";
 import { preservesStagedInk, readExactStagedNative, stagedInkAdditions } from "./native-branch";
 import { stagedNativeInkCheckpoint } from "./native-anchored-ink";
 import {
@@ -353,6 +356,10 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["page_op_batch_receipts", null, "created"],
   ["page_snapshot_receipts", null, "created"],
   ["page_native_branch_receipts", null, "created"],
+  ["page_native_ink_origins", "size", "created"],
+  ["page_native_ink_origin_bases", "marked", "created"],
+  ["page_native_ink_origin_receipts", "size", "created"],
+  ["page_native_ink_origin_seen", null, "created"],
 ];
 
 function storedUnmatchedErases(raw: string | null | undefined): OpRef[] {
@@ -491,6 +498,45 @@ const RETAINED_PAYLOAD_TABLES = [
 ] as const;
 type RetainedPayloadTable = typeof RETAINED_PAYLOAD_TABLES[number];
 type RetainedPayloadRow = Record<string, SQLQueryBindings>;
+
+type NativeOriginCatalogueEntry = {
+  id: string; type: string; parent: string; deleted?: boolean;
+  pages: { id: string; deleted?: boolean }[];
+};
+
+function nativeOriginCatalogue(json: string) {
+  const entries = new Map<string, NativeOriginCatalogueEntry | null>();
+  let docs: NativeOriginCatalogueEntry[] | undefined;
+  try {
+    docs = (JSON.parse(json) as { documents?: NativeOriginCatalogueEntry[] } | null)?.documents;
+  } catch { return entries; }
+  if (!Array.isArray(docs)) return entries;
+  for (const entry of docs) {
+    if (typeof entry?.id === "string") entries.set(entry.id, entries.has(entry.id) ? null : entry);
+  }
+  return entries;
+}
+
+function nativeOriginLivePages(entries: ReturnType<typeof nativeOriginCatalogue>, doc: string) {
+  const notebook = entries.get(doc);
+  if (notebook?.type !== "notebook" || notebook.deleted || !Array.isArray(notebook.pages)) return null;
+  const visited = new Set([doc]);
+  for (let parent = notebook.parent; parent; ) {
+    const folder = entries.get(parent);
+    if (folder?.type !== "folder" || folder.deleted || visited.has(parent)) return null;
+    visited.add(parent);
+    parent = folder.parent;
+  }
+  const pages = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const page of notebook.pages) {
+    if (typeof page?.id !== "string") continue;
+    if (page.deleted || pages.has(page.id)) ambiguous.add(page.id);
+    pages.add(page.id);
+  }
+  for (const id of ambiguous) pages.delete(id);
+  return pages;
+}
 
 export class CloudStore {
   private readonly readOnly: boolean;
@@ -769,6 +815,51 @@ export class CloudStore {
             ) BEGIN
                 DELETE FROM page_native_branch_receipts
                 WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page;
+            END;
+            CREATE TABLE IF NOT EXISTS page_native_ink_origins (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
+                enrollment TEXT NOT NULL, active INTEGER NOT NULL, state TEXT NOT NULL, size INTEGER NOT NULL,
+                PRIMARY KEY (user_id, doc, page, device, enrollment)
+            ) WITHOUT ROWID;
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_native_ink_origin
+                ON page_native_ink_origins(user_id, doc, page, device) WHERE active=1;
+            CREATE TABLE IF NOT EXISTS page_native_ink_origin_bases (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
+                enrollment TEXT NOT NULL, marked BLOB NOT NULL,
+                PRIMARY KEY (user_id, doc, page, device, enrollment)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS page_native_ink_origin_receipts (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
+                enrollment TEXT NOT NULL, capture TEXT NOT NULL, receipt TEXT NOT NULL, size INTEGER NOT NULL,
+                PRIMARY KEY (user_id, doc, page, device, enrollment, capture)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS page_native_ink_origin_seen (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
+                enrollment TEXT NOT NULL, ink_id TEXT NOT NULL,
+                PRIMARY KEY (user_id, doc, page, device, enrollment, ink_id)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS prune_inactive_native_ink_origin
+            AFTER UPDATE OF active ON page_native_ink_origins WHEN OLD.active=1 AND NEW.active=0
+            BEGIN
+                DELETE FROM page_native_ink_origin_bases
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+                    AND device=OLD.device AND enrollment=OLD.enrollment;
+                DELETE FROM page_native_ink_origin_seen
+                WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+                    AND device=OLD.device AND enrollment=OLD.enrollment;
+            END;
+            CREATE TRIGGER IF NOT EXISTS native_ink_origins_after_snapshot_delete
+            AFTER DELETE ON page_snapshots WHEN NOT EXISTS (
+                SELECT 1 FROM page_snapshots WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
+            ) BEGIN
+                UPDATE page_native_ink_origins SET active=0
+                    WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page AND active=1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS native_ink_origins_on_explicit_revert
+            AFTER INSERT ON page_snapshots WHEN NEW.revert != 0
+            BEGIN
+                UPDATE page_native_ink_origins SET active=0
+                    WHERE user_id=NEW.user_id AND doc=NEW.doc AND page=NEW.page AND active=1;
             END;
             -- Keep the confirmed tablet base and the most recently offered
             -- head independently of checkpoint retention.
@@ -3454,6 +3545,225 @@ export class CloudStore {
     return retired[doc]?.includes(page) ? "unknown-page" : null;
   }
 
+  private nativeInkOriginScope(user: string, doc: string, page: string, token: string) {
+    if (this.isAccountFenced(user)) return { status: "closed" } as const;
+    const device = this.observationDevice(user, token);
+    if (!device) return { status: "unauthorized" } as const;
+    if (this.isDocExcluded(user, doc)) return { status: "excluded" } as const;
+    if (!this.isOpModePage(user, doc, page)) return { status: "unknown-page" } as const;
+    const catalogue = this.db.query<{ json: string; retired: string }, [string]>(`
+      SELECT json, retired_notebook_pages AS retired FROM documents WHERE user_id=?`).get(user);
+    if (!catalogue) return { status: "unknown-page" } as const;
+    const retired = JSON.parse(catalogue.retired) as Record<string, string[]>;
+    if (retired[doc]?.includes(page) || !nativeOriginLivePages(nativeOriginCatalogue(catalogue.json), doc)?.has(page)) {
+      return { status: "unknown-page" } as const;
+    }
+    const retention = this.retentionState(user, doc);
+    if (retention && retention !== "ready") return { status: "retention" } as const;
+    return { status: "ready", device } as const;
+  }
+
+  private publishNativeInkOrigin<T extends { status: string }>(
+    user: string, doc: string, page: string, write: () => T,
+  ): T {
+    return this.publishGuardedPage(user, doc, page, () => {
+      const result = write();
+      return { kind: result.status === "merged" || result.status === "enrolled" ? "accepted" : "other", result };
+    }).result;
+  }
+
+  private nativeInkOriginRow(user: string, doc: string, page: string, device: string, enrollment: string) {
+    const row = this.db.query<
+      { active: number; state: string; size: number }, [string, string, string, string, string]
+    >(`SELECT active, state, size FROM page_native_ink_origins
+      WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`).get(user, doc, page, device, enrollment);
+    return row && { ...row, state: JSON.parse(row.state) as NativeInkOriginState };
+  }
+
+  private nativeInkOriginBytes(key: readonly [string, string, string, string, string], sha256: string): Uint8Array {
+    const row = this.db.query<{ marked: Uint8Array }, [string, string, string, string, string]>(
+      `SELECT marked FROM page_native_ink_origin_bases WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`,
+    ).get(...key);
+    if (!row || sha256hex(row.marked) !== sha256) throw new CheckpointUnavailableError();
+    return row.marked;
+  }
+
+  private nativeInkReceipt(
+    key: readonly [string, string, string, string, string], capture: string,
+  ): NativeInkReceipt | null {
+    const row = this.db.query<{ receipt: string }, [string, string, string, string, string, string]>(`
+      SELECT receipt FROM page_native_ink_origin_receipts
+      WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=? AND capture=?`).get(...key, capture);
+    return row ? JSON.parse(row.receipt) as NativeInkReceipt : null;
+  }
+
+  enrollNativeInkOrigin(user: string, doc: string, page: string, token: string,
+    request: NativeInkEnrollment, currentAuthority: string, admit: (bytes: number) => void,
+  ) {
+    return this.publishNativeInkOrigin(user, doc, page, () => {
+      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      if (scope.status !== "ready") return scope;
+      const key = [user, doc, page, scope.device, request.requestId] as const;
+      const previous = this.nativeInkOriginRow(...key);
+      if (previous) {
+        if (!isDeepStrictEqual(previous.state.enrollment, request)) return { status: "reused-capture" } as const;
+        if (!previous.active) return { status: "stale-origin" } as const;
+        const sha256 = previous.state.markedSha256;
+        return { status: "enrolled", bytes: this.nativeInkOriginBytes(key, sha256), sha256 } as const;
+      }
+      if (request.authority !== currentAuthority) return { status: "stale-origin" } as const;
+      const current = this.reconstructDevicePage(user, doc, page);
+      if (current.revision !== request.baseRevision || sha256hex(current.bytes) !== request.baseSha256) {
+        return { status: "stale-origin" } as const;
+      }
+      const markerAuthor = crypto.randomUUID();
+      const marked = createNativeInkOrigin(current.bytes, markerAuthor);
+      if (!marked) return { status: "unsupported-page" } as const;
+      const state: NativeInkOriginState = {
+        enrollment: request, marker: { author: markerAuthor, clock: marked.clock },
+        markedSha256: sha256hex(marked.bytes), generation: 0,
+      };
+      const serialized = JSON.stringify(state);
+      const size = Buffer.byteLength(serialized) + 2048;
+      admit(size + marked.bytes.length);
+      this.requireDatabaseHeadroom(size + marked.bytes.length);
+      this.db.run(`UPDATE page_native_ink_origins SET active=0
+        WHERE user_id=? AND doc=? AND page=? AND device=? AND active=1`, key.slice(0, 4));
+      this.db.run(`INSERT INTO page_native_ink_origins
+        (user_id,doc,page,device,enrollment,active,state,size) VALUES (?,?,?,?,?,1,?,?)`,
+        [...key, serialized, size]);
+      this.db.run(`INSERT INTO page_native_ink_origin_bases
+        (user_id,doc,page,device,enrollment,marked) VALUES (?,?,?,?,?,?)`, [...key, marked.bytes]);
+      return { status: "enrolled", bytes: marked.bytes, sha256: state.markedSha256 } as const;
+    });
+  }
+
+  grantNativeInkWitness(user: string, doc: string, page: string, token: string,
+    witness: NativeInkWitness, currentAuthority: string,
+  ) {
+    return this.publishNativeInkOrigin(user, doc, page, () => {
+      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      if (scope.status !== "ready") return scope;
+      const key = [user, doc, page, scope.device, witness.enrollmentId] as const;
+      const row = this.nativeInkOriginRow(...key);
+      if (!row?.active || witness.authority !== currentAuthority ||
+          witness.journalAnchor !== row.state.enrollment.journalAnchor ||
+          witness.generation !== row.state.generation + 1) return { status: "stale-origin" } as const;
+      if (this.nativeInkReceipt(key, witness.captureId)) return { status: "reused-capture" } as const;
+      const now = Date.now();
+      const pending = row.state.pending;
+      if (pending && pending.expiresAt > now && pending.authority === currentAuthority) {
+        const { grantId, expiresAt, ...capture } = pending;
+        return isDeepStrictEqual(capture, witness)
+          ? { status: "granted", grantId, expiresAt } as const
+          : { status: "stale-origin" } as const;
+      }
+      const grantId = crypto.randomUUID();
+      const expiresAt = now + NATIVE_INK_GRANT_MS;
+      row.state.pending = { ...witness, grantId, expiresAt };
+      this.requireDatabaseHeadroom(row.size);
+      this.db.run(`UPDATE page_native_ink_origins SET state=?
+        WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`,
+        [JSON.stringify(row.state), ...key]);
+      return { status: "granted", grantId, expiresAt } as const;
+    });
+  }
+
+  readNativeInkOriginReceipt(user: string, doc: string, page: string, token: string,
+    enrollment: string, capture: string, sha256: string,
+  ) {
+    return this.db.transaction(() => {
+      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      if (scope.status !== "ready") return scope;
+      const receipt = this.nativeInkReceipt([user, doc, page, scope.device, enrollment], capture);
+      if (!receipt) return null;
+      return receipt.sha256 === sha256 ? receipt : { status: "reused-capture" } as const;
+    })();
+  }
+
+  private activeNativeInkGrant(state: NativeInkOriginState,
+    request: { grant: string; capture: string; sha256: string }, authority: string,
+  ) {
+    const grant = state.pending;
+    return grant && grant.authority === authority && grant.grantId === request.grant &&
+      grant.expiresAt > Date.now() && grant.generation === state.generation + 1 &&
+      grant.captureId === request.capture && grant.captureSha256 === request.sha256 ? grant : null;
+  }
+
+  preflightWitnessedNativeInk(user: string, doc: string, page: string, token: string,
+    request: { enrollment: string; grant: string; capture: string; sha256: string }, authority: string,
+  ) {
+    return this.db.transaction(() => {
+      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      if (scope.status !== "ready") return scope.status;
+      const key = [user, doc, page, scope.device, request.enrollment] as const;
+      const prior = this.nativeInkReceipt(key, request.capture);
+      if (prior) return prior.sha256 === request.sha256 ? null : "reused-capture";
+      const row = this.nativeInkOriginRow(...key);
+      return row?.active && this.activeNativeInkGrant(row.state, request, authority) ? null : "stale-origin";
+    })();
+  }
+
+  publishWitnessedNativeInk(user: string, doc: string, page: string, token: string,
+    request: { enrollment: string; grant: string; capture: string; sha256: string }, bytes: Uint8Array,
+    currentAuthority: string, admit: (bytes: number) => void, checkQuota: (before: number, after: number) => void,
+  ) {
+    return this.publishNativeInkOrigin(user, doc, page, () => {
+      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      if (scope.status !== "ready") return scope;
+      if (sha256hex(bytes) !== request.sha256) return { status: "reused-capture" } as const;
+      const key = [user, doc, page, scope.device, request.enrollment] as const;
+      const prior = this.nativeInkReceipt(key, request.capture);
+      if (prior) return prior.sha256 === request.sha256 ? { ...prior, changed: false }
+        : { status: "reused-capture" } as const;
+      const row = this.nativeInkOriginRow(...key);
+      if (!row?.active) return { status: "stale-origin" } as const;
+      const grant = this.activeNativeInkGrant(row.state, request, currentAuthority);
+      if (!grant) return { status: "stale-origin" } as const;
+      const marked = this.nativeInkOriginBytes(key, row.state.markedSha256);
+      const current = this.reconstructDevicePage(user, doc, page, true);
+      const published = new Set(this.db.query<{ ink_id: string }, [string, string, string, string, string]>(`
+        SELECT ink_id FROM page_native_ink_origin_seen
+        WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`).all(...key).map(item => item.ink_id));
+      const merge = mergeNativeInkOrigin(marked, bytes, current.bytes, row.state.marker, current.unmatchedErases, published);
+      if (!merge?.publishedIds.length) return { status: "unsupported-page" } as const;
+      if (grant.expiresAt <= Date.now()) return { status: "stale-origin" } as const;
+      const opSeq = this.latestOpSeq(user, doc, page);
+      const usage = this.usageBytes(user, "created");
+      const nativeSha256 = sha256hex(merge.bytes);
+      if (merge.changed) {
+        const overlay = this.overlayAtHead(user, doc, page, true);
+        const snapshot = encodeSnapshot(merge.bytes, overlay);
+        admit(snapshot.length + saveReceiptBytes(user, doc, page));
+        this.putSnapshot(user, doc, page, snapshot, false, opSeq, {
+          unmatchedErases: current.unmatchedErases,
+          textLineage: this.checkpointTextLineage(user, doc, page, current.revision),
+        });
+        this.recordOpChange(user, doc, page, "native-ink-origin");
+      }
+      const receipt: NativeInkReceipt = {
+        status: "merged", captureId: request.capture, sha256: request.sha256,
+        revision: this.deviceRevision(user, doc, page), nativeSha256,
+      };
+      row.state.generation = grant.generation;
+      delete row.state.pending;
+      const serialized = JSON.stringify(row.state);
+      const size = Buffer.byteLength(serialized) + 2048;
+      const body = JSON.stringify(receipt);
+      this.requireDatabaseHeadroom(size + Buffer.byteLength(body));
+      this.db.run(`UPDATE page_native_ink_origins SET state=?,size=?
+        WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`, [serialized, size, ...key]);
+      this.db.run(`INSERT INTO page_native_ink_origin_receipts
+        (user_id,doc,page,device,enrollment,capture,receipt,size) VALUES (?,?,?,?,?,?,?,?)`,
+        [...key, request.capture, body, Buffer.byteLength(body) + saveReceiptBytes(...key, request.capture)]);
+      const remember = this.db.query(`INSERT INTO page_native_ink_origin_seen
+        (user_id,doc,page,device,enrollment,ink_id) VALUES (?,?,?,?,?,?)`);
+      for (const id of merge.publishedIds) if (!published.has(id)) remember.run(...key, id);
+      checkQuota(usage, this.usageBytes(user, "created"));
+      return { ...receipt, changed: merge.changed };
+    });
+  }
+
   private stockNativeReceipt(user: string, doc: string, page: string, captureId: string, sha256: string) {
     const receipt = this.db.query<{ request_hash: string; merged: number }, [string, string, string, string]>(`
       SELECT request_hash, merged FROM page_snapshot_receipts
@@ -5317,14 +5627,32 @@ export class CloudStore {
   }
 
   putDocuments(userId: string, json: string): void {
-    if (this.storageReserve && !this.db.query("SELECT 1 FROM documents WHERE user_id=? AND json=?").get(userId, json)) {
-      this.requireDatabaseHeadroom(Buffer.byteLength(json));
-    }
-    this.db.run(
-      `INSERT INTO documents (user_id, json, updated_at) VALUES (?,?,?)
-             ON CONFLICT(user_id) DO UPDATE SET json=excluded.json, updated_at=excluded.updated_at`,
-      [userId, json, Date.now()],
-    );
+    const write = () => {
+      if (this.storageReserve && !this.db.query("SELECT 1 FROM documents WHERE user_id=? AND json=?").get(userId, json)) {
+        this.requireDatabaseHeadroom(Buffer.byteLength(json));
+      }
+      const active = this.db.query<{ doc: string; page: string }, [string]>(`
+        SELECT DISTINCT doc,page FROM page_native_ink_origins WHERE user_id=? AND active=1`).all(userId);
+      if (active.length) {
+        // Retiring, hiding or recreating an exact page UUID closes its old
+        // producer enrollment before the catalogue change can be observed.
+        const entries = nativeOriginCatalogue(json);
+        const pages = new Map<string, Set<string> | null>();
+        const invalidate = this.db.query(`UPDATE page_native_ink_origins SET active=0
+          WHERE user_id=? AND doc=? AND page=? AND active=1`);
+        for (const item of active) {
+          if (!pages.has(item.doc)) pages.set(item.doc, nativeOriginLivePages(entries, item.doc));
+          if (!pages.get(item.doc)?.has(item.page)) invalidate.run(userId, item.doc, item.page);
+        }
+      }
+      this.db.run(
+        `INSERT INTO documents (user_id, json, updated_at) VALUES (?,?,?)
+               ON CONFLICT(user_id) DO UPDATE SET json=excluded.json, updated_at=excluded.updated_at`,
+        [userId, json, Date.now()],
+      );
+    };
+    if (this.db.inTransaction) write();
+    else this.db.transaction(write).immediate();
   }
 
   /**
