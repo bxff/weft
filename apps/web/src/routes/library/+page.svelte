@@ -344,24 +344,17 @@
     let renameError = $state('')
     let renameBusy = $state(false)
     let renameSession: ReturnType<typeof importSession> | undefined
-    let moveExpanded = $state<Set<string>>(new Set())
-    const folderChildren = $derived.by(() => {
-        const m = new Map<string, DocumentInfo[]>()
-        for (const d of docs) {
-            if (d.type !== 'folder') continue
-            const parent = docs.some((x) => x.id === d.parent) ? d.parent : ''
-            const list = m.get(parent) ?? []
-            list.push(d)
-            m.set(parent, list)
-        }
-        for (const list of m.values()) list.sort((a, b) => a.name.localeCompare(b.name))
-        return m
-    })
-    function toggleMoveExpanded(id: string) {
-        const next = new Set(moveExpanded)
-        if (next.has(id)) next.delete(id)
-        else next.add(id)
-        moveExpanded = next
+    let moveFolder = $state('')
+    let moveLocation: HTMLSpanElement | undefined = $state()
+    const movePath = $derived([{ id: '', name: 'Library' }, ...folderPath(moveFolder)])
+    const moveFolders = $derived(docs.filter(doc => doc.type === 'folder' && (
+        doc.parent === moveFolder || (!moveFolder && !docs.some(parent => parent.id === doc.parent))
+    )).sort((a, b) => a.name.localeCompare(b.name)))
+
+    async function browseMoveFolder(id: string) {
+        moveFolder = id
+        await tick()
+        moveLocation?.focus()
     }
 
     async function openCardDialog(kind: 'rename' | 'move', doc: DocumentInfo) {
@@ -369,13 +362,14 @@
         cardAction = { kind, doc }
         renameValue = doc.name
         renameError = ''
+        moveFolder = folderPath(doc.parent).at(-1)?.id ?? ''
         await tick()
         if (!cardAction || scope !== viewScope || scope !== libraryViewScope()) return
         cardDialog?.showModal()
         if (kind === 'rename') {
             renameField?.focus()
             renameField?.select()
-        }
+        } else moveLocation?.focus()
     }
 
     function closeCardDialog() {
@@ -414,8 +408,10 @@
 
     async function pickMoveDestination(parent: string) {
         const action = cardAction
+        if (action?.kind !== 'move' || viewScope !== libraryViewScope() ||
+            (parent && !docs.some(doc => doc.id === parent && doc.type === 'folder'))) return
         closeCardDialog()
-        if (action?.kind === 'move' && viewScope === libraryViewScope()) await moveDoc(action.doc.id, parent)
+        await moveDoc(action.doc.id, parent)
     }
 
     // New notebook / folder via an inline name field. The daemon materializes
@@ -624,17 +620,20 @@
         // A remote move or deletion can remove the card while its review is open.
         if (revision && !notebooks.some(doc => doc.id === revision?.original.id && doc.pages.length)) revision = null
     })
-    const breadcrumb = $derived.by(() => {
+    function folderPath(id: string) {
         const trail: { id: string; name: string }[] = []
-        let cursor = currentFolder
-        while (cursor) {
-            const folder = docs.find((d) => d.id === cursor)
+        const visited = new Set<string>()
+        let cursor = id
+        while (cursor && !visited.has(cursor)) {
+            const folder = docs.find((d) => d.type === 'folder' && d.id === cursor)
             if (!folder) break
+            visited.add(cursor)
             trail.unshift({ id: folder.id, name: folder.name })
             cursor = folder.parent
         }
         return trail
-    })
+    }
+    const breadcrumb = $derived(folderPath(currentFolder))
 
     // The caption shows the sort value when it adds to the page count.
     function sortCaption(doc: DocumentInfo): string {
@@ -1071,7 +1070,7 @@
         {/key}
     {/if}
     {#if viewScope}
-        <dialog bind:this={cardDialog} class="wf-dialog" aria-labelledby="library-action-title"
+        <dialog bind:this={cardDialog} class="wf-dialog wf-library-dialog" aria-labelledby="library-action-title"
             data-testid={cardAction?.kind === 'move' ? 'move-dialog' : undefined}
             oncancel={event => {
                 event.preventDefault()
@@ -1094,50 +1093,45 @@
                     {#if renameError}<p class="mt-2" role="alert">{renameError}</p>{/if}
                     <div class="wf-dialog-actions">
                         <button type="button" class="wf-dialog-button" onclick={closeCardDialog} disabled={renameBusy}>Cancel</button>
-                        <button type="submit" class="wf-dialog-button" disabled={renameBusy || !renameValue.trim() || renameValue.trim() === cardAction.doc.name}>
+                        <button type="submit" class="wf-dialog-button wf-library-dialog-primary" disabled={renameBusy || !renameValue.trim() || renameValue.trim() === cardAction.doc.name}>
                             {renameBusy ? 'Renaming…' : 'Rename'}
                         </button>
                     </div>
                 </form>
             {:else if cardAction?.kind === 'move'}
-                <h3 id="library-action-title">Move to folder</h3>
-                <p class="wf-library-move-name">{cardAction.doc.name}</p>
-                {#snippet moveDestination(id: string, name: string, depth: number)}
-                    {@const children = folderChildren.get(id) ?? []}
-                    {@const expanded = moveExpanded.has(id)}
-                    <li>
-                        <div class="wf-library-move-row" style:--folder-depth={depth}>
-                            {#if id && children.length}
-                                <button type="button" class="wf-library-move-expand" aria-expanded={expanded}
-                                    aria-label={`${expanded ? 'Collapse' : 'Expand'} ${name}`}
-                                    onclick={() => toggleMoveExpanded(id)}>
-                                    {#if expanded}<ChevronDown size={16} />{:else}<ChevronRight size={16} />{/if}
-                                </button>
-                            {:else}
-                                <span></span>
-                            {/if}
-                            <button type="button" class="wf-library-move-destination" title={name}
-                                disabled={cardAction?.doc.parent === id} data-testid={`move-dest-${id || 'root'}`}
-                                onclick={() => void pickMoveDestination(id)}>
-                                <FolderClosed size={18} aria-hidden="true" />
-                                <span class="truncate">{name}</span>
-                                {#if cardAction?.doc.parent === id}<span class="ml-auto text-xs">Current</span>{/if}
-                            </button>
-                        </div>
-                        {#if !id || expanded}
-                            <ul>
-                                {#each children as folder (folder.id)}
-                                    {@render moveDestination(folder.id, folder.name, depth + 1)}
-                                {/each}
-                            </ul>
+                <h3 id="library-action-title">Move {cardAction.doc.type === 'notebook' ? 'notebook' : 'file'}</h3>
+                <p class="wf-library-move-name" title={cardAction.doc.name}>{cardAction.doc.name}</p>
+                <nav class="wf-library-move-path" aria-label="Destination path">
+                    {#each movePath as folder, index (folder.id)}
+                        {#if index > 0}<ChevronRight size={14} aria-hidden="true" />{/if}
+                        {#if index === movePath.length - 1}
+                            <span bind:this={moveLocation} tabindex="-1" aria-current="location" title={folder.name}>{folder.name}</span>
+                        {:else}
+                            <button type="button" onclick={() => void browseMoveFolder(folder.id)} title={folder.name}>{folder.name}</button>
                         {/if}
-                    </li>
-                {/snippet}
-                <ul class="wf-library-move-list" aria-label="Destination folders">
-                    {@render moveDestination('', 'Library', 0)}
-                </ul>
+                    {/each}
+                </nav>
+                {#if moveFolders.length}
+                    <ul class="wf-library-move-list" aria-label="Folders">
+                        {#each moveFolders as folder (folder.id)}
+                            <li>
+                                <button type="button" class="wf-library-folder" title={folder.name}
+                                    onclick={() => void browseMoveFolder(folder.id)}>
+                                    <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
+                                    <span class="wf-library-folder-name">{folder.name}</span>
+                                    <ChevronRight size={16} class="ml-auto shrink-0" aria-hidden="true" />
+                                </button>
+                            </li>
+                        {/each}
+                    </ul>
+                {:else}
+                    <p class="wf-library-move-empty">No subfolders</p>
+                {/if}
                 <div class="wf-dialog-actions">
                     <button type="button" class="wf-dialog-button" onclick={closeCardDialog}>Cancel</button>
+                    <button type="button" class="wf-dialog-button wf-library-dialog-primary"
+                        disabled={cardAction.doc.parent === moveFolder}
+                        onclick={() => void pickMoveDestination(moveFolder)}>Move here</button>
                 </div>
             {/if}
         </dialog>
