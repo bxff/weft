@@ -32,7 +32,7 @@ Disconnecting the tablet leaves the hosted copy in place.
 
 Choose **Download synced notebooks** in [Settings](/settings) for a copy of your visible synced notebooks, browser edits, and available source files. Tablet-only files and edit history are excluded.
 
-To close your hosted account, choose **Delete account**, then type `DELETE` in the confirmation dialog. Your tablet keeps its notebooks. Scheduled backups normally rotate within about a day. Weft keeps a deletion record so restoring a backup won’t reopen your account. If the button is unavailable, you can [request deletion by email](/privacy).
+To close your hosted account, choose **Delete account**, then enter your account email in the confirmation dialog. Your tablet keeps its notebooks. Scheduled backups normally rotate within about a day. Weft keeps a deletion record so restoring a backup won’t reopen your account. If the button is unavailable, you can [request deletion by email](/privacy).
 
 ### Can I use my own server?
 

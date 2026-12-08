@@ -374,6 +374,12 @@ export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal)
     }
 }
 
+/** Read the current Clerk email only for the account captured by this action. */
+export function guardedAccountEmail(scope: GuardedPageScope): string | null {
+    if (!scope.clerkAccount || guardedPageScope()?.key !== scope.key) return null
+    return activeClerk()?.user?.primaryEmailAddress?.emailAddress.trim() || null
+}
+
 export async function guardedBearer(scope: GuardedPageScope): Promise<string | null> {
     if (guardedPageScope()?.key !== scope.key) return null
     const token = await getAuthToken()

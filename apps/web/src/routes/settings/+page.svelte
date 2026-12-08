@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { LogOut } from '@lucide/svelte'
     import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange, clerkPublishableKey } from '$lib/settings'
     import { libraryCacheScope } from '$lib/library-cache'
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
@@ -300,6 +301,13 @@
     }
 </script>
 
+{#snippet signOutRow()}
+    <button type="button" class="wf-account-row" onclick={() => void signOut().then(refreshUser)}>
+        <LogOut size={17} aria-hidden="true" />
+        <span>Sign out</span>
+    </button>
+{/snippet}
+
 <svelte:head>
     <title>Settings · weft</title>
 </svelte:head>
@@ -315,13 +323,13 @@
         <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
         {#if clerkEnabled()}
             {#if userLabel}
-                <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2">
-                    <p class="min-w-0 text-sm text-gray-b [overflow-wrap:anywhere]">
-                        Signed in as <span style="color: var(--gray-f)">{userLabel}</span>
+                <div class="wf-account-card">
+                    <p class="wf-account-identity">
+                        Signed in as <span>{userLabel}</span>
                     </p>
-                    <button type="button" onclick={() => void signOut().then(refreshUser)} class="wf-settings-action">Sign out</button>
+                    {@render signOutRow()}
+                    <AccountDataControls />
                 </div>
-                <AccountDataControls />
                 {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
                     <WeftPlusBilling />
                 {/if}
@@ -337,11 +345,11 @@
         {:else}
             <!-- Self-host: shared-password session (no Clerk). -->
             {#if userLabel}
-                <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2">
-                    <p class="min-w-0 text-sm text-gray-b [overflow-wrap:anywhere]">
-                        Signed in to your <span style="color: var(--gray-f)">self-hosted</span> server.
+                <div class="wf-account-card">
+                    <p class="wf-account-identity">
+                        Signed in to your <span>self-hosted</span> server.
                     </p>
-                    <button type="button" onclick={() => void signOut().then(refreshUser)} class="wf-settings-action">Sign out</button>
+                    {@render signOutRow()}
                 </div>
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">
