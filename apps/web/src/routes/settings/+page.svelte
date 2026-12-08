@@ -308,10 +308,6 @@
     </button>
 {/snippet}
 
-<svelte:head>
-    <title>Settings · weft</title>
-</svelte:head>
-
 <div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
