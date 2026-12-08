@@ -31,6 +31,12 @@ A separate five-run phase breakdown of the faster path measured 97 ms for synthe
 
 The dense open still exceeds one second. These measurements cover the current Weft paint path with faster preparation. The exact raster entry point runs independently of that path.
 
+## Cold application navigation
+
+The built application opened the existing public 3,287-stroke fixture in a median of 799 ms over loopback and 2,312 ms with a shaped 10 Mbps connection and 80 ms latency. There were three fresh profiles per link. The editor used the existing Weft ink paint path. On the shaped link, the document request started about 1,257 ms after navigation and finished at 1,878 ms. The drawing body was 668,268 transfer bytes.
+
+Start the authenticated document request earlier and overlap it with the editor bundle. To support genuinely cold dense pages over slower links, prioritize the initial viewport in the document payload, projection and exact painting. A prefetched tile or page cache has a separate budget and measurement.
+
 ## Gates for the exact ink surface
 
 - **Cold open under one second.** Start at navigation with an empty page and tile cache. Report recent-page cache hits separately. Measure retrieval, parsing, record projection, viewport paint and editor readiness. The dense editor-only benchmark can isolate CPU and paint work. Confirm the result with the built application and representative pages.
