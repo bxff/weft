@@ -14,6 +14,7 @@
     let host = $state('10.11.99.1')
     let copied = $state(false)
     let backupConfirmed = $state(false)
+    let legacyTablet = $state(false)
     // Setup parameters (map 1:1 to weft CLI flags).
     let autoUpdate = $state(true) //   --no-auto-reinstall when off: boot-guard self-heal after OTA
     // --store-timeout -> XOCHITL_STORE_TIMEOUT (xochitl.service drop-in): how
@@ -80,7 +81,8 @@
     }
 
     const command = $derived(
-        `bunx @bxff/weft setup --host root@${host} --cloud ${server || '<your-server>'}` +
+        (legacyTablet ? 'bun apps/cli/src/cli.ts setup --experimental-rm2' : 'bunx @bxff/weft setup') +
+            ` --host root@${host} --cloud ${server || '<your-server>'}` +
             ` --token ${token ?? '<TOKEN>'} --store-timeout ${storeTimeout}` +
             (autoUpdate ? '' : ' --no-auto-reinstall'),
     )
@@ -113,26 +115,32 @@
 
         <nav class="setup-nav" aria-label="Setup steps">
             <a href="#prepare">1. Prepare</a>
-            <a href="#backup">2. Back up</a>
-            <a href="#developer-mode">3. Developer Mode</a>
-            <a href="#restore">4. Restore</a>
-            <a href="#connect">5. Connect</a>
-            <a href="#install">6. Install</a>
-            <a href="#first-sync">7. First sync</a>
+            {#if !legacyTablet}
+                <a href="#backup">2. Back up</a>
+                <a href="#developer-mode">3. Developer Mode</a>
+                <a href="#restore">4. Restore</a>
+            {/if}
+            <a href="#connect">{legacyTablet ? '2. SSH' : '5. Connect'}</a>
+            <a href="#install">{legacyTablet ? '3. Install' : '6. Install'}</a>
+            <a href="#first-sync">{legacyTablet ? '4. First sync' : '7. First sync'}</a>
         </nav>
 
-        <p class="setup-note"><strong>Back up before enabling Developer Mode.</strong> It factory-resets the Paper Pro.</p>
-
+        {#if legacyTablet}
+            <p class="setup-note"><strong>reMarkable 1 or 2.</strong> No reset or Developer Mode is needed. Weft support is experimental.
+                <button type="button" class="wf-link cursor-pointer" onclick={() => (legacyTablet = false)}>Switch to Paper Pro instructions</button>
+            </p>
+        {:else}
+            <p class="setup-note"><strong>Paper Pro:</strong> Back up before enabling Developer Mode. Enabling it resets the tablet.</p>
+            <p class="setup-note">Using a reMarkable 1 or 2?
+                <a href="#connect" class="wf-link" onclick={() => { legacyTablet = true; backupConfirmed = false }}>Skip backup and reset; go to SSH</a>.
+            </p>
+        {/if}
         <details class="setup-options setup-models">
             <summary>Which tablets are supported?</summary>
             <p class="mt-2">
-                <span style="color: var(--gray-b)">Supported today: reMarkable Paper Pro.</span>
-                reMarkable 1 and 2 have experimental builds that haven't been verified on real
-                hardware yet: the installer asks for an explicit
-                <code class="wf-icode">--experimental-rm2</code> flag, and if the firmware looks
-                incompatible weft refuses to take over sync and leaves the tablet stock. On rM1/2
-                there's no developer mode and nothing gets erased; the SSH password is already on
-                the device under Settings &rsaquo; Help &rsaquo; Copyrights and licenses.
+                Weft supports Paper Pro; reMarkable 1 and 2 builds are experimental and have not been verified on real hardware.
+                Paper Pro, Paper Pro Move, and Paper Pure require a factory reset to enable Developer Mode.
+                This walkthrough shows Paper Pro; the other newer models are not verified for Weft.
             </p>
         </details>
 
@@ -198,6 +206,7 @@
             </p>
         {/if}
 
+        {#if !legacyTablet}
         <TabletBackup bind:acknowledged={backupConfirmed} />
 
         <section id="developer-mode" class="setup-reset" aria-label="Developer Mode">
@@ -241,7 +250,16 @@
             Keep the backup on your computer.
         </p>
 
-        <h2 id="connect" class="setup-step">5. Connect the tablet.</h2>
+        {/if}
+
+        <h2 id="connect" class="setup-step">{legacyTablet ? '2. Connect over SSH.' : '5. Connect the tablet.'}</h2>
+        {#if legacyTablet}
+            <p class="mt-2 mb-4">
+                Connect the tablet with a USB data cable. On the tablet, open
+                <strong>Settings › Help › Copyrights and licenses</strong> and look under
+                <strong>GPLv3 Compliance</strong> for the SSH password. Keep it private.
+            </p>
+        {:else}
         <h3 class="setup-substep">5.1. Connect to Wi-Fi.</h3>
         <p class="mt-2 mb-4">
             Open <strong>Settings › Wi-Fi</strong> and join your network. Look for it under Connected to.
@@ -268,6 +286,8 @@
         <p class="my-2">
             <a href="https://support.remarkable.com/s/article/Developer-mode#how-to-find-your-ssh-username-and-password" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s SSH credential instructions</a>
         </p>
+
+        {/if}
 
         <label class="my-4 block">
             <span class="text-gray-7">Tablet address</span>
@@ -304,7 +324,14 @@
             </div>
         </details>
 
-        <h2 id="install" class="setup-step">6. Run the installer.</h2>
+        <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
+        {#if legacyTablet}
+            <p class="mt-2 mb-4">
+                Open a current <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a> and
+                run <code class="wf-icode">bun install</code>. The command below opts into the experimental
+                reMarkable 1/2 build.
+            </p>
+        {/if}
         <p class="mt-2 mb-4">
             Run this command in Terminal. Enter the tablet’s SSH password when asked.
             Don’t share the command: it contains your tablet’s sync token.
@@ -318,7 +345,7 @@
             </button>
         </div>
 
-        <h2 id="first-sync" class="setup-step">7. Check your first sync.</h2>
+        <h2 id="first-sync" class="setup-step">{legacyTablet ? '4. Check your first sync.' : '7. Check your first sync.'}</h2>
         <p class="mt-2 mb-4">
             Keep the tablet awake and on Wi-Fi. <a href="/library?setup=1" class="wf-link">Check your library</a>.
             Notebook names may appear first. Open a notebook and check that its pages and ink load.
