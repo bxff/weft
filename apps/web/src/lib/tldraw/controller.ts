@@ -17,6 +17,7 @@ import {
     isShapeId,
     Mat,
     T,
+    getIndexBelow,
     getIndicesBetween,
     isPageId,
     type IndexKey,
@@ -2566,7 +2567,14 @@ export class StudioController {
         }
         this.remote(() => {
             if (existing) this.editor.updateShape(record as never)
-            else this.editor.createShape(record as never)
+            else {
+                // Native ink paints above the root text. Insert the column
+                // beneath existing page shapes even when ink projected first.
+                const parentId = this.editor.getCurrentPageId()
+                const [firstId] = this.editor.getSortedChildIdsForParent(parentId)
+                const index = getIndexBelow(firstId ? this.editor.getShape(firstId)?.index : null)
+                this.editor.createShape({ ...record, parentId, index } as never)
+            }
         })
         // Pending ops can mutate the working block in place. Retain its bytes,
         // not a reference that would change under an open editor.

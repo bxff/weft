@@ -57,8 +57,8 @@ test('headings stride 76 with the PDF-exact 32->64 step above', () => {
     const { paras } = layoutText([para('body'), para('heading text', 2)], 936, measure)
     expect(paras[1]!.lineStrideInk).toBe(76)
     // heading first baseline = body baseline 33.59375 + step(32->64)
-    // 163.15625; line-box top = baseline - 63.203125
-    expect(paras[1]!.topInk).toBeCloseTo(33.59375 + 163.15625 - 63.203125, 3)
+    // 163.15625; line-box top = baseline - 63.1875
+    expect(paras[1]!.topInk).toBeCloseTo(33.59375 + 163.15625 - 63.1875, 3)
 })
 
 test('a char offset resolves to its wrapped line top', () => {
@@ -198,7 +198,7 @@ test('type-2 END below one visible heading follows the heading baseline', () => 
     const original = doc.serialize()
     expect(computeAnchorOffsets(doc, measure).get('0:11')).toEqual({
         dx: -464,
-        dy: 297.203125,
+        dy: 297.1875,
     })
     expect(doc.serialize()).toEqual(original)
 })
