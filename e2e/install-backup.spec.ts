@@ -19,12 +19,9 @@ test('reset directions require both a prepared command and a backup acknowledgem
     await expect(yes).toBeChecked()
     await expect(reset).toHaveCount(0)
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
-    await expect(backup.getByText('bun apps/cli/src/desktop.ts', { exact: true })).toBeVisible()
-    const terminal = backup.getByText('Back up from Terminal instead', { exact: true })
     const scan = backup.getByText('bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"')
-    await expect(scan).toBeHidden()
-    await terminal.press('Enter')
     await expect(scan).toBeVisible()
+    await expect(backup.getByText('bun apps/cli/src/desktop.ts', { exact: true })).toHaveCount(0)
     await expect(backup.getByText('bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"')).toBeVisible()
     await expect(backup.getByRole('link', { name: /turn on the stock USB web interface/i })).toHaveAttribute(
         'href',
@@ -33,7 +30,7 @@ test('reset directions require both a prepared command and a backup acknowledgem
     await expect(backup.getByRole('link', { name: 'http://10.11.99.1' })).toHaveAttribute('href', 'http://10.11.99.1')
     await expect(backup.getByText('.rmdoc', { exact: true })).toBeVisible()
     await expect(backup.getByText('100 MB per file')).toBeVisible()
-    await expect(backup.getByText('Verify saved backup', { exact: true })).toBeVisible()
+    await expect(backup.getByText('A successful backup is not a test restore.', { exact: false })).toBeVisible()
     const generalScreenshot = backup.getByRole('img', { name: /Paper Pro General settings, with the Storage row marked/ })
     const usbScreenshot = backup.getByRole('img', { name: /Paper Pro Storage, with the USB web interface row marked/ })
     for (const screenshot of [generalScreenshot, usbScreenshot]) {

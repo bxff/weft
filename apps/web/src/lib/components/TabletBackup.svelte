@@ -42,36 +42,23 @@
         </p>
         <PaperProSetupFigure screen="storage" caption="The switch appears when USB is connected." />
 
-        <h3 class="backup-subhead">2.3. Save your notebooks.</h3>
+        <h3 class="backup-subhead">2.3. Back up from Terminal.</h3>
         <p class="my-2">
-            Download cloud-only notebooks to the tablet first. Export <code class="wf-icode">.rmdoc</code>
-            files from the USB web interface. PDFs don’t preserve editable ink.
-            Without Connect, some notebooks outside the
-            <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription"
-                class="wf-link" target="_blank" rel="noreferrer">50-day sync window</a>
-            may exist only on the tablet.
+            On the tablet, download any cloud-only notebooks first. Without Connect, some notebooks outside
+            the <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription"
+                class="wf-link" target="_blank" rel="noreferrer">50-day sync window</a> may exist only on the tablet.
         </p>
         <p class="my-2">
-            To back up in bulk, open a current <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a>
-            in Terminal and run:
+            Open a current <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a>
+            in Terminal and run these commands. Use a new backup folder outside the checkout.
         </p>
-        <code class="wf-code"><span class="line">bun install</span><span class="line">bun apps/cli/src/desktop.ts</span></code>
-        <p class="my-2">In the backup wizard, choose a new folder on your computer, then scan and save the archives.</p>
-        <details class="backup-terminal">
-            <summary>Back up from Terminal instead</summary>
-            <code class="wf-code"><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
-            <p class="my-2">Use a new folder outside the checkout. The dry run checks what can be backed up without saving files.</p>
-        </details>
+        <code class="wf-code"><span class="line">bun install</span><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
+        <p class="my-2">The dry run lists files; only the last command saves them.</p>
         <h3 class="backup-subhead">2.4. Check the backup before resetting.</h3>
         <p class="my-2">
-            <strong>Weft wizard or Terminal backup:</strong> Open the wizard, enter the full path to
-            the folder you saved, and choose <strong>Verify saved backup</strong>. This checks the saved
-            files, not whether they can be restored to the tablet.
-        </p>
-        <p class="my-2">
-            <strong>Manual USB export:</strong> Check that you have an editable
-            <code class="wf-icode">.rmdoc</code> for every notebook you need. Manual exports don’t use
-            the Weft verifier.
+            The backup command checks each editable <code class="wf-icode">.rmdoc</code> archive as it saves
+            it. Check the Terminal summary and the report in the backup folder. Make sure all the
+            notebooks you need were saved. A successful backup is not a test restore.
         </p>
         <p class="my-2">
             USB import accepts up to <strong>100 MB per file</strong>. Don’t reset if a file is missing or
@@ -97,8 +84,5 @@
         color: var(--gray-f);
         font-weight: 600;
     }
-
-    .backup-terminal { margin-block: 0.75rem; }
-    .backup-terminal summary { cursor: pointer; color: var(--gray-b); }
 
 </style>
