@@ -124,70 +124,61 @@
     }
 </script>
 
-{#if enabled || canDelete}
-<section class="mt-10 border-t pt-8" style="border-color: var(--gray-2)" aria-labelledby="settings-data-title">
-    <h2 id="settings-data-title" class="text-2xl font-normal text-gray-f">Your data</h2>
+{#if enabled}
+    <div class="mt-4">
+        <button type="button" class="wf-link cursor-pointer text-[14px] disabled:cursor-default disabled:opacity-60"
+            aria-describedby="account-export-description" onclick={() => void download()} disabled={busy}>
+            {busy ? 'Preparing download…' : 'Download synced notebooks'}
+        </button>
+        <p id="account-export-description" class="mt-1 text-[13px] leading-relaxed text-gray-7">
+            Exports notebooks stored on Weft. Tablet-only items and edit history aren’t included.
+        </p>
+        <details class="mt-1.5 max-w-[62ch] text-[13px] text-gray-7">
+            <summary class="w-fit cursor-pointer">What’s included?</summary>
+            <p class="mt-2 leading-relaxed">
+                Includes browser edits, available source files, and templates. Skips On tablet,
+                Fetching, excluded and trashed items, and edit history.
+            </p>
+        </details>
+        {#if status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
+        {#if error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
+    </div>
+{/if}
 
-    {#if enabled}
-        <div class="mt-2">
-            <p id="account-export-description" class="text-[14px] leading-relaxed text-gray-7">
-                Download a copy of the notebooks stored on Weft. Tablet-only items and edit history aren’t included.
+{#if canDelete}
+    <div class="mt-4">
+        <button type="button" class="wf-link cursor-pointer text-[14px]" style="color: var(--red)"
+            aria-haspopup="dialog" onclick={beginDeletion}>
+            Delete account
+        </button>
+        {#if emailUnavailable}
+            <p class="wf-account-feedback" role="status">
+                We couldn’t verify an email for this account. You can <a class="wf-link" href="/privacy">request deletion by email</a>.
             </p>
-            <details class="mt-2 max-w-[62ch] text-[13px] text-gray-7">
-                <summary class="w-fit cursor-pointer">What’s included?</summary>
-                <p class="mt-2 leading-relaxed">
-                    Includes browser edits, available source files, and templates. Skips On tablet,
-                    Fetching, excluded and trashed items, and edit history.
-                </p>
-            </details>
-            <button type="button" class="wf-link mt-3 cursor-pointer text-[14px] disabled:cursor-default disabled:opacity-60"
-                aria-describedby="account-export-description" onclick={() => void download()} disabled={busy}>
-                {busy ? 'Preparing download…' : 'Download synced notebooks'}
-            </button>
-            {#if status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
-            {#if error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
-        </div>
-    {/if}
-
-    {#if canDelete}
-        <div class={enabled ? 'mt-5 border-t pt-4' : 'mt-2'} style="border-color: var(--gray-2)">
-            <p class="text-[14px] leading-relaxed text-gray-7">
-                Permanently delete your hosted account and synced notebooks.
-            </p>
-            <button type="button" class="wf-link mt-2 cursor-pointer text-[14px]" style="color: var(--red)"
-                aria-haspopup="dialog" onclick={beginDeletion}>
-                Delete account
-            </button>
-            {#if emailUnavailable}
-                <p class="wf-account-feedback" role="status">
-                    We couldn’t verify an email for this account. You can <a class="wf-link" href="/privacy">request deletion by email</a>.
-                </p>
-            {/if}
-            {#if deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
-        </div>
-        <dialog bind:this={dialog} class="wf-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
-            oncancel={(event) => { if (deleting) event.preventDefault() }}
-            onclose={clearConfirmation}>
-            <h3 id="account-delete-title">Delete your hosted account?</h3>
-            <p id="account-delete-description">
-                This permanently deletes your hosted account and synced notebooks. Copies on your tablet, in browsers,
-                and in backups may remain.
-            </p>
-            <form onsubmit={(event) => { event.preventDefault(); void deleteConfirmed() }}>
-                <label class="block">
-                    Enter your account email to confirm
-                    <input class="wf-dialog-input" type="email" bind:value={emailInput} disabled={deleting}
-                        aria-describedby="account-delete-email" autocomplete="off" autocapitalize="off" spellcheck={false} />
-                    <span id="account-delete-email" class="wf-account-description mt-2 block">{confirmation?.email}</span>
-                </label>
-                <div class="wf-dialog-actions">
-                    <button type="button" class="wf-dialog-button" onclick={() => dialog?.close()} disabled={deleting}>Cancel</button>
-                    <button type="submit" class="wf-dialog-button wf-dialog-button--confirm" disabled={deleting || !emailMatches}>
-                        {deleting ? 'Deleting account…' : 'Delete account'}
-                    </button>
-                </div>
-            </form>
-        </dialog>
-    {/if}
-</section>
+        {/if}
+        {#if deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
+    </div>
+    <dialog bind:this={dialog} class="wf-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
+        oncancel={(event) => { if (deleting) event.preventDefault() }}
+        onclose={clearConfirmation}>
+        <h3 id="account-delete-title">Delete your hosted account?</h3>
+        <p id="account-delete-description">
+            This permanently deletes your hosted account and synced notebooks. Copies on your tablet, in browsers,
+            and in backups may remain.
+        </p>
+        <form onsubmit={(event) => { event.preventDefault(); void deleteConfirmed() }}>
+            <label class="block">
+                Enter your account email to confirm
+                <input class="wf-dialog-input" type="email" bind:value={emailInput} disabled={deleting}
+                    aria-describedby="account-delete-email" autocomplete="off" autocapitalize="off" spellcheck={false} />
+                <span id="account-delete-email" class="wf-account-description mt-2 block">{confirmation?.email}</span>
+            </label>
+            <div class="wf-dialog-actions">
+                <button type="button" class="wf-dialog-button" onclick={() => dialog?.close()} disabled={deleting}>Cancel</button>
+                <button type="submit" class="wf-dialog-button wf-dialog-button--confirm" disabled={deleting || !emailMatches}>
+                    {deleting ? 'Deleting account…' : 'Delete account'}
+                </button>
+            </div>
+        </form>
+    </dialog>
 {/if}

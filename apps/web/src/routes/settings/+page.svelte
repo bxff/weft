@@ -314,8 +314,8 @@
     <h1 class="mt-4 mb-6 text-2xl font-medium text-gray-f">Settings</h1>
 
     <!-- Account -->
-    <section>
-        <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
+    <section aria-labelledby="settings-account-title">
+        <h2 id="settings-account-title" style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
         {#if clerkEnabled()}
             {#if userLabel}
                 <div class="mt-2 flex flex-wrap items-baseline gap-x-6 gap-y-1">
@@ -324,6 +324,7 @@
                     </p>
                     {@render signOutAction()}
                 </div>
+                <AccountDataControls />
                 {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
                     <WeftPlusBilling />
                 {/if}
@@ -560,10 +561,6 @@
             {saved ? 'Saved, reloading…' : 'Save & reload →'}
         </button>
     </section>
-
-    {#if clerkEnabled() && userLabel}
-        <AccountDataControls />
-    {/if}
   </main>
 
   <SiteFooter />
