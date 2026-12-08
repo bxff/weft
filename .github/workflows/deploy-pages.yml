@@ -95,7 +95,8 @@ jobs:
           bun run build
           test -s build/index.html
           test -s build/library.html
-          node ../../scripts/prepare-pages-library.mjs
+          test ! -e build/_worker.js
+          test ! -e build/_routes.json
           node ../../scripts/pages-smoke.mjs stamp build "$DEPLOY_SHA"
 
       - name: Install the pinned deploy tool without credentials

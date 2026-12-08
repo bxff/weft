@@ -1,7 +1,7 @@
 /** Transport singleton. The app always talks to a cloud server (hosted or
  *  self-hosted) with a bearer token; the tablet is a sync agent, not an app server. */
 import { HttpTransport, EngineFailure, type DocumentInfo, type Transport } from '@weft/sync-engine'
-import { connection, isManagedHosted, watchRelayChange } from './settings'
+import { connection, watchRelayChange } from './settings'
 import { getAuthToken, guardedBearer, isKnownSignedOut, libraryViewScope, type GuardedPageScope } from './auth'
 import { cacheDocumentList, clearCachedDocumentList, readCachedDocumentList } from './library-cache'
 
@@ -17,7 +17,6 @@ export function transport(): HttpTransport {
         const transport = new HttpTransport({
             baseUrl: relay,
             scopeForBearer: libraryViewScope,
-            documentListBaseUrl: isManagedHosted() ? window.location.origin : undefined,
             getAuthToken: async () => {
                 if (connection().cloudUrl !== relay) throw new EngineFailure({ _tag: 'Unauthorized' })
                 const token = await getAuthToken()
