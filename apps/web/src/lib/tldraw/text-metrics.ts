@@ -184,6 +184,8 @@ export function canvasMeasure(): MeasureFn {
         // and non-browser consumers use the same estimate as no measurer.
         if (ctx === undefined) {
             ctx = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d')
+            // Match the saved SVG's fractional fallback advances.
+            if (ctx) ctx.textRendering = 'geometricPrecision'
         }
         if (!ctx) return 0.55 * Number(font.match(/([\d.]+)px/)?.[1] ?? BODY_PX)
         ctx.font = font
