@@ -1,0 +1,979 @@
+//! Retain stable native page versions for their paired Weft account. Only stock and
+//! Xochitl write the native store. Inotify and D-Bus notifications wake a
+//! scan; neither is a proof of which revision produced the bytes.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::fd::AsRawFd,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use notify::{RecursiveMode, Watcher};
+use serde_json::Value;
+use tokio::sync::Notify;
+
+use crate::{
+    cloud::CloudConfig,
+    native_capture::open_at,
+    stock_events::{StockEvents, StockWake},
+    stock_intake::{uuid, StockIntake},
+    store::{sha256_hex, sync_directory, FileStamp},
+};
+
+const MAX_PAGE: u64 = 32 << 20;
+const MAX_CATALOGUE: u64 = 4 << 20;
+const MAX_OUTBOX: u64 = 256 << 20;
+const RESERVE: u64 = 64 << 20;
+const PREPARING: &str = ".stock-preparing.";
+const MAX_PARENTS: usize = 128;
+const MAX_CONTEXT: u64 = (37 * MAX_PARENTS) as u64;
+const MAX_CAPTURE: u64 = MAX_PAGE + MAX_CONTEXT;
+type Ancestors = BTreeSet<String>;
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+}
+
+fn private_directory(path: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => sync_directory(
+            path.parent()
+                .ok_or_else(|| invalid("missing state parent"))?,
+        )?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    let meta = directory(path)?.metadata()?;
+    if path.canonicalize()? != path
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(invalid("stock observation state must be private"));
+    }
+    Ok(())
+}
+
+fn file_stamp(file: &File, limit: u64) -> io::Result<FileStamp> {
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 || m.len() > limit {
+        return Err(invalid("unsupported native file"));
+    }
+    FileStamp::from_metadata(&m).ok_or_else(|| invalid("file identity unavailable"))
+}
+
+fn read_stable(dir: &File, name: &str, limit: u64) -> io::Result<(FileStamp, Vec<u8>)> {
+    let file = open_at(dir, OsStr::new(name), libc::O_RDONLY)?;
+    let before = file_stamp(&file, limit)?;
+    let mut bytes = vec![];
+    (&file).take(limit + 1).read_to_end(&mut bytes)?;
+    let after = open_at(dir, OsStr::new(name), libc::O_RDONLY)?;
+    if bytes.len() as u64 > limit
+        || bytes.len() as u64 != file.metadata()?.len()
+        || before != file_stamp(&after, limit)?
+    {
+        return Err(invalid("native file changed during capture"));
+    }
+    Ok((before, bytes))
+}
+
+#[derive(PartialEq, Eq)]
+struct Catalogue {
+    members: Vec<String>,
+    ancestors: Ancestors,
+    stamps: Vec<(String, FileStamp)>,
+}
+
+impl Catalogue {
+    fn read(root: &File, doc: &str) -> io::Result<Option<Self>> {
+        let mut id = doc.to_owned();
+        let mut stamps = Vec::new();
+        let mut seen = BTreeSet::new();
+        loop {
+            if !uuid(&id) || !seen.insert(id.clone()) || seen.len() > 64 {
+                return Err(invalid("invalid native ancestry"));
+            }
+            let name = format!("{id}.metadata");
+            let (stamp, bytes) = read_stable(root, &name, MAX_CATALOGUE)?;
+            let meta: Value = serde_json::from_slice(&bytes)?;
+            let kind = if id == doc {
+                "DocumentType"
+            } else {
+                "CollectionType"
+            };
+            if meta["type"].as_str() != Some(kind)
+                || meta
+                    .get("deleted")
+                    .is_some_and(|v| v.as_bool() != Some(false))
+            {
+                return Ok(None);
+            }
+            stamps.push((name, stamp));
+            match meta["parent"].as_str() {
+                Some("") => break,
+                Some("trash") => return Ok(None),
+                Some(parent) => id = parent.to_owned(),
+                None => return Err(invalid("missing native parent")),
+            }
+        }
+        let name = format!("{doc}.content");
+        let (stamp, bytes) = read_stable(root, &name, MAX_CATALOGUE)?;
+        stamps.push((name, stamp));
+        let content: Value = serde_json::from_slice(&bytes)?;
+        if content["fileType"] != "notebook" {
+            return Ok(None);
+        }
+        let mut pages = Vec::new();
+        let mut ids = BTreeSet::new();
+        let modern = content.get("cPages").is_some();
+        let entries = if modern && content["formatVersion"] == 2 {
+            content.pointer("/cPages/pages")
+        } else if !modern && matches!(content["formatVersion"].as_u64(), None | Some(1)) {
+            content.get("pages")
+        } else {
+            None
+        };
+        for entry in entries
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("unsupported native catalogue"))?
+        {
+            let id = (if modern { &entry["id"] } else { entry })
+                .as_str()
+                .filter(|id| uuid(id))
+                .ok_or_else(|| invalid("invalid native page ID"))?;
+            if !ids.insert(id) {
+                return Err(invalid("duplicate native page"));
+            }
+            if let Some(deleted) = entry.get("deleted") {
+                match deleted["value"].as_i64() {
+                    Some(0) => (),
+                    Some(1) => continue,
+                    _ => return Err(invalid("ambiguous native deletion")),
+                }
+            }
+            pages.push(id.to_owned());
+        }
+        seen.remove(doc);
+        Ok(Some(Self {
+            members: pages,
+            ancestors: seen,
+            stamps,
+        }))
+    }
+
+    fn unchanged(&self, root: &File) -> io::Result<bool> {
+        for (name, stamp) in &self.stamps {
+            if file_stamp(
+                &open_at(root, OsStr::new(name), libc::O_RDONLY)?,
+                MAX_CATALOGUE,
+            )? != *stamp
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn parent_header(parents: &Ancestors) -> String {
+    if parents.is_empty() {
+        "root".into()
+    } else {
+        parents.iter().cloned().collect::<Vec<_>>().join(",")
+    }
+}
+
+fn parse_parents(header: &[u8], digest: &str) -> Option<Ancestors> {
+    if sha256_hex(header) != digest {
+        return None;
+    }
+    let header = std::str::from_utf8(header).ok()?;
+    if header == "root" {
+        return Some(Ancestors::new());
+    }
+    let mut parents = Ancestors::new();
+    for parent in header.split(',') {
+        if !uuid(parent) || parents.len() == MAX_PARENTS || !parents.insert(parent.to_owned()) {
+            return None;
+        }
+    }
+    (parent_header(&parents) == header).then_some(parents)
+}
+
+fn hex_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn capture_parts(name: &str) -> Option<(&str, &str, &str, &str)> {
+    let mut parts = name.split('.');
+    let (doc, page, digest, context) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (parts.next().is_none() && uuid(doc) && uuid(page) && hex_digest(digest) && hex_digest(context))
+        .then_some((doc, page, digest, context))
+}
+
+fn capture_header(root: &File, name: &str, context: &str) -> io::Result<(FileStamp, Ancestors)> {
+    let file = open_at(root, OsStr::new(name), libc::O_RDONLY)?;
+    let stamp = file_stamp(&file, MAX_CAPTURE)?;
+    let mut header = Vec::new();
+    BufReader::new(file.take(MAX_CONTEXT)).read_until(b'\n', &mut header)?;
+    if header.pop() != Some(b'\n')
+        || stamp
+            != file_stamp(
+                &open_at(root, OsStr::new(name), libc::O_RDONLY)?,
+                MAX_CAPTURE,
+            )?
+    {
+        return Err(invalid("invalid stock capture ancestry header"));
+    }
+    let parents =
+        parse_parents(&header, context).ok_or_else(|| invalid("invalid stock capture ancestry"))?;
+    Ok((stamp, parents))
+}
+
+fn body_offset(frame: &[u8], digest: &str, context: &str) -> Option<usize> {
+    let end = frame
+        .iter()
+        .take(MAX_CONTEXT as usize)
+        .position(|byte| *byte == b'\n')?;
+    parse_parents(&frame[..end], context)?;
+    let start = end + 1;
+    let body = &frame[start..];
+    (!body.is_empty() && body.len() as u64 <= MAX_PAGE && sha256_hex(body) == digest)
+        .then_some(start)
+}
+
+type CaptureKey = (String, String);
+type CaptureStamps = BTreeMap<CaptureKey, (FileStamp, String)>;
+
+struct Outbox {
+    path: PathBuf,
+    directory: Arc<File>,
+    used: u64,
+}
+
+impl Outbox {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        private_directory(&path)?;
+        let directory = Arc::new(directory(&path)?);
+        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut outbox = Self {
+            path,
+            directory,
+            used: 0,
+        };
+        outbox.recover_preparations()?;
+        outbox.used = outbox.count_bytes()?;
+        Ok(outbox)
+    }
+
+    fn count_bytes(&self) -> io::Result<u64> {
+        let mut used: u64 = 0;
+        for entry in fs::read_dir(&self.path)? {
+            match entry?.metadata() {
+                Ok(m) => used = used.saturating_add(m.len().max(4096)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(used)
+    }
+
+    fn recover_preparations(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.path)?.collect::<io::Result<Vec<_>>>()? {
+            let name = entry.file_name();
+            let Some((target, suffix)) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(PREPARING))
+                .and_then(|name| name.rsplit_once('.'))
+            else {
+                continue;
+            };
+            if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let Some((_, _, digest, context)) = capture_parts(target) else {
+                continue;
+            };
+            let Some(name) = name.to_str() else { continue };
+            let Ok((_, bytes)) = read_stable(&self.directory, name, MAX_CAPTURE) else {
+                continue;
+            };
+            if body_offset(&bytes, digest, context).is_none() {
+                // Incomplete and legacy files stay available for inspection.
+                continue;
+            }
+            match read_stable(&self.directory, target, MAX_CAPTURE) {
+                Ok((_, existing)) if existing == bytes => {
+                    // Sync the existing copy before releasing the known duplicate.
+                    open_at(&self.directory, OsStr::new(target), libc::O_RDONLY)?.sync_all()?;
+                    fs::remove_file(entry.path())?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    open_at(&self.directory, OsStr::new(name), libc::O_RDONLY)?.sync_all()?;
+                    fs::rename(entry.path(), self.path.join(target))?;
+                }
+                _ => continue,
+            }
+            self.directory.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn stage(
+        &mut self,
+        doc: &str,
+        page: &str,
+        parents: &str,
+        context: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let digest = sha256_hex(bytes);
+        let name = format!("{doc}.{page}.{digest}.{context}");
+        let target = self.path.join(&name);
+        if target.try_exists()? {
+            // Existing content may be an interrupted capture. Do not cache a
+            // native file as staged until its retained copy has been verified.
+            let (_, saved) = read_stable(&self.directory, &name, MAX_CAPTURE)?;
+            if body_offset(&saved, &digest, context).is_none() {
+                return Err(invalid("retained native version failed its digest check"));
+            }
+            return Ok(());
+        }
+        // Account for a temporary file and leave free space for the stock editor.
+        let n = ((bytes.len() + parents.len() + 1) as u64).max(4096);
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if unsafe { libc::fstatvfs(self.directory.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stats = unsafe { stats.assume_init() };
+        let available = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+        // Delivery removes acknowledged files on another task. Recount only
+        // near the limit, instead of scanning the outbox on every pen save.
+        if self.used.saturating_add(n) > MAX_OUTBOX {
+            self.used = self.count_bytes()?;
+        }
+        if self.used.saturating_add(n) > MAX_OUTBOX || available < RESERVE + n {
+            return Err(io::Error::other(
+                "stock outbox full; retained versions are pending",
+            ));
+        }
+        let prefix = format!("{PREPARING}{name}.");
+        let temp = tempfile::Builder::new()
+            .prefix(&prefix)
+            .rand_bytes(6)
+            .tempfile_in(&self.path)?;
+        // The addressable preparation survives a crash or interrupted write.
+        let (mut file, prepared) = temp.keep().map_err(|error| error.error)?;
+        self.used += n;
+        file.write_all(parents.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        self.directory.sync_all()?;
+        fs::rename(prepared, target)?;
+        self.directory.sync_all()
+    }
+}
+
+fn no_assets(docdir: &File, page: &str) -> io::Result<bool> {
+    match open_at(docdir, OsStr::new(page), libc::O_RDONLY) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn capture_doc(
+    dir: &File,
+    doc: &str,
+    outbox: &mut Outbox,
+    known: &mut CaptureStamps,
+) -> io::Result<()> {
+    let Some(catalogue) = Catalogue::read(dir, doc)? else {
+        return Ok(());
+    };
+    let native = open_at(dir, OsStr::new(doc), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let pinned = native.metadata()?;
+    let parents = parent_header(&catalogue.ancestors);
+    let context = sha256_hex(parents.as_bytes());
+    for page in &catalogue.members {
+        let mut capture = || -> io::Result<()> {
+            let name = format!("{page}.rm");
+            let file = match open_at(&native, OsStr::new(&name), libc::O_RDONLY) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                result => result?,
+            };
+            let key = (doc.to_owned(), page.to_owned());
+            let stamp = file_stamp(&file, MAX_PAGE)?;
+            if known
+                .get(&key)
+                .is_some_and(|(prior, ancestry)| *prior == stamp && *ancestry == context)
+                || !no_assets(&native, page)?
+            {
+                return Ok(());
+            }
+            let (stamp, bytes) = read_stable(&native, &name, MAX_PAGE)?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let current =
+                open_at(dir, OsStr::new(doc), libc::O_RDONLY | libc::O_DIRECTORY)?.metadata()?;
+            if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino())
+                || !no_assets(&native, page)?
+                || !catalogue.unchanged(dir)?
+            {
+                return Err(invalid("native catalogue changed during capture"));
+            }
+            outbox.stage(doc, page, &parents, &context, &bytes)?;
+            known.insert(key, (stamp, context.clone()));
+            Ok(())
+        };
+        if let Err(error) = capture() {
+            eprintln!("stock observation: could not retain page {doc}/{page}: {error}");
+        }
+    }
+    Ok(())
+}
+
+fn scan(
+    store: &Path,
+    wake: StockWake,
+    outbox: &mut Outbox,
+    known: &mut CaptureStamps,
+) -> io::Result<()> {
+    let root = directory(store)?;
+    let docs = match wake {
+        StockWake::Documents(ids) => ids,
+        StockWake::FullScan => {
+            let mut ids = BTreeSet::new();
+            for entry in fs::read_dir(store)? {
+                let name = entry?.file_name();
+                if let Some(id) = name
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".metadata"))
+                    .filter(|id| uuid(id))
+                {
+                    ids.insert(id.to_string());
+                }
+            }
+            ids
+        }
+    };
+    for doc in docs {
+        if let Err(e) = capture_doc(&root, &doc, outbox, known) {
+            eprintln!("stock observation: could not retain document {doc}: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn capture_id(name: &str) -> String {
+    let hash = sha256_hex(name.as_bytes());
+    format!(
+        "{}-{}-8{}-a{}-{}",
+        &hash[..8],
+        &hash[8..12],
+        &hash[13..16],
+        &hash[17..20],
+        &hash[20..32]
+    )
+}
+
+#[derive(PartialEq, Eq)]
+struct PageScope {
+    catalogue: Catalogue,
+    directory: (u64, u64),
+}
+
+fn page_scope(store: &Path, doc: &str, page: &str) -> io::Result<Option<PageScope>> {
+    let root = directory(store)?;
+    let Some(catalogue) = Catalogue::read(&root, doc)? else {
+        return Ok(None);
+    };
+    if !catalogue.members.iter().any(|id| id == page) {
+        return Ok(None);
+    }
+    let native = open_at(&root, OsStr::new(doc), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let page_file = open_at(&native, OsStr::new(&format!("{page}.rm")), libc::O_RDONLY)?;
+    let current =
+        open_at(&root, OsStr::new(doc), libc::O_RDONLY | libc::O_DIRECTORY)?.metadata()?;
+    let pinned = native.metadata()?;
+    if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino())
+        || file_stamp(&page_file, MAX_PAGE).is_err()
+        || !no_assets(&native, page)?
+        || !catalogue.unchanged(&root)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(PageScope {
+        catalogue,
+        directory: (pinned.dev(), pinned.ino()),
+    }))
+}
+
+fn visible_scope(store: &Path, doc: &str, page: &str) -> Option<PageScope> {
+    match page_scope(store, doc, page) {
+        Ok(scope) => scope,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("stock observation: cannot verify current page: {e}");
+            None
+        }
+    }
+}
+
+async fn deliver(
+    outbox: &Path,
+    store: &Path,
+    config_path: &Path,
+    original: &[u8],
+    client: &StockIntake,
+) -> io::Result<()> {
+    let root = directory(outbox)?;
+    let mut queued = Vec::new();
+    let mut antecedents = BTreeMap::<(String, String, String), Option<Ancestors>>::new();
+    for entry in fs::read_dir(outbox)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some((doc, page, digest, context)) = capture_parts(&name) else {
+            continue;
+        };
+        let key = (doc.to_owned(), page.to_owned(), digest.to_owned());
+        let group = antecedents
+            .entry(key.clone())
+            .or_insert_with(|| Some(Ancestors::new()));
+        match capture_header(&root, &name, context) {
+            Ok((stamp, parents)) => {
+                if let Some(known) = group {
+                    known.extend(parents);
+                    if known.len() > MAX_PARENTS {
+                        *group = None;
+                    }
+                }
+                queued.push((name, key, stamp));
+            }
+            Err(_) => *group = None,
+        }
+    }
+    for (name, key, stamp) in queued {
+        let Some((doc, page, digest, context)) = capture_parts(&name) else {
+            continue;
+        };
+        let Some(Some(source)) = antecedents.get(&key) else {
+            continue;
+        };
+        let Some(scope) = visible_scope(store, doc, page) else {
+            continue;
+        };
+        let all_parents = source
+            .union(&scope.catalogue.ancestors)
+            .cloned()
+            .collect::<Ancestors>();
+        if all_parents.len() > MAX_PARENTS {
+            continue;
+        }
+        let parents = parent_header(&all_parents);
+        if fs::read(config_path)? != original {
+            return Err(invalid("Weft pairing changed"));
+        }
+        let capture = capture_id(&name);
+        let receipt = match client
+            .preflight(doc, page, &capture, digest, &parents)
+            .await
+        {
+            Ok(Some(receipt)) => Ok(receipt),
+            Ok(None) => {
+                let Ok((actual, mut frame)) = read_stable(&root, &name, MAX_CAPTURE) else {
+                    continue;
+                };
+                let Some(offset) = body_offset(&frame, digest, context).filter(|_| actual == stamp)
+                else {
+                    eprintln!("stock observation: capture {capture} failed its digest check");
+                    continue;
+                };
+                frame.drain(..offset);
+                // Both checks must follow validation of the retained body.
+                if visible_scope(store, doc, page).as_ref() != Some(&scope) {
+                    continue;
+                }
+                if fs::read(config_path)? != original {
+                    return Err(invalid("Weft pairing changed"));
+                }
+                client
+                    .submit_historical(doc, page, &capture, digest, &parents, frame)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match receipt {
+            Ok(_) if visible_scope(store, doc, page).as_ref() == Some(&scope) => {
+                fs::remove_file(outbox.join(&name))?;
+                sync_directory(outbox)?;
+            }
+            Ok(_) => (),
+            Err(e) => {
+                eprintln!("stock observation: relay has not acknowledged capture {capture}: {e}")
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(
+    store: &Path,
+    config_path: &Path,
+    events: StockEvents,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let original = fs::read(config_path)?;
+    let config: CloudConfig = serde_json::from_slice(&original)?;
+    let client = StockIntake::new(&config)?;
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| invalid("missing Weft configuration directory"))?;
+    let _parent = crate::native_capture::open_separate_capture_directory(parent, store)?;
+    let path = parent.join(format!(
+        "stock-outbox-{}",
+        sha256_hex(&serde_json::to_vec(&[&config.url, &config.token])?)
+    ));
+    private_directory(&path)?;
+    let _separate_outbox = crate::native_capture::open_separate_capture_directory(&path, store)?;
+    let wake = events.file_waker();
+    let watched_root = store.to_owned();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else {
+            wake(None);
+            return;
+        };
+        if event.need_rescan() {
+            wake(None);
+            return;
+        }
+        if matches!(event.kind, notify::EventKind::Access(_)) {
+            return;
+        }
+        for path in event.paths {
+            let Ok(relative) = path.strip_prefix(&watched_root) else {
+                continue;
+            };
+            let mut components = relative.iter();
+            let Some(first) = components.next().and_then(OsStr::to_str) else {
+                continue;
+            };
+            // Per-document changes should not rescan an entire library.
+            let id = if components.next().is_some() {
+                Some(first)
+            } else {
+                first
+                    .strip_suffix(".metadata")
+                    .or_else(|| first.strip_suffix(".content"))
+            };
+            if let Some(id) = id.filter(|id| uuid(id)) {
+                wake(Some(id.to_owned()));
+            }
+        }
+    })?;
+    watcher.watch(store, RecursiveMode::Recursive)?;
+    let mut known = BTreeMap::new();
+    let mut outbox = Outbox::open(path.clone())?;
+    let dispatch = Arc::new(Notify::new());
+    let sender_wake = Arc::clone(&dispatch);
+    let send_path = path.clone();
+    let send_config = config_path.to_owned();
+    let send_store = store.to_owned();
+    let send_original = original.clone();
+    let sender_ownership = outbox.directory.clone();
+    let sender = tokio::spawn(async move {
+        let _ownership = sender_ownership;
+        loop {
+            if fs::read(&send_config)? != send_original {
+                return Err(invalid("Weft pairing changed"));
+            }
+            if let Err(e) = deliver(
+                &send_path,
+                &send_store,
+                &send_config,
+                &send_original,
+                &client,
+            )
+            .await
+            {
+                eprintln!("stock observation: {e}");
+            }
+            tokio::select! { _=sender_wake.notified()=>(), _=tokio::time::sleep(Duration::from_secs(30))=>() }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), io::Error>(())
+    });
+    tokio::pin!(sender);
+    let full_scan_every = Duration::from_secs(60);
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + full_scan_every,
+        full_scan_every,
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let wake = tokio::select! {
+            result=&mut sender=>return Err(result?.err().unwrap_or_else(||invalid("stock sender stopped")).into()),
+            event=events.next()=>event,
+
+            _=interval.tick()=>StockWake::FullScan,
+        };
+        if fs::read(config_path)? != original {
+            return Err(invalid("Weft pairing changed").into());
+        }
+        let previous = outbox.used;
+        scan(store, wake, &mut outbox, &mut known)?;
+        if outbox.used != previous {
+            dispatch.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::atomic_write_durable;
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::get,
+        Json, Router,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const DOC: &str = "11111111-1111-4111-a111-111111111111";
+    const OTHER: &str = "33333333-3333-4333-a333-333333333333";
+    const PAGE: &str = "22222222-2222-4222-a222-222222222222";
+    const BYTES: &[u8] = b"fixture native page bytes";
+    const PARENT_A: &str = "44444444-4444-4444-a444-444444444444";
+    const PARENT_B: &str = "55555555-5555-4555-a555-555555555555";
+
+    fn notebook(root: &Path, doc: &str) {
+        fs::create_dir(root.join(doc)).unwrap();
+        fs::write(root.join(doc).join(format!("{PAGE}.rm")), BYTES).unwrap();
+        fs::write(
+            root.join(format!("{doc}.metadata")),
+            r#"{"type":"DocumentType","parent":""}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("{doc}.content")),
+            format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restart_recovers_only_complete_scoped_preparations_under_exclusive_ownership() {
+        let fixture = tempfile::tempdir().unwrap();
+        let queue = fixture.path().canonicalize().unwrap().join("outbox");
+        let owner = Outbox::open(queue.clone()).unwrap();
+        let reader = owner.directory.clone();
+        assert!(Outbox::open(queue.clone()).is_err());
+        let capture = format!("{DOC}.{PAGE}.{}.{}", sha256_hex(BYTES), sha256_hex(b"root"));
+        let orphan = |suffix| queue.join(format!("{PREPARING}{capture}.{suffix}"));
+        let complete = [b"root\n".as_slice(), BYTES].concat();
+        fs::write(orphan("ready1"), &complete).unwrap();
+        fs::write(orphan("ready2"), &complete).unwrap();
+        let partial = orphan("partia");
+        fs::write(&partial, b"root\npartial").unwrap();
+        fs::write(queue.join(".weft-durable-old"), b"unscoped bytes").unwrap();
+        drop(owner);
+        assert!(Outbox::open(queue.clone()).is_err());
+        drop(reader);
+        let reopened = Outbox::open(queue.clone()).unwrap();
+        assert_eq!(fs::read(queue.join(&capture)).unwrap(), complete);
+        assert!(!orphan("ready1").exists());
+        assert!(!orphan("ready2").exists());
+        assert_eq!(fs::read(partial).unwrap(), b"root\npartial");
+        assert_eq!(
+            fs::read(queue.join(".weft-durable-old")).unwrap(),
+            b"unscoped bytes"
+        );
+        assert_eq!(reopened.used, 3 * 4096);
+    }
+
+    #[tokio::test]
+    async fn document_wakes_and_receipt_retries_preserve_unmapped_captures() {
+        let fixture = tempfile::tempdir().unwrap();
+        let store = fixture.path().join("library");
+        fs::create_dir(&store).unwrap();
+        notebook(&store, DOC);
+        notebook(&store, OTHER);
+        let queue = fixture.path().canonicalize().unwrap().join("outbox");
+        let mut outbox = Outbox::open(queue.clone()).unwrap();
+        let mut known = BTreeMap::new();
+        let wake = || StockWake::Documents(BTreeSet::from([DOC.to_owned()]));
+        scan(&store, wake(), &mut outbox, &mut known).unwrap();
+        assert_eq!(known.len(), 1);
+        assert!(known.contains_key(&(DOC.to_owned(), PAGE.to_owned())));
+        fs::write(store.join(OTHER).join(format!("{PAGE}.rm")), []).unwrap();
+        scan(
+            &store,
+            StockWake::Documents(BTreeSet::from([OTHER.to_owned()])),
+            &mut outbox,
+            &mut known,
+        )
+        .unwrap();
+        assert_eq!(known.len(), 1);
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
+
+        let gets = Arc::new(AtomicUsize::new(0));
+        let puts = Arc::new(AtomicUsize::new(0));
+        let digest = sha256_hex(BYTES);
+        let name = format!("{DOC}.{PAGE}.{digest}.{}", sha256_hex(b"root"));
+        let id = capture_id(&name);
+        let checked_receipt = move |headers: &HeaderMap| {
+            assert_eq!(headers["x-device-token"], "fixture-only");
+            assert_eq!(headers["x-weft-stock-capture"], id);
+            assert_eq!(headers["x-weft-stock-sha256"], digest);
+            assert_eq!(headers["x-weft-stock-parents"], "root");
+            Json(serde_json::json!({ "status": "held", "captureId": id, "sha256": digest }))
+        };
+        let app = Router::new().route(
+            &format!("/api/documents/{DOC}/pages/{PAGE}/stock-native"),
+            get({
+                let (gets, puts, receipt) = (gets.clone(), puts.clone(), checked_receipt.clone());
+                move |headers: HeaderMap| async move {
+                    let prior = gets.fetch_add(1, Ordering::SeqCst);
+                    if prior >= 4 {
+                        let digest = sha256_hex(BYTES);
+                        let context_ids = [PARENT_A, PARENT_B].map(|parent| {
+                            capture_id(&format!(
+                                "{DOC}.{PAGE}.{digest}.{}",
+                                sha256_hex(parent.as_bytes())
+                            ))
+                        });
+                        assert!(context_ids
+                            .iter()
+                            .any(|id| headers["x-weft-stock-capture"] == id.as_str()));
+                        assert_eq!(
+                            headers["x-weft-stock-parents"],
+                            format!("{PARENT_A},{PARENT_B}").as_str()
+                        );
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    let proof = receipt(&headers);
+                    // A relay with legacy admission does not confirm the ancestry header.
+                    if prior == 0 {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    if puts.load(Ordering::SeqCst) == 0 {
+                        (
+                            [("x-weft-stock-scope", "parents-v1")],
+                            StatusCode::NO_CONTENT,
+                        )
+                            .into_response()
+                    } else {
+                        ([("x-weft-stock-scope", "parents-v1")], proof).into_response()
+                    }
+                }
+            })
+            .put({
+                let puts = puts.clone();
+                move |headers: HeaderMap, bytes: Bytes| async move {
+                    let _ = checked_receipt(&headers);
+                    assert_eq!(headers["x-weft-stock-historical"], "1");
+                    assert_eq!(&bytes[..], BYTES);
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    // Retained by the fixture relay but the acknowledgment did not arrive.
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", socket.local_addr().unwrap()),
+            token: "fixture-only".into(),
+        };
+        let config_path = fixture.path().join("config");
+        let original = b"fixture config check";
+        fs::write(&config_path, original).unwrap();
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let pending = queue.join(&name);
+        let client = StockIntake::new(&config).unwrap();
+        deliver(&queue, &store, &config_path, original, &client)
+            .await
+            .unwrap();
+        assert!(pending.exists());
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        assert_eq!(puts.load(Ordering::SeqCst), 0);
+        deliver(&queue, &store, &config_path, original, &client)
+            .await
+            .unwrap();
+        assert!(pending.exists());
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+        assert_eq!(puts.load(Ordering::SeqCst), 1);
+
+        let catalogue = store.join(format!("{DOC}.content"));
+        let saved = fs::read(&catalogue).unwrap();
+        fs::write(&catalogue, br#"{"fileType":"notebook","pages":[]}"#).unwrap();
+        deliver(&queue, &store, &config_path, original, &client)
+            .await
+            .unwrap();
+        assert!(pending.exists());
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+
+        fs::write(&catalogue, saved).unwrap();
+        let restarted = StockIntake::new(&config).unwrap();
+        deliver(&queue, &store, &config_path, original, &restarted)
+            .await
+            .unwrap();
+        assert!(!pending.exists());
+        scan(&store, wake(), &mut outbox, &mut known).unwrap();
+        assert!(!pending.exists());
+        // A new file generation with identical bytes gets the same capture ID.
+        atomic_write_durable(&store.join(DOC).join(format!("{PAGE}.rm")), BYTES).unwrap();
+        scan(&store, wake(), &mut outbox, &mut known).unwrap();
+        assert!(pending.exists());
+        deliver(&queue, &store, &config_path, original, &restarted)
+            .await
+            .unwrap();
+        assert!(!pending.exists());
+        assert_eq!(gets.load(Ordering::SeqCst), 4);
+        assert_eq!(puts.load(Ordering::SeqCst), 1);
+
+        let legacy = queue.join(format!("{DOC}.{PAGE}.{}", sha256_hex(BYTES)));
+        fs::write(&legacy, BYTES).unwrap();
+        for parent in [PARENT_A, PARENT_B] {
+            fs::write(
+                store.join(format!("{parent}.metadata")),
+                r#"{"type":"CollectionType","parent":""}"#,
+            )
+            .unwrap();
+            fs::write(
+                store.join(format!("{DOC}.metadata")),
+                format!(r#"{{"type":"DocumentType","parent":"{parent}"}}"#),
+            )
+            .unwrap();
+            scan(&store, wake(), &mut outbox, &mut known).unwrap();
+        }
+        deliver(&queue, &store, &config_path, original, &restarted)
+            .await
+            .unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 6);
+        assert_eq!(puts.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 3);
+        assert_eq!(fs::read(legacy).unwrap(), BYTES);
+        server.abort();
+    }
+}

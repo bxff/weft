@@ -2124,8 +2124,7 @@ export class CloudStore {
    * stored doc tree? (Excluding a folder covers everything under it.)
    * Server-side backstop so a stale daemon cannot leak content.
    */
-  isDocExcluded(user: string, doc: string): boolean {
-    const excluded = new Set(this.getSyncExclusions(user));
+  isDocExcluded(user: string, doc: string, excluded = new Set(this.getSyncExclusions(user))): boolean {
     if (excluded.size === 0) return false;
     if (excluded.has(doc)) return true;
     let parents: Map<string, string>;
@@ -3542,9 +3541,12 @@ export class CloudStore {
     };
   }
 
-  stockNativeAdmission(user: string, doc: string, page: string, token: string) {
+  stockNativeAdmission(user: string, doc: string, page: string, token: string, parents: readonly string[] | null) {
     if (!this.observationDevice(user, token)) return "unauthorized";
-    if (this.isDocExcluded(user, doc)) return "excluded";
+    // A device can move a notebook before its new folder appears in the relay catalogue.
+    const excluded = new Set(this.getSyncExclusions(user));
+    if (excluded.size && (!parents || parents.some(id => excluded.has(id)))) return "excluded";
+    if (this.isDocExcluded(user, doc, excluded)) return "excluded";
     if (!this.hasVisiblePage(user, doc, page)) return "unknown-page";
     const retention = this.retentionState(user, doc);
     if (retention && retention !== "ready") return "retention";
@@ -3793,10 +3795,10 @@ export class CloudStore {
   }
 
   preflightStockNativePage(
-    user: string, doc: string, page: string, token: string, capture?: { id: string; sha256: string },
+    user: string, doc: string, page: string, token: string, parents: readonly string[] | null, capture?: { id: string; sha256: string },
   ) {
     return this.db.transaction(() => {
-      const refused = this.stockNativeAdmission(user, doc, page, token);
+      const refused = this.stockNativeAdmission(user, doc, page, token, parents);
       if (refused) return { status: refused } as const;
       return capture ? this.stockNativeReceipt(user, doc, page, capture.id, capture.sha256) : null;
     })();
@@ -3804,11 +3806,11 @@ export class CloudStore {
 
   /** Preserve an unproven stock replacement outside the accepted page stream. */
   ingestStockNativePage(
-    user: string, doc: string, page: string, token: string, captureId: string, bytes: Uint8Array, historical: boolean,
+    user: string, doc: string, page: string, token: string, captureId: string, bytes: Uint8Array, historical: boolean, parents: readonly string[] | null,
     admit: (size: number) => void, checkQuota: (before: number, after: number) => void,
   ) {
     return this.publishPage(user, doc, page, () => {
-      const refused = this.stockNativeAdmission(user, doc, page, token);
+      const refused = this.stockNativeAdmission(user, doc, page, token, parents);
       if (refused) return { status: refused } as const;
       const sha256 = sha256hex(bytes);
       const publication = "stock-native:" + captureId;

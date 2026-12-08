@@ -3054,12 +3054,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (!isAuthority(doc) || !isAuthority(page) || (req.method === "PUT" && !isAuthority(captureId))) {
           return json({ error: "Invalid stock capture identity" }, 400, stockReceiptHeaders);
         }
+        const scope = req.headers.get("x-weft-stock-parents");
+        const parents = scope === null ? null : scope === "root" ? [] : scope.split(",");
+        if (parents && (parents.length > 128 || !parents.every(isAuthority) || new Set(parents).size !== parents.length)) {
+          return json({ error: "Invalid stock folder scope" }, 400, stockReceiptHeaders);
+        }
+        const receiptHeaders = parents === null ? stockReceiptHeaders
+          : { ...stockReceiptHeaders, "x-weft-stock-scope": "parents-v1" };
         const rejectedStockCapture = (reason: ReturnType<typeof store.stockNativeAdmission> | "reused-capture") => {
-          if (reason === "unauthorized") return json({ error: "Unauthorized" }, 401, stockReceiptHeaders);
-          if (reason === "excluded") return json({ error: "Document excluded from sync" }, 403, stockReceiptHeaders);
-          if (reason === "unknown-page") return json({ error: "Unknown stock capture page" }, 404, stockReceiptHeaders);
-          if (reason === "retention") return json({ error: "Stock capture page is not resident" }, 409, stockReceiptHeaders);
-          if (reason === "reused-capture") return json({ error: "Stock capture identity reused" }, 409, stockReceiptHeaders);
+          if (reason === "unauthorized") return json({ error: "Unauthorized" }, 401, receiptHeaders);
+          if (reason === "excluded") return json({ error: "Document excluded from sync" }, 403, receiptHeaders);
+          if (reason === "unknown-page") return json({ error: "Unknown stock capture page" }, 404, receiptHeaders);
+          if (reason === "retention") return json({ error: "Stock capture page is not resident" }, 409, receiptHeaders);
+          if (reason === "reused-capture") return json({ error: "Stock capture identity reused" }, 409, receiptHeaders);
           return null;
         };
         if (req.method === "GET") {
@@ -3067,26 +3074,27 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           let capture: { id: string; sha256: string } | undefined;
           if (captureId !== null || sha256 !== null) {
             if (!isAuthority(captureId) || !sha256 || !/^[0-9a-f]{64}$/.test(sha256)) {
-              return json({ error: "Invalid stock capture identity or digest" }, 400, stockReceiptHeaders);
+              return json({ error: "Invalid stock capture identity or digest" }, 400, receiptHeaders);
             }
             capture = { id: captureId, sha256 };
           }
-          const result = store.preflightStockNativePage(user, doc, page, token, capture);
-          if (!result) return new Response(null, { status: 204, headers: stockReceiptHeaders });
+          const result = store.preflightStockNativePage(user, doc, page, token, parents, capture);
+          if (!result) return new Response(null, { status: 204, headers: receiptHeaders });
           if ("sha256" in result) {
-            return json({ status: result.status, captureId, sha256: result.sha256 }, 200, stockReceiptHeaders);
+            return json({ status: result.status, captureId, sha256: result.sha256 }, 200, receiptHeaders);
           }
           return rejectedStockCapture(result.status)!;
         }
-        const refusal = rejectedStockCapture(store.stockNativeAdmission(user, doc, page, token));
+        const refusal = rejectedStockCapture(store.stockNativeAdmission(user, doc, page, token, parents));
         if (refusal) return refusal;
-        if (!captureId) return json({ error: "Invalid stock capture identity" }, 400, stockReceiptHeaders);
+        if (!captureId) return json({ error: "Invalid stock capture identity" }, 400, receiptHeaders);
         const historical = req.headers.get("x-weft-stock-historical");
-        if (historical !== null && historical !== "1") return json({ error: "Invalid stock capture mode" }, 400, stockReceiptHeaders);
+        if (historical !== null && historical !== "1") return json({ error: "Invalid stock capture mode" }, 400, receiptHeaders);
         const body = await readBytes(req, MAX_RM, touchDevice);
         if ("error" in body) return body.error;
-        if (body.bytes.length === 0) return json({ error: "Empty stock capture" }, 400, stockReceiptHeaders);
-        const result = respondToAdmission(() => store.ingestStockNativePage(user, doc, page, token, captureId, body.bytes, historical === "1", size => {
+        if (body.bytes.length === 0) return json({ error: "Empty stock capture" }, 400, receiptHeaders);
+        const archiveOnly = parents !== null || historical === "1";
+        const result = respondToAdmission(() => store.ingestStockNativePage(user, doc, page, token, captureId, body.bytes, archiveOnly, parents, size => {
           const blocked = storageGuard(user, size, doc);
           if (blocked) throw blocked;
         }, checkRetainedCheckpointQuota(user)));
@@ -3095,12 +3103,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             result.status === "unknown-page" || result.status === "retention" || result.status === "reused-capture") {
           return rejectedStockCapture(result.status)!;
         }
-        if (result.status === "unsupported-page") return json({ error: "Stock capture cannot be archived" }, 422, stockReceiptHeaders);
+        if (result.status === "unsupported-page") return json({ error: "Stock capture cannot be archived" }, 422, receiptHeaders);
         if (result.changed) {
           emit(user, { type: "page.changed", doc, page, revision: store.deviceRevision(user, doc, page),
             origin: "xochitl", originClientId: null });
         }
-        return json({ status: result.status, captureId, sha256: result.sha256 }, 200, stockReceiptHeaders);
+        return json({ status: result.status, captureId, sha256: result.sha256 }, 200, receiptHeaders);
       }
 
       if (pageMatch?.[3]) {

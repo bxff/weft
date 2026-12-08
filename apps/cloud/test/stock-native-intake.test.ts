@@ -41,13 +41,14 @@ test('stock intake retains unproven changes and checks prior receipts across a r
     const token = relay.store.mintDeviceToken(user, 'stock tablet')
     const peer = 'stock-intake-peer'
     const peerToken = relay.store.mintDeviceToken(peer, 'another tablet')
-    const request = (suffix: string, credential: string, body?: Uint8Array, capture?: string, historical = false) =>
+    const request = (suffix: string, credential: string, body?: Uint8Array, capture?: string, historical = false, parents?: string) =>
         relay.fetch(new Request(`http://localhost${route}${suffix}`, {
             method: body ? 'PUT' : 'GET',
             ...(body && { body: Buffer.from(body) }),
             headers: {
                 'x-device-token': credential, ...(capture && { 'x-weft-stock-capture': capture }),
                 ...(historical && { 'x-weft-stock-historical': '1' }),
+                ...(parents !== undefined && { 'x-weft-stock-parents': parents }),
             },
         }))
     const submit = (id: string, bytes: Uint8Array, historical = false) => request('/stock-native', token, bytes, id, historical)
@@ -71,6 +72,18 @@ test('stock intake retains unproven changes and checks prior receipts across a r
         expect((await request('/stock-native', token)).status).toBe(204)
         expect((await preflight(initialId, sha256(initial))).status).toBe(204)
         expect((await preflight(initialId, 'invalid-digest')).status).toBe(400)
+        // The relay still lists this notebook at root when the tablet moves it.
+        const folder = crypto.randomUUID()
+        const scoped = (parents: string, bytes?: Uint8Array) =>
+            request('/stock-native', token, bytes, bytes ? initialId : undefined, false, parents)
+        expect((await scoped('invalid')).status).toBe(400)
+        expect((await scoped(folder)).headers.get('x-weft-stock-scope')).toBe('parents-v1')
+        relay.store.setSyncExclusions(user, [folder])
+        expect((await scoped(folder)).status).toBe(403)
+        expect((await scoped(folder, initial)).status).toBe(403)
+        expect((await scoped('root')).status).toBe(204)
+        expect((await submit(initialId, initial)).status).toBe(403)
+        relay.store.setSyncExclusions(user, [])
         const newer = append(initial, stock, 2)
         relay.store.setUserQuota(user, 'created', 1)
         expect((await submit(initialId, initial)).status).toBe(507)

@@ -143,7 +143,7 @@ impl Capture {
 
 // Both read and create are relative to an opened directory. O_NONBLOCK lets
 // the file-type check reject named pipes without waiting for another process.
-fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
+pub(crate) fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
     let name = CString::new(name.as_bytes())?;
     // SAFETY: name is NUL-terminated and the live File owns this directory fd.
     let fd = unsafe {

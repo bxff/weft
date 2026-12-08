@@ -2991,7 +2991,7 @@ async fn pull_page(
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
-async fn bounded_json<T: serde::de::DeserializeOwned>(
+pub(crate) async fn bounded_json<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
     limit: usize,
 ) -> Option<T> {

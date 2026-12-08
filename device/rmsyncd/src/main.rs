@@ -8,6 +8,9 @@ mod dbus;
 mod native_capture;
 mod recovery;
 mod server;
+mod stock_events;
+mod stock_observer;
+mod stock_intake;
 mod store;
 #[cfg(any(test, feature = "legacy-relay-updates"))]
 mod update;
@@ -281,6 +284,23 @@ async fn main() {
     if no_dbus && on_tablet {
         eprintln!("rmsyncd: --no-dbus is unavailable on a tablet with a live library");
         std::process::exit(78);
+    }
+
+    if flag("--stock-owner") {
+        let config = PathBuf::from(arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".into()));
+        if no_dbus || (on_tablet && (stock_override.is_some() || xochitl_dir != live_root)) {
+            eprintln!("stock observation requires the stock tablet library and D-Bus service");
+            std::process::exit(78);
+        }
+        let result = match stock_events::start(stock_path) {
+            Ok(events) => stock_observer::run(&xochitl_dir, &config, events).await,
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = result {
+            eprintln!("stock observation stopped: {error}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     let firmware = std::fs::read_to_string("/etc/version")
