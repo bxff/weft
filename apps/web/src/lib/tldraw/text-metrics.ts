@@ -23,15 +23,6 @@ export const BODY_FAMILY = nativeFontProfile
 const SERIF_FAMILY = nativeFontProfile
     ? `'${PROFILE_SERIF}', 'RM Noto Serif', serif`
     : "'RM Noto Serif', serif"
-export const NATIVE_FONT_PRELOADS = nativeFontProfile
-    ? [
-        `10px '${PROFILE_SANS}'`, `500 10px '${PROFILE_SANS}'`,
-        `700 10px '${PROFILE_SANS}'`, `italic 10px '${PROFILE_SANS}'`,
-        `italic 700 10px '${PROFILE_SANS}'`, `16px '${PROFILE_SERIF}'`,
-        `700 16px '${PROFILE_SERIF}'`,
-      ]
-    : ["10px 'RM Noto Sans'", "500 10px 'RM Noto Sans'", "700 10px 'RM Noto Sans'", "16px 'RM Noto Serif'"]
-
 /** body em 32 ink: the device's Qt pixelSize. */
 export const BODY_EM_INK = 32
 export const BODY_PX = BODY_EM_INK * RM_SCALE
@@ -205,6 +196,24 @@ export const INK_PER_PX = 1 / RM_SCALE
 export interface SpanStyle {
     bold?: boolean
     italic?: boolean
+}
+
+/** Only settle faces used by this page's SVG text. Glyph measurement
+ * already uses the same styles and reflows when these faces arrive. */
+export function nativeTextFontSpecs(paragraphs: TextParagraph[]): Set<string> {
+    const specs = new Set<string>()
+    for (const paragraph of paragraphs) {
+        const metrics = metricsFor(paragraph.style, paragraph.sizeCode, paragraph.indentLevel)
+        const family = metrics.css.fontFamily.split(',')[0]!
+        if (metrics.marker) specs.add(`400 10px ${family}`)
+        for (const span of paragraph.spans) {
+            if (!span.text.trim()) continue
+            const italic = span.italic && !span.bold ? 'italic ' : ''
+            const weight = span.bold && !span.italic ? 700 : metrics.css.fontWeight ?? 400
+            specs.add(`${italic}${weight} 10px ${family}`)
+        }
+    }
+    return specs
 }
 
 /** static-table key for an inline span within a style. The device drops
