@@ -64,9 +64,19 @@
         </details>
         <h3 class="backup-subhead">2.4. Check the backup before resetting.</h3>
         <p class="my-2">
-            In the wizard, choose <strong>Verify saved backup</strong>. Check for missing or failed
-            downloads. USB import accepts up to <strong>100 MB per file</strong>; verify another restore
-            path for larger or unsupported files before resetting.
+            <strong>Weft wizard or Terminal backup:</strong> Open the wizard, enter the full path to
+            the folder you saved, and choose <strong>Verify saved backup</strong>. This checks the saved
+            files, not whether they can be restored to the tablet.
+        </p>
+        <p class="my-2">
+            <strong>Manual USB export:</strong> Check that you have an editable
+            <code class="wf-icode">.rmdoc</code> for every notebook you need. Manual exports don’t use
+            the Weft verifier.
+        </p>
+        <p class="my-2">
+            USB import accepts up to <strong>100 MB per file</strong>. Don’t reset if a file is missing or
+            you haven’t verified a way to restore it. The checkbox below records your confirmation;
+            it can’t check your files.
         </p>
     {:else}
         <p class="my-2">
