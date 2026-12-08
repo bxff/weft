@@ -124,33 +124,34 @@
     }
 </script>
 
-{#if enabled}
+{#if enabled || canDelete}
     <div>
-        <button type="button" class="wf-link cursor-pointer text-[14px] disabled:cursor-default disabled:opacity-60"
-            aria-describedby="account-export-description" onclick={() => void download()} disabled={busy}>
-            {busy ? 'Preparing download…' : 'Download synced notebooks'}
-        </button>
-        <p id="account-export-description" class="mt-1 text-[13px] leading-relaxed text-gray-7">
-            Includes synced notebooks, browser edits, available source files, and templates. No edit history.
-        </p>
-        {#if status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
-        {#if error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
-    </div>
-{/if}
-
-{#if canDelete}
-    <div>
-        <button type="button" class="wf-link cursor-pointer text-[14px]" style="color: var(--red)"
-            aria-haspopup="dialog" onclick={beginDeletion}>
-            Delete account
-        </button>
-        {#if emailUnavailable}
+        <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            {#if enabled}
+                <button type="button" class="wf-link cursor-pointer text-[14px] disabled:cursor-default disabled:opacity-60"
+                    onclick={() => void download()} disabled={busy}>
+                    {busy ? 'Preparing export…' : 'Export'}
+                </button>
+            {/if}
+            {#if canDelete}
+                <button type="button" class="wf-link cursor-pointer text-[14px]" style="color: var(--red)"
+                    aria-haspopup="dialog" onclick={beginDeletion}>
+                    Delete account
+                </button>
+            {/if}
+        </div>
+        {#if enabled && status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
+        {#if enabled && error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
+        {#if canDelete && emailUnavailable}
             <p class="wf-account-feedback" role="status">
                 We couldn’t verify an email for this account. You can <a class="wf-link" href="/privacy">request deletion by email</a>.
             </p>
         {/if}
-        {#if deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
+        {#if canDelete && deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
     </div>
+{/if}
+
+{#if canDelete}
     <dialog bind:this={dialog} class="wf-dialog" aria-labelledby="account-delete-title" aria-describedby="account-delete-description"
         oncancel={(event) => { if (deleting) event.preventDefault() }}
         onclose={clearConfirmation}>

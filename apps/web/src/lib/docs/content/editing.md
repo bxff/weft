@@ -19,4 +19,4 @@ Open **History** and select the version you want. Restoring it adds a new entry 
 
 To save one page, choose **Download .rm (reMarkable)** from the editor menu. Linked images live in separate files.
 
-If **Download synced notebooks** appears in your hosted account’s [Settings](/settings), use it to export your library with its available files. The export skips trash, excluded notebooks, tablet-only files, and edit history.
+If **Export** appears in your hosted account’s [Settings](/settings), use it to export your library with its available files. The export skips trash, excluded notebooks, tablet-only files, and edit history.
