@@ -526,6 +526,50 @@
 }
 .wf-topnav, .wf-account-action { font-size: var(--wf-nav-font-size); }
 .wf-topnav :is(a, button) { white-space: nowrap; }
+.wf-settings-action {
+    padding: 0.45rem 0.7rem;
+    border: 1px solid var(--gray-4);
+    border-radius: 7px;
+    font-size: var(--wf-nav-font-size);
+    color: var(--gray-f);
+    cursor: pointer;
+}
+.wf-settings-action:enabled:hover { background: var(--gray-2); }
+.wf-settings-action:disabled { opacity: 0.5; cursor: default; }
+.wf-settings-action--danger { color: var(--red); }
+.wf-settings-action--confirm {
+    border-color: var(--red);
+    background: var(--red);
+    color: var(--white);
+}
+.wf-settings-action--confirm:enabled:hover { background: color-mix(in srgb, var(--red) 90%, var(--black)); }
+.wf-account-dialog {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    width: min(28rem, calc(100% - 2rem));
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+    padding: 1.25rem;
+    border: 1px solid var(--gray-3);
+    border-radius: 10px;
+    background: var(--gray-1);
+    color: var(--gray-b);
+    box-shadow: var(--wf-chrome-shadow);
+    font-size: 0.875rem;
+}
+.wf-account-dialog::backdrop { background: #141d2c66; }
+.wf-account-dialog h3 { margin-bottom: 0.5rem; font-size: 1rem; font-weight: 600; color: var(--gray-f); }
+.wf-account-dialog form { margin-top: 1.25rem; }
+.wf-account-delete-input {
+    display: block;
+    width: 100%;
+    margin-top: 0.4rem;
+    padding: 0.45rem 0.6rem;
+    border: 1px solid var(--gray-4);
+    border-radius: 6px;
+}
+.wf-account-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; margin-top: 1.25rem; }
 .wf-bottombar {
     display: grid;
     grid-auto-flow: column;
