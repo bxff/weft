@@ -3410,6 +3410,26 @@ export class CloudStore {
     return retired[doc]?.includes(page) ? "unknown-page" : null;
   }
 
+  private stockNativeReceipt(user: string, doc: string, page: string, captureId: string, sha256: string) {
+    const receipt = this.db.query<{ request_hash: string; merged: number }, [string, string, string, string]>(`
+      SELECT request_hash, merged FROM page_snapshot_receipts
+      WHERE user_id=? AND doc=? AND page=? AND publication_id=?`).get(user, doc, page, "stock-native:" + captureId);
+    if (!receipt) return null;
+    return receipt.request_hash === sha256
+      ? { status: receipt.merged ? "held" : "accepted", sha256, changed: false } as const
+      : { status: "reused-capture" } as const;
+  }
+
+  preflightStockNativePage(
+    user: string, doc: string, page: string, token: string, capture?: { id: string; sha256: string },
+  ) {
+    return this.db.transaction(() => {
+      const refused = this.stockNativeAdmission(user, doc, page, token);
+      if (refused) return { status: refused } as const;
+      return capture ? this.stockNativeReceipt(user, doc, page, capture.id, capture.sha256) : null;
+    })();
+  }
+
   /** Preserve an unproven stock replacement outside the accepted page stream. */
   ingestStockNativePage(
     user: string, doc: string, page: string, token: string, captureId: string, bytes: Uint8Array, historical: boolean,
@@ -3420,12 +3440,8 @@ export class CloudStore {
       if (refused) return { status: refused } as const;
       const sha256 = sha256hex(bytes);
       const publication = "stock-native:" + captureId;
-      const receipt = this.db.query<{ request_hash: string; merged: number }, [string, string, string, string]>(`
-        SELECT request_hash, merged FROM page_snapshot_receipts
-        WHERE user_id=? AND doc=? AND page=? AND publication_id=?`).get(user, doc, page, publication);
-      if (receipt) return receipt.request_hash === sha256
-        ? { status: receipt.merged ? "held" : "accepted", sha256, changed: false } as const
-        : { status: "reused-capture" } as const;
+      const receipt = this.stockNativeReceipt(user, doc, page, captureId, sha256);
+      if (receipt) return receipt;
 
       const supportsArchive = (rm: Uint8Array): boolean => {
         try {

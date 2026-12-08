@@ -932,6 +932,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
       }
 
+      const stockNative = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-native$/.exec(path);
+      const stockReceiptHeaders = { "cache-control": "private, no-store" };
       const pageMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
@@ -955,7 +957,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
         }
       }
-      if (!auth) return json({ error: "unauthorized" }, 401);
+      if (!auth) return json({ error: "unauthorized" }, 401, stockNative ? stockReceiptHeaders : undefined);
       const user = auth.userId;
       if (prepared && !deleteAccount) {
         witnessedRequestUsers.set(req, user);
@@ -963,7 +965,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const admitGuardedSaves = guardedSaves && (guardedSavesAccount === undefined ||
         (!!guardedSavesAccount && guardedSavesAccount === user));
       if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
-        return json({ error: "account-closed" }, 410, deletionHeaders);
+        return json({ error: "account-closed" }, 410, stockNative ? stockReceiptHeaders : deletionHeaders);
       }
       // Tablet SYNC-LOOP heartbeat (per device — one live tablet must not
       // mask a dead sibling). Touched on EVERY device-authed request, not
@@ -2901,49 +2903,61 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
       }
 
-      const stockNative = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-native$/.exec(path);
       if (stockNative && (req.method === "GET" || req.method === "PUT")) {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
-        if (!token) return json({ error: "Device credential required" }, 403);
+        if (!token) return json({ error: "Device credential required" }, 403, stockReceiptHeaders);
         const { doc, page } = pageParams(stockNative);
         const captureId = req.headers.get("x-weft-stock-capture");
         if (!isAuthority(doc) || !isAuthority(page) || (req.method === "PUT" && !isAuthority(captureId))) {
-          return json({ error: "Invalid stock capture identity" }, 400);
+          return json({ error: "Invalid stock capture identity" }, 400, stockReceiptHeaders);
         }
-        const rejectedStockCapture = (reason: ReturnType<typeof store.stockNativeAdmission>) => {
-          if (reason === "unauthorized") return json({ error: "Unauthorized" }, 401);
-          if (reason === "excluded") return json({ error: "Document excluded from sync" }, 403);
-          if (reason === "unknown-page") return json({ error: "Unknown stock capture page" }, 404);
-          if (reason === "retention") return json({ error: "Stock capture page is not resident" }, 409);
+        const rejectedStockCapture = (reason: ReturnType<typeof store.stockNativeAdmission> | "reused-capture") => {
+          if (reason === "unauthorized") return json({ error: "Unauthorized" }, 401, stockReceiptHeaders);
+          if (reason === "excluded") return json({ error: "Document excluded from sync" }, 403, stockReceiptHeaders);
+          if (reason === "unknown-page") return json({ error: "Unknown stock capture page" }, 404, stockReceiptHeaders);
+          if (reason === "retention") return json({ error: "Stock capture page is not resident" }, 409, stockReceiptHeaders);
+          if (reason === "reused-capture") return json({ error: "Stock capture identity reused" }, 409, stockReceiptHeaders);
           return null;
         };
+        if (req.method === "GET") {
+          const sha256 = req.headers.get("x-weft-stock-sha256");
+          let capture: { id: string; sha256: string } | undefined;
+          if (captureId !== null || sha256 !== null) {
+            if (!isAuthority(captureId) || !sha256 || !/^[0-9a-f]{64}$/.test(sha256)) {
+              return json({ error: "Invalid stock capture identity or digest" }, 400, stockReceiptHeaders);
+            }
+            capture = { id: captureId, sha256 };
+          }
+          const result = store.preflightStockNativePage(user, doc, page, token, capture);
+          if (!result) return new Response(null, { status: 204, headers: stockReceiptHeaders });
+          if ("sha256" in result) {
+            return json({ status: result.status, captureId, sha256: result.sha256 }, 200, stockReceiptHeaders);
+          }
+          return rejectedStockCapture(result.status)!;
+        }
         const refusal = rejectedStockCapture(store.stockNativeAdmission(user, doc, page, token));
         if (refusal) return refusal;
-        if (req.method === "GET") {
-          return new Response(null, { status: 204, headers: { "cache-control": "private, no-store" } });
-        }
-        if (!captureId) return json({ error: "Invalid stock capture identity" }, 400);
+        if (!captureId) return json({ error: "Invalid stock capture identity" }, 400, stockReceiptHeaders);
         const historical = req.headers.get("x-weft-stock-historical");
-        if (historical !== null && historical !== "1") return json({ error: "Invalid stock capture mode" }, 400);
+        if (historical !== null && historical !== "1") return json({ error: "Invalid stock capture mode" }, 400, stockReceiptHeaders);
         const body = await readBytes(req, MAX_RM, touchDevice);
         if ("error" in body) return body.error;
-        if (body.bytes.length === 0) return json({ error: "Empty stock capture" }, 400);
+        if (body.bytes.length === 0) return json({ error: "Empty stock capture" }, 400, stockReceiptHeaders);
         const result = respondToAdmission(() => store.ingestStockNativePage(user, doc, page, token, captureId, body.bytes, historical === "1", size => {
           const blocked = storageGuard(user, size, doc);
           if (blocked) throw blocked;
         }, checkRetainedCheckpointQuota(user)));
         if (result instanceof Response) return result;
         if (result.status === "unauthorized" || result.status === "excluded" ||
-            result.status === "unknown-page" || result.status === "retention") {
+            result.status === "unknown-page" || result.status === "retention" || result.status === "reused-capture") {
           return rejectedStockCapture(result.status)!;
         }
-        if (result.status === "reused-capture") return json({ error: "Stock capture identity reused" }, 409);
-        if (result.status === "unsupported-page") return json({ error: "Stock capture cannot be archived" }, 422);
+        if (result.status === "unsupported-page") return json({ error: "Stock capture cannot be archived" }, 422, stockReceiptHeaders);
         if (result.changed) {
           emit(user, { type: "page.changed", doc, page, revision: store.deviceRevision(user, doc, page),
             origin: "xochitl", originClientId: null });
         }
-        return json({ status: result.status, captureId, sha256: result.sha256 }, 200, { "cache-control": "private, no-store" });
+        return json({ status: result.status, captureId, sha256: result.sha256 }, 200, stockReceiptHeaders);
       }
 
       if (pageMatch?.[3]) {

@@ -39,7 +39,8 @@ test('stock intake retains unproven changes and checks prior receipts across a r
     process.env.CLOUD_DEV_USER = '1'
     let relay = startCloud({ db, port: 0 })
     const token = relay.store.mintDeviceToken(user, 'stock tablet')
-    const peerToken = relay.store.mintDeviceToken('stock-intake-peer', 'another tablet')
+    const peer = 'stock-intake-peer'
+    const peerToken = relay.store.mintDeviceToken(peer, 'another tablet')
     const request = (suffix: string, credential: string, body?: Uint8Array, capture?: string, historical = false) =>
         relay.fetch(new Request(`http://localhost${route}${suffix}`, {
             method: body ? 'PUT' : 'GET',
@@ -50,6 +51,10 @@ test('stock intake retains unproven changes and checks prior receipts across a r
             },
         }))
     const submit = (id: string, bytes: Uint8Array, historical = false) => request('/stock-native', token, bytes, id, historical)
+    const preflight = (id: string, digest: string, credential = token) => relay.fetch(new Request(
+        `http://localhost${route}/stock-native`,
+        { headers: { 'x-device-token': credential, 'x-weft-stock-capture': id, 'x-weft-stock-sha256': digest } },
+    ))
     const recovery = (suffix: string, account = user) => relay.fetch(new Request(
         `http://localhost/api/snapshot-recovery${suffix}`,
         { headers: { authorization: `Bearer dev:${account}` } },
@@ -58,11 +63,14 @@ test('stock intake retains unproven changes and checks prior receipts across a r
         const initial = append(RmDocument.empty(stock).serialize(), stock, 1)
         expect((await request('/stock-native', token)).status).toBe(404)
         expect((await submit(initialId, initial)).status).toBe(404)
-        relay.store.putDocuments(user, JSON.stringify({
+        const catalogue = JSON.stringify({
             documents: [{ id: doc, type: 'notebook', name: 'Paired notebook', parent: '', pages: [{ id: page }] }],
-        }))
+        })
+        relay.store.putDocuments(user, catalogue)
         expect((await request('/stock-native', peerToken, initial, initialId)).status).toBe(404)
         expect((await request('/stock-native', token)).status).toBe(204)
+        expect((await preflight(initialId, sha256(initial))).status).toBe(204)
+        expect((await preflight(initialId, 'invalid-digest')).status).toBe(400)
         const newer = append(initial, stock, 2)
         relay.store.setUserQuota(user, 'created', 1)
         expect((await submit(initialId, initial)).status).toBe(507)
@@ -119,11 +127,24 @@ test('stock intake retains unproven changes and checks prior receipts across a r
         relay.stop()
         relay.store.close()
         relay = startCloud({ db, port: 0 })
+        const heldReceipt = { status: 'held', captureId: staleId, sha256: sha256(stale) }
+        const preflightReceipt = await preflight(staleId, sha256(stale))
+        expect(preflightReceipt.status).toBe(200)
+        expect(preflightReceipt.headers.get('cache-control')).toBe('private, no-store')
+        expect(await preflightReceipt.json()).toEqual(heldReceipt)
+        expect((await preflight(staleId, sha256(initial))).status).toBe(409)
+        const unknown = await preflight(staleId, sha256(stale), peerToken)
+        expect(unknown.status).toBe(404)
+        expect(unknown.headers.get('cache-control')).toBe('private, no-store')
+        relay.store.putDocuments(peer, catalogue)
+        expect((await preflight(staleId, sha256(stale), peerToken)).status).toBe(204)
         const resent = await submit(staleId, stale)
-        expect(await resent.json()).toEqual({ status: 'held', captureId: staleId, sha256: sha256(stale) })
+        expect(await resent.json()).toEqual(heldReceipt)
         expect((await submit(staleId, initial)).status).toBe(409)
+        const firstReceipt = { status: 'accepted', captureId: initialId, sha256: sha256(initial) }
+        expect(await (await preflight(initialId, sha256(initial))).json()).toEqual(firstReceipt)
         const firstResent = await submit(initialId, initial)
-        expect(await firstResent.json()).toEqual({ status: 'accepted', captureId: initialId, sha256: sha256(initial) })
+        expect(await firstResent.json()).toEqual(firstReceipt)
         expect(relay.store.listLegacySnapshotRecovery(user, Number.MAX_SAFE_INTEGER, doc, page).drafts).toEqual(drafts)
         expect(new Uint8Array(await (await request('/rm', token)).arrayBuffer())).toEqual(weft)
 
