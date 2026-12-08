@@ -57,15 +57,35 @@ export function nativeInkGeometry(block: SceneLineItemBlock): string | null {
   return new Bun.CryptoHasher("sha256").update(writeBlocks([normalized])).digest("hex");
 }
 
-// The caller supplies the same exact pages it already parsed and round-tripped.
-function trailingNativeLine(
+function samePrefixAfterNativeBookkeeping(beforeBytes: Uint8Array, before: RmDocument, after: RmDocument): boolean {
+  if (before.blocks.filter(block => block.type === "pageInfo").length > 1) return false;
+  const carried = after.blocks.slice(0, -1).map((block, i) => {
+    const prior = before.blocks[i];
+    if (block.type === "authorIds" && prior?.type === "authorIds" &&
+        block.authors.size === prior.authors.size &&
+        [...prior.authors].every(([slot, author]) => block.authors.get(slot) === author)) {
+      return { ...block, authors: prior.authors };
+    }
+    if (block.type === "pageInfo" && prior?.type === "pageInfo" && block.loadsCount >= prior.loadsCount) {
+      return { ...block, loadsCount: prior.loadsCount };
+    }
+    return block;
+  });
+  return Buffer.compare(beforeBytes, writeBlocks(carried)) === 0;
+}
+
+/** The exact-base checkpoint route also permits xochitl's author record
+ * order and page load counter changes. Retained wire is otherwise exact. */
+export function exactTrailingNativeInk(
   beforeBytes: Uint8Array, afterBytes: Uint8Array, before: RmDocument, after: RmDocument,
 ): SceneLineItemBlock | null {
+  if (!unambiguousPage(before) || !unambiguousPage(after)) return null;
   const line = after.blocks.at(-1);
   if (after.blocks.length !== before.blocks.length + 1 || line?.type !== "sceneLineItem" ||
-      !line.line || afterBytes.length <= beforeBytes.length ||
-      Buffer.compare(beforeBytes, afterBytes.subarray(0, beforeBytes.length)) !== 0 ||
+      !line.line || line.line.moveId || afterBytes.length <= beforeBytes.length ||
       line.itemId.part2 <= before.maxClock() || line.itemId.part2 >= ANCHOR_TEXT_START.part2) return null;
+  const bytePrefix = Buffer.compare(beforeBytes, afterBytes.subarray(0, beforeBytes.length)) === 0;
+  if (!bytePrefix && !samePrefixAfterNativeBookkeeping(beforeBytes, before, after)) return null;
   const afterTree = after.tree();
   if (!supportedLiveLine(after, line, afterTree)) return null;
   const beforeOrder = before.tree().get(line.parentId)?.children.orderedIds();
@@ -75,14 +95,4 @@ function trailingNativeLine(
       !crdtIdEquals(afterOrder.at(-1)!, line.itemId)) return null;
   const previous = beforeOrder.at(-1);
   return (previous ? crdtIdEquals(line.leftId, previous) : isEndMarker(line.leftId)) ? line : null;
-}
-
-/** Validate a native pen append on already round-tripped pages without
- * decoding them a second time or allocating a semantic copy of its points. */
-export function exactTrailingNativeInk(
-  beforeBytes: Uint8Array, afterBytes: Uint8Array, before: RmDocument, after: RmDocument,
-): SceneLineItemBlock | null {
-  if (!unambiguousPage(before) || !unambiguousPage(after)) return null;
-  const line = trailingNativeLine(beforeBytes, afterBytes, before, after);
-  return line?.line && !line.line.moveId ? line : null;
 }

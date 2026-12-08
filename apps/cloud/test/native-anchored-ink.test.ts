@@ -190,13 +190,14 @@ test.each([false, true])('a staged anchor edit preserves a concurrent page and s
     }
 })
 
-test('a staged ordinary native stroke retains its wire timestamp and concurrent ink', async () => {
+test('a staged native stroke survives stock bookkeeping and preserves concurrent ink', async () => {
     const authority = crypto.randomUUID()
     const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, guardedSaveEpoch: authority, port: 0 })
     try {
         const key = [user, docId, pageId] as const
         const { store } = relay
         const seed = RmDocument.empty(tablet)
+        seed.resolveAuthor(web)
         draw(seed, 10, tablet)
         store.putSnapshot(...key, encodeSnapshot(seed.serialize(), { shapes: [] }))
         const base = store.reconstructDevicePage(...key)
@@ -205,6 +206,10 @@ test('a staged ordinary native stroke retains its wire timestamp and concurrent 
         const native = draw(incoming, 30, tablet)
         native.line!.timestamp = lineTimestamp
         native.version = { min: 2, current: 2 }
+        const authors = incoming.blocks.find(block => block.type === 'authorIds')!
+        const info = incoming.blocks.find(block => block.type === 'pageInfo')!
+        authors.authors = new Map([...authors.authors].reverse())
+        info.loadsCount++
         const branch = incoming.serialize()
 
         const browser = RmDocument.parse(base.bytes)
@@ -213,13 +218,22 @@ test('a staged ordinary native stroke retains its wire timestamp and concurrent 
         const head = store.reconstructDevicePage(...key)
         const token = store.mintDeviceToken(user, 'tablet')
         const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v2`
-        const response = await fetch(endpoint, {
-            method: 'PUT', body: Buffer.from(branch), headers: {
+        const send = (bytes: Uint8Array) => fetch(endpoint, {
+            method: 'PUT', body: Buffer.from(bytes), headers: {
                 'x-device-token': token, 'x-base-revision': base.revision,
                 'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${head.revision}"`,
                 'x-weft-snapshot-authority': authority,
             },
         })
+        const changedAuthors = RmDocument.parse(branch)
+        const rebound = changedAuthors.blocks.find(block => block.type === 'authorIds')!
+        rebound.authors.set(native.itemId.part1, crypto.randomUUID())
+        expect((await send(changedAuthors.serialize())).status).toBe(422)
+        const changedPage = RmDocument.parse(branch)
+        changedPage.blocks.find(block => block.type === 'pageInfo')!.loadsCount = 0
+        expect((await send(changedPage.serialize())).status).toBe(422)
+        expect(store.reconstructDevicePage(...key)).toEqual(head)
+        const response = await send(branch)
         expect(response.status).toBe(200)
         expect(await response.json()).toMatchObject({ merged: true, branchSha256: hash(branch), authority })
 
