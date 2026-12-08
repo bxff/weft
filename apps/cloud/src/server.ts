@@ -2273,6 +2273,50 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json(saved.state, 200, headers);
       }
 
+      const pairedTitle = /^\/api\/documents\/([^/]+)\/stock-title$/.exec(path);
+      if (pairedTitle && (req.method === "GET" || req.method === "PATCH")) {
+        const headers = { "cache-control": "private, no-store" };
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const id = pairedTitle[1]!;
+        if (!token) return json({ error: "Device credential required" }, 403, headers);
+        if (!isAuthority(id)) return json({ error: "Invalid notebook ID" }, 400, headers);
+        const refusal = (status: string) => {
+          if (status === "closed") return json({ error: "account-closed" }, 410, headers);
+          if (status === "unauthorized") return json({ error: "Unauthorized" }, 401, headers);
+          if (status === "excluded") return json({ error: "Document excluded from sync" }, 403, headers);
+          if (status === "retention" || status === "changed" || status === "reused-request") {
+            return json({ error: status }, 409, headers);
+          }
+          return json({ error: "Notebook unavailable" }, 404, headers);
+        };
+        if (req.method === "GET") {
+          const title = store.readPairedNotebookTitle(user, id, token);
+          return title.status === "ready"
+            ? json({ name: title.name, stamp: title.stamp, generation: title.generation, authority: snapshotAuthority }, 200, headers)
+            : refusal(title.status);
+        }
+        const payload = await readJson(req, 16 * 1024, touchDevice);
+        if ("error" in payload) return payload.error;
+        let body: Record<string, unknown> | undefined;
+        try { body = JSON.parse(payload.text) ?? undefined; } catch { /* invalid request */ }
+        const name = typeof body?.name === "string" ? body.name.trim() : "";
+        if (!name || name.length > 256 || !name.isWellFormed() || !body || typeof body.requestId !== "string" || !isAuthority(body.requestId)
+            || typeof body.expectedName !== "string" || !body.expectedName.isWellFormed()
+            || typeof body.expectedStamp !== "number" || !Number.isSafeInteger(body.expectedStamp) || body.expectedStamp < 0
+            || typeof body.expectedGeneration !== "string" || !/^[0-9a-f]{32}$/.test(body.expectedGeneration)
+            || typeof body.authority !== "string" || !isAuthority(body.authority)) {
+          return json({ error: "Invalid title precondition" }, 400, headers);
+        }
+        const result = store.renamePairedNotebook(user, id, token, {
+          requestId: body.requestId, name, expectedName: body.expectedName, expectedStamp: body.expectedStamp,
+          expectedGeneration: body.expectedGeneration, authority: body.authority,
+        }, snapshotAuthority);
+        if (result.status !== "renamed") return refusal(result.status);
+        if (result.changed) emit(user, { type: "doc.list.changed" });
+        return json({ name: result.name, stamp: result.stamp, generation: result.generation,
+          replayed: result.replayed }, 200, headers);
+      }
+
       const notebookTitle = /^\/api\/documents\/([^/]+)$/.exec(path);
       const notebookPages = /^\/api\/documents\/([^/]+)\/pages$/.exec(path);
       const pageTitle = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/name$/.exec(path);

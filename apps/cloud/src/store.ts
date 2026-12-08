@@ -860,6 +860,46 @@ export class CloudStore {
       this.db.run("ALTER TABLE documents ADD COLUMN retired_notebook_pages TEXT NOT NULL DEFAULT '{}'");
     }
 
+    for (const column of ["notebook_title_generations", "notebook_title_receipts"]) {
+      if (!this.db.query("SELECT 1 FROM pragma_table_info('documents') WHERE name=?").get(column)) {
+        this.db.run(`ALTER TABLE documents ADD COLUMN ${column} TEXT NOT NULL DEFAULT '{}'`);
+      }
+    }
+    // A title can leave and return to the same value and public field stamp
+    // through legacy merges or restoration. Track enrolled titles separately
+    // without changing the catalogue's winning rules or its public JSON.
+    this.db.run(`CREATE TRIGGER IF NOT EXISTS notebook_title_generation_after_update
+      AFTER UPDATE OF json ON documents
+      WHEN OLD.json IS NOT NEW.json AND OLD.notebook_title_generations <> '{}'
+      BEGIN
+        UPDATE documents SET notebook_title_generations = (
+          WITH versions(id, before, after, generation) AS (
+            SELECT json_extract(value, '$.id'),
+                   json_array(json_extract(value, '$.name'), json_extract(value, '$.fieldStamps.name'),
+                              json_extract(value, '$.deleted'), json_extract(value, '$.parent') = 'trash',
+                              json_extract(value, '$.type')), NULL, NULL
+            FROM json_each(CASE WHEN json_valid(OLD.json) THEN OLD.json ELSE '{}' END, '$.documents')
+            WHERE type='object'
+            UNION ALL
+            SELECT json_extract(value, '$.id'), NULL,
+                   json_array(json_extract(value, '$.name'), json_extract(value, '$.fieldStamps.name'),
+                              json_extract(value, '$.deleted'), json_extract(value, '$.parent') = 'trash',
+                              json_extract(value, '$.type')), NULL
+            FROM json_each(CASE WHEN json_valid(NEW.json) THEN NEW.json ELSE '{}' END, '$.documents')
+            WHERE type='object'
+            UNION ALL
+            SELECT key, NULL, NULL, value FROM json_each(OLD.notebook_title_generations)
+          ), titles AS (
+            SELECT id, MAX(before) AS before, MAX(after) AS after, MAX(generation) AS generation,
+                   COUNT(before) AS prior_count, COUNT(after) AS next_count
+            FROM versions WHERE id IS NOT NULL GROUP BY id
+          )
+          SELECT json_group_object(id, CASE WHEN prior_count <> 1 OR before IS NOT after
+            THEN lower(hex(randomblob(16))) ELSE generation END)
+          FROM titles WHERE generation IS NOT NULL AND next_count = 1
+        ) WHERE user_id=NEW.user_id;
+      END`);
+
     // Retain each excluded doc's display info: excluding drops it from
     // GET /api/documents (the list the exclusion tree is built from), so without
     // a remembered name/type/parent the doc could never be re-included from the
@@ -5056,6 +5096,117 @@ export class CloudStore {
         categories: [],
       };
     });
+  }
+
+  private pairedNotebookTitle(user: string, id: string, token: string) {
+    if (this.isAccountFenced(user)) return { status: "closed" } as const;
+    const device = this.observationDevice(user, token);
+    if (!device) return { status: "unauthorized" } as const;
+    if (this.isDocExcluded(user, id)) return { status: "excluded" } as const;
+    const row = this.db.query<{ json: string; generations: string; receipts: string }, [string]>(`
+      SELECT json, notebook_title_generations AS generations, notebook_title_receipts AS receipts
+      FROM documents WHERE user_id=?`).get(user);
+    if (!row) return { status: "unavailable" } as const;
+    type StoredDocument = DocumentInfo & { deleted?: boolean; fieldStamps?: Record<string, number> };
+    const docs = (JSON.parse(row.json) as { documents?: unknown[] }).documents;
+    if (!Array.isArray(docs)) return { status: "unavailable" } as const;
+    const isDocument = (value: unknown): value is StoredDocument =>
+      !!value && typeof value === "object" && typeof (value as StoredDocument).id === "string";
+    const index = docs.findIndex(doc => isDocument(doc) && doc.id === id);
+    const doc = docs[index];
+    if (!isDocument(doc) || docs.findIndex((candidate, i) => i > index && isDocument(candidate) && candidate.id === id) !== -1
+        || doc.deleted || doc.type !== "notebook" || typeof doc.name !== "string" || !doc.name) {
+      return { status: "unavailable" } as const;
+    }
+    const byId = new Map(docs.filter(isDocument).map(doc => [doc.id, doc]));
+    const visited = new Set([id]);
+    for (let parent = doc.parent; parent; ) {
+      const folder = byId.get(parent);
+      if (!folder || folder.type !== "folder" || folder.deleted || visited.has(parent)) {
+        return { status: "unavailable" } as const;
+      }
+      visited.add(parent);
+      parent = folder.parent;
+    }
+    const retention = this.retentionState(user, id);
+    if (retention && retention !== "ready") return { status: "retention" } as const;
+    const generations = JSON.parse(row.generations) as Record<string, string>;
+    const stamp = doc.fieldStamps?.name ?? (Number(doc.lastModified) || 0);
+    if (!Number.isSafeInteger(stamp) || stamp < 0) return { status: "unavailable" } as const;
+    return { status: "ready", doc, index, device, stamp, generation: generations[id], generations, receipts: row.receipts,
+      storedBytes: Buffer.byteLength(row.json) + Buffer.byteLength(row.receipts) } as const;
+  }
+
+  readPairedNotebookTitle(user: string, id: string, token: string) {
+    return this.db.transaction(() => {
+      const current = this.pairedNotebookTitle(user, id, token);
+      if (current.status !== "ready") return current;
+      const generation = current.generation ?? crypto.randomUUID().replaceAll("-", "");
+      if (!current.generation) {
+        const enrolled = Object.keys(current.generations);
+        for (const old of enrolled.slice(0, Math.max(0, enrolled.length - 127))) delete current.generations[old];
+        current.generations[id] = generation;
+        const generations = JSON.stringify(current.generations);
+        this.requireDatabaseHeadroom(Buffer.byteLength(generations) + 4096);
+        this.db.run("UPDATE documents SET notebook_title_generations=? WHERE user_id=?", [generations, user]);
+      }
+      return { status: "ready", name: current.doc.name, stamp: current.stamp, generation } as const;
+    }).immediate();
+  }
+
+  renamePairedNotebook(
+    user: string, id: string, token: string, request: {
+      requestId: string; name: string; expectedName: string; expectedStamp: number;
+      expectedGeneration: string; authority: string;
+    }, authority: string,
+  ) {
+    return withFullDurability(this.db, () => this.db.transaction(() => {
+      const current = this.pairedNotebookTitle(user, id, token);
+      if (current.status !== "ready") return current;
+      const key = JSON.stringify([id, current.device, request.requestId]);
+      const fingerprint = sha256hex(Buffer.from(JSON.stringify([
+        request.authority, request.expectedName, request.expectedStamp, request.expectedGeneration, request.name,
+      ])));
+      const receipts = JSON.parse(current.receipts) as Record<string, {
+        fingerprint: string; stamp: number; generation: string;
+      }>;
+      const previous = Object.hasOwn(receipts, key) ? receipts[key] : undefined;
+      if (previous) {
+        if (previous.fingerprint !== fingerprint) return { status: "reused-request" } as const;
+        return { status: "renamed", name: request.name, stamp: previous.stamp,
+          generation: previous.generation, changed: false, replayed: true } as const;
+      }
+      if (request.authority !== authority || current.doc.name !== request.expectedName
+          || current.stamp !== request.expectedStamp || current.generation !== request.expectedGeneration) {
+        return { status: "changed" } as const;
+      }
+      this.requireDatabaseHeadroom(current.storedBytes + 4096);
+      const remember = (stamp: number, generation: string, changed: boolean) => {
+        // An older evicted replay cannot pass the original title generation,
+        // even if the public title and stamp recur.
+        const keys = Object.keys(receipts);
+        for (const old of keys.slice(0, Math.max(0, keys.length - 127))) delete receipts[old];
+        receipts[key] = { fingerprint, stamp, generation };
+        this.db.run("UPDATE documents SET notebook_title_receipts=? WHERE user_id=?",
+          [JSON.stringify(receipts), user]);
+        return { status: "renamed", name: request.name, stamp, generation, changed, replayed: false } as const;
+      };
+      if (request.name === current.doc.name) {
+        return remember(current.stamp, current.generation, false);
+      }
+      const stamp = Math.max(Date.now(), current.stamp + 1, (Number(current.doc.lastModified) || 0) + 1);
+      if (!Number.isSafeInteger(stamp)) return { status: "unavailable" } as const;
+      const path = `$.documents[${current.index}]`;
+      const fields = { ...current.doc.fieldStamps, name: stamp };
+      this.db.run(`UPDATE documents SET json=json_set(json, ?, ?, ?, json(?)), updated_at=?
+        WHERE user_id=?`, [`${path}.name`, request.name, `${path}.fieldStamps`, JSON.stringify(fields), Date.now(), user]);
+      // The title trigger updates the private generation in the same write.
+      const renamed = this.pairedNotebookTitle(user, id, token);
+      if (renamed.status !== "ready" || !renamed.generation || renamed.generation === current.generation) {
+        throw new Error("Notebook title generation did not advance");
+      }
+      return remember(stamp, renamed.generation, true);
+    }).immediate(), "at-least-FULL");
   }
 
   renameNotebook(user: string, id: string, name: string): boolean {
