@@ -56,6 +56,20 @@ function supportedLiveLine(doc: RmDocument, block: SceneLineItemBlock, tree?: Sc
   return visible?.kind === "line";
 }
 
+export function nativeInkTombstone(block: SceneLineItemBlock): SceneLineItemBlock {
+  return { ...block, deletedLength: 1, line: null };
+}
+
+/** Shape identity independent of author-table slot numbers and redo lineage. */
+export function nativeInkGeometry(block: SceneLineItemBlock): string | null {
+  if (!block.line) return null;
+  const normalized = {
+    ...block, itemId: ROOT_ID, leftId: ROOT_ID, rightId: ROOT_ID, parentId: ROOT_ID,
+    line: { ...block.line, moveId: null },
+  };
+  return new Bun.CryptoHasher("sha256").update(writeBlocks([normalized])).digest("hex");
+}
+
 function undoLine(before: RmDocument, after: RmDocument): SceneLineItemBlock | null {
   if (before.blocks.length !== after.blocks.length) return null;
   let undone: SceneLineItemBlock | null = null;
@@ -63,7 +77,7 @@ function undoLine(before: RmDocument, after: RmDocument): SceneLineItemBlock | n
     const next = after.blocks[i]!;
     if (sameBlocks([block], [next])) continue;
     if (undone || block.type !== "sceneLineItem" || !supportedLiveLine(before, block) ||
-        !sameBlocks([{ ...block, deletedLength: 1, line: null }], [next])) return null;
+        !sameBlocks([nativeInkTombstone(block)], [next])) return null;
     undone = block;
   }
   return undone;
@@ -124,8 +138,8 @@ export function classifyWitnessedNativeEdit(
     const original = beforeUndo && undoLine(beforeUndo, before);
     if (!original?.line || original.itemId.part1 !== line.itemId.part1 ||
         !crdtIdEquals(line.leftId, original.itemId) || !crdtIdEquals(line.line.moveId, original.itemId) ||
-        !sameBlocks([original], [{ ...line, itemId: original.itemId, leftId: original.leftId,
-          line: { ...line.line, moveId: original.line.moveId } }])) return null;
+        !crdtIdEquals(original.parentId, line.parentId) ||
+        nativeInkGeometry(original) !== nativeInkGeometry(line)) return null;
     return { kind: "redo", operation: lineBlockToAddOp(after, line) };
   } catch {
     return null;

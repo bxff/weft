@@ -31,6 +31,10 @@ export type NativeInkReceipt = {
   nativeSha256: string;
 };
 
+export type NativeInkPublication = { geometry: string | null; erased: boolean };
+
+export type NativeInkUndo = { id: string; geometry: string };
+
 type NativeInkGrant = NativeInkWitness & { grantId: string; expiresAt: number };
 
 export type NativeInkOriginState = {
@@ -39,6 +43,7 @@ export type NativeInkOriginState = {
   markedSha256: string;
   generation: number;
   pending?: NativeInkGrant;
+  undo?: NativeInkUndo;
 };
 
 export const NATIVE_INK_GRANT_MS = 15_000;

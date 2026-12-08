@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { END_MARKER, Pen, PenColor, RmDocument, ROOT_ID, type SceneLineItemBlock } from '@weft/rm-format'
 import { applyRemoteOps, lineBlockToAddOp } from '@weft/sync-engine'
+import type { NativeInkPublication } from '../src/native-ink-origin-protocol'
 import { createNativeInkOrigin, mergeNativeInkOrigin } from '../src/native-ink-origin'
 
 const tablet = '726a3862-c538-4181-a315-0f58fce78ae1'
@@ -40,7 +41,7 @@ test('marker-linked ink preserves either arrival order and requires an unbroken 
     const browser = RmDocument.parse(base)
     const remoteStroke = lineBlockToAddOp(browser, stroke(browser, 20, web))
 
-    const noHistory = new Set<string>()
+    const noHistory = new Map<string, NativeInkPublication>()
     const merge = (candidate: Uint8Array, head: Uint8Array, published = noHistory) =>
         mergeNativeInkOrigin(marked.bytes, candidate, head, marker, [], published)
     const nativeFirst = merge(branch, base)!
@@ -50,13 +51,15 @@ test('marker-linked ink preserves either arrival order and requires an unbroken 
     const all = [[tablet, 10], [web, 20], [tablet, 30]]
     expect(ink(combined.serialize())).toEqual(all)
     expect(ink(relayFirst.bytes)).toEqual(all)
-    const accepted = new Set(relayFirst.publishedIds)
-    expect(merge(branch, relayFirst.bytes, accepted)?.changed).toBe(false)
+    const accepted = relayFirst.published
+    expect(merge(branch, relayFirst.bytes, accepted)).toBeNull()
     expect(merge(branch, browser.serialize(), accepted)).toBeNull()
 
     stroke(native, 40)
     const progressive = merge(native.serialize(), relayFirst.bytes, accepted)!
     expect(ink(progressive.bytes)).toEqual([...all, [tablet, 40]])
+    expect(merge(native.serialize(), relayFirst.bytes)).toBeNull()
+    expect(merge(branch, progressive.bytes, progressive.published)).toBeNull()
 
     const deleted = RmDocument.parse(relayFirst.bytes)
     const formerlyLive = deleted.blocks.find((b): b is SceneLineItemBlock =>
@@ -71,4 +74,45 @@ test('marker-linked ink preserves either arrival order and requires an unbroken 
     first.leftId = originLink
     native.blocks.splice(native.blocks.findIndex(b => b.type === 'sceneLineItem' && b.line?.points[0]?.x === 10), 1)
     expect(merge(native.serialize(), browser.serialize())).toBeNull()
+})
+
+test('undo compares published geometry, and redo requires the durable tombstone and matching geometry', () => {
+    const base = RmDocument.empty(tablet).serialize()
+    const marked = createNativeInkOrigin(base, origin)!
+    const native = RmDocument.parse(marked.bytes)
+    const original = stroke(native, 10)
+    const marker = { author: origin, clock: marked.clock }
+    const pen = native.serialize()
+    const first = mergeNativeInkOrigin(marked.bytes, pen, base, marker, [], new Map())!
+    const tampered = RmDocument.parse(first.bytes)
+    const publishedStroke = tampered.blocks.at(-1) as SceneLineItemBlock
+    publishedStroke.line!.points[0]!.x = 44
+    original.deletedLength = 1
+    original.line = null
+    const undo = native.serialize()
+    const merge = (candidate: Uint8Array, head = first.bytes, accepted = first.published, proof = first.undo) =>
+        mergeNativeInkOrigin(marked.bytes, candidate, head, marker, [], accepted, proof)
+    expect(merge(undo, tampered.serialize())).toBeNull()
+    const erased = merge(undo)!
+    expect(erased.undo).toBeDefined()
+    expect(merge(pen, first.bytes, erased.published, erased.undo)).toBeNull()
+
+    const redo = stroke(native, 11)
+    redo.line!.moveId = original.itemId
+    expect(merge(native.serialize(), erased.bytes, erased.published, erased.undo)).toBeNull()
+    redo.line!.points[0]!.x = 10
+    const compacted = RmDocument.parse(erased.bytes)
+    compacted.blocks.pop()
+    expect(merge(native.serialize(), compacted.serialize(), erased.published, erased.undo)).toBeNull()
+    expect(merge(native.serialize(), erased.bytes, erased.published)).toBeNull()
+    expect(merge(native.serialize(), erased.bytes, erased.published, erased.undo)?.changed).toBe(true)
+})
+
+
+test('enrollment leaves a forked preimage untouched', () => {
+    const base = RmDocument.empty(tablet)
+    const root = stroke(base, 1)
+    stroke(base, 2)
+    stroke(base, 3, web).leftId = root.itemId
+    expect(createNativeInkOrigin(base.serialize(), origin)).toBeNull()
 })

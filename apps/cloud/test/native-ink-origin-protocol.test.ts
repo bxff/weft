@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { END_MARKER, Pen, PenColor, RmDocument, ROOT_ID } from '@weft/rm-format'
+import { END_MARKER, Pen, PenColor, RmDocument, ROOT_ID, type SceneLineItemBlock } from '@weft/rm-format'
 import { encodeOp, encodeSnapshot, lineBlockToAddOp } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 
@@ -116,8 +116,55 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
         expect(await (await send('PUT', capture, { ...headers, 'x-weft-native-grant': issued.grantId })).json()).toEqual(receipt)
         expect(primary()).toEqual(published)
 
-        const progress = pen(capture, 4)
-        const pending = { ...witness, authority, generation: 2,
+        const submit = async (bytes: Uint8Array, generation: number) => {
+            const captureId = crypto.randomUUID()
+            const captureSha256 = hash(bytes)
+            const grant = await send('PATCH', { ...witness, authority, generation, captureId, captureSha256 })
+            expect(grant.status).toBe(200)
+            const h = { ...headers, 'x-weft-stock-capture': captureId, 'x-weft-stock-sha256': captureSha256,
+                'x-weft-native-grant': (await grant.json()).grantId }
+            return { response: await send('PUT', bytes, h), h, captureId }
+        }
+        const xs = () => [...RmDocument.parse(primary().bytes).tree().walk()].flatMap(([, b]) =>
+            b.kind === 'line' ? [b.points[0]!.x] : []).sort((a, b) => a - b)
+        const undone = RmDocument.parse(capture)
+        const native = undone.blocks.at(-1) as SceneLineItemBlock
+        const line = native.line!
+        native.deletedLength = 1
+        native.line = null
+        const undo = undone.serialize()
+        const undoReceipt = await submit(undo, 2)
+        expect(undoReceipt.response.status).toBe(200)
+        const afterUndo = await undoReceipt.response.json()
+        expect(xs()).toEqual([1, 3])
+        expect(await (await send('PUT', undo, undoReceipt.h)).json()).toEqual(afterUndo)
+        expect(await (await send('PUT', capture, { ...headers, 'x-weft-native-grant': issued.grantId })).json()).toEqual(receipt)
+        expect(xs()).toEqual([1, 3])
+        expect((await submit(undo, 3)).response.status).toBe(422)
+        expect(xs()).toEqual([1, 3])
+
+        relay.stop()
+        relay.store.close()
+        authority = crypto.randomUUID()
+        relay = startCloud({ ...opts, guardedSaveEpoch: authority })
+        expect(await (await send('GET', undefined, undoReceipt.h)).json()).toEqual(afterUndo)
+        const redone = RmDocument.parse(undo)
+        const successor = pen(undo, 2)
+        const redo = RmDocument.parse(successor).blocks.at(-1) as SceneLineItemBlock
+        redo.line = { ...line, moveId: native.itemId }
+        redone.blocks.push(redo)
+        const redoneBytes = redone.serialize()
+        const redoReceipt = await submit(redoneBytes, 3)
+        expect(redoReceipt.response.status).toBe(200)
+        expect(xs()).toEqual([1, 2, 3])
+        const merged = RmDocument.parse(primary().bytes)
+        const stroke = merged.blocks.filter((b): b is SceneLineItemBlock => b.type === 'sceneLineItem' &&
+            merged.authorTable().get(b.itemId.part1) === author)
+        expect(stroke.find(b => b.itemId.part2 === native.itemId.part2)?.line).toBeNull()
+        expect(stroke.find(b => b.itemId.part2 === redo.itemId.part2)?.line?.moveId?.part2).toBe(native.itemId.part2)
+
+        const progress = pen(redoneBytes, 4)
+        const pending = { ...witness, authority, generation: 4,
             captureId: crypto.randomUUID(), captureSha256: hash(progress) }
         expect((await send('PATCH', pending)).status).toBe(200)
         relay.store.revertTo(account, doc, page, 0)

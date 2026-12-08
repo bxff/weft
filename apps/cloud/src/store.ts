@@ -835,7 +835,7 @@ export class CloudStore {
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS page_native_ink_origin_seen (
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
-                enrollment TEXT NOT NULL, ink_id TEXT NOT NULL,
+                enrollment TEXT NOT NULL, ink_id TEXT NOT NULL, geometry TEXT, erased INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, doc, page, device, enrollment, ink_id)
             ) WITHOUT ROWID;
             CREATE TRIGGER IF NOT EXISTS prune_inactive_native_ink_origin
@@ -944,6 +944,12 @@ export class CloudStore {
                 PRIMARY KEY (user_id, device, doc)
             );
         `);
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_native_ink_origin_seen') WHERE name='geometry'").get()) {
+      this.db.run("ALTER TABLE page_native_ink_origin_seen ADD COLUMN geometry TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_native_ink_origin_seen') WHERE name='erased'").get()) {
+      this.db.run("ALTER TABLE page_native_ink_origin_seen ADD COLUMN erased INTEGER NOT NULL DEFAULT 0");
+    }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='page_catalogue'").get()) {
       this.db.run("ALTER TABLE device_doc_manifests ADD COLUMN page_catalogue TEXT");
     }
@@ -1162,10 +1168,10 @@ export class CloudStore {
                 PRIMARY KEY (user_id, class)
             )`,
       );
-      // Existing relays have size-only snapshot triggers. Replace them and
-      // reconcile their counters in the same transaction.
+      // Older triggers omit snapshot metadata or the native stroke fingerprint.
       for (const event of ["ai", "ad", "au"]) {
         this.db.run(`DROP TRIGGER IF EXISTS page_snapshots_usage_${event}`);
+        this.db.run(`DROP TRIGGER IF EXISTS page_native_ink_origin_seen_usage_${event}`);
       }
       for (const [table, column, cls] of USAGE_TABLES) {
         ensureUsageTriggers(this.db, table, cls,
@@ -1178,6 +1184,9 @@ export class CloudStore {
   private usageSize(table: string, column: string | null, prefix: "" | "OLD." | "NEW." = ""): string {
     if (table === "page_ops") return opUsageSize(this.opColumn, prefix);
     if (table === "page_snapshots") return snapshotUsageSize(prefix);
+    if (table === "page_native_ink_origin_seen") {
+      return `(${storageBytes(null, prefix)} + COALESCE(length(${prefix}geometry), 0))`;
+    }
     return storageBytes(column, prefix);
   }
 
@@ -3722,11 +3731,14 @@ export class CloudStore {
       if (!grant) return { status: "stale-origin" } as const;
       const marked = this.nativeInkOriginBytes(key, row.state.markedSha256);
       const current = this.reconstructDevicePage(user, doc, page, true);
-      const published = new Set(this.db.query<{ ink_id: string }, [string, string, string, string, string]>(`
-        SELECT ink_id FROM page_native_ink_origin_seen
-        WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`).all(...key).map(item => item.ink_id));
-      const merge = mergeNativeInkOrigin(marked, bytes, current.bytes, row.state.marker, current.unmatchedErases, published);
-      if (!merge?.publishedIds.length) return { status: "unsupported-page" } as const;
+      const published = new Map(this.db.query<
+        { ink_id: string; geometry: string | null; erased: number }, [string, string, string, string, string]
+      >(`SELECT ink_id, geometry, erased FROM page_native_ink_origin_seen
+        WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`).all(...key)
+        .map(item => [item.ink_id, { geometry: item.geometry, erased: item.erased === 1 }]));
+      const merge = mergeNativeInkOrigin(marked, bytes, current.bytes, row.state.marker,
+        current.unmatchedErases, published, row.state.undo);
+      if (!merge?.published.size) return { status: "unsupported-page" } as const;
       if (grant.expiresAt <= Date.now()) return { status: "stale-origin" } as const;
       const opSeq = this.latestOpSeq(user, doc, page);
       const usage = this.usageBytes(user, "created");
@@ -3746,19 +3758,25 @@ export class CloudStore {
         revision: this.deviceRevision(user, doc, page), nativeSha256,
       };
       row.state.generation = grant.generation;
+      if (merge.undo) row.state.undo = merge.undo;
+      else delete row.state.undo;
       delete row.state.pending;
       const serialized = JSON.stringify(row.state);
       const size = Buffer.byteLength(serialized) + 2048;
       const body = JSON.stringify(receipt);
-      this.requireDatabaseHeadroom(size + Buffer.byteLength(body));
+      const freshInk = [...merge.published.keys()].filter(id => !published.has(id)).length;
+      this.requireDatabaseHeadroom(size + Buffer.byteLength(body) + freshInk * 256);
       this.db.run(`UPDATE page_native_ink_origins SET state=?,size=?
         WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`, [serialized, size, ...key]);
       this.db.run(`INSERT INTO page_native_ink_origin_receipts
         (user_id,doc,page,device,enrollment,capture,receipt,size) VALUES (?,?,?,?,?,?,?,?)`,
         [...key, request.capture, body, Buffer.byteLength(body) + saveReceiptBytes(...key, request.capture)]);
       const remember = this.db.query(`INSERT INTO page_native_ink_origin_seen
-        (user_id,doc,page,device,enrollment,ink_id) VALUES (?,?,?,?,?,?)`);
-      for (const id of merge.publishedIds) if (!published.has(id)) remember.run(...key, id);
+        (user_id,doc,page,device,enrollment,ink_id,geometry) VALUES (?,?,?,?,?,?,?)`);
+      for (const [id, ink] of merge.published) if (!published.has(id)) remember.run(...key, id, ink.geometry);
+      if (merge.changed && merge.undo) this.db.run(`UPDATE page_native_ink_origin_seen SET erased=1
+        WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=? AND ink_id=?`,
+        [...key, merge.undo.id]);
       checkQuota(usage, this.usageBytes(user, "created"));
       return { ...receipt, changed: merge.changed };
     });
