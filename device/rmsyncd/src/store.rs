@@ -1584,7 +1584,7 @@ pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-fn atomic_write_checked<T>(
+pub(crate) fn atomic_write_checked<T>(
     path: &Path,
     bytes: &[u8],
     durable_directory: bool,

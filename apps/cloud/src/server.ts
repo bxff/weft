@@ -46,6 +46,7 @@ import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
 import { RmDocument } from "@weft/rm-format";
+import { mergePairedPage } from "../../../packages/rm-format/src/paired-page";
 import { createReadStream, openSync, readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { createBrotliCompress, createGzip, constants as zlib } from "node:zlib";
@@ -446,11 +447,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256, x-weft-native-text-convergence",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, if-match, x-weft-rm-condition, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256, x-weft-native-text-convergence",
     "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-recoverable-snapshot, x-weft-publication-status, x-weft-snapshot-recovery, x-weft-snapshot-recovery-id, x-op-batch-id, x-snapshot-publication-id, etag",
+      "x-rm-revision, x-weft-rm-condition, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-recoverable-snapshot, x-weft-publication-status, x-weft-snapshot-recovery, x-weft-snapshot-recovery-id, x-op-batch-id, x-snapshot-publication-id, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -933,7 +934,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|overlay|native-branch|native-branch-v2)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-conditional|rm-with-history|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
@@ -2901,6 +2902,119 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const kind = pageMatch[3];
         const uploadBranch = kind === "native-branch" || scopedNative;
         const historyUpload = kind === "rm-with-history";
+        if (kind === "rm" && req.method === "PUT" && req.headers.has("x-weft-rm-condition")) {
+          return json({ error: "Conditional native page writes require /rm-conditional" }, 405, { allow: "GET" });
+        }
+        if ((kind === "rm" && req.method === "GET" && req.headers.has("x-weft-rm-condition")) ||
+            (kind === "rm-conditional" && req.method === "PUT")) {
+          if (req.headers.get("x-weft-rm-condition") !== "1") {
+            return json({ error: "Unknown native page condition" }, 400);
+          }
+          const conditionHeaders = {
+            "x-weft-rm-condition": "1",
+            "x-weft-snapshot-authority": snapshotAuthority,
+            "cache-control": "private, no-store",
+            vary: "X-Weft-Rm-Condition, Authorization, X-Api-Key, X-Device-Token",
+          };
+          const credential = auth.via === "device" ? req.headers.get("x-device-token")
+            : auth.via === "apikey" ? apiKeyOf(req) : null;
+          if (!credential) return json({ error: "Device or API key required" }, 403, conditionHeaders);
+          const admission = () => {
+            const owner = auth.via === "device" ? store.userForDeviceToken(credential) : store.userForApiKey(credential);
+            if (owner !== user) return json({ error: "unauthorized" }, 401, conditionHeaders);
+            if (store.isAccountFenced(user)) return accountClosed();
+            if (!store.hasPairedDevice(user)) return json({ error: "No paired device" }, 403, conditionHeaders);
+            const excluded = excludedUpload(user, doc);
+            if (excluded) return excluded;
+            const retained = store.retentionState(user, doc);
+            if (retained && retained !== "ready" && !(retained === "fetching" && auth.via === "device")) {
+              return json({ error: "Reconnect the tablet to fetch this notebook", availability: retained }, 409, conditionHeaders);
+            }
+            if (!store.hasVisiblePage(user, doc, page)) {
+              return json({ error: "page not found" }, 404, conditionHeaders);
+            }
+            return null;
+          };
+          const currentPage = () => store.isOpModePage(user, doc, page)
+            ? store.reconstructDevicePage(user, doc, page) : store.getPage(user, doc, page);
+          const headHeaders = (head: { bytes: Uint8Array; revision: string }) => ({
+            ...conditionHeaders,
+            "x-rm-revision": head.revision,
+            etag: quoteEtag(new Bun.CryptoHasher("sha256").update(JSON.stringify([
+              "weft-rm-condition-v1", snapshotAuthority, user, doc, page, head.revision, hash(head.bytes),
+            ])).digest("hex")),
+          });
+          if (req.method === "GET") {
+            const denied = admission();
+            if (denied) return denied;
+            const current = currentPage();
+            if (!current) return json({ error: "page not found" }, 404, conditionHeaders);
+            return new Response(current.bytes as unknown as BodyInit, {
+              headers: { ...CORS, ...headHeaders(current), "content-type": "application/octet-stream" },
+            });
+          }
+          const etag = req.headers.get("if-match");
+          const base = req.headers.get("x-base-revision");
+          if (!etag || !base) return json({ error: "If-Match and x-base-revision required" }, 428, conditionHeaders);
+          if (!/^"[0-9a-f]{64}"$/.test(etag)) {
+            return json({ error: "Exact strong If-Match required" }, 412, conditionHeaders);
+          }
+          const body = await readBytes(req, MAX_RM, touchDevice);
+          if ("error" in body) return body.error;
+          const client = req.headers.get("x-client-id") ?? "unknown";
+          const refuseBytes = () => json({ error: "Cannot publish these exact native bytes" }, 422, conditionHeaders);
+          let saved;
+          try {
+            saved = store.publishPage(user, doc, page, () => {
+              // Check authorization and bytes in the same SQLite transaction as
+              // the publication, after the potentially slow body read.
+              const denied = admission();
+              if (denied) return denied;
+              const current = currentPage();
+              if (!current) return json({ error: "page not found" }, 404, conditionHeaders);
+              const headers = headHeaders(current);
+              if (base !== current.revision || etag !== headers.etag) {
+                return json({ error: "native page precondition changed" }, 412, conditionHeaders);
+              }
+              if (Buffer.compare(body.bytes, current.bytes) === 0) return { head: current, changed: false };
+              // Validate as the native branch to retain its wire bytes,
+              // including application load and merge counters.
+              const validated = mergePairedPage(current.bytes, body.bytes, current.bytes);
+              if (validated.status !== "merged" || Buffer.compare(validated.bytes, body.bytes) !== 0) return refuseBytes();
+              if (store.isOpModePage(user, doc, page)) {
+                const guard = uploadGuard(user, doc);
+                if (guard) return guard;
+                store.applyDevicePut(user, doc, page, body.bytes, base, client,
+                  checkRetainedCheckpointQuota(user), false, { baseSha256: hash(current.bytes) });
+              } else {
+                const guard = storageGuard(user, body.bytes.length, doc);
+                if (guard) return guard;
+                const result = store.putPage(user, doc, page, base, body.bytes, client, true);
+                if ("conflict" in result) return json({ error: "native page precondition changed" }, 412, conditionHeaders);
+              }
+              const head = currentPage();
+              // Throw to roll back ops, checkpoint files, and change rows when
+              // the normal bridge cannot faithfully project the requested page.
+              if (!head || Buffer.compare(body.bytes, head.bytes) !== 0) throw refuseBytes();
+              return { head, changed: true };
+            });
+          } catch (error) {
+            if (error instanceof Response) return error;
+            if (error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict ||
+                snapshotRefusalReason(error)) return refuseBytes();
+            throw error;
+          }
+          if (saved instanceof Response) return saved;
+          if (saved.changed) {
+            emit(user, { type: "page.changed", doc, page, revision: saved.head.revision,
+              origin: auth.via === "device" ? "xochitl" : "client",
+              originClientId: auth.via === "device" ? null : client });
+            if (store.isOpModePage(user, doc, page)) {
+              emit(user, { type: "ops.appended", doc, page, lastSeq: store.latestOpSeq(user, doc, page) });
+            }
+          }
+          return json({ revision: saved.head.revision, nativeSha256: hash(saved.head.bytes) }, 200, headHeaders(saved.head));
+        }
         if (kind === "rm" || uploadBranch || historyUpload) {
           if (req.method === "GET" && (kind === "rm" || scopedNative)) {
             if (scopedNative) {

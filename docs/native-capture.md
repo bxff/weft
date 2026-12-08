@@ -217,5 +217,4 @@ held. Changes it cannot archive, such as document sidecars, keep the generation
 held even if individual pages were retained. The tool leaves the source copies
 in place and never publishes a merge.
 
-The [paired sync design](paired-sync.md) describes how captures would fit into a
-sync cycle with the stock reMarkable service.
+For a closed handwritten notebook page, see [Testing a closed notebook page](paired-sync.md).

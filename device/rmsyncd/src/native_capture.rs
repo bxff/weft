@@ -476,6 +476,10 @@ impl CaptureDirectory {
     }
 }
 
+pub(crate) fn check_external_directory(directory: &Path, native_root: &Path) -> io::Result<()> {
+    check_roots(&[&CaptureDirectory::open(directory)?], native_root)
+}
+
 fn check_roots(directories: &[&CaptureDirectory], native_root: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let mounts = mounts::Table::open()?;

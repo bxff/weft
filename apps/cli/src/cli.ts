@@ -24,6 +24,16 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const command = process.argv[2]
+if (command === 'sync-closed-page') {
+    try {
+        const { pairedPageCommand } = await import('./paired-sync')
+        await pairedPageCommand(process.argv.slice(3))
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : 'Closed page exchange failed')
+        process.exitCode = 1
+    }
+    process.exit()
+}
 const captureUsage = 'weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]'
 if (command === 'verify-native-capture') {
     try {

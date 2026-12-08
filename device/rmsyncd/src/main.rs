@@ -4,6 +4,7 @@
 
 mod ab_survival;
 mod cloud;
+mod closed_page;
 mod dbus;
 mod native_capture;
 mod recovery;
@@ -156,6 +157,23 @@ async fn main() {
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
+    if flag("--exchange-closed-page") {
+        let args = std::env::args().skip(1).collect::<Vec<_>>();
+        let journal = match args.as_slice() {
+            [command, journal] if command == "--exchange-closed-page" => journal,
+            [command, journal, option, _]
+                if command == "--exchange-closed-page" && option == "--xochitl-dir" => journal,
+            _ => {
+                eprintln!("Usage: rmsyncd --exchange-closed-page JOURNAL [--xochitl-dir STORE]");
+                std::process::exit(2);
+            }
+        };
+        if let Err(error) = closed_page::run(&xochitl_dir, Path::new(journal)) {
+            eprintln!("native page exchange: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if flag("--stage-native-capture") {
         if flag("--watch-native-captures")
             || flag("--receive-native-capture")

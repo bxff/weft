@@ -78,6 +78,10 @@ jobs:
       - run: bun test apps/cloud/test/daemon-cloud.test.ts apps/cloud/test/tablet-late-assets.test.ts apps/cli/test/native-capture.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
+      - name: Verify paired native page exchange through the CLI
+        run: bun --no-env-file test apps/cloud/test/paired-page-exchange-e2e.test.ts
+        env:
+          WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
       - name: Verify sealed native generation retention
         run: bun --no-env-file test tools/weft-tablet/retain-native-generation.test.ts
         env:
