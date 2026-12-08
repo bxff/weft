@@ -4,6 +4,7 @@ export const docNav = [
     { title: 'Library and PDFs', url: '/docs/library' },
     { title: 'Editing and sync', url: '/docs/editing' },
     { title: 'Self-hosting', url: '/docs/self-hosting' },
+    { title: 'Self-hosting operations', url: '/docs/self-hosting-operations' },
     { title: 'API', url: '/docs/api' },
     { title: 'Packages and tablet tools', url: '/docs/tools' },
 ]

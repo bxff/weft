@@ -72,3 +72,22 @@ test('compact Docs contents expands in the reading flow and supports keyboard na
     await expect(page).toHaveURL(/\/docs\/library$/)
     await expect(topics).toBeHidden()
 })
+
+test('the self-hosting guide links to published upgrade, backup and tablet instructions', async ({ page }) => {
+    await page.goto('/docs/self-hosting')
+    const guide = page.locator('.wf-docs-article')
+    const destinations = [
+        ['manual upgrades', '/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation', 'Upgrade a same-origin Compose installation'],
+        ['opt-in automatic updates', '/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates', 'Opt in to compatible self-host updates'],
+        ['backups and restore', '/docs/self-hosting-operations#back-up-and-restore-the-relay', 'Back up and restore the relay'],
+        ['tablet build and install instructions', '/docs/self-hosting#build-the-tablet-companion', 'Build the tablet companion'],
+    ] as const
+    for (const [label, url, heading] of destinations) {
+        await guide.getByRole('link', { name: label, exact: true }).click()
+        await expect(page).toHaveURL(url)
+        await expect(guide.getByRole('heading', { name: heading, exact: true })).toBeVisible()
+        await page.goBack()
+    }
+    await page.goto('/docs/tools#install-a-verified-tablet-release')
+    await expect(guide.getByRole('heading', { name: 'Install a verified tablet release' })).toBeVisible()
+})
