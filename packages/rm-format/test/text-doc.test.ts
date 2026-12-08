@@ -47,6 +47,24 @@ describe('linearizeRootText', () => {
         expect(crdtIdKey(paras[0]!.startId)).toBe('0:0')
     })
 
+    test('independent copied text runs follow wire order and keep their origins', () => {
+        const text = textOf([
+            { id: [2, 14], left: [0, 0], right: [0, 0], value: 'First ' },
+            { id: [7, 27], left: [0, 0], right: [0, 0], value: 'Second' },
+            { id: [7, 33], left: [7, 32], right: [0, 0], value: '\nEnd' },
+        ])
+        expect(linearizeRootText(text).map((p) => p.spans.map((s) => s.text).join('')))
+            .toEqual(['First Second', 'End'])
+        expect(rootTextCharPositions(text).map((p) => [crdtIdKey(p.id), p.paragraphIndex, p.offset]))
+            .toEqual([
+                ['2:14', 0, 0], ['2:15', 0, 1], ['2:16', 0, 2], ['2:17', 0, 3],
+                ['2:18', 0, 4], ['2:19', 0, 5], ['7:27', 0, 6], ['7:28', 0, 7],
+                ['7:29', 0, 8], ['7:30', 0, 9], ['7:31', 0, 10], ['7:32', 0, 11],
+                ['7:33', 1, -1], ['7:34', 1, 0], ['7:35', 1, 1], ['7:36', 1, 2],
+            ])
+        expect(text.items.getItem(crdtId(7, 27))?.leftId).toEqual(E)
+    })
+
     test("newline ids anchor paragraph styles (implicit per-char ids)", () => {
         // 'AB\nCD' as ONE item starting at 1:10 -> '\n' has implicit id 1:12
         const text = textOf(
