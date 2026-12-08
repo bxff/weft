@@ -1,5 +1,21 @@
 import { expect, test } from '@playwright/test'
 
+test('the tab title follows navigation from Docs to the rest of the site', async ({ page }) => {
+    const header = page.getByRole('banner')
+    await page.goto('/docs/tools')
+    await expect(page).toHaveTitle('Packages and tablet tools · weft')
+    await header.getByRole('link', { name: 'weft', exact: true }).click()
+    await expect(page).toHaveURL(/\/$/)
+    await expect(page).toHaveTitle('weft')
+    await page.goBack()
+    await expect(page).toHaveTitle('Packages and tablet tools · weft')
+    await header.getByRole('link', { name: 'Settings', exact: true }).click()
+    await expect(page).toHaveTitle('Settings · weft')
+    await header.getByRole('link', { name: 'Setup', exact: true }).click()
+    await expect(page).toHaveURL(/\/install$/)
+    await expect(page).toHaveTitle('weft')
+})
+
 for (const width of [320, 390, 900, 1100, 1440]) {
     test(`homepage copy and artwork share their left and right edges at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })

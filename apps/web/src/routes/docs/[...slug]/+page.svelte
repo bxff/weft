@@ -4,7 +4,6 @@
 </script>
 
 <svelte:head>
-    <title>{data.title} · weft</title>
     {#if data.description}<meta name="description" content={data.description} />{/if}
 </svelte:head>
 
