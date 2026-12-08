@@ -80,13 +80,14 @@ test('selects folders, notebooks and a PDF; moves them together without flatteni
     if (process.env.WEFT_BULK_SCREENSHOT) {
         await page.screenshot({ path: `${process.env.WEFT_BULK_SCREENSHOT}/destination.png`, animations: 'disabled' })
     }
-    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/documents' && r.request().method() === 'PUT')
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/library/move' && r.request().method() === 'POST')
     await moveHere.click()
     const batch = await response
     expect(batch.ok()).toBe(true)
-    expect(batch.request().postDataJSON().documents.map((doc: Item) => doc.id).sort()).toEqual(
-        [fx.source.id, fx.notebook.id, fx.reference.id].sort(),
-    )
+    const payload = batch.request().postDataJSON()
+    expect({ ...payload, ids: payload.ids.sort() }).toEqual({
+        ids: [fx.source.id, fx.notebook.id, fx.reference.id].sort(), source: '', destination: fx.destination.id,
+    })
     await expect(dialog).toBeHidden()
     await expect(page.getByRole('status').filter({ hasText: 'Moved 3 items to 2026.' })).toBeVisible()
     await expect(select).toBeFocused()
@@ -105,15 +106,18 @@ test('selects folders, notebooks and a PDF; moves them together without flatteni
     await expect(page.getByRole('link', { name: fx.notebook.name, exact: true })).toBeVisible()
 })
 
-test('does not claim all items moved when one parent write did not stick', async ({ request, context, page, baseURL }) => {
+test('reports when an item moves elsewhere after the relay commits the batch', async ({ request, context, page, baseURL }) => {
     const fx = await fixture(request, context, baseURL!)
     const { move } = await begin(page)
     await named(page, fx.notebook.name).click()
     await named(page, fx.reference.name).click()
-    await page.route('**/api/documents', async route => {
-        if (route.request().method() !== 'PUT') return route.continue()
-        const { documents } = route.request().postDataJSON()
-        const response = await route.fetch({ postData: { documents: [documents[0]] } })
+    await page.route('**/api/library/move', async route => {
+        const response = await route.fetch()
+        expect(response.ok()).toBe(true)
+        const elsewhere = await request.post('/api/library/move', {
+            headers: fx.headers, data: { ids: [fx.reference.id], source: fx.archive.id, destination: fx.source.id },
+        })
+        expect(elsewhere.ok()).toBe(true)
         await route.fulfill({ response })
     })
     await move.click()
@@ -124,7 +128,7 @@ test('does not claim all items moved when one parent write did not stick', async
     expect(Object.values(await fx.parents()).filter(parent => parent === fx.archive.id)).toHaveLength(2)
 })
 
-test('refreshes selected items before writing and does not move items that have left the source', async ({
+test('rejects the whole batch when a selected item has left the source', async ({
     request, context, page, baseURL,
 }) => {
     const fx = await fixture(request, context, baseURL!)
@@ -198,4 +202,24 @@ test.describe('folder selection on touch', () => {
         await folder.tap()
         await expect(page).toHaveURL(new RegExp(`[?]folder=${fx.source.id}$`))
     })
+})
+
+
+test('older relay does not fall back to the full document-list PUT', async ({ request, context, page, baseURL }) => {
+    const fx = await fixture(request, context, baseURL!)
+    const { move } = await begin(page)
+    await named(page, fx.notebook.name).click()
+    let legacyWrites = 0
+    await page.route('**/api/documents', route => {
+        if (route.request().method() === 'PUT') legacyWrites++
+        return route.continue()
+    })
+    await page.route('**/api/library/move', route => route.fulfill({ status: 404, body: 'not found' }))
+    await move.click()
+    const dialog = page.getByRole('dialog', { name: 'Move 1 item' })
+    await dialog.getByRole('button', { name: fx.archive.name }).click()
+    await dialog.getByRole('button', { name: 'Move here' }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(/Update it to use this action/)
+    expect(legacyWrites).toBe(0)
+    expect(await fx.parents()).toMatchObject({ [fx.notebook.id]: '' })
 })

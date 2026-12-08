@@ -18,7 +18,7 @@
     import { assetHeadersMatchSelection, authHeaders, clearAssetMisses, clearThumbnailMiss } from '$lib/authedAsset'
     import PdfRevision from '$lib/components/PdfRevision.svelte'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
-    import { importName, importSession } from '$lib/document-import'
+    import { DocumentRequestError, importName, importSession } from '$lib/document-import'
     import StorageBanner from '$lib/components/StorageBanner.svelte'
 
     let docs = $state<DocumentInfo[]>([])
@@ -466,36 +466,16 @@
         const sourceFolder = currentFolder
         bulkMoveBusy = true
         bulkError = ''
-        let writeStarted = false
+        let moveAccepted = false
         try {
-            // A fresh, same-account read is required. Do not move from an offline cache.
-            const readList = async () => {
-                const response = await session.request('/api/documents', { cache: 'no-store' })
-                return (await response.json() as { documents: DocumentInfo[] }).documents
-            }
-            const fresh = await readList()
-            if (!session.current()) return
-            const items = fresh.filter(doc => action.ids.includes(doc.id) && doc.parent === sourceFolder)
-            if (items.length !== action.ids.length) {
-                bulkError = 'Some selected items are no longer in this folder. Close this dialog and select them again.'
-                void loadDocuments(transport(), true)
-                return
-            }
-            if (parent === sourceFolder || !canMoveInto(parent, action.ids, fresh)) {
-                bulkError = 'Choose a different folder. The selected items cannot be moved here.'
-                return
-            }
-            // One transaction at the relay. Claim only the parent fields; the
-            // accompanying metadata comes from the fresh list, not the grid cache.
-            const now = Date.now()
-            writeStarted = true
-            await session.request('/api/documents', {
-                method: 'PUT', headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ documents: items.map(doc => ({
-                    ...doc, parent, lastModified: now, fieldStamps: { parent: now },
-                })) }),
+            const result = await session.request('/api/library/move', {
+                method: 'POST', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ ids: action.ids, source: sourceFolder, destination: parent }),
             })
-            const verified = await readList()
+            moveAccepted = true
+            if ((await result.json() as { ok?: boolean }).ok !== true) throw Error('Unrecognized move response.')
+            const response = await session.request('/api/documents', { cache: 'no-store' })
+            const verified = (await response.json() as { documents: DocumentInfo[] }).documents
             if (!session.current()) return
             const destination = parent ? verified.find(doc => doc.id === parent)?.name ?? 'the destination' : 'Library'
             const moved = verified.filter(doc => action.ids.includes(doc.id) && doc.parent === parent).length
@@ -509,17 +489,21 @@
                 : { message: `Only ${moved} of ${wanted} items are in ${destination}. Check the Library before retrying.`, warning: true }
         } catch (cause) {
             if (!session.current()) return
-            bulkError = writeStarted
-                ? 'Could not confirm the move. Check the Library before retrying.'
-                : cause instanceof Error ? cause.message : 'Could not load the current Library.'
-            if (writeStarted) {
-                // A lost response is not proof that the operation failed.
-                closeCardDialog()
-                await exitSelection()
-                if (viewScope !== scope || libraryViewScope() !== scope) return
-                bulkFeedback = { message: bulkError, warning: true }
-                void loadDocuments(transport(), true)
+            if (!moveAccepted && cause instanceof DocumentRequestError && [404, 405, 501].includes(cause.status)) {
+                bulkError = 'This relay does not support moving multiple items. Update it to use this action.'
+                return
             }
+            if (!moveAccepted && cause instanceof DocumentRequestError && cause.status < 500) {
+                bulkError = cause.message
+                if (cause.status === 409) void loadDocuments(transport(), true)
+                return
+            }
+            // A lost response is not proof that the operation failed.
+            closeCardDialog()
+            await exitSelection()
+            if (viewScope !== scope || libraryViewScope() !== scope) return
+            bulkFeedback = { message: 'Could not confirm the move. Check the Library before retrying.', warning: true }
+            void loadDocuments(transport(), true)
         } finally {
             session.abort()
             if (bulkMoveSession === session) {

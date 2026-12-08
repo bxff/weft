@@ -1355,6 +1355,34 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ cleared: store.clearFailureReports(user) });
       }
 
+      if (path === "/api/library/move" && req.method === "POST") {
+        if (auth.via !== "clerk" && auth.via !== "selfhost" && auth.via !== "dev") {
+          return json({ error: "Account credential required" }, 403, retentionHeaders);
+        }
+        const payload = await readJson(req, 48 * 1024);
+        if ("error" in payload) return payload.error;
+        const body = JSON.parse(payload.text);
+        const isFolderId = (id: unknown): id is string =>
+          typeof id === "string" && (id === "" || isAuthority(id));
+        if (!body || Object.keys(body).some(key => key !== "ids" && key !== "source" && key !== "destination") ||
+            !Array.isArray(body.ids) || !body.ids.length || body.ids.length > 1000 ||
+            !body.ids.every((id: unknown) => typeof id === "string" && isAuthority(id)) ||
+            new Set(body.ids).size !== body.ids.length ||
+            !isFolderId(body.source) || !isFolderId(body.destination)) {
+          return json({ error: "Choose up to 1,000 distinct Library items and a valid folder." }, 400, retentionHeaders);
+        }
+        const result = store.moveLibraryItems(user, body.ids, body.source, body.destination);
+        if (result === "closed") return json({ error: "account-closed" }, 410, retentionHeaders);
+        if (result === "stale") {
+          return json({ error: "Some selected items are no longer in this folder. Close this dialog and select them again." }, 409, retentionHeaders);
+        }
+        if (result === "invalid-destination") {
+          return json({ error: "Choose a different folder. The selected items cannot be moved here." }, 409, retentionHeaders);
+        }
+        if (result === "moved") emit(user, { type: "doc.list.changed" });
+        return json({ ok: true }, 200, retentionHeaders);
+      }
+
       if (path === "/api/documents" && req.method === "GET") {
         // The DAEMON (device) needs the full authoritative tree (it manages it);
         // every other caller (the web app) gets the excluded docs filtered OUT
