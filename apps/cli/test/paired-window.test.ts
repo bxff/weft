@@ -208,3 +208,15 @@ test('legacy Weft ownership and an unrelated D-Bus owner refuse migration', () =
     expect(existsSync(legacy.state)).toBe(false)
     expect(existsSync(foreign.state)).toBe(false)
 })
+
+test('refuses a symlink journal before taking any writer mask', () => {
+    const tablet = setup()
+    const misplaced = join(tablet.dir, 'other')
+    mkdirSync(misplaced, { mode: 0o700 })
+    symlinkSync(misplaced, join(tablet.dir, 'journal'))
+    const result = tablet.run('--editor-closed', doc, page)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr.toString()).toContain('private, canonical closed-page journal')
+    expect(tablet.events().slice(1)).toEqual([])
+    expect(existsSync(tablet.state)).toBe(false)
+})

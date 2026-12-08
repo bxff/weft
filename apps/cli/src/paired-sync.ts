@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { randomUUID, createHash } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statfsSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { mergePairedPage } from '../../../packages/rm-format/src/paired-page'
@@ -8,6 +8,9 @@ import { mergePairedPage } from '../../../packages/rm-format/src/paired-page'
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const sha = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex')
 const maxPage = 32 * 1024 * 1024
+const stateCap = 256 * 1024 * 1024
+const freeReserve = 64n * 1024n * 1024n
+const stateFull = 'Paired page journal is at capacity. Export retained versions before making space.'
 const dir = '/home/root/weft'
 const binary = dir + '/paired/rmsyncd'
 const journal = dir + '/closed-page-exchange'
@@ -24,29 +27,63 @@ type Ports = {
     writeCloud: (intent: Intent, target: Uint8Array) => Promise<void>
 }
 
-function openPrivateDatabase(root: string, name: string) {
-    mkdirSync(root, { recursive: true, mode: 0o700 })
+function openPrivateDatabase(root: string, name: string, readOnly = false) {
+    if (!readOnly) mkdirSync(root, { recursive: true, mode: 0o700 })
     const st = lstatSync(root)
     if (!st.isDirectory() || realpathSync(root) !== root || st.uid !== process.getuid?.() || (st.mode & 0o077)) {
         throw Error('Use a private state directory owned by the current user')
     }
     const file = join(root, name)
-    const fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
+    const mode = readOnly ? constants.O_RDONLY : constants.O_RDWR | constants.O_CREAT
+    const fd = openSync(file, mode | constants.O_NOFOLLOW, 0o600)
     try {
         const info = fstatSync(fd)
         if (!info.isFile() || info.nlink !== 1 || info.uid !== st.uid || (info.mode & 0o077)) throw Error('Unsafe page journal')
     } finally { closeSync(fd) }
-    return new Database(file)
+    return new Database(file, { readonly: readOnly })
+}
+
+export function limitPairedState(db: Database, maxBytes = stateCap) {
+    const { page_size } = db.query<{page_size: number}, []>('PRAGMA page_size').get()!
+    const limit = Math.floor(maxBytes / page_size)
+    if (!Number.isSafeInteger(limit) || limit < 1) throw Error(stateFull)
+    const { max_page_count } = db.query<{max_page_count: number}, []>(`PRAGMA max_page_count=${limit}`).get()!
+    if (max_page_count > limit) throw Error(stateFull)
+}
+
+function reserveStateSpace(db: Database, root: string, versions: Version[] = []) {
+    const fs = statfsSync(root, { bigint: true })
+    const { page_count } = db.query<{page_count: number}, []>('PRAGMA page_count').get()!
+    const { page_size } = db.query<{page_size: number}, []>('PRAGMA page_size').get()!
+    let additions = 0
+    if (versions.length) {
+        const present = db.query('SELECT 1 FROM bytes WHERE hash=?')
+        for (const [digest, size] of new Map(versions.map(v => [v.hash, v.bytes.length]))) {
+            if (!present.get(digest)) additions += size
+        }
+    }
+    // A rollback journal can temporarily hold pages already on disk.
+    if (fs.bavail * fs.bsize < freeReserve + BigInt(page_count * page_size + additions)) {
+        throw Error('Insufficient free space for the paired page journal. Export retained versions before making space.')
+    }
 }
 
 function openState(root: string) {
     const db = openPrivateDatabase(root, 'pages.sqlite')
-    db.exec(`PRAGMA synchronous=FULL;
+    try {
+        limitPairedState(db)
+        reserveStateSpace(db, root)
+        db.exec(`PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS bytes(hash TEXT PRIMARY KEY, body BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS enrolled(page TEXT PRIMARY KEY,scope TEXT NOT NULL,replica TEXT NOT NULL,authority TEXT NOT NULL,base TEXT NOT NULL,catalog TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pending(page TEXT PRIMARY KEY,id TEXT NOT NULL,stock TEXT NOT NULL,remote TEXT NOT NULL,target TEXT NOT NULL,etag TEXT NOT NULL,revision TEXT NOT NULL,sent INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS interrupted(page TEXT NOT NULL,id TEXT PRIMARY KEY,base TEXT NOT NULL,stock TEXT NOT NULL,remote TEXT NOT NULL,target TEXT NOT NULL,reason TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS blocked(page TEXT PRIMARY KEY,reason TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS conflicts(page TEXT NOT NULL,base TEXT NOT NULL,stock TEXT NOT NULL,remote TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(page,base,stock,remote));`)
+    } catch (error) {
+        db.close()
+        throw error
+    }
     return db
 }
 
@@ -97,6 +134,9 @@ export async function syncClosedPage(opts: {
     try {
         lock.exec('BEGIN IMMEDIATE')
         return await run()
+    } catch (error) {
+        if ((error as {code?: string})?.code === 'SQLITE_FULL') throw Error(stateFull)
+        throw error
     } finally {
         lock.close()
     }
@@ -118,15 +158,18 @@ export async function syncClosedPage(opts: {
                 if (!opts.enroll) throw Error('Enroll this page while both copies match')
                 if (stock.hash !== cloud.hash) throw Error('Enrollment requires identical native pages')
                 if (entry && (entry.scope !== scope || entry.replica !== stock.replica)) throw Error('This journal belongs to another pairing')
-                if (intent?.sent && entry?.authority === cloud.authority && cloud.etag === intent.etag && cloud.hash !== intent.target) {
+                if (intent?.sent && cloud.hash !== intent.target &&
+                    (entry?.authority !== cloud.authority || cloud.etag === intent.etag)) {
                     throw Error('A relay write is still pending. Export the versions or retry the exchange')
                 }
                 if (mergePairedPage(stock.bytes, stock.bytes, stock.bytes).status !== 'merged') throw Error('Unsupported native page')
+                reserveStateSpace(db, opts.state, [stock])
                 db.transaction(() => {
                     if (intent && entry) archive(intent, entry.base, 'Re-enrolled after confirming matching copies')
                     save(stock)
                     db.query('INSERT INTO enrolled VALUES(?,?,?,?,?,?) ON CONFLICT(page) DO UPDATE SET authority=excluded.authority,base=excluded.base,catalog=excluded.catalog')
                         .run(key, scope, stock.replica, cloud.authority, stock.hash, stock.catalog)
+                    db.query('DELETE FROM blocked WHERE page=?').run(key)
                     collectUnused(db)
                 })()
                 return { status: 'enrolled', sha256: stock.hash }
@@ -135,13 +178,17 @@ export async function syncClosedPage(opts: {
                 throw Error('Pairing or relay changed. Keep both versions and recheck enrollment')
             }
             const hold = (reason: string) => {
+                reserveStateSpace(db, opts.state, [stock, cloud])
                 db.transaction(() => {
                     save(stock); save(cloud)
+                    db.query('INSERT OR IGNORE INTO blocked VALUES(?,?)').run(key, reason)
                     db.query('INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?)').run(key, entry.base, stock.hash, cloud.hash, reason)
                 })()
                 return { status: 'held', reason }
             }
             if (!intent) {
+                const blocked = db.query<{reason: string}, [string]>('SELECT reason FROM blocked WHERE page=?').get(key)
+                if (blocked) return hold(blocked.reason)
                 const merge = mergePairedPage(load(entry.base), stock.bytes, cloud.bytes)
                 if (merge.status === 'held') return hold(merge.reason)
                 const target = { bytes: merge.bytes, hash: sha(merge.bytes) }
@@ -150,6 +197,7 @@ export async function syncClosedPage(opts: {
                 }
                 intent = { id: randomUUID(), stock: stock.hash, remote: cloud.hash, target: target.hash, etag: cloud.etag, revision: cloud.revision, sent: 0 }
                 const next = intent
+                reserveStateSpace(db, opts.state, [stock, cloud, target])
                 db.transaction(() => {
                     save(stock); save(cloud); save(target)
                     db.query('INSERT INTO pending VALUES(?,?,?,?,?,?,?,?)').run(key, next.id, next.stock, next.remote, next.target, next.etag, next.revision, next.sent)
@@ -167,18 +215,14 @@ export async function syncClosedPage(opts: {
             }
             if (stock.hash !== intent.stock && stock.hash !== intent.target) {
                 if (intent.sent && cloud.hash !== intent.target && !cloudAdvanced) {
-                    // A previously sent PUT might still arrive. Settle its
-                    // original condition before retiring this intent.
-                    try {
-                        await ports.writeCloud(intent, load(intent.target))
-                    } catch (error) {
-                        if (error instanceof RelayRefusal && [412, 422].includes(error.status)) return retire('The relay refused the pending edit')
-                        throw error
-                    }
+                    // The first PUT might still arrive, but the native predecessor
+                    // has moved. Keep that ambiguity without sending the old bytes.
+                    return hold('Tablet changed while a prior relay write may still arrive')
                 }
                 return retire('Tablet changed during a pending exchange')
             }
             const bytes = load(intent.target)
+            reserveStateSpace(db, opts.state)
             if (cloud.hash !== intent.target) {
                 db.query('UPDATE pending SET sent=1 WHERE page=? AND id=?').run(key, intent.id)
                 try {
@@ -190,7 +234,7 @@ export async function syncClosedPage(opts: {
             }
             const accepted = await ports.readCloud()
             if (accepted.authority !== entry.authority || accepted.hash !== intent.target) throw Error('Weft has not confirmed the intended bytes')
-            if (intent.stock !== intent.target) await ports.installStock(intent.id, intent.stock, bytes, entry.replica, entry.catalog)
+            if (stock.hash !== intent.target) await ports.installStock(intent.id, intent.stock, bytes, entry.replica, entry.catalog)
             const current = await ports.readStock(entry.replica, entry.catalog)
             if (current.replica !== entry.replica || current.hash !== intent.target) throw Error('Tablet has not confirmed the intended bytes')
             db.transaction(() => {
@@ -238,9 +282,11 @@ export async function pairedPageCommand(args: string[]) {
     if (values.enroll && values['export-conflicts']) throw Error('Choose enrollment or conflict export')
     const state = resolve(values.state ?? dir + '/paired/state')
     if (values['export-conflicts']) {
-        const db = openState(state)
+        const db = openPrivateDatabase(state, 'pages.sqlite', true)
         try {
-            console.log(JSON.stringify(exportConflicts(db, doc + '/' + page, resolve(values['export-conflicts']), hash => loadBytes(db, hash))))
+            const report = db.transaction(() =>
+                exportConflicts(db, doc + '/' + page, resolve(values['export-conflicts']!), hash => loadBytes(db, hash)))()
+            console.log(JSON.stringify(report))
         } finally { db.close() }
         return
     }

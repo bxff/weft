@@ -6,13 +6,15 @@ The standard Weft install handles tablet sync itself. For development, `paired-w
 
 Use a test notebook whose tablet and Weft copies have the same document ID, page ID, and native page bytes. Close it to **My files** and leave it closed through the exchange. The supervisor requires the stock editor and sync service to be running and the ordinary Weft daemon to be inactive.
 
-The supervisor runs on the tablet. It expects `paired-window.sh`, the ARM build of `rmsyncd`, and a standalone `weft` executable together under `/home/root/weft/paired`. The relay URL and Weft device token come from `/home/root/weft/cloud.json`. For a Paper Pro, build the CLI from the repository root with:
+The supervisor runs on the tablet. It expects `paired-window.sh`, the ARM build of `rmsyncd`, and a standalone `weft` executable together under `/home/root/weft/paired`. The relay URL and Weft device token come from `/home/root/weft/cloud.json`. For a Paper Pro, build both executables from the same checkout. The companion build uses Cargo, Zig, and the AArch64 musl Rust target.
 
 ```sh
 bun build --compile --target=bun-linux-arm64 apps/cli/src/cli.ts --outfile=weft
+cargo zigbuild --manifest-path device/Cargo.toml --locked --no-default-features \
+  --release --target aarch64-unknown-linux-musl
 ```
 
-On the tablet, register the shared page once:
+Copy `weft`, `device/target/aarch64-unknown-linux-musl/release/rmsyncd`, and `device/installer/paired-window.sh` to the directory above. On the tablet, register the shared page once:
 
 ```sh
 cd /home/root/weft/paired
