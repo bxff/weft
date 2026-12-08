@@ -20,7 +20,7 @@ over USB if the tablet does not reconnect.
 Companion updates are separate from firmware updates. Builds with relay updates
 enabled verify the downloaded binary’s checksum and keep the previous executable
 as `rmsyncd.prev` before switching. Builds installed from a verified GitHub
-release use [manual updates](../../SELFHOST.md#explicit-github-release-install).
+release use [manual updates](https://weft.page/docs/tools#install-a-verified-tablet-release).
 
 `weft uninstall` removes the service and editor overrides and attempts to
 restore stock sync. It leaves the files under `/home/root/weft` in place.
