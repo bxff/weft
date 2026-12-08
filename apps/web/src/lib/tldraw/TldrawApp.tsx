@@ -124,7 +124,7 @@ const NO_VIDEO: string[] = []
 import { PAPER_PRO_SCREEN_WIDTH, StudioController, pdfSourcePageIndex, type DeviceTextConflict, type NotebookReplica, type PageGeometry, type PageMeta } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
-import { restorePageCamera } from './page-camera'
+import { pageWidthCamera, restorePageCamera } from './page-camera'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
 import { transport, guardedPageTransport, clientId, authorUuid } from '../transport'
@@ -307,7 +307,22 @@ function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void 
  *  page file, alongside tldraw's PNG/SVG/JSON exports. */
 function weftMainMenu(controller: StudioController, pageId: string, target?: HTMLElement) {
     return function WeftMainMenu() {
+        const editor = useEditor()
+        const compact = useValue('compact notebook menu', () => editor.getViewportScreenBounds().w <= 460, [editor])
         if (!target) return null
+        const notebookActions = (
+            <>
+                <TldrawUiMenuItem id="fit-notebook-width" label="Fit page width" readonlyOk
+                    onSelect={() => {
+                        editor.setCamera(pageWidthCamera(editor, controller.getPageGeometry()), { immediate: true })
+                    }} />
+                {([['layers', 'Layers'], ['history', 'Page history'], ['template', 'Page templates']] as const)
+                    .map(([id, label]) => (
+                        <TldrawUiMenuItem key={id} id={id} label={label} readonlyOk
+                            onSelect={() => announceDockOpen(id)} />
+                    ))}
+            </>
+        )
         return createPortal(
             <TldrawUiDropdownMenuRoot id="weft-editor-menu">
                 <TldrawUiDropdownMenuTrigger>
@@ -330,14 +345,15 @@ function weftMainMenu(controller: StudioController, pageId: string, target?: HTM
                                     }}
                                 />
                             </TldrawUiMenuSubmenu>
-                            <TldrawUiMenuSubmenu id="weft-notebook" label="Notebook">
-                                {([['layers', 'Layers'], ['history', 'Page history'], ['template', 'Page templates'], ['sync', 'Sync status']] as const)
-                                    .map(([id, label]) => (
-                                        <TldrawUiMenuItem key={id} id={id} label={label} readonlyOk
-                                            onSelect={() => announceDockOpen(id)} />
-                                    ))}
-                            </TldrawUiMenuSubmenu>
+                            {!compact && (
+                                <TldrawUiMenuSubmenu id="weft-notebook" label="Notebook">
+                                    {notebookActions}
+                                    <TldrawUiMenuItem id="sync" label="Sync status" readonlyOk
+                                        onSelect={() => announceDockOpen('sync')} />
+                                </TldrawUiMenuSubmenu>
+                            )}
                         </TldrawUiMenuGroup>
+                        {compact && <TldrawUiMenuGroup id="weft-notebook">{notebookActions}</TldrawUiMenuGroup>}
                         <DefaultMainMenuContent />
                     </TldrawUiMenuContextProvider>
                 </TldrawUiDropdownMenuContent>
@@ -849,7 +865,7 @@ function LayersPanel({ controller }: { controller: StudioController }) {
 
     return (
         <NotebookPanel id="layers" title="Layers">
-            <div className="tlui-menu__group">
+            <div className="tlui-menu__group tlui-scrollable wf-layer-list">
                 {layers.length === 0 && <div className="wf-dock-message" role="status">Loading layers…</div>}
                 {[...layers].reverse().map((layer) => (
                     <div key={layer.key} className="wf-layer-row" data-active={layer.active}>
@@ -1216,18 +1232,8 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                     setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, next)
                         ? { ...prev, geo: next } : prev)
                 }, 2000)
-                // Geometry is stable from the FIRST frame (centered comes from
-                // cache/default, never from late-arriving ink), so one camera
-                // placement is enough. FIXED 60% default zoom (owner pick after
-                // the RM_SCALE change made fit-zoom ~47% feel small): page
-                // centered horizontally, top-anchored with a small margin.
-                const z = 0.6
-                const vp = editor.getViewportScreenBounds()
-                stopCamera = restorePageCamera(editor, relay, docId, pageId, {
-                    x: vp.w / 2 / z - (g.x + g.w / 2),
-                    y: 16 / z - g.y,
-                    z,
-                })
+                stopCamera = restorePageCamera(editor, relay, docId, pageId,
+                    () => pageWidthCamera(editor, g, 0.6))
                 // fresh page = fresh undo stack: never undo across a page
                 // switch or undo the initial render into an empty page.
                 editor.clearHistory()
@@ -1275,12 +1281,10 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
             // column entry point, discoverable like any other tool)
             Toolbar: WeftToolbar,
             KeyboardShortcutsDialog: WeftKeyboardShortcutsDialog,
-            // main menu + a native .rm download (weft's own format).
-            // Stable identity (see WeftMainMenu memo) so this doesn't remount
-            // when geo/meta change.
-            MainMenu: WeftMainMenu,
+            // The notebook header supplies the editor menu.
+            MenuPanel: null,
         }),
-        [WeftMainMenu, controller],
+        [controller],
     )
 
     const onPdfSize = useCallback((w: number, h: number) => {
@@ -1365,16 +1369,16 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 onClick={() => { if (syncOpen) setSyncOpen(false); else announceDockOpen('sync') }}
             >
                 <SyncIcon aria-hidden="true" />
-                <span data-testid="sync-status" className={cloudSynced ? 'wf-sync-quiet' : undefined}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
+                <span data-testid="sync-status" className={cloudSynced ? 'wf-sync-quiet' : 'wf-sync-summary'}>{conflictDraft ? 'text needs review' : labelDrafts === 'failed' ? 'label save failed' : labelDrafts === 'saved' ? 'label draft saved' : labelDrafts === 'saving' ? 'saving label draft' : status}</span>
                 {!conflictDraft && localSnapshots.length > 0 && <>
-                    <span aria-hidden="true"> · </span><span>Snapshot draft saved locally</span>
+                    <span className="wf-sync-summary">Snapshot draft saved locally</span>
                 </>}
             </button>
         </TldrawUiTooltip>
         {tabletStale !== '' && (
             <span
                 data-testid="tablet-status"
-                className="wf-dock-item"
+                className="wf-dock-item wf-tablet-status"
                 title="A tablet has not checked in for over a minute. Cloud sync does not confirm what is saved on a tablet."
                 style={{ color: 'var(--yellow)', cursor: 'default' }}
             >
@@ -1385,6 +1389,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
             <div data-testid="sync-panel" className="wf-panel">
                 <div className="wf-panel-head">Cloud sync</div>
                 <div className="wf-panel-body" style={panelProse}>
+                    {tabletStale && <p>A tablet has not checked in for over a minute.</p>}
                     {syncDetail.state === 'synced' && labelDrafts === 'none' && (
                         <>
                             This browser has no edits waiting to upload. This does
@@ -1548,8 +1553,9 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                     acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
                     acceptedVideoMimeTypes={NO_VIDEO}
                 >
-                    {/* The SharePanel slot unmounts in focus mode. Keep Weft’s
-                        save status and recovery actions available in either mode. */}
+                    {/* SDK layout slots unmount in focus mode. Notebook actions
+                        and save status stay accessible through our header. */}
+                    <WeftMainMenu />
                     {dock}
                 </Tldraw>
             </CanvasPageContext.Provider>

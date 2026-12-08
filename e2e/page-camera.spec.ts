@@ -193,3 +193,45 @@ test('a relay change pauses page navigation and preserves the original draft and
         await settings.close()
     }
 })
+
+test('fits the paper under the editor controls and preserves a deliberate zoom on resize', async ({ page }) => {
+    await page.setViewportSize({ width: 492, height: 800 })
+    await page.goto(notebook)
+    const paper = page.getByTestId('editor-page-border')
+    const header = page.getByRole('banner', { name: 'Notebook' })
+    const dock = page.locator('.wf-dock')
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+
+    const paperFits = async () => {
+        const bounds = await paper.boundingBox()
+        const nav = await header.boundingBox()
+        const tools = await dock.boundingBox()
+        const width = page.viewportSize()!.width
+        if (!bounds || !nav || !tools) return false
+        return bounds.x >= 15 && bounds.x + bounds.width <= width - 15 &&
+            bounds.y >= Math.max(nav.y + nav.height, tools.y + tools.height) + 7
+    }
+    await expect.poll(paperFits).toBe(true)
+    expect((await dock.boundingBox())!.y).toBe((await header.boundingBox())!.y)
+    expect((await header.boundingBox())!.x + (await header.boundingBox())!.width)
+        .toBeLessThan((await dock.boundingBox())!.x)
+
+    await page.setViewportSize({ width: 320, height: 620 })
+    await expect.poll(paperFits).toBe(true)
+    expect((await dock.boundingBox())!.y).toBe((await header.boundingBox())!.y)
+    expect((await header.boundingBox())!.x + (await header.boundingBox())!.width)
+        .toBeLessThan((await dock.boundingBox())!.x)
+    await expect(header.getByRole('button', { name: 'Page 1', exact: true })).toBeVisible()
+    await expect(page.getByTestId('main-menu.button')).toBeVisible()
+
+    await page.setViewportSize({ width: 760, height: 320 })
+    await expect.poll(paperFits).toBe(true)
+
+    await moveCamera(page)
+    await page.setViewportSize({ width: 700, height: 320 })
+    await expect.poll(() => view(page)).toEqual(savedView)
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'Notebook', exact: true }).hover()
+    await page.getByRole('menuitem', { name: 'Fit page width', exact: true }).click()
+    await expect.poll(paperFits).toBe(true)
+})
