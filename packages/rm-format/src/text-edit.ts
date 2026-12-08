@@ -9,7 +9,7 @@
 import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id.js'
 import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
-import { expandItem, paragraphStyleWriteExtra } from './text-doc.js'
+import { expandItem, expandRootTextSequence, paragraphStyleWriteExtra } from './text-doc.js'
 import type { RmDocument } from './document.js'
 import { BlockType, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
@@ -22,7 +22,7 @@ const SYSTEM_UUID = '00000000-0000-0000-0000-000000000000'
  *  whose left id points INSIDE another run (mid-run inserts, the normal
  *  case) — the linearizer expands for the same reason. */
 function reindex(block: RootTextBlock, expand = charsIn): void {
-    block.text.items = new CrdtSequence<string | number>(block.textItems.flatMap(expand))
+    block.text.items = expandRootTextSequence(block.textItems, expand)
 }
 
 function isOpaqueRootText(block: RmDocument['blocks'][number]): block is RawBlock {
@@ -66,14 +66,8 @@ export function createRootText(
 }
 
 /** Expanded (per-char) ids in document order, tombstones included. */
-function expandedIds(block: RootTextBlock): {
-    ids: CrdtId[]
-    at: Map<string, CrdtSequenceItem<string | number>>
-} {
-    const seq = new CrdtSequence<string | number>(block.textItems.flatMap(charsIn))
-    const ids = seq.orderedIds()
-    const at = new Map(ids.map((id) => [crdtIdKey(id), seq.getItem(id)!]))
-    return { ids, at }
+function expandedIds(block: RootTextBlock): CrdtId[] {
+    return expandRootTextSequence(block.textItems, charsIn).orderedIds()
 }
 
 /**
@@ -119,7 +113,7 @@ function insertTextItem(
     const itemId = crdtId(author, doc.maxClock(author) + 1)
     let leftId = ZERO
     let rightId = ZERO
-    const { ids } = expandedIds(block)
+    const ids = expandedIds(block)
     if (afterId) {
         const i = ids.findIndex((id) => crdtIdEquals(id, afterId))
         if (i < 0) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
@@ -243,9 +237,7 @@ export function planFormatEdits(
     // region silently drops the bold (no combo code; 5/6 are ignored).
     // Sanitize to match the device's own conflict resolution: italic wins.
     target = target.map((t) => (t.bold && t.italic ? { bold: false, italic: true } : t))
-    const seq = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
-    )
+    const seq = expandRootTextSequence(text.items.allItems())
     const ordered = seq.orderedIds()
 
     // pass 1: does the current code stream already produce `target`?

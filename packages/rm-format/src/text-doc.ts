@@ -8,7 +8,7 @@
  * format codes 1/2 toggle bold, 3/4 italic.
  */
 
-import { type CrdtId, crdtId, crdtIdKey, END_MARKER } from './crdt-id.js'
+import { type CrdtId, crdtId, crdtIdEquals, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id.js'
 import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence.js'
 import { ParagraphStyle, type Text } from './scene-items.js'
 
@@ -139,10 +139,35 @@ export function* expandItem(
     }
 }
 
+/** Expand text runs for layout and edit positions without changing their stored origins. */
+export function expandRootTextSequence<T extends CrdtSequenceItem<string | number | null>>(
+    items: readonly T[],
+    expand?: (item: T) => Iterable<CrdtSequenceItem<string | number>>,
+): CrdtSequence<string | number> {
+    const expanded = new CrdtSequence<string | number>()
+    let previousRootTail: CrdtId | undefined
+    for (const item of items) {
+        // Copied native text can contain standalone runs with two empty origins.
+        // Preserve their wire order across edits that split a run into adjacent pieces.
+        const textRun = item.deletedLength > 0 || (typeof item.value === 'string' && item.value.length > 0)
+        const independent = textRun && isEndMarker(item.leftId) && isEndMarker(item.rightId)
+        const continuation = textRun && previousRootTail && isEndMarker(item.rightId) &&
+            crdtIdEquals(item.leftId, previousRootTail) &&
+            item.itemId.part1 === previousRootTail.part1 && item.itemId.part2 === previousRootTail.part2 + 1
+        let first = true
+        const chars = expand ? expand(item) : expandItem({ ...item, value: item.value ?? '' })
+        for (const char of chars) {
+            const left = independent && first && previousRootTail ? previousRootTail : char.leftId
+            expanded.merge(left === char.leftId ? char : { ...char, leftId: left })
+            if (independent || continuation) previousRootTail = char.itemId
+            first = false
+        }
+    }
+    return expanded
+}
+
 export function linearizeRootText(text: Text): TextParagraph[] {
-    const expanded = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
-    )
+    const expanded = expandRootTextSequence(text.items.allItems())
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
 
@@ -219,9 +244,7 @@ export interface CharPosition {
 }
 
 export function rootTextCharPositions(text: Text): CharPosition[] {
-    const expanded = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
-    )
+    const expanded = expandRootTextSequence(text.items.allItems())
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
     const out: CharPosition[] = []

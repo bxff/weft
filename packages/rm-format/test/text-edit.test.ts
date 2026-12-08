@@ -55,6 +55,29 @@ test('insert after a specific char lands mid-text and survives roundtrip', () =>
     expect(textOf(roundtrip(doc))).toBe('AXB')
 })
 
+test('editing independent copied runs preserves their wire-order text', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const first = insertText(doc, null, 'AB', { authorUuid: WEB })
+    const second = insertText(doc, null, 'CD', { authorUuid: TABLET })
+    const block = doc.rootTextBlock!
+    block.textItems[1]!.leftId = crdtId(0, 0)
+    block.textItems[1]!.rightId = crdtId(0, 0)
+
+    const bytes = doc.serialize()
+    const copied = RmDocument.parse(bytes)
+    expect(copied.serialize()).toEqual(bytes)
+    expect(textOf(copied)).toBe('ABCD')
+    insertText(copied, crdtId(first.part1, first.part2 + 1), 'X', { authorUuid: WEB })
+    expect(textOf(roundtrip(copied))).toBe('ABXCD')
+    deleteText(copied, [second])
+    expect(textOf(roundtrip(copied))).toBe('ABXD')
+
+    const deletedFirstRoot = RmDocument.parse(bytes)
+    deleteText(deletedFirstRoot, [first])
+    expect(textOf(roundtrip(deletedFirstRoot))).toBe('BCD')
+})
+
 test('delete tombstones (ids preserved for anchors), splits runs correctly', () => {
     const doc = RmDocument.empty(WEB)
     createRootText(doc)
