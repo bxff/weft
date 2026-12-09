@@ -96,8 +96,8 @@
 
     .stage.with-controls.ssh-detail .device {
         top: auto;
-        bottom: 0;
-        transform: translateY(48.8%);
+        bottom: clamp(0.45rem, 1.4vw, 0.9rem);
+        width: min(74%, 26rem);
     }
 
     .bottom .device {

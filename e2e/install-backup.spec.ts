@@ -120,12 +120,12 @@ test('installer options stay accessible without crowding the phone layout', asyn
 
 test('reMarkable 1/2 skips reset and uses the explicit experimental SSH command', async ({ page }) => {
     await page.goto('/install')
-    await page.getByRole('link', { name: 'Skip backup and reset; go to SSH' }).click()
+    await page.getByRole('link', { name: 'Go to SSH setup' }).click()
     await expect(page.getByRole('heading', { name: '2. Connect over SSH.' })).toBeVisible()
     await expect(page.locator('#backup')).toHaveCount(0)
     await expect(page.locator('#developer-mode')).toHaveCount(0)
     await expect(page.locator('#restore')).toHaveCount(0)
-    await expect(page.locator('.installer-cmd')).toContainText('bun apps/cli/src/cli.ts setup --experimental-rm2')
+    await expect(page.locator('.installer-cmd')).toContainText('bunx @bxff/weft setup --experimental-rm2')
     await page.getByRole('button', { name: 'Switch to Paper Pro instructions' }).click()
     await expect(page.locator('#backup')).toBeVisible()
     await expect(page.locator('.installer-cmd')).toContainText('bunx @bxff/weft setup')

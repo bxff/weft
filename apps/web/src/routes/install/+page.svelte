@@ -80,7 +80,7 @@
     }
 
     const command = $derived(
-        (legacyTablet ? 'bun apps/cli/src/cli.ts setup --experimental-rm2' : 'bunx @bxff/weft setup') +
+        ('bunx @bxff/weft setup' + (legacyTablet ? ' --experimental-rm2' : '')) +
             ` --host root@${usbHost} --cloud ${server || '<your-server>'}` +
             ` --token ${token ?? '<TOKEN>'} --store-timeout ${storeTimeout}` +
             (autoUpdate ? '' : ' --no-auto-reinstall'),
@@ -125,13 +125,13 @@
         </nav>
 
         {#if legacyTablet}
-            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Skip Developer Mode and go straight to SSH. Weft support is experimental and hasn’t been tested on these tablets.
+            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Connect directly over USB and SSH. No Developer Mode or factory reset is required. We recommend backing up your notebooks before installing Weft. Support is experimental and hasn’t been tested on these models.
                 <button type="button" class="wf-link cursor-pointer" onclick={() => (legacyTablet = false)}>Switch to Paper Pro instructions</button>
             </p>
         {:else}
             <p class="setup-note"><strong>Paper Pro</strong> is the tablet tested for this guide. Back up first: enabling Developer Mode erases the tablet.</p>
-            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Weft support is experimental and hasn’t been tested on these tablets.
-                <a href="#connect" class="wf-link" onclick={() => { legacyTablet = true; backupConfirmed = false }}>Skip backup and reset; go to SSH</a>.
+            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> No Developer Mode or factory reset is required. A backup is recommended, not required. Weft support is experimental and hasn’t been tested on these models.
+                <a href="#connect" class="wf-link" onclick={() => { legacyTablet = true; backupConfirmed = false }}>Go to SSH setup</a>.
             </p>
         {/if}
         <p class="setup-note"><strong>Paper Pro Move and Paper Pure:</strong> Not yet tested with Weft. Enabling Developer Mode erases these tablets too.</p>
@@ -274,9 +274,8 @@
         <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
         {#if legacyTablet}
             <p class="mt-2 mb-4">
-                Open a current <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a> and
-                run <code class="wf-icode">bun install</code>. The command below opts into the experimental
-                reMarkable 1/2 build.
+                This command uses the published Weft CLI and opts in to the experimental reMarkable 1/2 build.
+                If you self-host, your relay needs to serve the 32-bit ARM tablet binary.
             </p>
         {/if}
         <p class="mt-2 mb-4">
