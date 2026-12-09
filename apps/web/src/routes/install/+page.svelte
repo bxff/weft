@@ -218,7 +218,7 @@
                 { screen: 'software', caption: 'Turn on Advanced to reveal Developer mode.' },
                 { screen: 'software-advanced', caption: 'Tap Developer mode.' },
             ]} />
-            <ol class="my-3 list-decimal space-y-1 pl-5" aria-label="Developer Mode reset instructions">
+            <ol class="my-3 list-decimal space-y-1 pl-[3ch]" aria-label="Developer Mode reset instructions">
                 <li>Read the warning, then tap <strong>Accept</strong>.</li>
                 <li>Enter your tablet’s unlock passcode if asked.</li>
                 <li>If you can restore every notebook you need, tap <strong>Continue</strong> to reset and restart.</li>
