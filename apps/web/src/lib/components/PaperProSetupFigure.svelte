@@ -31,11 +31,9 @@
                 <div class="display" class:menu={screen === 'settings-entry'}>
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
                     {#if current.point}
-                        <svg class="tap-pointer" class:from-above={screen === 'settings-entry'} aria-hidden="true"
+                        <img class="tap-pointer" class:from-above={screen === 'settings-entry'} alt=""
                             style:left={`${current.point[0]}%`} style:top={`${current.point[1]}%`}
-                            viewBox="0 0 24 24" width="18" height="18">
-                            <path d="M4 3l5.1 17 3.4-6.5L20 11 4 3Z" />
-                        </svg>
+                            src="/setup/macos-arrow.png" width="17" height="23" />
                     {/if}
                 </div>
                 <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="940" height="1254" loading="lazy" />
@@ -121,7 +119,7 @@
         background: #ddd;
     }
 
-    .display img {
+    .display > img:not(.tap-pointer) {
         display: block;
         width: 100%;
         height: 100%;
@@ -131,18 +129,17 @@
 
     /* The Settings-entry capture already uses a dimmer paper white (232 vs 255).
        Normalize that background to the same #ddd as the other screens. */
-    .display.menu img { filter: brightness(95.3%); }
+    .display.menu > img:not(.tap-pointer) { filter: brightness(95.3%); }
 
     .tap-pointer {
         position: absolute;
-        transform: translate(-17%, -13%);
+        width: 17px;
+        height: 23px;
+        transform: translate(-4px, -4px);
+        transform-origin: 4px 4px;
         pointer-events: none;
-        fill: #39434d;
-        stroke: #f4f5f6;
-        stroke-width: 1.35;
-        stroke-linejoin: round;
     }
-    .tap-pointer.from-above { transform: translate(-17%, -87%) scaleY(-1); }
+    .tap-pointer.from-above { transform: translate(-4px, -4px) rotate(-90deg); }
 
     figcaption {
         margin-top: 0.55rem;
