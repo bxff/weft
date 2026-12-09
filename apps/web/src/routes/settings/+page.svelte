@@ -310,7 +310,7 @@
 <div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
-  <main>
+  <main class="wf-content-column">
     <h1 class="mt-4 mb-6 text-2xl font-medium text-gray-f">Settings</h1>
 
     <!-- Account -->
