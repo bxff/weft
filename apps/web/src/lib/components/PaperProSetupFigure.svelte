@@ -126,6 +126,8 @@
         width: 88.30%;
         aspect-ratio: 1632 / 2154;
         background: #ddd;
+        /* Fill the sub-pixel gap under the case without stretching the screenshot. */
+        box-shadow: 0 0 0 3px #ddd;
     }
 
     .display > img:not(.tap-pointer) {
@@ -166,6 +168,10 @@
         .stage.bottom { aspect-ratio: 2.25; }
         .stage.stage.with-controls { aspect-ratio: 1.56; }
         .paper-pro-setup { --tablet-width: 87cqw; }
+        .stage.show-lower-screen {
+            min-block-size: calc(var(--tablet-width) * 0.84 + var(--bottom-inset) + 47px);
+        }
+        .stage.ssh-detail .device-crop { top: 44px; overflow: hidden; }
         .stage.advanced-detail .device { transform: translateY(-5%); }
     }
 </style>

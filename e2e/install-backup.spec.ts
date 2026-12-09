@@ -43,7 +43,7 @@ test('reset instructions are visible and readiness requires both command and bac
     await expect(generalScreenshot).toHaveCount(0)
     await usbTour.getByRole('button', { name: 'Back' }).click()
     await expect(generalScreenshot).toBeVisible()
-    await expect(page.getByRole('navigation', { name: 'Setup steps' }).getByRole('link', { name: '4. Restore' })).toHaveAttribute('href', '#restore')
+    await expect(page.getByRole('region', { name: 'Developer Mode' }).getByRole('link', { name: 'restore it in step 4' })).toHaveAttribute('href', '#restore')
     await expect(page.locator('#restore')).toBeVisible()
     await expect(page.getByText('Settings › Help › Copyrights and licenses', { exact: true })).toBeVisible()
     await expect(backup.getByRole('link', { name: '50-day sync window' })).toHaveAttribute(

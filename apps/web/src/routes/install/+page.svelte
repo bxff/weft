@@ -109,20 +109,7 @@
     <main class="setup-shell">
         <header class="setup-header">
             <h1 class="setup-title">Set up your reMarkable</h1>
-            <p>You’ll need a computer and a USB data cable.</p>
         </header>
-
-        <nav class="setup-nav" aria-label="Setup steps">
-            <a href="#prepare">1. Prepare</a>
-            {#if !legacyTablet}
-                <a href="#backup">2. Back up</a>
-                <a href="#developer-mode">3. Developer Mode</a>
-                <a href="#restore">4. Restore</a>
-            {/if}
-            <a href="#connect">{legacyTablet ? '2. SSH' : '5. Connect'}</a>
-            <a href="#install">{legacyTablet ? '3. Install' : '6. Install'}</a>
-            <a href="#first-sync">{legacyTablet ? '4. First sync' : '7. First sync'}</a>
-        </nav>
 
         {#if legacyTablet}
             <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Connect directly over USB and SSH. No Developer Mode or factory reset is required. We recommend backing up your notebooks before installing Weft. Support is experimental and hasn’t been tested on these models (yet).
@@ -360,20 +347,6 @@
         font-weight: 500;
     }
 
-    .setup-nav {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.3rem 0.65rem;
-        padding-block: 0.3rem;
-        font-size: 0.86rem;
-    }
-
-    .setup-nav a {
-        color: var(--gray-b);
-        padding-block: 0.3rem;
-    }
-
-    .setup-nav a:hover { color: var(--gray-f); }
     .setup-note { margin-block: 1.25rem; }
     .setup-reset { margin-block: 2.5rem 1.25rem; }
     .setup-reset .setup-step { margin-top: 0; }
