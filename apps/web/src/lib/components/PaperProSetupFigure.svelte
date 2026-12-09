@@ -8,17 +8,17 @@
 
     let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
 
-    const captures = {
-        general: { alt: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.' },
-        'general-help': { alt: 'Paper Pro settings with Help visible in the sidebar.' },
-        'general-software': { alt: 'Paper Pro General settings with the Software row visible.' },
+    const captures: Record<SetupScreen, { alt: string; point?: [number, number] }> = {
+        general: { point: [44, 39.5], alt: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.' },
+        'general-help': { point: [12.5, 39.8], alt: 'Paper Pro settings with Help visible in the sidebar.' },
+        'general-software': { point: [46, 20.5], alt: 'Paper Pro General settings with the Software row visible.' },
         wifi: { alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
-        'menu-button': { alt: 'Paper Pro home screen with the menu button visible. Notebook area hidden.' },
-        'settings-entry': { alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
-        'software-version': { alt: 'Paper Pro Software settings with the current version visible.' },
-        storage: { alt: 'Paper Pro Storage, with the USB web interface row visible. No cable is connected in this capture.' },
-        help: { alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
-        software: { alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
+        'menu-button': { point: [5, 3.3], alt: 'Paper Pro home screen with the menu button visible. Notebook area hidden.' },
+        'settings-entry': { point: [15, 97.4], alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
+        'software-version': { point: [44, 13], alt: 'Paper Pro Software settings with the current version visible.' },
+        storage: { point: [45, 29.5], alt: 'Paper Pro Storage, with the USB web interface row visible. No cable is connected in this capture.' },
+        help: { point: [54, 21.3], alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
+        software: { point: [64, 31], alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
     }
     const current = $derived(captures[screen])
     const file = $derived(screen === 'general-help' || screen === 'general-software' ? 'general' : screen === 'software-version' ? 'software' : screen)
@@ -30,6 +30,13 @@
             <div class="device">
                 <div class="display" class:menu={screen === 'settings-entry'}>
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
+                    {#if current.point}
+                        <svg class="tap-pointer" class:from-above={screen === 'settings-entry'} aria-hidden="true"
+                            style:left={`${current.point[0]}%`} style:top={`${current.point[1]}%`}
+                            viewBox="0 0 24 24" width="18" height="18">
+                            <path d="M4 3l5.1 17 3.4-6.5L20 11 4 3Z" />
+                        </svg>
+                    {/if}
                 </div>
                 <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="940" height="1254" loading="lazy" />
             </div>
@@ -125,6 +132,17 @@
     /* The Settings-entry capture already uses a dimmer paper white (232 vs 255).
        Normalize that background to the same #ddd as the other screens. */
     .display.menu img { filter: brightness(95.3%); }
+
+    .tap-pointer {
+        position: absolute;
+        transform: translate(-17%, -13%);
+        pointer-events: none;
+        fill: #39434d;
+        stroke: #f4f5f6;
+        stroke-width: 1.35;
+        stroke-linejoin: round;
+    }
+    .tap-pointer.from-above { transform: translate(-17%, -87%) scaleY(-1); }
 
     figcaption {
         margin-top: 0.55rem;
