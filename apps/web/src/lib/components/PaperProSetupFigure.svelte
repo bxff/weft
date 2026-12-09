@@ -17,7 +17,7 @@
         'settings-entry': { point: [10.9, 97.65], alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
         'software-version': { point: [44, 13], alt: 'Paper Pro Software settings with the current version visible.' },
         storage: { point: [78.7, 27.3], alt: 'Paper Pro Storage, with the USB web interface row visible and the switch on.' },
-        'ssh-compliance': { point: [49, 41], alt: 'Paper Pro General Information screen showing GPLv3 Compliance. The password is redacted.' },
+        'ssh-compliance': { point: [49, 41.3], alt: 'Paper Pro General Information screen showing GPLv3 Compliance. The password is redacted.' },
         help: { point: [86.5, 20.6], alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
         'software-advanced': { point: [77.3, 43.4], alt: 'Paper Pro Software settings with Advanced open and the Developer mode row showing Enabled.' },
         software: { point: [77.6, 29.7], alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
@@ -31,7 +31,7 @@
         <div class="device-crop">
             <div class="device">
                 <div class="display">
-                    <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
+                    <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="1632" height="2154" loading="lazy" />
                     {#if current.point}
                         <img class="tap-pointer" alt=""
                             style:left={`${current.point[0]}%`} style:top={`${current.point[1]}%`}
@@ -88,13 +88,17 @@
     .device {
         position: absolute;
         top: clamp(0.95rem, 3.6vw, 2.1rem);
-        left: 50%;
+        inset-inline: 0;
         width: min(80%, 32rem);
-        transform: translateX(-50%);
+        margin-inline: auto;
         filter: drop-shadow(0 4px 9px rgb(27 35 48 / 0.1));
     }
 
-    .stage.ssh-detail .device { transform: translate(-50%, -18%); }
+    .stage.with-controls.ssh-detail .device {
+        top: auto;
+        bottom: 0;
+        transform: translateY(48.8%);
+    }
 
     .bottom .device {
         top: auto;
@@ -106,7 +110,6 @@
         display: block;
         width: 100%;
         height: auto;
-        filter: grayscale(1);
     }
 
     /* Let the casing's original transparent glass opening define the edge.
@@ -118,7 +121,7 @@
         top: 4.45%;
         left: 5.64%;
         width: 88.30%;
-        aspect-ratio: 830 / 1095;
+        aspect-ratio: 1632 / 2154;
         background: #ddd;
     }
 
@@ -127,7 +130,7 @@
         width: 100%;
         height: 100%;
         /* Match the homepage tablet's #ddd paper white without grading the case or tap marker. */
-        filter: brightness(87%);
+        filter: brightness(86.6667%);
     }
 
     .tap-pointer {
@@ -160,6 +163,6 @@
         .stage.bottom { aspect-ratio: 2.25; }
         .stage.stage.with-controls { aspect-ratio: 1.56; }
         .device { width: 87%; }
-        .stage.advanced-detail .device { transform: translate(-50%, -5%); }
+        .stage.advanced-detail .device { transform: translateY(-5%); }
     }
 </style>

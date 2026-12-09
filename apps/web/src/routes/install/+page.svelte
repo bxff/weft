@@ -204,13 +204,11 @@
         <section id="developer-mode" class="setup-reset" aria-label="Developer Mode">
             <h2 class="setup-step">3. Enable Developer Mode on Paper Pro.</h2>
             <p class="mt-2 mb-3">
-                Skip if Developer Mode is already on. <strong class="setup-warning">Turning it on factory-resets the tablet.</strong>
-                Check your USB backup before continuing.
+                Already in Developer Mode? <a href="#connect" class="wf-link">Go to step 5</a>. <strong class="setup-warning">Turning it on factory-resets the tablet.</strong>
+                Verify your USB backup first. After the reset, <a href="#restore" class="wf-link">restore it in step 4</a>.
             </p>
-            {#if token && backupConfirmed}
-                <p class="my-2">Setup command and backup checklist completed.</p>
-            {:else}
-                <p class="my-2">Before resetting, generate your setup command and check that you can restore your backup.</p>
+            {#if !token || !backupConfirmed}
+                <p id="reset-preflight" class="my-2">Generate your setup command and complete the backup checklist before resetting.</p>
             {/if}
             <PaperProSetupTour label="Developer Mode screens" slides={[
                 { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
@@ -218,14 +216,13 @@
                 { screen: 'general-software', caption: 'Open Software in General settings.' },
                 { screen: 'software-version', caption: 'Tap your current software version to show Advanced, if it isn’t visible.' },
                 { screen: 'software', caption: 'Turn on Advanced to reveal Developer mode.' },
-                { screen: 'software-advanced', caption: 'Open Developer mode. If it already says Enabled, skip the reset.' },
+                { screen: 'software-advanced', caption: 'Tap Developer mode.' },
             ]} />
             <ol class="my-3 list-decimal space-y-1 pl-5" aria-label="Developer Mode reset instructions">
-                <li>Tap <strong>Developer Mode</strong> and read the reset and security warning.</li>
-                <li>Tap <strong>Accept</strong> only after checking your backup.</li>
+                <li>Read the warning, then tap <strong>Accept</strong>.</li>
                 <li>Enter your tablet’s unlock passcode if asked.</li>
-                <li>Tap <strong>Continue</strong> to erase local files and restart. Stop if any files are missing from your backup.</li>
-                <li>Wait for the setup screen, then tap <strong>Next</strong>. Restore your notebooks and reconnect USB in step 4.</li>
+                <li>If you can restore every notebook you need, tap <strong>Continue</strong> to reset and restart.</li>
+                <li>On the setup screen, tap <strong>Next</strong> and follow the setup assistant.</li>
             </ol>
             <p>
                 See <a href="https://support.remarkable.com/s/article/Developer-mode" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s instructions and reset screenshot</a>.
@@ -236,9 +233,9 @@
         <p class="mt-2 mb-3">
             If you reset the tablet, follow the setup assistant until My files appears. To restore
             cloud-synced files, re-pair with the same <a href="https://support.remarkable.com/articles/Knowledge/Pair-your-reMarkable-with-the-cloud" class="wf-link" target="_blank" rel="noreferrer">reMarkable account</a>.
-            Reconnect USB and turn on the
-            <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">USB web interface</a>,
-            and import your <code class="wf-icode">.rmdoc</code> files.
+            Reconnect USB, unlock the tablet, and turn the USB web interface back on in
+            <strong>Settings › General › Storage</strong>. Open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">the USB web interface</a>
+            and import the <code class="wf-icode">.rmdoc</code> files for notebooks still missing after sync.
         </p>
         <p class="my-2">
             Open the restored notebooks on the tablet. Check their pages and ink before continuing.
@@ -260,7 +257,7 @@
         </p>
 
         <p class="mt-2 mb-4">
-            Open <strong>Settings › General › Help › About › Copyrights and licenses</strong>.
+            Open <strong>Settings › Help › Copyrights and licenses</strong> (under About).
             Look for <strong>GPLv3 Compliance</strong> (General Information on some versions). Enter the password only when the installer asks for it.
         </p>
 
@@ -269,11 +266,8 @@
             { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
             { screen: 'general-help', caption: 'Open Help in the Settings sidebar.' },
             { screen: 'help', caption: 'Under About, tap Copyrights and licenses.' },
-            { screen: 'ssh-compliance', caption: 'Find the SSH username and password under GPLv3 Compliance. Only the password is masked here.' },
+            { screen: 'ssh-compliance', caption: 'Find the SSH username and password under GPLv3 Compliance.' },
         ]} />
-        <p class="my-2">
-            <a href="https://support.remarkable.com/s/article/Developer-mode#how-to-find-your-ssh-username-and-password" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s SSH credential instructions</a>
-        </p>
 
         {/if}
 
@@ -324,13 +318,15 @@
             Notebook names may appear first. Open a notebook and check that its pages and ink load.
         </p>
 
-        <h2 id="firmware-updates" class="setup-step">After a firmware update</h2>
+        <h2 id="firmware-updates" class="setup-step">Automatic firmware updates</h2>
         <p class="my-4">
-            Weft checks the tablet’s sync interface after an update. If the check fails, Weft stops and
-            tries to restart reMarkable sync. Leave automatic repair on to let Weft try to restore its service files.
+            Leave <strong>Try to keep Weft after firmware updates</strong> on (the default). Weft is designed to
+            resume syncing on its own after a compatible reMarkable update if it was running when the update
+            was prepared. You don’t normally need to reinstall it or reconnect USB. If the new firmware’s sync interface isn’t supported, Weft stays off and tries
+            to start reMarkable sync instead.
         </p>
         <p class="my-4">
-            Verify that a notebook syncs after the tablet restarts. If it doesn’t, connect the tablet by USB
+            After the tablet restarts, check that a notebook syncs. If Weft sync doesn’t resume, connect the tablet by USB
             and run <code class="wf-icode">bunx @bxff/weft doctor</code>.
         </p>
     </main>

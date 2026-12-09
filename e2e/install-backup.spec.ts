@@ -12,12 +12,12 @@ test('reset instructions are visible and readiness requires both command and bac
     const backup = page.getByRole('region', { name: '2. Back up your notebooks over USB.' })
     const yes = backup.getByRole('radio', { name: 'Yes (recommended)' })
     const no = backup.getByRole('radio', { name: 'No', exact: true })
-    const reset = page.getByText('Setup command and backup checklist completed.')
+    const reset = page.locator('#reset-preflight')
     const verified = backup.getByRole('checkbox', { name: 'I’ve reviewed the backup coverage and protected the files I need.' })
     const skipped = backup.getByRole('checkbox', { name: 'I have a backup I can restore, or my tablet is empty.' })
 
     await expect(yes).toBeChecked()
-    await expect(reset).toHaveCount(0)
+    await expect(reset).toBeVisible()
     await expect(page.getByRole('heading', { name: '3. Enable Developer Mode on Paper Pro.' })).toBeVisible()
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
     const scan = backup.getByText('bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"')
@@ -45,16 +45,16 @@ test('reset instructions are visible and readiness requires both command and bac
     await expect(generalScreenshot).toBeVisible()
     await expect(page.getByRole('navigation', { name: 'Setup steps' }).getByRole('link', { name: '4. Restore' })).toHaveAttribute('href', '#restore')
     await expect(page.locator('#restore')).toBeVisible()
-    await expect(page.getByText('Settings › General › Help › About › Copyrights and Licenses')).toBeVisible()
+    await expect(page.getByText('Settings › Help › Copyrights and licenses', { exact: true })).toBeVisible()
     await expect(backup.getByRole('link', { name: '50-day sync window' })).toHaveAttribute(
         'href',
         'https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription',
     )
 
     await verified.check()
-    await expect(reset).toHaveCount(0)
-    await page.getByRole('button', { name: 'Generate my token' }).click()
     await expect(reset).toBeVisible()
+    await page.getByRole('button', { name: 'Generate my token' }).click()
+    await expect(reset).toHaveCount(0)
     const developerMode = page.getByRole('group', { name: 'Developer Mode screens' })
     const next = developerMode.getByRole('button', { name: 'Next' })
     const back = developerMode.getByRole('button', { name: 'Back' })
@@ -72,19 +72,19 @@ test('reset instructions are visible and readiness requires both command and bac
     await expect(screenshot).toBeVisible()
     await no.check()
     await expect(skipped).not.toBeChecked()
-    await expect(reset).toHaveCount(0)
+    await expect(reset).toBeVisible()
     await expect(backup.getByText('Resetting will erase its local files.', { exact: false })).toBeVisible()
     await skipped.check()
-    await expect(reset).toBeVisible()
+    await expect(reset).toHaveCount(0)
     await yes.check()
     await expect(verified).not.toBeChecked()
-    await expect(reset).toHaveCount(0)
+    await expect(reset).toBeVisible()
     await verified.check()
 
     await page.reload()
     await expect(yes).toBeChecked()
     await expect(verified).not.toBeChecked()
-    await expect(reset).toHaveCount(0)
+    await expect(reset).toBeVisible()
     expect(deviceRequests).toEqual([])
 })
 
@@ -93,11 +93,11 @@ test('a pairing token is available before acknowledging the backup', async ({ pa
     await page.route('**/api/pair', route => route.fulfill({ json: { token: 'chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } }))
 
     await page.goto('/install')
-    const reset = page.getByText('Setup command and backup checklist completed.')
-    await expect(reset).toHaveCount(0)
+    const reset = page.locator('#reset-preflight')
+    await expect(reset).toBeVisible()
     await page.getByRole('button', { name: 'Generate my token' }).click()
     await expect(page.locator('.installer-cmd')).toContainText('chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
-    await expect(reset).toHaveCount(0)
+    await expect(reset).toBeVisible()
 })
 
 test('installer options stay accessible without crowding the phone layout', async ({ page }) => {
