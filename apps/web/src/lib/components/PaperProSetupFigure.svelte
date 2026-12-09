@@ -9,7 +9,7 @@
     let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
 
     const captures = {
-        general: { x: 39, y: 38.85, width: 12.5, height: 3.2, alt: 'Paper Pro General settings, with the Storage row marked. Account detail is hidden.' },
+        general: { x: 37.2, y: 38.85, width: 9.0, height: 3.2, alt: 'Paper Pro General settings, with the Storage row marked. Account detail is hidden.' },
         'general-help': { x: 8.6, y: 39.1, width: 15, height: 4.5, alt: 'Paper Pro settings with Help marked in the sidebar.' },
         'general-software': { x: 60.6, y: 19.8, width: 57.5, height: 4.4, alt: 'Paper Pro General settings with the Software row marked.' },
         wifi: { x: 60, y: 19.3, width: 59.5, height: 4.3, alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
@@ -141,7 +141,8 @@
         transform: translate(-50%, -50%);
         pointer-events: none;
         border-radius: 3px;
-        background: rgb(62 85 108 / 0.12);
+        background: rgb(47 56 65 / 0.17);
+        box-shadow: inset 2px 0 rgb(47 56 65 / 0.72);
         mix-blend-mode: multiply;
     }
 

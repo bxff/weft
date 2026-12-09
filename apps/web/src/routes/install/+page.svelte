@@ -3,7 +3,6 @@
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import TabletBackup from '$lib/components/TabletBackup.svelte'
-    import PaperProSetupFigure from '$lib/components/PaperProSetupFigure.svelte'
     import PaperProSetupTour from '$lib/components/PaperProSetupTour.svelte'
     import { connection } from '$lib/settings'
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
@@ -11,7 +10,7 @@
 
     // Browsers can't SSH: the wizard emits one command that installs the daemon
     // and connects the tablet to the account (no separate pair step).
-    let host = $state('10.11.99.1')
+    const usbHost = '10.11.99.1'
     let copied = $state(false)
     let backupConfirmed = $state(false)
     let legacyTablet = $state(false)
@@ -82,7 +81,7 @@
 
     const command = $derived(
         (legacyTablet ? 'bun apps/cli/src/cli.ts setup --experimental-rm2' : 'bunx @bxff/weft setup') +
-            ` --host root@${host} --cloud ${server || '<your-server>'}` +
+            ` --host root@${usbHost} --cloud ${server || '<your-server>'}` +
             ` --token ${token ?? '<TOKEN>'} --store-timeout ${storeTimeout}` +
             (autoUpdate ? '' : ' --no-auto-reinstall'),
     )
@@ -253,7 +252,7 @@
 
         {/if}
 
-        <h2 id="connect" class="setup-step">{legacyTablet ? '2. Connect over SSH.' : '5. Connect the tablet.'}</h2>
+        <h2 id="connect" class="setup-step">{legacyTablet ? '2. Connect over SSH.' : '5. Connect the tablet over USB.'}</h2>
         {#if legacyTablet}
             <p class="mt-2 mb-4">
                 Connect the tablet with a USB data cable. On the tablet, open
@@ -261,15 +260,8 @@
                 <strong>GPLv3 Compliance</strong> for the SSH password. Keep it private.
             </p>
         {:else}
-        <h3 class="setup-substep">5.1. Connect to Wi-Fi.</h3>
         <p class="mt-2 mb-4">
-            Open <strong>Settings › Wi-Fi</strong> and join your network. Look for it under Connected to.
-        </p>
-        <PaperProSetupFigure screen="wifi" caption="Wi-Fi settings. Network names are hidden." />
-
-        <h3 class="setup-substep">5.2. Find the SSH password.</h3>
-        <p class="mt-2 mb-4">
-            Leave the USB cable connected. Only use the tablet's Wi-Fi IP if SSH over Wi-Fi is already enabled.
+            Connect the tablet to your computer with a USB data cable and leave it connected.
         </p>
 
         <p class="mt-2 mb-4">
@@ -288,18 +280,6 @@
         </p>
 
         {/if}
-
-        <label class="my-4 block">
-            <span class="text-gray-7">Tablet address</span>
-            <input
-                class="mt-1 block w-56 border px-3 py-1.5 text-sm outline-none focus:border-[var(--blue)]"
-                style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
-                bind:value={host}
-            />
-            <span class="mt-1 block text-[12px]" style="color: var(--gray-6)">
-                USB: 10.11.99.1
-            </span>
-        </label>
 
         <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
         {#if legacyTablet}
@@ -344,7 +324,7 @@
 
         <h2 id="first-sync" class="setup-step">{legacyTablet ? '4. Check your first sync.' : '7. Check your first sync.'}</h2>
         <p class="mt-2 mb-4">
-            Keep the tablet awake and on Wi-Fi. <a href="/library?setup=1" class="wf-link">Check your library</a>.
+            Keep the tablet awake and able to reach your Weft server. <a href="/library?setup=1" class="wf-link">Check your library</a>.
             Notebook names may appear first. Open a notebook and check that its pages and ink load.
         </p>
 
