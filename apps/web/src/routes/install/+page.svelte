@@ -317,8 +317,7 @@
         <p class="my-4">
             Leave <strong>Try to keep Weft after firmware updates</strong> on (the default). Weft is designed to
             resume syncing on its own after a compatible reMarkable update if it was running when the update
-            was prepared. You don’t normally need to reinstall it or reconnect USB. If the new firmware’s sync interface isn’t supported, Weft stays off and tries
-            to start reMarkable sync instead.
+            was prepared. You don’t normally need to reinstall it or reconnect USB.
         </p>
         <p class="my-4">
             After the tablet restarts, check that a notebook syncs. If Weft sync doesn’t resume, connect the tablet by USB
