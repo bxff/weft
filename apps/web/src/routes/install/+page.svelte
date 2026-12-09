@@ -125,12 +125,12 @@
         </nav>
 
         {#if legacyTablet}
-            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Connect directly over USB and SSH. No Developer Mode or factory reset is required. We recommend backing up your notebooks before installing Weft. Support is experimental and hasn’t been tested on these models.
+            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Connect directly over USB and SSH. No Developer Mode or factory reset is required. We recommend backing up your notebooks before installing Weft. Support is experimental and hasn’t been tested on these models (yet).
                 <button type="button" class="wf-link cursor-pointer" onclick={() => (legacyTablet = false)}>Switch to Paper Pro instructions</button>
             </p>
         {:else}
             <p class="setup-note"><strong>Paper Pro</strong> is the tablet tested for this guide. Back up first: enabling Developer Mode erases the tablet.</p>
-            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> No Developer Mode or factory reset is required. A backup is recommended, not required. Weft support is experimental and hasn’t been tested on these models.
+            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> No Developer Mode or factory reset is required. A backup is recommended, not required. Weft support is experimental and hasn’t been tested on these models (yet).
                 <a href="#connect" class="wf-link" onclick={() => { legacyTablet = true; backupConfirmed = false }}>Go to SSH setup</a>.
             </p>
         {/if}
