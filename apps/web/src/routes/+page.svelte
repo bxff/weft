@@ -34,7 +34,7 @@
 
         <main>
             <div>
-                <p class="my-4 first:mt-0 last:mb-0" style="color: var(--gray-e)">
+                <p class="wf-content-column my-4 first:mt-0 last:mb-0" style="color: var(--gray-e)">
                     weft syncs reMarkable notebooks with a browser editor using the tablet&rsquo;s
                     native notebook files. Handwriting, typed text, images and PDF annotations sync
                     both ways. If you add strokes on both sides, weft merges them. You can restore
@@ -42,7 +42,7 @@
                 </p>
 
                 <!-- Primary action: sign in (hosted). -->
-                <p class="my-6">
+                <p class="wf-content-column my-6">
                     {#if userLabel}
                         <a href="/library" class="wf-cta">Open your notes</a>
                         <a href={docsUrl()} class="wf-link" style="margin-left: 1rem; display: inline-block; white-space: nowrap">Read the docs &rarr;</a>
@@ -68,19 +68,19 @@
                     />
                 {/if}
 
-                <p class="my-4">
+                <p class="wf-content-column my-4">
                     <a href="/install" class="wf-link">Setup</a>: Paper Pro is supported; reMarkable 1 and 2
                     are experimental. Back up your notes first: turning on Developer Mode factory-resets
                     the Paper Pro. weft replaces reMarkable Cloud sync while installed, so new edits
                     won&rsquo;t appear in reMarkable&rsquo;s apps.
                 </p>
 
-                <p class="my-4">
+                <p class="wf-content-column my-4">
                     The hosted beta doesn&rsquo;t require reMarkable Connect.
                     The code is open source if you&rsquo;d rather run it yourself.
                 </p>
 
-                <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
+                <section id="pricing" aria-labelledby="pricing-heading" class="wf-content-column my-8">
                     <h2 id="pricing-heading" class="mb-2 text-xl text-[var(--gray-f)]">Pricing</h2>
                     <p class="mb-5">The hosted beta is free. Weft+ is planned.</p>
                     <div class="pricing-stack">

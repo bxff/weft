@@ -107,7 +107,7 @@
 <div class="mx-auto max-w-[1280px] p-4">
     <SiteHeader />
 
-    <main class="setup-shell">
+    <main class="setup-shell wf-content-column">
         <header class="setup-header">
             <h1 class="setup-title">Set up your reMarkable</h1>
             <p>You’ll need a computer and a USB data cable.</p>
@@ -367,8 +367,7 @@
 
 <style>
     .setup-shell {
-        width: min(100%, 760px);
-        margin: 2.25rem auto 0;
+        margin-block-start: 2.25rem;
     }
 
     .setup-header {
