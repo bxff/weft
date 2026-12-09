@@ -1088,7 +1088,10 @@
 }
 .wf-path-button:is(:hover, [aria-expanded='true']) { background: var(--wf-chrome-hover); }
 .wf-notebook-title { flex: 1 1 auto; max-width: 240px; font-weight: 650; }
-.wf-page-trigger { flex: 0 1 auto; min-width: 4.125rem; max-width: 8rem; color: var(--gray-b); font-weight: 500; }
+.wf-page-navigation { display: flex; align-items: center; flex: 0 1 auto; min-width: 0; }
+.wf-page-navigation .wf-page-arrow { width: 32px; flex: none; }
+.wf-page-navigation span.wf-page-arrow { opacity: .35; cursor: default; pointer-events: none; }
+.wf-page-trigger { flex: 0 1 auto; min-width: min(4.125rem, 100%); max-width: 8rem; color: var(--gray-b); font-weight: 500; }
 .wf-header-input { background: var(--gray-1); color: var(--gray-f); }
 .wf-header-error {
     position: absolute;
