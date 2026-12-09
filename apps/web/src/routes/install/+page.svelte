@@ -230,8 +230,10 @@
             If you reset the tablet, follow the setup assistant until My files appears. To restore
             cloud-synced files, re-pair with the same <a href="https://support.remarkable.com/articles/Knowledge/Pair-your-reMarkable-with-the-cloud" class="wf-link" target="_blank" rel="noreferrer">reMarkable account</a>.
             Reconnect USB, unlock the tablet, and turn the USB web interface back on in
-            <strong>Settings › General › Storage</strong>. Open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">the USB web interface</a>
-            and import the <code class="wf-icode">.rmdoc</code> files for notebooks still missing after sync.
+            <strong>Settings › General › Storage</strong>. Open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">10.11.99.1</a>
+            in your computer’s browser. Drag the <code class="wf-icode">.rmdoc</code> files for any missing notebooks
+            from your backup folder into that page. This uses reMarkable’s USB import (up to 100 MB per file),
+            not the Weft CLI.
         </p>
         <p class="my-2">
             Open the restored notebooks on the tablet. Check their pages and ink before continuing.
