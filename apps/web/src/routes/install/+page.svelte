@@ -152,10 +152,14 @@
             {/if}
         </p>
 
-        <p class="my-4">
-            Hosted Weft stores your synced files on its relay. Sync is not end-to-end encrypted.
-            See the <a href="/privacy" class="wf-link">Privacy Notice</a>.
-        </p>
+        {#if hostedPairing}
+            <p class="my-4">
+                Hosted Weft stores your synced files on its relay. Sync is not end-to-end encrypted.
+                See the <a href="/privacy" class="wf-link">Privacy Notice</a>.
+            </p>
+        {:else if window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'}
+            <p class="my-4">Using hosted Weft? <a href="https://weft.page/install" class="wf-link">Open the hosted setup guide</a> to sign in with your Weft account.</p>
+        {/if}
 
         {#if !ready}
             <p class="my-2 text-[13px] text-gray-7">Checking whether you're signed in…</p>
@@ -163,14 +167,19 @@
             <div class="my-3 flex flex-wrap items-center gap-3">
                 <button type="button" class="wf-cta" onclick={() => void signIn('/install')}>Sign in or sign up</button>
                 <span class="text-[13px]" style="color: var(--gray-7)">
-                    to prepare your setup command.
+                    {hostedPairing ? 'with your Weft account to prepare your setup command.' : 'to prepare your setup command.'}
                 </span>
+            </div>
+        {:else if !token && !userLabel && hostedPairing}
+            <div class="my-3 flex flex-wrap items-center gap-3">
+                <a href="https://weft.page/install" class="wf-cta">Open hosted setup</a>
+                <span class="text-[13px]" style="color: var(--gray-7)">to sign in with your Weft account.</span>
             </div>
         {:else if !token && !userLabel}
             <div class="my-3 flex flex-wrap items-center gap-3">
                 <a href="/login?next=/install" class="wf-cta">Log in</a>
                 <span class="text-[13px]" style="color: var(--gray-7)">
-                    to your self-hosted server to prepare your setup command.
+                    to prepare your setup command for the server shown above.
                 </span>
             </div>
         {:else if !token}

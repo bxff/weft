@@ -6,7 +6,7 @@
 
     import type { Snippet } from 'svelte'
 
-    let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
+    let { screen, caption, controls, showLowerScreen = false }: { screen: SetupScreen; caption: string; controls?: Snippet; showLowerScreen?: boolean } = $props()
 
     const captures: Record<SetupScreen, { alt: string; point?: [number, number] }> = {
         general: { point: [86.6, 39.0], alt: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.' },
@@ -27,7 +27,7 @@
 </script>
 
 <figure class="paper-pro-setup">
-    <div class="stage" class:with-controls={controls} class:ssh-detail={screen === 'ssh-compliance'} class:advanced-detail={screen === 'software-advanced'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
+    <div class="stage" class:with-controls={controls} class:show-lower-screen={showLowerScreen} class:ssh-detail={screen === 'ssh-compliance'} class:advanced-detail={screen === 'software-advanced'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
         <div class="device-crop">
             <div class="device">
                 <div class="display">
@@ -51,6 +51,9 @@
 <style>
     .paper-pro-setup {
         margin: 0.8rem 0 1.35rem;
+        container-type: inline-size;
+        --tablet-width: min(80cqw, 32rem);
+        --bottom-inset: clamp(0.55rem, 2.1vw, 1.25rem);
     }
 
     .stage {
@@ -67,8 +70,13 @@
 
     .stage.short { aspect-ratio: 2.65; }
     .stage.stage.with-controls { aspect-ratio: 2.15; background: var(--home-light); }
+    /* Keep the same tablet scale across slides. The SSH tour needs a taller
+       stage to fit the credential heading and the bottom bezel together. */
+    .stage.show-lower-screen {
+        inline-size: 100%;
+        min-block-size: calc(var(--tablet-width) * 0.84 + var(--bottom-inset) + 3px);
+    }
     .stage.with-controls .device { top: clamp(2.6rem, 5vw, 3rem); }
-    .stage.with-controls.bottom .device { top: auto; }
     .figure-controls {
         position: absolute;
         top: 0;
@@ -89,20 +97,15 @@
         position: absolute;
         top: clamp(0.95rem, 3.6vw, 2.1rem);
         inset-inline: 0;
-        width: min(80%, 32rem);
+        width: var(--tablet-width);
         margin-inline: auto;
         filter: drop-shadow(0 4px 9px rgb(27 35 48 / 0.1));
     }
 
-    .stage.with-controls.ssh-detail .device {
+    .stage.ssh-detail .device,
+    .stage.bottom .device {
         top: auto;
-        bottom: clamp(0.45rem, 1.4vw, 0.9rem);
-        width: min(74%, 26rem);
-    }
-
-    .bottom .device {
-        top: auto;
-        bottom: clamp(0.55rem, 2.1vw, 1.25rem);
+        bottom: var(--bottom-inset);
     }
 
     .case {
@@ -162,7 +165,7 @@
         .stage.short { aspect-ratio: 1.82; }
         .stage.bottom { aspect-ratio: 2.25; }
         .stage.stage.with-controls { aspect-ratio: 1.56; }
-        .device { width: 87%; }
+        .paper-pro-setup { --tablet-width: 87cqw; }
         .stage.advanced-detail .device { transform: translateY(-5%); }
     }
 </style>

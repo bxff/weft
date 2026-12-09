@@ -5,6 +5,7 @@
     let { label, slides }: { label: string; slides: readonly [Slide, Slide, ...Slide[]] } = $props()
     let position = $state(0)
     const slide = $derived(slides[position]!)
+    const showLowerScreen = $derived(slides.some(({ screen }) => screen === 'ssh-compliance'))
 </script>
 
 {#snippet controls()}
@@ -33,7 +34,7 @@
 {/snippet}
 
 <div class="setup-tour" role="group" aria-label={label}>
-    <PaperProSetupFigure screen={slide.screen} caption={slide.caption} {controls} />
+    <PaperProSetupFigure screen={slide.screen} caption={slide.caption} {controls} {showLowerScreen} />
 </div>
 
 <style>
