@@ -413,10 +413,10 @@
 .wf-docs-article {
     min-width: 0;
 }
-.wf-docs-title {
+.wf-page-title {
     font-weight: 400;
     line-height: 1;
-    font-size: 2rem; /* tangram: .text-2rem on the page title */
+    font-size: 2rem;
     color: var(--gray-f);
     margin-bottom: 1rem;
 }

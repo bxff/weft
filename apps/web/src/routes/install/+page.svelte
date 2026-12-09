@@ -109,7 +109,7 @@
 
     <main class="setup-shell wf-content-column">
         <header class="setup-header">
-            <h1 class="setup-title">Set up your reMarkable</h1>
+            <h1 class="wf-page-title">Set up your reMarkable</h1>
         </header>
 
         {#if legacyTablet}
@@ -338,14 +338,6 @@
 
     .setup-header {
         margin-bottom: 1.5rem;
-    }
-
-    .setup-title {
-        margin-block: 0.25rem 0.65rem;
-        color: var(--gray-f);
-        font-size: clamp(1.75rem, 4vw, 2.5rem);
-        line-height: 1.25;
-        font-weight: 500;
     }
 
     .setup-note { margin-block: 1.25rem; }
