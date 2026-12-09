@@ -2,6 +2,7 @@
     import { onMount } from 'svelte'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import ShellCommand from '$lib/components/ShellCommand.svelte'
     import TabletBackup from '$lib/components/TabletBackup.svelte'
     import PaperProSetupTour from '$lib/components/PaperProSetupTour.svelte'
     import { connection } from '$lib/settings'
@@ -93,7 +94,7 @@
             setTimeout(() => (copied = false), 1500)
         } catch {
             const range = document.createRange()
-            const el = document.querySelector('code.installer-cmd')
+            const el = document.querySelector('.installer-cmd code')
             if (el) {
                 range.selectNodeContents(el)
                 getSelection()?.removeAllRanges()
@@ -303,7 +304,7 @@
 
         <!-- The command is always visible; signing in just fills the <TOKEN>. -->
         <div class="my-4 flex min-w-0 items-start gap-3">
-            <code class="installer-cmd wf-code min-w-0 flex-1"><span class="line">{command}</span></code>
+            <ShellCommand {command} class="installer-cmd flex-1" />
             <button class="wf-link cursor-pointer disabled:opacity-40" onclick={copy} disabled={!token}>
                 {copied ? 'Copied!' : 'Copy'}
             </button>
@@ -361,18 +362,5 @@
 
 
     .setup-warning { color: var(--red); }
-
-    .installer-cmd {
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-    }
-
-    :global(.setup-shell .wf-code) {
-        padding: 0;
-        background: transparent;
-        border: 0;
-    }
-
-
 
 </style>

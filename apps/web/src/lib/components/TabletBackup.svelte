@@ -1,4 +1,5 @@
 <script lang="ts">
+    import ShellCommand from "./ShellCommand.svelte"
     import PaperProSetupTour from './PaperProSetupTour.svelte'
 
     let { acknowledged = $bindable(false) }: { acknowledged: boolean } = $props()
@@ -52,7 +53,7 @@
             Open a current <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a>
             in Terminal and run the backup command. Use a new backup folder outside the checkout.
         </p>
-        <code class="wf-code"><span class="line">bun install</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
+        <ShellCommand command={'bun install\nbun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"'} />
         <h3 class="backup-subhead">2.3. Check the backup before resetting.</h3>
         <p class="my-2">
             The backup command checks each editable <code class="wf-icode">.rmdoc</code> archive as it saves

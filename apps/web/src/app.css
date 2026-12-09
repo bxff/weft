@@ -281,21 +281,7 @@
         background: var(--gray-2);
         padding-inline: 0.25rem;
     }
-    /* fenced code block */
-    .wf-code {
-        display: block;
-        overflow: auto;
-        white-space: pre;
-        background: var(--gray-1);
-        padding: 1rem;
-        font-size: 1rem;
-        line-height: 1.5rem;
-        tab-size: 2;
-    }
-    .wf-code .line {
-        display: block;
-        min-height: 1.5rem;
-    }
+
 }
 
 /* =========================================================================
@@ -490,17 +476,20 @@
     background: none;
     padding: 0;
 }
-/* Shiki sets the syntax colors and background via the weft-terminal theme. */
+/* Shared shell/code block surface; the docs renderer adds Shiki token colors. */
+.wf-code,
 .wf-docs-article pre {
     background: var(--gray-2);
     padding: 1rem;
-    margin-block: 1rem;
     font-size: 1rem;
     line-height: 1.5rem;
     tab-size: 2;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
+.wf-docs-article pre { margin-block: 1rem; }
+.wf-code { min-width: 0; }
+.wf-code code,
 .wf-docs-article pre code {
     background: none;
     padding: 0;
@@ -747,7 +736,6 @@
     background: var(--gray-0);
     color: var(--gray-b);
 }
-.wf-light-site .wf-code { background: var(--gray-2); }
 .wf-library {
     --library-edge: #dddedb;
     --library-control: #edeeeb;
