@@ -125,23 +125,16 @@
         </nav>
 
         {#if legacyTablet}
-            <p class="setup-note"><strong>reMarkable 1 or 2.</strong> No reset or Developer Mode is needed. Weft support is experimental.
+            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Skip Developer Mode and go straight to SSH. Weft support is experimental and hasn’t been tested on these tablets.
                 <button type="button" class="wf-link cursor-pointer" onclick={() => (legacyTablet = false)}>Switch to Paper Pro instructions</button>
             </p>
         {:else}
-            <p class="setup-note"><strong>Paper Pro:</strong> Back up before enabling Developer Mode. Enabling it resets the tablet.</p>
-            <p class="setup-note">Using a reMarkable 1 or 2?
+            <p class="setup-note"><strong>Paper Pro</strong> is the tablet tested for this guide. Back up first: enabling Developer Mode erases the tablet.</p>
+            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Weft support is experimental and hasn’t been tested on these tablets.
                 <a href="#connect" class="wf-link" onclick={() => { legacyTablet = true; backupConfirmed = false }}>Skip backup and reset; go to SSH</a>.
             </p>
         {/if}
-        <details class="setup-options setup-models">
-            <summary>Which tablets are supported?</summary>
-            <p class="mt-2">
-                Weft supports Paper Pro; reMarkable 1 and 2 builds are experimental and have not been verified on real hardware.
-                Paper Pro, Paper Pro Move, and Paper Pure require a factory reset to enable Developer Mode.
-                This walkthrough shows Paper Pro; the other newer models are not verified for Weft.
-            </p>
-        </details>
+        <p class="setup-note"><strong>Paper Pro Move and Paper Pure:</strong> Not yet tested with Weft. Enabling Developer Mode erases these tablets too.</p>
 
         <h2 id="prepare" class="setup-step">1. Get ready on your computer.</h2>
         <p class="mt-2 mb-4">
@@ -377,7 +370,6 @@
     .setup-note { margin-block: 1.25rem; }
     .setup-reset { margin-block: 2.5rem 1.25rem; }
     .setup-reset .setup-step { margin-top: 0; }
-    .setup-models { font-size: 0.88rem; }
 
     .setup-step {
         margin-top: 2.5rem;
@@ -400,13 +392,6 @@
         border: 0;
     }
 
-    .setup-options {
-        margin-block: 1rem;
-    }
 
-    .setup-options summary {
-        color: var(--gray-f);
-        cursor: pointer;
-    }
 
 </style>
