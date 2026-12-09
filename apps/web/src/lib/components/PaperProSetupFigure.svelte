@@ -1,5 +1,5 @@
 <script module lang="ts">
-    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version'
+    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version' | 'ssh-credentials'
 </script>
 
 <script lang="ts">
@@ -20,33 +20,44 @@
         help: { x: 60.6, y: 20.5, width: 57.5, height: 4.5, alt: 'Paper Pro Help settings, with the Copyrights and licenses row marked.' },
         software: { x: 48.9, y: 29.85, width: 66, height: 5.6, alt: 'Paper Pro Software settings, with the Advanced toggle marked.' },
     }
-    const current = $derived(captures[screen])
+    const current = $derived(screen === 'ssh-credentials' ? null : captures[screen])
     const file = $derived(screen === 'general-help' || screen === 'general-software' ? 'general' : screen === 'software-version' ? 'software' : screen)
 </script>
 
 <figure class="paper-pro-setup">
-    <div class="stage" class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
+    <div class="stage" class:with-controls={controls} class:credentials={screen === 'ssh-credentials'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
         <div class="device-crop">
             <div class="device">
-                <div class="display">
-                    <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
-                    <span
-                        class="tap"
-                        aria-hidden="true"
-                        style:left={`${current.x}%`}
-                        style:top={`${current.y}%`}
-                        style:width={`${current.width}%`}
-                        style:height={`${current.height}%`}
-                    ></span>
+                <div class="display" class:menu={screen === 'menu-button' || screen === 'settings-entry'}>
+                    {#if current}
+                        <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
+                        <span
+                            class="tap"
+                            aria-hidden="true"
+                            style:left={`${current.x}%`}
+                            style:top={`${current.y}%`}
+                            style:width={`${current.width}%`}
+                            style:height={`${current.height}%`}
+                        ></span>
+                    {:else}
+                        <div class="credential-screen">
+                            <p>Copyrights and licenses</p>
+                            <h4>Find GPLv3 Compliance</h4>
+                            <dl>
+                                <div><dt>Username</dt><dd>Shown on your tablet</dd></div>
+                                <div><dt>Password</dt><dd aria-label="Hidden">••••••••</dd></div>
+                            </dl>
+                        </div>
+                    {/if}
                 </div>
                 <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="940" height="1254" loading="lazy" />
             </div>
         </div>
+        {#if controls}
+            <div class="figure-controls">{@render controls()}</div>
+        {/if}
     </div>
-    <figcaption class:with-controls={controls} class:bottom-caption={screen === 'settings-entry'}>
-        <span>{caption}</span>
-        {@render controls?.()}
-    </figcaption>
+    <figcaption class:bottom-caption={screen === 'settings-entry'}>{caption}</figcaption>
 </figure>
 
 <style>
@@ -67,6 +78,15 @@
     }
 
     .stage.short { aspect-ratio: 2.65; }
+    .stage.credentials { aspect-ratio: 2.4; }
+    .stage.with-controls .device { top: clamp(2.6rem, 5vw, 3rem); }
+    .stage.with-controls.bottom .device { top: auto; }
+    .figure-controls {
+        position: absolute;
+        top: 0;
+        right: 0.25rem;
+        z-index: 1;
+    }
     .stage.bottom {
         aspect-ratio: 3.5;
         background: linear-gradient(to top, rgb(185 204 229 / 0.24), transparent 50%), var(--home-light);
@@ -76,11 +96,11 @@
         position: absolute;
         inset: 0;
         /* Soften only the edge that cuts through the tablet, not its intact rim. */
-        mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
+        mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), rgb(0 0 0 / 0.42) calc(100% - 8px), transparent);
     }
 
     .bottom .device-crop {
-        mask-image: linear-gradient(to top, #000 calc(100% - 10px), transparent);
+        mask-image: linear-gradient(to top, #000 calc(100% - 22px), rgb(0 0 0 / 0.42) calc(100% - 8px), transparent);
     }
 
     .device {
@@ -102,15 +122,18 @@
         display: block;
         width: 100%;
         height: auto;
+        filter: grayscale(1);
     }
 
     /* Let the casing's original transparent glass opening define the edge.
        The screen sits under the lip with a small bleed, at its native ratio. */
     .display {
         position: absolute;
-        top: 4.545%;
-        left: 5.745%;
-        width: 88.085%;
+        /* Underlap the frame evenly at the top and sides. The frame itself
+           defines the visible opening, including its curved corners. */
+        top: 4.45%;
+        left: 5.64%;
+        width: 88.30%;
         aspect-ratio: 830 / 1095;
         overflow: hidden;
         background: #ddd;
@@ -123,6 +146,23 @@
         /* Match the homepage tablet's #ddd paper white without grading the case or tap marker. */
         filter: brightness(87%);
     }
+
+    /* The menu captures already use a dimmer paper white (232 vs 255).
+       Normalize that background to the same #ddd as the other screens. */
+    .display.menu img { filter: brightness(95.3%); }
+
+    .credential-screen {
+        padding: 4% 8%;
+        font: clamp(0.64rem, 1.45vw, 0.95rem)/1.4 system-ui, sans-serif;
+        color: #1d2329;
+    }
+    .credential-screen p { color: #49525d; }
+    .credential-screen h4 { margin: 0.25em 0 0.6em; font-size: 1.25em; font-weight: 600; }
+    .credential-screen dl { border-block: 1px solid #92979d; }
+    .credential-screen dl div { display: flex; justify-content: space-between; gap: 0.75em; padding: 0.35em 0; }
+    .credential-screen dl div + div { border-top: 1px solid #a9adb2; }
+    .credential-screen dd { margin: 0; color: #49525d; }
+
 
     .tap {
         --tap-ink: #707781;
@@ -149,20 +189,16 @@
     }
     .bottom-caption { margin-top: 0.4rem; }
 
-    .with-controls {
-        display: grid;
-        grid-template-columns: 1fr auto;
-        align-items: start;
-    }
-
     @media (max-width: 720px) {
         .stage { aspect-ratio: 1.9; }
         .stage.short { aspect-ratio: 2.34; }
+        .stage.credentials { aspect-ratio: 1.7; }
     }
 
     @media (max-width: 540px) {
         .stage { aspect-ratio: 1.56; }
         .stage.short { aspect-ratio: 1.82; }
+        .stage.credentials { aspect-ratio: 1.38; }
         .stage.bottom { aspect-ratio: 2.25; }
         .device { width: 87%; }
     }

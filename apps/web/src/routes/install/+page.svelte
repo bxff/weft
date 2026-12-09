@@ -281,7 +281,7 @@
             { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
             { screen: 'general-help', caption: 'Open Help in the Settings sidebar.' },
             { screen: 'help', caption: 'Open About, then tap Copyrights and licenses.' },
-            { caption: 'Find GPLv3 Compliance', instruction: 'Find the SSH username and password under GPLv3 Compliance. Enter the password in your own Terminal when the installer asks for it.' },
+            { screen: 'ssh-credentials', caption: 'Illustration. Find your SSH credentials under GPLv3 Compliance on the tablet, and enter the password only when the installer asks.' },
         ]} />
         <p class="my-2">
             <a href="https://support.remarkable.com/s/article/Developer-mode#how-to-find-your-ssh-username-and-password" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s SSH credential instructions</a>

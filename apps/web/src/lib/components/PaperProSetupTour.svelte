@@ -59,12 +59,12 @@
     .setup-tour-warning { color: var(--red); }
     .setup-tour-nav {
         display: flex;
-        /* Align the icon centers to the first line, keeping the 44px hit areas. */
-        height: 1lh;
+        height: 44px;
         justify-content: flex-end;
         align-items: center;
         color: var(--gray-7);
     }
+    .setup-tour-heading .setup-tour-nav { height: 1lh; }
     .setup-tour-progress { display: flex; align-items: center; gap: 3px; }
     .setup-tour-progress span { width: 3px; height: 3px; border-radius: 50%; background: var(--gray-5); }
     .setup-tour-progress span.current { background: var(--gray-f); }
