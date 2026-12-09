@@ -1,5 +1,5 @@
 <script module lang="ts">
-    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version' | 'ssh-compliance'
+    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version' | 'ssh-compliance' | 'software-advanced'
 </script>
 
 <script lang="ts">
@@ -19,6 +19,7 @@
         storage: { point: [78.7, 27.3], alt: 'Paper Pro Storage, with the USB web interface row visible and the switch on.' },
         'ssh-compliance': { point: [49, 41], alt: 'Paper Pro General Information screen showing GPLv3 Compliance. The password is redacted.' },
         help: { point: [86.5, 20.6], alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
+        'software-advanced': { point: [77.3, 43.4], alt: 'Paper Pro Software settings with Advanced open and the Developer mode row showing Enabled.' },
         software: { point: [77.6, 29.7], alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
     }
     const current = $derived(captures[screen])
@@ -26,7 +27,7 @@
 </script>
 
 <figure class="paper-pro-setup">
-    <div class="stage" class:with-controls={controls} class:ssh-detail={screen === 'ssh-compliance'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
+    <div class="stage" class:with-controls={controls} class:ssh-detail={screen === 'ssh-compliance'} class:advanced-detail={screen === 'software-advanced'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
         <div class="device-crop">
             <div class="device">
                 <div class="display">
@@ -159,5 +160,6 @@
         .stage.bottom { aspect-ratio: 2.25; }
         .stage.stage.with-controls { aspect-ratio: 1.56; }
         .device { width: 87%; }
+        .stage.advanced-detail .device { transform: translate(-50%, -5%); }
     }
 </style>

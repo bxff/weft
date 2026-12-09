@@ -217,7 +217,8 @@
                 { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
                 { screen: 'general-software', caption: 'Open Software in General settings.' },
                 { screen: 'software-version', caption: 'Tap your current software version to show Advanced, if it isn’t visible.' },
-                { screen: 'software', caption: 'Select Advanced. Our test tablet already has Developer Mode on.' },
+                { screen: 'software', caption: 'Turn on Advanced to reveal Developer mode.' },
+                { screen: 'software-advanced', caption: 'Open Developer mode. If it already says Enabled, skip the reset.' },
             ]} />
             <ol class="my-3 list-decimal space-y-1 pl-5" aria-label="Developer Mode reset instructions">
                 <li>Tap <strong>Developer Mode</strong> and read the reset and security warning.</li>
