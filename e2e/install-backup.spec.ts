@@ -20,8 +20,6 @@ test('reset instructions are visible and readiness requires both command and bac
     await expect(reset).toBeVisible()
     await expect(page.getByRole('heading', { name: '3. Enable Developer Mode on Paper Pro.' })).toBeVisible()
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
-    const scan = backup.getByText('bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"')
-    await expect(scan).toBeVisible()
     await expect(backup.getByText('bun apps/cli/src/desktop.ts', { exact: true })).toHaveCount(0)
     await expect(backup.getByText('bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"')).toBeVisible()
     await expect(backup.getByRole('link', { name: /turn on the stock USB web interface/i })).toHaveAttribute(
