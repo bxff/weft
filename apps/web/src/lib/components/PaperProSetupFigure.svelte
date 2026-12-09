@@ -1,5 +1,5 @@
 <script module lang="ts">
-    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version' | 'ssh-compliance' | 'software-advanced'
+    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'menu-button' | 'settings-entry' | 'software-version' | 'ssh-compliance' | 'software-advanced'
 </script>
 
 <script lang="ts">
@@ -8,38 +8,29 @@
 
     let { screen, caption, controls, showLowerScreen = false }: { screen: SetupScreen; caption: string; controls?: Snippet; showLowerScreen?: boolean } = $props()
 
-    const captures: Record<SetupScreen, { alt: string; point?: [number, number] }> = {
-        general: { point: [86.6, 39.0], alt: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.' },
-        'general-help': { point: [12.5, 39.8], alt: 'Paper Pro settings with Help visible in the sidebar.' },
-        'general-software': { point: [86.6, 20.7], alt: 'Paper Pro General settings with the Software row visible.' },
-        wifi: { alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
-        'menu-button': { point: [5, 3.3], alt: 'Paper Pro home screen with the menu button visible. Notebook area hidden.' },
-        'settings-entry': { point: [10.9, 97.65], alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
-        'software-version': { point: [44, 13], alt: 'Paper Pro Software settings with the current version visible.' },
-        storage: { point: [78.7, 27.3], alt: 'Paper Pro Storage, with the USB web interface row visible and the switch on.' },
-        'ssh-compliance': { point: [49, 41.3], alt: 'Paper Pro General Information screen showing GPLv3 Compliance. The password is redacted.' },
-        help: { point: [86.5, 20.6], alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
-        'software-advanced': { point: [77.3, 43.4], alt: 'Paper Pro Software settings with Advanced open and the Developer mode row showing Enabled.' },
-        software: { point: [77.6, 29.7], alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
+    const captures: Record<SetupScreen, string> = {
+        general: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.',
+        'general-help': 'Paper Pro settings with Help visible in the sidebar.',
+        'general-software': 'Paper Pro General settings with the Software row visible.',
+        'menu-button': 'Paper Pro home screen with the menu button visible. Notebook area hidden.',
+        'settings-entry': 'Paper Pro menu with Settings visible. Notebook area hidden.',
+        'software-version': 'Paper Pro Software settings with the current version visible.',
+        storage: 'Paper Pro Storage, with the USB web interface row visible and the switch on.',
+        'ssh-compliance': 'Paper Pro General Information screen showing GPLv3 Compliance. The password is redacted.',
+        help: 'Paper Pro Help settings, with the Copyrights and licenses row visible.',
+        'software-advanced': 'Paper Pro Software settings with Advanced open and the Developer mode row showing Enabled.',
+        software: 'Paper Pro Software settings, with the Advanced toggle visible.',
     }
     const current = $derived(captures[screen])
-    const file = $derived(screen === 'general-help' || screen === 'general-software' ? 'general' : screen === 'software-version' ? 'software' : screen)
 </script>
 
 <figure class="paper-pro-setup">
-    <div class="stage" class:with-controls={controls} class:show-lower-screen={showLowerScreen} class:ssh-detail={screen === 'ssh-compliance'} class:advanced-detail={screen === 'software-advanced'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
+    <div class="stage" class:with-controls={controls} class:show-lower-screen={showLowerScreen} class:ssh-detail={screen === 'ssh-compliance'} class:advanced-detail={screen === 'software-advanced'} class:short={screen === 'storage' || screen === 'help'} class:bottom={screen === 'settings-entry'}>
         <div class="device-crop">
-            <div class="device">
-                <div class="display">
-                    <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="1632" height="2154" loading="lazy" />
-                    {#if current.point}
-                        <img class="tap-pointer" alt=""
-                            style:left={`${current.point[0]}%`} style:top={`${current.point[1]}%`}
-                            src="/setup/macos-arrow.png" width="17" height="23" />
-                    {/if}
-                </div>
-                <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="1880" height="2508" loading="lazy" />
-            </div>
+            <picture class="device">
+                <source media="(max-width: 540px)" srcset="/setup/paper-pro-{screen}-tablet-mobile.webp" />
+                <img src="/setup/paper-pro-{screen}-tablet.webp" alt={current} width="1880" height="2508" loading="lazy" />
+            </picture>
         </div>
         {#if controls}
             <div class="figure-controls">{@render controls()}</div>
@@ -108,44 +99,10 @@
         bottom: var(--bottom-inset);
     }
 
-    .case {
-        position: relative;
+    .device img {
         display: block;
         width: 100%;
         height: auto;
-    }
-
-    /* Let the casing's original transparent glass opening define the edge.
-       The screen sits under the lip with a small bleed, at its native ratio. */
-    .display {
-        position: absolute;
-        /* Underlap the frame evenly at the top and sides. The frame itself
-           defines the visible opening, including its curved corners. */
-        top: 4.45%;
-        left: 5.64%;
-        width: 88.30%;
-        aspect-ratio: 1632 / 2154;
-        background: #ddd;
-        /* Fill the sub-pixel gap under the case without stretching the screenshot. */
-        box-shadow: 0 0 0 3px #ddd;
-    }
-
-    .display > img:not(.tap-pointer) {
-        display: block;
-        width: 100%;
-        height: 100%;
-        /* Match the homepage tablet's #ddd paper white without grading the case or tap marker. */
-        filter: brightness(86.6667%);
-    }
-
-    .tap-pointer {
-        position: absolute;
-        width: 17px;
-        height: 23px;
-        z-index: 1;
-        transform: translate(-4px, -4px);
-        transform-origin: 4px 4px;
-        pointer-events: none;
     }
 
     figcaption {
