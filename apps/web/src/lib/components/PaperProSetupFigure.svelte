@@ -5,7 +5,6 @@
 <script lang="ts">
 
     import type { Snippet } from 'svelte'
-    import { Pointer } from '@lucide/svelte'
 
     let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
 
@@ -32,10 +31,11 @@
                 <div class="display" class:menu={screen === 'settings-entry'}>
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
                     {#if current.point}
-                        <span class="tap-pointer" class:from-side={screen === 'settings-entry'} aria-hidden="true"
-                            style:left={`${current.point[0]}%`} style:top={`${current.point[1]}%`}>
-                            <Pointer size={20} strokeWidth={1.7} fill="#f4f5f6" />
-                        </span>
+                        <svg class="tap-pointer" class:from-above={screen === 'settings-entry'} aria-hidden="true"
+                            style:left={`${current.point[0]}%`} style:top={`${current.point[1]}%`}
+                            viewBox="0 0 24 24" width="18" height="18">
+                            <path d="M4 3l5.1 17 3.4-6.5L20 11 4 3Z" />
+                        </svg>
                     {/if}
                 </div>
                 <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="940" height="1254" loading="lazy" />
@@ -134,14 +134,15 @@
     .display.menu img { filter: brightness(95.3%); }
 
     .tap-pointer {
-        display: grid;
         position: absolute;
-        transform: translate(-33.333%, -8.333%);
-        transform-origin: 33.333% 8.333%;
+        transform: translate(-17%, -13%);
         pointer-events: none;
-        color: #39434d;
+        fill: #39434d;
+        stroke: #f4f5f6;
+        stroke-width: 1.35;
+        stroke-linejoin: round;
     }
-    .tap-pointer.from-side { transform: translate(-33.333%, -8.333%) rotate(-75deg); }
+    .tap-pointer.from-above { transform: translate(-17%, -87%) scaleY(-1); }
 
     figcaption {
         margin-top: 0.55rem;
