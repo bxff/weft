@@ -222,13 +222,14 @@
                     { screen: 'general-software', caption: 'Open Software in General settings.' },
                     { screen: 'software-version', caption: 'Tap your current software version to show Advanced, if it isn’t visible.' },
                     { screen: 'software', caption: 'Select Advanced. Our test tablet already has Developer Mode on.' },
-                    { caption: 'Select Developer Mode', instruction: 'Tap Developer Mode and read the information about the reset and reduced security.' },
-                    { caption: 'Accept the warning', instruction: 'Tap Accept only after you’ve checked your backup.' },
-                    { caption: 'Enter your passcode', instruction: 'Use your tablet’s unlock passcode if prompted.' },
-                    { caption: 'Start the factory reset', instruction: 'Tap Continue to erase local files and restart.', warning: 'Stop here if any important files are missing from your backup.' },
-                    { caption: 'Wait for the tablet to restart', instruction: 'The tablet restarts automatically. Wait for the setup screen.' },
-                    { caption: 'Finish Developer Mode setup', instruction: 'Tap Next after restart. Then restore your notebooks and reconnect USB in step 4.' },
                 ]} />
+                <ol class="my-3 list-decimal space-y-1 pl-5" aria-label="Developer Mode reset instructions">
+                    <li>Tap <strong>Developer Mode</strong> and read the reset and security warning.</li>
+                    <li>Tap <strong>Accept</strong> only after checking your backup.</li>
+                    <li>Enter your tablet’s unlock passcode if asked.</li>
+                    <li>Tap <strong>Continue</strong> to erase local files and restart. Stop if any files are missing from your backup.</li>
+                    <li>Wait for the setup screen, then tap <strong>Next</strong>. Restore your notebooks and reconnect USB in step 4.</li>
+                </ol>
                 <p>
                     See <a href="https://support.remarkable.com/s/article/Developer-mode" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s instructions and reset screenshot</a>.
                 </p>

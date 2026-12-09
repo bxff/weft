@@ -84,12 +84,6 @@
     .device-crop {
         position: absolute;
         inset: 0;
-        /* Soften only the edge that cuts through the tablet, not its intact rim. */
-        mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), rgb(0 0 0 / 0.2) calc(100% - 15px), transparent calc(100% - 6px));
-    }
-
-    .bottom .device-crop {
-        mask-image: linear-gradient(to top, #000 calc(100% - 36px), rgb(0 0 0 / 0.2) calc(100% - 15px), transparent calc(100% - 6px));
     }
 
     .device {
