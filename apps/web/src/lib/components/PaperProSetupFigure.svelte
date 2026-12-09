@@ -9,7 +9,7 @@
     let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
 
     const captures = {
-        general: { x: 60.6, y: 38.85, width: 57.5, height: 4.7, alt: 'Paper Pro General settings, with the Storage row marked. Account detail is hidden.' },
+        general: { x: 86.7, y: 38.85, width: 5.6, height: 4.0, alt: 'Paper Pro General settings, with the Storage row marked. Account detail is hidden.' },
         'general-help': { x: 8.6, y: 39.1, width: 15, height: 4.5, alt: 'Paper Pro settings with Help marked in the sidebar.' },
         'general-software': { x: 60.6, y: 19.8, width: 57.5, height: 4.4, alt: 'Paper Pro General settings with the Software row marked.' },
         wifi: { x: 60, y: 19.3, width: 59.5, height: 4.3, alt: 'Paper Pro Wi-Fi settings with the connected network row marked. Network names are hidden.' },
@@ -31,7 +31,7 @@
                 <div class="display" class:menu={screen === 'settings-entry'}>
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
                     <span
-                        class="tap"
+                        class="tap" class:row-arrow={screen === 'general'}
                         aria-hidden="true"
                         style:left={`${current.x}%`}
                         style:top={`${current.y}%`}
@@ -135,7 +135,7 @@
     .display.menu img { filter: brightness(95.3%); }
 
     .tap {
-        --tap-ink: #707781;
+        --tap-ink: rgb(70 81 95 / 0.65);
         position: absolute;
         transform: translate(-50%, -50%);
         pointer-events: none;
@@ -149,6 +149,12 @@
             linear-gradient(var(--tap-ink), var(--tap-ink)) right bottom / 8px 1.5px,
             linear-gradient(var(--tap-ink), var(--tap-ink)) right bottom / 1.5px 7px;
         background-repeat: no-repeat;
+    }
+
+    .tap.row-arrow {
+        background: none;
+        border: 1px solid var(--tap-ink);
+        border-radius: 50%;
     }
 
     figcaption {
