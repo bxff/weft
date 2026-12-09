@@ -29,7 +29,7 @@
     <div class="stage" class:with-controls={controls} class:ssh-detail={screen === 'ssh-compliance'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
         <div class="device-crop">
             <div class="device">
-                <div class="display" class:menu={screen === 'settings-entry'}>
+                <div class="display">
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
                     {#if current.point}
                         <img class="tap-pointer" alt=""
@@ -128,10 +128,6 @@
         /* Match the homepage tablet's #ddd paper white without grading the case or tap marker. */
         filter: brightness(87%);
     }
-
-    /* The Settings-entry capture already uses a dimmer paper white (232 vs 255).
-       Normalize that background to the same #ddd as the other screens. */
-    .display.menu > img:not(.tap-pointer) { filter: brightness(95.3%); }
 
     .tap-pointer {
         position: absolute;
