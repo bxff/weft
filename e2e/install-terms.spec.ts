@@ -29,7 +29,7 @@ test('a new signed-in hosted account can generate a pairing token after agreeing
     const backup = page.getByRole('region', { name: '2. Back up your notebooks over USB.' })
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
     const resetPath = page.getByRole('group', { name: 'Developer Mode screens' })
-    await expect(resetPath).toHaveCount(0)
+    await expect(resetPath).toBeVisible()
     const generate = page.getByRole('button', { name: 'Generate my token' })
     await expect(generate).toBeDisabled()
     expect(await generate.evaluate(button => {
@@ -41,7 +41,7 @@ test('a new signed-in hosted account can generate a pairing token after agreeing
     await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
     await generate.click()
     await expect(page.locator('.installer-cmd')).toContainText('chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
-    await expect(resetPath).toHaveCount(0)
+    await expect(resetPath).toBeVisible()
     expect(requests).toBe(1)
 })
 

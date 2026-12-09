@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-test('reset directions require both a prepared command and a backup acknowledgement', async ({ page }) => {
+test('reset instructions are visible and readiness requires both command and backup', async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem('weft-dev-user', 'backup-flow-fixture'))
     await page.route('**/api/pair', route => route.fulfill({ json: { token: 'chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } }))
     const deviceRequests: string[] = []
@@ -12,12 +12,13 @@ test('reset directions require both a prepared command and a backup acknowledgem
     const backup = page.getByRole('region', { name: '2. Back up your notebooks over USB.' })
     const yes = backup.getByRole('radio', { name: 'Yes (recommended)' })
     const no = backup.getByRole('radio', { name: 'No', exact: true })
-    const reset = page.getByText('3. Enable Developer Mode on Paper Pro.')
+    const reset = page.getByText('Setup command and backup checklist completed.')
     const verified = backup.getByRole('checkbox', { name: 'I’ve reviewed the backup coverage and protected the files I need.' })
     const skipped = backup.getByRole('checkbox', { name: 'I have a backup I can restore, or my tablet is empty.' })
 
     await expect(yes).toBeChecked()
     await expect(reset).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: '3. Enable Developer Mode on Paper Pro.' })).toBeVisible()
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
     const scan = backup.getByText('bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"')
     await expect(scan).toBeVisible()
@@ -90,7 +91,7 @@ test('a pairing token is available before acknowledging the backup', async ({ pa
     await page.route('**/api/pair', route => route.fulfill({ json: { token: 'chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } }))
 
     await page.goto('/install')
-    const reset = page.getByText('3. Enable Developer Mode on Paper Pro.')
+    const reset = page.getByText('Setup command and backup checklist completed.')
     await expect(reset).toHaveCount(0)
     await page.getByRole('button', { name: 'Generate my token' }).click()
     await expect(page.locator('.installer-cmd')).toContainText('chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')

@@ -202,32 +202,33 @@
         <TabletBackup bind:acknowledged={backupConfirmed} />
 
         <section id="developer-mode" class="setup-reset" aria-label="Developer Mode">
+            <h2 class="setup-step">3. Enable Developer Mode on Paper Pro.</h2>
+            <p class="mt-2 mb-3">
+                Skip if Developer Mode is already on. <strong class="setup-warning">Turning it on factory-resets the tablet.</strong>
+                Check your USB backup before continuing.
+            </p>
             {#if token && backupConfirmed}
-                <h2 class="setup-step">3. Enable Developer Mode on Paper Pro.</h2>
-                <p class="mt-2 mb-3">
-                    Skip if Developer Mode is already on. <strong class="setup-warning">Turning it on factory-resets the tablet.</strong>
-                    Check your USB backup before continuing.
-                </p>
-                <PaperProSetupTour label="Developer Mode screens" slides={[
-                    { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
-                    { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
-                    { screen: 'general-software', caption: 'Open Software in General settings.' },
-                    { screen: 'software-version', caption: 'Tap your current software version to show Advanced, if it isn’t visible.' },
-                    { screen: 'software', caption: 'Select Advanced. Our test tablet already has Developer Mode on.' },
-                ]} />
-                <ol class="my-3 list-decimal space-y-1 pl-5" aria-label="Developer Mode reset instructions">
-                    <li>Tap <strong>Developer Mode</strong> and read the reset and security warning.</li>
-                    <li>Tap <strong>Accept</strong> only after checking your backup.</li>
-                    <li>Enter your tablet’s unlock passcode if asked.</li>
-                    <li>Tap <strong>Continue</strong> to erase local files and restart. Stop if any files are missing from your backup.</li>
-                    <li>Wait for the setup screen, then tap <strong>Next</strong>. Restore your notebooks and reconnect USB in step 4.</li>
-                </ol>
-                <p>
-                    See <a href="https://support.remarkable.com/s/article/Developer-mode" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s instructions and reset screenshot</a>.
-                </p>
+                <p class="my-2">Setup command and backup checklist completed.</p>
             {:else}
-                <p><strong>3. Developer Mode.</strong> Generate the setup command and confirm your backup first.</p>
+                <p class="my-2">Before resetting, generate your setup command and check that you can restore your backup.</p>
             {/if}
+            <PaperProSetupTour label="Developer Mode screens" slides={[
+                { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
+                { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
+                { screen: 'general-software', caption: 'Open Software in General settings.' },
+                { screen: 'software-version', caption: 'Tap your current software version to show Advanced, if it isn’t visible.' },
+                { screen: 'software', caption: 'Select Advanced. Our test tablet already has Developer Mode on.' },
+            ]} />
+            <ol class="my-3 list-decimal space-y-1 pl-5" aria-label="Developer Mode reset instructions">
+                <li>Tap <strong>Developer Mode</strong> and read the reset and security warning.</li>
+                <li>Tap <strong>Accept</strong> only after checking your backup.</li>
+                <li>Enter your tablet’s unlock passcode if asked.</li>
+                <li>Tap <strong>Continue</strong> to erase local files and restart. Stop if any files are missing from your backup.</li>
+                <li>Wait for the setup screen, then tap <strong>Next</strong>. Restore your notebooks and reconnect USB in step 4.</li>
+            </ol>
+            <p>
+                See <a href="https://support.remarkable.com/s/article/Developer-mode" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s instructions and reset screenshot</a>.
+            </p>
         </section>
 
         <h2 id="restore" class="setup-step">4. Restore and check your notebooks.</h2>
@@ -267,7 +268,7 @@
             { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
             { screen: 'general-help', caption: 'Open Help in the Settings sidebar.' },
             { screen: 'help', caption: 'Under About, tap Copyrights and licenses.' },
-            { screen: 'ssh-compliance', caption: 'Find GPLv3 Compliance in General Information. The SSH details are just below it and are hidden in this capture.' },
+            { screen: 'ssh-compliance', caption: 'Find the SSH username and password under GPLv3 Compliance. Only the password is masked here.' },
         ]} />
         <p class="my-2">
             <a href="https://support.remarkable.com/s/article/Developer-mode#how-to-find-your-ssh-username-and-password" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s SSH credential instructions</a>

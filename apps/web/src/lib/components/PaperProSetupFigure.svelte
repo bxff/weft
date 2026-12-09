@@ -14,10 +14,10 @@
         'general-software': { point: [86.6, 20.7], alt: 'Paper Pro General settings with the Software row visible.' },
         wifi: { alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
         'menu-button': { point: [5, 3.3], alt: 'Paper Pro home screen with the menu button visible. Notebook area hidden.' },
-        'settings-entry': { point: [13, 96.6], alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
+        'settings-entry': { point: [10.9, 97.65], alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
         'software-version': { point: [44, 13], alt: 'Paper Pro Software settings with the current version visible.' },
         storage: { point: [78.7, 27.3], alt: 'Paper Pro Storage, with the USB web interface row visible and the switch on.' },
-        'ssh-compliance': { point: [49, 41], alt: 'Paper Pro General Information screen showing GPLv3 Compliance. Credentials and connection details are removed.' },
+        'ssh-compliance': { point: [49, 41], alt: 'Paper Pro General Information screen showing GPLv3 Compliance. The password is redacted.' },
         help: { point: [86.5, 20.6], alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
         software: { point: [77.6, 29.7], alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
     }
@@ -26,7 +26,7 @@
 </script>
 
 <figure class="paper-pro-setup">
-    <div class="stage" class:with-controls={controls} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
+    <div class="stage" class:with-controls={controls} class:ssh-detail={screen === 'ssh-compliance'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
         <div class="device-crop">
             <div class="device">
                 <div class="display" class:menu={screen === 'settings-entry'}>
@@ -37,7 +37,7 @@
                             src="/setup/macos-arrow.png" width="17" height="23" />
                     {/if}
                 </div>
-                <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="940" height="1254" loading="lazy" />
+                <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="1880" height="2508" loading="lazy" />
             </div>
         </div>
         {#if controls}
@@ -93,6 +93,8 @@
         filter: drop-shadow(0 4px 9px rgb(27 35 48 / 0.1));
     }
 
+    .stage.ssh-detail .device { transform: translate(-50%, -18%); }
+
     .bottom .device {
         top: auto;
         bottom: clamp(0.55rem, 2.1vw, 1.25rem);
@@ -116,7 +118,6 @@
         left: 5.64%;
         width: 88.30%;
         aspect-ratio: 830 / 1095;
-        overflow: hidden;
         background: #ddd;
     }
 
@@ -136,6 +137,7 @@
         position: absolute;
         width: 17px;
         height: 23px;
+        z-index: 1;
         transform: translate(-4px, -4px);
         transform-origin: 4px 4px;
         pointer-events: none;
