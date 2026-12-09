@@ -9,16 +9,16 @@
     let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
 
     const captures = {
-        general: { x: 37.2, y: 38.85, width: 9.0, height: 3.2, alt: 'Paper Pro General settings, with the Storage row marked. Account detail is hidden.' },
-        'general-help': { x: 8.6, y: 39.1, width: 15, height: 4.5, alt: 'Paper Pro settings with Help marked in the sidebar.' },
-        'general-software': { x: 60.6, y: 19.8, width: 57.5, height: 4.4, alt: 'Paper Pro General settings with the Software row marked.' },
-        wifi: { x: 60, y: 19.3, width: 59.5, height: 4.3, alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
-        'menu-button': { x: 4.2, y: 2.6, width: 5, height: 3.4, alt: 'Paper Pro home screen with the menu button marked. Notebook area hidden.' },
-        'settings-entry': { x: 9.8, y: 97.6, width: 17.7, height: 4, alt: 'Paper Pro menu with Settings marked. Notebook area hidden.' },
-        'software-version': { x: 33, y: 12.2, width: 30, height: 5.8, alt: 'Paper Pro Software settings with the current version marked.' },
-        storage: { x: 46.5, y: 28.1, width: 59.5, height: 6.5, alt: 'Paper Pro Storage, with the USB web interface row marked. No cable is connected in this capture.' },
-        help: { x: 60.6, y: 20.5, width: 57.5, height: 4.5, alt: 'Paper Pro Help settings, with the Copyrights and licenses row marked.' },
-        software: { x: 48.9, y: 29.85, width: 66, height: 5.6, alt: 'Paper Pro Software settings, with the Advanced toggle marked.' },
+        general: { alt: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.' },
+        'general-help': { alt: 'Paper Pro settings with Help visible in the sidebar.' },
+        'general-software': { alt: 'Paper Pro General settings with the Software row visible.' },
+        wifi: { alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
+        'menu-button': { alt: 'Paper Pro home screen with the menu button visible. Notebook area hidden.' },
+        'settings-entry': { alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
+        'software-version': { alt: 'Paper Pro Software settings with the current version visible.' },
+        storage: { alt: 'Paper Pro Storage, with the USB web interface row visible. No cable is connected in this capture.' },
+        help: { alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
+        software: { alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
     }
     const current = $derived(captures[screen])
     const file = $derived(screen === 'general-help' || screen === 'general-software' ? 'general' : screen === 'software-version' ? 'software' : screen)
@@ -30,16 +30,6 @@
             <div class="device">
                 <div class="display" class:menu={screen === 'settings-entry'}>
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
-                    {#if screen !== 'wifi'}
-                        <span
-                            class="tap"
-                            aria-hidden="true"
-                            style:left={`${current.x}%`}
-                            style:top={`${current.y}%`}
-                            style:width={`${current.width}%`}
-                            style:height={`${current.height}%`}
-                        ></span>
-                    {/if}
                 </div>
                 <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="940" height="1254" loading="lazy" />
             </div>
@@ -135,16 +125,6 @@
     /* The Settings-entry capture already uses a dimmer paper white (232 vs 255).
        Normalize that background to the same #ddd as the other screens. */
     .display.menu img { filter: brightness(95.3%); }
-
-    .tap {
-        position: absolute;
-        transform: translate(-50%, -50%);
-        pointer-events: none;
-        border-radius: 3px;
-        background: rgb(47 56 65 / 0.17);
-        box-shadow: inset 2px 0 rgb(47 56 65 / 0.72);
-        mix-blend-mode: multiply;
-    }
 
     figcaption {
         margin-top: 0.55rem;
