@@ -9,10 +9,10 @@
     let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
 
     const captures = {
-        general: { x: 86.7, y: 38.85, width: 5.6, height: 4.0, alt: 'Paper Pro General settings, with the Storage row marked. Account detail is hidden.' },
+        general: { x: 39, y: 38.85, width: 12.5, height: 3.2, alt: 'Paper Pro General settings, with the Storage row marked. Account detail is hidden.' },
         'general-help': { x: 8.6, y: 39.1, width: 15, height: 4.5, alt: 'Paper Pro settings with Help marked in the sidebar.' },
         'general-software': { x: 60.6, y: 19.8, width: 57.5, height: 4.4, alt: 'Paper Pro General settings with the Software row marked.' },
-        wifi: { x: 60, y: 19.3, width: 59.5, height: 4.3, alt: 'Paper Pro Wi-Fi settings with the connected network row marked. Network names are hidden.' },
+        wifi: { x: 60, y: 19.3, width: 59.5, height: 4.3, alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
         'menu-button': { x: 4.2, y: 2.6, width: 5, height: 3.4, alt: 'Paper Pro home screen with the menu button marked. Notebook area hidden.' },
         'settings-entry': { x: 9.8, y: 97.6, width: 17.7, height: 4, alt: 'Paper Pro menu with Settings marked. Notebook area hidden.' },
         'software-version': { x: 33, y: 12.2, width: 30, height: 5.8, alt: 'Paper Pro Software settings with the current version marked.' },
@@ -30,14 +30,16 @@
             <div class="device">
                 <div class="display" class:menu={screen === 'settings-entry'}>
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
-                    <span
-                        class="tap" class:row-arrow={screen === 'general'}
-                        aria-hidden="true"
-                        style:left={`${current.x}%`}
-                        style:top={`${current.y}%`}
-                        style:width={`${current.width}%`}
-                        style:height={`${current.height}%`}
-                    ></span>
+                    {#if screen !== 'wifi'}
+                        <span
+                            class="tap"
+                            aria-hidden="true"
+                            style:left={`${current.x}%`}
+                            style:top={`${current.y}%`}
+                            style:width={`${current.width}%`}
+                            style:height={`${current.height}%`}
+                        ></span>
+                    {/if}
                 </div>
                 <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="940" height="1254" loading="lazy" />
             </div>
@@ -135,26 +137,12 @@
     .display.menu img { filter: brightness(95.3%); }
 
     .tap {
-        --tap-ink: rgb(70 81 95 / 0.65);
         position: absolute;
         transform: translate(-50%, -50%);
         pointer-events: none;
-        background:
-            linear-gradient(var(--tap-ink), var(--tap-ink)) left top / 8px 1.5px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) left top / 1.5px 7px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) right top / 8px 1.5px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) right top / 1.5px 7px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) left bottom / 8px 1.5px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) left bottom / 1.5px 7px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) right bottom / 8px 1.5px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) right bottom / 1.5px 7px;
-        background-repeat: no-repeat;
-    }
-
-    .tap.row-arrow {
-        background: none;
-        border: 1px solid var(--tap-ink);
-        border-radius: 50%;
+        border-radius: 3px;
+        background: rgb(62 85 108 / 0.12);
+        mix-blend-mode: multiply;
     }
 
     figcaption {

@@ -64,7 +64,7 @@ test('reset directions require both a prepared command and a backup acknowledgem
     await screenshot.scrollIntoViewIfNeeded()
     await expect.poll(() => screenshot.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0)
     await expect(next).toHaveAttribute('aria-disabled', 'true')
-    await expect(reset.getByRole('list', { name: 'Developer Mode reset instructions' })).toBeVisible()
+    await expect(page.locator('#developer-mode').getByRole('list', { name: 'Developer Mode reset instructions' })).toBeVisible()
     await back.press('Enter')
     await expect(developerMode.getByRole('img', { name: /current version marked/ })).toBeVisible()
     await no.check()
