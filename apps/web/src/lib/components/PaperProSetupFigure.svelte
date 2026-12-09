@@ -1,5 +1,5 @@
 <script module lang="ts">
-    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version'
+    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version' | 'ssh-compliance'
 </script>
 
 <script lang="ts">
@@ -9,16 +9,17 @@
     let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
 
     const captures: Record<SetupScreen, { alt: string; point?: [number, number] }> = {
-        general: { point: [44, 39.5], alt: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.' },
+        general: { point: [86.6, 39.0], alt: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.' },
         'general-help': { point: [12.5, 39.8], alt: 'Paper Pro settings with Help visible in the sidebar.' },
-        'general-software': { point: [46, 20.5], alt: 'Paper Pro General settings with the Software row visible.' },
+        'general-software': { point: [86.6, 20.7], alt: 'Paper Pro General settings with the Software row visible.' },
         wifi: { alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
         'menu-button': { point: [5, 3.3], alt: 'Paper Pro home screen with the menu button visible. Notebook area hidden.' },
-        'settings-entry': { point: [15, 97.4], alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
+        'settings-entry': { point: [13, 96.6], alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
         'software-version': { point: [44, 13], alt: 'Paper Pro Software settings with the current version visible.' },
-        storage: { point: [45, 29.5], alt: 'Paper Pro Storage, with the USB web interface row visible. No cable is connected in this capture.' },
-        help: { point: [54, 21.3], alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
-        software: { point: [64, 31], alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
+        storage: { point: [78.7, 27.3], alt: 'Paper Pro Storage, with the USB web interface row visible and the switch on.' },
+        'ssh-compliance': { point: [49, 41], alt: 'Paper Pro General Information screen showing GPLv3 Compliance. Credentials and connection details are removed.' },
+        help: { point: [86.5, 20.6], alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
+        software: { point: [77.6, 29.7], alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
     }
     const current = $derived(captures[screen])
     const file = $derived(screen === 'general-help' || screen === 'general-software' ? 'general' : screen === 'software-version' ? 'software' : screen)
@@ -31,7 +32,7 @@
                 <div class="display" class:menu={screen === 'settings-entry'}>
                     <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
                     {#if current.point}
-                        <img class="tap-pointer" class:from-above={screen === 'settings-entry'} alt=""
+                        <img class="tap-pointer" alt=""
                             style:left={`${current.point[0]}%`} style:top={`${current.point[1]}%`}
                             src="/setup/macos-arrow.png" width="17" height="23" />
                     {/if}
@@ -139,7 +140,6 @@
         transform-origin: 4px 4px;
         pointer-events: none;
     }
-    .tap-pointer.from-above { transform: translate(-4px, -4px) rotate(-90deg); }
 
     figcaption {
         margin-top: 0.55rem;

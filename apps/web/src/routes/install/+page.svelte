@@ -266,7 +266,8 @@
             { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
             { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
             { screen: 'general-help', caption: 'Open Help in the Settings sidebar.' },
-            { screen: 'help', caption: 'Open About, then tap Copyrights and licenses.' },
+            { screen: 'help', caption: 'Under About, tap Copyrights and licenses.' },
+            { screen: 'ssh-compliance', caption: 'Find GPLv3 Compliance in General Information. The SSH details are just below it and are hidden in this capture.' },
         ]} />
         <p class="my-2">
             <a href="https://support.remarkable.com/s/article/Developer-mode#how-to-find-your-ssh-username-and-password" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s SSH credential instructions</a>

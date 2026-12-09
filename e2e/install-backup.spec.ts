@@ -107,9 +107,11 @@ test('installer options stay accessible without crowding the phone layout', asyn
     await expect(ssh.getByRole('img', { name: /with the menu button visible/ })).toBeVisible()
     for (let index = 0; index < 3; index++) await ssh.getByRole('button', { name: 'Next' }).press('Enter')
     await expect(ssh.getByRole('img', { name: /Copyrights and licenses row visible/ })).toBeVisible()
+    await ssh.getByRole('button', { name: 'Next' }).press('Enter')
+    await expect(ssh.getByRole('img', { name: /General Information screen showing GPLv3 Compliance/ })).toBeVisible()
     await expect(ssh.getByRole('button', { name: 'Next' })).toHaveAttribute('aria-disabled', 'true')
     await ssh.getByRole('button', { name: 'Back' }).press('Enter')
-    await expect(ssh.getByRole('img', { name: /with Help visible/ })).toBeVisible()
+    await expect(ssh.getByRole('img', { name: /Copyrights and licenses row visible/ })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
 })
 
