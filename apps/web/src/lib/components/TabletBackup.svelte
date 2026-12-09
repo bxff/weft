@@ -1,5 +1,5 @@
 <script lang="ts">
-    import PaperProSetupFigure from './PaperProSetupFigure.svelte'
+    import PaperProSetupTour from './PaperProSetupTour.svelte'
 
     let { acknowledged = $bindable(false) }: { acknowledged: boolean } = $props()
     let makeBackup = $state(true)
@@ -28,21 +28,21 @@
     </fieldset>
 
     {#if makeBackup}
-        <h3 class="backup-subhead">2.1. Open Storage on the tablet.</h3>
+        <h3 class="backup-subhead">2.1. Turn on the USB web interface.</h3>
         <p class="my-2">
             Connect a USB data cable, unlock the tablet, and open <strong>Settings › General › Storage</strong>.
-        </p>
-        <PaperProSetupFigure screen="general" caption="General settings › Storage." />
-
-        <h3 class="backup-subhead">2.2. Turn on the USB web interface.</h3>
-        <p class="my-2">
             In Storage, <a href="https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files" class="wf-link" target="_blank" rel="noreferrer">turn on the stock USB web interface</a>.
+        </p>
+        <PaperProSetupTour label="USB web interface screens" slides={[
+            { screen: 'general', caption: 'Open Storage in General settings.' },
+            { screen: 'storage', caption: 'Turn on the USB web interface. The switch appears when USB is connected.' },
+        ]} />
+        <p class="my-2">
             Open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">http://10.11.99.1</a> on your computer.
             The tablet’s files should appear.
         </p>
-        <PaperProSetupFigure screen="storage" caption="The switch appears when USB is connected." />
 
-        <h3 class="backup-subhead">2.3. Back up from Terminal.</h3>
+        <h3 class="backup-subhead">2.2. Back up from Terminal.</h3>
         <p class="my-2">
             On the tablet, download any cloud-only notebooks first. Without Connect, some notebooks outside
             the <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription"
@@ -54,7 +54,7 @@
         </p>
         <code class="wf-code"><span class="line">bun install</span><span class="line">bun apps/cli/src/cli.ts backup --dry-run --output "$HOME/reMarkable backup"</span><span class="line">bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"</span></code>
         <p class="my-2">The dry run lists files; only the last command saves them.</p>
-        <h3 class="backup-subhead">2.4. Check the backup before resetting.</h3>
+        <h3 class="backup-subhead">2.3. Check the backup before resetting.</h3>
         <p class="my-2">
             The backup command checks each editable <code class="wf-icode">.rmdoc</code> archive as it saves
             it. Check the Terminal summary and the report in the backup folder. Make sure all the

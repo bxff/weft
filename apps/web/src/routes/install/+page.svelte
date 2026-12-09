@@ -273,7 +273,7 @@
 
         <p class="mt-2 mb-4">
             Open <strong>Settings › General › Help › About › Copyrights and licenses</strong>.
-            Look for <strong>GPLv3 Compliance</strong> (General Information on some versions).
+            Look for <strong>GPLv3 Compliance</strong> (General Information on some versions). Enter the password only when the installer asks for it.
         </p>
 
         <PaperProSetupTour label="SSH password location" slides={[
@@ -281,7 +281,6 @@
             { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
             { screen: 'general-help', caption: 'Open Help in the Settings sidebar.' },
             { screen: 'help', caption: 'Open About, then tap Copyrights and licenses.' },
-            { screen: 'ssh-credentials', caption: 'Illustration. Find your SSH credentials under GPLv3 Compliance on the tablet, and enter the password only when the installer asks.' },
         ]} />
         <p class="my-2">
             <a href="https://support.remarkable.com/s/article/Developer-mode#how-to-find-your-ssh-username-and-password" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s SSH credential instructions</a>

@@ -33,14 +33,15 @@ test('reset directions require both a prepared command and a backup acknowledgem
     await expect(backup.getByText('A successful backup is not a test restore.', { exact: false })).toBeVisible()
     const generalScreenshot = backup.getByRole('img', { name: /Paper Pro General settings, with the Storage row marked/ })
     const usbScreenshot = backup.getByRole('img', { name: /Paper Pro Storage, with the USB web interface row marked/ })
-    for (const screenshot of [generalScreenshot, usbScreenshot]) {
-        await screenshot.scrollIntoViewIfNeeded()
-        await expect(screenshot).toBeVisible()
-        await expect.poll(() => screenshot.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0)
-    }
-    expect(await generalScreenshot.evaluate(image => !!(image.compareDocumentPosition(
-        document.querySelector('[alt^="Paper Pro Storage,"]')!,
-    ) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true)
+    await expect(generalScreenshot).toBeVisible()
+    await expect(usbScreenshot).toHaveCount(0)
+    const usbTour = backup.getByRole('group', { name: 'USB web interface screens' })
+    await usbTour.getByRole('button', { name: 'Next' }).click()
+    await expect(usbScreenshot).toBeVisible()
+    await expect.poll(() => usbScreenshot.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0)
+    await expect(generalScreenshot).toHaveCount(0)
+    await usbTour.getByRole('button', { name: 'Back' }).click()
+    await expect(generalScreenshot).toBeVisible()
     await expect(page.getByRole('navigation', { name: 'Setup steps' }).getByRole('link', { name: '4. Restore' })).toHaveAttribute('href', '#restore')
     await expect(page.locator('#restore')).toBeVisible()
     await expect(page.getByText('Settings › General › Help › About › Copyrights and Licenses')).toBeVisible()
@@ -114,10 +115,9 @@ test('installer options stay accessible without crowding the phone layout', asyn
     await expect(ssh.getByRole('img', { name: /with the menu button marked/ })).toBeVisible()
     for (let index = 0; index < 3; index++) await ssh.getByRole('button', { name: 'Next' }).press('Enter')
     await expect(ssh.getByRole('img', { name: /Copyrights and licenses row marked/ })).toBeVisible()
-    await ssh.getByRole('button', { name: 'Next' }).press('Enter')
-    await expect(ssh.getByRole('heading', { name: 'Find GPLv3 Compliance' })).toBeVisible()
+    await expect(ssh.getByRole('button', { name: 'Next' })).toHaveAttribute('aria-disabled', 'true')
     await ssh.getByRole('button', { name: 'Back' }).press('Enter')
-    await expect(ssh.getByRole('img', { name: /Copyrights and licenses row marked/ })).toBeVisible()
+    await expect(ssh.getByRole('img', { name: /with Help marked/ })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
 })
 
