@@ -13,7 +13,7 @@
         'general-help': { x: 8.6, y: 39.1, width: 15, height: 4.5, alt: 'Paper Pro settings with Help marked in the sidebar.' },
         'general-software': { x: 60.6, y: 19.8, width: 57.5, height: 4.4, alt: 'Paper Pro General settings with the Software row marked.' },
         wifi: { x: 60, y: 19.3, width: 59.5, height: 4.3, alt: 'Paper Pro Wi-Fi settings with the connected network row marked. Network names are hidden.' },
-        'menu-button': { x: 3.5, y: 2.8, width: 5, height: 3.4, alt: 'Paper Pro home screen with the menu button marked. Notebook area hidden.' },
+        'menu-button': { x: 4.2, y: 2.6, width: 5, height: 3.4, alt: 'Paper Pro home screen with the menu button marked. Notebook area hidden.' },
         'settings-entry': { x: 9.8, y: 97.6, width: 17.7, height: 4, alt: 'Paper Pro menu with Settings marked. Notebook area hidden.' },
         'software-version': { x: 33, y: 12.2, width: 30, height: 5.8, alt: 'Paper Pro Software settings with the current version marked.' },
         storage: { x: 46.5, y: 28.1, width: 59.5, height: 6.5, alt: 'Paper Pro Storage, with the USB web interface row marked. No cable is connected in this capture.' },

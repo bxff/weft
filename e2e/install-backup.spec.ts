@@ -105,11 +105,8 @@ test('a pairing token is available before acknowledging the backup', async ({ pa
 test('installer options stay accessible without crowding the phone layout', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 900 })
     await page.goto('/install')
-    const options = page.getByText('Installer options', { exact: true })
-    const updates = page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' })
-    await expect(updates).toBeHidden()
-    await options.press('Enter')
-    await expect(updates).toBeVisible()
+    await expect(page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' })).toBeVisible()
+    await expect(page.getByRole('spinbutton', { name: /Tablet → web delay/ })).toBeVisible()
     await expect(page.getByRole('heading', { name: '6. Run the installer.' })).toBeVisible()
     const ssh = page.getByRole('group', { name: 'SSH password location' })
     await expect(ssh.getByRole('img', { name: /with the menu button marked/ })).toBeVisible()

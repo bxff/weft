@@ -300,29 +300,6 @@
             </span>
         </label>
 
-        <details class="setup-options setup-installer-options">
-            <summary class="wf-link">Installer options</summary>
-            <div class="mt-3 flex flex-col gap-3 text-[14px]">
-                <label class="flex flex-wrap items-center gap-2.5">
-                    <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
-                    <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
-                </label>
-                <label class="flex flex-wrap items-center gap-2.5">
-                    <span style="color: var(--gray-b)">Tablet → web delay</span>
-                    <input
-                        type="number"
-                        bind:value={storeTimeout}
-                        min="500"
-                        step="100"
-                        class="w-20 border px-2 py-1 text-sm outline-none focus:border-[var(--blue)]"
-                        style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
-                    />
-                    <span style="color: var(--gray-b)">ms</span>
-                    <span class="text-[12px]" style="color: var(--gray-6)">(lower is faster but writes to the tablet more often, stock is 10s)</span>
-                </label>
-            </div>
-        </details>
-
         <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
         {#if legacyTablet}
             <p class="mt-2 mb-4">
@@ -335,6 +312,26 @@
             Run this command in Terminal. Enter the tablet’s SSH password when asked.
             Don’t share the command: it contains your tablet’s sync token.
         </p>
+
+        <div class="my-3 flex flex-col gap-2 text-[14px]">
+            <label class="flex flex-wrap items-center gap-2.5">
+                <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
+                <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
+            </label>
+            <label class="flex flex-wrap items-center gap-2.5">
+                <span style="color: var(--gray-b)">Tablet → web delay</span>
+                <input
+                    type="number"
+                    bind:value={storeTimeout}
+                    min="500"
+                    step="100"
+                    class="w-20 border px-2 py-1 text-sm outline-none focus:border-[var(--blue)]"
+                    style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
+                />
+                <span style="color: var(--gray-b)">ms</span>
+                <span class="text-[12px]" style="color: var(--gray-6)">(lower is faster but writes to the tablet more often, stock is 10s)</span>
+            </label>
+        </div>
 
         <!-- The command is always visible; signing in just fills the <TOKEN>. -->
         <div class="my-4 flex min-w-0 items-start gap-3">
@@ -436,12 +433,4 @@
         cursor: pointer;
     }
 
-    .setup-installer-options summary {
-        list-style: none;
-        width: fit-content;
-        color: var(--blue);
-        font-size: 0.875rem;
-    }
-
-    .setup-installer-options summary::-webkit-details-marker { display: none; }
 </style>
