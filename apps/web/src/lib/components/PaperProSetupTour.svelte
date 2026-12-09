@@ -1,12 +1,11 @@
 <script lang="ts">
     import PaperProSetupFigure, { type SetupScreen } from './PaperProSetupFigure.svelte'
 
-    type Slide =
-        | { screen: SetupScreen; caption: string }
-        | { caption: string; instruction: string; warning?: string }
+    type Slide = { screen: SetupScreen; caption: string }
     let { label, slides }: { label: string; slides: readonly [Slide, Slide, ...Slide[]] } = $props()
     let position = $state(0)
     const slide = $derived(slides[position]!)
+    const showLowerScreen = $derived(slides.some(({ screen }) => screen === 'ssh-compliance'))
 </script>
 
 {#snippet controls()}
@@ -35,32 +34,15 @@
 {/snippet}
 
 <div class="setup-tour" role="group" aria-label={label}>
-    {#if 'screen' in slide}
-        <PaperProSetupFigure screen={slide.screen} caption={slide.caption} {controls} />
-    {:else}
-        <div class="setup-tour-step">
-            <div class="setup-tour-heading">
-                <h4>{slide.caption}</h4>
-                {@render controls()}
-            </div>
-            <p>{slide.instruction}</p>
-            {#if slide.warning}<p class="setup-tour-warning"><strong>{slide.warning}</strong></p>{/if}
-        </div>
-    {/if}
+    <PaperProSetupFigure screen={slide.screen} caption={slide.caption} {controls} {showLowerScreen} />
 </div>
 
 <style>
     .setup-tour { margin-bottom: 0.6rem; }
     .setup-tour :global(.paper-pro-setup) { margin-bottom: 0; }
-    .setup-tour-step { margin-block: 1.1rem; }
-    .setup-tour-heading { display: grid; grid-template-columns: 1fr auto; align-items: start; }
-    .setup-tour-step h4 { color: var(--gray-f); font-weight: 600; }
-    .setup-tour-step p { margin-top: 0.35rem; }
-    .setup-tour-warning { color: var(--red); }
     .setup-tour-nav {
         display: flex;
-        /* Align the icon centers to the first line, keeping the 44px hit areas. */
-        height: 1lh;
+        height: 44px;
         justify-content: flex-end;
         align-items: center;
         color: var(--gray-7);

@@ -96,7 +96,8 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                         (
                             url.pathname === '/install' ||
                             /^\/(?:_app|fonts)\//.test(url.pathname) ||
-                            (req.resourceType() === 'image' && /^\/setup\/paper-pro-[\w-]+\.webp$/.test(url.pathname))
+                            (req.resourceType() === 'image' && (/^\/setup\/paper-pro-[\w-]+\.webp$/.test(url.pathname) ||
+                                url.pathname === '/setup/macos-arrow.png'))
                         )
                     ) return route.continue()
                     if (url.href !== pairUrl || req.method() !== 'POST') {

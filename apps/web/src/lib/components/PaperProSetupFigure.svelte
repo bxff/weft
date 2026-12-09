@@ -1,57 +1,59 @@
 <script module lang="ts">
-    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version'
+    export type SetupScreen = 'general' | 'storage' | 'software' | 'help' | 'general-help' | 'general-software' | 'wifi' | 'menu-button' | 'settings-entry' | 'software-version' | 'ssh-compliance' | 'software-advanced'
 </script>
 
 <script lang="ts">
 
     import type { Snippet } from 'svelte'
 
-    let { screen, caption, controls }: { screen: SetupScreen; caption: string; controls?: Snippet } = $props()
+    let { screen, caption, controls, showLowerScreen = false }: { screen: SetupScreen; caption: string; controls?: Snippet; showLowerScreen?: boolean } = $props()
 
-    const captures = {
-        general: { x: 60.6, y: 38.85, width: 57.5, height: 4.7, alt: 'Paper Pro General settings, with the Storage row marked. Account detail is hidden.' },
-        'general-help': { x: 8.6, y: 39.1, width: 15, height: 4.5, alt: 'Paper Pro settings with Help marked in the sidebar.' },
-        'general-software': { x: 60.6, y: 19.8, width: 57.5, height: 4.4, alt: 'Paper Pro General settings with the Software row marked.' },
-        wifi: { x: 60, y: 19.3, width: 59.5, height: 4.3, alt: 'Paper Pro Wi-Fi settings with the connected network row marked. Network names are hidden.' },
-        'menu-button': { x: 3.5, y: 2.8, width: 5, height: 3.4, alt: 'Paper Pro home screen with the menu button marked. Notebook area hidden.' },
-        'settings-entry': { x: 9.8, y: 97.6, width: 17.7, height: 4, alt: 'Paper Pro menu with Settings marked. Notebook area hidden.' },
-        'software-version': { x: 33, y: 12.2, width: 30, height: 5.8, alt: 'Paper Pro Software settings with the current version marked.' },
-        storage: { x: 46.5, y: 28.1, width: 59.5, height: 6.5, alt: 'Paper Pro Storage, with the USB web interface row marked. No cable is connected in this capture.' },
-        help: { x: 60.6, y: 20.5, width: 57.5, height: 4.5, alt: 'Paper Pro Help settings, with the Copyrights and licenses row marked.' },
-        software: { x: 48.9, y: 29.85, width: 66, height: 5.6, alt: 'Paper Pro Software settings, with the Advanced toggle marked.' },
+    const captures: Record<SetupScreen, { alt: string; point?: [number, number] }> = {
+        general: { point: [86.6, 39.0], alt: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.' },
+        'general-help': { point: [12.5, 39.8], alt: 'Paper Pro settings with Help visible in the sidebar.' },
+        'general-software': { point: [86.6, 20.7], alt: 'Paper Pro General settings with the Software row visible.' },
+        wifi: { alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
+        'menu-button': { point: [5, 3.3], alt: 'Paper Pro home screen with the menu button visible. Notebook area hidden.' },
+        'settings-entry': { point: [10.9, 97.65], alt: 'Paper Pro menu with Settings visible. Notebook area hidden.' },
+        'software-version': { point: [44, 13], alt: 'Paper Pro Software settings with the current version visible.' },
+        storage: { point: [78.7, 27.3], alt: 'Paper Pro Storage, with the USB web interface row visible and the switch on.' },
+        'ssh-compliance': { point: [49, 41.3], alt: 'Paper Pro General Information screen showing GPLv3 Compliance. The password is redacted.' },
+        help: { point: [86.5, 20.6], alt: 'Paper Pro Help settings, with the Copyrights and licenses row visible.' },
+        'software-advanced': { point: [77.3, 43.4], alt: 'Paper Pro Software settings with Advanced open and the Developer mode row showing Enabled.' },
+        software: { point: [77.6, 29.7], alt: 'Paper Pro Software settings, with the Advanced toggle visible.' },
     }
     const current = $derived(captures[screen])
     const file = $derived(screen === 'general-help' || screen === 'general-software' ? 'general' : screen === 'software-version' ? 'software' : screen)
 </script>
 
 <figure class="paper-pro-setup">
-    <div class="stage" class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
+    <div class="stage" class:with-controls={controls} class:show-lower-screen={showLowerScreen} class:ssh-detail={screen === 'ssh-compliance'} class:advanced-detail={screen === 'software-advanced'} class:short={screen === 'storage' || screen === 'help' || screen === 'wifi'} class:bottom={screen === 'settings-entry'}>
         <div class="device-crop">
             <div class="device">
                 <div class="display">
-                    <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="830" height="1095" loading="lazy" />
-                    <span
-                        class="tap"
-                        aria-hidden="true"
-                        style:left={`${current.x}%`}
-                        style:top={`${current.y}%`}
-                        style:width={`${current.width}%`}
-                        style:height={`${current.height}%`}
-                    ></span>
+                    <img src="/setup/paper-pro-{file}.webp" alt={current.alt} width="1632" height="2154" loading="lazy" />
+                    {#if current.point}
+                        <img class="tap-pointer" alt=""
+                            style:left={`${current.point[0]}%`} style:top={`${current.point[1]}%`}
+                            src="/setup/macos-arrow.png" width="17" height="23" />
+                    {/if}
                 </div>
-                <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="940" height="1254" loading="lazy" />
+                <img class="case" src="/setup/paper-pro-home-frame.webp" alt="" width="1880" height="2508" loading="lazy" />
             </div>
         </div>
+        {#if controls}
+            <div class="figure-controls">{@render controls()}</div>
+        {/if}
     </div>
-    <figcaption class:with-controls={controls} class:bottom-caption={screen === 'settings-entry'}>
-        <span>{caption}</span>
-        {@render controls?.()}
-    </figcaption>
+    <figcaption class:bottom-caption={screen === 'settings-entry'}>{caption}</figcaption>
 </figure>
 
 <style>
     .paper-pro-setup {
         margin: 0.8rem 0 1.35rem;
+        container-type: inline-size;
+        --tablet-width: min(80cqw, 32rem);
+        --bottom-inset: clamp(0.55rem, 2.1vw, 1.25rem);
     }
 
     .stage {
@@ -67,6 +69,20 @@
     }
 
     .stage.short { aspect-ratio: 2.65; }
+    .stage.stage.with-controls { aspect-ratio: 2.15; background: var(--home-light); }
+    /* Keep the same tablet scale across slides. The SSH tour needs a taller
+       stage to fit the credential heading and the bottom bezel together. */
+    .stage.show-lower-screen {
+        inline-size: 100%;
+        min-block-size: calc(var(--tablet-width) * 0.84 + var(--bottom-inset) + 3px);
+    }
+    .stage.with-controls .device { top: clamp(2.6rem, 5vw, 3rem); }
+    .figure-controls {
+        position: absolute;
+        top: 0;
+        right: 0.25rem;
+        z-index: 1;
+    }
     .stage.bottom {
         aspect-ratio: 3.5;
         background: linear-gradient(to top, rgb(185 204 229 / 0.24), transparent 50%), var(--home-light);
@@ -75,26 +91,21 @@
     .device-crop {
         position: absolute;
         inset: 0;
-        /* Soften only the edge that cuts through the tablet, not its intact rim. */
-        mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
-    }
-
-    .bottom .device-crop {
-        mask-image: linear-gradient(to top, #000 calc(100% - 10px), transparent);
     }
 
     .device {
         position: absolute;
         top: clamp(0.95rem, 3.6vw, 2.1rem);
-        left: 50%;
-        width: min(80%, 32rem);
-        transform: translateX(-50%);
+        inset-inline: 0;
+        width: var(--tablet-width);
+        margin-inline: auto;
         filter: drop-shadow(0 4px 9px rgb(27 35 48 / 0.1));
     }
 
-    .bottom .device {
+    .stage.ssh-detail .device,
+    .stage.bottom .device {
         top: auto;
-        bottom: clamp(0.55rem, 2.1vw, 1.25rem);
+        bottom: var(--bottom-inset);
     }
 
     .case {
@@ -108,37 +119,33 @@
        The screen sits under the lip with a small bleed, at its native ratio. */
     .display {
         position: absolute;
-        top: 4.545%;
-        left: 5.745%;
-        width: 88.085%;
-        aspect-ratio: 830 / 1095;
-        overflow: hidden;
+        /* Underlap the frame evenly at the top and sides. The frame itself
+           defines the visible opening, including its curved corners. */
+        top: 4.45%;
+        left: 5.64%;
+        width: 88.30%;
+        aspect-ratio: 1632 / 2154;
         background: #ddd;
+        /* Fill the sub-pixel gap under the case without stretching the screenshot. */
+        box-shadow: 0 0 0 3px #ddd;
     }
 
-    .display img {
+    .display > img:not(.tap-pointer) {
         display: block;
         width: 100%;
         height: 100%;
         /* Match the homepage tablet's #ddd paper white without grading the case or tap marker. */
-        filter: brightness(87%);
+        filter: brightness(86.6667%);
     }
 
-    .tap {
-        --tap-ink: #707781;
+    .tap-pointer {
         position: absolute;
-        transform: translate(-50%, -50%);
+        width: 17px;
+        height: 23px;
+        z-index: 1;
+        transform: translate(-4px, -4px);
+        transform-origin: 4px 4px;
         pointer-events: none;
-        background:
-            linear-gradient(var(--tap-ink), var(--tap-ink)) left top / 8px 1.5px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) left top / 1.5px 7px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) right top / 8px 1.5px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) right top / 1.5px 7px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) left bottom / 8px 1.5px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) left bottom / 1.5px 7px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) right bottom / 8px 1.5px,
-            linear-gradient(var(--tap-ink), var(--tap-ink)) right bottom / 1.5px 7px;
-        background-repeat: no-repeat;
     }
 
     figcaption {
@@ -149,21 +156,22 @@
     }
     .bottom-caption { margin-top: 0.4rem; }
 
-    .with-controls {
-        display: grid;
-        grid-template-columns: 1fr auto;
-        align-items: start;
-    }
-
     @media (max-width: 720px) {
         .stage { aspect-ratio: 1.9; }
         .stage.short { aspect-ratio: 2.34; }
+        .stage.stage.with-controls { aspect-ratio: 1.9; }
     }
 
     @media (max-width: 540px) {
         .stage { aspect-ratio: 1.56; }
         .stage.short { aspect-ratio: 1.82; }
         .stage.bottom { aspect-ratio: 2.25; }
-        .device { width: 87%; }
+        .stage.stage.with-controls { aspect-ratio: 1.56; }
+        .paper-pro-setup { --tablet-width: 87cqw; }
+        .stage.show-lower-screen {
+            min-block-size: calc(var(--tablet-width) * 0.84 + var(--bottom-inset) + 47px);
+        }
+        .stage.ssh-detail .device-crop { top: 44px; overflow: hidden; }
+        .stage.advanced-detail .device { transform: translateY(-5%); }
     }
 </style>
