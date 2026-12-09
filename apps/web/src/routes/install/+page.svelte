@@ -386,11 +386,6 @@
         font-weight: 600;
     }
 
-    .setup-substep {
-        margin-top: 1.2rem;
-        color: var(--gray-f);
-        font-weight: 600;
-    }
 
     .setup-warning { color: var(--red); }
 
