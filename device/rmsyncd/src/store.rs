@@ -158,6 +158,11 @@ pub(crate) struct FileStamp {
 }
 
 impl FileStamp {
+    pub(crate) fn installed_from(&self, staged: &Self) -> bool {
+        self.device == staged.device && self.inode == staged.inode && self.size == staged.size
+            && self.modified == staged.modified && self.changed >= staged.changed
+    }
+
     #[cfg(unix)]
     pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
@@ -509,7 +514,7 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, None::<fn(Option<&FileStamp>) -> io::Result<()>>, None).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, None::<fn(Option<(&FileStamp, &FileStamp)>) -> io::Result<()>>, None).await.map(|(sha, _)| sha)
     }
 
     pub(crate) async fn write_pulled_page(
@@ -520,7 +525,7 @@ impl Store {
         bytes: &[u8],
         record_install: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, Some(|_: Option<&FileStamp>| record_install()), None).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, Some(|_: Option<(&FileStamp, &FileStamp)>| record_install()), None).await.map(|(sha, _)| sha)
     }
 
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
@@ -530,12 +535,15 @@ impl Store {
         page: &str,
         base_revision: &str,
         bytes: &[u8],
-        record_install: impl FnOnce(&FileStamp) -> io::Result<()>,
+        record_install: impl FnOnce(&FileStamp, &FileStamp) -> io::Result<()>,
         authorize: impl Fn() -> io::Result<()> + Sync,
-    ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::StockIndex, Some(|stamp: Option<&FileStamp>| {
-            record_install(stamp.ok_or_else(|| io::Error::other("missing paired page generation"))?)
-        }), Some(&authorize)).await
+    ) -> Result<(String, FileStamp), WriteError> {
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::StockIndex, Some(|stamps: Option<(&FileStamp, &FileStamp)>| {
+            let (prior, staged) = stamps.ok_or_else(|| io::Error::other("missing paired page generation"))?;
+            record_install(prior, staged)
+        }), Some(&authorize)).await.and_then(|(sha, stamp)| {
+            Ok((sha, stamp.ok_or_else(|| io::Error::other("missing installed paired generation"))?))
+        })
     }
 
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
@@ -617,9 +625,9 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
         index: PageWrite,
-        record_install: Option<impl FnOnce(Option<&FileStamp>) -> io::Result<()>>,
+        record_install: Option<impl FnOnce(Option<(&FileStamp, &FileStamp)>) -> io::Result<()>>,
         authorize: Option<&(dyn Fn() -> io::Result<()> + Sync)>,
-    ) -> Result<String, WriteError> {
+    ) -> Result<(String, Option<FileStamp>), WriteError> {
         if !safe_id(doc) || !safe_id(page) {
             return Err(WriteError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -667,6 +675,7 @@ impl Store {
                 std::fs::create_dir_all(dir)?;
             }
         }
+        let mut installed = None;
         if let Some(record_install) = record_install {
             if current_bytes.is_some() {
                 // The previous proof can be replaced only after the current
@@ -679,12 +688,13 @@ impl Store {
                 }
                 self.sync_document_directory(doc)?;
             }
-            atomic_write_checked(&path, bytes, true, |temp| {
+            let staged = atomic_write_checked(&path, bytes, true, |temp| {
                 if let Some(page) = &shared {
                     temp.set_permissions(page.file.metadata()?.permissions())?;
                     temp.sync_all()?;
                 }
-                record_install(shared.as_ref().and_then(|page| page.stamp.as_ref()))?;
+                let staged = if shared.is_some() { FileStamp::from_metadata(&temp.metadata()?) } else { None };
+                record_install(shared.as_ref().and_then(|page| page.stamp.as_ref()).zip(staged.as_ref()))?;
                 if shared.is_some() && !crate::stock_observer::eligible_page(&self.xochitl_dir, doc, page, &[]) {
                     return Err(io::Error::new(io::ErrorKind::WouldBlock, "native catalogue changed before install"));
                 }
@@ -698,9 +708,16 @@ impl Store {
                 if let Some(authorize) = authorize {
                     authorize()?;
                 }
-                Ok(())
+                Ok(staged)
             })?;
             sync_directory(&self.xochitl_dir)?;
+            if let Some(staged) = staged {
+                let installed_page = ExistingPage::open(&path)?;
+                installed = installed_page.stamp.clone().filter(|stamp| stamp.installed_from(&staged));
+                if installed.is_none() || installed_page.read()? != bytes {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "paired installation was replaced").into());
+                }
+            }
         } else {
             atomic_write(&path, bytes)?;
         }
@@ -709,7 +726,7 @@ impl Store {
         if index.weft_index() {
             self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
         }
-        Ok(hex::encode(new_hash))
+        Ok((hex::encode(new_hash), installed))
     }
 
     pub(crate) async fn certify_pulled_page(&self, doc: &str, page: &str, revision: &str) -> Result<String, WriteError> {

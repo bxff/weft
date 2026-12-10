@@ -43,7 +43,7 @@ import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
 import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
-import { createNativeInkOrigin, mergeNativeInkOrigin } from "./native-ink-origin";
+import { createNativeInkOrigin, inspectNativeInkContinuation, mergeNativeInkOrigin } from "./native-ink-origin";
 import { NATIVE_INK_GRANT_MS, type NativeInkEnrollment, type NativeInkOriginState,
   type NativeInkReceipt, type NativeInkWitness } from "./native-ink-origin-protocol";
 import { preservesStagedInk, readExactStagedNative, stagedInkAdditions } from "./native-branch";
@@ -3737,6 +3737,14 @@ export class CloudStore {
       if (previous) {
         if (!isDeepStrictEqual(previous.state.enrollment, request)) return { status: "reused-capture" } as const;
         if (!previous.active) return { status: "stale-origin" } as const;
+        if (request.continuation) {
+          const current = this.reconstructDevicePage(user, doc, page);
+          if (current.revision !== request.baseRevision || sha256hex(current.bytes) !== request.baseSha256 ||
+              (previous.state.textLineageDigest !== undefined && previous.state.textLineageDigest !==
+                nativeInkTextLineageDigest(this.checkpointTextLineage(user, doc, page, current.revision)))) {
+            return { status: "stale-origin" } as const;
+          }
+        }
         const sha256 = previous.state.markedSha256;
         return { status: "enrolled", bytes: this.nativeInkOriginBytes(key, sha256), sha256 } as const;
       }
@@ -3744,27 +3752,50 @@ export class CloudStore {
       if (current.revision !== request.baseRevision || sha256hex(current.bytes) !== request.baseSha256) {
         return { status: "stale-origin" } as const;
       }
-      const markerAuthor = crypto.randomUUID();
-      const marked = createNativeInkOrigin(current.bytes, markerAuthor);
-      if (!marked) return { status: "unsupported-page" } as const;
+      const lineage = () => nativeInkTextLineageDigest(this.checkpointTextLineage(user, doc, page, current.revision));
+      let bytes: Uint8Array;
+      let hasRootText: boolean;
+      let marker: NativeInkOriginState["marker"];
+      if (request.continuation) {
+        const next = request.continuation;
+        const previousKey = [user, doc, page, scope.device, next.enrollmentId] as const;
+        const source = this.nativeInkOriginRow(...previousKey);
+        const receipt = this.nativeInkReceipt(previousKey, next.captureId);
+        if (!source?.active || source.state.generation < 1 || source.state.enrollment.authority !== currentAuthority ||
+            !(source.state.lastCaptureId === next.captureId || (!source.state.lastCaptureId && source.state.generation === 1)) ||
+            receipt?.sha256 !== next.captureSha256 || receipt.revision !== current.revision ||
+            receipt.nativeSha256 !== request.baseSha256 ||
+            (source.state.textLineageDigest !== undefined && source.state.textLineageDigest !== lineage())) {
+          return { status: "stale-origin" } as const;
+        }
+        const canonical = inspectNativeInkContinuation(current.bytes);
+        if (!canonical) return { status: "unsupported-page" } as const;
+        bytes = current.bytes;
+        hasRootText = canonical.hasRootText;
+      } else {
+        const markerAuthor = crypto.randomUUID();
+        const marked = createNativeInkOrigin(current.bytes, markerAuthor);
+        if (!marked) return { status: "unsupported-page" } as const;
+        bytes = marked.bytes;
+        marker = { author: markerAuthor, clock: marked.clock };
+        hasRootText = marked.hasRootText;
+      }
       const state: StoredNativeInkOrigin = {
-        enrollment: request, marker: { author: markerAuthor, clock: marked.clock },
-        ...(marked.hasRootText && { textLineageDigest: nativeInkTextLineageDigest(
-          this.checkpointTextLineage(user, doc, page, current.revision)) }),
-        markedSha256: sha256hex(marked.bytes), generation: 0,
+        enrollment: request, ...(marker && { marker }), ...(hasRootText && { textLineageDigest: lineage() }),
+        markedSha256: sha256hex(bytes), generation: 0,
       };
       const serialized = JSON.stringify(state);
       const size = Buffer.byteLength(serialized) + 2048;
-      admit(size + marked.bytes.length);
-      this.requireDatabaseHeadroom(size + marked.bytes.length);
+      admit(size + bytes.length);
+      this.requireDatabaseHeadroom(size + bytes.length);
       this.db.run(`UPDATE page_native_ink_origins SET active=0
         WHERE user_id=? AND doc=? AND page=? AND device=? AND active=1`, key.slice(0, 4));
       this.db.run(`INSERT INTO page_native_ink_origins
         (user_id,doc,page,device,enrollment,active,state,size) VALUES (?,?,?,?,?,1,?,?)`,
         [...key, serialized, size]);
       this.db.run(`INSERT INTO page_native_ink_origin_bases
-        (user_id,doc,page,device,enrollment,marked) VALUES (?,?,?,?,?,?)`, [...key, marked.bytes]);
-      return { status: "enrolled", bytes: marked.bytes, sha256: state.markedSha256 } as const;
+        (user_id,doc,page,device,enrollment,marked) VALUES (?,?,?,?,?,?)`, [...key, bytes]);
+      return { status: "enrolled", bytes, sha256: state.markedSha256 } as const;
     });
   }
 
@@ -3777,6 +3808,8 @@ export class CloudStore {
       const key = [user, doc, page, scope.device, witness.enrollmentId] as const;
       const row = this.nativeInkOriginRow(...key);
       if (!row?.active || witness.authority !== currentAuthority ||
+          (row.state.enrollment.continuation !== undefined &&
+            (row.state.enrollment.authority !== currentAuthority || row.state.generation !== 0)) ||
           witness.journalAnchor !== row.state.enrollment.journalAnchor ||
           witness.generation !== row.state.generation + 1) return { status: "stale-origin" } as const;
       if (this.nativeInkReceipt(key, witness.captureId)) return { status: "reused-capture" } as const;
@@ -3815,7 +3848,8 @@ export class CloudStore {
     request: { grant: string; capture: string; sha256: string }, authority: string,
   ) {
     const grant = state.pending;
-    return grant && grant.authority === authority && grant.grantId === request.grant &&
+    return grant && (!state.enrollment.continuation || state.enrollment.authority === authority) &&
+      grant.authority === authority && grant.grantId === request.grant &&
       grant.expiresAt > Date.now() && grant.generation === state.generation + 1 &&
       grant.captureId === request.capture && grant.captureSha256 === request.sha256 ? grant : null;
   }
@@ -3862,7 +3896,10 @@ export class CloudStore {
       >(`SELECT ink_id, geometry, erased FROM page_native_ink_origin_seen
         WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`).all(...key)
         .map(item => [item.ink_id, { geometry: item.geometry, erased: item.erased === 1 }]));
-      const merge = mergeNativeInkOrigin(marked, bytes, current.bytes, row.state.marker,
+      if (row.state.enrollment.continuation ? row.state.marker !== undefined : !row.state.marker) {
+        return { status: "stale-origin" } as const;
+      }
+      const merge = mergeNativeInkOrigin(marked, bytes, current.bytes, row.state.marker ?? null,
         current.unmatchedErases, published, row.state.undo);
       if (!merge) return { status: "unsupported-page" } as const;
       if (grant.expiresAt <= Date.now()) return { status: "stale-origin" } as const;
@@ -3882,6 +3919,7 @@ export class CloudStore {
         revision: this.deviceRevision(user, doc, page), nativeSha256,
       };
       row.state.generation = grant.generation;
+      row.state.lastCaptureId = request.capture;
       if (merge.undo) row.state.undo = merge.undo;
       else delete row.state.undo;
       delete row.state.pending;

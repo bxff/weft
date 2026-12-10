@@ -930,7 +930,7 @@ impl PageNotifications {
         .flatten()
     }
 
-    pub(crate) async fn editor(&self, doc: &str, page: &str) -> zbus::Result<()> {
+    pub(crate) async fn editor(&self, doc: &str, page: &str, still_current: impl FnOnce() -> bool) -> zbus::Result<()> {
         let iface = self
             .front
             .object_server()
@@ -945,6 +945,9 @@ impl PageNotifications {
         let id = (doc.as_bytes().to_vec(),);
         let changed = (vec![format!("{doc}/{page}.rm").into_bytes()],);
         let deleted: Paths = (Vec::new(),);
+        if !still_current() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "native page changed before editor reload").into());
+        }
         self.front
             .emit_signal(
                 Some(editor),
@@ -956,7 +959,7 @@ impl PageNotifications {
             .await
     }
 
-    pub(crate) async fn stock(&self, doc: &str) -> zbus::Result<()> {
+    pub(crate) async fn stock(&self, doc: &str, still_current: impl FnOnce() -> bool) -> zbus::Result<()> {
         let iface = self
             .front
             .object_server()
@@ -968,10 +971,11 @@ impl PageNotifications {
             return Err(io::Error::other("stock auth handoff is pending").into());
         }
         let work: Work = (vec![doc.to_owned()], Vec::new(), Vec::new(), false);
-        Proxy::new(&endpoint.connection, endpoint.owner.as_str(), PATH, IFACE)
-            .await?
-            .call("execute", &(work,))
-            .await
+        let proxy = Proxy::new(&endpoint.connection, endpoint.owner.as_str(), PATH, IFACE).await?;
+        if *endpoint.auth_acknowledged.borrow() != Handoff::Token || !still_current() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "stock sync request expired").into());
+        }
+        proxy.call("execute", &(work,)).await
     }
 }
 
@@ -1193,7 +1197,7 @@ mod tests {
                     PAGE,
                     &base,
                     &incoming,
-                    |_| panic!("contended write reached journal"),
+                    |_, _| panic!("contended write reached journal"),
                     || Ok(()),
                 )
                 .await;
@@ -1211,7 +1215,7 @@ mod tests {
                 PAGE,
                 &base,
                 &incoming,
-                |_| fs::write(&content, br#"{"fileType":"notebook","pages":[]}"#),
+                |_, _| fs::write(&content, br#"{"fileType":"notebook","pages":[]}"#),
                 || Ok(()),
             )
             .await;
@@ -1226,7 +1230,7 @@ mod tests {
                 PAGE,
                 &base,
                 &incoming,
-                |_| Ok(()),
+                |_, _| Ok(()),
                 || {
                     Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
@@ -1242,13 +1246,16 @@ mod tests {
 
         let journal = Path::new("/work/store-install.json");
         let started = tokio::time::Instant::now();
-        let revision = store
+        let mut journaled_stamp = None;
+        let (revision, installed) = store
             .write_paired_page(
                 DOC,
                 PAGE,
                 &base,
                 &incoming,
-                |_| {
+                |prior, staged| {
+                    assert!(!prior.installed_from(staged));
+                    journaled_stamp = Some(staged.clone());
                     for probe in [DOC, "--test-library-lock"] {
                         let status = std::process::Command::new("/work/qt-lab-lock.bin")
                             .arg(probe)
@@ -1270,6 +1277,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(revision, sha256_hex(&incoming));
+        assert!(installed.installed_from(journaled_stamp.as_ref().unwrap()));
+        assert!(installed == store.read_paired_page(DOC, PAGE).unwrap().1);
         assert_eq!(fs::read(&native).unwrap(), incoming);
         assert_eq!(fs::read(&metadata).unwrap(), original_metadata);
         assert_eq!(fs::read(&content).unwrap(), original_content);

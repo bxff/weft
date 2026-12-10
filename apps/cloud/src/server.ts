@@ -932,7 +932,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
       }
 
-      const nativeInkOrigin = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/native-ink-origin$/.exec(path);
+      const nativeInkOrigin = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/native-ink-(origin|continuation)$/.exec(path);
+      const nativeContinuation = nativeInkOrigin?.[3] === "continuation";
       const nativeOriginHeaders = { "cache-control": "private, no-store" };
       if (nativeInkOrigin && !experimentalNativeBranch) {
         return json({ error: "native-origin-disabled" }, 403, nativeOriginHeaders);
@@ -2994,7 +2995,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
       }
 
-      if (nativeInkOrigin && ["GET", "POST", "PATCH", "PUT"].includes(req.method)) {
+      if (nativeInkOrigin && (nativeContinuation ? req.method === "POST" : ["GET", "POST", "PATCH", "PUT"].includes(req.method))) {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         const { doc, page } = pageParams(nativeInkOrigin);
         const respond = <T>(data: T, status = 200) => json(data, status, nativeOriginHeaders);
@@ -3059,8 +3060,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               !/^ops:\d+\+\d+$/.test(data.baseRevision) || !digest(data.baseSha256)) {
             return respond({ error: "Invalid native origin enrollment" }, 400);
           }
+          let continuation;
+          if (nativeContinuation !== (data.continuation !== undefined)) {
+            return respond({ error: "Invalid native continuation route" }, 400);
+          }
+          if (data.continuation !== undefined) {
+            const candidate = data.continuation as Record<string, unknown> | null;
+            if (!candidate || !uuid(candidate.enrollmentId) || !uuid(candidate.captureId) || !digest(candidate.captureSha256)) {
+              return respond({ error: "Invalid native continuation receipt" }, 400);
+            }
+            continuation = { enrollmentId: candidate.enrollmentId, captureId: candidate.captureId, captureSha256: candidate.captureSha256 };
+          }
           const request = { requestId: data.requestId, journalAnchor,
-            baseRevision: data.baseRevision, baseSha256: data.baseSha256, authority };
+            baseRevision: data.baseRevision, baseSha256: data.baseSha256, authority, ...(continuation && { continuation }) };
           const result = respondToAdmission(() => store.enrollNativeInkOrigin(
             user, doc, page, token, request, snapshotAuthority, admit));
           if (result instanceof Response) return result;
@@ -3069,6 +3081,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             ...nativeOriginHeaders, "content-type": "application/octet-stream",
             "x-weft-native-enrollment": request.requestId, "x-weft-native-marked-sha256": result.sha256,
             "x-weft-snapshot-authority": authority, "x-rm-revision": request.baseRevision,
+            ...(continuation && { "x-weft-native-continuation": "1" }),
           } });
         }
 
@@ -3250,7 +3263,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 vary: "X-Weft-Recovery, X-Weft-Native-Sha256, X-Weft-Paired-Inbox, Accept-Encoding",
                 ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
                 ...(confirmed && { "x-weft-native-base-verified": "1" }),
-                ...(confirmed && experimentalNativeBranch && { "x-weft-snapshot-authority": snapshotAuthority }),
+                ...(confirmed && experimentalNativeBranch && {
+                  "x-weft-snapshot-authority": snapshotAuthority, "x-weft-native-continuation": "1",
+                }),
               };
               if (!recovery.body) return new Response(null, {
                 status: 304, headers: { ...CORS, ...headers },

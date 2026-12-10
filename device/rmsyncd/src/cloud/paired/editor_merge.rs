@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 const MAX_NATIVE: usize = 32 << 20;
 pub(super) const AUTHORITY: &str = "x-weft-snapshot-authority";
+pub(super) const CONTINUATION: &str = "x-weft-native-continuation";
 const ENROLLMENT: &str = "x-weft-native-enrollment";
 const CAPTURE: &str = "x-weft-stock-capture";
 const DIGEST: &str = "x-weft-stock-sha256";
@@ -18,6 +19,16 @@ pub(super) struct Enrollment {
     pub base_revision: String,
     pub base_sha256: String,
     pub authority: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<Continuation>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Continuation {
+    enrollment_id: String,
+    capture_id: String,
+    capture_sha256: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -36,6 +47,16 @@ pub(super) struct Receipt {
     pub native_sha256: String,
 }
 
+impl Origin {
+    pub(super) fn continued_by(&self, receipt: &Receipt) -> Continuation {
+        Continuation {
+            enrollment_id: self.enrollment.request_id.clone(),
+            capture_id: receipt.capture_id.clone(),
+            capture_sha256: receipt.sha256.clone(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Grant {
@@ -46,6 +67,11 @@ pub(super) enum MergeResult {
     Committed(Receipt),
     Waiting,
     Held,
+}
+
+pub(super) enum EnrollmentResult {
+    Ready(Origin, Vec<u8>),
+    Unsupported,
 }
 
 pub(super) fn derived_id(parts: &[&str]) -> String {
@@ -80,14 +106,23 @@ pub(super) async fn enroll(
     doc: &str,
     page: &str,
     enrollment: Enrollment,
-) -> Option<(Origin, Vec<u8>)> {
+) -> Option<EnrollmentResult> {
+    let canonical = enrollment.continuation.is_some();
+    let url = if canonical {
+        format!("{}/api/documents/{doc}/pages/{page}/native-ink-continuation", config.url)
+    } else {
+        endpoint(config, doc, page)
+    };
     let mut response = client
-        .post(endpoint(config, doc, page))
+        .post(url)
         .header("x-device-token", &config.token)
         .json(&enrollment)
         .send()
         .await
         .ok()?;
+    if canonical && response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        return Some(EnrollmentResult::Unsupported);
+    }
     if response.status() != reqwest::StatusCode::OK {
         return None;
     }
@@ -95,11 +130,12 @@ pub(super) async fn enroll(
     if header(ENROLLMENT)? != enrollment.request_id
         || header(AUTHORITY)? != enrollment.authority
         || header("x-rm-revision")? != enrollment.base_revision
+        || (header(CONTINUATION) == Some("1")) != canonical
     {
         return None;
     }
     let marked_sha256 = header("x-weft-native-marked-sha256")?.to_owned();
-    if !recovery::is_digest(&marked_sha256) || marked_sha256 == enrollment.base_sha256 {
+    if !recovery::is_digest(&marked_sha256) || (marked_sha256 == enrollment.base_sha256) != canonical {
         return None;
     }
     let mut bytes = Vec::new();
@@ -112,7 +148,7 @@ pub(super) async fn enroll(
     if sha256_hex(&bytes) != marked_sha256 {
         return None;
     }
-    Some((
+    Some(EnrollmentResult::Ready(
         Origin {
             enrollment,
             marked_sha256,

@@ -232,3 +232,84 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
         rmSync(directory, { recursive: true, force: true })
     }
 })
+
+test('a paired receipt enrolls the exact canonical bytes for the next editor save', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'weft-native-continuation-'))
+    const opts = { db: join(directory, 'relay.db'), port: 0, experimentalNativeBranch: true }
+    const authority = crypto.randomUUID()
+    let relay = startCloud({ ...opts, guardedSaveEpoch: authority })
+    const tablet = relay.store.mintDeviceToken(account, 'paired tablet')
+    const sibling = relay.store.mintDeviceToken(account, 'sibling tablet')
+    const primary = () => relay.store.reconstructDevicePage(account, doc, page)
+    const send = (method: string, body?: Uint8Array | object, extra = {}, canonical = false, token = tablet) =>
+        fetch(`http://127.0.0.1:${relay.port}${canonical ? origin.replace('-origin', '-continuation') : origin}`, {
+            method, headers: { 'x-device-token': token, ...extra },
+            ...(body && { body: body instanceof Uint8Array ? Buffer.from(body) : JSON.stringify(body) }),
+        })
+    const enroll = () => ({ requestId: crypto.randomUUID(), journalAnchor: crypto.randomUUID(),
+        baseRevision: primary().revision, baseSha256: hash(primary().bytes), authority })
+    const publish = async (e: ReturnType<typeof enroll>, bytes: Uint8Array) => {
+        const capture = { enrollmentId: e.requestId, captureId: crypto.randomUUID(), captureSha256: hash(bytes) }
+        const grant = await send('PATCH', { ...capture, journalAnchor: e.journalAnchor, authority,
+            generation: 1, witness: 'editor-current-v1' })
+        expect(grant.status).toBe(200)
+        const headers = { 'x-weft-native-enrollment': capture.enrollmentId, 'x-weft-stock-capture': capture.captureId,
+            'x-weft-stock-sha256': capture.captureSha256, 'x-weft-native-grant': (await grant.json()).grantId }
+        const result = await send('PUT', bytes, headers)
+        expect(result.status).toBe(200)
+        return { capture, headers, receipt: await result.json() }
+    }
+    try {
+        relay.store.putDocuments(account, JSON.stringify({ documents: [
+            { id: doc, type: 'notebook', name: 'Fixture', parent: '', pages: [{ id: page }] },
+        ] }))
+        const original = pen(RmDocument.empty(author).serialize(), 1)
+        relay.store.putSnapshot(account, doc, page, encodeSnapshot(original, { shapes: [] }))
+        const first = enroll()
+        const issued = await send('POST', first)
+        expect(issued.status).toBe(200)
+        const oldBranch = pen(new Uint8Array(await issued.arrayBuffer()), 2)
+        const firstSave = await publish(first, oldBranch)
+        // The earlier relay let a first-generation origin persist without this field.
+        const legacy = new Database(opts.db)
+        try {
+            legacy.run("UPDATE page_native_ink_origins SET state=json_remove(state, '$.lastCaptureId') WHERE enrollment=?", [first.requestId])
+        } finally {
+            legacy.close()
+        }
+        const canonical = primary().bytes
+        const next = { ...enroll(), continuation: firstSave.capture }
+        expect((await send('POST', next)).status).toBe(400)
+        expect((await send('POST', next, {}, true, sibling)).status).toBe(409)
+        expect((await send('POST', { ...next, continuation: { ...next.continuation, captureSha256: 'a'.repeat(64) } }, {}, true)).status).toBe(409)
+        const resumed = await send('POST', next, {}, true)
+        expect(resumed.status).toBe(200)
+        expect(resumed.headers.get('x-weft-native-continuation')).toBe('1')
+        expect(new Uint8Array(await resumed.arrayBuffer())).toEqual(canonical)
+        expect((await send('POST', { ...next, requestId: crypto.randomUUID() }, {}, true)).status).toBe(409)
+        expect(new Uint8Array(await (await send('POST', next, {}, true)).arrayBuffer())).toEqual(canonical)
+        const secondSave = await publish(next, pen(canonical, 3))
+        const afterSecond = primary().bytes
+        const third = { ...enroll(), continuation: secondSave.capture }
+        expect((await send('POST', third, {}, true)).status).toBe(200)
+        const thirdSave = await publish(third, pen(afterSecond, 4))
+        expect([...RmDocument.parse(primary().bytes).tree().walk()].flatMap(([, b]) =>
+            b.kind === 'line' ? [b.points[0]!.x] : [])).toEqual([1, 2, 3, 4])
+
+        const interrupted = { ...enroll(), continuation: thirdSave.capture }
+        expect((await send('POST', interrupted, {}, true)).status).toBe(200)
+        relay.stop()
+        relay.store.close()
+        const newAuthority = crypto.randomUUID()
+        relay = startCloud({ ...opts, guardedSaveEpoch: newAuthority })
+        expect(await (await send('GET', undefined, thirdSave.headers)).json()).toEqual(thirdSave.receipt)
+        expect((await send('POST', { ...interrupted, authority: newAuthority }, {}, true)).status).toBe(409)
+        expect((await send('PATCH', { enrollmentId: interrupted.requestId, journalAnchor: interrupted.journalAnchor,
+            authority: newAuthority, generation: 1, captureId: crypto.randomUUID(), captureSha256: hash(afterSecond),
+            witness: 'editor-current-v1' })).status).toBe(409)
+    } finally {
+        relay.stop()
+        relay.store.close()
+        rmSync(directory, { recursive: true, force: true })
+    }
+})

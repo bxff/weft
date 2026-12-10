@@ -11,6 +11,7 @@ export type NativeInkEnrollment = {
   baseRevision: string;
   baseSha256: string;
   authority: string;
+  continuation?: { enrollmentId: string; captureId: string; captureSha256: string };
 };
 
 export type NativeInkWitness = {
@@ -39,9 +40,10 @@ type NativeInkGrant = NativeInkWitness & { grantId: string; expiresAt: number };
 
 export type NativeInkOriginState = {
   enrollment: NativeInkEnrollment;
-  marker: { author: string; clock: number };
+  marker?: { author: string; clock: number };
   markedSha256: string;
   generation: number;
+  lastCaptureId?: string;
   pending?: NativeInkGrant;
   undo?: NativeInkUndo;
 };

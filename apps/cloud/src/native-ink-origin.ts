@@ -213,6 +213,25 @@ function physicalGroups(page: InkPage, omit?: ReadonlyMap<string, unknown>) {
   return groups;
 }
 
+function canonicalFrontiers(page: InkPage) {
+  return new Map(page.layers.flatMap(({ nodeId }) => {
+    const parent = crdtIdKey(nodeId);
+    const physical = page.frontiers.get(parent) ?? END_MARKER;
+    const ordered = page.orders.get(parent)?.at(-1) ?? END_MARKER;
+    return crdtIdEquals(physical, ordered) ? [[parent, physical] as const] : [];
+  }));
+}
+
+export function inspectNativeInkContinuation(bytes: Uint8Array): { hasRootText: boolean } | null {
+  try {
+    const page = readInkPage(bytes);
+    return canonicalFrontiers(page).size && pageClock(page) < ANCHOR_TEXT_START.part2 - 1
+      ? { hasRootText: page.rootText !== undefined } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createNativeInkOrigin(base: Uint8Array, author: string): { bytes: Uint8Array; clock: number; hasRootText: boolean } | null {
   try {
     const page = readInkPage(base);
@@ -299,31 +318,31 @@ function authorClocks(page: InkPage) {
  * checkpoint pruning. A UUID in the author table is not a positive witness. */
 export function mergeNativeInkOrigin(
   markedBase: Uint8Array, branch: Uint8Array, head: Uint8Array,
-  marker: Marker, unmatchedErases: readonly OpRef[], previouslyPublished: ReadonlyMap<string, NativeInkPublication>,
+  marker: Marker | null, unmatchedErases: readonly OpRef[], previouslyPublished: ReadonlyMap<string, NativeInkPublication>,
   pendingUndo?: NativeInkUndo,
 ): { bytes: Uint8Array; published: Map<string, NativeInkPublication>; undo?: NativeInkUndo } | null {
   try {
     const base = readInkPage(markedBase), incoming = readInkPage(branch), current = readInkPage(head);
-    const markerAuthor = marker.author.toLowerCase();
+    const markerAuthor = marker?.author.toLowerCase();
     const baseClock = pageClock(base);
-    requireProof(marker.clock === baseClock && marker.clock < ANCHOR_TEXT_START.part2 &&
+    requireProof(baseClock < ANCHOR_TEXT_START.part2 && (marker ? marker.clock === baseClock : !previouslyPublished.size) &&
       [...base.authors].every(([slot, author]) => incoming.authors.get(slot) === author));
     // The original one-layer record still stores just the highest clock.
     // The exact marked bytes identify every issued marker and its parent.
-    const markerSlot = base.slots.get(markerAuthor);
-    requireProof(markerSlot);
-    const origins = [...base.lines].filter(([, block]) => block.itemId.part1 === markerSlot)
-      .sort(([, a], [, b]) => a.itemId.part2 - b.itemId.part2);
+    const markerSlot = markerAuthor && base.slots.get(markerAuthor);
+    const origins = marker ? [...base.lines].filter(([, block]) => block.itemId.part1 === markerSlot)
+      .sort(([, a], [, b]) => a.itemId.part2 - b.itemId.part2) : [];
+    const frontiers = marker ? new Map<string, CrdtId>() : canonicalFrontiers(base);
     const markerParents = new Set<string>();
     for (const [i, [id, origin]] of origins.entries()) {
       const parent = crdtIdKey(origin.parentId);
       requireProof(!markerParents.has(parent) && base.layers.some(({ nodeId }) => crdtIdKey(nodeId) === parent) &&
-        origin.itemId.part2 === marker.clock - origins.length + i + 1 && !origin.line && origin.deletedLength === 1 &&
+        origin.itemId.part2 === baseClock - origins.length + i + 1 && !origin.line && origin.deletedLength === 1 &&
         origin.version.min === 0 && origin.version.current === 2 &&
         isEndMarker(origin.rightId) && base.key(base.orders.get(parent)!.at(-1)!) === id);
       markerParents.add(parent);
     }
-    requireProof(origins.length);
+    requireProof(marker ? origins.length : frontiers.size);
     const introduced = new Map([...incoming.lines].filter(([id]) => !base.lines.has(id)));
     const originalInfo = base.doc.blocks.find(block => block.type === "pageInfo");
     const metadata = (page: InkPage) => page.doc.blocks.filter(block => block.type !== "authorIds" && block.type !== "sceneLineItem");
@@ -344,19 +363,23 @@ export function mergeNativeInkOrigin(
     const ordered = [...introduced].sort(([, a], [, b]) => a.itemId.part2 - b.itemId.part2);
     const chain = new Map(origins.map(([id]) => [id, id]));
     const usedMarkers = new Set<string>();
+    const usedFrontiers = new Set<CrdtId>();
     let actor: string | undefined;
     for (const [id, block] of ordered) {
       const author = incoming.authors.get(block.itemId.part1);
       actor ??= author;
       const known = previouslyPublished.has(id);
       const line = block.line;
+      const frontier = frontiers.get(crdtIdKey(block.parentId));
+      const startsAtFrontier = frontier !== undefined && crdtIdEquals(frontier, block.leftId);
       const ancestor = chain.get(incoming.key(block.leftId));
       requireProof(author && author === actor && author !== markerAuthor &&
         (nativeAddition(block) || (known && !line && block.deletedLength === 1)) &&
         block.itemId.part2 > Math.max(baseClock, block.leftId.part2) &&
-        block.itemId.part2 < ANCHOR_TEXT_START.part2 && ancestor);
-      chain.set(id, ancestor);
-      usedMarkers.add(ancestor);
+        block.itemId.part2 < ANCHOR_TEXT_START.part2 && (ancestor !== undefined || startsAtFrontier));
+      if (startsAtFrontier) usedFrontiers.add(frontier);
+      chain.set(id, ancestor ?? "");
+      if (ancestor) usedMarkers.add(ancestor);
     }
     requireProof([...incoming.authors].every(([slot, author]) => base.authors.has(slot) || author === actor));
     requireProof(ordered.length);
@@ -371,10 +394,10 @@ export function mergeNativeInkOrigin(
     // Preserve the exact topology and the author slots it references.
     requireProof(compare(base.nodes, current.nodes) && compare(base.trees, current.trees) &&
       compare(base.links, current.links) && [...base.topologySlots].every(slot => base.authors.get(slot) === current.authors.get(slot)));
-    for (const [id, origin] of origins) {
-      if (!usedMarkers.has(id) || isEndMarker(origin.leftId)) continue;
-      const anchor = base.items.get(base.key(origin.leftId));
-      const now = current.items.get(base.key(origin.leftId));
+    for (const anchorId of [...usedFrontiers, ...origins.flatMap(([id, origin]) => usedMarkers.has(id) ? [origin.leftId] : [])]) {
+      if (isEndMarker(anchorId)) continue;
+      const anchor = base.items.get(base.key(anchorId));
+      const now = current.items.get(base.key(anchorId));
       requireProof(anchor && now && compare([anchor.type === "sceneLineItem" ? remapLine(anchor, remap) : anchor], [now]));
     }
     requireProof([...previouslyPublished.keys()].every(id => introduced.has(id) && current.lines.has(chain.get(id)!)));
@@ -384,7 +407,7 @@ export function mergeNativeInkOrigin(
     let retired: { old: SceneLineItemBlock; replacement: SceneLineItemBlock; undo: NativeInkUndo } | undefined;
     const freshIds = ordered.filter(([id]) => !previouslyPublished.has(id));
     const markers = new Map(origins);
-    const currentMarkerSlot = current.slots.get(markerAuthor);
+    const currentMarkerSlot = markerAuthor && current.slots.get(markerAuthor);
     // An already-used higher marker does not consume the lower reserved IDs.
     // Reject foreign allocations by that author before filling any holes.
     if (currentMarkerSlot) {
@@ -395,7 +418,7 @@ export function mergeNativeInkOrigin(
       }) &&
         (high.get(currentMarkerSlot) ?? 0) === present.reduce((max, [, block]) => Math.max(max, block.itemId.part2), 0));
     }
-    const layered = base.nodes.length > 2 || base.nodes.some(node =>
+    const requirePhysicalFrontier = !marker || base.nodes.length > 2 || base.nodes.some(node =>
       node.anchorId || node.anchorType || node.anchorThreshold || node.anchorOriginX);
     for (const [id, block] of [...origins.filter(([id]) => usedMarkers.has(id)), ...ordered]) {
       const mapped = remapLine(block, remap);
@@ -426,7 +449,7 @@ export function mergeNativeInkOrigin(
         retired = { old, replacement: mapped, undo: { id, geometry } };
       } else {
         requireProof(!previouslyPublished.has(id) && (isMarker || mapped.itemId.part2 > (high.get(mapped.itemId.part1) ?? 0)));
-        if (layered) {
+        if (requirePhysicalFrontier) {
           const parent = crdtIdKey(mapped.parentId);
           requireProof(crdtIdEquals(mapped.leftId, current.frontiers.get(parent) ?? END_MARKER));
           current.frontiers.set(parent, mapped.itemId);

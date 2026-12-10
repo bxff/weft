@@ -1,6 +1,6 @@
 //! Publish an exact Weft ink revision to a notebook that stock already has.
 
-use super::editor_merge::{self, Enrollment, MergeResult, Origin, Receipt};
+use super::editor_merge::{self, Enrollment, EnrollmentResult, MergeResult, Origin, Receipt};
 use super::editor_saves::{Batch, EditorSaves, Moves};
 use super::*;
 use crate::native_capture::{free_bytes, STOCK_FREE_RESERVE};
@@ -17,6 +17,10 @@ struct Publication {
     scope: String,
     base: NativeBasis,
     preimage: FileStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<FileStamp>,
+    #[serde(default)]
+    receipt_install: bool,
     target: NativeBasis,
     pending_install: bool,
     editor_notified: bool,
@@ -40,6 +44,19 @@ impl Publication {
 
     fn preimage_sha(&self) -> &str {
         self.local_base.as_deref().unwrap_or(&self.base.sha256)
+    }
+
+    fn canonical_origin(&self) -> bool {
+        self.origin.as_ref().is_some_and(|origin| origin.enrollment.continuation.is_some())
+    }
+
+    fn canonical_install(&self) -> bool {
+        self.receipt_install || self.canonical_origin()
+    }
+
+    fn names_install(&self, local: &str, generation: &FileStamp) -> bool {
+        local == self.installed_sha() && (!self.canonical_install() ||
+            self.staged.as_ref().is_some_and(|staged| generation.installed_from(staged)))
     }
 }
 
@@ -298,6 +315,7 @@ impl<'a> Publisher<'a> {
             }
         }
         let mut accepted = None;
+        let mut installed_base = None;
         if let Some(record) = saved.as_mut().filter(|record| record.pending_install) {
             self.merge_capture(
                 store, client, config, key, doc, page, &journal, record, &scope,
@@ -310,22 +328,30 @@ impl<'a> Publisher<'a> {
                     sha256: receipt.native_sha256.clone(),
                 })
             });
-            if local == record.installed_sha() {
+            if record.names_install(&local, &generation) {
                 if !paired_asset_free_page(&before) {
                     return Ok(false);
                 }
-                let target_is_current = record.target == target;
+                let canonical = record.canonical_install();
+                let target_is_current = record.target == target || (canonical && supported && local == target.sha256
+                    && !regressed_revision(Some(&record.target.revision), &target.revision));
+                let available_base = canonical && record.capture.is_none()
+                    && supported && target.sha256 != local;
+                let previous = available_base.then(|| record.target.clone());
                 let notified = self
-                    .notify(store, doc, page, &journal, saved.unwrap(), scope)
+                    .notify(store, doc, page, &journal, record, &scope)
                     .await?;
-                return Ok(notified
-                    && (target_is_current || !supported)
-                    && !self.index_before_write.contains_key(key)
-                    && !self.armed.contains_key(key));
+                if !notified || previous.is_none() {
+                    return Ok(notified
+                        && (target_is_current || !supported)
+                        && !self.index_before_write.contains_key(key)
+                        && (canonical || !self.armed.contains_key(key)));
+                }
+                installed_base = previous;
             }
             // A journal can reach disk even if the final rename never happened.
             // Reuse its retained base only while the original inode is unchanged.
-            if accepted.is_none()
+            if accepted.is_none() && installed_base.is_none()
                 && (record.preimage_sha() != local
                     || record.preimage != generation
                     || record.editor_notified
@@ -338,13 +364,21 @@ impl<'a> Publisher<'a> {
         if !supported {
             return Ok(true);
         }
-        if local == target.sha256 {
+        let interrupted_record = saved.as_ref().filter(|record| {
+            record.canonical_install() && record.pending_install && record.target == target &&
+                record.preimage == generation && record.preimage_sha() == local
+        });
+        let retry_receipt_install = interrupted_record.is_some();
+        let interrupted = interrupted_record.and_then(|record| record.origin.clone());
+        if local == target.sha256 && accepted.is_none() && !retry_receipt_install {
             // A byte-identical relay checkpoint supplies a common base. This
             // records no local install and sends no notification.
             let record = Publication {
                 scope: parents,
                 base: target.clone(),
                 preimage: generation,
+                staged: None,
+                receipt_install: false,
                 target,
                 pending_install: false,
                 editor_notified: true,
@@ -367,7 +401,11 @@ impl<'a> Publisher<'a> {
             receipt_base.as_ref()?;
             Some(record.origin.as_ref()?.enrollment.authority.clone())
         });
-        let base = accepted.or_else(|| match saved {
+        let receipt_continuation = saved.as_ref().and_then(|record| {
+            receipt_base.as_ref()?;
+            Some(record.origin.as_ref()?.continued_by(record.capture.as_ref()?.receipt.as_ref()?))
+        });
+        let base = accepted.or(installed_base).or_else(|| match saved {
             Some(record) if !record.pending_install && record.target.sha256 == local => {
                 Some(record.target)
             }
@@ -393,7 +431,7 @@ impl<'a> Publisher<'a> {
         let Some(timeout) = confirmation else {
             return Ok(false);
         };
-        let Some(authority) =
+        let Some((authority, can_continue)) =
             confirm_target(client, config, doc, page, &base, &target, timeout).await
         else {
             return Ok(false);
@@ -413,8 +451,12 @@ impl<'a> Publisher<'a> {
             None => false,
         };
         let mut marked = None;
-        let mut origin = None;
-        if let Some(authority) = authority.filter(|_| receipt_base.as_ref() != Some(&target)) {
+        let mut origin = interrupted;
+        if origin.as_ref().is_some_and(|existing| !watched || !can_continue || authority.as_ref() != Some(&existing.enrollment.authority)) {
+            self.unwatch_idle(store, doc);
+            return Ok(false);
+        }
+        if let Some(authority) = authority.filter(|_| !retry_receipt_install && origin.is_none() && (receipt_base.as_ref() != Some(&target) || can_continue)) {
             if !watched {
                 return Ok(false);
             }
@@ -431,28 +473,40 @@ impl<'a> Publisher<'a> {
             ];
             let request_id = editor_merge::derived_id(&inputs);
             let journal_anchor = editor_merge::derived_id(&["editor-save", &request_id]);
+            let continuation = if receipt_base.as_ref() == Some(&target) {
+                let Some(continuation) = receipt_continuation else {
+                    self.unwatch_idle(store, doc);
+                    return Ok(false);
+                };
+                Some(continuation)
+            } else {
+                None
+            };
             let enrollment = Enrollment {
                 request_id,
                 journal_anchor,
                 base_revision: target.revision.clone(),
                 base_sha256: target.sha256.clone(),
                 authority,
+                continuation,
             };
             let enrolled = tokio::time::timeout_at(
                 deadline,
                 editor_merge::enroll(client, config, doc, page, enrollment),
             )
             .await;
-            if let Ok(Some((issued, bytes))) = enrolled {
-                if !paired_asset_free_page(&bytes) {
+            match enrolled {
+                Ok(Some(EnrollmentResult::Ready(issued, bytes))) if paired_asset_free_page(&bytes) => {
+                    if issued.enrollment.continuation.is_none() {
+                        marked = Some(bytes);
+                    }
+                    origin = Some(issued);
+                }
+                Ok(Some(EnrollmentResult::Unsupported)) => (),
+                _ => {
                     self.unwatch_idle(store, doc);
                     return Ok(false);
                 }
-                marked = Some(bytes);
-                origin = Some(issued);
-            } else {
-                self.unwatch_idle(store, doc);
-                return Ok(false);
             }
         }
         let mut move_watch = None;
@@ -471,11 +525,13 @@ impl<'a> Publisher<'a> {
             .ok()
             .flatten()
             .filter(|indexed| hex::encode(indexed.sha256) == local);
-        let record = Publication {
+        let mut record = Publication {
             scope: parents,
             local_base: (base.sha256 != local).then(|| local.clone()),
             base,
             preimage: generation,
+            staged: None,
+            receipt_install: retry_receipt_install || receipt_base.as_ref() == Some(&target),
             target,
             pending_install: true,
             editor_notified: false,
@@ -484,8 +540,9 @@ impl<'a> Publisher<'a> {
             origin,
             capture: None,
         };
+        let expected_scope = record.scope.clone();
         let authorize = || {
-            if scope().as_ref() == Some(&record.scope) && self.same_pairing() && permit.is_current()
+            if scope().as_ref() == Some(&expected_scope) && self.same_pairing() && permit.is_current()
             {
                 Ok(())
             } else {
@@ -501,7 +558,7 @@ impl<'a> Publisher<'a> {
                 page,
                 &local,
                 marked.as_deref().unwrap_or(&incoming),
-                |stamp| {
+                |stamp, staged| {
                     authorize()?;
                     if *stamp != record.preimage {
                         return Err(io::Error::new(
@@ -511,6 +568,9 @@ impl<'a> Publisher<'a> {
                     }
                     let reserve =
                         before.len() + incoming.len() + marked.as_ref().map_or(0, Vec::len) + 4096;
+                    if record.canonical_install() {
+                        record.staged = Some(staged.clone());
+                    }
                     budget.write(dir, reserve as u64, || {
                         retain(dir, record.preimage_sha(), &before)?;
                         retain(dir, &record.target.sha256, &incoming)?;
@@ -559,7 +619,7 @@ impl<'a> Publisher<'a> {
                 .insert(key.to_owned(), (record.target.clone(), index_before));
         }
         let notified = self
-            .notify(store, doc, page, &journal, record, scope)
+            .notify(store, doc, page, &journal, &mut record, &scope)
             .await?;
         Ok(notified && !self.index_before_write.contains_key(key) && !self.armed.contains_key(key))
     }
@@ -656,19 +716,34 @@ impl<'a> Publisher<'a> {
         doc: &str,
         page: &str,
         journal: &Path,
-        mut record: Publication,
-        scope: impl Fn() -> Option<String>,
+        record: &mut Publication,
+        scope: &impl Fn() -> Option<String>,
     ) -> io::Result<bool> {
         if record.editor_notified && record.stock_requested {
             return Ok(true);
         }
         let installed_sha = record.installed_sha().to_owned();
+        let canonical = record.canonical_install();
+        let marked_origin = record.origin.is_some() && !record.canonical_origin();
+        let device_generation = if canonical {
+            let (bytes, stamp) = store.read_paired_page(doc, page)?;
+            if !record.names_install(&sha256_hex(&bytes), &stamp) {
+                return Ok(false);
+            }
+            Some(stamp)
+        } else {
+            None
+        };
+        let expected_scope = record.scope.clone();
         let current = || {
             self.same_pairing()
-                && scope().as_ref() == Some(&record.scope)
+                && scope().as_ref() == Some(&expected_scope)
+                && (!canonical || self.editor.is_some_and(EditorProcess::is_current))
                 && store
                     .read_paired_page(doc, page)
-                    .is_ok_and(|(bytes, _)| sha256_hex(&bytes) == installed_sha)
+                    .is_ok_and(|(bytes, stamp)| {
+                        sha256_hex(&bytes) == installed_sha && (!canonical || device_generation.as_ref() == Some(&stamp))
+                    })
         };
         if !current()
             || self.notifications.ready().await.is_none()
@@ -682,10 +757,13 @@ impl<'a> Publisher<'a> {
         }
         if !record.editor_notified {
             if !matches!(
-                tokio::time::timeout(Duration::from_secs(2), self.notifications.editor(doc, page))
+                tokio::time::timeout(Duration::from_secs(2), self.notifications.editor(doc, page, &current))
                     .await,
                 Ok(Ok(()))
             ) {
+                return Ok(false);
+            }
+            if !self.same_pairing() || scope().as_ref() != Some(&record.scope) {
                 return Ok(false);
             }
             record.editor_notified = true;
@@ -693,13 +771,13 @@ impl<'a> Publisher<'a> {
         }
         // A later canonical install requests stock sync. Avoid advertising
         // the temporary enrollment marker with a supplemental stock request.
-        if record.origin.is_some() {
+        if marked_origin {
             return Ok(true);
         }
         if !record.stock_requested
             && current()
             && matches!(
-                tokio::time::timeout(Duration::from_secs(3), self.notifications.stock(doc)).await,
+                tokio::time::timeout(Duration::from_secs(3), self.notifications.stock(doc, &current)).await,
                 Ok(Ok(()))
             )
         {
@@ -821,6 +899,7 @@ impl<'a> Publisher<'a> {
                                 && record.capture.is_none()
                                 && record.pending_install
                                 && record.editor_notified
+                                && (!record.canonical_origin() || record.staged.is_some())
                         }) else {
                             return Ok(false);
                         };
@@ -886,7 +965,7 @@ async fn confirm_target(
     base: &NativeBasis,
     target: &NativeBasis,
     timeout: Duration,
-) -> Option<Option<String>> {
+) -> Option<(Option<String>, bool)> {
     let request = client
         .get(format!(
             "{}/api/documents/{doc}/pages/{page}/rm",
@@ -918,6 +997,7 @@ async fn confirm_target(
         .and_then(|value| value.to_str().ok())
         .filter(|value| crate::stock_intake::uuid(value))
         .map(str::to_owned);
+    let can_continue = response.headers().get(editor_merge::CONTINUATION).is_some_and(|value| value == "1");
     bounded_json::<recovery::Response>(response, RECOVERY_RESPONSE_LIMIT)
         .await
         .is_some_and(|head| {
@@ -926,7 +1006,7 @@ async fn confirm_target(
                 && head.missing_assets.is_empty()
                 && asset_free(&head.head, &head.asset_revision)
         })
-        .then_some(authority)
+        .then_some((authority, can_continue))
 }
 
 fn retain(dir: &Path, sha: &str, bytes: &[u8]) -> io::Result<()> {
@@ -1076,6 +1156,8 @@ pub(crate) async fn test_publish(
                 sha256: old.clone(),
             },
             preimage: store.read_paired_page(doc, page).unwrap().1,
+            staged: None,
+            receipt_install: false,
             target: NativeBasis {
                 revision: "ops:1+2".into(),
                 sha256: interrupted_sha.clone(),
@@ -1437,6 +1519,9 @@ async fn test_live_merge(store: &Store, notices: &PageNotifications, doc: &str, 
         sha256_hex(&fs::read(&native).unwrap()),
         receipt.native_sha256
     );
+    let installed = read_json::<Publication>(&journal, 4096).unwrap().unwrap();
+    assert!(installed.receipt_install);
+    assert!(installed.names_install(&receipt.native_sha256, &store.read_paired_page(doc, page).unwrap().1));
     assert_eq!(
         fs::read(dir.join(format!("paired-{pen_sha}.rm"))).unwrap(),
         &pen[..]
