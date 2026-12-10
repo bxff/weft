@@ -57,7 +57,6 @@
 
         {#if toc.length}
             <nav class="wf-docs-toc" aria-label="On this page">
-                <span class="wf-docs-toc-title">On this page</span>
                 {#each toc as t (t.url)}
                     <a href={t.url} class="wf-docs-toclink">{t.title}</a>
                 {/each}
