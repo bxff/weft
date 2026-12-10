@@ -50,10 +50,9 @@
                 class="wf-link" target="_blank" rel="noreferrer">50-day sync window</a> may exist only on the tablet.
         </p>
         <p class="my-2">
-            Open a current <a href="https://github.com/bxff/weft" class="wf-link">Weft source checkout</a>
-            in Terminal and run the backup command. Use a new backup folder outside the checkout.
+            Run this command in Terminal. Choose a new folder for the backup.
         </p>
-        <ShellCommand command={'bun install\nbun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"'} />
+        <ShellCommand command={'bunx @bxff/weft backup --output "$HOME/reMarkable backup"'} />
         <h3 class="backup-subhead">2.3. Check the backup before resetting.</h3>
         <p class="my-2">
             The backup command checks each editable <code class="wf-icode">.rmdoc</code> archive as it saves
