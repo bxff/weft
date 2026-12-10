@@ -196,6 +196,9 @@ test('a staged native stroke survives stock bookkeeping and preserves concurrent
     try {
         const key = [user, docId, pageId] as const
         const { store } = relay
+        store.putDocuments(user, JSON.stringify({
+            documents: [{ id: docId, type: 'notebook', name: 'Notebook', parent: '', pages: [{ id: pageId }] }],
+        }))
         const seed = RmDocument.empty(tablet)
         seed.resolveAuthor(web)
         draw(seed, 10, tablet)
@@ -217,12 +220,12 @@ test('a staged native stroke survives stock bookkeeping and preserves concurrent
         store.appendOps(...key, [encodeOp(lineBlockToAddOp(browser, concurrent))], web)
         const head = store.reconstructDevicePage(...key)
         const token = store.mintDeviceToken(user, 'tablet')
-        const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v2`
-        const send = (bytes: Uint8Array) => fetch(endpoint, {
+        const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v3`
+        const send = (bytes: Uint8Array, parents = 'root') => fetch(endpoint, {
             method: 'PUT', body: Buffer.from(bytes), headers: {
                 'x-device-token': token, 'x-base-revision': base.revision,
                 'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${head.revision}"`,
-                'x-weft-snapshot-authority': authority,
+                'x-weft-snapshot-authority': authority, 'x-weft-native-parents': parents,
             },
         })
         const changedAuthors = RmDocument.parse(branch)
@@ -232,6 +235,10 @@ test('a staged native stroke survives stock bookkeeping and preserves concurrent
         const changedPage = RmDocument.parse(branch)
         changedPage.blocks.find(block => block.type === 'pageInfo')!.loadsCount = 0
         expect((await send(changedPage.serialize())).status).toBe(422)
+        expect(store.reconstructDevicePage(...key)).toEqual(head)
+        const excluded = crypto.randomUUID()
+        store.setSyncExclusions(user, [excluded])
+        expect((await send(branch, excluded)).status).toBe(403)
         expect(store.reconstructDevicePage(...key)).toEqual(head)
         const response = await send(branch)
         expect(response.status).toBe(200)

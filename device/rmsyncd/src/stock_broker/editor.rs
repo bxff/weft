@@ -56,6 +56,27 @@ impl EditorProcess {
         Ok(process)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self::pin(
+            std::process::id(),
+            Executable::at(std::path::Path::new("/proc/self/exe")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn invocation(self) -> Option<String> {
+        let path = format!("/proc/{}/environ", self.pid);
+        let data = fs::read(path).ok()?;
+        let id = data
+            .split(|byte| *byte == 0)
+            .find_map(|field| field.strip_prefix(b"INVOCATION_ID="))?;
+        if id.len() != 32 || !id.iter().all(u8::is_ascii_hexdigit) || !self.is_current() {
+            return None;
+        }
+        String::from_utf8(id.to_vec()).ok()
+    }
+
     pub(crate) fn is_current(self) -> bool {
         start_time(self.pid).is_ok_and(|start| start == self.started)
             && Executable::at(std::path::Path::new(&format!("/proc/{}/exe", self.pid)))

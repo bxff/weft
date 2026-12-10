@@ -20,7 +20,7 @@ pub(crate) enum StockWork {
     Page(StockWrite),
     Creation(String),
 }
-pub(crate) use relay_writes::{Anchor as StockAnchor, Job as StockJob, RelayWrites};
+pub(crate) use relay_writes::{Anchor as StockAnchor, EditorBasis, Job as StockJob, RelayWrites};
 pub(crate) struct StockWrite {
     pub(crate) doc: String,
     pub(crate) page: String,
@@ -672,6 +672,7 @@ impl Executable {
 }
 
 struct Broker {
+    editor: EditorProcess,
     front: Arc<Connection>,
     admission: Arc<Semaphore>,
     backend: Arc<RwLock<Backend>>,
@@ -974,6 +975,7 @@ async fn attach_front(
     let (events, wake) = crate::stock_events::broker_wakes();
     Ok((
         Broker {
+            editor,
             front,
             admission,
             backend,
@@ -1199,7 +1201,7 @@ pub(crate) async fn observe(
         if migration.is_none() {
             return Err(io::Error::other("editor page staging requires a verified migration").into());
         }
-        Some(RelayWrites::editor(library, config, pairing)?)
+        Some(Arc::new(RelayWrites::editor(library, config, pairing)?))
     } else {
         None
     };
@@ -1255,13 +1257,14 @@ pub(crate) async fn observe(
                 front: broker.front.clone(),
                 admission: broker.admission.clone(),
             };
+            let editor_return = editor_writes.clone().map(|writes| (writes, broker.editor));
             let recovery_home = capture.as_ref().map(|(_, editor_state, _, _)| editor_state.clone());
             let collect = async {
                 if let (Some(isolation), Some((editor_events, editor_state, stock_state, pairing))) = (isolation, capture) {
                     let stock = &isolation.library;
                     tokio::select! {
-                        result = crate::stock_observer::retain_isolated(library, stock.editor_directory(), config, editor_events, &editor_state, &pairing, None) => result,
-                        result = crate::stock_observer::retain_isolated(stock.path(), stock.directory(), config, events, &stock_state, &pairing, stock_recovery) => result,
+                        result = crate::stock_observer::retain_isolated(library, stock.editor_directory(), config, editor_events, &editor_state, &pairing, None, editor_return) => result,
+                        result = crate::stock_observer::retain_isolated(stock.path(), stock.directory(), config, events, &stock_state, &pairing, stock_recovery, None) => result,
                     }
                 } else {
                     crate::stock_observer::run(library, config, events).await
@@ -1274,7 +1277,7 @@ pub(crate) async fn observe(
                 async {
                     tokio::select! {
                         result = collect => result,
-                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().filter(|_| publish_pages).map(|(writes, sender)| (writes.as_ref(), sender)), editor_writes.as_ref(), first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained)), mirror.as_deref().zip(sender.as_ref().map(|(_, sender)| sender))) => unreachable!(),
+                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().filter(|_| publish_pages).map(|(writes, sender)| (writes.as_ref(), sender)), editor_writes.as_deref(), first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained)), mirror.as_deref().zip(sender.as_ref().map(|(_, sender)| sender))) => unreachable!(),
                     }
                 },
                 async {

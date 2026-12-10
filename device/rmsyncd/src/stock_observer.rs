@@ -25,6 +25,11 @@ use crate::{
     store::{sha256_hex, sync_directory, FileStamp},
 };
 
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod editor_return;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+use editor_return::EditorReturn;
+
 const MAX_PAGE: u64 = 32 << 20;
 const MAX_CATALOGUE: u64 = 4 << 20;
 const MAX_OUTBOX: u64 = 256 << 20;
@@ -388,6 +393,8 @@ struct Outbox {
     used: u64,
     asset_archive: Option<StockAssetArchive>,
     recovery: Option<Arc<StockRecovery>>,
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    editor_return: Option<Arc<EditorReturn>>,
 }
 
 impl Outbox {
@@ -407,6 +414,8 @@ impl Outbox {
             used: 0,
             asset_archive: None,
             recovery: None,
+            #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+            editor_return: None,
         };
         outbox.recover_preparations()?;
         outbox.used = outbox.count_bytes()?;
@@ -603,6 +612,12 @@ fn capture_doc(
                 || !catalogue.unchanged(dir)?
             {
                 return Err(invalid("native catalogue changed during capture"));
+            }
+            #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+            if let Some(sender) = outbox.editor_return.clone() {
+                sender.capture(outbox, dir, doc, page, &parents, &context, &bytes, suffix == ".rm")?;
+                known.insert(key, (stamp, context.clone()));
+                return Ok(());
             }
             outbox.stage(doc, page, &parents, &context, &bytes)?;
             known.insert(key, (stamp, context.clone()));
@@ -1041,7 +1056,10 @@ pub async fn run(
     config_path: &Path,
     events: StockEvents,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    observe(store, config_path, events, None, None).await
+    observe(store, config_path, events, None, None,
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        None,
+    ).await
 }
 
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
@@ -1053,8 +1071,9 @@ pub(crate) async fn retain_isolated(
     retention: &Path,
     pairing_config: &[u8],
     recovery: Option<StockRecovery>,
+    editor: Option<(Arc<crate::stock_broker::RelayWrites>, crate::stock_broker::EditorProcess)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    observe(store, config_path, events, Some((retention, root, pairing_config)), recovery).await
+    observe(store, config_path, events, Some((retention, root, pairing_config)), recovery, editor).await
 }
 
 async fn observe(
@@ -1063,6 +1082,8 @@ async fn observe(
     events: StockEvents,
     retention: Option<(&Path, &File, &[u8])>,
     recovery: Option<StockRecovery>,
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    editor: Option<(Arc<crate::stock_broker::RelayWrites>, crate::stock_broker::EditorProcess)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let original = fs::read(config_path)?;
     if retention.is_some_and(|(_, _, expected)| original != expected) {
@@ -1137,6 +1158,10 @@ async fn observe(
     let mut known = BTreeMap::new();
     let mut outbox = Outbox::open(path.clone())?;
     outbox.recovery = recovery.clone();
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    let editor_sender = editor.map(|(writes, editor)| EditorReturn::new(writes, editor)).transpose()?.map(Arc::new);
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    { outbox.editor_return = editor_sender.clone(); }
     let asset_path = parent.join(format!("stock-assets-{pairing}"));
     let dispatch = Arc::new(Notify::new());
     let sender_wake = Arc::clone(&dispatch);
@@ -1151,6 +1176,17 @@ async fn observe(
         queue: sender_ownership.clone(),
     });
     let sender = tokio::spawn(async move {
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        if let Some(editor) = editor_sender {
+            let mut after = None;
+            loop {
+                after = editor.deliver(&sender_ownership, &send_path, after).await?;
+                tokio::select! {
+                    _ = sender_wake.notified() => (),
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => (),
+                }
+            }
+        }
         let Some(client) = client else { return std::future::pending().await };
         let _ownership = sender_ownership;
         loop {
@@ -1266,8 +1302,8 @@ mod tests {
         let stock_root = directory(&stock).unwrap();
         let (editor_events, _) = broker_wakes();
         let (stock_events, _) = broker_wakes();
-        let editor_observed = retain_isolated(&editor, &editor_root, &config_path, editor_events, &editor_state, config, None);
-        let stock_observed = retain_isolated(&stock, &stock_root, &config_path, stock_events, &stock_state, config, None);
+        let editor_observed = retain_isolated(&editor, &editor_root, &config_path, editor_events, &editor_state, config, None, None);
+        let stock_observed = retain_isolated(&stock, &stock_root, &config_path, stock_events, &stock_state, config, None, None);
         let has_capture = |state: &Path, bytes: &[u8]| {
             let context = sha256_hex(b"root");
             let path = state.join(format!("stock-outbox-{pairing}/{DOC}.{PAGE}.{}.{context}", sha256_hex(bytes)));

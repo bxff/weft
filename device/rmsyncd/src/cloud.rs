@@ -933,11 +933,11 @@ fn ops_revision(revision: &str) -> Option<(u64, Option<u64>)> {
     }
 }
 
-fn valid_ops_revision(revision: &str) -> bool {
+pub(crate) fn valid_ops_revision(revision: &str) -> bool {
     ops_revision(revision).is_some()
 }
 
-fn regressed_revision(known: Option<&str>, incoming: &str) -> bool {
+pub(crate) fn regressed_revision(known: Option<&str>, incoming: &str) -> bool {
     let Some((known_ops, known_snapshot)) = known.and_then(ops_revision) else {
         return false; // content-addressed legacy revisions have no ordering
     };

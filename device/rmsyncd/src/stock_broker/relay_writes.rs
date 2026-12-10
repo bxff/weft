@@ -22,11 +22,12 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Instant,
 };
 
 const MAX_PAGE: usize = 32 << 20;
-const MAX_RECORD: usize = 16 << 10;
+const MAX_RECORD: usize = 32 << 10;
 const MAX_QUEUE: u64 = 256 << 20;
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -49,13 +50,23 @@ pub(crate) struct Job {
     pub(crate) authority: String,
 }
 
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct EditorBasis {
+    pub(crate) anchor: Anchor,
+    pub(crate) invocation: String,
+}
+
 #[derive(Deserialize, Serialize)]
 struct AnchorFile {
     anchor: Anchor,
     echoes: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    editor_base: Option<EditorBasis>,
 }
 
 pub(crate) struct RelayWrites {
+    startup: Option<String>,
+    anchors: Mutex<()>,
     library: PathBuf,
     root: File,
     config: PathBuf,
@@ -80,7 +91,7 @@ impl RelayWrites {
         )
     }
 
-    pub(super) fn editor(library: &Path, config: &Path, pairing: &[u8]) -> io::Result<Self> {
+    pub(crate) fn editor(library: &Path, config: &Path, pairing: &[u8]) -> io::Result<Self> {
         let root = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -111,6 +122,8 @@ impl RelayWrites {
         require_same_mount(&directory, &root)?;
         check_directory_path(&root, library)?;
         Ok(Self {
+            startup: None,
+            anchors: Mutex::new(()),
             library: library.to_owned(),
             root,
             config: config.to_owned(),
@@ -169,6 +182,67 @@ impl RelayWrites {
         Ok(self.anchor_file(doc, page)?.map(|saved| saved.anchor))
     }
 
+    pub(crate) fn check_library(&self, root: &File) -> io::Result<()> {
+        check_directory_path(root, &self.library)
+    }
+
+    pub(super) fn for_editor_startup(mut self, invocation: String) -> Self {
+        self.startup = Some(invocation);
+        self
+    }
+
+    pub(crate) fn editor_base(&self, doc: &str, page: &str) -> io::Result<Option<EditorBasis>> {
+        Ok(self
+            .anchor_file(doc, page)?
+            .and_then(|saved| saved.editor_base))
+    }
+
+    pub(crate) fn advance_editor(
+        &self,
+        doc: &str,
+        page: &str,
+        previous: &EditorBasis,
+        accepted: &Anchor,
+    ) -> io::Result<()> {
+        let _guard = self
+            .anchors
+            .lock()
+            .map_err(|_| invalid("relay anchor lock poisoned"))?;
+        self.check()?;
+        let Some(mut saved) = self.anchor_file(doc, page)? else {
+            return Ok(());
+        };
+        if saved.editor_base.as_ref() != Some(previous)
+            || self.scope(doc, page, &[]).as_ref() != Some(&accepted.scope)
+            || !self.matches(doc, page, &accepted.basis.sha256)?
+        {
+            return Ok(());
+        }
+        if saved.anchor == previous.anchor {
+            if let Some(job) = self
+                .job_header(doc, page)?
+                .filter(|job| job.base == previous.anchor)
+            {
+                let page_key = key(doc, page)?;
+                let identity = sha256_hex(&serde_json::to_vec(&job)?);
+                rename_new_between(
+                    &self.directory,
+                    OsStr::new(&format!("{page_key}.job")),
+                    &self.directory,
+                    OsStr::new(&format!("{page_key}.{identity}.retained")),
+                )?;
+                self.directory.sync_all()?;
+            }
+            saved.anchor = accepted.clone();
+        }
+        saved.editor_base = Some(EditorBasis {
+            anchor: accepted.clone(),
+            invocation: previous.invocation.clone(),
+        });
+        let path = self.files().join(format!("{}.base", key(doc, page)?));
+        atomic_write_durable(&path, &serde_json::to_vec(&saved)?)
+    }
+
     fn anchor_file(&self, doc: &str, page: &str) -> io::Result<Option<AnchorFile>> {
         let name = format!("{}.base", key(doc, page)?);
         self.optional(&name, MAX_RECORD)?
@@ -177,20 +251,32 @@ impl RelayWrites {
     }
 
     pub(crate) fn adopt(&self, doc: &str, page: &str, anchor: &Anchor) -> io::Result<()> {
+        let _guard = self
+            .anchors
+            .lock()
+            .map_err(|_| invalid("relay anchor lock poisoned"))?;
         self.check()?;
         if self.scope(doc, page, &[]).as_ref() != Some(&anchor.scope)
             || !self.matches(doc, page, &anchor.basis.sha256)?
         {
             return Ok(());
         }
-        self.save_anchor(doc, page, anchor)
+        self.save_anchor(doc, page, anchor, None)
     }
 
-    fn save_anchor(&self, doc: &str, page: &str, anchor: &Anchor) -> io::Result<()> {
+    fn save_anchor(
+        &self,
+        doc: &str,
+        page: &str,
+        anchor: &Anchor,
+        certified: Option<&str>,
+    ) -> io::Result<()> {
         let path = self.files().join(format!("{}.base", key(doc, page)?));
-        let mut echoes = self
-            .anchor_file(doc, page)?
-            .map_or_else(Vec::new, |saved| saved.echoes);
+        let saved = self.anchor_file(doc, page)?;
+        let (mut echoes, editor_base) = saved.map_or_else(
+            || (Vec::new(), None),
+            |saved| (saved.echoes, saved.editor_base),
+        );
         let echo = (
             sha256_hex(anchor.scope.parents.as_bytes()),
             anchor.basis.sha256.clone(),
@@ -203,6 +289,12 @@ impl RelayWrites {
             &serde_json::to_vec(&AnchorFile {
                 anchor: anchor.clone(),
                 echoes,
+                editor_base: certified
+                    .map(|invocation| EditorBasis {
+                        anchor: anchor.clone(),
+                        invocation: invocation.to_owned(),
+                    })
+                    .or(editor_base),
             })?,
         )
     }
@@ -296,7 +388,14 @@ impl RelayWrites {
         bytes: &[u8],
         replacing: Option<&Job>,
     ) -> io::Result<bool> {
+        let _guard = self
+            .anchors
+            .lock()
+            .map_err(|_| invalid("relay anchor lock poisoned"))?;
         self.check()?;
+        if self.anchor(doc, page)?.as_ref() != Some(&job.base) {
+            return Ok(false);
+        }
         let name = key(doc, page)?;
         let root = self.files();
         if root.join(format!("{name}.held")).try_exists()? {
@@ -355,6 +454,10 @@ impl RelayWrites {
         install_scope: Option<(&[String], Instant)>,
         authorized: impl Fn() -> bool,
     ) -> io::Result<bool> {
+        let _guard = self
+            .anchors
+            .lock()
+            .map_err(|_| invalid("relay anchor lock poisoned"))?;
         self.check()?;
         if !authorized() {
             return Err(stopping());
@@ -375,6 +478,14 @@ impl RelayWrites {
         let pending = root.join(format!("{key}.job"));
         let anchor = self.anchor(doc, page)?;
         if anchor.as_ref() == Some(&result) {
+            if let Some(invocation) = self.startup.as_deref() {
+                if self.scope(doc, page, &[]).as_ref() != Some(&result.scope)
+                    || !self.matches(doc, page, &result.basis.sha256)?
+                {
+                    return Ok(false);
+                }
+                self.save_anchor(doc, page, &result, Some(invocation))?;
+            }
             fs::remove_file(pending)?;
             self.directory.sync_all()?;
             return Ok(true);
@@ -426,7 +537,7 @@ impl RelayWrites {
         if !authorized() {
             return Err(stopping());
         }
-        self.save_anchor(doc, page, &result)?;
+        self.save_anchor(doc, page, &result, self.startup.as_deref())?;
         fs::remove_file(pending)?;
         self.directory.sync_all()?;
         Ok(true)
@@ -564,6 +675,20 @@ mod tests {
         assert!(writes.enqueue(DOC, PAGE, &job, TARGET, None).unwrap());
         let editor_queue = RelayWrites::editor(&editor, &config, b"fixture pairing").unwrap();
         assert!(editor_queue.startup_batch().unwrap().is_empty());
+
+        assert!(writes.owns_capture(DOC, PAGE, &job.target.sha256, &sha256_hex(b"root")));
+        fs::create_dir(editor.join(DOC)).unwrap();
+        for suffix in ["metadata", "content"] {
+            fs::copy(
+                stock.join(format!("{DOC}.{suffix}")),
+                editor.join(format!("{DOC}.{suffix}")),
+            )
+            .unwrap();
+        }
+        let editor_page = editor.join(DOC).join(format!("{PAGE}.rm"));
+        fs::write(&editor_page, BASE).unwrap();
+        let editor_queue = editor_queue.for_editor_startup("editor-invocation".into());
+        editor_queue.adopt(DOC, PAGE, &base).unwrap();
         assert!(editor_queue.enqueue(DOC, PAGE, &job, TARGET, None).unwrap());
         assert_eq!(
             editor_queue.startup_batch().unwrap(),
@@ -574,8 +699,45 @@ mod tests {
             .startup_batch()
             .unwrap()
             .is_empty());
+        assert!(editor_queue.editor_base(DOC, PAGE).unwrap().is_none());
+        assert!(editor_queue
+            .apply(DOC, PAGE, &job, permission(), || true)
+            .unwrap());
+        let proven = editor_queue.editor_base(DOC, PAGE).unwrap().unwrap();
+        assert_eq!(proven.invocation, "editor-invocation");
+        assert_eq!(proven.anchor.basis.sha256, sha256_hex(TARGET));
+        let queued = Job {
+            base: proven.anchor.clone(),
+            target: NativeBasis {
+                revision: "ops:3+2".into(),
+                sha256: sha256_hex(TARGET),
+            },
+            authority: DOC.into(),
+        };
+        assert!(editor_queue
+            .enqueue(DOC, PAGE, &queued, TARGET, None)
+            .unwrap());
+        let mut acknowledged = proven.anchor.clone();
+        acknowledged.basis = NativeBasis {
+            revision: "ops:4+2".into(),
+            sha256: sha256_hex(BASE),
+        };
+        fs::write(&editor_page, BASE).unwrap();
+        editor_queue
+            .advance_editor(DOC, PAGE, &proven, &acknowledged)
+            .unwrap();
+        assert!(editor_queue.pending().unwrap().is_empty());
+        assert!(editor_queue.files().read_dir().unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".retained")));
+        assert!(editor_queue.anchor(DOC, PAGE).unwrap().as_ref() == Some(&acknowledged));
+        assert!(!editor_queue
+            .enqueue(DOC, PAGE, &queued, TARGET, None)
+            .unwrap());
 
-        assert!(writes.owns_capture(DOC, PAGE, &job.target.sha256, &sha256_hex(b"root")));
+        assert_eq!(fs::read(&page).unwrap(), BASE);
         let reauthorized = Job {
             authority: PAGE.into(),
             ..job.clone()
@@ -600,7 +762,7 @@ mod tests {
         assert_eq!(fs::read(&page).unwrap(), TARGET);
 
         // Recover a durable rename whose queue and anchor were not updated.
-        writes.save_anchor(DOC, PAGE, &base).unwrap();
+        writes.save_anchor(DOC, PAGE, &base, None).unwrap();
         assert!(writes.enqueue(DOC, PAGE, &job, TARGET, None).unwrap());
         assert!(writes.apply(DOC, PAGE, &job, None, || true).unwrap());
         assert!(writes.pending().unwrap().is_empty());

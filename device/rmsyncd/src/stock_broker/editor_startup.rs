@@ -39,9 +39,9 @@ pub(crate) fn writer_lease() -> io::Result<File> {
 pub(crate) async fn apply(library: &Path, config: &Path) -> io::Result<()> {
     let deadline = Instant::now() + STARTUP_BUDGET;
     let _writer = writer_lease()?;
-    check_startup(deadline).await?;
+    let invocation = check_startup(deadline).await?;
     let pairing = fs::read(config)?;
-    let writes = RelayWrites::editor(library, config, &pairing)?;
+    let writes = RelayWrites::editor(library, config, &pairing)?.for_editor_startup(invocation);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
@@ -93,13 +93,13 @@ pub(crate) async fn apply(library: &Path, config: &Path) -> io::Result<()> {
     Ok(())
 }
 
-async fn check_startup(deadline: Instant) -> io::Result<()> {
+async fn check_startup(deadline: Instant) -> io::Result<String> {
     tokio::time::timeout_at(deadline.into(), require_prestart())
         .await
         .map_err(io::Error::other)?
 }
 
-async fn require_prestart() -> io::Result<()> {
+async fn require_prestart() -> io::Result<String> {
     let invocation = env::var("INVOCATION_ID").unwrap_or_default();
     let own_cgroup = fs::read_to_string("/proc/self/cgroup")?;
     let editor = unit_properties("xochitl.service", "Id,ActiveState,SubState,MainPID,ControlPID,InvocationID,ControlGroup,ExecStart,RootDirectory,RootImage,PrivateMounts,PrivateTmp,ProtectHome,BindPaths,BindReadOnlyPaths,TemporaryFileSystem,KillMode").await?;
@@ -189,7 +189,7 @@ async fn require_prestart() -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(invocation)
 }
 
 async fn unit_properties(unit: &str, properties: &str) -> io::Result<String> {

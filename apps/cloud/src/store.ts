@@ -217,6 +217,7 @@ export class NativeBranchConflict extends Error {
 export type NativeBranchProof = {
   head: string; baseSha256: string; deviceDigest: string;
   authority?: { expected: string; current: string };
+  parents?: readonly string[];
 };
 
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
@@ -3052,7 +3053,8 @@ export class CloudStore {
     // Keep legacy receipts under their original key. A v2 retry must prove
     // the exact authority from the original request, including after restart.
     const captureId = sha256hex(Buffer.from(JSON.stringify(proof.authority
-      ? ["native-branch-v2", proof.authority.expected, ...capture] : capture)));
+      ? (proof.parents ? ["native-branch-v3", proof.authority.expected, ...capture, proof.parents]
+        : ["native-branch-v2", proof.authority.expected, ...capture]) : capture)));
     return this.publishGuardedPage(user, doc, page, () => {
       if (!this.isOpModePage(user, doc, page)) {
         throw new NativeBranchConflict("native-base-unproven");

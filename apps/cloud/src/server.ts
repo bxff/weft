@@ -942,8 +942,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const stockNative = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-native$/.exec(path);
       const stockReceiptHeaders = { "cache-control": "private, no-store" };
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|overlay|native-branch|native-branch-v2)$/.exec(path);
-      const scopedNative = pageMatch?.[3] === "native-branch-v2";
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|overlay|native-branch|native-branch-v2|native-branch-v3)$/.exec(path);
+      const nativeParentsRequired = pageMatch?.[3] === "native-branch-v3";
+      const scopedNative = nativeParentsRequired || pageMatch?.[3] === "native-branch-v2";
       const pairedInbox = req.headers.get("x-weft-paired-inbox") === "1";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
@@ -3421,6 +3422,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             const proofHeaders = nativeProof?.historyToken ? nativeHistoryHeaders
               : nativeProof ? nativeSyncProofHeaders : undefined;
             let proof: NativeBranchProof | undefined;
+            let nativeParents: string[] | undefined;
             if (uploadBranch) {
               if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
               const head = /^"(ops:\d+\+\d+)"$/.exec(req.headers.get("if-match") ?? "")?.[1];
@@ -3434,6 +3436,16 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 const expected = req.headers.get("x-weft-snapshot-authority");
                 if (!isAuthority(expected)) return json({ error: "Invalid native branch authority" }, 400);
                 proof.authority = { expected, current: snapshotAuthority };
+                if (nativeParentsRequired) {
+                  const scope = req.headers.get("x-weft-native-parents");
+                  if (scope === null) return json({ error: "Missing native folder scope" }, 400);
+                  nativeParents = scope === "root" ? [] : scope.split(",");
+                  if (nativeParents.length > 128 || nativeParents.includes(doc) ||
+                      !nativeParents.every(isAuthority) || new Set(nativeParents).size !== nativeParents.length) {
+                    return json({ error: "Invalid native folder scope" }, 400);
+                  }
+                  proof.parents = nativeParents;
+                }
               }
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
@@ -3458,6 +3470,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 const checkStorage = checkRetainedCheckpointQuota(user);
                 result = proof
                   ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, () => {
+                      if (nativeParents && branchToken) {
+                        const reason = store.stockNativeAdmission(user, doc, page, branchToken, nativeParents);
+                        if (reason) throw json({ error: reason }, reason === "excluded" ? 403 : 409);
+                      }
                       const capacity = atCapacity(user);
                       if (capacity) throw capacity;
                     }, checkStorage)
