@@ -73,16 +73,24 @@ fn file_stamp(file: &File, limit: u64) -> io::Result<FileStamp> {
     FileStamp::from_metadata(&m).ok_or_else(|| invalid("file identity unavailable"))
 }
 
+fn read_capture(file: &File, before: &FileStamp, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit
+        || bytes.len() as u64 != file.metadata()?.len()
+        || *before != file_stamp(file, limit)?
+    {
+        return Err(invalid("native file changed during capture"));
+    }
+    Ok(bytes)
+}
+
 fn read_stable(dir: &File, name: &str, limit: u64) -> io::Result<(FileStamp, Vec<u8>)> {
     let file = open_at(dir, OsStr::new(name), libc::O_RDONLY)?;
     let before = file_stamp(&file, limit)?;
-    let mut bytes = vec![];
-    (&file).take(limit + 1).read_to_end(&mut bytes)?;
+    let bytes = read_capture(&file, &before, limit)?;
     let after = open_at(dir, OsStr::new(name), libc::O_RDONLY)?;
-    if bytes.len() as u64 > limit
-        || bytes.len() as u64 != file.metadata()?.len()
-        || before != file_stamp(&after, limit)?
-    {
+    if before != file_stamp(&after, limit)? {
         return Err(invalid("native file changed during capture"));
     }
     Ok((before, bytes))
@@ -454,13 +462,13 @@ fn capture_doc(
         .iter()
         .filter(|page| selected_pages.is_none_or(|ids| ids.contains(*page)))
     {
-        let mut capture = || -> io::Result<()> {
-            let name = format!("{page}.rm");
+        let mut capture = |suffix: &str| -> io::Result<()> {
+            let name = format!("{page}{suffix}");
             let file = match open_at(&native, OsStr::new(&name), libc::O_RDONLY) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 result => result?,
             };
-            let key = (doc.to_owned(), page.to_owned());
+            let key = (doc.to_owned(), name.clone());
             let stamp = file_stamp(&file, MAX_PAGE)?;
             if known
                 .get(&key)
@@ -469,7 +477,8 @@ fn capture_doc(
             {
                 return Ok(());
             }
-            let (stamp, bytes) = read_stable(&native, &name, MAX_PAGE)?;
+            // Reopening the path could select a replacement file.
+            let bytes = read_capture(&file, &stamp, MAX_PAGE)?;
             if bytes.is_empty() {
                 return Ok(());
             }
@@ -485,8 +494,12 @@ fn capture_doc(
             known.insert(key, (stamp, context.clone()));
             Ok(())
         };
-        if let Err(error) = capture() {
-            eprintln!("stock observation: could not retain page {doc}/{page}: {error}");
+        // The editor can consume a stock conflict file after the next wake.
+        // Retain it before copying the ordinary page.
+        for suffix in [".rm.remote", ".rm"] {
+            if let Err(error) = capture(suffix) {
+                eprintln!("stock observation: could not retain {doc}/{page}{suffix}: {error}");
+            }
         }
     }
     Ok(())
@@ -888,6 +901,7 @@ pub async fn run(
                         if components.next().is_none() {
                             name.strip_suffix(".rm")
                                 .or_else(|| name.strip_suffix(".rm.tmp"))
+                                .or_else(|| name.strip_suffix(".rm.remote"))
                         } else {
                             Some(name) // page asset directory
                         }
@@ -1167,6 +1181,33 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn retains_stock_conflict_after_the_editor_consumes_the_sidecar() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let store = root.join("library");
+        fs::create_dir(&store).unwrap();
+        notebook(&store, DOC);
+        let conflict = b"conflicting stock bytes";
+        let sidecar = store.join(DOC).join(format!("{PAGE}.rm.remote"));
+        fs::write(&sidecar, conflict).unwrap();
+        let queue = root.join("outbox");
+        let mut outbox = Outbox::open(queue.clone()).unwrap();
+        scan(&store, StockWake::FullScan, &mut outbox, &mut BTreeMap::new()).unwrap();
+        fs::remove_file(sidecar).unwrap();
+        drop(outbox);
+
+        let recovered = Outbox::open(queue.clone()).unwrap();
+        let context = sha256_hex(b"root");
+        for bytes in [BYTES, conflict] {
+            let digest = sha256_hex(bytes);
+            let name = format!("{DOC}.{PAGE}.{digest}.{context}");
+            let (_, frame) = read_stable(&recovered.directory, &name, MAX_CAPTURE).unwrap();
+            let offset = body_offset(&frame, &digest, &context).unwrap();
+            assert_eq!(&frame[offset..], bytes);
+        }
+    }
+
     #[tokio::test]
     async fn document_wakes_and_receipt_retries_preserve_unmapped_captures() {
         let fixture = tempfile::tempdir().unwrap();
@@ -1180,7 +1221,7 @@ mod tests {
         let wake = || StockWake::Documents(BTreeMap::from([(DOC.to_owned(), None)]));
         scan(&store, wake(), &mut outbox, &mut known).unwrap();
         assert_eq!(known.len(), 1);
-        assert!(known.contains_key(&(DOC.to_owned(), PAGE.to_owned())));
+        assert!(known.contains_key(&(DOC.to_owned(), format!("{PAGE}.rm"))));
         fs::write(store.join(OTHER).join(format!("{PAGE}.rm")), []).unwrap();
         scan(
             &store,
