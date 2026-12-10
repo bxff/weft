@@ -13,6 +13,21 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 mod document_reload;
+#[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+mod qt_lock;
+
+#[derive(Clone, Copy)]
+enum PageWrite {
+    WeftIndex,
+    #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+    StockIndex,
+}
+
+impl PageWrite {
+    fn weft_index(self) -> bool {
+        matches!(self, Self::WeftIndex)
+    }
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -479,7 +494,7 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, None::<fn() -> std::io::Result<()>>).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, None::<fn() -> io::Result<()>>).await
     }
 
     pub(crate) async fn write_pulled_page(
@@ -490,7 +505,19 @@ impl Store {
         bytes: &[u8],
         record_install: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install)).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, Some(record_install)).await
+    }
+
+    #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+    pub(crate) async fn write_paired_page(
+        &self,
+        doc: &str,
+        page: &str,
+        base_revision: &str,
+        bytes: &[u8],
+        record_install: impl FnOnce() -> io::Result<()>,
+    ) -> Result<String, WriteError> {
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::StockIndex, Some(record_install)).await
     }
 
     async fn write_page_inner(
@@ -499,7 +526,8 @@ impl Store {
         page: &str,
         base_revision: &str,
         bytes: &[u8],
-        record_install: Option<impl FnOnce() -> std::io::Result<()>>,
+        index: PageWrite,
+        record_install: Option<impl FnOnce() -> io::Result<()>>,
     ) -> Result<String, WriteError> {
         if !safe_id(doc) || !safe_id(page) {
             return Err(WriteError::Io(std::io::Error::new(
@@ -510,12 +538,30 @@ impl Store {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
 
+        #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+        let native = if index.weft_index() { None } else { Some(qt_lock::NotebookLocks::acquire(doc)?) };
         let path = self.page_path(doc, page);
         let strict = record_install.is_some();
-        let read_current = || match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if !strict || error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+        let shared = if index.weft_index() {
+            None
+        } else {
+            if base_revision.is_empty() || bytes.is_empty() || bytes.len() > (32 << 20)
+                || !crate::stock_intake::uuid(page)
+                || !crate::stock_observer::eligible_page(&self.xochitl_dir, doc, page, &[])
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot replace shared native page").into());
+            }
+            Some(ExistingPage::open(&path)?)
+        };
+        let read_current = || {
+            if let Some(page) = &shared {
+                return page.read().map(Some);
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if !strict || error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
         };
         let current_bytes = read_current()?;
         let current_rev = current_bytes.as_deref().map(sha256_hex).unwrap_or_default();
@@ -525,21 +571,38 @@ impl Store {
 
         let old_hash: Option<[u8; 32]> = current_bytes.as_deref().map(|c| Sha256::digest(c).into());
         // First write to an un-annotated page: the doc directory may not exist.
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if index.weft_index() {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
         }
         if let Some(record_install) = record_install {
             if current_bytes.is_some() {
                 // The previous proof can be replaced only after the current
                 // pathname is durable. Otherwise a later crash can restore a
                 // still-possible predecessor that the new proof never names.
-                std::fs::File::open(&path)?.sync_all()?;
+                if let Some(page) = &shared {
+                    page.file.sync_all()?;
+                } else {
+                    std::fs::File::open(&path)?.sync_all()?;
+                }
                 self.sync_document_directory(doc)?;
             }
-            atomic_write_checked(&path, bytes, true, |_| {
+            atomic_write_checked(&path, bytes, true, |temp| {
+                if let Some(page) = &shared {
+                    temp.set_permissions(page.file.metadata()?.permissions())?;
+                    temp.sync_all()?;
+                }
                 record_install()?;
+                if shared.is_some() && !crate::stock_observer::eligible_page(&self.xochitl_dir, doc, page, &[]) {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "native catalogue changed before install"));
+                }
                 if read_current()? != current_bytes {
-                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "page changed before install"));
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "page changed before install"));
+                }
+                #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+                if let Some(locks) = &native {
+                    locks.verify()?;
                 }
                 Ok(())
             })?;
@@ -549,7 +612,9 @@ impl Store {
         }
 
         let new_hash: [u8; 32] = Sha256::digest(bytes).into();
-        self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
+        if index.weft_index() {
+            self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
+        }
         Ok(hex::encode(new_hash))
     }
 
@@ -1482,6 +1547,50 @@ impl Store {
         }
         tree[off..off + 32].copy_from_slice(new_hash);
         atomic_write(&tree_path, &tree)
+    }
+}
+
+struct ExistingPage<'a> {
+    path: &'a Path,
+    directory: &'a Path,
+    directory_identity: (u64, u64),
+    stamp: Option<FileStamp>,
+    file: std::fs::File,
+}
+
+impl<'a> ExistingPage<'a> {
+    fn open(path: &'a Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = path.parent().ok_or_else(|| io::Error::other("missing native notebook directory"))?;
+        let directory = std::fs::symlink_metadata(dir)?;
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        let meta = file.metadata()?;
+        if !directory.is_dir() || !meta.is_file() || meta.nlink() != 1 || meta.len() > (32 << 20) {
+            return Err(io::Error::other("invalid shared native page"));
+        }
+        let stamp = FileStamp::from_metadata(&meta);
+        verify_installed_page_path(path, &stamp)?;
+        Ok(Self {
+            path,
+            directory: dir,
+            directory_identity: (directory.dev(), directory.ino()),
+            stamp,
+            file,
+        })
+    }
+
+    fn read(&self) -> io::Result<Vec<u8>> {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let dir = std::fs::symlink_metadata(self.directory)?;
+        if !dir.is_dir() || (dir.dev(), dir.ino()) != self.directory_identity {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "native notebook directory changed"));
+        }
+        verify_installed_page_path(self.path, &self.stamp)?;
+        let mut bytes = vec![0; self.file.metadata()?.len().min(32 << 20) as usize];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        verify_installed_page_path(self.path, &self.stamp)?;
+        Ok(bytes)
     }
 }
 

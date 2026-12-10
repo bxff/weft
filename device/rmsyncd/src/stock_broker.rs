@@ -919,6 +919,173 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires the isolated Paper Pro fixture and tablet Qt libraries"]
+    async fn paired_store_writes_with_stock_running_before_its_first_request() {
+        use crate::store::{sha256_hex, Store, WriteError};
+        use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+        use tokio::io::AsyncReadExt;
+
+        assert_eq!(std::env::var("WEFT_TEST_STOCK_STORE").as_deref(), Ok("1"));
+        for (kind, variable) in [
+            ("pid", "HOST_PID_NS"),
+            ("mnt", "HOST_MOUNT_NS"),
+            ("net", "HOST_NET_NS"),
+        ] {
+            assert_ne!(
+                fs::read_link(format!("/proc/self/ns/{kind}")).unwrap(),
+                PathBuf::from(std::env::var(variable).unwrap())
+            );
+        }
+        const DOC: &str = "11111111-1111-4111-a111-111111111111";
+        const PAGE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let root = Path::new(crate::native_capture::LIVE_ROOT);
+        for (path, label) in [
+            (root, "NATIVE"),
+            (Path::new("/home/root"), "HOME"),
+            (Path::new("/tmp"), "TMP"),
+            (Path::new("/run"), "RUN"),
+            (Path::new("/work"), "WORK"),
+        ] {
+            let m = fs::symlink_metadata(path).unwrap();
+            assert!(m.is_dir());
+            assert_eq!(
+                format!("{}:{}", m.dev(), m.ino()),
+                std::env::var(format!("WEFT_LAB_{label}")).unwrap()
+            );
+        }
+        let create = |path: &Path, bytes: &[u8]| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        };
+        fs::create_dir_all("/run/weft-sync-write-lab/store").unwrap();
+        fs::create_dir(root.join(DOC)).unwrap();
+        let metadata = root.join(format!("{DOC}.metadata"));
+        let content = root.join(format!("{DOC}.content"));
+        let native = root.join(DOC).join(format!("{PAGE}.rm"));
+        let tree = root.join(".tree");
+        let original_metadata =
+            br#"{"type":"DocumentType","visibleName":"Store fixture","parent":""}"#;
+        let original_content =
+            br#"{"fileType":"notebook","pages":["aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"]}"#;
+        create(&metadata, original_metadata);
+        create(&content, original_content);
+        create(&tree, b"stock index fixture");
+        let before = fs::read("/work/store-before.rm").unwrap();
+        let incoming = fs::read("/work/store-incoming.rm").unwrap();
+        let base = sha256_hex(&before);
+        create(&native, &before);
+        fs::set_permissions(&native, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let lease = Lease::acquire().unwrap();
+        let (mut worker, stock, stock_pid) = Session::start(Path::new("/usr/bin/rm-sync"), &lease)
+            .await
+            .unwrap();
+        let store = Store::new(root.to_owned());
+        for probe in [DOC, "--test-library-lock"] {
+            let mut qt = tokio::process::Command::new("/work/qt-lab-lock.bin")
+                .arg(probe)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut reply = [0; 7];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                qt.stdout.as_mut().unwrap().read_exact(&mut reply),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&reply, b"LOCKED\n");
+            let busy = store
+                .write_paired_page(DOC, PAGE, &base, &incoming, || {
+                    panic!("contended write reached journal")
+                })
+                .await;
+            assert!(
+                matches!(busy, Err(WriteError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            drop(qt.stdin.take());
+            assert!(qt.wait().await.unwrap().success());
+            assert_eq!(fs::read(&native).unwrap(), before);
+        }
+
+        let stale = store
+            .write_paired_page(DOC, PAGE, &base, &incoming, || {
+                fs::write(&content, br#"{"fileType":"notebook","pages":[]}"#)
+            })
+            .await;
+        assert!(
+            matches!(stale, Err(WriteError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(fs::read(&native).unwrap(), before);
+        fs::write(&content, original_content).unwrap();
+
+        let journal = Path::new("/work/store-install.json");
+        let started = tokio::time::Instant::now();
+        let revision = store
+            .write_paired_page(DOC, PAGE, &base, &incoming, || {
+                for probe in [DOC, "--test-library-lock"] {
+                    let status = std::process::Command::new("/work/qt-lab-lock.bin")
+                        .arg(probe)
+                        .stdin(Stdio::null())
+                        .status()?;
+                    assert_eq!(
+                        status.code(),
+                        Some(75),
+                        "Qt acquired a lock during a Store write"
+                    );
+                }
+                crate::store::atomic_write_durable(
+                    journal,
+                    format!("{}\n{}\n", base, sha256_hex(&incoming)).as_bytes(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(revision, sha256_hex(&incoming));
+        assert_eq!(fs::read(&native).unwrap(), incoming);
+        assert_eq!(fs::read(&metadata).unwrap(), original_metadata);
+        assert_eq!(fs::read(&content).unwrap(), original_content);
+        assert_eq!(fs::read(&tree).unwrap(), b"stock index fixture");
+        assert_eq!(
+            fs::metadata(&native).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::read_to_string(journal).unwrap(),
+            format!("{base}\n{revision}\n")
+        );
+        let control = fdo::DBusProxy::new(&stock).await.unwrap();
+        let stock = Proxy::new(&stock, NAME, PATH, IFACE).await.unwrap();
+        let work: Work = (vec![DOC.into()], Vec::new(), Vec::new(), false);
+        stock.call::<_, _, ()>("execute", &(work,)).await.unwrap();
+        let owner = control
+            .get_name_owner(NAME.try_into().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            control
+                .get_connection_unix_process_id(owner.as_ref().into())
+                .await
+                .unwrap(),
+            stock_pid
+        );
+        assert!(worker.stock_is_running().unwrap());
+        println!(
+            "Native Store write and post-write stock request used one worker, elapsed {} ms",
+            started.elapsed().as_millis()
+        );
+        worker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires genuine rm-sync with a disposable library and private buses"]
     async fn isolated_stock_worker_receives_a_request_from_the_pinned_editor() {
         let front_address = std::env::var("WEFT_TEST_EDITOR_BUS").unwrap();

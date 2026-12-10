@@ -175,6 +175,11 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(super) fn stock_is_running(&mut self) -> io::Result<bool> {
+        self.stock.try_wait().map(|exit| exit.is_none())
+    }
+
+    #[cfg(test)]
     pub(super) fn stock_pid(&self) -> u32 {
         self.stock.id().expect("running fixture worker")
     }
