@@ -497,11 +497,23 @@ fn scan(
     wake: StockWake,
     outbox: &mut Outbox,
     known: &mut CaptureStamps,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let root = directory(store)?;
+    // A folder's move changes the scope of its descendants without rewriting
+    // their metadata. Page-only wakes still scan just the changed pages.
+    let folder_changed = match &wake {
+        StockWake::Documents(docs) => docs.iter().any(|(id, pages)| {
+            pages.is_none()
+                && read_stable(&root, &format!("{id}.metadata"), MAX_CATALOGUE)
+                    .ok()
+                    .and_then(|(_, bytes)| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|metadata| metadata["type"] == "CollectionType")
+        }),
+        StockWake::FullScan => false,
+    };
     let docs = match wake {
-        StockWake::Documents(ids) => ids,
-        StockWake::FullScan => {
+        StockWake::Documents(ids) if !folder_changed => ids,
+        _ => {
             let mut ids = BTreeMap::new();
             for entry in fs::read_dir(store)? {
                 let name = entry?.file_name();
@@ -521,7 +533,7 @@ fn scan(
             eprintln!("stock observation: could not retain document {doc}: {e}");
         }
     }
-    Ok(())
+    Ok(folder_changed)
 }
 
 fn capture_id(name: &str) -> String {
@@ -935,8 +947,8 @@ pub async fn run(
             return Err(invalid("Weft pairing changed").into());
         }
         let previous = outbox.used;
-        scan(store, wake, &mut outbox, &mut known)?;
-        if outbox.used != previous {
+        let folder_changed = scan(store, wake, &mut outbox, &mut known)?;
+        if folder_changed || outbox.used != previous {
             dispatch.notify_one();
         }
     }
@@ -1339,6 +1351,26 @@ mod tests {
         assert_eq!(puts.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read_dir(&queue).unwrap().count(), 3);
         assert_eq!(fs::read(legacy).unwrap(), BYTES);
+
+        // Moving a folder alone leaves the child's metadata and ink untouched.
+        let move_folder = |parent: &str| {
+            fs::write(
+                store.join(format!("{PARENT_B}.metadata")),
+                format!(r#"{{"type":"CollectionType","parent":"{parent}"}}"#),
+            )
+            .unwrap();
+            StockWake::Documents(BTreeMap::from([(PARENT_B.into(), None)]))
+        };
+        assert!(scan(&store, move_folder(PARENT_A), &mut outbox, &mut known).unwrap());
+        let new_scope = parent_header(&BTreeSet::from([PARENT_A.into(), PARENT_B.into()]));
+        let new_capture = format!(
+            "{DOC}.{PAGE}.{}.{}",
+            sha256_hex(BYTES),
+            sha256_hex(new_scope.as_bytes()),
+        );
+        assert!(queue.join(&new_capture).is_file());
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 4);
+        fs::remove_file(queue.join(new_capture)).unwrap();
 
         // Stock delivered two folder moves before a queued page was sent.
         for (id, parent) in [(PARENT_A, PARENT_B), (PARENT_B, PARENT_A)] {
