@@ -48,6 +48,7 @@ async fn run(
     let pairing = root.join(cloud_identity(&config));
     crate::stock_observer::private_directory(&pairing)?;
     let boundary = open_separate_capture_directory(&pairing, library)?;
+    let catalogue_path = pairing.join("catalogue-state.json");
     let mut cloud = CloudState {
         recovery_root: Some(pairing),
         recovery_budget: Some(recovery::Budget::open(&root)?),
@@ -78,6 +79,28 @@ async fn run(
     );
     let mut publisher = notifications
         .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity, link));
+    let report_catalogue = async {
+        let Some(link) = notifications else { return std::future::pending().await };
+        let mut inventory = CloudState {
+            cloud_identity: cloud_identity(&config),
+            ..CloudState::default()
+        };
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if fs::read(config_path)? != config_bytes {
+                return Err(io::Error::other("Weft pairing changed"));
+            }
+            if !link.is_live() || free_bytes(&boundary)? <= STOCK_FREE_RESERVE {
+                continue;
+            }
+            if let Some(excluded) = fetch_exclusions(&client, &config).await {
+                push_catalogue(&state, &client, &config, &mut inventory, &catalogue_path, Some(&excluded),
+                    Some((config_path, &config_bytes))).await;
+            }
+        }
+    };
     let stage = async {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -119,7 +142,11 @@ async fn run(
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
     };
-    tokio::select! { result = stage => result.map_err(Into::into), _ = socket => Ok(()) }
+    tokio::select! {
+        result = stage => result.map_err(Into::into),
+        result = report_catalogue => result.map_err(Into::into),
+        _ = socket => Ok(()),
+    }
 }
 
 /// A cached marker never serves as an apply receipt. Repair changed or missing
@@ -170,7 +197,7 @@ pub(super) async fn sweep(
     let Some(raw) = fetch_exclusions(client, config).await else {
         return;
     };
-    let Ok(docs) = state.store.read_authoritative_documents() else {
+    let Ok(docs) = state.store.read_authoritative_documents(true) else {
         return;
     };
     if has_native_parent_cycle(&docs) {

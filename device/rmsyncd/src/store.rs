@@ -268,17 +268,17 @@ impl Store {
         let Ok(entries) = std::fs::read_dir(&self.xochitl_dir) else {
             return Vec::new();
         };
-        self.read_documents(entries.map(|entry| entry.map(|entry| entry.path())), false)
+        self.read_documents(entries.map(|entry| entry.map(|entry| entry.path())), false, false)
             .unwrap_or_default()
     }
 
-    /// A paired inventory can imply deletion. Any uncertain catalogue entry
-    /// withholds the whole report, while ordinary local listing remains best effort.
-    pub(crate) fn read_authoritative_documents(&self) -> io::Result<Vec<DocEntry>> {
+    /// Partial stock downloads may have metadata before content. Paired
+    /// reports can omit those entries without treating the omission as trash.
+    pub(crate) fn read_authoritative_documents(&self, paired: bool) -> io::Result<Vec<DocEntry>> {
         let directory = std::fs::metadata(&self.xochitl_dir)?;
         let generation = FileStamp::from_metadata(&directory);
         let entries = std::fs::read_dir(&self.xochitl_dir)?;
-        let docs = self.read_documents(entries.map(|entry| entry.map(|entry| entry.path())), true)?;
+        let docs = self.read_documents(entries.map(|entry| entry.map(|entry| entry.path())), true, paired)?;
         if generation.is_none()
             || generation != FileStamp::from_metadata(&std::fs::metadata(&self.xochitl_dir)?)
         {
@@ -293,13 +293,14 @@ impl Store {
             return None;
         }
         let path = self.xochitl_dir.join(format!("{id}.metadata"));
-        self.read_documents(std::iter::once(Ok(path)), false).ok()?.pop()
+        self.read_documents(std::iter::once(Ok(path)), false, false).ok()?.pop()
     }
 
     fn read_documents(
         &self,
         paths: impl Iterator<Item = io::Result<PathBuf>>,
         authoritative: bool,
+        paired: bool,
     ) -> io::Result<Vec<DocEntry>> {
         let mut out = Vec::new();
         for entry in paths {
@@ -325,7 +326,7 @@ impl Store {
                 }
             }
             let parsed = if authoritative {
-                read_inventory_metadata(&path)
+                read_inventory_file(&path, 4 << 20)
             } else {
                 std::fs::read(&path).and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
             };
@@ -351,6 +352,9 @@ impl Store {
                 continue;
             }
             let native_type = meta.get("type").and_then(|value| value.as_str());
+            if paired && !matches!(native_type, Some("DocumentType" | "CollectionType")) {
+                continue;
+            }
             if authoritative && matches!(native_type, Some("DocumentType" | "CollectionType"))
                 && (meta.get("parent").is_some_and(|value| !value.is_string())
                     || meta.get("visibleName").is_some_and(|value| !value.is_string())
@@ -393,10 +397,17 @@ impl Store {
             }
 
             let content_path = self.xochitl_dir.join(format!("{id}.content"));
-            let content: serde_json::Value = std::fs::read_to_string(&content_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(serde_json::Value::Null);
+            let content = if paired {
+                let Ok(content) = read_inventory_file(&content_path, 32 << 20) else {
+                    continue;
+                };
+                content
+            } else {
+                std::fs::read_to_string(&content_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(serde_json::Value::Null)
+            };
 
             let kind = match content.get("fileType").and_then(|v| v.as_str()) {
                 Some("pdf") => "pdf",
@@ -1884,22 +1895,21 @@ fn replace_document_file(path: &Path, bytes: &[u8], original: &str) -> std::io::
     })
 }
 
-fn read_inventory_metadata(path: &Path) -> io::Result<serde_json::Value> {
-    const MAX_METADATA: u64 = 4 << 20;
+fn read_inventory_file(path: &Path, limit: u64) -> io::Result<serde_json::Value> {
     let file = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
     let info = file.metadata()?;
-    if !info.is_file() || info.len() > MAX_METADATA {
+    if !info.is_file() || info.len() > limit {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue file"));
     }
     let mut bytes = Vec::new();
-    (&file).take(MAX_METADATA + 1).read_to_end(&mut bytes)?;
+    (&file).take(limit + 1).read_to_end(&mut bytes)?;
     if FileStamp::from_metadata(&info) != FileStamp::from_metadata(&file.metadata()?) {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "native metadata changed during read"));
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "native catalogue file changed during read"));
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if bytes.len() as u64 > MAX_METADATA || !value.is_object() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue metadata"));
+    if bytes.len() as u64 > limit || !value.is_object() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue JSON"));
     }
     Ok(value)
 }

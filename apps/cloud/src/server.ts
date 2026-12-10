@@ -1392,13 +1392,18 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ ok: true }, 200, retentionHeaders);
       }
 
-      if (path === "/api/documents" && req.method === "HEAD") {
+      // An older relay must reject paired reports rather than infer deletions.
+      const pairedCatalogue = path === "/api/paired/catalogue";
+      const inventoryRoute = path === "/api/documents" || pairedCatalogue;
+      if (inventoryRoute && req.method === "HEAD") {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         const headers = { ...CORS, "cache-control": "no-store" };
         if (!token) return new Response(null, { status: 403, headers });
         const inventory = store.deviceInventoryState(user, token);
         if (!inventory) return new Response(null, { status: 401, headers });
-        return new Response(null, { status: 204, headers: { ...headers, "x-weft-inventory-revision": inventory.revision } });
+        return new Response(null, { status: 204, headers: { ...headers,
+          "x-weft-inventory-revision": inventory.revision,
+        } });
       }
       if (path === "/api/documents" && req.method === "GET") {
         // The DAEMON (device) needs the full authoritative tree (it manages it);
@@ -1475,8 +1480,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           headers: { ...headers, "content-encoding": encoding },
         });
       }
-      if (path === "/api/documents" && req.method === "PUT") {
+      if (inventoryRoute && req.method === "PUT") {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        if (pairedCatalogue && !token) return json({ error: "requires device" }, 403);
         const deviceKey = token ? deviceKeyOf(req) : null;
         // Legacy clients omit the base. Bind their authority to the revision
         // present before the body streams so an older inventory cannot use
@@ -1489,8 +1495,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const inventoryHeaders = (revision: string) => ({
           "cache-control": "no-store", "x-weft-inventory-revision": revision,
         });
-        if (inventory && (offeredBase === null ? inventory.requiresBase : offeredBase !== inventory.revision)) {
+        const pairedScope = pairedCatalogue ? (req.headers.get("x-weft-catalogue-exclusions") ?? "") : undefined;
+        if (inventory && (offeredBase === null ? inventory.requiresBase || pairedCatalogue : offeredBase !== inventory.revision)) {
           return json({ error: "stale-inventory" }, 409, inventoryHeaders(inventory.revision));
+        }
+        if (inventory && pairedScope !== undefined && pairedScope !== store.syncExclusionsRevision(user)) {
+          return json({ error: "catalogue-scope-changed" }, 409, inventoryHeaders(inventory.revision));
         }
         const body = await readJson(req, MAX_JSON, touchDevice);
         if ("error" in body) return body.error;
@@ -1499,6 +1509,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const result = store.commitDeviceInventory(
             user, token, deviceKey, inventory.revision, offeredBase, body.text,
             freeWindow && req.headers.get("x-weft-sync-window") === "1",
+            pairedScope,
           );
           if (result.status === "closed") return json({ error: "account-closed" }, 410, deletionHeaders);
           if (result.status === "revoked") return json({ error: "unauthorized" }, 401);
@@ -1506,6 +1517,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             headers = inventoryHeaders(result.revision);
           }
           if (result.status === "stale") return json({ error: "stale-inventory" }, 409, headers);
+          if (result.status === "scope-changed") return json({ error: "catalogue-scope-changed" }, 409, headers);
+          if (result.status === "committed" && result.deferred) {
+            emit(user, { type: "doc.list.changed" });
+            return json({ ok: true }, 202, headers);
+          }
         } else {
           store.mergeDocuments(user, body.text, null);
         }

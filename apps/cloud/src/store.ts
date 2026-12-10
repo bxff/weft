@@ -2029,6 +2029,10 @@ export class CloudStore {
       .map((r) => r.doc);
   }
 
+  syncExclusionsRevision(user: string): string {
+    return new Bun.CryptoHasher("sha256").update(JSON.stringify(this.getSyncExclusions(user))).digest("hex");
+  }
+
   /** Excluded docs WITH their remembered display info, so the settings UI can
    *  render (and re-include) a doc even after the daemon dropped it from the
    *  cloud list. name/type/parent may be null for pre-migration rows. */
@@ -2053,8 +2057,15 @@ export class CloudStore {
     user: string,
     deviceKey: string,
     presentIds: string[],
+    preserveAbsent = false,
   ): void {
     this.db.transaction(() => {
+      const ins = this.db.query(
+        "INSERT OR IGNORE INTO device_excluded_present (user_id, device, doc) VALUES (?,?,?)",
+      );
+      for (const d of presentIds) ins.run(user, deviceKey, d);
+      if (preserveAbsent) return;
+
       const roots = new Set(this.getSyncExclusions(user));
       const knownHidden = this.catalogueExclusions(
         JSON.parse(this.getDocuments(user)).documents ?? [],
@@ -2075,10 +2086,6 @@ export class CloudStore {
           remove.run(user, deviceKey, doc);
         }
       }
-      const ins = this.db.query(
-        "INSERT OR IGNORE INTO device_excluded_present (user_id, device, doc) VALUES (?,?,?)",
-      );
-      for (const d of presentIds) ins.run(user, deviceKey, d);
       this.db.run(
         `DELETE FROM sync_exclusions WHERE user_id=?
            AND doc NOT IN (SELECT doc FROM device_excluded_present WHERE user_id=?)
@@ -3660,7 +3667,7 @@ export class CloudStore {
       // A pending full catalogue from that source must take a fresh base.
       const inventory = this.deviceInventoryState(user, token);
       if (!inventory) throw new Error("Discovery device lost inventory authority");
-      this.advanceDeviceInventory(user, token, inventory.requiresBase);
+      this.advanceDeviceInventory(user, token, inventory.requiresBase, inventory.paired);
       checkQuota(usage, this.usageBytes(user, "created"));
       return "created" as const;
     });
@@ -5874,47 +5881,55 @@ export class CloudStore {
      *  (merge-only, no deletion authority). */
     deviceKey: string | null,
   ): string {
-    return this.db.transaction(() => this.mergeDocumentsLocked(userId, incomingJson, deviceKey)).immediate();
+    return this.db.transaction(() => this.mergeDocumentsLocked(userId, incomingJson, deviceKey).json).immediate();
   }
 
-  deviceInventoryState(user: string, token: string): { revision: string; requiresBase: boolean } | null {
+  deviceInventoryState(user: string, token: string): { revision: string; requiresBase: boolean; paired: boolean } | null {
     const stored = this.db.query<{ inventory_revision: string }, [string, string]>(
       "SELECT inventory_revision FROM device_tokens WHERE user_id=? AND token=?",
     ).get(user, token)?.inventory_revision;
     if (stored === undefined) return null;
     // Keep capability durable without changing the wire UUID or adding
     // another column. Existing revisions and restored legacy rows are plain.
-    return stored.startsWith("v1:")
-      ? { revision: stored.slice(3), requiresBase: true }
-      : { revision: stored, requiresBase: false };
+    const paired = stored.startsWith("v2:");
+    const requiresBase = paired || stored.startsWith("v1:");
+    return { revision: requiresBase ? stored.slice(3) : stored, requiresBase, paired };
   }
 
-  private advanceDeviceInventory(user: string, token: string, requiresBase: boolean): string {
+  private advanceDeviceInventory(user: string, token: string, requiresBase: boolean, paired = false): string {
     const revision = crypto.randomUUID();
     this.db.run(
       "UPDATE device_tokens SET inventory_revision=? WHERE user_id=? AND token=?",
-      [requiresBase ? `v1:${revision}` : revision, user, token],
+      [paired ? `v2:${revision}` : requiresBase ? `v1:${revision}` : revision, user, token],
     );
     return revision;
   }
 
   commitDeviceInventory(
     user: string, token: string, deviceKey: string, base: string, offeredBase: string | null,
-    incomingJson: string, seedRetention: boolean,
-  ): { status: "closed" | "revoked" } | { status: "stale" | "committed"; revision: string } {
+    incomingJson: string, seedRetention: boolean, pairedScope?: string,
+  ): { status: "closed" | "revoked" } | { status: "stale" | "scope-changed"; revision: string }
+    | { status: "committed"; revision: string; deferred: boolean } {
     return this.db.transaction(() => {
       if (this.isAccountFenced(user)) return { status: "closed" } as const;
       const current = this.deviceInventoryState(user, token);
       if (current === null) return { status: "revoked" } as const;
+      const paired = pairedScope !== undefined;
+      if (paired && pairedScope !== this.syncExclusionsRevision(user)) {
+        return { status: "scope-changed", revision: current.revision } as const;
+      }
       if (current.revision !== base ||
-          (offeredBase === null ? current.requiresBase : offeredBase !== current.revision)) {
+          (offeredBase === null ? current.requiresBase || paired : offeredBase !== current.revision)) {
         return { status: "stale", revision: current.revision } as const;
       }
 
       const priorIds = seedRetention
         ? new Set<string>(JSON.parse(this.getDocuments(user)).documents.map((doc: { id: string }) => doc.id))
         : null;
-      this.mergeDocumentsLocked(user, incomingJson, deviceKey);
+      // Stock can unload an entry without deleting it. Keep this rule even
+      // if the tablet later retries with an older companion.
+      const preserveAbsent = paired || current.paired;
+      const { deferred, observed } = this.mergeDocumentsLocked(user, incomingJson, deviceKey, preserveAbsent);
       const report = JSON.parse(incomingJson) as {
         documents?: { id?: unknown; lastOpened?: unknown }[];
         excludedInfo?: { id?: unknown; name?: unknown; type?: unknown; parent?: unknown }[];
@@ -5922,7 +5937,7 @@ export class CloudStore {
       if (priorIds && Array.isArray(report?.documents)) {
         this.seedRetentionDocuments(user, report.documents.filter(
           (doc): doc is { id: string; lastOpened?: unknown } =>
-            typeof doc?.id === "string" && !priorIds.has(doc.id),
+            typeof doc?.id === "string" && !priorIds.has(doc.id) && (!preserveAbsent || observed.has(doc.id)),
         ), Date.now());
       }
       if (Array.isArray(report?.excludedInfo)) {
@@ -5935,14 +5950,14 @@ export class CloudStore {
           }] : [],
         );
         this.backfillExclusionInfo(user, entries);
-        this.reconcileExcludedPresence(user, deviceKey, entries.map(entry => entry.id));
+        this.reconcileExcludedPresence(user, deviceKey, entries.map(entry => entry.id), preserveAbsent);
       }
-      const revision = this.advanceDeviceInventory(user, token, offeredBase !== null);
-      return { status: "committed", revision } as const;
+      const revision = this.advanceDeviceInventory(user, token, offeredBase !== null, preserveAbsent);
+      return { status: "committed", revision, deferred } as const;
     }).immediate();
   }
 
-  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null): string {
+  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null, preserveAbsent = false) {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
@@ -6166,6 +6181,45 @@ export class CloudStore {
     for (const d of stored) {
       if (isDoc(d)) merged.set(d.id, d);
     }
+    const connected = new Set<string>();
+    const pendingFolders = new Map<string, Doc>();
+    if (preserveAbsent) {
+      const children = new Map<string, (typeof incoming)[number][]>();
+      const queue: typeof incoming = [];
+      for (const doc of incoming) {
+        if (typeof doc.parent !== "string" || doc.deleted === true) continue;
+        const parent = merged.get(doc.parent);
+        if (doc.parent === "" || (parent?.type === "folder" && parent.deleted !== true)) {
+          queue.push(doc);
+        } else {
+          const siblings = children.get(doc.parent) ?? [];
+          siblings.push(doc);
+          children.set(doc.parent, siblings);
+        }
+      }
+      // An unseen parent can arrive in a later stock download. Defer its
+      // subtree before recording any report, so the same move can retry.
+      for (const doc of queue) {
+        if (connected.has(doc.id)) continue;
+        connected.add(doc.id);
+        if (doc.type === "folder" && merged.get(doc.id)?.deleted !== true) {
+          pendingFolders.set(doc.id, doc);
+          for (const child of children.get(doc.id) ?? []) queue.push(child);
+        }
+      }
+    }
+    let deferred = preserveAbsent && connected.size !== incoming.length;
+    const canPlace = (id: string, destination: unknown): boolean => {
+      const seen = new Set([id]);
+      let parent = destination;
+      while (typeof parent === "string" && parent !== "" && !seen.has(parent)) {
+        const folder = merged.get(parent) ?? pendingFolders.get(parent);
+        if (folder?.type !== "folder" || folder.deleted === true) return false;
+        seen.add(parent);
+        parent = folder.parent;
+      }
+      return parent === "";
+    };
     const importedPdfs = new Map(this.db.query<{ doc: string; pdf_sha256: string; pdf_pages: number }, [string]>(
       "SELECT doc,pdf_sha256,pdf_pages FROM document_imports WHERE user_id=? AND pdf_sha256 IS NOT NULL",
     ).all(userId).map(record => [record.doc, record]));
@@ -6173,8 +6227,18 @@ export class CloudStore {
     const previouslyExcluded = deviceKey
       ? this.catalogueExclusions(stored, new Set(excludedIds))
       : new Set<string>();
+    const pairedExclusions = preserveAbsent && excludedIds.size
+      ? this.catalogueExclusions([...stored, ...incoming], new Set(excludedIds))
+      : undefined;
     const incomingIds = new Set<string>();
     for (const d of incoming) {
+      if (preserveAbsent && !connected.has(d.id)) continue;
+      if (pairedExclusions?.has(d.id)) continue;
+      const prev = merged.get(d.id);
+      if (preserveAbsent && !prev && !canPlace(d.id, d.parent)) {
+        deferred = true;
+        continue;
+      }
       incomingIds.add(d.id);
       if (deviceKey) {
         const blanks = blankTemplates.get(d.id);
@@ -6197,7 +6261,6 @@ export class CloudStore {
           lastModified,
         });
       }
-      const prev = merged.get(d.id);
       const catalogue = deviceKey ? notebookPageIds(d) : null;
       const deletedIds = deletedSidecar.get(d.id);
       const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
@@ -6206,7 +6269,13 @@ export class CloudStore {
       const prior = priorReports?.get(d.id)?.pages;
       if (prev) {
         const result = mergeDoc(d.id, prev, d, catalogue, nativeDeletes);
-        if (previouslyExcluded.has(d.id) && !priorExcluded?.get(d.id) && prev.parent !== result.parent) {
+        const invalidMove = preserveAbsent && prev.parent !== result.parent && !canPlace(d.id, result.parent);
+        if (invalidMove) {
+          deferred = true;
+          // The same move may be valid once the missing detach arrives.
+          reportedMetadata.get(d.id)!.parent = priorReports?.get(d.id)?.metadata?.parent;
+        }
+        if (invalidMove || (previouslyExcluded.has(d.id) && !priorExcluded?.get(d.id) && prev.parent !== result.parent)) {
           // A sibling's stale location cannot lift an exclusion fence, even
           // when it also reports an unrelated edit with a newer clock.
           result.parent = prev.parent;
@@ -6294,7 +6363,12 @@ export class CloudStore {
         if (!doc || !boundary || !excludedAncestors.has(id)) continue;
         // An omitted intermediate may exist only on the tablet. Attach to
         // the known exclusion boundary without importing the private row.
-        repairParent(doc, merged.get(parent)?.type === "folder" ? parent : boundary);
+        const destination = merged.get(parent)?.type === "folder" ? parent : boundary;
+        if (preserveAbsent && !canPlace(id, destination)) {
+          deferred = true;
+          continue;
+        }
+        repairParent(doc, destination);
         this.db.run(
           `INSERT INTO device_excluded_present(user_id, device, doc, verified_ancestry) VALUES (?,?,?,1)
            ON CONFLICT(user_id, device, doc) DO UPDATE SET verified_ancestry=1`,
@@ -6320,7 +6394,7 @@ export class CloudStore {
       //
       // create:true docs stay protected as before: web-created, not yet
       // materialized on this tablet, absent by definition.
-      const manifest = this.deviceManifest(userId, deviceKey);
+      const manifest = preserveAbsent ? undefined : this.deviceManifest(userId, deviceKey);
       // NO upgrade seeding (re-audit panel): seeding a fresh manifest from
       // the full cloud tree let the FIRST post-upgrade push (the daemon's
       // startup push runs before any pull materializes sibling docs)
@@ -6335,7 +6409,7 @@ export class CloudStore {
       // tombstoning one would propagate a TRASH to the tablet that still
       // has it. Excluded absences drop the cloud row (the old hide
       // behavior); only non-excluded absences are real deletions.
-      for (const [id, doc] of [...merged.entries()]) {
+      if (manifest) for (const [id, doc] of merged) {
         // A valid identity sidecar describes a present, filtered item.
         if (incomingIds.has(id) || excludedReports.has(id)) continue;
         // Imported PDFs retain create for sibling tablets even after the
@@ -6356,7 +6430,7 @@ export class CloudStore {
         userId,
         deviceKey,
         [...incomingIds],
-        reportedCatalogues, reportedMetadata,
+        reportedCatalogues, reportedMetadata, preserveAbsent,
       );
     }
 
@@ -6396,7 +6470,7 @@ export class CloudStore {
       this.db.run("UPDATE documents SET retired_notebook_pages=? WHERE user_id=?",
         [JSON.stringify(Object.fromEntries(retired)), userId]);
     }
-    return json;
+    return { json, deferred, observed: incomingIds };
   }
 
   private deviceReports(userId: string, deviceKey: string) {
@@ -6435,14 +6509,17 @@ export class CloudStore {
     docs: string[],
     catalogues: Map<string, string[]>,
     metadata: Map<string, DeviceMetadataReport>,
+    preserveAbsent: boolean,
   ): void {
     this.db.transaction(() => {
-      this.db.run(
+      if (!preserveAbsent) this.db.run(
         "DELETE FROM device_doc_manifests WHERE user_id=? AND device=?",
         [userId, deviceKey],
       );
       const ins = this.db.query(
-        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc, page_catalogue, reported_metadata) VALUES (?,?,?,?,?)",
+        `INSERT INTO device_doc_manifests (user_id, device, doc, page_catalogue, reported_metadata)
+         VALUES (?,?,?,?,?) ON CONFLICT(user_id, device, doc) DO UPDATE SET
+         page_catalogue=excluded.page_catalogue, reported_metadata=excluded.reported_metadata`,
       );
       for (const d of docs) {
         const catalogue = catalogues.get(d);

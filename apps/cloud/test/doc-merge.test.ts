@@ -443,6 +443,65 @@ test("device inventory revisions reject delayed snapshots and recheck authority 
   }
 });
 
+test("paired inventory reconciles reported notebooks and preserves absent ones across retries and rollback", async () => {
+  const server = startCloud({ port: 0 });
+  const account = "paired-catalogue";
+  const token = server.store.mintDeviceToken(account, "tablet");
+  const revision = (reply: Response) => reply.headers.get("x-weft-inventory-revision")!;
+  const scope = server.store.syncExclusionsRevision(account);
+  const send = (method: string, documents: Doc[] = [], base?: string, paired = false,
+    exclusions = scope, excludedInfo: Doc[] = []) =>
+    server.fetch(new Request(`http://localhost/api/${paired ? "paired/catalogue" : "documents"}`, {
+      method, headers: {
+        "x-device-token": token,
+        ...(base && { "x-weft-inventory-base": base }),
+        ...(paired && { "x-weft-catalogue-exclusions": exclusions }),
+      },
+      ...(method === "PUT" && { body: JSON.stringify({ documents, excludedInfo }) }),
+    }));
+  const first = { id: "first", name: "First", parent: "", type: "notebook", lastModified: 10 };
+  const absent = { ...first, id: "absent", name: "Offline copy" };
+  const outer = { id: "outer", name: "Outer", parent: "", type: "folder", lastModified: 10 };
+  const folder = { ...outer, id: "folder", name: "Folder", parent: outer.id, lastModified: 11 };
+  try {
+    expect(revision(await send("HEAD", [], undefined, true))).toBe("0");
+    expect((await send("PUT", [first], undefined, true)).status).toBe(409);
+    const seeded = await send("PUT", [first, absent, outer], "0");
+    const moved = { ...first, parent: folder.id, lastModified: 11 };
+    server.store.setSyncExclusions(account, [folder.id]);
+    expect((await send("PUT", [moved, folder], revision(seeded), true)).status).toBe(409);
+    server.store.setSyncExclusions(account, []);
+    const deferred = await send("PUT", [moved], revision(seeded), true);
+    expect(deferred.status).toBe(202);
+    expect(JSON.parse(server.store.getDocuments(account)).documents.find((doc: Doc) => doc.id === first.id).parent).toBe("");
+    const paired = await send("PUT", [moved, folder], revision(deferred), true);
+    expect(paired.status).toBe(200);
+    const cycle = await send("PUT", [{ ...outer, parent: folder.id, lastModified: 12 }], revision(paired), true);
+    expect(cycle.status).toBe(202);
+    const rollback = await send("PUT", [moved, folder], revision(cycle));
+    expect(rollback.status).toBe(200);
+    expect(server.store.deviceInventoryState(account, token)?.paired).toBe(true);
+
+    server.store.setSyncExclusions(account, [folder.id, "unloaded-private"]);
+    const currentScope = server.store.syncExclusionsRevision(account);
+    const scoped = await send("PUT", [{ ...moved, parent: "", name: "Stale rename", lastModified: 13 }],
+      revision(rollback), true, currentScope, [{ ...outer, parent: folder.id }, { ...folder, parent: "" }]);
+    expect(scoped.status).toBe(202);
+    expect(server.store.getSyncExclusions(account)).toEqual([folder.id, "unloaded-private"]);
+    const entries = JSON.parse(server.store.getDocuments(account)).documents;
+    expect(entries.find((doc: Doc) => doc.id === first.id)).toMatchObject({ parent: folder.id, name: first.name });
+    expect(entries.find((doc: Doc) => doc.id === folder.id)?.parent).toBe(outer.id);
+    expect(entries.find((doc: Doc) => doc.id === outer.id)?.parent).toBe("");
+    expect(entries.find((doc: Doc) => doc.id === absent.id)).toMatchObject({ name: absent.name });
+    expect(entries.some((doc: Doc) => doc.deleted === true)).toBe(false);
+    const deviceKey = new Bun.CryptoHasher("sha256").update(token).digest("hex");
+    expect(server.store.deviceManifest(account, deviceKey).has(absent.id)).toBe(true);
+  } finally {
+    server.stop();
+    server.store.close();
+  }
+});
+
 test("an EMPTY authoritative push never wipes the library (malformed body / factory-reset guard)", () => {
   const s = freshStore();
   put(s, [

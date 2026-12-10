@@ -3580,6 +3580,14 @@ fn has_native_parent_cycle(docs: &[crate::store::DocEntry]) -> bool {
 const INVENTORY_REVISION: &str = "x-weft-inventory-revision";
 const INVENTORY_BASE: &str = "x-weft-inventory-base";
 
+fn catalogue_route(paired: bool) -> &'static str {
+    if paired {
+        "/api/paired/catalogue"
+    } else {
+        "/api/documents"
+    }
+}
+
 fn inventory_revision(response: &reqwest::Response) -> Option<String> {
     let mut values = response.headers().get_all(INVENTORY_REVISION).iter();
     let value = values.next()?.to_str().ok()?;
@@ -3600,6 +3608,7 @@ async fn pin_inventory(
     config: &CloudConfig,
     cloud: &mut CloudState,
     state_path: &PathBuf,
+    paired: bool,
 ) -> bool {
     if cloud.inventory_capability_pending && !save(state_path, cloud) {
         return false;
@@ -3607,7 +3616,7 @@ async fn pin_inventory(
     if cloud.inventory_protocol.is_some() {
         return true;
     }
-    let Ok(response) = client.head(format!("{}/api/documents", config.url))
+    let Ok(response) = client.head(format!("{}{}", config.url, catalogue_route(paired)))
         .header("x-device-token", &config.token).send().await
     else {
         return false;
@@ -3620,7 +3629,7 @@ async fn pin_inventory(
     }
     // Older routers either leave HEAD unsupported or automatically use the
     // ordinary GET route. After a revision has been seen, neither is safe.
-    if !cloud.inventory_revision_required
+    if !paired && !cloud.inventory_revision_required
         && !response.headers().contains_key(INVENTORY_REVISION)
         && matches!(response.status(),
             reqwest::StatusCode::OK | reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED)
@@ -3650,7 +3659,20 @@ async fn push_documents(
     state_path: &PathBuf,
     exclusions: Option<&std::collections::HashSet<String>>,
 ) -> bool {
-    if !pin_inventory(client, config, cloud, state_path).await {
+    push_catalogue(state, client, config, cloud, state_path, exclusions, None).await
+}
+
+async fn push_catalogue(
+    state: &AppState,
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    cloud: &mut CloudState,
+    state_path: &PathBuf,
+    exclusions: Option<&std::collections::HashSet<String>>,
+    paired_config: Option<(&Path, &[u8])>,
+) -> bool {
+    let paired = paired_config.is_some();
+    if !pin_inventory(client, config, cloud, state_path, paired).await {
         return false;
     }
     let base = match &cloud.inventory_protocol {
@@ -3658,7 +3680,16 @@ async fn push_documents(
         Some(InventoryProtocol::Legacy) => None,
         None => return false,
     };
-    let mut docs = match state.store.read_authoritative_documents() {
+    let inventory = if paired {
+        let store = state.store.clone();
+        match tokio::task::spawn_blocking(move || store.read_authoritative_documents(true)).await {
+            Ok(result) => result,
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    } else {
+        state.store.read_authoritative_documents(false)
+    };
+    let mut docs = match inventory {
         Ok(docs) => docs,
         Err(error) => {
             eprintln!("cloud: incomplete native catalogue, deferring inventory ({error})");
@@ -3762,7 +3793,7 @@ async fn push_documents(
     let payload = body.to_string();
     let digest = (
         cloud.cloud_identity.clone(),
-        crate::store::sha256_hex(payload.as_bytes()),
+        crate::store::sha256_hex(format!("{paired}:{payload}").as_bytes()),
     );
     if reported_bases.is_empty() && LAST_DOC_PUSH
         .lock()
@@ -3772,12 +3803,22 @@ async fn push_documents(
         return true;
     }
     let mut request = client
-        .put(format!("{}/api/documents", config.url))
+        .put(format!("{}{}", config.url, catalogue_route(paired)))
         .header("x-device-token", &config.token)
         .header("x-weft-sync-window", "1")
         .header("content-type", "application/json");
     if let Some(base) = &base {
         request = request.header(INVENTORY_BASE, base);
+    }
+    if let Some((path, expected)) = paired_config {
+        if !std::fs::read(path).is_ok_and(|current| current == expected) {
+            return false;
+        }
+        let Some(exclusions) = exclusions else { return false };
+        let mut ordered: Vec<_> = exclusions.iter().collect();
+        ordered.sort_unstable();
+        let Ok(encoded) = serde_json::to_vec(&ordered) else { return false };
+        request = request.header("x-weft-catalogue-exclusions", crate::store::sha256_hex(&encoded));
     }
     let reply = request.body(payload).send().await;
     let revision = reply.as_ref().ok().and_then(inventory_revision);
@@ -3788,6 +3829,12 @@ async fn push_documents(
     if ok {
         if let Some(revision) = revision {
             cloud.inventory_protocol = Some(InventoryProtocol::Guarded(revision));
+        }
+        if reply.as_ref().is_ok_and(|response| response.status() == reqwest::StatusCode::ACCEPTED) {
+            // A missing parent can arrive through another tablet. Keep the
+            // report retryable even when its serialized body has not changed.
+            *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = None;
+            return false;
         }
         *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = Some(digest);
         if !reported_bases.is_empty() {
