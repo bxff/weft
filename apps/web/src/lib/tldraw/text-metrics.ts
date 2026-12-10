@@ -221,8 +221,12 @@ function spanFontKey(m: StyleMetrics, span?: SpanStyle): string {
     if (m.fontKey === 'sansRegular' || m.fontKey === 'sansMedium') {
         return span.italic ? (span.bold ? 'sansBoldItalic' : 'sansItalic') : 'sansBold'
     }
-    if (m.fontKey === 'serifSmall' && span.bold) return 'serifSmallBold'
-    return m.fontKey // serif italics keep regular metrics
+    if (m.fontKey === 'serifSmall') {
+        const italicKey = span.bold ? 'serifSmallBoldItalic' : 'serifSmallItalic'
+        if (span.italic && nativeFontProfile?.staticAdvances[italicKey]) return italicKey
+        if (span.bold) return 'serifSmallBold'
+    }
+    return m.fontKey
 }
 
 const PROFILE_ADVANCE_TABLE: Record<number, string> = {
