@@ -546,6 +546,7 @@ fn capture_doc(
     Ok(())
 }
 
+#[cfg(test)]
 fn scan(
     store: &Path,
     wake: StockWake,
@@ -553,12 +554,22 @@ fn scan(
     known: &mut CaptureStamps,
 ) -> io::Result<bool> {
     let root = directory(store)?;
+    scan_pinned(store, &root, wake, outbox, known)
+}
+
+fn scan_pinned(
+    _store: &Path,
+    root: &File,
+    wake: StockWake,
+    outbox: &mut Outbox,
+    known: &mut CaptureStamps,
+) -> io::Result<bool> {
     // A folder's move changes the scope of its descendants without rewriting
     // their metadata. Page-only wakes still scan just the changed pages.
     let folder_changed = match &wake {
         StockWake::Documents(docs) => docs.iter().any(|(id, pages)| {
             pages.is_none()
-                && read_stable(&root, &format!("{id}.metadata"), MAX_CATALOGUE)
+                && read_stable(root, &format!("{id}.metadata"), MAX_CATALOGUE)
                     .ok()
                     .and_then(|(_, bytes)| serde_json::from_slice::<Value>(&bytes).ok())
                     .is_some_and(|metadata| metadata["type"] == "CollectionType")
@@ -569,7 +580,11 @@ fn scan(
         StockWake::Documents(ids) if !folder_changed => ids,
         _ => {
             let mut ids = BTreeMap::new();
-            for entry in fs::read_dir(store)? {
+            #[cfg(target_os = "linux")]
+            let entries = fs::read_dir(format!("/proc/self/fd/{}", AsRawFd::as_raw_fd(root)))?;
+            #[cfg(not(target_os = "linux"))]
+            let entries = fs::read_dir(_store)?;
+            for entry in entries {
                 let name = entry?.file_name();
                 if let Some(id) = name
                     .to_str()
@@ -583,7 +598,7 @@ fn scan(
         }
     };
     for (doc, pages) in docs {
-        if let Err(e) = capture_doc(&root, &doc, pages.as_ref(), outbox, known) {
+        if let Err(e) = capture_doc(root, &doc, pages.as_ref(), outbox, known) {
             eprintln!("stock observation: could not retain document {doc}: {e}");
         }
     }
@@ -917,13 +932,37 @@ pub async fn run(
     config_path: &Path,
     events: StockEvents,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    observe(store, config_path, events, None).await
+}
+
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) async fn retain_isolated(
+    store: &Path,
+    root: &File,
+    config_path: &Path,
+    events: StockEvents,
+    retention: &Path,
+    pairing_config: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    observe(store, config_path, events, Some((retention, root, pairing_config))).await
+}
+
+async fn observe(
+    store: &Path,
+    config_path: &Path,
+    events: StockEvents,
+    retention: Option<(&Path, &File, &[u8])>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let original = fs::read(config_path)?;
+    if retention.is_some_and(|(_, _, expected)| original != expected) {
+        return Err(invalid("Weft pairing changed before isolated capture").into());
+    }
     let config: CloudConfig = serde_json::from_slice(&original)?;
-    let client = StockIntake::new(&config)?;
-    let parent = config_path
-        .parent()
+    let client = retention.is_none().then(|| StockIntake::new(&config)).transpose()?;
+    let parent = retention.map(|(path, _, _)| path).or_else(|| config_path.parent())
         .ok_or_else(|| invalid("missing Weft configuration directory"))?;
     let _parent = crate::native_capture::open_separate_capture_directory(parent, store)?;
+    let pinned = match retention { Some((_, root, _)) => root.try_clone()?, None => directory(store)? };
     let pairing = sha256_hex(&serde_json::to_vec(&[&config.url, &config.token])?);
     let path = parent.join(format!("stock-outbox-{pairing}"));
     private_directory(&path)?;
@@ -990,6 +1029,7 @@ pub async fn run(
     let send_original = original.clone();
     let sender_ownership = outbox.directory.clone();
     let sender = tokio::spawn(async move {
+        let Some(client) = client else { return std::future::pending().await };
         let _ownership = sender_ownership;
         loop {
             if fs::read(&send_config)? != send_original {
@@ -1035,14 +1075,22 @@ pub async fn run(
         if fs::read(config_path)? != original {
             return Err(invalid("Weft pairing changed").into());
         }
+        let previous_root = pinned.metadata()?;
+        let named_root = directory(store)?.metadata()?;
+        if (previous_root.dev(), previous_root.ino()) != (named_root.dev(), named_root.ino()) {
+            return Err(invalid("observed library directory changed").into());
+        }
         if outbox.asset_archive.is_none() && matches!(wake, StockWake::FullScan) {
-            match private_directory(&asset_path).and_then(|_| StockAssetArchive::open(&asset_path, store)) {
+            match private_directory(&asset_path).and_then(|_| StockAssetArchive::open(&asset_path, store)).and_then(|archive| {
+                archive.check_library(&pinned)?;
+                Ok(archive)
+            }) {
                 Ok(archive) => outbox.asset_archive = Some(archive),
                 Err(error) => eprintln!("stock observation: asset recovery is unavailable ({error}); retrying"),
             }
         }
         let previous = outbox.used;
-        let folder_changed = scan(store, wake, &mut outbox, &mut known)?;
+        let folder_changed = scan_pinned(store, &pinned, wake, &mut outbox, &mut known)?;
         if folder_changed || outbox.used != previous {
             dispatch.notify_one();
         }
@@ -1068,6 +1116,53 @@ mod tests {
     const BYTES: &[u8] = b"fixture native page bytes";
     const PARENT_A: &str = "44444444-4444-4444-a444-444444444444";
     const PARENT_B: &str = "55555555-5555-4555-a555-555555555555";
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    #[tokio::test]
+    async fn isolated_retention_keeps_matching_page_ids_in_separate_outboxes() {
+        use crate::stock_events::broker_wakes;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let editor = workspace.path().join("editor");
+        let stock = workspace.path().join("stock");
+        let editor_state = workspace.path().join("editor-retention");
+        let stock_state = workspace.path().join("stock-retention");
+        for path in [&editor, &stock, &editor_state, &stock_state] {
+            private_directory(path).unwrap();
+        }
+        notebook(&editor, DOC);
+        notebook(&stock, DOC);
+        let stock_bytes = b"separate stock version";
+        fs::write(stock.join(DOC).join(format!("{PAGE}.rm")), stock_bytes).unwrap();
+        let config_path = workspace.path().join("cloud.json");
+        let config = br#"{"url":"not an HTTP URL","token":"fixture"}"#;
+        fs::write(&config_path, config).unwrap();
+        let cloud: CloudConfig = serde_json::from_slice(config).unwrap();
+        assert!(StockIntake::new(&cloud).is_err());
+        let pairing = sha256_hex(&serde_json::to_vec(&[cloud.url, cloud.token]).unwrap());
+        let editor_root = directory(&editor).unwrap();
+        let stock_root = directory(&stock).unwrap();
+        let (editor_events, _) = broker_wakes();
+        let (stock_events, _) = broker_wakes();
+        let editor_observed = retain_isolated(&editor, &editor_root, &config_path, editor_events, &editor_state, config);
+        let stock_observed = retain_isolated(&stock, &stock_root, &config_path, stock_events, &stock_state, config);
+        let has_capture = |state: &Path, bytes: &[u8]| {
+            let context = sha256_hex(b"root");
+            let path = state.join(format!("stock-outbox-{pairing}/{DOC}.{PAGE}.{}.{context}", sha256_hex(bytes)));
+            fs::read(path).is_ok_and(|saved| saved.strip_prefix(b"root\n") == Some(bytes))
+        };
+        tokio::select! {
+            result = editor_observed => panic!("editor retention exited: {result:?}"),
+            result = stock_observed => panic!("stock retention exited: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), async {
+                while !has_capture(&editor_state, BYTES) || !has_capture(&stock_state, stock_bytes) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.unwrap(),
+        }
+        assert!(!has_capture(&editor_state, stock_bytes));
+        assert!(!has_capture(&stock_state, BYTES));
+    }
 
     fn notebook(root: &Path, doc: &str) {
         fs::create_dir(root.join(doc)).unwrap();

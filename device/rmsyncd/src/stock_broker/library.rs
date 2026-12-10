@@ -1,10 +1,13 @@
 //! Give stock its own native files while retaining the vendor's normal paths.
 
 use std::ffi::{CStr, CString};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{MetadataExt, OpenOptionsExt},
+};
 use std::path::{Path, PathBuf};
 
 use crate::native_capture::open_stock_library;
@@ -20,7 +23,7 @@ pub(super) struct StockLibrary {
     path: PathBuf,
     live: PathBuf,
     root: File,
-    native_id: DirectoryId,
+    editor_root: File,
 }
 
 impl StockLibrary {
@@ -30,9 +33,14 @@ impl StockLibrary {
                 "stock and editor libraries require canonical paths",
             ));
         }
+        reject_archive(path)?;
         let root = open_stock_library(path, live)?;
+        let editor_root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(live)?;
         let metadata = root.metadata()?;
-        let native_id = identity(&fs::metadata(live)?);
+        let native_id = identity(&editor_root.metadata()?);
         if metadata.dev() != native_id.0 || identity(&metadata) == native_id {
             return Err(invalid(
                 "stock library must be a private directory on the tablet data volume",
@@ -48,7 +56,7 @@ impl StockLibrary {
             path: path.into(),
             live: live.into(),
             root,
-            native_id,
+            editor_root,
         })
     }
 
@@ -56,8 +64,9 @@ impl StockLibrary {
         let source = CString::new(self.path.as_os_str().as_bytes())?;
         let target = CString::new(self.live.as_os_str().as_bytes())?;
         let stock_id = identity(&self.root.metadata()?);
+        let native_id = identity(&self.editor_root.metadata()?);
         if identity(&fs::symlink_metadata(&self.path)?) != stock_id
-            || identity(&fs::symlink_metadata(&self.live)?) != self.native_id
+            || identity(&fs::symlink_metadata(&self.live)?) != native_id
         {
             return Err(invalid("stock or editor library moved"));
         }
@@ -65,14 +74,36 @@ impl StockLibrary {
             source,
             target,
             stock_id,
-            native_id: self.native_id,
+            native_id,
         })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn directory(&self) -> &File {
+        &self.root
+    }
+
+    pub(super) fn editor_directory(&self) -> &File {
+        &self.editor_root
+    }
+
+    pub(super) fn retention_key(&self) -> io::Result<String> {
+        let mut key = self.path.as_os_str().as_bytes().to_vec();
+        for root in [&self.root, &self.editor_root] {
+            let DirectoryId(device, inode) = identity(&root.metadata()?);
+            key.extend_from_slice(&device.to_le_bytes());
+            key.extend_from_slice(&inode.to_le_bytes());
+        }
+        Ok(crate::store::sha256_hex(&key))
     }
 
     pub(super) fn verify_child(&self, pid: u32) -> io::Result<()> {
         let process = PathBuf::from(format!("/proc/{pid}"));
         if self.worker_view(pid)? != identity(&self.root.metadata()?)
-            || identity(&fs::metadata(&self.live)?) != self.native_id
+            || identity(&fs::metadata(&self.live)?) != identity(&self.editor_root.metadata()?)
             || identity(&fs::metadata(process.join("ns/mnt"))?)
                 == identity(&fs::metadata("/proc/self/ns/mnt")?)
             || identity(&fs::metadata(process.join("ns/net"))?)
@@ -84,7 +115,7 @@ impl StockLibrary {
     }
 
     pub(super) fn verify_editor(&self, pid: u32) -> io::Result<()> {
-        if self.worker_view(pid)? != self.native_id {
+        if self.worker_view(pid)? != identity(&self.editor_root.metadata()?) {
             return Err(invalid("editor is using a different native library"));
         }
         Ok(())
@@ -96,6 +127,23 @@ impl StockLibrary {
             Path::new(&format!("/proc/{pid}/root")).join(path),
         )?))
     }
+}
+
+fn reject_archive(path: &Path) -> io::Result<()> {
+    for directory in path.ancestors() {
+        for name in ["migration.json", "reconciliation.json"] {
+            match fs::symlink_metadata(directory.join(name)) {
+                Ok(_) => {
+                    return Err(invalid(
+                        "use a working copy separate from the sealed migration archive",
+                    ))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_members(path: &Path, device: u64) -> io::Result<()> {
@@ -134,8 +182,8 @@ impl LibraryMount {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         unsafe {
-            // Until the library coordinator connects both stores, the only
-            // isolated entry point is a local startup check. No cloud traffic.
+            // Isolated observation can use the real D-Bus handoff, but the
+            // worker cannot contact the cloud before migration is admitted.
             if libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET) != 0
                 || libc::mount(
                     null,

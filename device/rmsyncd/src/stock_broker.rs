@@ -39,6 +39,11 @@ type Stats = (i32, i32, f64, i32, i32, bool, i32);
 type Auth = (bool, Vec<u8>, (i32, String));
 type Progress = (i32,);
 
+struct Isolation {
+    library: StockLibrary,
+    editor_wake: Box<dyn Fn(Option<String>, Option<String>) + Send + Sync>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handoff {
     Pending,
@@ -71,6 +76,7 @@ struct StockBroker {
     admission: Arc<Semaphore>,
     auth_sequence: std::sync::Mutex<Option<zbus::message::Sequence>>,
     forward_auth: Mutex<()>,
+    isolation: Option<Arc<Isolation>>,
 }
 
 impl StockBroker {
@@ -96,6 +102,12 @@ impl StockBroker {
             .acquire()
             .await
             .map_err(|_| fdo::Error::Failed("stock session is stopping".into()))?;
+        if self.isolation.is_some() {
+            return match method {
+                "networkAvailabilityChanged" | "setAvailableDiskSpace" | "setProtocolFlag" => Ok(()),
+                _ => Err(fdo::Error::Failed("stock account work is not admitted".into())),
+            };
+        }
         let backend = self.backend()?;
         tokio::time::timeout(Duration::from_secs(3), async {
             if let Some(needs_token) = backend.resume_auth.filter(|_| method == "execute") {
@@ -128,6 +140,19 @@ impl StockBroker {
     }
     #[zbus(name = "execute")]
     async fn execute(&self, value: Work) -> fdo::Result<()> {
+        if let Some(isolation) = &self.isolation {
+            if self.admission.is_closed() || !value.1.is_empty() || !value.2.is_empty() || value.3 {
+                return Err(fdo::Error::Failed("stock account work is not admitted".into()));
+            }
+            if value.0.is_empty() || value.0.iter().any(|doc| !crate::stock_intake::uuid(doc)) {
+                (isolation.editor_wake)(None, None);
+            } else {
+                for doc in value.0 {
+                    (isolation.editor_wake)(Some(doc), None);
+                }
+            }
+            return Ok(());
+        }
         self.send("execute", (value,)).await
     }
     #[zbus(name = "networkAvailabilityChanged")]
@@ -511,6 +536,7 @@ async fn run_stock_forwarder(
     pinned: zbus::names::OwnedUniqueName,
     mut owners: MessageStream,
     mut signals: zbus::proxy::SignalStream<'static>,
+    isolated: bool,
     wake: impl Fn(&Message) + Send,
 ) {
     loop {
@@ -529,6 +555,15 @@ async fn run_stock_forwarder(
             }
             signal = signals.next() => {
                 let Some(signal) = signal else { break };
+                if isolated && !signal.header().member().is_some_and(|member| member.as_str() == "requestTokenRefresh") {
+                    // An isolated stock path is not evidence that the editor's
+                    // own notebook changed. Wake the stock observer only.
+                    let body = signal.body();
+                    if body.len() <= 1024 * 1024 && body.data().fds().is_empty() {
+                        wake(&signal);
+                    }
+                    continue;
+                }
                 if forward(&front, &signal).await.is_err() {
                     eprintln!("stock broker: stock signal rejected");
                 } else {
@@ -617,6 +652,7 @@ struct Broker {
     backend: Arc<RwLock<Backend>>,
     wake: Arc<dyn Fn(&Message) + Send + Sync>,
     lease: Lease,
+    isolation: Option<Arc<Isolation>>,
 }
 
 struct Worker {
@@ -649,7 +685,8 @@ impl Broker {
         }
         // Cancellation cannot open a second worker under the inherited lease.
         *backend = Backend::Transitioning;
-        let (mut session, stock, pid) = Session::start(path, &self.lease, None).await?;
+        let library = self.isolation.as_ref().map(|isolated| &isolated.library);
+        let (mut session, stock, pid) = Session::start(path, &self.lease, library).await?;
         let ready = tokio::time::timeout(FRONT_SETUP, async {
             let control = fdo::DBusProxy::new(&stock).await?;
             let front = fdo::DBusProxy::new(&self.front).await?;
@@ -708,6 +745,7 @@ impl Broker {
                 owner,
                 owners,
                 signals,
+                self.isolation.is_some(),
                 move |signal| wake(signal),
             ))),
             refresh: tokio::spawn(refresh_editor_token(
@@ -796,6 +834,7 @@ async fn refresh_editor_token(
 async fn start(
     stock_path: &Path,
     admission: Arc<Semaphore>,
+    isolation: Option<Arc<Isolation>>,
 ) -> Result<(Broker, crate::stock_events::StockEvents, Worker), Box<dyn std::error::Error>> {
     let stock_image = Executable::at(stock_path)?;
     if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
@@ -805,7 +844,10 @@ async fn start(
     let (broker, events) = tokio::time::timeout(FRONT_SETUP, async {
         let front = Arc::new(Builder::system()?.build().await?);
         let editor = EditorProcess::current(editor_image).await?;
-        attach_front(front, editor, admission).await
+        if let Some(isolation) = &isolation {
+            isolation.library.verify_editor(editor.pid())?;
+        }
+        attach_front(front, editor, admission, isolation).await
     })
     .await??;
     match broker.resume(stock_path, stock_image).await {
@@ -826,6 +868,7 @@ async fn attach_front(
     front: Arc<Connection>,
     editor: EditorProcess,
     admission: Arc<Semaphore>,
+    isolation: Option<Arc<Isolation>>,
 ) -> Result<(Broker, crate::stock_events::StockEvents), Box<dyn std::error::Error>> {
     if admission.is_closed() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "stock attach canceled").into());
@@ -851,6 +894,7 @@ async fn attach_front(
                 admission: admission.clone(),
                 auth_sequence: std::sync::Mutex::default(),
                 forward_auth: Mutex::default(),
+                isolation: isolation.clone(),
             }),
         )
         .await?;
@@ -864,6 +908,7 @@ async fn attach_front(
             backend,
             wake: Arc::new(wake),
             lease,
+            isolation,
         },
         events,
     ))
@@ -916,12 +961,11 @@ impl PageNotifications {
                 .ok()?;
             let iface = iface.get().await;
             iface.0.editor_peer.destination()?;
-            let install = iface
-                .0
-                .backend()
-                .ok()
-                .map(|backend| StockInstallPermit(backend.auth_acknowledged.subscribe()))
-                .filter(StockInstallPermit::is_current);
+            let install = if iface.0.isolation.is_some() { None } else {
+                iface.0.backend().ok()
+                    .map(|backend| StockInstallPermit(backend.auth_acknowledged.subscribe()))
+                    .filter(StockInstallPermit::is_current)
+            };
             Some(PageReadiness {
                 install,
                 editor: iface.0.editor_peer.process(),
@@ -980,6 +1024,9 @@ impl PageNotifications {
             .interface::<_, StockFront>(PATH)
             .await?;
         let guard = iface.get().await;
+        if guard.0.isolation.is_some() {
+            return Err(io::Error::other("isolated stock work requires a reconciled generation").into());
+        }
         let endpoint = guard.0.backend()?;
         if *endpoint.auth_acknowledged.borrow() != Handoff::Token {
             return Err(io::Error::other("stock auth handoff is pending").into());
@@ -998,8 +1045,27 @@ pub(crate) async fn observe(
     library: &Path,
     config: &PathBuf,
     publish_pages: bool,
+    working_copy: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
+    let (isolation, capture) = if let Some(path) = working_copy {
+        if publish_pages {
+            return Err(io::Error::other("shared-store page publication requires a shared library").into());
+        }
+        let isolated = StockLibrary::open(path, library)?;
+        let parent = config.parent().ok_or_else(|| io::Error::other("missing Weft configuration directory"))?;
+        crate::native_capture::open_separate_capture_directory(parent, path)?;
+        let retention = parent.join(format!("isolated-stock-{}", isolated.retention_key()?));
+        crate::stock_observer::private_directory(&retention)?;
+        crate::native_capture::open_separate_capture_directory(&retention, path)?;
+        let (events, _) = crate::stock_events::broker_wakes();
+        let editor_wake = Box::new(events.file_waker());
+        let editor_state = retention.join("editor");
+        let stock_state = retention.join("stock");
+        crate::stock_observer::private_directory(&editor_state)?;
+        crate::stock_observer::private_directory(&stock_state)?;
+        (Some(Arc::new(Isolation { library: isolated, editor_wake })), Some((events, editor_state, stock_state, std::fs::read(config)?)))
+    } else { (None, None) };
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let admission = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
@@ -1010,19 +1076,31 @@ pub(crate) async fn observe(
         gate.close();
         let _ = stopped.send(());
     });
-    let result = match start(stock_path, admission.clone()).await {
+    let result = match start(stock_path, admission.clone(), isolation.clone()).await {
         Ok((broker, events, worker)) => {
             let notifications = PageNotifications {
                 front: broker.front.clone(),
                 admission: broker.admission.clone(),
+            };
+            let recovery_home = capture.as_ref().map(|(_, editor_state, _, _)| editor_state.clone());
+            let collect = async {
+                if let (Some(isolation), Some((editor_events, editor_state, stock_state, pairing))) = (isolation, capture) {
+                    let stock = &isolation.library;
+                    tokio::select! {
+                        result = crate::stock_observer::retain_isolated(library, stock.editor_directory(), config, editor_events, &editor_state, &pairing) => result,
+                        result = crate::stock_observer::retain_isolated(stock.path(), stock.directory(), config, events, &stock_state, &pairing) => result,
+                    }
+                } else {
+                    crate::stock_observer::run(library, config, events).await
+                }
             };
             run_session(
                 broker,
                 worker,
                 async {
                     tokio::select! {
-                        result = crate::stock_observer::run(library, config, events) => result,
-                        _ = crate::cloud::paired::stage(library, config, publish_pages.then_some(&notifications)) => unreachable!(),
+                        result = collect => result,
+                        _ = crate::cloud::paired::stage(library, config, publish_pages.then_some(&notifications), recovery_home.as_deref()) => unreachable!(),
                     }
                 },
                 async {
@@ -1199,7 +1277,7 @@ mod tests {
         )
         .unwrap();
         let admission = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
-        let (broker, _) = attach_front(front.clone(), process, admission.clone())
+        let (broker, _) = attach_front(front.clone(), process, admission.clone(), None)
             .await
             .unwrap();
         let stock_path = Path::new("/usr/bin/rm-sync");
@@ -1414,7 +1492,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(attach_front(contender, editor_process, admission.clone())
+        assert!(attach_front(contender, editor_process, admission.clone(), None)
             .await
             .is_err());
         assert_eq!(
@@ -1428,7 +1506,7 @@ mod tests {
             already_owned.unique_name().unwrap().as_str()
         );
         already_owned.release_name(NAME).await.unwrap();
-        let (broker, _) = attach_front(front, editor_process, admission)
+        let (broker, _) = attach_front(front, editor_process, admission, None)
             .await
             .unwrap();
         let worker = broker.resume(stock_path, stock_image).await.unwrap();

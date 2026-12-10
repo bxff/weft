@@ -344,6 +344,11 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--isolated-stock-library") && !flag("--stock-broker") {
+        eprintln!("rmsyncd: --isolated-stock-library requires --stock-broker");
+        std::process::exit(78);
+    }
+
     if flag("--stock-broker") {
         #[cfg(all(feature = "paired-broker", target_os = "linux"))]
         {
@@ -356,7 +361,12 @@ async fn main() {
                     eprintln!("stock broker detects the editor peer automatically");
                     std::process::exit(78);
                 }
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication")).await {
+                let isolated = arg("--isolated-stock-library").map(PathBuf::from);
+                if flag("--isolated-stock-library") && !isolated.as_deref().is_some_and(Path::is_absolute) {
+                    eprintln!("rmsyncd: --isolated-stock-library requires an absolute working-copy path");
+                    std::process::exit(78);
+                }
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref()).await {
                     eprintln!("stock broker stopped: {error}");
                     std::process::exit(1);
                 }

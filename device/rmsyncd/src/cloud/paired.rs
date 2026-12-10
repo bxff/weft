@@ -28,9 +28,10 @@ pub(crate) async fn stage(
     library: &Path,
     config_path: &Path,
     notifications: Option<&crate::stock_broker::PageNotifications>,
+    recovery_home: Option<&Path>,
 ) -> ! {
     loop {
-        if let Err(error) = run(library, config_path, notifications).await {
+        if let Err(error) = run(library, config_path, notifications, recovery_home).await {
             eprintln!("paired inbox: {error}; retrying");
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -42,13 +43,13 @@ async fn run(
     library: &Path,
     config_path: &Path,
     notifications: Option<&crate::stock_broker::PageNotifications>,
+    recovery_home: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config_bytes = fs::read(config_path)?;
     let mut config: CloudConfig = serde_json::from_slice(&config_bytes)?;
     let legacy_identity = cloud_identity(&config);
     config.url = crate::stock_intake::relay_url(&config)?;
-    let directory = config_path
-        .parent()
+    let directory = recovery_home.or_else(|| config_path.parent())
         .ok_or_else(|| io::Error::other("missing Weft state directory"))?;
     let _state_root = open_separate_capture_directory(directory, library)?;
     let root = directory.join("paired-inbox-v1");

@@ -572,6 +572,9 @@ pub(crate) fn open_stock_library(path: &Path, native_root: &Path) -> io::Result<
     let directory = CaptureDirectory::open(path)?;
     check_roots(&[&directory], native_root)?;
     require_private(&directory.file, "stock library must be private to the broker")?;
+    let live = CaptureDirectory::open(native_root)?;
+    // A bind mount can hide a sealed archive's parent and manifest.
+    mounts::require_same_mount(&live.file, &directory.file)?;
     mounts::Table::open()?.require_no_child_mounts(&directory.path)?;
     Ok(directory.file)
 }

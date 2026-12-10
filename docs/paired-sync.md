@@ -10,6 +10,8 @@ The tablet editor keeps its native library. Weft owns the editor-facing D-Bus na
 
 Weft exchanges changes between the two libraries and the relay. A stock file notification starts that work. Weft tells the editor to reload only after it has applied the change to the editor’s own copy.
 
+The isolated broker currently retains editor and stock observations separately and stages incoming Weft revisions. Stock networking stays closed until the working copy and account have passed migration verification.
+
 Before either sync service starts after boot, verify the firmware interface, the D-Bus owners and the separation of the two stores. Only the designated writer may change each store while a copy is being taken or applied. An open notebook can have unsaved ink in the editor. Defer its replacement until the editor has saved and released it and ownership is guaranteed through the write. If the firmware cannot provide that guarantee, keep the incoming edit for later.
 
 ## Receiving an edit

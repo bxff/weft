@@ -42,6 +42,10 @@ impl StockAssetArchive {
         })
     }
 
+    pub(crate) fn check_library(&self, root: &std::fs::File) -> io::Result<()> {
+        super::check_directory_identity(root, &self.library.file)
+    }
+
     pub(crate) fn retain(
         &mut self,
         doc: &str,
