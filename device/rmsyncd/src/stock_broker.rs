@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+pub(crate) mod cloud_link;
 mod editor;
 pub(crate) mod editor_startup;
 mod library;
@@ -29,7 +30,7 @@ pub(crate) struct StockWrite {
 }
 use editor::EditorPeer;
 pub(crate) use editor::EditorProcess;
-use crate::native_capture::migration::{apply_to_stock, recovery_seed, retained_document_ids, stock_epoch, StockMigration};
+use crate::native_capture::migration::{admit_stock_cloud, apply_to_stock, recovery_seed, retained_document_ids, stock_epoch, StockMigration};
 use crate::stock_observer::StockRecovery;
 use library::StockLibrary;
 use process::{Lease, Session};
@@ -67,6 +68,7 @@ struct PendingMigration {
 struct Isolation {
     library: StockLibrary,
     editor_wake: Box<dyn Fn(Option<String>, Option<String>) + Send + Sync>,
+    cloud: Option<cloud_link::CloudLink>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +88,7 @@ struct StockEndpoint {
     connection: Connection,
     owner: zbus::names::OwnedUniqueName,
     auth_acknowledged: watch::Sender<Handoff>,
+    cloud_ack: watch::Sender<Option<zbus::message::Sequence>>,
     resume_auth: Option<bool>,
 }
 
@@ -127,13 +130,23 @@ impl StockBroker {
             .acquire()
             .await
             .map_err(|_| fdo::Error::Failed("stock session is stopping".into()))?;
-        if self.isolation.is_some() {
+        if self.isolation.as_ref().is_some_and(|isolated| isolated.cloud.is_none()) {
             return match method {
                 "networkAvailabilityChanged" | "setAvailableDiskSpace" | "setProtocolFlag" => Ok(()),
                 _ => Err(fdo::Error::Failed("stock account work is not admitted".into())),
             };
         }
         let backend = self.backend()?;
+        if self.isolation.is_some() {
+            if *backend.auth_acknowledged.borrow() != Handoff::Token
+                || !matches!(method, "networkAvailabilityChanged" | "setAvailableDiskSpace" | "setProtocolFlag")
+            {
+                return match method {
+                    "networkAvailabilityChanged" | "setAvailableDiskSpace" | "setProtocolFlag" => Ok(()),
+                    _ => Err(fdo::Error::Failed("stock account work is not admitted".into())),
+                };
+            }
+        }
         tokio::time::timeout(Duration::from_secs(3), async {
             if let Some(needs_token) = backend.resume_auth.filter(|_| method == "execute") {
                 let mut auth = backend.auth_acknowledged.subscribe();
@@ -153,6 +166,19 @@ impl StockBroker {
         .await
         .map_err(|_| fdo::Error::Failed("stock sync request timed out".into()))?
     }
+    async fn stock_cloud_sync(&self, backend: &StockEndpoint) -> fdo::Result<()> {
+        if *backend.auth_acknowledged.borrow() != Handoff::Token || self.admission.is_closed() {
+            return Ok(());
+        }
+        let work: Work = (Vec::new(), Vec::new(), Vec::new(), false);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let proxy = Proxy::new(&backend.connection, backend.owner.as_str(), PATH, IFACE).await?;
+            proxy.call::<_, _, ()>("execute", &(work,)).await
+        }).await
+            .map_err(|_| fdo::Error::Failed("stock cloud request timed out".into()))?
+            .map_err(|_| fdo::Error::Failed("stock cloud request failed".into()))
+    }
+
 }
 
 #[interface(name = "no.remarkable.sync.Synchronizer")]
@@ -174,6 +200,11 @@ impl StockBroker {
             } else {
                 for doc in value.0 {
                     (isolation.editor_wake)(Some(doc), None);
+                }
+            }
+            if isolation.cloud.is_some() {
+                if let Ok(backend) = self.backend() {
+                    self.stock_cloud_sync(&backend).await?;
                 }
             }
             return Ok(());
@@ -290,8 +321,9 @@ impl StockFront {
         } else {
             Handoff::NoToken
         };
-        let backend = self.0.backend()?;
         let position = incoming.recv_position();
+        let cloud = self.0.isolation.as_ref().and_then(|isolated| isolated.cloud.as_ref());
+        let backend = self.0.backend();
         {
             // Revoke old permits as soon as a newer validated handoff arrives.
             let mut last = self.0.auth_sequence.lock().map_err(|_| failure())?;
@@ -299,13 +331,37 @@ impl StockFront {
                 return Err(failure());
             }
             *last = Some(position);
-            backend.auth_acknowledged.send_replace(Handoff::Pending);
+            if let Ok(backend) = &backend {
+                backend.cloud_ack.send_replace(None);
+                backend.auth_acknowledged.send_replace(Handoff::Pending);
+            }
+            if let Some(cloud) = cloud {
+                let token = if handoff == Handoff::Token {
+                    &bytes[8..8 + length as usize]
+                } else {
+                    &[]
+                };
+                cloud.authorize(token).map_err(|_| failure())?;
+                if backend.is_err() {
+                    // The first approval comes from the editor before the
+                    // vendor worker starts. Its token is requested anew once
+                    // the worker's private bus has been verified.
+                    return Ok(());
+                }
+            }
         }
+        let backend = backend?;
         let _forward = tokio::time::timeout(Duration::from_secs(3), self.0.forward_auth.lock())
             .await
             .map_err(|_| failure())?;
         if *self.0.auth_sequence.lock().map_err(|_| failure())? != Some(position) {
             return Err(failure());
+        }
+        if let Some(cloud) = cloud {
+            if cloud.check_files().is_err() {
+                cloud.revoke();
+                return Err(failure());
+            }
         }
         let conn = &backend.connection;
         let stock = &backend.owner;
@@ -335,7 +391,7 @@ impl StockFront {
         }
         let serial = msg.primary_header().serial_num();
         let mut events = MessageStream::from(conn);
-        tokio::time::timeout(Duration::from_secs(3), async {
+        let acknowledged = tokio::time::timeout(Duration::from_secs(3), async {
             conn.send(&msg).await.map_err(|_| {
                 eprintln!("peer broker: stock handoff transport failed");
                 failure()
@@ -353,10 +409,14 @@ impl StockFront {
                         .is_some_and(|n| n.as_str() == stock.as_str())
                 {
                     let last = self.0.auth_sequence.lock().map_err(|_| failure())?;
-                    if *last == Some(position) {
-                        backend.auth_acknowledged.send_replace(handoff);
+                    if *last != Some(position) {
+                        return Ok(false);
                     }
-                    return Ok(());
+                    if cloud.is_some() {
+                        backend.cloud_ack.send_replace(Some(answer.recv_position()));
+                    }
+                    backend.auth_acknowledged.send_replace(handoff);
+                    return Ok(true);
                 }
                 let h = answer.header();
                 if let Some(name) = h.error_name() {
@@ -371,10 +431,21 @@ impl StockFront {
             Err(failure())
         })
         .await
-        .map_err(|_| {
+        .unwrap_or_else(|_| {
             eprintln!("peer broker: stock handoff timed out");
-            failure()
-        })?
+            Err(failure())
+        });
+        if acknowledged.is_err() {
+            if let Some(cloud) = cloud {
+                cloud.revoke();
+            }
+        }
+        if acknowledged? && cloud.is_some() {
+            drop(_forward);
+            self.0.send("networkAvailabilityChanged", (true,)).await?;
+            self.0.stock_cloud_sync(&backend).await?;
+        }
+        Ok(())
     }
 }
 
@@ -686,6 +757,7 @@ struct Worker {
     session: Session,
     signals: Option<JoinHandle<()>>,
     refresh: JoinHandle<()>,
+    cloud_poll: Option<JoinHandle<()>>,
 }
 
 impl Drop for Worker {
@@ -694,6 +766,9 @@ impl Drop for Worker {
             signals.abort();
         }
         self.refresh.abort();
+        if let Some(poll) = &self.cloud_poll {
+            poll.abort();
+        }
     }
 }
 
@@ -713,50 +788,82 @@ impl Broker {
         // Cancellation cannot open a second worker under the inherited lease.
         *backend = Backend::Transitioning;
         let library = self.isolation.as_ref().map(|isolated| &isolated.library);
-        let (mut session, stock, pid) = Session::start(path, &self.lease, library).await?;
-        let ready = tokio::time::timeout(FRONT_SETUP, async {
-            let control = fdo::DBusProxy::new(&stock).await?;
-            let front = fdo::DBusProxy::new(&self.front).await?;
-            if control.get_id().await? == front.get_id().await? {
-                return Err(io::Error::other("stock and editor must use separate buses").into());
+        let cloud = self.isolation.as_ref().and_then(|isolated| isolated.cloud.as_ref());
+        let verified = if let Some(cloud) = cloud {
+            if resume_auth.is_none() {
+                tokio::time::timeout(FRONT_SETUP, self.check_front(false)).await??;
+                let (_sender, pending) = watch::channel(Handoff::Pending);
+                tokio::time::timeout(FRONT_SETUP, async {
+                    tokio::select! {
+                        ready = cloud.account_ready() => ready,
+                        _ = refresh_editor_token(self.front.clone(), self.admission.clone(), pending, true) => {
+                            cloud.account_ready().await
+                        },
+                    }
+                })
+                .await??;
             }
-            let owners = watch_name_owner(&stock, NAME).await?;
-            let owner = control.get_name_owner(NAME.try_into()?).await?;
-            if image.check(&control, &owner).await? != pid {
-                return Err(io::Error::other("unexpected stock worker PID").into());
+            Some((cloud, cloud.begin(path).await?))
+        } else {
+            None
+        };
+        let executable = verified.as_ref().map(|(approval, file)| (*approval, file));
+        let (mut session, stock, pid) = Session::start(path, &self.lease, library, executable).await?;
+        let attest = async {
+            let (owner, owners, signals) = tokio::time::timeout(FRONT_SETUP, async {
+                let control = fdo::DBusProxy::new(&stock).await?;
+                let front = fdo::DBusProxy::new(&self.front).await?;
+                if control.get_id().await? == front.get_id().await? {
+                    return Err(io::Error::other("stock and editor must use separate buses").into());
+                }
+                let owners = watch_name_owner(&stock, NAME).await?;
+                let owner = control.get_name_owner(NAME.try_into()?).await?;
+                if image.check(&control, &owner).await? != pid {
+                    return Err(io::Error::other("unexpected stock worker PID").into());
+                }
+                let proxy = Proxy::new_owned(stock.clone(), owner.clone(), PATH, IFACE).await?;
+                let signals = proxy.receive_all_signals().await?;
+                if self.admission.is_closed() {
+                    return Err(
+                        io::Error::new(io::ErrorKind::Interrupted, "stock attach canceled").into(),
+                    );
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((owner, owners, signals))
+            })
+            .await??;
+            if resume_auth.is_some() || cloud.is_some() {
+                tokio::time::timeout(FRONT_SETUP, self.check_front(true)).await??;
             }
-            let proxy = Proxy::new_owned(stock.clone(), owner.clone(), PATH, IFACE).await?;
-            let signals = proxy.receive_all_signals().await?;
-            if self.admission.is_closed() {
-                return Err(
-                    io::Error::new(io::ErrorKind::Interrupted, "stock attach canceled").into(),
-                );
+            if let Some(cloud) = cloud {
+                cloud.check_files()?;
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((owner, owners, signals))
-        })
-        .await;
-        if !matches!(ready, Ok(Ok(_))) {
-            session.stop().await?;
-        }
-        let (owner, owners, signals) = ready??;
-        // A restarted worker is callable only once the original front is still
-        // confirmed as owner. On first boot the worker must be ready before the claim.
-        if resume_auth.is_some() {
-            let owner = tokio::time::timeout(FRONT_SETUP, self.check_front(true)).await;
-            if !matches!(owner, Ok(Ok(()))) {
-                session.stop().await?;
-                owner??;
+        };
+        let ready = tokio::select! {
+            biased;
+            error = cloud_link::CloudLink::wait_for_revocation(cloud) => Err(error.into()),
+            result = attest => result,
+        };
+        let (owner, owners, signals) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                if let Err(cleanup) = session.stop().await {
+                    eprintln!("stock startup cleanup: {cleanup}");
+                }
+                return Err(error);
             }
-        }
+        };
         let (auth, received) = watch::channel(Handoff::Pending);
+        let (cloud_ack, acknowledged) = watch::channel(None);
         *backend = Backend::Running(StockEndpoint {
             connection: stock,
             owner: owner.clone(),
             auth_acknowledged: auth,
+            cloud_ack,
             resume_auth,
         });
         drop(backend);
-        if resume_auth.is_none() {
+        if resume_auth.is_none() && cloud.is_none() {
             let claim = tokio::time::timeout(FRONT_SETUP, self.check_front(false)).await;
             if !matches!(claim, Ok(Ok(()))) {
                 *self.backend.write().await = Backend::Transitioning;
@@ -765,6 +872,8 @@ impl Broker {
             }
         }
         let wake = self.wake.clone();
+        let scope = self.isolation.clone();
+        let cloud_poll = cloud.map(|_| tokio::spawn(poll_stock_cloud(self.front.clone(), self.admission.clone())));
         Ok(Worker {
             session,
             signals: Some(tokio::spawn(run_stock_forwarder(
@@ -773,7 +882,26 @@ impl Broker {
                 owners,
                 signals,
                 self.isolation.is_some(),
-                move |signal| wake(signal),
+                move |signal| {
+                    if let Some(cloud) = scope.as_ref().and_then(|isolated| isolated.cloud.as_ref()) {
+                        let result = {
+                            // Keep this handoff current until the success is durable.
+                            let ack = acknowledged.borrow();
+                            if ack.is_some_and(|position| signal.recv_position() > position)
+                                && stock_succeeded(signal)
+                            {
+                                cloud.online()
+                            } else {
+                                Ok(())
+                            }
+                        };
+                        if let Err(error) = result {
+                            eprintln!("stock cloud admission: {error}");
+                            cloud.revoke();
+                        }
+                    }
+                    wake(signal);
+                },
             ))),
             refresh: tokio::spawn(refresh_editor_token(
                 self.front.clone(),
@@ -781,6 +909,7 @@ impl Broker {
                 received,
                 resume_auth == Some(true),
             )),
+            cloud_poll,
         })
     }
 
@@ -811,6 +940,10 @@ impl Broker {
     }
 
     async fn park(&self, mut worker: Worker) -> io::Result<()> {
+        if let Some(poll) = worker.cloud_poll.take() {
+            poll.abort();
+            let _ = poll.await;
+        }
         let mut backend = self.backend.write().await;
         let Backend::Running(endpoint) = &*backend else {
             return Err(io::Error::other("no attached stock worker"));
@@ -833,6 +966,38 @@ impl Broker {
             resume_auth: Some(needs_token),
         };
         Ok(())
+    }
+}
+
+fn stock_succeeded(signal: &Message) -> bool {
+    signal.header().member().is_some_and(|member| member.as_str() == "syncStatusChanged")
+        && signal.body().deserialize::<(Status, String)>().is_ok_and(|((status,), _)| status == 1)
+}
+
+async fn poll_stock_cloud(front: Arc<Connection>, admission: Arc<Semaphore>) {
+    let delay = Duration::from_secs(30);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + delay, delay);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !admission.is_closed() {
+        interval.tick().await;
+        let Ok(interface) = front.object_server().interface::<_, StockFront>(PATH).await else {
+            return;
+        };
+        let service = interface.get().await;
+        let Some(cloud) = service.0.isolation.as_ref().and_then(|isolated| isolated.cloud.as_ref()) else {
+            return;
+        };
+        if let Err(error) = cloud.check().await {
+            eprintln!("stock cloud admission: {error}");
+            cloud.revoke();
+            return;
+        }
+        let Ok(endpoint) = service.0.backend() else {
+            continue;
+        };
+        if let Err(error) = service.0.stock_cloud_sync(&endpoint).await {
+            eprintln!("stock cloud reconciliation: {error}");
+        }
     }
 }
 
@@ -908,6 +1073,17 @@ async fn start(
                 &migration.journal,
                 check_session,
             )?;
+            if let Some(cloud) = &isolated.cloud {
+                cloud.check_files()?;
+                cloud.arm(admit_stock_cloud(
+                    &migration.work,
+                    (&live, stock.editor_directory()),
+                    (stock.path(), stock.directory()),
+                    &migration.journal,
+                    &cloud.identity(),
+                    check_session,
+                )?)?;
+            }
             check_session()?;
             if migration.recover_to_relay {
                 let epoch = stock.retention_key()?;
@@ -1157,6 +1333,7 @@ pub(crate) async fn observe(
     create_in_stock: bool,
     stage_editor_pages: bool,
     publish_stock_ink: bool,
+    cloud_approval: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
@@ -1175,7 +1352,12 @@ pub(crate) async fn observe(
         let stock_state = retention.join("stock");
         crate::stock_observer::private_directory(&editor_state)?;
         crate::stock_observer::private_directory(&stock_state)?;
-        (Some(Arc::new(Isolation { library: isolated, editor_wake })), Some((events, editor_state, stock_state, std::fs::read(config)?)))
+        let pairing = std::fs::read(config)?;
+        let cloud = cloud_approval.map(|approval| {
+            let migration = migration.as_ref().ok_or_else(|| io::Error::other("stock cloud requires a verified migration"))?;
+            cloud_link::CloudLink::open(approval, &migration.observed_sha256, config, &pairing)
+        }).transpose()?;
+        (Some(Arc::new(Isolation { library: isolated, editor_wake, cloud })), Some((events, editor_state, stock_state, pairing)))
     } else { (None, None) };
     let creation_root = isolation.as_ref().map(|isolated| -> io::Result<PathBuf> {
         let parent = isolated.library.path().parent().ok_or_else(|| io::Error::other("missing stock library parent"))?;
@@ -1320,7 +1502,7 @@ pub(crate) async fn verify_library(
     let library = StockLibrary::open(working_copy, live)?;
     library.verify_editor(editor.pid())?;
     let lease = Lease::acquire()?;
-    let (mut session, _, pid) = Session::start(stock_path, &lease, Some(&library)).await?;
+    let (mut session, _, pid) = Session::start(stock_path, &lease, Some(&library), None).await?;
     let verified = (|| -> io::Result<()> {
         if Executable::at(Path::new(&format!("/proc/{pid}/exe")))? != image || !editor.is_current() {
             return Err(io::Error::other("stock or editor process changed during library verification"));
@@ -1366,10 +1548,14 @@ async fn run_session(
 ) -> ObserveResult {
     let mut connection = MessageStream::from(broker.front.as_ref());
     tokio::pin!(observe, shutdown);
+    let cloud = broker.isolation.as_ref().and_then(|isolated| isolated.cloud.as_ref());
+    let cloud_revoked = cloud_link::CloudLink::wait_for_revocation(cloud);
+    tokio::pin!(cloud_revoked);
     let result = loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => break Ok(()),
+            error = &mut cloud_revoked => break Err(error.into()),
             result = worker.session.wait() => break result.map_err(Into::into),
             _ = worker.signals.as_mut().expect("running stock signal task") => {
                 worker.signals.take();
@@ -1378,10 +1564,19 @@ async fn run_session(
             _ = async { while connection.next().await.is_some_and(|message| message.is_ok()) {} } =>
                 break Err(io::Error::other("stock broker lost its D-Bus connection").into()),
             result = &mut observe => break result,
-            batch = next_stock_writes(delivery.as_mut()) => {
+            batch = async {
+                if let Some(cloud) = cloud {
+                    cloud.wait_for_first_sync().await;
+                }
+                next_stock_writes(delivery.as_mut()).await
+            } => {
                 let writes = delivery.as_ref().expect("stock write queue");
                 if let Err(error) = broker.park(worker).await {
                     stop_front(&broker).await;
+                    if cloud.is_some_and(cloud_link::CloudLink::is_revoked) {
+                        eprintln!("stock shutdown: {error}");
+                        return Err(cloud_link::CloudLink::revocation().into());
+                    }
                     return Err(error.into());
                 }
                 let checks = batch.into_iter().map(|work| async move {
@@ -1406,7 +1601,8 @@ async fn run_session(
                         }
                     }
                 });
-                let authorized = || !broker.admission.is_closed();
+                let authorized = || !broker.admission.is_closed()
+                    && !cloud.is_some_and(cloud_link::CloudLink::is_revoked);
                 let mut created = false;
                 for work in futures_util::future::join_all(checks).await {
                     if !authorized() { break; }
@@ -1438,20 +1634,25 @@ async fn run_session(
                     stop_front(&broker).await;
                     return Ok(());
                 }
-                match broker.resume(writes.path, writes.image).await
-                    .map_err(|error| io::Error::other(error.to_string())) {
+                match broker.resume(writes.path, writes.image).await {
                     Ok(restarted) => worker = restarted,
                     Err(error) => {
                         stop_front(&broker).await;
-                        return Err(error.into());
+                        return Err(error);
                     }
                 }
             },
         }
     };
     stop_front(&broker).await;
-    broker.park(worker).await?;
-    result
+    let stopped = broker.park(worker).await;
+    if let Err(error) = &stopped {
+        eprintln!("stock shutdown: {error}");
+    }
+    if cloud.is_some_and(cloud_link::CloudLink::is_revoked) {
+        return Err(cloud_link::CloudLink::revocation().into());
+    }
+    result.and(stopped.map_err(Into::into))
 }
 
 async fn stop_front(broker: &Broker) {
@@ -1466,6 +1667,20 @@ async fn stop_front(broker: &Broker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_admission_requires_a_success_status() {
+        let status = |name, value| {
+            Message::signal(PATH, IFACE, name)
+                .unwrap()
+                .build(&((value,), ""))
+                .unwrap()
+        };
+        assert!(stock_succeeded(&status("syncStatusChanged", 1_i32)));
+        assert!(!stock_succeeded(&status("syncStatusChanged", 0_i32)));
+        assert!(!stock_succeeded(&status("syncStatusChanged", 7_i32)));
+        assert!(!stock_succeeded(&status("documentProgress", 1_i32)));
+    }
 
     #[tokio::test]
     #[ignore = "requires the isolated Paper Pro fixture and tablet Qt libraries"]
@@ -2011,7 +2226,7 @@ mod tests {
             Ok("1")
         );
         let lease = Lease::acquire().unwrap();
-        let (mut session, _, stock_pid) = Session::start(Path::new("/usr/bin/rm-sync"), &lease, None)
+        let (mut session, _, stock_pid) = Session::start(Path::new("/usr/bin/rm-sync"), &lease, None, None)
             .await
             .unwrap();
         println!("SHADOW_CHILDREN {stock_pid} {}", session.bus_pid());

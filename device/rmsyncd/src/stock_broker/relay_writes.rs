@@ -707,6 +707,7 @@ mod tests {
         let isolation = Isolation {
             library,
             editor_wake: Box::new(|_, _| {}),
+            cloud: None,
         };
         let config = root.join("cloud.json");
         fs::write(&config, b"fixture pairing").unwrap();

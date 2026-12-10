@@ -5,7 +5,10 @@ use std::{
     io,
     os::{
         fd::AsRawFd,
-        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::{
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::Path,
     process::Stdio,
@@ -16,6 +19,7 @@ use tokio::process::{Child, Command};
 use zbus::{connection::Builder, fdo, Connection};
 
 use super::{
+    cloud_link::CloudLink,
     library::{LibraryMount, StockLibrary},
     NAME,
 };
@@ -37,8 +41,13 @@ impl Session {
         path: &Path,
         lease: &Lease,
         library: Option<&StockLibrary>,
+        cloud: Option<(&CloudLink, &File)>,
     ) -> Result<(Self, Connection, u32), Box<dyn std::error::Error + Send + Sync>> {
-        let library_mount = library.map(StockLibrary::prepare).transpose()?;
+        let network = cloud.is_some();
+        let approval = cloud.map(|(approval, _)| approval);
+        let library_mount = library
+            .map(|library| library.prepare(network))
+            .transpose()?;
         let runtime = tempfile::Builder::new()
             .prefix("weft-stock-")
             .tempdir_in("/run")?;
@@ -66,7 +75,7 @@ impl Session {
             .arg("--config-file")
             .arg(&config)
             .spawn()?;
-        let upstream = tokio::time::timeout(STARTUP, async {
+        let connect = async {
             loop {
                 if bus.try_wait()?.is_some() {
                     return Err(io::Error::other("private stock bus exited").into());
@@ -83,17 +92,28 @@ impl Session {
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-        })
-        .await;
+        };
+        let upstream = tokio::select! {
+            biased;
+            error = CloudLink::wait_for_revocation(approval) => Err(error.into()),
+            result = tokio::time::timeout(STARTUP, connect) => result.map_err(Into::into).and_then(|result| result),
+        };
         let upstream = match upstream {
-            Ok(Ok(connection)) => connection,
-            error => {
-                stop_child(&mut bus, BUS_STOP).await?;
-                error??
+            Ok(connection) => connection,
+            Err(error) => {
+                if let Err(cleanup) = stop_child(&mut bus, BUS_STOP).await {
+                    eprintln!("stock bus cleanup: {cleanup}");
+                }
+                return Err(error);
             }
         };
 
-        let mut stock = child(path, Some(&lease.0), library_mount);
+        // The kernel resolves this descriptor to the verified executable when
+        // the child execs it. Keep the regular argv[0] and close the FD on exec.
+        let executable = cloud.map(|(_, binary)| format!("/proc/self/fd/{}", binary.as_raw_fd()));
+        let executable = executable.as_deref().map(Path::new).unwrap_or(path);
+        let mut stock = child(executable, Some(&lease.0), library_mount);
+        stock.as_std_mut().arg0(path);
         stock
             .current_dir("/home/root")
             .env("HOME", "/home/root")
@@ -108,6 +128,14 @@ impl Session {
                 .env("XDG_CONFIG_HOME", runtime.path())
                 .env("TMPDIR", runtime.path());
         }
+        if let Some(approval) = approval {
+            if let Err(error) = approval.check_files() {
+                if let Err(cleanup) = stop_child(&mut bus, BUS_STOP).await {
+                    eprintln!("stock bus cleanup: {cleanup}");
+                }
+                return Err(error.into());
+            }
+        }
         let stock = match stock.spawn() {
             Ok(stock) => stock,
             Err(error) => {
@@ -120,14 +148,14 @@ impl Session {
             bus,
             _runtime: runtime,
         };
-        let ready = async {
+        let verify = async {
             let pid = session
                 .stock
                 .id()
                 .ok_or_else(|| io::Error::other("missing stock worker PID"))?;
             tokio::time::timeout(STARTUP, session.wait_owner(&upstream, pid)).await??;
             if let Some(library) = library {
-                library.verify_child(pid)?;
+                library.verify_child(pid, network)?;
             }
             let fd = lease.0.as_raw_fd();
             let actual = fs::metadata(format!("/proc/{pid}/fd/{fd}"))?;
@@ -138,10 +166,17 @@ impl Session {
                 );
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(pid)
-        }
-        .await;
-        if ready.is_err() {
-            session.stop().await?;
+        };
+        let ready = tokio::select! {
+            biased;
+            error = CloudLink::wait_for_revocation(approval) => Err(error.into()),
+            result = verify => result,
+        };
+        if let Err(error) = ready {
+            if let Err(cleanup) = session.stop().await {
+                eprintln!("stock startup cleanup: {cleanup}");
+            }
+            return Err(error);
         }
         Ok((session, upstream, ready?))
     }

@@ -239,6 +239,128 @@ pub(crate) fn apply_to_stock(
     Ok(())
 }
 
+/// Local proof for the first online worker. An interrupted first start still
+/// requires the approved stock working copy on retry.
+pub(crate) struct CloudAdmission {
+    editor: CaptureDirectory,
+    stock: CaptureDirectory,
+    journal: CaptureDirectory,
+    marker: String,
+    expected: Option<Inventory>,
+}
+
+impl CloudAdmission {
+    fn verify_paths(&self) -> io::Result<()> {
+        self.editor.check_path()?;
+        self.stock.check_path()?;
+        self.journal.check_path()
+    }
+
+    fn marker(&self) -> io::Result<Option<Vec<u8>>> {
+        match read_small(&self.journal.file, OsStr::new(&self.marker), 16) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn save(&self, value: &[u8]) -> io::Result<()> {
+        let directory = PathBuf::from(format!("/proc/self/fd/{}", self.journal.file.as_raw_fd()));
+        crate::store::atomic_write_durable(&directory.join(&self.marker), value)
+    }
+
+    pub(crate) fn is_online(&self) -> io::Result<bool> {
+        self.verify_paths()?;
+        Ok(self.marker()?.as_deref() == Some(b"online"))
+    }
+
+    pub(crate) fn begin(&self) -> io::Result<()> {
+        self.verify_paths()?;
+        let _lock = InboxLock::take(&self.journal.file)?;
+        match self.marker()?.as_deref() {
+            Some(b"online") => return Ok(()),
+            None | Some(b"activating") => (),
+            _ => return Err(invalid("invalid stock cloud admission record")),
+        }
+        let Some(stock) = &self.expected else {
+            return Err(invalid("stock cloud admission record disappeared"));
+        };
+        if scan(&self.stock, None)? != *stock {
+            return Err(invalid("stock working copy changed since the cloud archive"));
+        }
+        self.verify_paths()?;
+        self.save(b"activating")
+    }
+
+    pub(crate) fn online(&self) -> io::Result<()> {
+        self.verify_paths()?;
+        let _lock = InboxLock::take(&self.journal.file)?;
+        match self.marker()?.as_deref() {
+            Some(b"online") => Ok(()),
+            Some(b"activating") => self.save(b"online"),
+            _ => Err(invalid("stock cloud activation was not prepared")),
+        }
+    }
+}
+
+/// Verify both archives before launching stock with its normal network.
+pub(crate) fn admit_stock_cloud(
+    migration: &StockMigration,
+    editor: (&Path, &File),
+    stock: (&Path, &File),
+    journal: &Path,
+    approval: &str,
+    check_session: impl Fn() -> io::Result<()>,
+) -> io::Result<CloudAdmission> {
+    if !is_digest(approval) {
+        return Err(invalid("invalid stock cloud approval identity"));
+    }
+    let base = Archive::open(&migration.base, editor.0, Some(&migration.base_sha256))?;
+    let observed = Archive::open(&migration.observed, editor.0, Some(&migration.observed_sha256))?;
+    let journal = CaptureDirectory::open(journal)?;
+    let copy = |(path, file): (&Path, &File)| -> io::Result<CaptureDirectory> {
+        Ok(CaptureDirectory { path: path.to_owned(), file: file.try_clone()? })
+    };
+    let editor = copy(editor)?;
+    let stock = copy(stock)?;
+    check_roots(&[&stock, &base.root, &observed.root, &journal], &editor.path)?;
+    require_private(&journal.file, "stock cloud journal must be private")?;
+    let root_id = |root: &CaptureDirectory| -> io::Result<(u64, u64)> {
+        let info = root.file.metadata()?;
+        Ok((info.dev(), info.ino()))
+    };
+    let plan_id = format!("{}-{}", migration.base_sha256, migration.observed_sha256);
+    let identity = sha256_hex(&serde_json::to_vec(&(approval, &plan_id, root_id(&editor)?, root_id(&stock)?))?);
+    let marker = format!("cloud-{identity}");
+    let mut admission = CloudAdmission { editor, stock, journal, marker, expected: None };
+    admission.verify_paths()?;
+    check_session()?;
+    match admission.marker()?.as_deref() {
+        Some(b"online") => return Ok(admission),
+        None | Some(b"activating") => (),
+        _ => return Err(invalid("invalid stock cloud admission record")),
+    }
+    // Divergent editor versions stay in the editor library and backup.
+    // Stock sees its archived generation plus proven page installs.
+    let (transfers, _) = plan(&base, &observed)?;
+    let mut expected_stock = observed.record.stock.clone();
+    for (id, transfer) in transfers {
+        if !matches!(transfer.direction, Direction::ToStock) {
+            continue;
+        }
+        let mut pages = transfer.paths.iter().filter(|path| path.extension() == Some(OsStr::new("rm")));
+        let (Some(path), None) = (pages.next(), pages.next()) else { continue };
+        let receipt = serde_json::to_vec(&(path, &observed.record.stock[path], &observed.record.editor[path]))?;
+        let name = format!("installed-{plan_id}-{id}");
+        if read_small(&admission.journal.file, OsStr::new(&name), MANIFEST_LIMIT)? != receipt {
+            return Err(invalid("stock cloud migration install differs from its archive"));
+        }
+        expected_stock.insert(path.clone(), observed.record.editor[path].clone());
+    }
+    admission.expected = Some(expected_stock);
+    Ok(admission)
+}
+
 fn document_files(inventory: &Inventory, id: &str) -> Inventory {
     inventory
         .iter()
@@ -444,6 +566,33 @@ mod tests {
         .unwrap();
         apply(&active);
         assert!(receipt.path().is_file());
+        let admit = |approval: &str| {
+            admit_stock_cloud(
+                &migration,
+                (&editor, &directory(&editor).unwrap()),
+                (&stock, &directory(&stock).unwrap()),
+                &journal,
+                approval,
+                active,
+            ).unwrap()
+        };
+        let approval = sha256_hex(b"approved archive and account");
+        let admission = admit(&approval);
+        assert!(admission.marker().unwrap().is_none());
+        let unrelated = stock.join("unarchived");
+        fs::write(&unrelated, b"not in the working copy").unwrap();
+        assert!(admission.begin().is_err());
+        fs::remove_file(&unrelated).unwrap();
+        admission.begin().unwrap();
+        assert_eq!(admission.marker().unwrap().as_deref(), Some(&b"activating"[..]));
+        assert!(!admission.is_online().unwrap());
+        fs::write(&unrelated, b"stock wrote while activation was in doubt").unwrap();
+        assert!(admit(&approval).begin().is_err());
+        fs::remove_file(&unrelated).unwrap();
+        admission.online().unwrap();
+        let resumed = admit(&approval);
+        assert!(resumed.is_online().unwrap());
+        assert!(resumed.begin().is_ok());
         fs::write(&installed, b"newer stock head").unwrap();
         apply(&active);
         assert_eq!(fs::read(installed).unwrap(), b"newer stock head");

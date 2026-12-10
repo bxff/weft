@@ -591,6 +591,7 @@ mod tests {
         let isolation = Arc::new(Isolation {
             library: StockLibrary::open(&stock, &editor).unwrap(),
             editor_wake: Box::new(|_, _| {}),
+            cloud: None,
         });
         let queue = StockCreations::open(isolation, &state, &config, b"fixture pairing").unwrap();
 

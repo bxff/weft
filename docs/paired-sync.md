@@ -10,7 +10,9 @@ The tablet editor keeps its native library. Weft owns the editor-facing D-Bus na
 
 Weft exchanges changes between the two libraries and the relay. A stock file notification starts that work. Weft tells the editor to reload only after it has applied the change to the editor’s own copy.
 
-The isolated broker currently retains editor and stock observations separately and stages incoming Weft revisions. Stock networking stays closed until the working copy and account have passed migration verification.
+The isolated broker keeps separate records for editor and stock changes. Its offline mode starts stock without network access. Online mode uses the tablet’s network. Before launching stock, the broker checks the approved account with the editor and verifies the stock executable. On the first start it also checks the stock working copy against the migration archive while the stock writer is stopped. Xochitl can keep saving to its own copy.
+
+The broker only forwards sign-in for the approved account. Stock authenticates with reMarkable Cloud itself. Weft waits for stock to report a successful first sync before installing new queued changes into the stock copy. If sign-in changes, the broker stops the paired session and keeps both working copies. If stock changes its copy before the first sync can be confirmed, archive the changed copy and verify a new baseline before retrying. Use a new working copy after restoring a backup.
 
 Before either sync service starts after boot, verify the firmware interface, the D-Bus owners and the separation of the two stores. Only the designated writer may change each store while a copy is being taken or applied. An open notebook can have unsaved ink in the editor. Defer its replacement until the editor has saved and released it and ownership is guaranteed through the write. If the firmware cannot provide that guarantee, keep the incoming edit for later.
 
@@ -72,7 +74,7 @@ Moves and renames use the last agreed value of each field. The pass checks both 
 | Delete against edit, or a page absent from a partial transfer | Require an explicit deletion with a known base. Preserve the edited copy and its place in the notebook until resolved. |
 | Concurrent move, reorder or rename | Track documents and pages by ID. If the two placements disagree, keep both proposals. A rename or move must never orphan the page contents. |
 | Disk full, storage rotation or a missing asset | Pause the affected transfer. Preserve unsent edits, recovery copies and the last verified source. Resume after all required files fit and pass verification. |
-| Re-pairing, account restore, firmware change or rollback | Stop delivery, retain the journal and pending versions, and verify the account, destination and writer ownership again. An old receipt cannot authorize a write to a new library. |
+| Re-pairing, account restore, firmware change or rollback | Keep the journal and pending versions. Stop paired sync before restoring files. Restore into a new working copy, then verify the account and approve the migration again. |
 
 ## What remains before enabling it
 

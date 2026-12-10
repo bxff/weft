@@ -60,7 +60,7 @@ impl StockLibrary {
         })
     }
 
-    pub(super) fn prepare(&self) -> io::Result<LibraryMount> {
+    pub(super) fn prepare(&self, network: bool) -> io::Result<LibraryMount> {
         let source = CString::new(self.path.as_os_str().as_bytes())?;
         let target = CString::new(self.live.as_os_str().as_bytes())?;
         let stock_id = identity(&self.root.metadata()?);
@@ -75,6 +75,7 @@ impl StockLibrary {
             target,
             stock_id,
             native_id,
+            network,
         })
     }
 
@@ -96,12 +97,16 @@ impl StockLibrary {
 
     pub(super) fn editor_key(&self) -> io::Result<String> {
         let DirectoryId(device, inode) = identity(&self.editor_root.metadata()?);
-        Ok(crate::store::sha256_hex(format!("{device}:{inode}").as_bytes()))
+        Ok(crate::store::sha256_hex(
+            format!("{device}:{inode}").as_bytes(),
+        ))
     }
 
     pub(super) fn stock_key(&self) -> io::Result<String> {
         let DirectoryId(device, inode) = identity(&self.root.metadata()?);
-        Ok(crate::store::sha256_hex(format!("{device}:{inode}").as_bytes()))
+        Ok(crate::store::sha256_hex(
+            format!("{device}:{inode}").as_bytes(),
+        ))
     }
 
     pub(super) fn retention_key(&self) -> io::Result<String> {
@@ -114,14 +119,15 @@ impl StockLibrary {
         Ok(crate::store::sha256_hex(&key))
     }
 
-    pub(super) fn verify_child(&self, pid: u32) -> io::Result<()> {
+    pub(super) fn verify_child(&self, pid: u32, network: bool) -> io::Result<()> {
         let process = PathBuf::from(format!("/proc/{pid}"));
+        let host_network = identity(&fs::metadata(process.join("ns/net"))?)
+            == identity(&fs::metadata("/proc/self/ns/net")?);
         if self.worker_view(pid)? != identity(&self.root.metadata()?)
             || identity(&fs::metadata(&self.live)?) != identity(&self.editor_root.metadata()?)
             || identity(&fs::metadata(process.join("ns/mnt"))?)
                 == identity(&fs::metadata("/proc/self/ns/mnt")?)
-            || identity(&fs::metadata(process.join("ns/net"))?)
-                == identity(&fs::metadata("/proc/self/ns/net")?)
+            || host_network != network
         {
             return Err(invalid("stock worker did not keep its private library"));
         }
@@ -186,6 +192,7 @@ pub(super) struct LibraryMount {
     target: CString,
     stock_id: DirectoryId,
     native_id: DirectoryId,
+    network: bool,
 }
 
 impl LibraryMount {
@@ -196,9 +203,12 @@ impl LibraryMount {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         unsafe {
-            // Isolated observation can use the real D-Bus handoff, but the
-            // worker cannot contact the cloud before migration is admitted.
-            if libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET) != 0
+            let namespaces = if self.network {
+                libc::CLONE_NEWNS
+            } else {
+                libc::CLONE_NEWNS | libc::CLONE_NEWNET
+            };
+            if libc::unshare(namespaces) != 0
                 || libc::mount(
                     null,
                     c"/".as_ptr(),

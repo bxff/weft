@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod reconcile;
 pub(crate) use reconcile::reconcile;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-pub(crate) use reconcile::stock_apply::{apply_to_stock, install_stock_file, recovery_seed, retained_document_ids, stock_epoch, StockMigration};
+pub(crate) use reconcile::stock_apply::{admit_stock_cloud, apply_to_stock, install_stock_file, recovery_seed, retained_document_ids, stock_epoch, CloudAdmission, StockMigration};
 
 const MANIFEST: &str = "migration.json";
 const MANIFEST_LIMIT: u64 = 64 << 20;

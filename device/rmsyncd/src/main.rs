@@ -199,6 +199,23 @@ async fn main() {
         }
         return;
     }
+    if flag("--stock-account-fingerprint") {
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if std::io::stdin().take(65_537).read_to_end(&mut bytes).is_ok() {
+                let end = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace()).map_or(0, |index| index + 1);
+                if let Some(fingerprint) = stock_broker::cloud_link::account_fingerprint(&bytes[..end]) {
+                    println!("{fingerprint}");
+                    return;
+                }
+            }
+        }
+        eprintln!("stock account fingerprint requires a supported broker build and token on stdin");
+        std::process::exit(78);
+    }
+
     if flag("--stage-native-capture") {
         if flag("--watch-native-captures")
             || flag("--receive-native-capture")
@@ -381,6 +398,15 @@ async fn main() {
         std::process::exit(78);
     }
 
+    let stock_cloud = arg("--stock-cloud-approval").map(PathBuf::from);
+    if flag("--stock-cloud-approval")
+        && !(stock_cloud.as_deref().is_some_and(Path::is_absolute)
+            && flag("--apply-stock-migration") && flag("--publish-stock-ink"))
+    {
+        eprintln!("rmsyncd: --stock-cloud-approval requires an absolute approval path and verified stock ink sync");
+        std::process::exit(78);
+    }
+
     if flag("--publish-stock-ink")
         && !(flag("--apply-stock-migration") && flag("--paired-page-publication"))
     {
@@ -433,8 +459,13 @@ async fn main() {
                         observed: observed.into(), observed_sha256,
                     }
                 });
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations"), flag("--stage-editor-pages"), flag("--publish-stock-ink")).await {
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations"), flag("--stage-editor-pages"), flag("--publish-stock-ink"), stock_cloud.as_deref()).await {
                     eprintln!("stock broker stopped: {error}");
+                    if stock_cloud.is_some()
+                        && error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+                    {
+                        std::process::exit(78);
+                    }
                     std::process::exit(1);
                 }
                 return;
