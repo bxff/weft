@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod catalogue;
+
 const RECEIPT: &str = "reconciliation.json";
 const NATIVE_HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
 
@@ -68,7 +70,23 @@ pub(crate) struct Reconciliation {
     observed_sha256: String,
     manifest_sha256: String,
     transfers: BTreeMap<String, Transfer>,
+    #[serde(skip_serializing_if = "catalogue::Changes::is_empty")]
+    catalogue: catalogue::Changes,
     held: BTreeSet<String>,
+}
+
+enum Replacement<'a> {
+    Copy(&'a Entry),
+    Metadata { bytes: Vec<u8>, entry: Entry },
+}
+
+impl Replacement<'_> {
+    fn entry(&self) -> &Entry {
+        match self {
+            Self::Copy(entry) => entry,
+            Self::Metadata { entry, .. } => entry,
+        }
+    }
 }
 
 pub(crate) fn reconcile(
@@ -92,14 +110,34 @@ pub(crate) fn reconcile(
     let _lock = InboxLock::take(&output.file)?;
     let name = format!("reconciled-{id}");
     let path = output.path.join(&name);
-    let (transfers, held) = plan(&base, &observed)?;
+    let published = optional_directory(&output.file, OsStr::new(&name))?;
+    let receipt = published
+        .as_ref()
+        .map(|file| read_small(file, OsStr::new(RECEIPT), MANIFEST_LIMIT))
+        .transpose()?;
+    let version = if let Some(receipt) = &receipt {
+        match serde_json::from_slice::<serde_json::Value>(receipt)?["version"].as_u64() {
+            Some(1) => 1,
+            Some(2) => 2,
+            _ => return Err(invalid("unsupported reconciliation receipt version")),
+        }
+    } else {
+        2
+    };
+    let (transfers, mut held) = plan(&base, &observed)?;
+    let catalogue = if version == 1 {
+        catalogue::Changes::default()
+    } else {
+        catalogue::plan(&base, &observed)?
+    };
     let mut journal = Reconciliation {
-        version: 1,
+        version,
         base_sha256: base.sha256,
         observed_sha256: observed.sha256.clone(),
         manifest_sha256: String::new(),
         transfers,
-        held,
+        catalogue,
+        held: BTreeSet::new(),
     };
     let mut expected_editor = BTreeMap::new();
     let mut expected_stock = BTreeMap::new();
@@ -109,10 +147,32 @@ pub(crate) fn reconcile(
             Direction::ToStock => (&observed.record.editor, &mut expected_stock),
         };
         for path in &transfer.paths {
-            expected.insert(path, &original[path]);
+            expected.insert(path.clone(), Replacement::Copy(&original[path]));
         }
     }
-    if let Some(file) = optional_directory(&output.file, OsStr::new(&name))? {
+    let metadata = if version == 1 {
+        Vec::new()
+    } else {
+        journal.catalogue.render(&observed, &mut held)?
+    };
+    for ((direction, path), bytes) in metadata {
+        let expected = match direction {
+            Direction::ToEditor => &mut expected_editor,
+            Direction::ToStock => &mut expected_stock,
+        };
+        let entry = Entry::File {
+            bytes: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
+        };
+        if expected
+            .insert(path, Replacement::Metadata { bytes, entry })
+            .is_some()
+        {
+            return Err(invalid("overlapping ink and catalogue replacements"));
+        }
+    }
+    journal.held = held;
+    if let Some(file) = published {
         let saved = Archive::verify(
             CaptureDirectory {
                 path: path.clone(),
@@ -128,8 +188,9 @@ pub(crate) fn reconcile(
         )?;
         verify_results(&saved.record.stock, &observed.record.stock, &expected_stock)?;
         journal.manifest_sha256 = saved.sha256;
-        if serde_json::to_vec(&journal)?
-            != read_small(&saved.root.file, OsStr::new(RECEIPT), MANIFEST_LIMIT)?
+        let expected = serde_json::to_vec(&journal)?;
+        if receipt.as_deref() != Some(expected.as_slice())
+            || expected != read_small(&saved.root.file, OsStr::new(RECEIPT), MANIFEST_LIMIT)?
         {
             return Err(invalid("reconciliation receipt or inputs changed"));
         }
@@ -149,8 +210,20 @@ pub(crate) fn reconcile(
         (&expected_editor, &observed.stock, &draft.editor),
         (&expected_stock, &observed.editor, &draft.stock),
     ] {
-        for (path, entry) in paths {
-            replace_copy(source, destination, path, entry)?;
+        for (path, replacement) in paths {
+            match replacement {
+                Replacement::Copy(entry) => replace_copy(source, destination, path, entry)?,
+                Replacement::Metadata { bytes, .. } => {
+                    let name = path
+                        .file_name()
+                        .ok_or_else(|| invalid("missing metadata name"))?;
+                    let mut file =
+                        open_at(&destination.file, name, libc::O_WRONLY | libc::O_TRUNC)?;
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    destination.file.sync_all()?;
+                }
+            }
         }
     }
     let editor = scan(&draft.editor, None)?;
@@ -168,11 +241,11 @@ pub(crate) fn reconcile(
 fn verify_results(
     result: &Inventory,
     original: &Inventory,
-    edited: &BTreeMap<&PathBuf, &Entry>,
+    edited: &BTreeMap<PathBuf, Replacement<'_>>,
 ) -> io::Result<()> {
     if result.len() != original.len()
         || original.iter().any(|(path, entry)| {
-            result.get(path) != Some(edited.get(path).copied().unwrap_or(entry))
+            result.get(path) != Some(edited.get(path).map_or(entry, Replacement::entry))
         })
     {
         return Err(invalid(

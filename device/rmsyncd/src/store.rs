@@ -2023,7 +2023,7 @@ fn verify_document_source(path: &Path, original: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn bump_metadata_version(value: &mut serde_json::Value) -> io::Result<()> {
+pub(crate) fn bump_metadata_version(value: &mut serde_json::Value) -> io::Result<()> {
     let version = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
     value["version"] = serde_json::Value::from(version.checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "metadata version overflow"))?);

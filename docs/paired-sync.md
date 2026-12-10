@@ -31,6 +31,8 @@ The migration command publishes its two archives and manifest together. A retry 
 
 The first offline reconciliation pass uses the saved receipt digests to verify both generations. It carries supported one-sided ink additions into a fresh pair of working copies and records which notebooks need review. It preserves each side’s stock index and files outside the transferred pages and their activity timestamps.
 
+Moves and renames use the last agreed value of each field. The pass checks both proposed folder trees together and holds moves that would create a cycle or lose their destination. A move carries the parent field, so an independent stroke or rename can survive it.
+
 ## Interruptions and conflicts
 
 | Situation | Required behavior |
