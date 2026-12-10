@@ -296,13 +296,15 @@ async fn main() {
             {
                 let config = PathBuf::from(arg("--cloud-config")
                     .unwrap_or_else(|| "/home/root/weft/cloud.json".into()));
-                if let Some(peer) = arg("--editor-peer").and_then(|peer| peer.try_into().ok()) {
-                    if let Err(error) = stock_broker::observe(stock_path, peer, live_root, &config).await {
-                        eprintln!("stock broker stopped: {error}");
-                        std::process::exit(1);
-                    }
-                    return;
+                if flag("--editor-peer") {
+                    eprintln!("stock broker detects the editor peer automatically");
+                    std::process::exit(78);
                 }
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config).await {
+                    eprintln!("stock broker stopped: {error}");
+                    std::process::exit(1);
+                }
+                return;
             }
         }
         eprintln!("stock broker requires the opt-in build and the supervised tablet services");

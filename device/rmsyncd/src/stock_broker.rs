@@ -6,10 +6,15 @@ use std::{
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
+mod editor;
 mod process;
+use editor::{EditorPeer, EditorProcess};
 use process::Session;
 use tokio::sync::Semaphore;
 use zbus::{connection::Builder, fdo, interface, Connection, Proxy};
@@ -36,7 +41,8 @@ type Progress = (i32,);
 struct StockBroker {
     upstream: Connection,
     stock_owner: zbus::names::OwnedUniqueName,
-    editor_peer: zbus::names::OwnedUniqueName,
+    editor_peer: EditorPeer,
+    auth_acknowledged: AtomicBool,
     admission: Arc<Semaphore>,
 }
 
@@ -142,16 +148,11 @@ impl StockBroker {
 struct StockFront(StockBroker);
 
 impl StockFront {
-    fn authorize_editor(&self, request: &Message) -> fdo::Result<()> {
-        let header = request.header();
-        if header
-            .sender()
-            .is_some_and(|sender| sender.as_str() == self.0.editor_peer.as_str())
-        {
-            Ok(())
-        } else {
-            Err(fdo::Error::AccessDenied("unexpected local peer".into()))
-        }
+    async fn authorize_editor(&self, front: &Connection, request: &Message) -> fdo::Result<()> {
+        self.0
+            .editor_peer
+            .authorize(front, request, &self.0.admission)
+            .await
     }
 
     async fn opaque_local(&self, incoming: &Message) -> fdo::Result<()> {
@@ -268,33 +269,45 @@ impl Interface for StockFront {
         m: &'a Message,
         n: MemberName<'a>,
     ) -> DispatchResult<'a> {
-        if self.authorize_editor(m).is_err() {
-            return DispatchResult::new_async(c, m, async {
-                Err::<(), _>(fdo::Error::AccessDenied("unexpected local peer".into()))
-            });
-        }
         if n.as_str() == "authTokenChanged" {
             return DispatchResult::new_async(c, m, async {
-                self.authorize_editor(m)?;
+                self.authorize_editor(c, m).await?;
                 eprintln!("peer broker: verified editor sent a local sign-in handoff");
                 if let Err(error) = self.opaque_local(m).await {
                     eprintln!("peer broker: local sign-in handoff did not complete");
                     return Err(error);
                 }
+                self.0.auth_acknowledged.store(true, Ordering::Relaxed);
                 eprintln!("peer broker: stock acknowledged the local sign-in handoff");
                 Ok::<(), fdo::Error>(())
             });
         }
-        self.0.call(s, c, m, n)
+        match self.0.call(s, c, m, n) {
+            DispatchResult::Async(handler) => DispatchResult::Async(Box::pin(async move {
+                if let Err(error) = self.authorize_editor(c, m).await {
+                    let header = m.header();
+                    if !header
+                        .primary()
+                        .flags()
+                        .contains(zbus::message::Flags::NoReplyExpected)
+                    {
+                        c.reply_dbus_error(&header, error).await?;
+                    }
+                    return Ok(());
+                }
+                handler.await
+            })),
+            other => other,
+        }
     }
     fn call_mut<'a>(
         &'a mut self,
-        s: &'a ObjectServer,
-        c: &'a Connection,
-        m: &'a Message,
-        n: MemberName<'a>,
+        _s: &'a ObjectServer,
+        _c: &'a Connection,
+        _m: &'a Message,
+        _n: MemberName<'a>,
     ) -> DispatchResult<'a> {
-        self.0.call_mut(s, c, m, n)
+        DispatchResult::NotFound
     }
     fn introspect_to_writer(&self, w: &mut dyn std::fmt::Write, n: usize) {
         self.0.introspect_to_writer(w, n)
@@ -339,8 +352,8 @@ async fn forward(front: &Connection, msg: &zbus::Message) -> zbus::Result<()> {
             .object_server()
             .interface::<_, StockFront>(PATH)
             .await?;
-        let editor = iface.get().await.0.editor_peer.clone();
-        Some(editor)
+        let editor = iface.get().await.0.editor_peer.pinned.get().cloned();
+        Some(editor.ok_or_else(|| zbus::Error::Failure("editor sync peer is pending".into()))?)
     } else {
         None
     };
@@ -444,10 +457,15 @@ async fn run_stock_forwarder(
     let _ = front.as_ref().clone().close().await;
 }
 
-async fn close_on_editor_departure(front: Arc<Connection>, mut departure: MessageStream) {
+async fn close_on_editor_departure(
+    front: Connection,
+    admission: Arc<Semaphore>,
+    mut departure: MessageStream,
+) {
     let _ = departure.next().await;
+    admission.close();
     eprintln!("stock broker: pinned editor disconnected; closing the broker");
-    let _ = front.as_ref().clone().close().await;
+    let _ = front.close().await;
 }
 
 async fn close_on_front_loss(front: Arc<Connection>, mut owners: MessageStream) {
@@ -467,7 +485,7 @@ async fn close_on_front_loss(front: Arc<Connection>, mut owners: MessageStream) 
     let _ = front.as_ref().clone().close().await;
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Executable {
     device: u64,
     inode: u64,
@@ -518,7 +536,6 @@ struct Broker {
 
 async fn start(
     stock_path: &Path,
-    editor: zbus::names::OwnedUniqueName,
     admission: Arc<Semaphore>,
 ) -> Result<(Broker, Session), Box<dyn std::error::Error>> {
     let stock_image = Executable::at(stock_path)?;
@@ -527,10 +544,10 @@ async fn start(
     }
     let editor_image = Executable::at(Path::new("/usr/bin/xochitl"))?;
 
-    let front = tokio::time::timeout(FRONT_SETUP, async {
+    let (front, editor) = tokio::time::timeout(FRONT_SETUP, async {
         let front = Arc::new(Builder::system()?.build().await?);
         let control = fdo::DBusProxy::new(front.as_ref()).await?;
-        editor_image.check(&control, &editor).await?;
+        let editor = EditorProcess::current(editor_image).await?;
         if control.name_has_owner(NAME.try_into()?).await? {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
@@ -538,7 +555,7 @@ async fn start(
             )
             .into());
         }
-        Ok::<_, Box<dyn std::error::Error>>(front)
+        Ok::<_, Box<dyn std::error::Error>>((front, editor))
     })
     .await??;
     if admission.is_closed() {
@@ -548,15 +565,7 @@ async fn start(
     let cleanup_front = front.clone();
     let attached = tokio::time::timeout(
         FRONT_SETUP,
-        attach(
-            stock,
-            front,
-            stock_image,
-            pid,
-            editor_image,
-            editor,
-            admission.clone(),
-        ),
+        attach(stock, front, stock_image, pid, editor, admission.clone()),
     )
     .await;
     if !matches!(attached, Ok(Ok(_))) {
@@ -576,8 +585,7 @@ async fn attach(
     front: Arc<Connection>,
     stock_image: Executable,
     stock_pid: u32,
-    editor_image: Executable,
-    editor: zbus::names::OwnedUniqueName,
+    editor: EditorProcess,
     admission: Arc<Semaphore>,
 ) -> Result<Broker, Box<dyn std::error::Error>> {
     let upstream_control = fdo::DBusProxy::new(&stock).await?;
@@ -587,13 +595,11 @@ async fn attach(
     }
 
     let owners = watch_name_owner(&stock, NAME).await?;
-    let editor_departure = watch_name_owner(&front, editor.as_str()).await?;
     let front_owners = watch_name_owner(&front, NAME).await?;
     let owner = upstream_control.get_name_owner(NAME.try_into()?).await?;
     if stock_image.check(&upstream_control, &owner).await? != stock_pid {
         return Err(io::Error::other("unexpected stock worker PID").into());
     }
-    editor_image.check(&front_control, &editor).await?;
     let proxy = Proxy::new_owned(stock.clone(), owner.clone(), PATH, IFACE).await?;
     let signals = proxy.receive_all_signals().await?;
 
@@ -607,7 +613,8 @@ async fn attach(
             StockFront(StockBroker {
                 upstream: stock.clone(),
                 stock_owner: owner.clone(),
-                editor_peer: editor,
+                editor_peer: EditorPeer::discover(editor),
+                auth_acknowledged: AtomicBool::new(false),
                 admission: admission.clone(),
             }),
         )
@@ -633,21 +640,37 @@ async fn attach(
         signals,
         wake,
     ));
-    tokio::spawn(close_on_editor_departure(front.clone(), editor_departure));
+    tokio::spawn(editor.watch(front.as_ref().clone(), admission.clone()));
     tokio::spawn(close_on_front_loss(front.clone(), front_owners));
 
     let notify_editor = front.clone();
+    let gate = admission.clone();
     tokio::spawn(async move {
         // Allow Xochitl to attach its signal handlers after the name appears.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        if let Ok(iface) = notify_editor
-            .object_server()
-            .interface::<_, StockFront>(PATH)
-            .await
-        {
+        for _ in 0..3 {
+            let Ok(iface) = notify_editor
+                .object_server()
+                .interface::<_, StockFront>(PATH)
+                .await
+            else {
+                break;
+            };
+            if gate.is_closed()
+                || iface
+                    .get()
+                    .await
+                    .0
+                    .auth_acknowledged
+                    .load(Ordering::Relaxed)
+            {
+                break;
+            }
             if let Err(error) = StockBroker::request_token_refresh(iface.signal_context()).await {
                 eprintln!("stock broker: editor refresh request failed: {error}");
+                break;
             }
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
     Ok(Broker {
@@ -659,7 +682,6 @@ async fn attach(
 
 pub(crate) async fn observe(
     stock_path: &Path,
-    editor: zbus::names::OwnedUniqueName,
     library: &Path,
     config: &PathBuf,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -674,7 +696,7 @@ pub(crate) async fn observe(
         gate.close();
         let _ = stopped.send(());
     });
-    let result = match start(stock_path, editor, admission.clone()).await {
+    let result = match start(stock_path, admission.clone()).await {
         Ok((
             Broker {
                 front,
@@ -764,6 +786,7 @@ mod tests {
         let admission = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
         let stock_image = Executable::at(stock_path).unwrap();
         let fixture_image = Executable::at(Path::new("/proc/self/exe")).unwrap();
+        let editor_process = EditorProcess::pin(std::process::id(), fixture_image).unwrap();
         let already_owned = Builder::address(front_address.as_str())
             .unwrap()
             .build()
@@ -785,8 +808,7 @@ mod tests {
             contender,
             stock_image,
             stock_pid,
-            fixture_image,
-            owner.clone(),
+            editor_process,
             admission.clone(),
         )
         .await
@@ -807,8 +829,7 @@ mod tests {
             front,
             stock_image,
             stock_pid,
-            fixture_image,
-            owner,
+            editor_process,
             admission,
         )
         .await
@@ -820,22 +841,11 @@ mod tests {
             std::future::pending(),
             std::future::pending(),
         ));
-        let refreshed = tokio::time::timeout(Duration::from_secs(2), async {
-            while let Some(Ok(event)) = events.next().await {
-                if event
-                    .header()
-                    .member()
-                    .is_some_and(|member| member.as_str() == "requestTokenRefresh")
-                {
-                    return true;
-                }
-            }
-            false
-        })
-        .await
-        .unwrap();
-        assert!(refreshed);
-        drop(events);
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(2), events.next()).await,
+                Ok(Some(Ok(event))) if event.header().member().is_some_and(|member| member.as_str() == "requestTokenRefresh")
+            )
+        );
 
         let other = Builder::address(front_address.as_str())
             .unwrap()
@@ -843,11 +853,43 @@ mod tests {
             .await
             .unwrap();
         let untrusted = Proxy::new(&other, NAME, PATH, IFACE).await.unwrap();
+        untrusted
+            .call::<_, _, ()>("networkAvailabilityChanged", &(false,))
+            .await
+            .unwrap();
+        let iface = broker
+            .front
+            .object_server()
+            .interface::<_, StockFront>(PATH)
+            .await
+            .unwrap();
+        assert!(iface.get().await.0.editor_peer.pinned.get().is_none());
+        let refused = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stock_broker::tests::isolated_non_editor_cannot_bind",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("WEFT_TEST_WRONG_EDITOR", "1")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            refused.status.success(),
+            "{}",
+            String::from_utf8_lossy(&refused.stdout)
+        );
+        assert!(iface.get().await.0.editor_peer.pinned.get().is_none());
+        let trusted = Proxy::new(&editor, NAME, PATH, IFACE).await.unwrap();
+        let rejected = trusted
+            .call::<_, _, ()>("authTokenChanged", &("invalid",))
+            .await;
         assert!(matches!(
-            untrusted.call::<_, _, ()>("networkAvailabilityChanged", &(false,)).await,
+            rejected,
             Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"
         ));
-        let trusted = Proxy::new(&editor, NAME, PATH, IFACE).await.unwrap();
+        assert!(iface.get().await.0.editor_peer.pinned.get().is_none());
         let work: Work = (
             vec!["33333333-3333-4333-a333-333333333333".into()],
             Vec::new(),
@@ -855,6 +897,28 @@ mod tests {
             false,
         );
         trusted.call::<_, _, ()>("execute", &(work,)).await.unwrap();
+        assert_eq!(iface.get().await.0.editor_peer.pinned.get(), Some(&owner));
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(3), events.next()).await,
+                Ok(Some(Ok(event))) if event.header().member().is_some_and(|member| member.as_str() == "requestTokenRefresh")
+            )
+        );
+        drop(events);
+        let logged_out = (false, Vec::<u8>::new(), ((0_i32,), String::new()));
+        trusted
+            .call::<_, _, ()>("authTokenChanged", &(logged_out,))
+            .await
+            .unwrap();
+        assert!(iface
+            .get()
+            .await
+            .0
+            .auth_acknowledged
+            .load(Ordering::Relaxed));
+        assert!(matches!(
+            untrusted.call::<_, _, ()>("networkAvailabilityChanged", &(false,)).await,
+            Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"
+        ));
 
         drop(trusted);
         let mut front_stream = MessageStream::from(broker.front.as_ref());
@@ -877,6 +941,22 @@ mod tests {
         let (mut restarted, _, next_pid) = Session::start(stock_path).await.unwrap();
         assert_ne!(stock_pid, next_pid);
         restarted.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated broker fixture"]
+    async fn isolated_non_editor_cannot_bind() {
+        assert_eq!(std::env::var("WEFT_TEST_WRONG_EDITOR").as_deref(), Ok("1"));
+        let address = std::env::var("WEFT_TEST_EDITOR_BUS").unwrap();
+        let connection = Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy = Proxy::new(&connection, NAME, PATH, IFACE).await.unwrap();
+        let work: Work = (Vec::new(), Vec::new(), Vec::new(), false);
+        assert!(matches!(proxy.call::<_, _, ()>("execute", &(work,)).await,
+            Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"));
     }
 
     #[tokio::test]
