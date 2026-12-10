@@ -23,8 +23,8 @@
         <a
             href={item.url}
             class="wf-docs-navlink"
-            class:is-active={$page.url.pathname === item.url}
-            aria-current={$page.url.pathname === item.url ? 'page' : undefined}
+            class:is-active={$page.url.pathname === item.url || $page.url.pathname === item.child}
+            aria-current={$page.url.pathname === item.url ? 'page' : $page.url.pathname === item.child ? 'location' : undefined}
             onclick={() => (contents.open = false)}
             onkeydown={dismissContents}
         >

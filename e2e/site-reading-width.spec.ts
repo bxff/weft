@@ -90,16 +90,23 @@ test('compact Docs contents expands in the reading flow and supports keyboard na
 test('the self-hosting guide links to published upgrade, backup and tablet instructions', async ({ page }) => {
     await page.goto('/docs/self-hosting')
     const guide = page.locator('.wf-docs-article')
+    const topics = page.getByRole('navigation', { name: 'Documentation' })
+    await expect(topics.getByRole('link', { name: 'Self-hosting', exact: true })).toHaveCount(1)
+    await expect(topics.locator('a[href="/docs/self-hosting-operations"]')).toHaveCount(0)
     const destinations = [
-        ['manual upgrades', '/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation', 'Upgrade a same-origin Compose installation'],
+        ['manual upgrade', '/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation', 'Upgrade a same-origin Compose installation'],
         ['opt-in automatic updates', '/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates', 'Opt in to compatible self-host updates'],
         ['backups and restore', '/docs/self-hosting-operations#back-up-and-restore-the-relay', 'Back up and restore the relay'],
-        ['tablet build and install instructions', '/docs/self-hosting#build-the-tablet-companion', 'Build the tablet companion'],
+        ['Tablet build and install instructions', '/docs/self-hosting#build-the-tablet-companion', 'Build the tablet companion'],
     ] as const
     for (const [label, url, heading] of destinations) {
         await guide.getByRole('link', { name: label, exact: true }).click()
         await expect(page).toHaveURL(url)
         await expect(guide.getByRole('heading', { name: heading, exact: true })).toBeVisible()
+        if (url.startsWith('/docs/self-hosting-operations')) {
+            await expect(guide.getByRole('heading', { name: 'Server maintenance' })).toBeVisible()
+            await expect(topics.getByRole('link', { name: 'Self-hosting', exact: true })).toHaveClass(/is-active/)
+        }
         await page.goBack()
     }
     await page.goto('/docs/tools#install-a-verified-tablet-release')
