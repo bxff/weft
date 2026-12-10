@@ -70,7 +70,6 @@ interface SvgLine {
  *  26.667-ink square from baseline-24.917 to baseline+1.75. */
 const CHECKBOX_SIZE_INK = 26.666667
 const CHECKBOX_TOP_INK = -24.916667
-const CHECKBOX_STROKE_INK = 1.59375
 /** strike line: 1.59375 wide, 9.864583 above the baseline. */
 const STRIKE_RISE_INK = 9.864583
 const STRIKE_WIDTH_INK = 1.59375
@@ -216,15 +215,14 @@ function Checkbox({ x, y, checked }: { x: number; y: number; checked: boolean })
     const top = y + CHECKBOX_TOP_INK
     if (!checked) {
         return (
-            <rect
-                x={x}
-                y={top}
-                width={CHECKBOX_SIZE_INK}
-                height={CHECKBOX_SIZE_INK}
-                fill="none"
-                stroke={DEVICE_TEXT_INK}
-                strokeWidth={CHECKBOX_STROKE_INK}
-            />
+            <svg x={x} y={top} width={CHECKBOX_SIZE_INK} height={CHECKBOX_SIZE_INK} viewBox="0 0 64 64">
+                {/* The empty box has a six-unit inset and a quarter circle at the lower left. */}
+                <path
+                    d="M0 0H64V64H0Z M6 6H58V58H27A21 21 0 0 1 6 37Z"
+                    fill={DEVICE_TEXT_INK}
+                    fillRule="evenodd"
+                />
+            </svg>
         )
     }
     // filled box + white check (device geometry, path from its own PDF)
