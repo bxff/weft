@@ -3,7 +3,7 @@
 import type { TextParagraph } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import { OPEN_FONT_ADVANCES } from './noto-font-advances'
-import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF } from './native-font-profile'
+import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces } from './native-font-profile'
 
 /** body paragraph baseline->baseline step. */
 export const PARA_STRIDE_INK = 69.546875
@@ -17,10 +17,10 @@ export const DEVICE_TEXT_LEFT_MARGIN_INK = 4
 /** right pad, symmetric. */
 export const DEVICE_TEXT_RIGHT_MARGIN_INK = 4
 
-export const BODY_FAMILY = nativeFontProfile
+export const BODY_FAMILY = usesNativeFontFaces
     ? `'${PROFILE_SANS}', 'RM Noto Sans', sans-serif`
     : "'RM Noto Sans', sans-serif"
-const SERIF_FAMILY = nativeFontProfile
+const SERIF_FAMILY = usesNativeFontFaces
     ? `'${PROFILE_SERIF}', 'RM Noto Serif', serif`
     : "'RM Noto Serif', serif"
 /** body em 32 ink: the device's Qt pixelSize. */
