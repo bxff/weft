@@ -22,7 +22,9 @@ cp .env.example .env
 ```sh
 bun install --frozen-lockfile
 bun run --cwd apps/web build
-docker compose -f docker-compose.yml -f docker-compose.selfhost.yml up --build -d cloud
+docker compose -f docker-compose.yml \
+  -f docker-compose.selfhost.yml \
+  up --build -d cloud
 ```
 
 On the server, open [localhost:8080/login](http://localhost:8080/login) and sign in. Port 8080 listens on loopback. From another computer, use an SSH tunnel or the HTTPS setup below.
@@ -35,7 +37,9 @@ The tablet needs a reachable HTTPS address.
 - **Your own proxy.** Forward HTTP and WebSocket traffic to `127.0.0.1:8080`.
 
 ```sh
-docker compose -f docker-compose.yml -f docker-compose.selfhost.yml --profile tls up -d cloud caddy
+docker compose -f docker-compose.yml \
+  -f docker-compose.selfhost.yml \
+  --profile tls up -d cloud caddy
 ```
 
 1. Make a companion binary available for your tablet model. [Tablet build and install instructions](#build-the-tablet-companion)
@@ -72,8 +76,10 @@ Run this from the repository root to serve the binary through your relay. The pa
 
 ```sh
 export WEFT_AARCH64_RELEASE="$PWD/device/target/aarch64-unknown-linux-musl/release/rmsyncd"
-docker compose -f docker-compose.yml -f docker-compose.selfhost.yml \
-  -f docker-compose.release.yml --profile tls up --build -d cloud caddy
+docker compose -f docker-compose.yml \
+  -f docker-compose.selfhost.yml \
+  -f docker-compose.release.yml \
+  --profile tls up --build -d cloud caddy
 ```
 
 The mount is read-only. If your own proxy handles HTTPS, omit `--profile tls` and `caddy`. For reMarkable 1 or 2, build `armv7-unknown-linux-musleabihf` and add a read-only mount and `WEFT_DAEMON_RELEASE_ARMV7` in a Compose override.
