@@ -63,7 +63,7 @@ test('first delivery offers new Weft entries without changing the tablet invento
 })
 
 
-test('isolated catalogue reports keep uninstalled offers and preserve the existing page catalogue', async () => {
+test('isolated reports protect creations and move existing notebooks through a parent revision', async () => {
     const relay = startCloud({ db: ':memory:', port: 0 })
     const owner = 'isolated-catalogue-owner'
     const token = relay.store.mintDeviceToken(owner, 'tablet')
@@ -98,7 +98,27 @@ test('isolated catalogue reports keep uninstalled offers and preserve the existi
         const head = held.headers.get('x-weft-inventory-revision')!
         const offers = relay.store.readPairedCreations(owner, token, key, head, relay.store.syncExclusionsRevision(owner), undefined, true)
         expect(offers).toEqual({ status: 'listed', documents: [folder], knownDigests: undefined })
-        expect((await report([localFolder, child, { ...move, parent: folder, lastModified: 3 }], head, [folder])).status).toBe(200)
+        const installed = await report([localFolder, child, { ...move, parent: folder, lastModified: 3 }], head, [folder])
+        expect(installed.status).toBe(200)
+        const revisionAfterInstall = installed.headers.get('x-weft-inventory-revision')!
+        const parentRequest = (method: string, body?: unknown) => relay.fetch(new Request('http://localhost/api/paired/parents', {
+            method, headers: { 'x-device-token': token, 'x-weft-inventory-base': revisionAfterInstall,
+                'x-weft-catalogue-exclusions': scope, 'content-type': 'application/json' },
+            ...(body && { body: JSON.stringify(body) }),
+        }))
+        const { parents } = await (await parentRequest('GET')).json()
+        const source = parents.find((entry: { id: string }) => entry.id === notebook)
+        expect(source.parent).toBe('')
+        expect((await parentRequest('POST', { id: folder, source: parents.find((entry: { id: string }) => entry.id === folder), destination: local, ancestors: [local, folder], requestId: 'a'.repeat(64) })).status).toBe(409)
+        const request = { id: notebook, source, destination: folder, ancestors: [folder], requestId: 'b'.repeat(64) }
+        const accepted = await parentRequest('POST', request)
+        expect(accepted.status).toBe(200)
+        const placement = await accepted.json()
+        expect(placement).toMatchObject({ parent: folder })
+        expect(await (await parentRequest('POST', { ...request, receiptOnly: true })).json()).toEqual(placement)
+        expect((await parentRequest('POST', { ...request, ancestors: [], requestId: 'd'.repeat(64) })).status).toBe(409)
+        expect((await parentRequest('POST', { ...request, destination: '' })).status).toBe(409)
+        expect((await parentRequest('POST', { ...request, destination: '', requestId: 'c'.repeat(64) })).status).toBe(409)
         const docs = JSON.parse(relay.store.getDocuments(owner)).documents
         expect(docs.find((doc: { id: string }) => doc.id === folder).name).toBe('From Weft')
         expect(docs.find((doc: { id: string }) => doc.id === notebook)).toMatchObject({ name: 'Tablet rename', parent: folder, pages: [{ id: page }] })

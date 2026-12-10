@@ -21,6 +21,8 @@ mod page_lists;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 pub(super) use page_lists::echoes as page_list_echoes;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) mod parent_moves;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod publication;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod stock_publication;
@@ -87,6 +89,7 @@ async fn run(
     let boundary = open_separate_capture_directory(&pairing, library)?;
     let catalogue_path = pairing.join("catalogue-state.json");
     let move_journal = pairing.join("catalogue-moves");
+    let parents_journal = pairing.join("isolated-parent-moves");
     let creation_journal = pairing.join(if first.is_some() { "first-creations" } else { "catalogue-creations" });
     let page_list_journal = pairing.join(page_lists::DIRECTORY);
     if notifications.is_some() {
@@ -127,7 +130,7 @@ async fn run(
     );
     let mut publisher = notifications
         .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity.clone(), link));
-    let mut stock = stock.map(|(writes, sender)| {
+    let mut stock_pages = stock.map(|(writes, sender)| {
         stock_publication::Publisher::new(writes, Some(sender), config_path, &legacy_identity)
     });
     let mut editor_startup = editor_startup.map(|writes| {
@@ -136,6 +139,7 @@ async fn run(
     let same_pairing = || fs::read(config_path).is_ok_and(|current| current == config_bytes);
     let (creation_scope, mut creation_updates) = tokio::sync::watch::channel(None::<(String, HashSet<String>)>);
     let mut page_list_updates = creation_updates.clone();
+    let mut parent_updates = creation_updates.clone();
     let report_catalogue = async {
         let Some(link) = notifications.or_else(|| first.map(|(link, _, _)| link)) else { return std::future::pending().await };
         let identity = cloud_identity(&config);
@@ -261,6 +265,22 @@ async fn run(
             };
         }
     };
+    let move_parents = async {
+        let (Some((link, _, _)), Some((writes, sender))) = (first, stock) else {
+            return std::future::pending::<io::Result<()>>().await;
+        };
+        crate::stock_observer::private_directory(&parents_journal)?;
+        while parent_updates.changed().await.is_ok() {
+            let scope = parent_updates.borrow_and_update().clone();
+            let Some((revision, excluded)) = &scope else { continue };
+            let permitted = || same_pairing() && link.is_live() && *parent_updates.borrow() == scope;
+            if let Err(error) = parent_moves::reconcile(&state.store, link, writes, sender, &catalogue_wake, &client, &config,
+                &parents_journal, revision, excluded, &permitted).await {
+                if error.kind() != io::ErrorKind::WouldBlock { eprintln!("paired parent moves: {error}"); }
+            }
+        }
+        Ok(())
+    };
     let stage = async {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -293,7 +313,7 @@ async fn run(
             }
             if free_bytes(&boundary)? > recovery::STORAGE_LIMIT + STOCK_FREE_RESERVE {
                 sweep(&state, &client, &config, &mut cloud, &mut etag).await;
-                if let Some(stock) = &mut stock {
+                if let Some(stock) = &mut stock_pages {
                     stock.advance(&client, &config, &cloud).await?;
                 }
                 if let Some(editor) = &mut editor_startup {
@@ -313,6 +333,7 @@ async fn run(
         result = report_catalogue => result.map_err(Into::into),
         result = deliver_catalogue => result.map_err(Into::into),
         result = update_page_lists => result.map_err(Into::into),
+        result = move_parents => result.map_err(Into::into),
         _ = socket => Ok(()),
     }
 }

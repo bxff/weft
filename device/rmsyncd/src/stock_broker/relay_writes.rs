@@ -160,6 +160,11 @@ impl RelayWrites {
         Ok(())
     }
 
+    pub(crate) fn move_store(&self) -> io::Result<crate::store::Store> {
+        self.check()?;
+        Ok(crate::store::Store::new(self.library.clone()))
+    }
+
     pub(crate) fn pairing(&self) -> io::Result<CloudConfig> {
         self.check()?;
         let mut config: CloudConfig = serde_json::from_slice(&self.pairing)?;

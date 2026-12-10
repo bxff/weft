@@ -20,6 +20,7 @@ pub(crate) use stock_creations::{CreationProof, StockCreations};
 pub(crate) enum StockWork {
     Page(StockWrite),
     Creation(String),
+    Move(crate::cloud::paired::parent_moves::StockMove),
 }
 pub(crate) use relay_writes::{Anchor as StockAnchor, CaptureBasis, Job as StockJob, RelayWrites};
 pub(crate) struct StockWrite {
@@ -1571,6 +1572,7 @@ async fn next_stock_writes(delivery: Option<&mut RuntimeWrites<'_>>) -> Vec<Stoc
 enum ApprovedWork {
     Page(StockWrite, Option<Vec<String>>, std::time::Instant),
     Creation(String, CreationProof),
+    Move(crate::cloud::paired::parent_moves::StockMove, Option<crate::cloud::paired::parent_moves::Permission>),
 }
 
 async fn run_session(
@@ -1633,6 +1635,10 @@ async fn run_session(
                             };
                             ApprovedWork::Creation(doc, proof)
                         }
+                        StockWork::Move(job) => {
+                            let permission = crate::cloud::paired::parent_moves::confirm_stock_move(&writes.writes, &writes.client, &job).await;
+                            ApprovedWork::Move(job, permission)
+                        }
                     }
                 });
                 let authorized = || !broker.admission.is_closed()
@@ -1654,6 +1660,12 @@ async fn run_session(
                                 }
                             }
                         }
+                        ApprovedWork::Move(job, Some(permission)) => {
+                            if let Err(error) = crate::cloud::paired::parent_moves::apply_stock_move(&writes.writes, job, permission, authorized) {
+                                if error.kind() != io::ErrorKind::WouldBlock { eprintln!("stock parent move: {error}"); }
+                            }
+                        }
+                        ApprovedWork::Move(_, None) => (),
                     }
                 }
                 if created && authorized() {

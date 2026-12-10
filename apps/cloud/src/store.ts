@@ -110,6 +110,12 @@ const samePageOrder = (left: readonly string[], right: readonly string[]) =>
 const pairedContentDigest = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
+type LibraryParent = { parent: string; stamp: number; ancestors: string[] };
+const parentStamp = (doc: { fieldStamps?: Record<string, number>; lastModified?: unknown }): number => {
+  const value = doc.fieldStamps?.parent ?? Number(doc.lastModified);
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+};
+
 function pairedNotebookOrder(doc: { type?: unknown; pages?: unknown }) {
   const ids = notebookPageIds(doc);
   if (!ids?.every(pairedCatalogueId) || (doc.pages as { deleted?: unknown }[]).some(page => page.deleted)) return null;
@@ -1067,7 +1073,7 @@ export class CloudStore {
       this.db.run("ALTER TABLE documents ADD COLUMN retired_notebook_pages TEXT NOT NULL DEFAULT '{}'");
     }
 
-    for (const column of ["notebook_title_generations", "notebook_title_receipts"]) {
+    for (const column of ["notebook_title_generations", "notebook_title_receipts", "parent_move_receipts"]) {
       if (!this.db.query("SELECT 1 FROM pragma_table_info('documents') WHERE name=?").get(column)) {
         this.db.run(`ALTER TABLE documents ADD COLUMN ${column} TEXT NOT NULL DEFAULT '{}'`);
       }
@@ -5803,8 +5809,81 @@ export class CloudStore {
     }).immediate(), "at-least-FULL");
   }
 
+  pairedLibraryParents(user: string, token: string, revision: string | null, scope: string | null) {
+    return this.db.transaction(() => {
+      const inventory = this.deviceInventoryState(user, token);
+      if (!inventory?.paired || inventory.revision !== revision || scope !== this.syncExclusionsRevision(user) ||
+          this.isAccountFenced(user)) return null;
+      const documents = JSON.parse(this.getDocuments(user)).documents as (DocumentInfo & {
+        deleted?: boolean; fieldStamps?: Record<string, number>;
+      })[];
+      const excluded = this.catalogueExclusions(documents, new Set(this.getSyncExclusions(user)));
+      const admitted = this.deviceManifest(user, sha256hex(Buffer.from(token)));
+      const byId = new Map(documents.map(doc => [doc.id, doc]));
+      return documents.flatMap(doc => {
+        if (doc.deleted || excluded.has(doc.id) || !pairedCatalogueId(doc.id) || !admitted.has(doc.id)) return [];
+        const ancestors = new Set<string>();
+        for (let parent = doc.parent; parent !== ""; ) {
+          if (!pairedCatalogueId(parent) || parent === doc.id || ancestors.has(parent) || excluded.has(parent)) return [];
+          const folder = byId.get(parent);
+          if (!folder || folder.deleted || folder.type !== "folder") return [];
+          ancestors.add(parent);
+          parent = folder.parent;
+        }
+        return [{ id: doc.id, parent: doc.parent, stamp: parentStamp(doc), ancestors: [...ancestors] }];
+      });
+    })();
+  }
+
+  movePairedLibraryItem(user: string, token: string, revision: string | null, scope: string | null,
+    id: string, source: LibraryParent, destination: string, ancestors: string[],
+    requestId: string, expectedScope: string | null, receiptOnly: boolean) {
+    return withFullDurability(this.db, () => this.db.transaction(() => {
+      if (this.isAccountFenced(user)) return "closed" as const;
+      const inventory = this.deviceInventoryState(user, token);
+      const device = sha256hex(Buffer.from(token));
+      if (!inventory?.paired || scope !== this.syncExclusionsRevision(user) ||
+          !this.deviceManifest(user, device).has(id) || this.isDocExcluded(user, id)) {
+        return "stale-inventory" as const;
+      }
+      const row = this.db.query<{ receipts: string }, [string]>(
+        "SELECT parent_move_receipts AS receipts FROM documents WHERE user_id=?",
+      ).get(user);
+      const receipts = JSON.parse(row?.receipts ?? "{}") as Record<string, { fingerprint: string; stamp: number }>;
+      const key = `${device}:${requestId}`;
+      const fingerprint = sha256hex(Buffer.from(JSON.stringify([
+        id, source.parent, source.stamp, source.ancestors, destination, ancestors, expectedScope,
+      ])));
+      const prior = receipts[key];
+      if (prior) return prior.fingerprint === fingerprint ? { parent: destination, stamp: prior.stamp, changed: false } : "stale" as const;
+      if (receiptOnly) return "unknown-request" as const;
+      if (inventory.revision !== revision || scope !== expectedScope) return "stale-inventory" as const;
+      const catalogue = nativeOriginCatalogue(this.getDocuments(user));
+      const excluded = new Set(this.getSyncExclusions(user));
+      const oldChain = pairedCatalogueChain(catalogue, id, excluded, {})?.slice(1);
+      const newChain = destination === "" ? [] : pairedCatalogueChain(catalogue, destination, excluded, {});
+      if (!oldChain || !newChain || !samePageOrder(oldChain, source.ancestors) || !samePageOrder(newChain, ancestors)) {
+        return "stale" as const;
+      }
+
+      this.requireDatabaseHeadroom(Buffer.byteLength(row?.receipts ?? "") + 4096);
+      const result = this.moveLibraryItems(user, [id], source.parent, destination, source.stamp);
+      if (result !== "moved") return result;
+      const documents = JSON.parse(this.getDocuments(user)).documents as (DocumentInfo & {
+        fieldStamps?: Record<string, number>;
+      })[];
+      const moved = documents.find(doc => doc.id === id)!;
+      const stamp = parentStamp(moved);
+      const keys = Object.keys(receipts);
+      for (const old of keys.slice(0, Math.max(0, keys.length - 127))) delete receipts[old];
+      receipts[key] = { fingerprint, stamp };
+      this.db.run("UPDATE documents SET parent_move_receipts=? WHERE user_id=?", [JSON.stringify(receipts), user]);
+      return { parent: moved.parent, stamp, changed: true };
+    }).immediate(), "at-least-FULL");
+  }
+
   moveLibraryItems(
-    user: string, ids: readonly string[], source: string, destination: string,
+    user: string, ids: readonly string[], source: string, destination: string, expectedStamp?: number,
   ): "moved" | "unchanged" | "stale" | "invalid-destination" | "closed" {
     return this.db.transaction(() => {
       if (this.isAccountFenced(user)) return "closed";
@@ -5832,7 +5911,8 @@ export class CloudStore {
       for (const id of selected) {
         const doc = byId.get(id);
         if (!doc || doc.deleted === true || excluded.has(id) ||
-            (doc.parent !== source && doc.parent !== destination)) return "stale";
+            (doc.parent !== source && doc.parent !== destination) ||
+            (expectedStamp !== undefined && (doc.parent !== source || parentStamp(doc) !== expectedStamp))) return "stale";
         if (doc.parent !== destination) moving.push(doc);
       }
       if (!moving.length) return "unchanged";
@@ -5842,8 +5922,7 @@ export class CloudStore {
       // catalogue ordering, deletion fences, and all other metadata) does not.
       for (const doc of moving) {
         const stamps = doc.fieldStamps ??= {};
-        const previous = stamps.parent ?? Number(doc.lastModified);
-        const stamp = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 0);
+        const stamp = Math.max(Date.now(), parentStamp(doc) + 1);
         doc.parent = destination;
         stamps.parent = stamp;
       }
@@ -6251,6 +6330,8 @@ export class CloudStore {
         }
       }
       if (firstDelivery) {
+        out.parent = prev.parent;
+        stamps.parent = held(prev, "parent");
         out.fieldStamps = { ...prev.fieldStamps as Record<string, unknown> | undefined, ...stamps };
         out.lastModified = Math.max(lm(prev), lm(next));
         return out;

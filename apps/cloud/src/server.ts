@@ -1394,6 +1394,41 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ ok: true }, 200, retentionHeaders);
       }
 
+      if (path === "/api/paired/parents" && (req.method === "GET" || req.method === "POST")) {
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        if (!token) return json({ error: "requires device" }, 403, retentionHeaders);
+        const revision = req.headers.get("x-weft-inventory-base");
+        const scope = req.headers.get("x-weft-catalogue-exclusions");
+        if (req.method === "GET") {
+          const parents = store.pairedLibraryParents(user, token, revision, scope);
+          return parents ? json({ parents }, 200, retentionHeaders) : json({ error: "stale-inventory" }, 409, retentionHeaders);
+        }
+        const payload = await readJson(req, 16 * 1024, touchDevice);
+        if ("error" in payload) return payload.error;
+        const body = JSON.parse(payload.text);
+        const folder = (id: unknown): id is string => id === "" || (typeof id === "string" && isAuthority(id));
+        const validChain = (value: unknown): value is string[] => Array.isArray(value) &&
+          value.every(id => typeof id === "string" && isAuthority(id));
+        if (typeof body?.id !== "string" || !isAuthority(body.id) || !folder(body.source?.parent) ||
+            !Number.isSafeInteger(body.source.stamp) || body.source.stamp < 0 || !folder(body.destination) ||
+            typeof body.requestId !== "string" || !/^[a-f0-9]{64}$/.test(body.requestId) ||
+            !validChain(body.source.ancestors) || !validChain(body.ancestors) ||
+            (body.expectedScope !== undefined && (typeof body.expectedScope !== "string" || !/^[a-f0-9]{64}$/.test(body.expectedScope)))) {
+          return json({ error: "invalid parent change" }, 400, retentionHeaders);
+        }
+        const result = store.movePairedLibraryItem(user, token, revision, scope, body.id, body.source, body.destination,
+          body.ancestors, body.requestId, body.expectedScope ?? scope, body.receiptOnly === true);
+        if (result === "closed") return json({ error: "account-closed" }, 410, retentionHeaders);
+        if (result === "stale" || result === "invalid-destination" || result === "stale-inventory" || result === "unknown-request") {
+          return json({ error: result }, 409, retentionHeaders);
+        }
+        if (typeof result === "object") {
+          if (result.changed) emit(user, { type: "doc.list.changed" });
+          return json({ parent: result.parent, stamp: result.stamp }, 200, retentionHeaders);
+        }
+        return json({ ok: true }, 200, retentionHeaders);
+      }
+
       // An older relay must reject paired reports rather than infer deletions.
       const pairedCatalogue = path === "/api/paired/catalogue";
       const firstCatalogue = path === "/api/paired/first-catalogue";
