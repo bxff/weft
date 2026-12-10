@@ -4,7 +4,6 @@ import { Marked } from 'marked'
 import matter from 'gray-matter'
 import { createHighlighter, type Highlighter } from 'shiki'
 
-const ORDER = ['index', 'library', 'editing', 'self-hosting', 'self-hosting-operations', 'api', 'tools']
 const raw = import.meta.glob('./content/*.md', { query: '?raw', import: 'default', eager: true }) as Record<
     string,
     string
@@ -15,17 +14,8 @@ for (const [path, text] of Object.entries(raw)) {
     bySlug[slug] = text
 }
 
-export const docSlugs = ORDER.filter((s) => s in bySlug)
-
-/** Sidebar nav: slug + title (from frontmatter) + url, in order. */
-export const docNav = docSlugs.map((slug) => {
-    const { data } = matter(bySlug[slug]!)
-    return {
-        slug,
-        title: (data.title as string) ?? slug,
-        url: slug === 'index' ? '/docs' : `/docs/${slug}`,
-    }
-})
+// Include reference pages that are reachable from a topic but absent from the sidebar.
+export const docSlugs = Object.keys(bySlug).sort()
 
 // Terminal syntax colors with contrast against the light documentation surface.
 const weftTerminal = {

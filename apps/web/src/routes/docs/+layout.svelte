@@ -6,7 +6,7 @@
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     let { children } = $props()
     type TocItem = { title: string; url: string; depth: number }
-    const toc = $derived(($page.data.toc ?? []) as TocItem[])
+    const toc = $derived((($page.data.toc ?? []) as TocItem[]).filter(item => item.depth === 2))
 
     let contents: HTMLDetailsElement
     let contentsToggle: HTMLElement
@@ -23,8 +23,8 @@
         <a
             href={item.url}
             class="wf-docs-navlink"
-            class:is-active={$page.url.pathname === item.url}
-            aria-current={$page.url.pathname === item.url ? 'page' : undefined}
+            class:is-active={$page.url.pathname === item.url || $page.url.pathname === item.child}
+            aria-current={$page.url.pathname === item.url ? 'page' : $page.url.pathname === item.child ? 'location' : undefined}
             onclick={() => (contents.open = false)}
             onkeydown={dismissContents}
         >
@@ -55,11 +55,14 @@
             {@render children()}
         </article>
 
-        <aside class="wf-docs-toc">
-            {#each toc as t (t.url)}
-                <a href={t.url} class="wf-docs-toclink">{t.title}</a>
-            {/each}
-        </aside>
+        {#if toc.length}
+            <nav class="wf-docs-toc" aria-label="On this page">
+                <span class="wf-docs-toc-title">On this page</span>
+                {#each toc as t (t.url)}
+                    <a href={t.url} class="wf-docs-toclink">{t.title}</a>
+                {/each}
+            </nav>
+        {/if}
     </div>
 
     <SiteFooter />

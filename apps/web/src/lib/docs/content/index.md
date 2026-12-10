@@ -1,18 +1,23 @@
 ---
 title: Getting started
-description: Set up Weft and find out where your notebooks sync, what happens after a tablet update, and what’s planned for Weft+.
+description: Connect a reMarkable tablet to Weft and open your notebooks in the browser.
 ---
 
-Weft lets you edit your reMarkable notebooks in a browser and sync the edits back to your tablet.
+Edit your reMarkable notebooks in a browser. Changes sync back to your tablet.
 
 ## Connect your tablet
 
-Weft supports Paper Pro. The builds for reMarkable 1 and 2 are experimental. On Paper Pro, turning on Developer Mode erases the tablet. [Back up your notebooks over USB](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before you turn it on.
+Weft supports Paper Pro. Support for reMarkable 1 and 2 is experimental.
 
-Follow [tablet setup](/install), then leave the tablet awake on Wi-Fi and open [your library](/library?setup=1). Notebook names can appear while the pages are still uploading.
+1. **Paper Pro only.** Back up your notebooks before enabling Developer Mode. Turning it on erases the tablet. [USB backup guide](/install#backup)
+2. Follow [tablet setup](/install) from the computer connected to your tablet.
+3. Leave the tablet awake on Wi-Fi and open [your library](/library?setup=1). Notebook names may appear before their pages finish uploading.
 
 <a id="carry-handwritten-notes-into-a-revised-pdf"></a>
-To import a PDF or move your handwriting onto a revised copy, see [Library and PDFs](/docs/library).
+
+- [Import or revise a PDF](/docs/library)
+- [Check an edit or restore an earlier page](/docs/editing)
+- <a id="can-i-use-my-own-server"></a>[Run Weft on your own server](/docs/self-hosting)
 
 ## FAQ
 
@@ -20,40 +25,32 @@ To import a PDF or move your handwriting onto a revised copy, see [Library and P
 
 ### Can I still sync to reMarkable Cloud?
 
-With Weft installed, edits sync both ways between your tablet and the Weft editor. The installer pauses reMarkable Cloud sync, so new edits won’t appear in reMarkable’s desktop or mobile apps. You can keep Connect. To resume reMarkable Cloud sync, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
+You can keep Connect. While Weft is installed, reMarkable Cloud sync is paused, so new edits won’t appear in the reMarkable desktop or mobile app. To resume that sync, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
 
 ### Where are my notebooks stored?
 
-Your notebooks stay on your tablet. With hosted Weft, a copy of what you sync goes to Weft’s server in Nürnberg, Germany, including handwriting, typed text, and files. Your browser may also keep copies.
-
-Disconnecting the tablet leaves the hosted copy in place.
-
-### Can I download my notebooks or delete my account?
-
-Choose **Export** in [Settings](/settings) for a copy of your visible synced notebooks, browser edits, and available source files. Tablet-only files and edit history are excluded.
-
-To close your hosted account, choose **Delete account**, then enter your account email in the confirmation dialog. Your tablet keeps its notebooks. Scheduled backups normally rotate within about a day. Weft keeps a deletion record so restoring a backup won’t reopen your account. If the button is unavailable, you can [request deletion by email](/privacy).
-
-### Can I use my own server?
-
-Yes. You can run the editor and sync service together and pair your tablet directly with your server. Your server stores the synced copy of your library. [Self-hosting guide](/docs/self-hosting)
+They stay on your tablet. Hosted Weft also stores a synced copy in Nürnberg, Germany, and your browser may keep a local copy. Disconnecting the tablet leaves the hosted copy in place.
 
 ### Is sync end-to-end encrypted?
 
-No. Hosted Weft uses HTTPS, but the server can read your synced notebooks. That’s how it can merge a pen stroke from your tablet with an edit you made in the browser. If only your devices could decrypt the page, they would have to handle that merge. We kept that complexity on the server so even a small script can edit a notebook without having to merge pages itself.
+Hosted Weft uses HTTPS. The relay can read the synced copy so it can merge tablet and browser edits. For the data Weft stores and how it is used, see the [Privacy Notice](/privacy).
 
-reMarkable Cloud uses encryption in transit and at rest. Its security guide says Google manages the cloud storage keys. That’s a different model from end-to-end encryption, where only your devices hold the keys to your notebooks. [reMarkable’s security guide](https://business.remarkable.com/security-guide)
+### Can I download my notebooks or delete my account?
+
+In [Settings](/settings), choose **Export** to download visible synced notebooks and available files. Tablet-only files and edit history are excluded.
+
+Choose **Delete account** and enter your account email to confirm. Your tablet keeps its notebooks. Scheduled backups normally rotate within about a day, and a deletion record prevents a restore from reopening the account. If the button is unavailable, use the contact details in the [Privacy Notice](/privacy).
 
 ### Can I still use my tablet if an update breaks Weft sync?
 
-Yes. Weft uses reMarkable’s own notebook app (`xochitl`) and installs a separate sync service. If a firmware update changes the sync interface, Weft skips startup and tries to restore reMarkable’s sync service. You can keep writing on the tablet while Weft sync is offline. [Check sync after an update](/install#firmware-updates)
+Yes. You can keep writing in reMarkable’s notebook app while sync is offline. If a firmware update changes the sync interface, Weft skips startup and tries to restore reMarkable’s sync service. [Check sync after an update](/install#firmware-updates)
 
 ### What happens if I leave a notebook unopened for 50 days?
 
-If [Storage & sync](/settings) shows a 50-day window, an older notebook or PDF may appear as **On tablet**. Open it with your tablet connected to bring it back. The 50 days start again when it finishes syncing. [How the Free window works](/docs/library#the-50-day-free-window)
+If your account shows a 50-day window, older documents may appear as **On tablet**. Open the document with your tablet connected. The clock restarts after it syncs. [How the Free window works](/docs/library#the-50-day-free-window)
 
 <a id="plans"></a>
 
 ### Is Weft free? What’s Weft+?
 
-The hosted beta is free. You don’t need a card or a Connect subscription. **Weft+** is planned for people who want more storage and access to older notebooks in the browser while their tablet is off. There’s no 50-day cutoff on the planned subscription. Planned pricing is US$3.99 a month or US$39.99 a year through Creem.
+The hosted beta is free. You can join without a card or Connect. Weft+ is planned at US$3.99/month or US$39.99/year through Creem, with more storage and browser access without a 50-day cutoff, even while the tablet is off.
