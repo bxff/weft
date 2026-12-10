@@ -75,6 +75,10 @@ test('selects folders, notebooks and a PDF; moves them together without flatteni
     await expect(tools.getByRole('status')).toHaveText('3 selected')
 
     await move.click()
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(dialog).toBeHidden()
+
+    await move.click()
     await dialog.getByRole('button', { name: fx.archive.name }).click()
     await dialog.getByRole('button', { name: fx.destination.name }).click()
     if (process.env.WEFT_BULK_SCREENSHOT) {
