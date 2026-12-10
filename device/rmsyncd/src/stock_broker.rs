@@ -1483,7 +1483,7 @@ pub(crate) async fn observe(
             .await
         }
         Err(_) if shutdown.try_recv().is_ok() => Ok(()),
-        Err(error) => Err(io::Error::other(error.to_string()).into()),
+        Err(error) => Err(error),
     };
     listener.abort();
     result
