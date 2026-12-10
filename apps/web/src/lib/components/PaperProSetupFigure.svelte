@@ -13,7 +13,7 @@
         'general-help': { point: [12.5, 39.8], alt: 'Paper Pro settings with Help visible in the sidebar.' },
         'general-software': { point: [86.6, 20.7], alt: 'Paper Pro General settings with the Software row visible.' },
         wifi: { alt: 'Paper Pro Wi-Fi settings showing a connected network. Network names are hidden.' },
-        'menu-button': { point: [5, 3.3], alt: 'Paper Pro My files screen with demo notebooks and the menu button visible.' },
+        'menu-button': { point: [5, 3.3], alt: 'Paper Pro My files screen with the menu button visible and demo notebooks below.' },
         'settings-entry': { point: [10.9, 97.65], alt: 'Paper Pro menu with Settings and demo notebooks visible.' },
         'software-version': { point: [44, 13], alt: 'Paper Pro Software settings with the current version visible.' },
         storage: { point: [78.7, 27.3], alt: 'Paper Pro Storage, with the USB web interface row visible and the switch on.' },
