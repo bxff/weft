@@ -1,14 +1,15 @@
 // Stage a hash-pinned data bundle. It never evaluates source or extracts paths.
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 
-const [archive, expected, overrideRoot] = process.argv.slice(2)
+const [archive, expected, overrideRoot, mode] = process.argv.slice(2)
 if (!archive || !/^[a-f0-9]{64}$/.test(expected ?? '')) {
     throw new Error('Supply a profile bundle and its expected SHA-256')
 }
+if (mode !== undefined && mode !== '--geometry-only') throw new Error('Unexpected font profile staging mode')
 if (statSync(archive).size > 2_000_000) throw new Error('Font profile bundle too large')
 const bytes = readFileSync(archive)
 if (createHash('sha256').update(bytes).digest('hex') !== expected) {
@@ -45,6 +46,17 @@ const fonts = names.map((slot) => {
 })
 
 const root = overrideRoot ? resolve(overrideRoot) : dirname(dirname(fileURLToPath(import.meta.url)))
+const manifest = join(root, 'apps/web/src/lib/tldraw/native-font-profile.generated.json')
+const stylesheet = join(root, 'apps/web/src/native-font-profile.generated.css')
+const { advances, staticAdvances, kerning } = profile
+if (mode === '--geometry-only') {
+    if (existsSync(join(root, 'apps/web/static/fonts/native-profile'))) {
+        throw new Error('The geometry-only build checkout already contains staged native font assets')
+    }
+    writeFileSync(stylesheet, '/* Geometry-only native profile. The editor paints using Noto. */\n')
+    writeFileSync(manifest, JSON.stringify({ geometryOnly: true, advances, staticAdvances, kerning }) + '\n')
+    process.exit(0)
+}
 const fontsDir = join(root, 'apps/web/static/fonts/native-profile', expected)
 mkdirSync(fontsDir, { recursive: true })
 for (const [slot, data] of fonts) writeFileSync(join(fontsDir, slot + '.ttf'), data)
@@ -54,11 +66,10 @@ const faces = [
     ['Sans','bold-italic','italic',700], ['Serif','serif','normal',400],
     ['Serif','serif-bold','normal',700],
 ]
-writeFileSync(join(root, 'apps/web/src/native-font-profile.generated.css'), faces.map(
+writeFileSync(stylesheet, faces.map(
     ([family,slot,style,weight]) =>
         `@font-face { font-family: 'RM Profile ${family}'; font-style: ${style}; font-weight: ${weight}; font-display: swap; src: url('/fonts/native-profile/${expected}/${slot}.ttf') format('truetype'); }`,
 ).join('\n') + '\n')
 // Write the enabling manifest last. The default checked-in value is null.
-const { advances, staticAdvances, kerning } = profile
-writeFileSync(join(root, 'apps/web/src/lib/tldraw/native-font-profile.generated.json'),
+writeFileSync(manifest,
     JSON.stringify({ advances, staticAdvances, kerning }) + '\n')
