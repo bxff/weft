@@ -16,6 +16,7 @@ import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor, nativeBulletGlyph } from './te
 
 const S = RM_SCALE
 const px = (ink: number) => `${(ink * S).toFixed(3)}px`
+export const DEVICE_TEXT_INK = '#000000'
 
 
 const body = metricsFor(1)
@@ -68,7 +69,7 @@ ${SCOPE} .tl-text-label__inner > .tl-text-content {
 }
 ${SCOPE} .tl-rich-text {
     width: 100%;
-    caret-color: #1a1a18;
+    caret-color: ${DEVICE_TEXT_INK};
 }
 
 /* --- device typography: strides and margins from text-metrics.ts --- */
@@ -225,12 +226,12 @@ ${SCOPE} .tl-rich-text p[data-device-style='9']::before {
     top: ${px(8.677)};
     width: ${px(26.667)};
     height: ${px(26.667)};
-    border: ${px(1.594)} solid #1a1a18;
+    border: ${px(1.594)} solid ${DEVICE_TEXT_INK};
     box-sizing: border-box;
 }
 ${SCOPE} .tl-rich-text p[data-device-style='7']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='9']::before {
-    background: #1a1a18 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 27 27'%3E%3Cpath d='M7.5 14l4 4 8-9' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/contain no-repeat;
+    background: ${DEVICE_TEXT_INK} url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 27 27'%3E%3Cpath d='M7.5 14l4 4 8-9' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/contain no-repeat;
 }
 ${SCOPE} .tl-rich-text p[data-device-style='6']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='7']::before {
