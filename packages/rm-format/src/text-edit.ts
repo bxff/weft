@@ -7,11 +7,12 @@
  */
 
 import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id.js'
+import { DataStream } from './bytes.js'
 import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
 import { expandItem, expandRootTextSequence, paragraphStyleWriteExtra } from './text-doc.js'
 import type { RmDocument } from './document.js'
-import { BlockType, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
+import { BlockType, storedTextSequence, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
 const ZERO = crdtId(0, 0)
 const EMPTY = new Uint8Array(0)
@@ -22,7 +23,9 @@ const SYSTEM_UUID = '00000000-0000-0000-0000-000000000000'
  *  whose left id points INSIDE another run (mid-run inserts, the normal
  *  case) — the linearizer expands for the same reason. */
 function reindex(block: RootTextBlock, expand = charsIn): void {
-    block.text.items = expandRootTextSequence(block.textItems, expand)
+    block.text.items = block.storedTextOrder
+        ? storedTextSequence(block.textItems)
+        : expandRootTextSequence(block.textItems, expand)
 }
 
 function isOpaqueRootText(block: RmDocument['blocks'][number]): block is RawBlock {
@@ -67,6 +70,7 @@ export function createRootText(
 
 /** Expanded (per-char) ids in document order, tombstones included. */
 function expandedIds(block: RootTextBlock): CrdtId[] {
+    if (block.storedTextOrder) return block.textItems.flatMap(item => charsIn(item).map(c => c.itemId))
     return expandRootTextSequence(block.textItems, charsIn).orderedIds()
 }
 
@@ -122,9 +126,58 @@ function insertTextItem(
     } else {
         rightId = ids[0] ?? ZERO
     }
-    block.textItems.push({ itemId, leftId, rightId, deletedLength: 0, value })
+    const inserted = { itemId, leftId, rightId, deletedLength: 0, value }
+    if (block.storedTextOrder) insertInStoredText(block.textItems, afterId, inserted)
+    else block.textItems.push(inserted)
     reindex(block)
     return itemId
+}
+
+/** Insert at the same physical boundary the native snapshot reader will visit.
+ * Keep unmodified rows intact, including their native value bytes. */
+function insertInStoredText(items: TextItem[], after: CrdtId | null, inserted: TextItem): void {
+    if (!after) {
+        items.unshift(inserted)
+        return
+    }
+    for (const [index, item] of items.entries()) {
+        if (item.itemId.part1 !== after.part1) continue
+        const offset = after.part2 - item.itemId.part2 + 1
+        if (offset < 1) continue
+        const chars = charsIn(item)
+        if (offset > chars.length) continue
+        if (offset === chars.length) {
+            items.splice(index + 1, 0, inserted)
+        } else {
+            const first = sliceStoredText(item, chars, 0, offset)
+            const last = sliceStoredText(item, chars, offset, chars.length)
+            items.splice(index, 1, first, inserted, last)
+        }
+        return
+    }
+    throw new Error('Missing saved text insertion anchor')
+}
+
+/** Preserve an intact native payload and the signature of a split UTF-8 string. */
+function sliceStoredText(item: TextItem, chars: TextCharacter[], lo: number, hi: number): TextItem {
+    if (lo === 0 && hi === chars.length) return item
+    const first = chars[lo]!
+    const piece: TextItem = {
+        itemId: first.itemId,
+        leftId: first.leftId,
+        rightId: hi === chars.length ? item.rightId : ZERO,
+        deletedLength: item.deletedLength ? hi - lo : 0,
+        value: item.deletedLength ? null : chars.slice(lo, hi).map(c => c.value).join(''),
+    }
+    if (lo === 0 && item.valueWire && typeof piece.value === 'string') {
+        const payload = new TextEncoder().encode('\uFEFF' + piece.value)
+        const wire = new DataStream()
+        wire.writeVaruint(payload.length)
+        wire.writeBool(true)
+        wire.writeBytes(payload)
+        piece.valueWire = { decoded: piece.value, bytes: wire.getBytes() }
+    }
+    return piece
 }
 
 /**
@@ -405,7 +458,7 @@ export function rootTextUnresolvedMergeSlots(base: RmDocument, other: RmDocument
  */
 export function mergeRootTextInto(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage): void {
     const current = base.rootTextBlock
-    if (!current?.textItems.some(item => item.valueWire) && !other.rootTextBlock?.textItems.some(item => item.valueWire)) {
+    if (!current?.storedTextOrder && !current?.textItems.some(item => item.valueWire) && !other.rootTextBlock?.textItems.some(item => item.valueWire)) {
         mergeRootText(base, other, lineage)
         return
     }
@@ -564,9 +617,13 @@ function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMe
     // The native editor integrates runs with references into implicit
     // character IDs. Keep contiguous spans and use the native split
     // convention for partially shared runs and deletions.
+    const originalOrder = bb.storedTextOrder ? expandedIds(bb) : undefined
     const follow = legacy
         ? mergeLegacyTextRuns(base, bb, ob, remapItem, remap)
         : mergeTextRuns(base, bb, ob, baseAuthors, otherAuthors, remap, other.maxClock(), lineage)
+    if (originalOrder) {
+        placeMergedSnapshotItems(bb, originalOrder, expandedIds(ob).map(follow), base.authorTable())
+    }
     if (!legacy) mergeExistingTextAnchors(base, other, follow, reserved)
     const mergedAuthors = base.authorTable()
     for (const [rawKey, style] of ob.text.styles) {
@@ -578,6 +635,50 @@ function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMe
         }
     }
     reindex(bb, legacy ? legacyTextCharacters : charsIn)
+}
+
+/** A receiver with a materialized list saves new characters at their merged
+ * positions. Existing IDs, origins and complete value payloads stay intact. */
+function placeMergedSnapshotItems(
+    block: RootTextBlock, original: CrdtId[], incoming: CrdtId[], authors: Map<number, string>,
+): void {
+    const previous = new Set(original.map(crdtIdKey))
+    if (incoming.every(id => previous.has(crdtIdKey(id)))) return
+    const graph: CrdtSequenceItem<null>[] = []
+    for (const sequence of [original, incoming]) {
+        for (const [index, id] of sequence.entries()) {
+            if (sequence === incoming && previous.has(crdtIdKey(id))) continue
+            graph.push({
+                itemId: id, leftId: sequence[index - 1] ?? ZERO, rightId: sequence[index + 1] ?? ZERO,
+                value: null, deletedLength: 0,
+            })
+        }
+    }
+    const order = toposortItems(graph, (a, b) => {
+        const left = textActor(a, authors)
+        const right = textActor(b, authors)
+        return left === right ? a.part2 < b.part2 : left < right
+    })
+    const ranks = new Map(order.map((id, i) => [crdtIdKey(id), i]))
+    const ordered: { rank: number; item: TextItem }[] = []
+    let last = -1
+    for (const item of block.textItems) {
+        const chars = charsIn(item)
+        if (!chars.length) {
+            ordered.push({ rank: last + 0.5, item })
+            continue
+        }
+        for (let lo = 0; lo < chars.length;) {
+            const rank = ranks.get(crdtIdKey(chars[lo]!.itemId))
+            if (rank === undefined) throw new RootTextIdentityConflict('Cannot locate merged snapshot character')
+            let hi = lo + 1
+            while (hi < chars.length && ranks.get(crdtIdKey(chars[hi]!.itemId)) === rank + hi - lo) hi++
+            ordered.push({ rank, item: sliceStoredText(item, chars, lo, hi) })
+            last = rank + hi - lo - 1
+            lo = hi
+        }
+    }
+    block.textItems = ordered.sort((a, b) => a.rank - b.rank).map(entry => entry.item)
 }
 
 function legacyTextCharacters(item: TextItem): TextCharacter[] {
