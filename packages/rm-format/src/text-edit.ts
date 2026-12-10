@@ -12,7 +12,7 @@ import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-seque
 import type { Text } from './scene-items.js'
 import { expandItem, expandRootTextSequence, paragraphStyleWriteExtra } from './text-doc.js'
 import type { RmDocument } from './document.js'
-import { BlockType, storedTextSequence, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
+import { BlockType, storedTextSequence, usesStoredTextOrder, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
 const ZERO = crdtId(0, 0)
 const EMPTY = new Uint8Array(0)
@@ -623,6 +623,11 @@ function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMe
         : mergeTextRuns(base, bb, ob, baseAuthors, otherAuthors, remap, other.maxClock(), lineage)
     if (originalOrder) {
         placeMergedSnapshotItems(bb, originalOrder, expandedIds(ob).map(follow), base.authorTable())
+    } else if (usesStoredTextOrder(bb.textItems, base.authorTable())) {
+        // Re-clocked runs can arrive out of order. The tablet will read this
+        // as a snapshot, so serialize its resolved character positions.
+        saveTextInDisplayOrder(bb, expandedIds(bb))
+        if (usesStoredTextOrder(bb.textItems, base.authorTable())) bb.storedTextOrder = true
     }
     if (!legacy) mergeExistingTextAnchors(base, other, follow, reserved)
     const mergedAuthors = base.authorTable()
@@ -659,6 +664,10 @@ function placeMergedSnapshotItems(
         const right = textActor(b, authors)
         return left === right ? a.part2 < b.part2 : left < right
     })
+    saveTextInDisplayOrder(block, order)
+}
+
+function saveTextInDisplayOrder(block: RootTextBlock, order: CrdtId[]): void {
     const ranks = new Map(order.map((id, i) => [crdtIdKey(id), i]))
     const ordered: { rank: number; item: TextItem }[] = []
     let last = -1

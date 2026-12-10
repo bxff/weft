@@ -226,7 +226,7 @@ export type RmBlock =
 
 /** A fresh native reader integrates chronological operations. A clock inversion
  * identifies a materialized snapshot whose list already carries display order. */
-function usesStoredTextOrder(items: readonly TextItem[], authors: ReadonlyMap<number, string>): boolean {
+export function usesStoredTextOrder(items: readonly TextItem[], authors: ReadonlyMap<number, string>): boolean {
     for (let i = 1; i < items.length; i++) {
         const prev = items[i - 1]!.itemId
         const next = items[i]!.itemId
