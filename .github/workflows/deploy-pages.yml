@@ -33,15 +33,27 @@ jobs:
       - name: Require a green CI run for this main commit
         env:
           GH_TOKEN: ${{ github.token }}
+          TRIGGER_CI_RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
-          green=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push \
-            --branch main --commit "$DEPLOY_SHA" --status success --limit 1 --json headSha \
-            --jq '.[0].headSha // ""')
-          if [[ "$green" != "$DEPLOY_SHA" ]]; then
+          ci_workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" --jq .id)
+          if [[ -n "$TRIGGER_CI_RUN_ID" ]]; then
+            # The completion event gives us the exact run; avoid a filtered list lookup.
+            [[ "$TRIGGER_CI_RUN_ID" =~ ^[0-9]+$ ]]
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$TRIGGER_CI_RUN_ID" | jq '{workflow_runs: [.]}')
+          else
+            runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$DEPLOY_SHA" -f branch=main -f event=push -F per_page=100)
+          fi
+          jq -e --arg sha "$DEPLOY_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson ci "$ci_workflow_id" '
+            any(.workflow_runs[]; .workflow_id == $ci and .head_sha == $sha and
+              .head_branch == "main" and .event == "push" and
+              .head_repository.full_name == $repo and
+              .status == "completed" and .conclusion == "success")
+          ' <<<"$runs" >/dev/null || {
             echo "CI has not passed on this exact main commit."
             exit 1
-          fi
+          }
 
       - uses: actions/checkout@v4
         with:

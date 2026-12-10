@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -69,6 +69,7 @@ try {
     writeFileSync(join(archive, 'incoming.rm'), 'changed')
     assert.throws(() => run(bin, ['verify-native-capture', archive], consumer),
         error => error.status === 1 && !error.stdout && /Archive hash mismatch: incoming.rm/.test(error.stderr))
+    if (process.argv[2]) copyFileSync(join(scratch, archives[0]), process.argv[2])
     console.log(`CLI smoke passed: ${archives[0]}`)
 } finally {
     rmSync(scratch, { recursive: true, force: true })

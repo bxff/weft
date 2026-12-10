@@ -311,7 +311,7 @@
     <SiteHeader />
 
   <main class="wf-content-column">
-    <h1 class="mt-4 mb-6 text-2xl font-medium text-gray-f">Settings</h1>
+    <h1 class="wf-page-title mt-4 !mb-6">Settings</h1>
 
     <!-- Account -->
     <section aria-labelledby="settings-account-title">

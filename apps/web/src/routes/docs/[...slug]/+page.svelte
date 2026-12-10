@@ -7,6 +7,6 @@
     {#if data.description}<meta name="description" content={data.description} />{/if}
 </svelte:head>
 
-<h1 class="wf-docs-title">{data.title}</h1>
+<h1 class="wf-page-title">{data.title}</h1>
 <!-- eslint-disable-next-line svelte/no-at-html-tags (build-time rendered markdown) -->
 {@html data.html}

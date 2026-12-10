@@ -12,7 +12,7 @@
         general: 'Paper Pro General settings, with the Storage row visible. Account detail is hidden.',
         'general-help': 'Paper Pro settings with Help visible in the sidebar.',
         'general-software': 'Paper Pro General settings with the Software row visible.',
-        'menu-button': 'Paper Pro My files screen with demo notebooks and the menu button visible.',
+        'menu-button': 'Paper Pro My files screen with the menu button visible and demo notebooks below.',
         'settings-entry': 'Paper Pro menu with Settings and demo notebooks visible.',
         'software-version': 'Paper Pro Software settings with the current version visible.',
         storage: 'Paper Pro Storage, with the USB web interface row visible and the switch on.',
