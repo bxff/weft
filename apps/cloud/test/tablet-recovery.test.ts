@@ -110,7 +110,12 @@ test('tablet recovery pins overlay, native content and mutable asset versions', 
         expect((await get(revisions, { ...recovery, 'if-none-match': firstSweepTag })).status).toBe(304)
         expect(scan).not.toHaveBeenCalled()
         scan.mockRestore()
+        const assetUrl = url + '/assets/' + filename
+        const beforeUpload = await get(assetUrl, recovery)
+        expect(beforeUpload.status).toBe(404)
+        expect(beforeUpload.headers.get('cache-control')).toBe('private, no-store')
         expect((await putAsset('image v1')).status).toBe(200)
+        expect(await (await get(assetUrl, recovery)).text()).toBe('image v1')
         const secondSweep = await get(revisions, { ...recovery, 'if-none-match': firstSweepTag })
         const secondSweepData = await secondSweep.json() as any
         expect(secondSweepData.pages).toEqual(firstSweepData.pages)

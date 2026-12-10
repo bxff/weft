@@ -2114,28 +2114,27 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ ok: true });
         }
         if (req.method === "GET") {
+          const cache = {
+            "cache-control": "private, no-store",
+            vary: "Authorization, X-Weft-Paired-Inbox",
+            ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
+          };
           if (pairedInbox) {
             if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
             const excluded = excludedUpload(user, doc);
             if (excluded) return excluded;
           }
           const bytes = store.getAsset(user, doc, page, file);
-          if (!bytes) return new Response(null, { status: 404, headers: CORS });
+          if (!bytes) return new Response(null, { status: 404, headers: { ...cache, ...CORS } });
           // Tablet updates and history restores can replace bytes under the
           // same filename. The validator identifies the bytes we return.
           const assetEtag = quoteEtag(new Bun.CryptoHasher("sha256").update(bytes).digest("hex"));
-          const cache = {
-            etag: assetEtag,
-            "cache-control": "private, no-store",
-            vary: "Authorization, X-Weft-Paired-Inbox",
-            ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
-          };
           if (req.headers.get("if-none-match") === assetEtag) {
-            return new Response(null, { status: 304, headers: { ...cache, ...CORS } });
+            return new Response(null, { status: 304, headers: { etag: assetEtag, ...cache, ...CORS } });
           }
           const mime = file.endsWith(".png") ? "image/png" : "image/jpeg";
           return new Response(bytes as unknown as BodyInit, {
-            headers: { "content-type": mime, ...cache, ...CORS },
+            headers: { "content-type": mime, etag: assetEtag, ...cache, ...CORS },
           });
         }
       }
