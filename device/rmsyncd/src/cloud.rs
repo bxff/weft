@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 
 use crate::recovery::{self, AssetDigest, Checkpoint};
 use crate::server::AppState;
-use crate::store::{Store, WriteError};
+use crate::store::{DocEntry, Store, WriteError};
 
 mod asset_install;
 mod pdf_import;
@@ -3609,6 +3609,14 @@ async fn pin_inventory(
     false
 }
 
+fn native_metadata_values(doc: &DocEntry) -> impl Iterator<Item = (String, &str)> {
+    [("name".to_owned(), doc.name.as_str()), ("parent".to_owned(), doc.parent.as_str())]
+        .into_iter()
+        .chain(doc.pages.iter().filter_map(|page| {
+            Some((format!("t:{}", page.id), page.template.as_deref()?))
+        }))
+}
+
 /// Upload a complete native catalogue. The relay uses the previous inventory
 /// from this pairing to distinguish a tablet deletion from a missing download.
 /// A guarded upload pins that inventory before reading the native files.
@@ -3642,7 +3650,7 @@ async fn push_documents(
     // A differing observation ends the echo for that stamp even if this
     // inventory is rejected or the native value later returns to it.
     for doc in &docs {
-        for (field, value) in [("name", &doc.name), ("parent", &doc.parent)] {
+        for (field, value) in native_metadata_values(doc) {
             let key = format!("{}:{field}", doc.id);
             if cloud.applied_meta_values.get(&key).is_some_and(|applied| applied != value) {
                 if let Some(applied) = cloud.applied_meta_values.remove(&key) {
@@ -3685,19 +3693,26 @@ async fn push_documents(
         .filter(|doc| !doc.native_deleted_pages.is_empty())
         .map(|doc| (&doc.id, &doc.native_deleted_pages))
         .collect();
+    let native_blank_templates: std::collections::BTreeMap<_, _> = docs.iter().filter_map(|doc| {
+        let pages: Vec<_> = doc.pages.iter()
+            .filter(|page| page.template.as_deref() == Some("Blank"))
+            .map(|page| &page.id)
+            .collect();
+        (!pages.is_empty()).then_some((&doc.id, pages))
+    }).collect();
     let mut metadata_echoes = std::collections::BTreeMap::new();
     let mut metadata_bases = std::collections::BTreeMap::new();
     let mut reported_bases = Vec::new();
     for doc in &docs {
-        for (field, value) in [("name", &doc.name), ("parent", &doc.parent)] {
+        for (field, value) in native_metadata_values(doc) {
             let key = format!("{}:{field}", doc.id);
             if let Some(base) = cloud.native_meta_bases.get(&key) {
-                if &base.0 != value {
+                if base.0 != value {
                     metadata_bases.entry(&doc.id).or_insert_with(std::collections::BTreeMap::new)
                         .insert(field, base);
                 }
                 reported_bases.push(key);
-            } else if cloud.applied_meta_values.get(&key) == Some(value) {
+            } else if cloud.applied_meta_values.get(&key).map(String::as_str) == Some(value) {
                 if let Some(&stamp) = cloud.applied_meta.get(&key) {
                     metadata_echoes.entry(&doc.id).or_insert_with(std::collections::BTreeMap::new)
                         .insert(field, stamp);
@@ -3708,6 +3723,9 @@ async fn push_documents(
     let mut body = serde_json::json!({
         "documents": docs, "excludedInfo": excluded_info, "nativeDeletedPages": native_deleted_pages,
     });
+    if !native_blank_templates.is_empty() {
+        body["nativeBlankTemplates"] = serde_json::json!(native_blank_templates);
+    }
     if !metadata_echoes.is_empty() {
         body["nativeMetadataEchoes"] = serde_json::json!(metadata_echoes);
     }
@@ -3907,6 +3925,8 @@ fn apply_stamped_metadata(
         let Some(template) = template else { continue };
         match store.apply_page_template(id, page, template, u64::MAX) {
             Ok(changed) => {
+                cloud.native_meta_bases.remove(&key);
+                cloud.applied_meta_values.insert(key.clone(), template.to_owned());
                 cloud.applied_meta.insert(key, stamp);
                 cloud.applied_meta_pending.get_or_insert_with(|| store.xochitl_dir.clone());
                 if changed {
@@ -4026,8 +4046,7 @@ async fn pull_documents(
             eprintln!("cloud: applied doc meta {id} ({name})");
         }
         // Page templates (#60/C): the web picker PATCHes them into the cloud
-        // doc list; apply device-ward under the same per-doc LWW. Empty =
-        // untouched (the daemon's own pushes omit template for Blank pages).
+        // doc list; apply unstamped entries under the same per-doc LWW.
         if let Some(pages) = d.get("pages").and_then(|v| v.as_array()) {
             for p in pages {
                 let pid = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
@@ -4116,6 +4135,7 @@ mod tests {
             cloud.applied_meta[&format!("{STAMP_DOC}:t:{STAMP_PAGE}")],
             3
         );
+        assert_eq!(cloud.applied_meta_values[&format!("{STAMP_DOC}:t:{STAMP_PAGE}")], "Grid");
         let metadata = dir.path().join(format!("{STAMP_DOC}.metadata"));
         let published = std::fs::read(&metadata).unwrap();
         let fields: serde_json::Value = serde_json::from_slice(&published).unwrap();

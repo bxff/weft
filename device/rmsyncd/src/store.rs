@@ -33,7 +33,7 @@ pub struct PageEntry {
     #[serde(rename = "lastModified", skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<u64>,
     /// reMarkable template name (e.g. "P Lines small"), if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "omit_legacy_template")]
     pub template: Option<String>,
     /// For pdf/epub docs: index into the underlying file's pages.
     #[serde(rename = "fileIndex", skip_serializing_if = "Option::is_none")]
@@ -42,6 +42,10 @@ pub struct PageEntry {
     /// generate indices for notebooks created by a modern tablet.
     #[serde(rename = "nativeIndex", skip_serializing_if = "Option::is_none")]
     pub native_index: Option<String>,
+}
+
+fn omit_legacy_template(template: &Option<String>) -> bool {
+    template.as_deref().is_none_or(|value| value == "Blank")
 }
 
 #[derive(Serialize, Clone)]
@@ -1556,7 +1560,7 @@ fn list_pages(
                 let template = p
                     .pointer("/template/value")
                     .and_then(|v| v.as_str())
-                    .filter(|t| !t.is_empty() && *t != "Blank")
+                    .filter(|t| !t.is_empty())
                     .map(String::from);
                 let redir = p.pointer("/redir/value").and_then(|v| v.as_i64());
                 if !safe_id(id)
@@ -2411,7 +2415,7 @@ mod tests {
         let page_ids: Vec<_> = d1.pages.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(page_ids, vec!["p1", "p2"]); // deleted page excluded
         assert_eq!(d1.pages[0].template.as_deref(), Some("P Lines small"));
-        assert_eq!(d1.pages[1].template, None); // "Blank" filtered
+        assert_eq!(d1.pages[1].template.as_deref(), Some("Blank"));
 
         assert_eq!(docs[1].kind, "folder");
 
@@ -2646,8 +2650,7 @@ mod template_tests {
         assert_eq!(d.pages[0].id, PAGE);
         // the daemon's own parser resolves the cover to the first page
         assert_eq!(d.cover_page.as_deref(), Some(PAGE));
-        // a Blank template surfaces as None (not the literal "Blank")
-        assert_eq!(d.pages[0].template, None);
+        assert_eq!(d.pages[0].template.as_deref(), Some("Blank"));
     }
 
     #[test]

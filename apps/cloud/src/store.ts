@@ -91,7 +91,12 @@ const DEVICE_BRIDGE_AUTHOR = "c10d0000-0000-4000-a000-000000000001";
 const REVERT_AUTHOR = "c10d0000-0000-4000-a000-000000000002";
 
 const ASSET_LINEAGE_KEEP = 32;
-type DeviceMetadataReport = { name?: string | undefined; parent?: string | undefined; lastModified: number };
+type DeviceMetadataReport = {
+  name?: string | undefined;
+  parent?: string | undefined;
+  templates?: Record<string, string>;
+  lastModified: number;
+};
 
 type AssetGeneration = { generation: number; token: string };
 type AssetGenerationRecord = AssetGeneration & { fingerprint: string; root: string };
@@ -5779,13 +5784,17 @@ export class CloudStore {
     const d = docs.find((x) => x.id === doc);
     const p = d?.pages?.find((x) => x.id === page);
     if (!d || !p) return false;
-    p.template = template;
-    const now = Date.now();
-    d.lastModified = now;
-    // per-page template REGISTER stamp: outranks a device's carried-through
-    // whole-doc claim, so the pick survives tablet content edits/clock skew
     const fs = ((d as { fieldStamps?: Record<string, unknown> }).fieldStamps ??= {});
-    fs[`t:${page}`] = now;
+    const field = `t:${page}`;
+    const current = fs[field];
+    const modified = Number(d.lastModified);
+    const stamp = Math.max(Date.now(),
+      typeof current === "number" && Number.isSafeInteger(current) ? current + 1 : 0,
+      Number.isSafeInteger(modified) ? modified + 1 : 0);
+    if (!Number.isSafeInteger(stamp)) return false;
+    p.template = template;
+    d.lastModified = stamp;
+    fs[field] = stamp;
     this.putDocuments(user, JSON.stringify({ documents: docs }));
     return true;
   }
@@ -5937,7 +5946,7 @@ export class CloudStore {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; excludedInfo?: unknown } => {
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeBlankTemplates?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; excludedInfo?: unknown } => {
       try { return JSON.parse(json) ?? {}; }
       catch { return {}; }
     };
@@ -5962,6 +5971,8 @@ export class CloudStore {
       ? new Map(Object.entries(report.nativeMetadataEchoes)) : new Map<string, unknown>();
     const bases = deviceKey && report.nativeMetadataBases && typeof report.nativeMetadataBases === "object"
       ? new Map(Object.entries(report.nativeMetadataBases)) : new Map<string, unknown>();
+    const blankTemplates = deviceKey && report.nativeBlankTemplates && typeof report.nativeBlankTemplates === "object"
+      ? new Map(Object.entries(report.nativeBlankTemplates)) : new Map<string, unknown>();
     // A returning notebook can have a deliberately absent ordinary manifest.
     const priorExcluded = deviceKey ? new Map(this.db.query<{ doc: string; verified_ancestry: number }, [string, string]>(
       "SELECT doc, verified_ancestry FROM device_excluded_present WHERE user_id=? AND device=?",
@@ -6012,6 +6023,16 @@ export class CloudStore {
       doc.fieldStamps = { ...(doc.fieldStamps as Stamps | undefined), parent: stamp };
       doc.parent = parent;
     };
+    type PageEnt = { id?: unknown; template?: unknown; name?: unknown };
+    const pagesOf = (d: Doc): Map<string, PageEnt> => {
+      const pages = new Map<string, PageEnt>();
+      if (Array.isArray(d.pages)) {
+        for (const page of d.pages as PageEnt[]) {
+          if (page && typeof page.id === "string") pages.set(page.id, page);
+        }
+      }
+      return pages;
+    };
     const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
       const nextWins = lm(next) >= lm(prev);
@@ -6057,21 +6078,7 @@ export class CloudStore {
           stamps[f] = prevHeld;
         }
       }
-      // Per-PAGE template registers (panel: a web template pick reverted
-      // because the device's whole-doc lm outranked it and template was not
-      // a register). Stamp key `t:<pageId>` in the same fieldStamps object;
-      // web setPageTemplate stamps it, a stamp-less device push claims a
-      // page's template only when the VALUE changed (same carry-through
-      // rule as name/parent).
-      type PageEnt = { id?: unknown; template?: unknown; name?: unknown };
-      const pagesOf = (d: Doc): Map<string, PageEnt> => {
-        const arr = (d as { pages?: PageEnt[] }).pages;
-        const m = new Map<string, PageEnt>();
-        if (Array.isArray(arr))
-          for (const p of arr)
-            if (p && typeof p.id === "string") m.set(p.id, p);
-        return m;
-      };
+      // A page edit can carry a template the tablet has not refreshed yet.
       const rawStamps = (d: Doc): Record<string, unknown> =>
         ((d as { fieldStamps?: unknown }).fieldStamps ?? {}) as Record<string, unknown>;
       const tplStamp = (d: Doc, pid: string): number | undefined => {
@@ -6117,19 +6124,35 @@ export class CloudStore {
         if (typeof name === "string") basePage.name = name;
         const pv = prevPages.get(pid)?.template;
         const nv = nextPages.get(pid)?.template;
-        const prevHeld = tplStamp(prev, pid) ?? lm(prev);
-        const nextClaim =
-          stampsOf(next) === null
-            ? nv !== undefined && nv !== pv
-              ? lm(next)
-              : 0
-            : (tplStamp(next, pid) ?? 0);
-        if (nextClaim >= prevHeld && nv !== undefined) {
+        const field = `t:${pid}`;
+        const prevStamp = tplStamp(prev, pid);
+        const prevHeld = prevStamp ?? lm(prev);
+        let nextClaim = explicit === null ? undefined : tplStamp(next, pid);
+        if (explicit === null && typeof nv === "string" && nv && nv !== pv) {
+          const prior = previousReport?.templates?.[field];
+          const applied = echo && typeof echo === "object" ? (echo as Record<string, unknown>)[field] : undefined;
+          const from = base && typeof base === "object" ? (base as Record<string, unknown>)[field] : undefined;
+          if (!deviceKey) {
+            nextClaim = lm(next);
+          } else if (Array.isArray(from) && from.length === 2 && from[0] === pv
+              && from[1] === prevStamp && Number.isSafeInteger(prevStamp)) {
+            const stamp = Math.max(lm(next), prevHeld + 1);
+            if (Number.isSafeInteger(stamp)) nextClaim = stamp;
+          } else if (!Array.isArray(from) && !Number.isSafeInteger(applied)
+              && lm(next) >= (previousReport?.lastModified ?? 0)
+              && (prior === undefined ? prevStamp === undefined : prior === pv)) {
+            const stamp = prior === undefined ? lm(next) : Math.max(lm(next), prevHeld + 1);
+            if (Number.isSafeInteger(stamp)) nextClaim = stamp;
+          }
+        }
+        if (nextClaim !== undefined && nextClaim >= prevHeld && nv !== undefined) {
           basePage.template = nv;
-          allStamps[`t:${pid}`] = Math.max(nextClaim, prevHeld);
+          allStamps[field] = Math.max(nextClaim, prevHeld);
         } else if (pv !== undefined) {
           basePage.template = pv;
-          allStamps[`t:${pid}`] = prevHeld;
+          allStamps[field] = prevHeld;
+        } else if (prevPages.has(pid)) {
+          delete basePage.template;
         }
       }
       (out as { fieldStamps?: Stamps }).fieldStamps = stamps;
@@ -6154,11 +6177,23 @@ export class CloudStore {
     for (const d of incoming) {
       incomingIds.add(d.id);
       if (deviceKey) {
+        const blanks = blankTemplates.get(d.id);
+        if (Array.isArray(blanks)) {
+          const pages = pagesOf(d);
+          for (const id of blanks) {
+            const page = typeof id === "string" ? pages.get(id) : undefined;
+            if (page && page.template === undefined) page.template = "Blank";
+          }
+        }
         const prior = priorReports?.get(d.id)?.metadata;
         const lastModified = lm(d);
+        const templates = Object.fromEntries([...pagesOf(d)].flatMap(([page, value]) =>
+          typeof value.template === "string" && value.template
+            ? [[`t:${page}`, value.template] as const] : []));
         reportedMetadata.set(d.id, prior && lastModified < prior.lastModified ? prior : {
           name: typeof d.name === "string" ? d.name : prior?.name,
           parent: typeof d.parent === "string" ? d.parent : prior?.parent,
+          ...(Object.keys(templates).length ? { templates } : {}),
           lastModified,
         });
       }

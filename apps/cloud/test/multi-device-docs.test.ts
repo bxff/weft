@@ -150,25 +150,35 @@ test('UPGRADE: a fresh manifest deletes NOTHING and legacy docs never re-materia
     expect(stored(s).get('y')?.deleted).toBeUndefined()
 })
 
-test('TEMPLATE register: a web pick survives a device echo with a newer whole-doc lm', () => {
+test('template changes survive a sibling ink save and accept an edit from the applied template', () => {
     const s = freshStore()
-    push(s, KEY_A, [doc('x', 'X', 100)])
-    // web picks a template (server stamps the per-page register)
+    const withTemplate = (template: string, lm: number) =>
+        doc('x', 'X', lm, { pages: [{ id: 'x-p1', template }] })
+    push(s, KEY_A, [withTemplate('P Lines small', 100)])
     s.setPageTemplate(U, 'x', 'x-p1', 'P Grid large')
-    // the tablet edits CONTENT (lm bumps far ahead) and echoes the doc; its
-    // pages carry the template it has - after applying the pick, the SAME
-    // value (carry-through: claims nothing)
-    push(s, KEY_A, [
-        { ...doc('x', 'X', Date.now() + 60_000), pages: [{ id: 'x-p1', template: 'P Grid large' }] },
-    ])
-    const pages = (stored(s).get('x') as unknown as { pages: { id: string; template?: string }[] }).pages
-    expect(pages.find((p) => p.id === 'x-p1')?.template).toBe('P Grid large')
-    // but a REAL tablet-side template change (different value, newer lm) wins
-    push(s, KEY_A, [
-        { ...doc('x', 'X', Date.now() + 120_000), pages: [{ id: 'x-p1', template: 'P Lines small' }] },
-    ])
-    const pages2 = (stored(s).get('x') as unknown as { pages: { id: string; template?: string }[] }).pages
-    expect(pages2.find((p) => p.id === 'x-p1')?.template).toBe('P Lines small')
+    const current = () => JSON.parse(s.getDocuments(U)).documents[0]
+    const stamp = current().fieldStamps['t:x-p1']
+    push(s, KEY_A, [withTemplate('P Lines small', stamp + 60_000)])
+    push(s, KEY_B, [withTemplate('P Lines small', stamp + 61_000)])
+    expect(current().pages[0].template).toBe('P Grid large')
+
+    // The first tablet applied Grid, then chose Blank while its clock lagged.
+    s.setPageTemplate(U, 'x', 'x-p1', 'P Grid large')
+    const gridStamp = current().fieldStamps['t:x-p1']
+    s.mergeDocuments(U, JSON.stringify({
+        documents: [doc('x', 'X', stamp + 60_001)],
+        nativeBlankTemplates: { x: ['x-p1'] },
+        nativeMetadataBases: { x: { 't:x-p1': ['P Grid large', gridStamp] } },
+    }), KEY_A)
+    expect(current().pages[0].template).toBe('Blank')
+    push(s, KEY_B, [withTemplate('P Lines small', stamp + 63_000)])
+    expect(current().pages[0].template).toBe('Blank')
+    push(s, KEY_A, [withTemplate('P Grid large', stamp + 60_002)])
+    expect(current().pages[0].template).toBe('P Grid large')
+    expect(current().fieldStamps['t:x-p1']).toBe(gridStamp + 2)
+    s.setPageTemplate(U, 'x', 'x-p1', 'P Lines small')
+    expect(current().pages[0].template).toBe('P Lines small')
+    expect(current().fieldStamps['t:x-p1']).toBeGreaterThan(stamp + 63_000)
 })
 
 test('GHOST exclusion: deleted-on-tablet-while-excluded rows prune; held docs stay', () => {
