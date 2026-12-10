@@ -454,11 +454,12 @@ test('saved verification rejects an archive replaced between the checksum and ZI
 })
 
 function disposablePdf() {
+    const marks = '0.5 G 1 w 72 650 m 540 650 l S\n'
     const objects = [
         '<< /Type /Catalog /Pages 2 0 R >>',
         '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>',
-        '<< /Length 0 >>\nstream\nendstream',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>',
+        `<< /Length ${marks.length} >>\nstream\n${marks}endstream`,
     ]
     let body = '%PDF-1.4\n'
     const offsets = objects.map((object, index) => {
