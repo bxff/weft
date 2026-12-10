@@ -351,6 +351,98 @@ test("HTTP: device-token PUT deletes by absence; browser PUT cannot; LWW holds e
   }
 });
 
+test("device inventory revisions reject delayed snapshots and recheck authority at commit", async () => {
+  const server = startCloud({ port: 0 });
+  const account = "inventory-revision";
+  const token = server.store.mintDeviceToken(account, "tablet");
+  const sibling = server.store.mintDeviceToken(account, "sibling");
+  const url = "http://localhost/api/documents";
+  const revision = (response: Response) => response.headers.get("x-weft-inventory-revision");
+  const send = (method: string, credential?: string, body?: BodyInit, base?: string) => {
+    const headers = new Headers();
+    if (credential) headers.set("x-device-token", credential);
+    if (base !== undefined) headers.set("x-weft-inventory-base", base);
+    return server.fetch(new Request(url, { method, headers, body }));
+  };
+  const a = { id: "a", name: "A", type: "notebook", parent: "", lastModified: 10 };
+  const b = { ...a, id: "b", name: "B", lastModified: 20 };
+  const set = (documents: Doc[]) => JSON.stringify({ documents });
+  const held = async (credential: string, body: string, base?: string) => {
+    const entered = Promise.withResolvers<void>();
+    let sink!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sink = controller;
+        entered.resolve();
+      },
+    }, { highWaterMark: 0 });
+    const response = send("PUT", credential, stream, base);
+    await entered.promise;
+    return () => {
+      sink.enqueue(new TextEncoder().encode(body));
+      sink.close();
+      return response;
+    };
+  };
+  try {
+    expect(revision(await send("HEAD"))).toBeNull();
+    const initial = await send("HEAD", token);
+    expect(initial.status).toBe(204);
+    expect(initial.headers.get("cache-control")).toBe("no-store");
+    expect(revision(initial)).toBe("0");
+
+    const seeded = await send("PUT", token, set([a]));
+    expect(seeded.status).toBe(200);
+    const seedRevision = revision(seeded)!;
+    expect(seedRevision).toBeTruthy();
+    expect(seedRevision).not.toBe("0");
+    expect(revision(await send("HEAD", sibling))).toBe("0");
+
+    server.store.setSyncExclusions(account, ["private-folder"]);
+    const exclusions = server.store.getExcludedDocInfo(account);
+    const late = await held(token, JSON.stringify({
+      documents: [a],
+      excludedInfo: [{ id: "private-folder", name: "Stale name", type: "folder", parent: "" }],
+    }));
+    const newer = await send("PUT", token, set([a, b]), seedRevision);
+    expect(newer.status).toBe(200);
+    const next = revision(newer)!;
+    expect(next).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+    expect(next).not.toBe(seedRevision);
+    const committed = server.store.getDocuments(account);
+    const stale = await late();
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ error: "stale-inventory" });
+    expect(revision(stale)).toBe(next);
+    expect(server.store.getDocuments(account)).toBe(committed);
+    expect(server.store.getExcludedDocInfo(account)).toEqual(exclusions);
+    expect(revision(await send("HEAD", token))).toBe(next);
+    expect((await send("PUT", token, set([a]), seedRevision)).status).toBe(409);
+    const headerless = await send("PUT", token, set([a]));
+    expect(headerless.status).toBe(409);
+    expect(await headerless.json()).toEqual({ error: "stale-inventory" });
+    expect(revision(headerless)).toBe(next);
+    expect(server.store.getDocuments(account)).toBe(committed);
+
+    const fenced = await held(token, set([a]), next);
+    server.store.holdAccountDeletion(account);
+    expect((await fenced()).status).toBe(410);
+    server.store.releaseAccountDeletion(account);
+    expect(server.store.getDocuments(account)).toBe(committed);
+    expect(revision(await send("HEAD", token))).toBe(next);
+
+    const revoked = await held(token, set([a]), next);
+    const device = server.store.listDeviceTokens(account).find(entry => entry.label === "tablet")!;
+    server.store.revokeDeviceToken(account, device.id);
+    expect((await revoked()).status).toBe(401);
+    expect(server.store.getDocuments(account)).toBe(committed);
+    expect(revision(await send("HEAD", token))).toBeNull();
+  } finally {
+    server.stop();
+    server.store.close();
+  }
+});
+
 test("an EMPTY authoritative push never wipes the library (malformed body / factory-reset guard)", () => {
   const s = freshStore();
   put(s, [

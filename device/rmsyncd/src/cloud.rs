@@ -150,6 +150,11 @@ pub struct CloudConfig {
     pub token: String,
 }
 
+enum InventoryProtocol {
+    Legacy,
+    Guarded(String),
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct CloudState {
     /// Which cloud this state belongs to: hash of url+token. The maps below are
@@ -158,6 +163,12 @@ struct CloudState {
     /// suppressing every push as "already synced".
     #[serde(default)]
     cloud_identity: String,
+    #[serde(default)]
+    inventory_revision_required: bool,
+    #[serde(skip)]
+    inventory_capability_pending: bool,
+    #[serde(skip)]
+    inventory_protocol: Option<InventoryProtocol>,
     #[serde(skip)]
     sync_window: sync_window::SyncWindow,
     /// "doc/page" -> last cloud revision we are based on
@@ -794,7 +805,7 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
             crate::store::sync_directory(native_dir)?;
         }
         let json = serde_json::to_vec(cloud).map_err(std::io::Error::other)?;
-        if retire || cloud.applied_meta_pending.is_some() {
+        if retire || cloud.applied_meta_pending.is_some() || cloud.inventory_capability_pending {
             crate::store::atomic_write_durable(path, &json)
         } else {
             crate::store::atomic_write(path, &json)
@@ -805,6 +816,7 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
         return false;
     }
     cloud.applied_meta_pending = None;
+    cloud.inventory_capability_pending = false;
     if retire {
         for intents in cloud.asset_install_intents.iter_mut().chain(cloud.page_install_intents.iter_mut()) {
             intents.retire_saved();
@@ -3543,16 +3555,63 @@ fn has_native_parent_cycle(docs: &[crate::store::DocEntry]) -> bool {
     false
 }
 
-/// Mirror the document list (names, pages, templates) for the hosted browser.
-/// Returns whether the relay has acknowledged this exact inventory.
-///
-/// This is a whole-list replace (the cloud PUT swaps the stored blob), so it is
-/// coarse LWW: a concurrent web edit the daemon hasn't pulled yet within the
-/// same window can be overwritten. Accepted under the whole-blob doc-tree LWW
-/// (SYNC-ARCHITECTURE §10); the proper fix is the movable-tree CRDT follow-up
-/// (per-doc merge / changed-only push). pull runs before push each tick to
-/// shrink the window. Docs whose local lastModified is absent serialize without
-/// it and are simply excluded from doc-list LWW (never renamed remotely).
+const INVENTORY_REVISION: &str = "x-weft-inventory-revision";
+const INVENTORY_BASE: &str = "x-weft-inventory-base";
+
+fn inventory_revision(response: &reqwest::Response) -> Option<String> {
+    let mut values = response.headers().get_all(INVENTORY_REVISION).iter();
+    let value = values.next()?.to_str().ok()?;
+    (values.next().is_none() && (value == "0" || crate::watch::is_uuid(value)))
+        .then(|| value.to_owned())
+}
+
+fn require_inventory_revision(state_path: &PathBuf, cloud: &mut CloudState) -> bool {
+    if !cloud.inventory_revision_required {
+        cloud.inventory_revision_required = true;
+        cloud.inventory_capability_pending = true;
+    }
+    !cloud.inventory_capability_pending || save(state_path, cloud)
+}
+
+async fn pin_inventory(
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    cloud: &mut CloudState,
+    state_path: &PathBuf,
+) -> bool {
+    if cloud.inventory_capability_pending && !save(state_path, cloud) {
+        return false;
+    }
+    if cloud.inventory_protocol.is_some() {
+        return true;
+    }
+    let Ok(response) = client.head(format!("{}/api/documents", config.url))
+        .header("x-device-token", &config.token).send().await
+    else {
+        return false;
+    };
+    if response.status().is_success() {
+        if let Some(revision) = inventory_revision(&response) {
+            cloud.inventory_protocol = Some(InventoryProtocol::Guarded(revision));
+            return require_inventory_revision(state_path, cloud);
+        }
+    }
+    // Older routers either leave HEAD unsupported or automatically use the
+    // ordinary GET route. After a revision has been seen, neither is safe.
+    if !cloud.inventory_revision_required
+        && !response.headers().contains_key(INVENTORY_REVISION)
+        && matches!(response.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED)
+    {
+        cloud.inventory_protocol = Some(InventoryProtocol::Legacy);
+        return true;
+    }
+    false
+}
+
+/// Upload a complete native catalogue. The relay uses the previous inventory
+/// from this pairing to distinguish a tablet deletion from a missing download.
+/// A guarded upload pins that inventory before reading the native files.
 async fn push_documents(
     state: &AppState,
     client: &reqwest::Client,
@@ -3561,6 +3620,14 @@ async fn push_documents(
     state_path: &PathBuf,
     exclusions: Option<&std::collections::HashSet<String>>,
 ) -> bool {
+    if !pin_inventory(client, config, cloud, state_path).await {
+        return false;
+    }
+    let base = match &cloud.inventory_protocol {
+        Some(InventoryProtocol::Guarded(revision)) => Some(revision.clone()),
+        Some(InventoryProtocol::Legacy) => None,
+        None => return false,
+    };
     let mut docs = match state.store.read_authoritative_documents() {
         Ok(docs) => docs,
         Err(error) => {
@@ -3653,28 +3720,35 @@ async fn push_documents(
     // a daemon restart re-pushes once (harmless; the server merge is
     // idempotent), which also covers a repointed cloud.
     let payload = body.to_string();
-    let digest = crate::store::sha256_hex(payload.as_bytes());
+    let digest = (
+        cloud.cloud_identity.clone(),
+        crate::store::sha256_hex(payload.as_bytes()),
+    );
     if reported_bases.is_empty() && LAST_DOC_PUSH
         .lock()
         .expect("doc-push digest lock")
-        .as_deref()
-        == Some(digest.as_str())
+        .as_ref() == Some(&digest)
     {
         return true;
     }
-    let ok = matches!(
-        client
-            .put(format!("{}/api/documents", config.url))
-            .header("x-device-token", &config.token)
-            .header("x-weft-sync-window", "1")
-            .header("content-type", "application/json")
-            .body(payload)
-            .send()
-            .await,
-        Ok(r) if r.status().is_success()
-    );
-    // commit the digest only on success: a failed PUT must retry next tick
+    let mut request = client
+        .put(format!("{}/api/documents", config.url))
+        .header("x-device-token", &config.token)
+        .header("x-weft-sync-window", "1")
+        .header("content-type", "application/json");
+    if let Some(base) = &base {
+        request = request.header(INVENTORY_BASE, base);
+    }
+    let reply = request.body(payload).send().await;
+    let revision = reply.as_ref().ok().and_then(inventory_revision);
+    let revision_required = cloud.inventory_revision_required || revision.is_some();
+    let durable = revision.is_none() || require_inventory_revision(state_path, cloud);
+    let ok = durable && reply.as_ref().is_ok_and(|response| response.status().is_success())
+        && (!revision_required || revision.is_some());
     if ok {
+        if let Some(revision) = revision {
+            cloud.inventory_protocol = Some(InventoryProtocol::Guarded(revision));
+        }
         *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = Some(digest);
         if !reported_bases.is_empty() {
             for key in reported_bases {
@@ -3683,6 +3757,13 @@ async fn push_documents(
             cloud.applied_meta_pending.get_or_insert_with(|| state.store.xochitl_dir.clone());
             save(state_path, cloud);
         }
+    } else if revision_required || reply.as_ref().is_ok_and(|response| {
+        matches!(response.status(), reqwest::StatusCode::CONFLICT | reqwest::StatusCode::PRECONDITION_REQUIRED)
+    }) {
+        // A stale or uncertain guarded report is discarded. A later caller
+        // can probe and read a fresh native catalogue; no old body is rebased.
+        cloud.inventory_protocol = None;
+        *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = None;
     }
     ok
 }
@@ -3690,7 +3771,7 @@ async fn push_documents(
 /// Digest of the last doc-list body the server ACCEPTED (see push_documents).
 /// Process-lifetime cache, deliberately not persisted: a restart re-pushes
 /// once, which is idempotent and covers a repointed cloud.
-static LAST_DOC_PUSH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static LAST_DOC_PUSH: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
 /// GET /api/sync-exclusions -> the raw excluded ids, or None on ANY error —
 /// callers must treat None as "unknown", never as "empty": an empty set from
@@ -4079,6 +4160,102 @@ mod tests {
         std::fs::write(&folder, br#"{"parent":"","type":"CollectionType"}"#).unwrap();
         assert_eq!(apply(&mut cloud), (true, false));
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:parent")], 5);
+    }
+
+    #[tokio::test]
+    async fn inventory_revision_pins_before_capture_and_never_reuses_rejected_body() {
+        use axum::{http::{HeaderMap, StatusCode}, response::IntoResponse, routing::head, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const R1: &str = "10000000-0000-4000-a000-000000000000";
+        const R2: &str = "20000000-0000-4000-a000-000000000000";
+        const R3: &str = "30000000-0000-4000-a000-000000000000";
+        const R4: &str = "40000000-0000-4000-a000-000000000000";
+        let disk = tempfile::tempdir().unwrap();
+        let metadata = disk.path().join("guarded-inventory.metadata");
+        let write = move |name: &str| {
+            let value = serde_json::json!({"type":"CollectionType","parent":"","visibleName":name});
+            std::fs::write(&metadata, value.to_string()).unwrap();
+        };
+        write("Original");
+        let read_write = write.clone();
+        let heads = Arc::new(AtomicUsize::new(0));
+        let observed_heads = heads.clone();
+        let uploads = Arc::new(AtomicUsize::new(0));
+        let observed_uploads = uploads.clone();
+        let relay = Router::new().route("/api/documents", head(move || {
+            let step = observed_heads.fetch_add(1, Ordering::SeqCst);
+            let write = read_write.clone();
+            async move {
+                if let Some((name, revision)) = [
+                    ("Captured", "0"), ("After conflict", R1), ("After unconfirmed commit", R2),
+                ].get(step) {
+                    write(name);
+                    (StatusCode::NO_CONTENT, [(INVENTORY_REVISION, *revision)]).into_response()
+                } else {
+                    StatusCode::METHOD_NOT_ALLOWED.into_response()
+                }
+            }
+        }).put(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+            let step = observed_uploads.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let expected = ["Captured", "After conflict", "After unconfirmed commit", "Later", "Later"][step];
+                assert_eq!(body["documents"][0]["name"], expected);
+                if let Some(base) = ["0", R1, R2, R3].get(step) {
+                    assert_eq!(headers[INVENTORY_BASE], *base);
+                    assert_eq!(headers["x-device-token"], "paired");
+                } else {
+                    assert!(!headers.contains_key(INVENTORY_BASE));
+                    assert_eq!(headers["x-device-token"], "repaired");
+                }
+                match step {
+                    0 => (StatusCode::CONFLICT, Json(serde_json::json!({"reason":"stale-inventory"}))).into_response(),
+                    1 => StatusCode::OK.into_response(), // Commit occurred, revision acknowledgment was lost.
+                    2 => (StatusCode::OK, [(INVENTORY_REVISION, R3)]).into_response(),
+                    3 => (StatusCode::OK, [(INVENTORY_REVISION, R4)]).into_response(),
+                    _ => StatusCode::OK.into_response(),
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "paired".into(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let state = AppState {
+            store: Store::new(disk.path().into()), dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: disk.path().into(),
+        };
+        let state_path = disk.path().join("cloud-state.json");
+        let client = reqwest::Client::new();
+        let identity = cloud_identity(&config);
+        let mut cloud = reconcile_state_identity(CloudState::default(), &identity);
+
+        for expected in 1..=2 {
+            assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+            assert_eq!(uploads.load(Ordering::SeqCst), expected);
+        }
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 3);
+        assert_eq!(heads.load(Ordering::SeqCst), 3);
+
+        write("Later");
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(heads.load(Ordering::SeqCst), 3);
+        let disk_state = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let mut restarted = reconcile_state_identity(disk_state, &identity);
+        assert!(restarted.inventory_revision_required);
+        assert!(!push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 4);
+
+        config.token = "repaired".into();
+        let mut repaired = reconcile_state_identity(restarted, &cloud_identity(&config));
+        assert!(!repaired.inventory_revision_required);
+        assert!(push_documents(&state, &client, &config, &mut repaired, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 5);
+        server.abort();
     }
 
     #[tokio::test]

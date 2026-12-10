@@ -633,7 +633,8 @@ export class CloudStore {
                 user_id TEXT NOT NULL,
                 label TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                last_used_at INTEGER
+                last_used_at INTEGER,
+                inventory_revision TEXT NOT NULL DEFAULT '0'
             );
             CREATE TABLE IF NOT EXISTS config (
                 key TEXT PRIMARY KEY,
@@ -857,6 +858,9 @@ export class CloudStore {
         `);
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_excluded_present') WHERE name='verified_ancestry'").get()) {
       this.db.run("ALTER TABLE device_excluded_present ADD COLUMN verified_ancestry INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_tokens') WHERE name='inventory_revision'").get()) {
+      this.db.run("ALTER TABLE device_tokens ADD COLUMN inventory_revision TEXT NOT NULL DEFAULT '0'");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='page_catalogue'").get()) {
       this.db.run("ALTER TABLE device_doc_manifests ADD COLUMN page_catalogue TEXT");
@@ -5161,6 +5165,71 @@ export class CloudStore {
     deviceKey: string | null,
   ): string {
     return this.db.transaction(() => this.mergeDocumentsLocked(userId, incomingJson, deviceKey)).immediate();
+  }
+
+  deviceInventoryState(user: string, token: string): { revision: string; requiresBase: boolean } | null {
+    const stored = this.db.query<{ inventory_revision: string }, [string, string]>(
+      "SELECT inventory_revision FROM device_tokens WHERE user_id=? AND token=?",
+    ).get(user, token)?.inventory_revision;
+    if (stored === undefined) return null;
+    // Keep capability durable without changing the wire UUID or adding
+    // another column. Existing revisions and restored legacy rows are plain.
+    return stored.startsWith("v1:")
+      ? { revision: stored.slice(3), requiresBase: true }
+      : { revision: stored, requiresBase: false };
+  }
+
+  private advanceDeviceInventory(user: string, token: string, requiresBase: boolean): string {
+    const revision = crypto.randomUUID();
+    this.db.run(
+      "UPDATE device_tokens SET inventory_revision=? WHERE user_id=? AND token=?",
+      [requiresBase ? `v1:${revision}` : revision, user, token],
+    );
+    return revision;
+  }
+
+  commitDeviceInventory(
+    user: string, token: string, deviceKey: string, base: string, offeredBase: string | null,
+    incomingJson: string, seedRetention: boolean,
+  ): { status: "closed" | "revoked" } | { status: "stale" | "committed"; revision: string } {
+    return this.db.transaction(() => {
+      if (this.isAccountFenced(user)) return { status: "closed" } as const;
+      const current = this.deviceInventoryState(user, token);
+      if (current === null) return { status: "revoked" } as const;
+      if (current.revision !== base ||
+          (offeredBase === null ? current.requiresBase : offeredBase !== current.revision)) {
+        return { status: "stale", revision: current.revision } as const;
+      }
+
+      const priorIds = seedRetention
+        ? new Set<string>(JSON.parse(this.getDocuments(user)).documents.map((doc: { id: string }) => doc.id))
+        : null;
+      this.mergeDocumentsLocked(user, incomingJson, deviceKey);
+      const report = JSON.parse(incomingJson) as {
+        documents?: { id?: unknown; lastOpened?: unknown }[];
+        excludedInfo?: { id?: unknown; name?: unknown; type?: unknown; parent?: unknown }[];
+      } | null;
+      if (priorIds && Array.isArray(report?.documents)) {
+        this.seedRetentionDocuments(user, report.documents.filter(
+          (doc): doc is { id: string; lastOpened?: unknown } =>
+            typeof doc?.id === "string" && !priorIds.has(doc.id),
+        ), Date.now());
+      }
+      if (Array.isArray(report?.excludedInfo)) {
+        const entries = report.excludedInfo.flatMap(entry =>
+          typeof entry?.id === "string" && typeof entry.name === "string" ? [{
+            id: entry.id,
+            name: entry.name,
+            ...(typeof entry.type === "string" ? { type: entry.type } : {}),
+            ...(typeof entry.parent === "string" ? { parent: entry.parent } : {}),
+          }] : [],
+        );
+        this.backfillExclusionInfo(user, entries);
+        this.reconcileExcludedPresence(user, deviceKey, entries.map(entry => entry.id));
+      }
+      const revision = this.advanceDeviceInventory(user, token, offeredBase !== null);
+      return { status: "committed", revision } as const;
+    }).immediate();
   }
 
   private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null): string {
