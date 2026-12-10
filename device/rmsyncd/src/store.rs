@@ -125,7 +125,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     device: u64,
     inode: u64,
@@ -135,6 +135,11 @@ pub(crate) struct FileStamp {
 }
 
 impl FileStamp {
+    #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+    pub(crate) fn lock_token(&self) -> String {
+        format!("{}:{}:{}:{}:{}", self.device, self.inode, self.changed.0, self.changed.1, self.size)
+    }
+
     #[cfg(unix)]
     pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;

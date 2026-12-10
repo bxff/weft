@@ -624,6 +624,56 @@ pub(crate) async fn observe(
 }
 
 #[cfg(test)]
+pub(crate) async fn refresh_paired_page(
+    front: &Connection,
+    doc: &str,
+    page: &str,
+    reload: bool,
+) -> zbus::Result<()> {
+    let iface = front
+        .object_server()
+        .interface::<_, StockFront>(PATH)
+        .await?;
+    let broker = iface.get().await;
+    let control = fdo::DBusProxy::new(front).await?;
+    let owner = control
+        .get_name_owner(NAME.try_into().expect("valid sync name"))
+        .await?;
+    if !front
+        .unique_name()
+        .is_some_and(|name| name.as_str() == owner.as_str())
+        || !control
+            .name_has_owner(broker.0.editor_peer.as_ref().into())
+            .await?
+    {
+        return Err(zbus::Error::Failure(
+            "editor-facing sync owner changed".into(),
+        ));
+    }
+    if reload {
+        let id = doc.as_bytes().to_vec();
+        let paths = vec![id.clone(), format!("{doc}/{page}.rm").into_bytes()];
+        StockBroker::document_finished(iface.signal_context(), (id,), (paths,), (Vec::new(),))
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn request_paired_stock(front: &Connection, doc: &str) -> zbus::Result<()> {
+    let iface = front
+        .object_server()
+        .interface::<_, StockFront>(PATH)
+        .await?;
+    let broker = iface.get().await;
+    broker
+        .0
+        .execute((vec![doc.to_owned()], Vec::new(), Vec::new(), false))
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -738,6 +788,7 @@ mod tests {
         );
         trusted.call::<_, _, ()>("execute", &(work,)).await.unwrap();
 
+        crate::paired_page::exercise_writer_on_scratch(&broker.front).await;
         drop(trusted);
         let mut front_stream = MessageStream::from(broker.front.as_ref());
         editor.close().await.unwrap();

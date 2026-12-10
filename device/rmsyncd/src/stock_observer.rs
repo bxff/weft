@@ -549,9 +549,34 @@ fn capture_id(name: &str) -> String {
 }
 
 #[derive(PartialEq, Eq)]
-struct PageScope {
+pub(crate) struct PageScope {
     catalogue: Catalogue,
     directory: (u64, u64),
+}
+
+#[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+pub(crate) struct ObservedPage {
+    pub scope: PageScope,
+    pub stamp: FileStamp,
+    pub bytes: Vec<u8>,
+    pub parents: String,
+}
+
+#[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn observe_page(store: &Path, doc: &str, page: &str) -> io::Result<Option<ObservedPage>> {
+    let Some(scope) = page_scope(store, doc, page)? else { return Ok(None) };
+    let root = directory(store)?;
+    let native = open_at(&root, OsStr::new(doc), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let pinned = native.metadata()?;
+    if (pinned.dev(), pinned.ino()) != scope.directory {
+        return Ok(None);
+    }
+    let (stamp, bytes) = read_stable(&native, &format!("{page}.rm"), MAX_PAGE)?;
+    if !ordinary_discovery_page(&bytes) || page_scope(store, doc, page)?.as_ref() != Some(&scope) {
+        return Ok(None);
+    }
+    let parents = parent_header(&scope.catalogue.ancestors);
+    Ok(Some(ObservedPage { scope, stamp, bytes, parents }))
 }
 
 fn page_scope(store: &Path, doc: &str, page: &str) -> io::Result<Option<PageScope>> {
@@ -593,7 +618,7 @@ fn visible_scope(store: &Path, doc: &str, page: &str) -> Option<PageScope> {
 
 // Discovery sends only an ordinary v6 ink scene. The relay validates its
 // full semantics. Never send unknown block kinds or image sidecars here.
-fn ordinary_discovery_page(bytes: &[u8]) -> bool {
+pub(crate) fn ordinary_discovery_page(bytes: &[u8]) -> bool {
     let Some(mut blocks) = bytes.strip_prefix(b"reMarkable .lines file, version=6          ")
     else {
         return false;
