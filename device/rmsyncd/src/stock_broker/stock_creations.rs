@@ -359,6 +359,14 @@ impl StockCreations {
         Ok(false)
     }
 
+    pub(crate) fn installed_offer(&self, doc: &str) -> io::Result<Option<String>> {
+        self.check()?;
+        match self.receipt(doc)? {
+            Some(Receipt::Installed { etag, .. }) => Ok(etag),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn offer(&self, doc: &str) -> io::Result<Option<String>> {
         Ok(self.job(doc)?.map(|job| job.etag))
     }
@@ -653,7 +661,9 @@ mod tests {
         assert_eq!(queue.ready(&excluded, |_| true).unwrap(), [FOLDER, BOOK]);
         queue.apply(BOOK, proof(), &|| true).unwrap();
         assert!(!stock.join(BOOK).exists());
+        assert_eq!(queue.installed_offer(FOLDER).unwrap(), None);
         queue.apply(FOLDER, proof(), &|| true).unwrap();
+        assert_eq!(queue.installed_offer(FOLDER).unwrap().as_deref(), Some("offer"));
 
         let mut job = queue.job(BOOK).unwrap().unwrap();
         job.started = true;

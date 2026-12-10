@@ -945,6 +945,35 @@ pub(super) fn complete(
     Ok(())
 }
 
+pub(super) fn filter_report(
+    docs: &mut Vec<DocEntry>,
+    receipts: &Path,
+    stock: Option<&StockCreations>,
+) -> io::Result<Vec<String>> {
+    let mut held = HashSet::new();
+    let mut installed = Vec::new();
+    for doc in docs.iter() {
+        // A claim is durable before native metadata becomes visible. Keep its
+        // relay offer open until both copies have installed an offer.
+        match publication::read_json::<EditorReceipt>(&receipts.join(&doc.id), 4096)? {
+            None => (),
+            Some(EditorReceipt::Installed { .. })
+                if match stock {
+                    Some(stock) => stock.installed_offer(&doc.id)?.is_some(),
+                    None => true,
+                } => installed.push(doc.id.clone()),
+            Some(_) => { held.insert(doc.id.clone()); }
+        }
+    }
+    if !held.is_empty() {
+        let held = expand_exclusions(docs, &held);
+        docs.retain(|doc| !held.contains(&doc.id));
+        installed.retain(|doc| !held.contains(doc));
+    }
+    installed.sort_unstable();
+    Ok(installed)
+}
+
 pub(super) async fn download(
     relay: &Relay<'_>,
     url: &str,
@@ -1108,6 +1137,33 @@ fn unavailable() -> io::Error {
 mod tests {
     use super::*;
     use crate::store::sha256_hex;
+
+    #[test]
+    fn catalogue_holds_a_claimed_folder_and_its_children() {
+        let fixture = tempfile::tempdir().unwrap();
+        let library = fixture.path().join("library");
+        let receipts = fixture.path().join("receipts");
+        fs::create_dir(&library).unwrap();
+        fs::create_dir(&receipts).unwrap();
+        let folder = "11111111-1111-4111-a111-111111111111";
+        let child = "22222222-2222-4222-a222-222222222222";
+        let local = "33333333-3333-4333-a333-333333333333";
+        for (doc, parent) in [(folder, ""), (child, folder), (local, "")] {
+            fs::write(library.join(format!("{doc}.metadata")), serde_json::to_vec(&serde_json::json!({
+                "type": "CollectionType", "parent": parent,
+            })).unwrap()).unwrap();
+        }
+        fs::write(receipts.join(folder), br#""claim""#).unwrap();
+        let store = Store::new(library);
+        let report = || {
+            let mut docs = store.read_authoritative_documents(true).unwrap();
+            filter_report(&mut docs, &receipts, None).unwrap();
+            docs.into_iter().map(|doc| doc.id).collect::<HashSet<_>>()
+        };
+        assert_eq!(report(), HashSet::from([local.to_owned()]));
+        fs::write(receipts.join(folder), br#"{"claim":"claim","etag":"offer"}"#).unwrap();
+        assert_eq!(report(), HashSet::from([folder.to_owned(), child.to_owned(), local.to_owned()]));
+    }
 
     #[test]
     fn first_delivery_respects_old_ids_and_only_reuses_the_same_claim() {

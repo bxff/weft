@@ -6049,7 +6049,7 @@ export class CloudStore {
 
   commitDeviceInventory(
     user: string, token: string, deviceKey: string, base: string, offeredBase: string | null,
-    incomingJson: string, seedRetention: boolean, pairedScope?: string,
+    incomingJson: string, seedRetention: boolean, pairedScope?: string, firstDelivery = false,
   ): { status: "closed" | "revoked" } | { status: "stale" | "scope-changed"; revision: string }
     | { status: "committed"; revision: string; deferred: boolean } {
     return this.db.transaction(() => {
@@ -6071,7 +6071,7 @@ export class CloudStore {
       // Stock can unload an entry without deleting it. Keep this rule even
       // if the tablet later retries with an older companion.
       const preserveAbsent = paired || current.paired;
-      const { deferred, observed } = this.mergeDocumentsLocked(user, incomingJson, deviceKey, preserveAbsent);
+      const { deferred, observed } = this.mergeDocumentsLocked(user, incomingJson, deviceKey, preserveAbsent, paired && firstDelivery);
       const report = JSON.parse(incomingJson) as {
         documents?: { id?: unknown; lastOpened?: unknown }[];
         excludedInfo?: { id?: unknown; name?: unknown; type?: unknown; parent?: unknown }[];
@@ -6082,7 +6082,7 @@ export class CloudStore {
             typeof doc?.id === "string" && !priorIds.has(doc.id) && (!preserveAbsent || observed.has(doc.id)),
         ), Date.now());
       }
-      if (Array.isArray(report?.excludedInfo)) {
+      if (!firstDelivery && Array.isArray(report?.excludedInfo)) {
         const entries = report.excludedInfo.flatMap(entry =>
           typeof entry?.id === "string" && typeof entry.name === "string" ? [{
             id: entry.id,
@@ -6099,11 +6099,11 @@ export class CloudStore {
     }).immediate();
   }
 
-  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null, preserveAbsent = false) {
+  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null, preserveAbsent = false, firstDelivery = false) {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeBlankTemplates?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; nativeMetadataSha256?: unknown; nativeNotebookContents?: unknown; nativeNotebookOrderEchoes?: unknown; excludedInfo?: unknown } => {
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeBlankTemplates?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; nativeMetadataSha256?: unknown; nativeNotebookContents?: unknown; nativeNotebookOrderEchoes?: unknown; excludedInfo?: unknown; pairedCreationInstalls?: unknown } => {
       try { return JSON.parse(json) ?? {}; }
       catch { return {}; }
     };
@@ -6120,7 +6120,17 @@ export class CloudStore {
       typeof (d as Doc).id === "string" &&
       ((d as Doc).id as string).length > 0;
     const report = parseManifest(incomingJson);
-    const incoming = parseDocs(report.documents).filter(isDoc);
+    const candidates = parseDocs(report.documents).filter(isDoc);
+    const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents).filter(isDoc);
+    const priorReports = deviceKey ? this.deviceReports(userId, deviceKey) : undefined;
+    // Protect live offers under the same transaction as the inventory write.
+    // A native document can appear with the same ID before the companion sees
+    // the offer and records the collision locally.
+    const installs = new Set(Array.isArray(report.pairedCreationInstalls) ? report.pairedCreationInstalls : []);
+    const waitingForInstall = firstDelivery ? this.catalogueExclusions([...stored, ...candidates], new Set(
+      stored.filter(d => d.create === true && !priorReports?.has(d.id) && !installs.has(d.id)).map(d => d.id),
+    )) : undefined;
+    const incoming = waitingForInstall?.size ? candidates.filter(d => !waitingForInstall.has(d.id)) : candidates;
     const metadataProofs = preserveAbsent && report.nativeMetadataSha256 && typeof report.nativeMetadataSha256 === "object"
       ? new Map(Object.entries(report.nativeMetadataSha256)) : new Map<string, unknown>();
     const contentProofs = preserveAbsent && report.nativeNotebookContents && typeof report.nativeNotebookContents === "object"
@@ -6128,8 +6138,7 @@ export class CloudStore {
     const orderEchoes = preserveAbsent && report.nativeNotebookOrderEchoes && typeof report.nativeNotebookOrderEchoes === "object"
       ? new Map(Object.entries(report.nativeNotebookOrderEchoes)) : new Map<string, unknown>();
     const reportedNotebookOrders = new Map<string, string[] | null>();
-    const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents);
-    const deletedSidecar = deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
+    const deletedSidecar = !firstDelivery && deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
       ? new Map(Object.entries(report.nativeDeletedPages)) : new Map<string, unknown>();
     const echoes = deviceKey && report.nativeMetadataEchoes && typeof report.nativeMetadataEchoes === "object"
       ? new Map(Object.entries(report.nativeMetadataEchoes)) : new Map<string, unknown>();
@@ -6147,7 +6156,6 @@ export class CloudStore {
       ).get(userId)?.retired ?? "{}",
     ) as Record<string, string[]>));
     let retiredChanged = false;
-    const priorReports = deviceKey ? this.deviceReports(userId, deviceKey) : undefined;
     const reportedMetadata = new Map<string, DeviceMetadataReport>();
     const reportedCatalogues = new Map<string, string[]>();
 
@@ -6200,7 +6208,7 @@ export class CloudStore {
     const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
       const nextWins = lm(next) >= lm(prev);
-      const out: Doc = nextWins ? { ...next } : { ...prev };
+      const out: Doc = nextWins && !firstDelivery ? { ...next } : { ...prev };
       const stamps: Stamps = {};
       const explicit = stampsOf(next);
       const previousReport = priorReports?.get(id)?.metadata;
@@ -6241,6 +6249,11 @@ export class CloudStore {
           out[f] = prev[f];
           stamps[f] = prevHeld;
         }
+      }
+      if (firstDelivery) {
+        out.fieldStamps = { ...prev.fieldStamps as Record<string, unknown> | undefined, ...stamps };
+        out.lastModified = Math.max(lm(prev), lm(next));
+        return out;
       }
       // A page edit can carry a template the tablet has not refreshed yet.
       const rawStamps = (d: Doc): Record<string, unknown> =>
@@ -6367,7 +6380,7 @@ export class CloudStore {
         }
       }
     }
-    let deferred = preserveAbsent && connected.size !== incoming.length;
+    let deferred = incoming.length < candidates.length || (preserveAbsent && connected.size !== incoming.length);
     const canPlace = (id: string, destination: unknown): boolean => {
       const seen = new Set([id]);
       let parent = destination;
@@ -6410,7 +6423,7 @@ export class CloudStore {
         }
         const prior = priorReports?.get(d.id)?.metadata;
         const lastModified = lm(d);
-        const templates = Object.fromEntries([...pagesOf(d)].flatMap(([page, value]) =>
+        const templates = firstDelivery ? prior?.templates ?? {} : Object.fromEntries([...pagesOf(d)].flatMap(([page, value]) =>
           typeof value.template === "string" && value.template
             ? [[`t:${page}`, value.template] as const] : []));
         reportedMetadata.set(d.id, prior && lastModified < prior.lastModified ? { ...prior } : {
@@ -6419,19 +6432,25 @@ export class CloudStore {
           ...(Object.keys(templates).length ? { templates } : {}),
           ...(prior?.agreedParent && { agreedParent: { parent: prior.agreedParent.parent } }),
           ...(prior?.parentOffers && { parentOffers: prior.parentOffers }),
+          ...(firstDelivery && prior?.notebookOrder && { notebookOrder: prior.notebookOrder }),
           lastModified,
         });
-        const order = pairedNotebookOrder(d);
-        reportedNotebookOrders.set(d.id, reportedNotebookOrders.has(d.id) ? null : order);
+        if (!firstDelivery) {
+          const order = pairedNotebookOrder(d);
+          reportedNotebookOrders.set(d.id, reportedNotebookOrders.has(d.id) ? null : order);
+        }
       }
-      const catalogue = deviceKey ? notebookPageIds(d) : null;
+      const catalogue = deviceKey && (!firstDelivery || !prev) ? notebookPageIds(d) : null;
       const deletedIds = deletedSidecar.get(d.id);
       const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
         ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
         : []);
       const prior = priorReports?.get(d.id)?.pages;
       if (prev) {
-        const result = mergeDoc(d.id, prev, d, catalogue, nativeDeletes);
+        // The editor and stock may install different revisions of the same
+        // offer. Their first report confirms presence without claiming fields.
+        const firstPlacement = firstDelivery && prev.create === true && !priorReports?.has(d.id);
+        const result = firstPlacement ? prev : mergeDoc(d.id, prev, d, catalogue, nativeDeletes);
         const invalidMove = preserveAbsent && prev.parent !== result.parent && !canPlace(d.id, result.parent);
         if (invalidMove) {
           deferred = true;
@@ -6483,7 +6502,7 @@ export class CloudStore {
     }
     const excludedAncestors = new Map<string, string>();
     const excludedReports = new Map<string, { parent: string; type?: unknown }>();
-    if (deviceKey) {
+    if (deviceKey && !firstDelivery) {
       const sidecar = report.excludedInfo;
       const seen = new Set<string>();
       for (const entry of Array.isArray(sidecar) ? sidecar : []) {

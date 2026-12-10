@@ -153,13 +153,27 @@ async fn run(
                 creation_scope.send_replace(None);
                 continue;
             }
-            if first.is_some() {
-                let excluded = fetch_exclusions(&client, &config).await;
-                let revision = client.head(format!("{}/api/paired/catalogue", config.url))
-                    .header("x-device-token", &config.token).send().await.ok()
-                    .filter(|reply| reply.status().is_success())
-                    .and_then(|reply| inventory_revision(&reply));
-                creation_scope.send_replace(revision.zip(excluded));
+            if let Some((_, receipts, _)) = first {
+                let Some(excluded) = fetch_exclusions(&client, &config).await else {
+                    creation_scope.send_replace(None);
+                    continue;
+                };
+                inventory.inventory_protocol = None;
+                let baseline = creation_journal.join("first-baseline-v1.json");
+                let has_baseline = publication::read_json::<HashSet<String>>(&baseline, creations::MANIFEST_LIMIT)?
+                    .is_some_and(|ids| ids.iter().all(|id| recovery::is_digest(id)));
+                if scan && has_baseline {
+                    push_catalogue(&state, &client, &config, &mut inventory, &catalogue_path, Some(&excluded),
+                        Some((config_path, &config_bytes)),
+                        |docs| creations::filter_report(docs, receipts, mirror.map(|(queue, _)| queue)).map(Some)).await;
+                } else {
+                    pin_inventory(&client, &config, &mut inventory, &catalogue_path, true).await;
+                }
+                let permitted = match &inventory.inventory_protocol {
+                    Some(InventoryProtocol::Guarded(revision)) => Some((revision.clone(), excluded)),
+                    _ => None,
+                };
+                creation_scope.send_replace(permitted);
                 continue;
             }
             if let Some(excluded) = fetch_exclusions(&client, &config).await {
@@ -169,7 +183,7 @@ async fn run(
                 }
                 if scan {
                     push_catalogue(&state, &client, &config, &mut inventory, &catalogue_path, Some(&excluded),
-                        Some((config_path, &config_bytes))).await;
+                        Some((config_path, &config_bytes)), |_| Ok(None)).await;
                 }
                 if let Err(error) = catalogue_moves::apply(&state.store, link, &client, &config, &mut inventory,
                     &catalogue_path, &move_journal, &excluded, &same_pairing).await {

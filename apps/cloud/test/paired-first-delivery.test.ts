@@ -61,3 +61,54 @@ test('first delivery offers new Weft entries without changing the tablet invento
         rmSync(directory, { recursive: true, force: true })
     }
 })
+
+
+test('isolated catalogue reports keep uninstalled offers and preserve the existing page catalogue', async () => {
+    const relay = startCloud({ db: ':memory:', port: 0 })
+    const owner = 'isolated-catalogue-owner'
+    const token = relay.store.mintDeviceToken(owner, 'tablet')
+    const folder = 'b1111111-1111-4111-a111-111111111111'
+    const notebook = 'b2222222-2222-4222-a222-222222222222'
+    const local = 'b3333333-3333-4333-a333-333333333333'
+    const page = 'b4444444-4444-4444-a444-444444444444'
+    const createdFolder = { id: folder, type: 'folder', parent: '', name: 'From Weft', create: true }
+    const stored = { id: notebook, type: 'notebook', parent: '', name: 'Existing', lastModified: 1, pages: [{ id: page }] }
+    const report = (documents: unknown[], revision: string, installs: string[] = []) => relay.fetch(new Request('http://localhost/api/paired/first-catalogue', {
+        method: 'PUT',
+        headers: {
+            'x-device-token': token, 'x-weft-inventory-base': revision,
+            'x-weft-catalogue-exclusions': relay.store.syncExclusionsRevision(owner),
+        },
+        body: JSON.stringify({ documents, pairedCreationInstalls: installs, nativeDeletedPages: { [notebook]: [page] } }),
+    }))
+    const key = new Bun.CryptoHasher('sha256').update(token).digest('hex')
+    try {
+        const initial = relay.store.deviceInventoryState(owner, token)!.revision
+        const scope = relay.store.syncExclusionsRevision(owner)
+        relay.store.commitDeviceInventory(owner, token, key, initial, initial, JSON.stringify({ documents: [stored] }), false, scope)
+        const revision = relay.store.deviceInventoryState(owner, token)!.revision
+        // A browser creates a folder while the tablet is preparing its report.
+        relay.store.putDocuments(owner, JSON.stringify({ documents: [createdFolder, stored] }))
+        const localFolder = { ...createdFolder, create: undefined, name: 'Different local version', lastModified: 2 }
+        const child = { id: local, parent: folder, type: 'folder', name: 'Child' }
+        const move = { ...stored, name: 'Tablet rename', lastModified: 2, pages: [] }
+        const held = await report([localFolder, child, move], revision)
+        expect(held.status).toBe(202)
+        expect([...relay.store.deviceManifest(owner, key)]).toEqual([notebook])
+        const head = held.headers.get('x-weft-inventory-revision')!
+        const offers = relay.store.readPairedCreations(owner, token, key, head, relay.store.syncExclusionsRevision(owner), undefined, true)
+        expect(offers).toEqual({ status: 'listed', documents: [folder], knownDigests: undefined })
+        expect((await report([localFolder, child, { ...move, parent: folder, lastModified: 3 }], head, [folder])).status).toBe(200)
+        const docs = JSON.parse(relay.store.getDocuments(owner)).documents
+        expect(docs.find((doc: { id: string }) => doc.id === folder).name).toBe('From Weft')
+        expect(docs.find((doc: { id: string }) => doc.id === notebook)).toMatchObject({ name: 'Tablet rename', parent: folder, pages: [{ id: page }] })
+        expect(relay.store.deviceManifest(owner, key)).toEqual(new Set([folder, notebook, local]))
+        const membership = relay.store["db"].query<{ page_catalogue: string }, [string, string, string]>(
+            'SELECT page_catalogue FROM device_doc_manifests WHERE user_id=? AND device=? AND doc=?',
+        ).get(owner, key, notebook)
+        expect(JSON.parse(membership!.page_catalogue)).toEqual([page])
+    } finally {
+        relay.stop()
+        relay.store.close()
+    }
+})

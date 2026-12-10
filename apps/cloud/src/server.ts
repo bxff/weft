@@ -1396,7 +1396,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
 
       // An older relay must reject paired reports rather than infer deletions.
       const pairedCatalogue = path === "/api/paired/catalogue";
-      const inventoryRoute = path === "/api/documents" || pairedCatalogue;
+      const firstCatalogue = path === "/api/paired/first-catalogue";
+      const inventoryRoute = path === "/api/documents" || pairedCatalogue || firstCatalogue;
       const pairedPageList = /^\/api\/paired\/page-lists(?:\/([^/]+))?$/.exec(path);
       if (pairedPageList && req.method === "GET") {
         const headers = { "cache-control": "private, no-store" };
@@ -1540,8 +1541,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         });
       }
       if (inventoryRoute && req.method === "PUT") {
+        const pairedInventory = pairedCatalogue || firstCatalogue;
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
-        if (pairedCatalogue && !token) return json({ error: "requires device" }, 403);
+        if (pairedInventory && !token) return json({ error: "requires device" }, 403);
         const deviceKey = token ? deviceKeyOf(req) : null;
         // Legacy clients omit the base. Bind their authority to the revision
         // present before the body streams so an older inventory cannot use
@@ -1554,8 +1556,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const inventoryHeaders = (revision: string) => ({
           "cache-control": "no-store", "x-weft-inventory-revision": revision,
         });
-        const pairedScope = pairedCatalogue ? (req.headers.get("x-weft-catalogue-exclusions") ?? "") : undefined;
-        if (inventory && (offeredBase === null ? inventory.requiresBase || pairedCatalogue : offeredBase !== inventory.revision)) {
+        const pairedScope = pairedInventory ? (req.headers.get("x-weft-catalogue-exclusions") ?? "") : undefined;
+        if (inventory && (offeredBase === null ? inventory.requiresBase || pairedInventory : offeredBase !== inventory.revision)) {
           return json({ error: "stale-inventory" }, 409, inventoryHeaders(inventory.revision));
         }
         if (inventory && pairedScope !== undefined && pairedScope !== store.syncExclusionsRevision(user)) {
@@ -1569,6 +1571,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             user, token, deviceKey, inventory.revision, offeredBase, body.text,
             freeWindow && req.headers.get("x-weft-sync-window") === "1",
             pairedScope,
+            firstCatalogue,
           );
           if (result.status === "closed") return json({ error: "account-closed" }, 410, deletionHeaders);
           if (result.status === "revoked") return json({ error: "unauthorized" }, 401);

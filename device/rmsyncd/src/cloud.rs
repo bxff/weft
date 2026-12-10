@@ -3670,7 +3670,7 @@ async fn push_documents(
     state_path: &PathBuf,
     exclusions: Option<&std::collections::HashSet<String>>,
 ) -> bool {
-    push_catalogue(state, client, config, cloud, state_path, exclusions, None).await
+    push_catalogue(state, client, config, cloud, state_path, exclusions, None, |_| Ok(None)).await
 }
 
 async fn push_catalogue(
@@ -3681,6 +3681,7 @@ async fn push_catalogue(
     state_path: &PathBuf,
     exclusions: Option<&std::collections::HashSet<String>>,
     paired_config: Option<(&Path, &[u8])>,
+    filter: impl FnOnce(&mut Vec<DocEntry>) -> std::io::Result<Option<Vec<String>>>,
 ) -> bool {
     let paired = paired_config.is_some();
     if !pin_inventory(client, config, cloud, state_path, paired).await {
@@ -3711,6 +3712,13 @@ async fn push_catalogue(
         eprintln!("cloud: native catalogue contains a folder cycle, deferring inventory");
         return false;
     }
+    let paired_installs = match filter(&mut docs) {
+        Ok(installs) => installs,
+        Err(error) => {
+            eprintln!("cloud: cannot verify paired catalogue report ({error})");
+            return false;
+        }
+    };
     // A differing observation ends the echo for that stamp even if this
     // inventory is rejected or the native value later returns to it.
     for doc in &docs {
@@ -3787,6 +3795,9 @@ async fn push_catalogue(
     let mut body = serde_json::json!({
         "documents": docs, "excludedInfo": excluded_info, "nativeDeletedPages": native_deleted_pages,
     });
+    if let Some(installs) = &paired_installs {
+        body["pairedCreationInstalls"] = serde_json::json!(installs);
+    }
     if paired {
         let proofs: std::collections::BTreeMap<_, _> = docs.iter().filter_map(|doc| {
             Some((&doc.id, doc.native_metadata_sha256.as_ref()?))
@@ -3830,8 +3841,9 @@ async fn push_catalogue(
     {
         return true;
     }
+    let route = if paired_installs.is_some() { "/api/paired/first-catalogue" } else { catalogue_route(paired) };
     let mut request = client
-        .put(format!("{}{}", config.url, catalogue_route(paired)))
+        .put(format!("{}{route}", config.url))
         .header("x-device-token", &config.token)
         .header("x-weft-sync-window", "1")
         .header("content-type", "application/json");
