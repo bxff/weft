@@ -211,6 +211,14 @@ fn file_has_digest(path: &Path, digest: &str) -> bool {
     }
 }
 
+pub(crate) fn read_verified_native(dir: &Path, saved: &Checkpoint) -> Option<Vec<u8>> {
+    let hash = &saved.head.native_sha256;
+    let file = std::fs::File::open(dir.join(format!("{hash}.rm"))).ok()?;
+    let mut bytes = Vec::new();
+    file.take(STORAGE_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= STORAGE_LIMIT && sha256_hex(&bytes) == *hash).then_some(bytes)
+}
+
 pub(crate) fn verify_files(dir: &Path, saved: &Checkpoint) -> bool {
     let head = &saved.head;
     file_has_digest(

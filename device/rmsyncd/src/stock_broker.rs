@@ -709,7 +709,12 @@ pub(crate) async fn observe(
                 front,
                 session,
                 admission,
-                crate::stock_observer::run(library, config, events),
+                async {
+                    tokio::select! {
+                        result = crate::stock_observer::run(library, config, events) => result,
+                        _ = crate::cloud::paired::stage(library, config) => unreachable!(),
+                    }
+                },
                 async {
                     let _ = shutdown.await;
                 },

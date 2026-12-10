@@ -18,6 +18,8 @@ use crate::server::AppState;
 use crate::store::{DocEntry, Store, WriteError};
 
 mod asset_install;
+#[cfg(any(test, all(feature = "paired-broker", target_os = "linux")))]
+pub(crate) mod paired;
 mod pdf_import;
 mod sync_window;
 use asset_install::{AssetHead, AssetLineageBasis};
@@ -27,6 +29,7 @@ const CLIENT_ID: &str = "rmsyncd";
 const NATIVE_SYNC_PROOF: &str = "x-weft-native-sync-proof";
 const NATIVE_HISTORY: &str = "x-weft-native-history";
 const NATIVE_BASE_VERIFIED: &str = "x-weft-native-base-verified";
+const PAIRED_INBOX: &str = "x-weft-paired-inbox";
 
 /// Largest source file (PDF) the daemon reads + uploads. Must match the server
 /// cap (PUT /api/documents/:doc/file, 128 MiB): a larger file is 413-rejected
@@ -2112,7 +2115,7 @@ async fn reconcile_pulls(
             cloud,
             doc,
             page,
-            PullMode::Recovery(deadline),
+            PullMode::Recovery { deadline, expected: None },
         )
         .await
             || needs_recovery(cloud, key, cloud_rev, *asset_marker)
@@ -2504,7 +2507,7 @@ async fn pull_asset(
     refresh: AssetRefresh<'_>,
     asset_head: Option<&AssetHead>,
     observed_native: Option<(&str, &str)>,
-    sidecar: Option<(&std::path::Path, &mut Vec<String>)>,
+    sidecar: Option<(&Path, &mut Vec<String>, bool)>,
     cloud: &mut CloudState,
     deadline: Option<tokio::time::Instant>,
 ) -> Option<(bool, Option<AssetVersion>)> {
@@ -2535,6 +2538,7 @@ async fn pull_asset(
         return None;
     }
     let mut sidecar = sidecar;
+    let paired = sidecar.as_ref().is_some_and(|(_, _, paired)| *paired);
     let mut replace_if = None;
     let confirmed = cloud.asset_digests.get(&key).map(String::as_str);
     let remote_digest = match refresh {
@@ -2546,13 +2550,14 @@ async fn pull_asset(
     let reload = matches!(refresh, AssetRefresh::VerifyExisting { reload: true, .. });
     let durable = initial || reload || asset_head.is_some();
     if let Some(hash) = expected {
-        let (dir, staged) = sidecar.as_mut()?;
+        let (dir, staged, _) = sidecar.as_mut()?;
         if recovery::has_asset(dir, hash) {
             return Some((false, None));
         }
         // Live bytes are mutable. Reuse them as a source, never as the only
         // retained copy. Commit the exact verified bytes, not a hard link.
-        if let Some(bytes) = read_live_asset(&local).filter(|bytes| crate::store::sha256_hex(bytes) == hash) {
+        if let Some(bytes) = (!paired).then(|| read_live_asset(&local)).flatten()
+            .filter(|bytes| crate::store::sha256_hex(bytes) == hash) {
             staged.push(hash.to_owned());
             recovery::save_asset(dir, hash, &bytes, cloud.recovery_budget.as_mut()).ok()?;
             return Some((false, None));
@@ -2624,6 +2629,9 @@ async fn pull_asset(
         // disappear before we fetch it. Keep legacy pages readable.
         return Some((false, None));
     }
+    if paired && !response.headers().get(PAIRED_INBOX).is_some_and(|value| value == "1") {
+        return None;
+    }
     let advertised = asset_response_digest(&response).map(String::from);
     if response.status() != reqwest::StatusCode::OK
         || response.content_length().is_some_and(|n| n > MAX_ASSET_BYTES as u64)
@@ -2646,7 +2654,7 @@ async fn pull_asset(
         return None;
     }
     if let Some(hash) = expected {
-        let (dir, staged) = sidecar?;
+        let (dir, staged, _) = sidecar?;
         staged.push(hash.to_owned());
         recovery::save_asset(dir, hash, &bytes, cloud.recovery_budget.as_mut()).ok()?;
         // Never acknowledge a sidecar fetch as a local device asset upload.
@@ -2687,7 +2695,7 @@ async fn pull_assets(
     doc: &str,
     page: &str,
     manifest: Option<&[AssetDigest]>,
-    mut sidecar: Option<(&std::path::Path, &mut Vec<String>)>,
+    mut sidecar: Option<(&Path, &mut Vec<String>, bool)>,
     changed: &mut Vec<String>,
     deadline: Option<tokio::time::Instant>,
     refresh_confirmed: bool,
@@ -2868,7 +2876,7 @@ async fn pull_assets(
             page_proof.map(|proof| match proof {
                 AssetPageProof::Initial { revision, sha256 } | AssetPageProof::Fetched { revision, sha256 } => (revision, sha256),
             }),
-            sidecar.as_mut().map(|(dir, staged)| (*dir, &mut **staged)),
+            sidecar.as_mut().map(|(dir, staged, paired)| (*dir, &mut **staged, *paired)),
             cloud,
             deadline,
         )
@@ -3042,10 +3050,13 @@ pub(crate) async fn bounded_json<T: serde::de::DeserializeOwned>(
 }
 
 #[derive(Clone, Copy)]
-enum PullMode {
+enum PullMode<'a> {
     Reconcile,
     AfterUpload,
-    Recovery(tokio::time::Instant),
+    Recovery {
+        deadline: tokio::time::Instant,
+        expected: Option<(&'a str, &'a str)>,
+    },
 }
 
 async fn pull_page_inner(
@@ -3055,12 +3066,11 @@ async fn pull_page_inner(
     cloud: &mut CloudState,
     doc: &str,
     page: &str,
-    mode: PullMode,
+    mode: PullMode<'_>,
 ) -> bool {
-    let deadline = if let PullMode::Recovery(deadline) = mode {
-        Some(deadline)
-    } else {
-        None
+    let (deadline, expected) = match mode {
+        PullMode::Recovery { deadline, expected } => (Some(deadline), expected),
+        _ => (None, None),
     };
     let capture = deadline.is_some();
     if !crate::store::safe_id(doc) || !crate::store::safe_id(page) {
@@ -3074,7 +3084,11 @@ async fn pull_page_inner(
         .as_deref()
         .and_then(|root| Some(root.parent()?.parent()?.to_path_buf()));
     let saved = dir.as_deref().and_then(recovery::load);
-    let (local_bytes, local_rev) = state.store.read_page(doc, page).unwrap_or_default();
+    let (local_bytes, local_rev) = if expected.is_none() {
+        state.store.read_page(doc, page).unwrap_or_default()
+    } else {
+        (Vec::new(), String::new())
+    };
     if saved.is_some() && cloud.recovery_reclaim_checked.insert(key.clone()) {
         if let (Some(dir), Some(boundary), Some(budget)) = (
             dir.as_deref(),
@@ -3087,10 +3101,10 @@ async fn pull_page_inner(
         }
     }
     let verified = saved.as_ref().filter(|saved| {
-        saved.head.native_sha256 == local_rev
-            && dir
-                .as_deref()
-                .is_some_and(|dir| recovery::verify_files(dir, saved))
+        expected.map_or(saved.head.native_sha256 == local_rev, |(revision, assets)| {
+            saved.head.revision == revision && saved.asset_revision == assets
+        })
+            && dir.as_deref().is_some_and(|dir| recovery::verify_files(dir, saved))
     });
     let url = format!("{}/api/documents/{doc}/pages/{page}/rm", config.url);
     let mut request = client.get(&url).header("x-device-token", &config.token);
@@ -3100,11 +3114,11 @@ async fn pull_page_inner(
             return false;
         };
         request = request.header("x-weft-recovery", "1").timeout(timeout);
-        if !local_rev.is_empty() {
-            request = request.header("x-weft-native-sha256", &local_rev);
-        }
         if let Some(saved) = verified {
-            request = request.header("if-none-match", &saved.etag);
+            request = request.header("if-none-match", &saved.etag)
+                .header("x-weft-native-sha256", &saved.head.native_sha256);
+        } else if !local_rev.is_empty() {
+            request = request.header("x-weft-native-sha256", &local_rev);
         }
     } else {
         request = request.header(NATIVE_HISTORY, "1");
@@ -3133,6 +3147,9 @@ async fn pull_page_inner(
     let Ok(r) = request.send().await else {
         return false;
     };
+    if expected.is_some() && !r.headers().get(PAIRED_INBOX).is_some_and(|value| value == "1") {
+        return false;
+    }
     if !capture {
         let historical = r.headers().get(NATIVE_HISTORY).is_some_and(|value| value == "1");
         if cloud.native_history && !historical {
@@ -3154,13 +3171,8 @@ async fn pull_page_inner(
         else {
             return false;
         };
-        if cloud.revisions.get(&key) != Some(&saved.head.revision)
-            || state
-                .store
-                .read_page(doc, page)
-                .as_ref()
-                .map(|(_, rev)| rev)
-                != Some(&local_rev)
+        if (expected.is_none() && (cloud.revisions.get(&key) != Some(&saved.head.revision)
+            || state.store.read_page(doc, page).as_ref().map(|(_, rev)| rev) != Some(&local_rev)))
             || !recovery::verify_files(dir, saved)
         {
             return false;
@@ -3170,9 +3182,9 @@ async fn pull_page_inner(
             eprintln!("cloud: recovery durability check for {doc}/{page} failed: {error}");
             return false;
         }
-        cloud
-            .pulled_asset_revisions
-            .insert(key.clone(), saved.asset_revision.clone());
+        if expected.is_none() {
+            cloud.pulled_asset_revisions.insert(key.clone(), saved.asset_revision.clone());
+        }
         cloud.protected.insert(key, marker);
         return true;
     }
@@ -3209,7 +3221,12 @@ async fn pull_page_inner(
                 Err(_) => return false,
             },
             None if !local_rev.is_empty() && payload.head.native_sha256 == local_rev => local_bytes,
-            None => return false,
+            None => {
+                let (Some(saved), Some(dir)) = (verified, dir.as_deref()) else { return false };
+                if saved.head.native_sha256 != payload.head.native_sha256 { return false; }
+                let Some(bytes) = recovery::read_verified_native(dir, saved) else { return false };
+                bytes
+            }
         };
         if crate::store::sha256_hex(&bytes) != payload.head.native_sha256 {
             return false;
@@ -3271,9 +3288,13 @@ async fn pull_page_inner(
     if let (Some(checkpoint), Some(dir), Some(boundary)) =
         (checkpoint, dir.as_deref(), durable_parent.as_deref())
     {
-        // Recovery only protects an accepted native revision. Never write the
-        // live page, advance the regular cursor, or acknowledge local assets.
-        if native_changed || cloud.revisions.get(&key) != Some(&cloud_rev) || missing_assets {
+        // Paired pulls stage the exact inventory head without acknowledging it.
+        // Ordinary recovery only protects an already-applied native revision.
+        let matches_head = expected.map_or_else(
+            || !native_changed && cloud.revisions.get(&key) == Some(&cloud_rev),
+            |(revision, assets)| checkpoint.head.revision == revision && checkpoint.asset_revision == assets,
+        );
+        if !matches_head || missing_assets {
             return false;
         }
         let mut staged = Vec::new();
@@ -3285,7 +3306,7 @@ async fn pull_page_inner(
             doc,
             page,
             Some(&checkpoint.head.assets),
-            Some((dir, &mut staged)),
+            Some((dir, &mut staged, expected.is_some())),
             &mut Vec::new(),
             deadline,
             false,
@@ -3293,11 +3314,12 @@ async fn pull_page_inner(
         )
         .await
         .is_some();
-        let still_current = state
-            .store
-            .read_page(doc, page)
-            .is_some_and(|(_, rev)| rev == fetched_rev);
-        if complete && still_current {
+        let current = if expected.is_some() {
+            crate::stock_observer::eligible_page(&state.store.xochitl_dir, doc, page, &cloud.exclusions)
+        } else {
+            state.store.read_page(doc, page).is_some_and(|(_, rev)| rev == fetched_rev)
+        };
+        if complete && current {
             let marker = (
                 checkpoint.head.revision.clone(),
                 checkpoint.asset_revision.clone(),
@@ -3310,9 +3332,9 @@ async fn pull_page_inner(
                 cloud.recovery_budget.as_mut(),
             ) {
                 Ok(()) => {
-                    cloud
-                        .pulled_asset_revisions
-                        .insert(key.clone(), marker.1.clone());
+                    if expected.is_none() {
+                        cloud.pulled_asset_revisions.insert(key.clone(), marker.1.clone());
+                    }
                     cloud.protected.insert(key, marker);
                     return true;
                 }
@@ -3808,18 +3830,11 @@ async fn fetch_exclusions(
     if !r.status().is_success() {
         return None;
     }
-    let body = r.json::<serde_json::Value>().await.ok()?;
-    Some(
-        body.get("docs")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
+    #[derive(Deserialize)]
+    struct Exclusions {
+        docs: std::collections::HashSet<String>,
+    }
+    Some(r.json::<Exclusions>().await.ok()?.docs)
 }
 
 /// Expand raw exclusions to cover DESCENDANTS: excluding a folder excludes
@@ -6088,6 +6103,91 @@ mod tests {
         assert!(matches!(linked, Some((false, None))));
         assert!(std::fs::symlink_metadata(dir.join("new.png")).unwrap().is_symlink());
         assert_eq!(std::fs::read(dir.join("new.png")).unwrap(), b"new file");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn paired_pull_stages_a_verified_revision_without_touching_the_tablet() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const REV: &str = "ops:2+1";
+        const BROWSER: &[u8] = b"browser ink";
+        const LOCAL: &[u8] = b"tablet ink";
+        const IMAGE: &[u8] = b"browser image";
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let stale = Arc::new(AtomicBool::new(true));
+        let stale_response = stale.clone();
+        let inventory = serde_json::json!({"pages": {(&key): REV}, "assets": {(&key): "photos"}});
+        let relay = Router::new()
+            .route("/api/revisions", get(move || async move { ([("etag", "inventory")], Json(inventory)) }))
+            .route("/api/sync-exclusions", get(|| async { Json(serde_json::json!({"docs": []})) }))
+            .route("/api/documents/{doc}/pages/{page}/rm", get(|| async {
+                ([("etag", "page"), (PAIRED_INBOX, "1")], Json(serde_json::json!({
+                    "revision": REV, "snapshotSeq": 1, "opSeq": 2, "assetRevision": "photos",
+                    "nativeSha256": crate::store::sha256_hex(BROWSER),
+                    "nativeBase64": base64::engine::general_purpose::STANDARD.encode(BROWSER),
+                    "assets": [{"name": "photo.png", "sha256": crate::store::sha256_hex(IMAGE)}],
+                    "overlay": {"shapes": []},
+                })))
+            }))
+            .route("/api/documents/{doc}/pages/{page}/assets/photo.png", get(move || async move {
+                let bytes = if stale_response.load(Ordering::Relaxed) { b"different image".as_slice() } else { IMAGE };
+                ([(PAIRED_INBOX, "1")], bytes)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: "fixture".into() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+
+        let disk = tempfile::tempdir().unwrap();
+        let library = disk.path().join("library");
+        let document = library.join(STAMP_DOC);
+        std::fs::create_dir_all(document.join(STAMP_PAGE)).unwrap();
+        std::fs::write(library.join(format!("{STAMP_DOC}.metadata")),
+            br#"{"type":"DocumentType","visibleName":"Fixture","parent":""}"#).unwrap();
+        std::fs::write(library.join(format!("{STAMP_DOC}.content")),
+            serde_json::to_vec(&serde_json::json!({"fileType":"notebook","pages": [STAMP_PAGE]})).unwrap()).unwrap();
+        let native = document.join(format!("{STAMP_PAGE}.rm"));
+        let image = document.join(STAMP_PAGE).join("photo.png");
+        std::fs::write(&native, LOCAL).unwrap();
+        std::fs::write(&image, b"tablet image").unwrap();
+        std::fs::write(library.join(".tree"), b"stock index").unwrap();
+        let state = AppState {
+            store: Store::new(library.clone()), dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: PathBuf::new(),
+        };
+        let root = disk.path().join("paired-inbox-v1");
+        let pairing = root.join("fixture");
+        let mut cloud = CloudState {
+            recovery_root: Some(pairing.clone()), recovery_budget: Some(recovery::Budget::open(&root).unwrap()),
+            ..CloudState::default()
+        };
+        let checkpoint = recovery::page_dir(&pairing, STAMP_DOC, STAMP_PAGE).unwrap();
+        let client = reqwest::Client::new();
+        let mut etag = None;
+        paired::sweep(&state, &client, &config, &mut cloud, &mut etag).await;
+        assert!(etag.is_none());
+        assert!(recovery::load(&checkpoint).is_none());
+
+        stale.store(false, Ordering::Relaxed);
+        paired::sweep(&state, &client, &config, &mut cloud, &mut etag).await;
+        let saved = recovery::load(&checkpoint).unwrap();
+        assert_eq!(saved.head.revision, REV);
+        assert_eq!(saved.head.native_sha256, crate::store::sha256_hex(BROWSER));
+        assert!(recovery::verify_files(&checkpoint, &saved));
+        assert_eq!(etag.as_deref(), Some("inventory"));
+        assert!(cloud.revisions.is_empty() && cloud.pushed.is_empty() && cloud.pulled_asset_revisions.is_empty());
+        assert_eq!(cloud.since, 0);
+        let staged_image = checkpoint.join(format!("{}.asset", crate::store::sha256_hex(IMAGE)));
+        std::fs::remove_file(&staged_image).unwrap();
+        paired::audit_checkpoints(&mut cloud, &mut None);
+        assert!(!cloud.protected.contains_key(&key));
+        paired::sweep(&state, &client, &config, &mut cloud, &mut None).await;
+        assert!(recovery::verify_files(&checkpoint, &saved));
+        assert_eq!(std::fs::read(native).unwrap(), LOCAL);
+        assert_eq!(std::fs::read(image).unwrap(), b"tablet image");
+        assert_eq!(std::fs::read(library.join(".tree")).unwrap(), b"stock index");
         server.abort();
     }
 

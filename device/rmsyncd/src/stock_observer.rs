@@ -45,7 +45,7 @@ fn directory(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn private_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => sync_directory(
             path.parent()
@@ -227,6 +227,14 @@ impl Catalogue {
         }
         Ok(true)
     }
+}
+
+pub(crate) fn eligible_page(path: &Path, doc: &str, page: &str, excluded: &[String]) -> bool {
+    let Ok(root) = directory(path) else { return false };
+    let Ok(Some(scope)) = Catalogue::read(&root, doc) else { return false };
+    scope.members.iter().any(|id| id == page)
+        && !excluded.iter().any(|id| id == doc || scope.ancestors.contains(id))
+        && scope.unchanged(&root).unwrap_or(false)
 }
 
 fn parent_header(parents: &Ancestors) -> String {

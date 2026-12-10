@@ -943,6 +943,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const pageMatch =
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
+      const pairedInbox = req.headers.get("x-weft-paired-inbox") === "1";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
         return json({ error: "native-branch-disabled" }, 403);
@@ -2087,6 +2088,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ ok: true });
         }
         if (req.method === "GET") {
+          if (pairedInbox) {
+            if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
+            const excluded = excludedUpload(user, doc);
+            if (excluded) return excluded;
+          }
           const bytes = store.getAsset(user, doc, page, file);
           if (!bytes) return new Response(null, { status: 404, headers: CORS });
           // Tablet updates and history restores can replace bytes under the
@@ -2095,7 +2101,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const cache = {
             etag: assetEtag,
             "cache-control": "private, no-store",
-            vary: "Authorization",
+            vary: "Authorization, X-Weft-Paired-Inbox",
+            ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
           };
           if (req.headers.get("if-none-match") === assetEtag) {
             return new Response(null, { status: 304, headers: { ...cache, ...CORS } });
@@ -3196,12 +3203,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               if (excluded) return excluded;
             }
             if (!scopedNative && req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
+              if (pairedInbox) {
+                const excluded = excludedUpload(user, doc);
+                if (excluded) return excluded;
+              }
               const recovery = store.readRecoveryPage(user, doc, page,
                 req.headers.get("x-weft-native-sha256"), req.headers.get("if-none-match"));
               if (!recovery) return json({ error: "page not found" }, 404);
               const headers = {
                 etag: recovery.etag, "cache-control": "private, no-store",
-                vary: "X-Weft-Recovery, X-Weft-Native-Sha256, Accept-Encoding",
+                vary: "X-Weft-Recovery, X-Weft-Native-Sha256, X-Weft-Paired-Inbox, Accept-Encoding",
+                ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
               };
               if (!recovery.body) return new Response(null, {
                 status: 304, headers: { ...CORS, ...headers },

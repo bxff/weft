@@ -118,6 +118,15 @@ test('tablet recovery pins overlay, native content and mutable asset versions', 
             assets: [{ name: filename, sha256: hash('image v2') }],
         })
 
+        const paired = { ...recovery, 'x-weft-paired-inbox': '1' }
+        expect((await get(url + '/rm', paired)).headers.get('x-weft-paired-inbox')).toBe('1')
+        expect((await get(url + '/assets/' + filename, paired)).status).toBe(200)
+        cloud.store.setSyncExclusions(user, [doc])
+        expect((await get(url + '/rm', paired)).status).toBe(403)
+        expect((await get(url + '/assets/' + filename, paired)).status).toBe(403)
+        expect((await get(url + '/rm', recovery)).status).toBe(200)
+        cloud.store.setSyncExclusions(user, [])
+
         const missing = 'cccccccc-0000-4000-a000-000000000003'
         const imagedPage = imageDocument(missing)
         cloud.store.putSnapshot(user, doc, page, encodeSnapshot(imagedPage.serialize(), { shapes: [] }))

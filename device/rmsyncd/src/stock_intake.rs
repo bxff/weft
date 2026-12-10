@@ -64,19 +64,24 @@ pub(crate) fn uuid(value: &str) -> bool {
         })
 }
 
+pub(crate) fn relay_url(config: &CloudConfig) -> Result<String, IntakeError> {
+    let relay = Url::parse(&config.url)?;
+    if !matches!(relay.scheme(), "http" | "https")
+        || !relay.username().is_empty()
+        || relay.password().is_some()
+        || relay.query().is_some()
+        || relay.fragment().is_some()
+        || config.token.is_empty()
+    {
+        return Err("invalid Weft relay pairing".into());
+    }
+
+    Ok(relay.as_str().trim_end_matches('/').to_owned())
+}
+
 impl StockIntake {
     pub(crate) fn new(config: &CloudConfig) -> Result<Self, IntakeError> {
-        let relay = Url::parse(&config.url)?;
-        if !matches!(relay.scheme(), "http" | "https")
-            || !relay.username().is_empty()
-            || relay.password().is_some()
-            || relay.query().is_some()
-            || relay.fragment().is_some()
-            || config.token.is_empty()
-        {
-            return Err("invalid Weft relay pairing".into());
-        }
-
+        let relay = relay_url(config)?;
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
@@ -84,7 +89,7 @@ impl StockIntake {
             .build()?;
         Ok(Self {
             client,
-            relay: relay.as_str().trim_end_matches('/').to_owned(),
+            relay,
             token: config.token.clone(),
         })
     }
