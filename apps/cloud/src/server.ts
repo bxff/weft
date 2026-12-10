@@ -3309,7 +3309,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 };
               }
               const recovery = store.readRecoveryPage(user, doc, page,
-                req.headers.get("x-weft-native-sha256"), confirmed ? null : req.headers.get("if-none-match"));
+                req.headers.get("x-weft-native-sha256"), confirmed ? null : req.headers.get("if-none-match"),
+                { checkOverlayInk: pairedInbox });
               if (!recovery) return json({ error: "page not found" }, 404);
               if (confirmed && (recovery.body?.revision !== confirmed.revision || recovery.body.nativeSha256 !== confirmed.sha256)) {
                 return json({ reason: "native-head-changed" }, 409);

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRootText, END_MARKER, insertText, Pen, PenColor, RmDocument, ROOT_ID, writeBlocks, type SceneLineItemBlock } from '@weft/rm-format'
-import { encodeOp, encodeSnapshot, lineBlockToAddOp } from '@weft/sync-engine'
+import { applyOps, encodeOp, encodeSnapshot, type OverlayDocument } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 
 const account = 'ink-origin-owner'
@@ -105,18 +105,24 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
         const issued = await (await send('PATCH', { ...witness, authority })).json()
         const concurrentAuthor = crypto.randomUUID()
         const browser = RmDocument.parse(base.bytes)
-        const concurrentStroke = browser.appendLine({
-            kind: 'line', tool: Pen.BALLPOINT_2, color: PenColor.BLACK, thicknessScale: 1, startingLength: 0,
-            points: [{ x: 3, y: 20, speed: 0, direction: 0, width: 5, pressure: 100 }],
-            timestamp: END_MARKER, moveId: null,
-        }, { authorUuid: concurrentAuthor })
-        relay.store.appendOps(account, doc, page, [encodeOp(lineBlockToAddOp(browser, concurrentStroke))], concurrentAuthor)
+        const overlay: OverlayDocument = { shapes: [] }
+        const { deltas } = applyOps(browser, overlay, [{
+            type: 'upsert-shape', shape: { shapeId: 'shape:browser', kind: 'draw-native', props: {},
+                x: 0, y: 0, rotation: 0, renderRevision: 'browser-1', version: { ts: 1, actor: concurrentAuthor } },
+            parts: [{ partKey: 'whole', strokes: [{ color: 'black',
+                points: [{ x: 3, y: 20, speed: 0, direction: 0, width: 5, pressure: 100 }] }] }],
+        }], { authorUuid: concurrentAuthor })
+        relay.store.appendOps(account, doc, page, deltas.map(encodeOp), concurrentAuthor)
         const commit = await send('PUT', capture, { ...headers, 'x-weft-native-grant': issued.grantId })
         expect(commit.status).toBe(200)
         const receipt = await commit.json()
         expect(receipt).toEqual({ status: 'merged', captureId: witness.captureId, sha256: hash(capture),
             revision: primary().revision, nativeSha256: hash(primary().bytes) })
         const published = primary()
+        const pairedRecovery = async () => (await fetch(`http://127.0.0.1:${relay.port}/api/documents/${doc}/pages/${page}/rm`, {
+            headers: { 'x-device-token': tablet, 'x-weft-paired-inbox': '1', 'x-weft-recovery': '1' },
+        })).json()
+        expect(await pairedRecovery()).toMatchObject({ nativeSha256: hash(published.bytes), nativeOverlayRefsVerified: true, overlay })
         expect(writeBlocks([RmDocument.parse(published.bytes).rootTextBlock!]))
             .toEqual(writeBlocks([initial.rootTextBlock!]))
         expect(relay.store.guardedTextAliases(account, doc, page, Number(published.revision.split('+')[1])))
@@ -226,6 +232,8 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
             'x-weft-native-grant': granted.grantId, 'x-weft-stock-capture': next.captureId,
             'x-weft-stock-sha256': next.captureSha256 })).status).toBe(422)
         expect(primary()).toEqual(changedLineage)
+        relay.store.putSnapshot(account, doc, page, encodeSnapshot(changedLineage.bytes, overlay))
+        expect(await pairedRecovery()).toMatchObject({ nativeOverlayRefsVerified: false, overlay })
     } finally {
         relay.stop()
         relay.store.close()

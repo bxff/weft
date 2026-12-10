@@ -22,6 +22,8 @@ pub(crate) struct Head {
     pub op_seq: u64,
     pub native_sha256: String,
     pub overlay: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_overlay_refs_verified: Option<bool>,
     pub assets: Vec<AssetDigest>,
 }
 
@@ -555,6 +557,7 @@ mod tests {
                 op_seq: 3,
                 native_sha256: sha256_hex(bytes),
                 overlay: json!({"shapes":[{"props":{"weftArrowLinks":[{"toId":"shape:target"}]}}]}),
+                native_overlay_refs_verified: None,
                 assets: Vec::new(),
             },
         }

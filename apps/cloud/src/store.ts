@@ -42,7 +42,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "n
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
-import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdKey, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { createNativeInkOrigin, inspectNativeInkContinuation, mergeNativeInkOrigin } from "./native-ink-origin";
 import { NATIVE_INK_GRANT_MS, type NativeInkEnrollment, type NativeInkOriginState,
   type NativeInkReceipt, type NativeInkWitness } from "./native-ink-origin-protocol";
@@ -72,6 +72,8 @@ import {
   decodeOp,
   encodeOp,
   foldOverlayOps,
+  itemRefKey,
+  RefResolver,
   type Op,
   type OpRef,
   type OpVersion,
@@ -442,6 +444,49 @@ function canFoldOverlay(overlay: OverlayDocument): boolean {
     && [shape.version, shape.opacityVersion, shape.browserIndexVersion].every(version => version === undefined || canFoldVersion(version)))
     && (tombstones === undefined || (!!tombstones && typeof tombstones === "object" && !Array.isArray(tombstones)
       && Object.values(tombstones).every(canFoldVersion)));
+}
+
+const projectedOverlayKinds = new Set(["text", "geo", "arrow", "line", "draw-native", "draw", "note"]);
+
+/** Confirm that each stored projection reference names a live native line. */
+function hasLiveOverlayInkRefs(document: RmDocument, overlay: OverlayDocument): boolean {
+  if (!Array.isArray(overlay.shapes) || !canFoldOverlay(overlay)) return false;
+  if (!overlay.shapes.length) return true;
+  const expected = new Set<string>();
+  const shapes = new Set<string>();
+  for (const shape of overlay.shapes) {
+    if (shape.state !== "live" || !projectedOverlayKinds.has(shape.kind) ||
+        shapes.has(shape.shapeId) || !shape.rendered.length) return false;
+    shapes.add(shape.shapeId);
+    for (const part of shape.rendered) {
+      if (!part.items.length) return false;
+      for (const item of part.items) {
+        const key = itemRefKey(item);
+        if (expected.has(key)) return false;
+        expected.add(key);
+      }
+    }
+  }
+  const resolver = new RefResolver(document);
+  const groups = [document.tree().root];
+  const visited = new Set<string>();
+  const found = new Set<string>();
+  for (const group of groups) {
+    const key = crdtIdKey(group.nodeId);
+    if (visited.has(key)) return false;
+    visited.add(key);
+    for (const [id, item] of group.children.entries()) {
+      if (item?.kind === "group") groups.push(item);
+      if (item?.kind !== "line" || !item.points.length) continue;
+      const ref = resolver.toRef(id);
+      if (!ref) continue;
+      const line = itemRefKey(ref);
+      if (!expected.has(line)) continue;
+      if (found.has(line)) return false;
+      found.add(line);
+    }
+  }
+  return found.size === expected.size;
 }
 
 function canFoldOperation(op: Op | { op: "revert-marker"; toSeq: number }): boolean {
@@ -4841,8 +4886,8 @@ export class CloudStore {
   readRecoveryPage(
     user: string, doc: string, page: string,
     knownNative: string | null, ifNoneMatch: string | null,
-    { assetPresenceOnly = false, omitNativeBytes = false, verifyNativeAssets = false }: {
-      assetPresenceOnly?: boolean; omitNativeBytes?: boolean; verifyNativeAssets?: boolean;
+    { assetPresenceOnly = false, omitNativeBytes = false, verifyNativeAssets = false, checkOverlayInk = false }: {
+      assetPresenceOnly?: boolean; omitNativeBytes?: boolean; verifyNativeAssets?: boolean; checkOverlayInk?: boolean;
     } = {},
   ) {
     return this.db.transaction(() => {
@@ -4868,7 +4913,8 @@ export class CloudStore {
       const nativeSha256 = sha256hex(native);
       const hasLegacyAsset = rows.some(({ etag }) => !etag);
       const etagFor = (digests: string[] = []) =>
-        `"${sha256hex(Buffer.from(JSON.stringify([revision, nativeSha256, assetRevision, overlay, digests])))}"`;
+        `"${sha256hex(Buffer.from(JSON.stringify([revision, nativeSha256, assetRevision, overlay, digests,
+          ...(checkOverlayInk ? ["native-overlay-ink-v1"] : [])])))}"`;
       let etag = etagFor();
       if (!hasLegacyAsset && knownNative === nativeSha256 && ifNoneMatch === etag) return { etag, body: null };
       const document = RmDocument.parse(native);
@@ -4904,6 +4950,7 @@ export class CloudStore {
           revision, snapshotSeq, opSeq, nativeSha256, assetRevision,
           nativeBase64: assetPresenceOnly || omitNativeBytes || nativeSha256 === knownNative ? null : Buffer.from(native).toString("base64"),
           overlay, assets, missingAssets: [...missingAssets],
+          ...(checkOverlayInk && { nativeOverlayRefsVerified: hasLiveOverlayInkRefs(document, overlay) }),
         },
       };
     })();
@@ -6665,10 +6712,9 @@ export class CloudStore {
 
   private pairedDocumentPage(user: string, doc: string, id: string) {
     const recovered = this.readRecoveryPage(user, doc, id, null, null,
-      { omitNativeBytes: true, verifyNativeAssets: true })?.body;
+      { omitNativeBytes: true, verifyNativeAssets: true, checkOverlayInk: true })?.body;
     // A missing native revision is not evidence of a blank page.
-    if (!recovered || !Array.isArray(recovered.overlay.shapes) || recovered.overlay.shapes.length ||
-        recovered.missingAssets.length) return null;
+    if (!recovered?.nativeOverlayRefsVerified || recovered.missingAssets.length) return null;
     return { id, sha256: recovered.nativeSha256, assets: recovered.assets };
   }
 

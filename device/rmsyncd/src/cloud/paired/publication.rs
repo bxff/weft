@@ -252,7 +252,7 @@ impl<'a> Publisher<'a> {
         deadline: tokio::time::Instant,
         permit: Option<&StockInstallPermit>,
     ) -> io::Result<bool> {
-        let supported = asset_free(&checkpoint.head, &checkpoint.asset_revision);
+        let supported = supported_publication(&checkpoint.head, &checkpoint.asset_revision);
         let journal = dir.join("paired-publication.json");
         let mut saved = read_json::<Publication>(&journal, 4096)?;
         if !supported && !saved.as_ref().is_some_and(|record| record.pending_install) {
@@ -947,14 +947,12 @@ pub(super) async fn next_editor_saves(publisher: Option<&Publisher<'_>>) -> io::
     }
 }
 
-fn asset_free(head: &recovery::Head, asset_revision: &str) -> bool {
+fn supported_publication(head: &recovery::Head, asset_revision: &str) -> bool {
     asset_revision.is_empty()
         && head.assets.is_empty()
-        && head
-            .overlay
-            .get("shapes")
-            .and_then(|v| v.as_array())
-            .is_some_and(Vec::is_empty)
+        && head.native_overlay_refs_verified.unwrap_or_else(|| {
+            head.overlay.get("shapes").and_then(|shapes| shapes.as_array()).is_some_and(Vec::is_empty)
+        })
 }
 
 async fn confirm_target(
@@ -1004,7 +1002,7 @@ async fn confirm_target(
             head.head.revision == target.revision
                 && head.head.native_sha256 == target.sha256
                 && head.missing_assets.is_empty()
-                && asset_free(&head.head, &head.asset_revision)
+                && supported_publication(&head.head, &head.asset_revision)
         })
         .then_some((authority, can_continue))
 }
@@ -1087,7 +1085,8 @@ pub(crate) async fn test_publish(
         let revision = if phase != 0 { "ops:2+1" } else { "ops:3+1" };
         ([(PAIRED_INBOX, "1"), (NATIVE_BASE_VERIFIED, "1")], Json(serde_json::json!({
             "revision": revision, "snapshotSeq": 1, "opSeq": 2, "assetRevision": "", "assets": [],
-            "nativeSha256": target_sha, "nativeBase64": null, "overlay": {"shapes": []},
+            "nativeSha256": target_sha, "nativeBase64": null,
+            "overlay": {"shapes": [{"shapeId": "shape:browser"}]}, "nativeOverlayRefsVerified": true,
         })))
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1124,7 +1123,8 @@ pub(crate) async fn test_publish(
             snapshot_seq: 1,
             op_seq: 2,
             native_sha256: new.clone(),
-            overlay: serde_json::json!({"shapes": []}),
+            overlay: serde_json::json!({"shapes": [{"shapeId": "shape:browser"}]}),
+            native_overlay_refs_verified: Some(true),
             assets: Vec::new(),
         },
     };
@@ -1225,6 +1225,7 @@ pub(crate) async fn test_publish(
     newer.head.revision = "ops:3+1".into();
     newer.head.native_sha256 = old.clone();
     newer.head.overlay = serde_json::json!({"shapes": [{}]});
+    newer.head.native_overlay_refs_verified = Some(false);
     recovery::commit(&dir, scratch.path(), newer, before, Some(&mut budget)).unwrap();
     let editor_proxy = zbus::Proxy::new(
         editor,
