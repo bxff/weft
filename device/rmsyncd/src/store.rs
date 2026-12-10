@@ -13,13 +13,13 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 mod document_reload;
-#[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod qt_lock;
 
 #[derive(Clone, Copy)]
 enum PageWrite {
     WeftIndex,
-    #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
     StockIndex,
 }
 
@@ -144,7 +144,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileStamp {
     device: u64,
     inode: u64,
@@ -494,7 +494,7 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, None::<fn() -> io::Result<()>>).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, None::<fn(Option<&FileStamp>) -> io::Result<()>>).await
     }
 
     pub(crate) async fn write_pulled_page(
@@ -505,19 +505,43 @@ impl Store {
         bytes: &[u8],
         record_install: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, Some(record_install)).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, Some(|_: Option<&FileStamp>| record_install())).await
     }
 
-    #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
     pub(crate) async fn write_paired_page(
         &self,
         doc: &str,
         page: &str,
         base_revision: &str,
         bytes: &[u8],
-        record_install: impl FnOnce() -> io::Result<()>,
+        record_install: impl FnOnce(&FileStamp) -> io::Result<()>,
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::StockIndex, Some(record_install)).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::StockIndex, Some(|stamp: Option<&FileStamp>| {
+            record_install(stamp.ok_or_else(|| io::Error::other("missing paired page generation"))?)
+        })).await
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    pub(crate) fn read_paired_page(&self, doc: &str, page: &str) -> io::Result<(Vec<u8>, FileStamp)> {
+        if !crate::stock_intake::uuid(doc) || !crate::stock_intake::uuid(page) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid paired page IDs"));
+        }
+        let path = self.page_path(doc, page);
+        let page = ExistingPage::open(&path)?;
+        Ok((page.read()?, page.stamp.ok_or_else(|| io::Error::other("missing paired page generation"))?))
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    pub(crate) async fn certify_paired_page(&self, doc: &str, page: &str, revision: &str) -> Result<(), WriteError> {
+        if !crate::stock_intake::uuid(doc) || !crate::stock_intake::uuid(page) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid paired page IDs").into());
+        }
+        let lock = self.page_lock(doc, page).await;
+        let _guard = lock.lock().await;
+        let _native = qt_lock::NotebookLocks::acquire(doc)?;
+        self.sync_installed_page(doc, page, revision)?;
+        Ok(())
     }
 
     async fn write_page_inner(
@@ -527,7 +551,7 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
         index: PageWrite,
-        record_install: Option<impl FnOnce() -> io::Result<()>>,
+        record_install: Option<impl FnOnce(Option<&FileStamp>) -> io::Result<()>>,
     ) -> Result<String, WriteError> {
         if !safe_id(doc) || !safe_id(page) {
             return Err(WriteError::Io(std::io::Error::new(
@@ -538,7 +562,7 @@ impl Store {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
 
-        #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
         let native = if index.weft_index() { None } else { Some(qt_lock::NotebookLocks::acquire(doc)?) };
         let path = self.page_path(doc, page);
         let strict = record_install.is_some();
@@ -593,14 +617,14 @@ impl Store {
                     temp.set_permissions(page.file.metadata()?.permissions())?;
                     temp.sync_all()?;
                 }
-                record_install()?;
+                record_install(shared.as_ref().and_then(|page| page.stamp.as_ref()))?;
                 if shared.is_some() && !crate::stock_observer::eligible_page(&self.xochitl_dir, doc, page, &[]) {
                     return Err(io::Error::new(io::ErrorKind::WouldBlock, "native catalogue changed before install"));
                 }
                 if read_current()? != current_bytes {
                     return Err(io::Error::new(io::ErrorKind::WouldBlock, "page changed before install"));
                 }
-                #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+                #[cfg(all(feature = "paired-broker", target_os = "linux"))]
                 if let Some(locks) = &native {
                     locks.verify()?;
                 }

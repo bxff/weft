@@ -300,7 +300,7 @@ async fn main() {
                     eprintln!("stock broker detects the editor peer automatically");
                     std::process::exit(78);
                 }
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config).await {
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication")).await {
                     eprintln!("stock broker stopped: {error}");
                     std::process::exit(1);
                 }

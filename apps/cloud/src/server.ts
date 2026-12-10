@@ -3203,17 +3203,37 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               if (excluded) return excluded;
             }
             if (!scopedNative && req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
+              const basisRevision = pairedInbox ? req.headers.get("x-base-revision") : null;
+              const basisSha = pairedInbox ? req.headers.get("x-weft-native-base-sha256") : null;
               if (pairedInbox) {
                 const excluded = excludedUpload(user, doc);
                 if (excluded) return excluded;
               }
+              let confirmed: { revision: string; sha256: string } | undefined;
+              if (basisRevision !== null || basisSha !== null) {
+                const token = req.headers.get("x-device-token");
+                if (!token || !basisRevision || !basisSha || !/^[a-f0-9]{64}$/.test(basisSha)) {
+                  return json({ reason: "missing-native-page-basis" }, 428);
+                }
+                const result = store.readNativeHistory(user, doc, page, token, { revision: basisRevision, sha256: basisSha });
+                if (result.status === "unauthorized") return json({ error: "unauthorized" }, 401);
+                if (result.status === "basis-changed" || !result.page) return json({ reason: "missing-tablet-base" }, 412);
+                confirmed = {
+                  revision: result.page.revision,
+                  sha256: new Bun.CryptoHasher("sha256").update(result.page.bytes).digest("hex"),
+                };
+              }
               const recovery = store.readRecoveryPage(user, doc, page,
-                req.headers.get("x-weft-native-sha256"), req.headers.get("if-none-match"));
+                req.headers.get("x-weft-native-sha256"), confirmed ? null : req.headers.get("if-none-match"));
               if (!recovery) return json({ error: "page not found" }, 404);
+              if (confirmed && (recovery.body?.revision !== confirmed.revision || recovery.body.nativeSha256 !== confirmed.sha256)) {
+                return json({ reason: "native-head-changed" }, 409);
+              }
               const headers = {
                 etag: recovery.etag, "cache-control": "private, no-store",
                 vary: "X-Weft-Recovery, X-Weft-Native-Sha256, X-Weft-Paired-Inbox, Accept-Encoding",
                 ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
+                ...(confirmed && { "x-weft-native-base-verified": "1" }),
               };
               if (!recovery.body) return new Response(null, {
                 status: 304, headers: { ...CORS, ...headers },

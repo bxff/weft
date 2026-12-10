@@ -2,15 +2,23 @@
 
 use super::*;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod publication;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 use crate::native_capture::{free_bytes, open_separate_capture_directory, STOCK_FREE_RESERVE};
 use crate::stock_intake::uuid;
+#[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+pub(crate) use publication::test_publish;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 use std::{fs, io};
 
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-pub(crate) async fn stage(library: &Path, config_path: &Path) -> ! {
+pub(crate) async fn stage(
+    library: &Path,
+    config_path: &Path,
+    notifications: Option<&crate::stock_broker::PageNotifications>,
+) -> ! {
     loop {
-        if let Err(error) = run(library, config_path).await {
+        if let Err(error) = run(library, config_path, notifications).await {
             eprintln!("paired inbox: {error}; retrying");
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -21,9 +29,11 @@ pub(crate) async fn stage(library: &Path, config_path: &Path) -> ! {
 async fn run(
     library: &Path,
     config_path: &Path,
+    notifications: Option<&crate::stock_broker::PageNotifications>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config_bytes = fs::read(config_path)?;
     let mut config: CloudConfig = serde_json::from_slice(&config_bytes)?;
+    let legacy_identity = cloud_identity(&config);
     config.url = crate::stock_intake::relay_url(&config)?;
     let directory = config_path
         .parent()
@@ -62,6 +72,8 @@ async fn run(
         wake.clone(),
         Arc::default(),
     );
+    let mut publisher = notifications
+        .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity, link));
     let stage = async {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -86,6 +98,11 @@ async fn run(
             }
             if free_bytes(&boundary)? > recovery::STORAGE_LIMIT + STOCK_FREE_RESERVE {
                 sweep(&state, &client, &config, &mut cloud, &mut etag).await;
+                if let Some(publisher) = &mut publisher {
+                    publisher
+                        .advance(&state.store, &client, &config, &mut cloud)
+                        .await;
+                }
             }
             tokio::time::sleep(Duration::from_millis(700)).await;
         }

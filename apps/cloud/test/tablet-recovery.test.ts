@@ -80,6 +80,18 @@ test('tablet recovery pins overlay, native content and mutable asset versions', 
         })
         expect(tailData.opSeq).toBeGreaterThan(0)
 
+        const pairedBasis = {
+            ...sameNative,
+            'x-weft-paired-inbox': '1',
+            'x-base-revision': initial.revision,
+            'x-weft-native-base-sha256': nativeHash,
+        }
+        const confirmed = await get(url + '/rm', pairedBasis)
+        expect(confirmed.status).toBe(200)
+        expect(confirmed.headers.get('x-weft-native-base-verified')).toBe('1')
+        expect(await confirmed.json()).toMatchObject({ revision: tailData.revision, nativeBase64: null })
+        expect((await get(url + '/rm', { ...pairedBasis, 'x-weft-native-base-sha256': hash('wrong base') })).status).toBe(412)
+
         const replacement = cloud.store.putSnapshot(
             user, doc, page, encodeSnapshot(native, { shapes: [] }), false, tailData.opSeq,
         )

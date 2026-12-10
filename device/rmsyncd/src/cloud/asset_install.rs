@@ -169,6 +169,18 @@ impl Intents {
         Self::open_kind(state_path, scope, InstallKind::Asset)
     }
 
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    pub(super) fn has_saved_page_intent(state_path: &Path, scope: &str, key: &str) -> io::Result<bool> {
+        let path = state_path.with_file_name(InstallKind::Page.directory())
+            .join(store::sha256_hex(scope.as_bytes()))
+            .join(format!("{}.json", store::sha256_hex(key.as_bytes())));
+        match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn open_pages(state_path: &Path, scope: &str) -> io::Result<Self> {
         Self::open_kind(state_path, scope, InstallKind::Page)
     }

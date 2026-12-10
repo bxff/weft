@@ -285,7 +285,7 @@ struct CloudState {
     exclusions: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 struct NativeBasis {
     revision: String,
     sha256: String,

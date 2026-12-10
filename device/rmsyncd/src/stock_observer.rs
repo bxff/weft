@@ -637,9 +637,37 @@ fn visible_scope(store: &Path, doc: &str, page: &str) -> Option<PageScope> {
     }
 }
 
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn paired_ink_scope(store: &Path, doc: &str, page: &str, excluded: &[String]) -> Option<String> {
+    let scope = page_scope(store, doc, page).ok()??;
+    if excluded.iter().any(|id| id == doc || scope.catalogue.ancestors.contains(id)) {
+        return None;
+    }
+    let native = store.join(doc);
+    if [
+        store.join(format!("{doc}.cloudarchive")),
+        store.join(format!("{doc}.tombstone")),
+        native.join(format!("{page}.rm.remote")),
+        native.join(format!("{page}.rm.tmp")),
+    ].iter().any(|path| !path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)) {
+        return None;
+    }
+    Some(parent_header(&scope.catalogue.ancestors))
+}
+
 // Discovery sends only an ordinary v6 ink scene. The relay validates its
 // full semantics. Never send unknown block kinds or image sidecars here.
 fn ordinary_discovery_page(bytes: &[u8]) -> bool {
+    native_page_matches(bytes, |kind| matches!(kind, 0 | 1 | 2 | 4 | 5 | 9 | 10 | 13))
+}
+
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn paired_asset_free_page(bytes: &[u8]) -> bool {
+    // These are the native block kinds supported by rm-format apart from images.
+    native_page_matches(bytes, |kind| matches!(kind, 0..=10 | 13))
+}
+
+fn native_page_matches(bytes: &[u8], allows_kind: impl Fn(u8) -> bool) -> bool {
     let Some(mut blocks) = bytes.strip_prefix(b"reMarkable .lines file, version=6          ")
     else {
         return false;
@@ -654,7 +682,7 @@ fn ordinary_discovery_page(bytes: &[u8]) -> bool {
         if len == 0
             || header[4] != 0
             || header[5] > header[6]
-            || !matches!(kind, 0 | 1 | 2 | 4 | 5 | 9 | 10 | 13)
+            || !allows_kind(kind)
         {
             return false;
         }

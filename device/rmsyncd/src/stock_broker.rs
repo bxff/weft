@@ -843,10 +843,100 @@ async fn attach_front(
     ))
 }
 
+#[derive(Clone)]
+pub(crate) struct PageNotifications {
+    front: Arc<Connection>,
+    admission: Arc<Semaphore>,
+}
+
+impl PageNotifications {
+    #[cfg(test)]
+    pub(crate) fn for_fixture(front: Connection) -> Self {
+        Self {
+            front: Arc::new(front),
+            admission: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+        }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        !self.admission.is_closed()
+    }
+
+    pub(crate) async fn ready(&self) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let control = fdo::DBusProxy::new(&self.front).await.ok()?;
+                let owner = control.get_name_owner(NAME.try_into().ok()?).await.ok()?;
+                if self.front.unique_name()?.as_str() != owner.as_str() || !self.is_live() {
+                    return None;
+                }
+                let iface = self
+                    .front
+                    .object_server()
+                    .interface::<_, StockFront>(PATH)
+                    .await
+                    .ok()?;
+                let iface = iface.get().await;
+                iface.0.editor_peer.destination()?;
+                let backend = iface.0.backend().ok()?;
+                let signed_in = *backend.auth_acknowledged.borrow() == Handoff::Token;
+                signed_in.then_some(())
+            })
+            .await,
+            Ok(Some(()))
+        )
+    }
+
+    pub(crate) async fn editor(&self, doc: &str, page: &str) -> zbus::Result<()> {
+        let iface = self
+            .front
+            .object_server()
+            .interface::<_, StockFront>(PATH)
+            .await?;
+        let guard = iface.get().await;
+        let editor = guard
+            .0
+            .editor_peer
+            .destination()
+            .ok_or_else(|| io::Error::other("editor is unavailable"))?;
+        let id = (doc.as_bytes().to_vec(),);
+        let changed = (vec![format!("{doc}/{page}.rm").into_bytes()],);
+        let deleted: Paths = (Vec::new(),);
+        self.front
+            .emit_signal(
+                Some(editor),
+                PATH,
+                IFACE,
+                "documentFinished",
+                &(id, changed, deleted),
+            )
+            .await
+    }
+
+    pub(crate) async fn stock(&self, doc: &str) -> zbus::Result<()> {
+        let iface = self
+            .front
+            .object_server()
+            .interface::<_, StockFront>(PATH)
+            .await?;
+        let guard = iface.get().await;
+        let endpoint = guard.0.backend()?;
+        if *endpoint.auth_acknowledged.borrow() != Handoff::Token {
+            return Err(io::Error::other("stock auth handoff is pending").into());
+        }
+        let work: Work = (vec![doc.to_owned()], Vec::new(), Vec::new(), false);
+        Proxy::new(&endpoint.connection, endpoint.owner.as_str(), PATH, IFACE)
+            .await?
+            .call("execute", &(work,))
+            .await
+    }
+}
+
 pub(crate) async fn observe(
     stock_path: &Path,
     library: &Path,
     config: &PathBuf,
+    publish_pages: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut terminate = signal(SignalKind::terminate())?;
@@ -861,13 +951,17 @@ pub(crate) async fn observe(
     });
     let result = match start(stock_path, admission.clone()).await {
         Ok((broker, events, worker)) => {
+            let notifications = PageNotifications {
+                front: broker.front.clone(),
+                admission: broker.admission.clone(),
+            };
             run_session(
                 broker,
                 worker,
                 async {
                     tokio::select! {
                         result = crate::stock_observer::run(library, config, events) => result,
-                        _ = crate::cloud::paired::stage(library, config) => unreachable!(),
+                        _ = crate::cloud::paired::stage(library, config, publish_pages.then_some(&notifications)) => unreachable!(),
                     }
                 },
                 async {
@@ -1004,7 +1098,7 @@ mod tests {
             .unwrap();
             assert_eq!(&reply, b"LOCKED\n");
             let busy = store
-                .write_paired_page(DOC, PAGE, &base, &incoming, || {
+                .write_paired_page(DOC, PAGE, &base, &incoming, |_| {
                     panic!("contended write reached journal")
                 })
                 .await;
@@ -1017,7 +1111,7 @@ mod tests {
         }
 
         let stale = store
-            .write_paired_page(DOC, PAGE, &base, &incoming, || {
+            .write_paired_page(DOC, PAGE, &base, &incoming, |_| {
                 fs::write(&content, br#"{"fileType":"notebook","pages":[]}"#)
             })
             .await;
@@ -1030,7 +1124,7 @@ mod tests {
         let journal = Path::new("/work/store-install.json");
         let started = tokio::time::Instant::now();
         let revision = store
-            .write_paired_page(DOC, PAGE, &base, &incoming, || {
+            .write_paired_page(DOC, PAGE, &base, &incoming, |_| {
                 for probe in [DOC, "--test-library-lock"] {
                     let status = std::process::Command::new("/work/qt-lab-lock.bin")
                         .arg(probe)
@@ -1062,6 +1156,15 @@ mod tests {
             fs::read_to_string(journal).unwrap(),
             format!("{base}\n{revision}\n")
         );
+        crate::cloud::paired::test_publish(
+            &store,
+            &PageNotifications::for_fixture(stock.clone()),
+            DOC,
+            PAGE,
+            &incoming,
+            &before,
+        )
+        .await;
         let control = fdo::DBusProxy::new(&stock).await.unwrap();
         let stock = Proxy::new(&stock, NAME, PATH, IFACE).await.unwrap();
         let work: Work = (vec![DOC.into()], Vec::new(), Vec::new(), false);

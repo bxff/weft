@@ -94,6 +94,10 @@ impl EditorPeer {
         }
     }
 
+    pub(super) fn destination(&self) -> Option<&OwnedUniqueName> {
+        self.pinned.get().filter(|_| self.process.is_current())
+    }
+
     pub(super) async fn authorize(
         &self,
         front: &Connection,
