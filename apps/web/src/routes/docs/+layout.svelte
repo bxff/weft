@@ -6,7 +6,7 @@
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     let { children } = $props()
     type TocItem = { title: string; url: string; depth: number }
-    const toc = $derived((($page.data.toc ?? []) as TocItem[]).filter(item => item.depth === 2))
+    const toc = $derived(($page.data.toc ?? []) as TocItem[])
 
     let contents: HTMLDetailsElement
     let contentsToggle: HTMLElement
@@ -55,13 +55,11 @@
             {@render children()}
         </article>
 
-        {#if toc.length}
-            <nav class="wf-docs-toc" aria-label="On this page">
-                {#each toc as t (t.url)}
-                    <a href={t.url} class="wf-docs-toclink">{t.title}</a>
-                {/each}
-            </nav>
-        {/if}
+        <aside class="wf-docs-toc">
+            {#each toc as t (t.url)}
+                <a href={t.url} class="wf-docs-toclink">{t.title}</a>
+            {/each}
+        </aside>
     </div>
 
     <SiteFooter />

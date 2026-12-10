@@ -37,9 +37,9 @@ Hosted Weft uses HTTPS. The relay can read the synced copy so it can merge table
 
 ### Can I download my notebooks or delete my account?
 
-In [Settings](/settings), choose **Export** to download visible synced notebooks and available files. Tablet-only files and edit history are excluded.
+In Settings, choose **Export** to download your synced notebooks and available files. [What the export includes](/docs/editing#download-your-notes)
 
-Choose **Delete account** and enter your account email to confirm. Your tablet keeps its notebooks. Scheduled backups normally rotate within about a day, and a deletion record prevents a restore from reopening the account. If the button is unavailable, use the contact details in the [Privacy Notice](/privacy).
+In [Settings](/settings), choose **Delete account** and enter your account email to confirm. Your tablet keeps its notebooks. Scheduled backups normally rotate within about a day, and a deletion record prevents a restore from reopening the account. If the button is unavailable, use the contact details in the [Privacy Notice](/privacy).
 
 ### Can I still use my tablet if an update breaks Weft sync?
 
