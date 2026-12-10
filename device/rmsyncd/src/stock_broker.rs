@@ -20,7 +20,7 @@ pub(crate) enum StockWork {
     Page(StockWrite),
     Creation(String),
 }
-pub(crate) use relay_writes::{Anchor as StockAnchor, EditorBasis, Job as StockJob, RelayWrites};
+pub(crate) use relay_writes::{Anchor as StockAnchor, CaptureBasis, Job as StockJob, RelayWrites};
 pub(crate) struct StockWrite {
     pub(crate) doc: String,
     pub(crate) page: String,
@@ -29,7 +29,7 @@ pub(crate) struct StockWrite {
 }
 use editor::EditorPeer;
 pub(crate) use editor::EditorProcess;
-use crate::native_capture::migration::{apply_to_stock, recovery_seed, retained_document_ids, StockMigration};
+use crate::native_capture::migration::{apply_to_stock, recovery_seed, retained_document_ids, stock_epoch, StockMigration};
 use crate::stock_observer::StockRecovery;
 use library::StockLibrary;
 use process::{Lease, Session};
@@ -672,6 +672,7 @@ impl Executable {
 }
 
 struct Broker {
+    completions: Arc<crate::stock_events::StockCompletions>,
     editor: EditorProcess,
     front: Arc<Connection>,
     admission: Arc<Semaphore>,
@@ -826,6 +827,7 @@ impl Broker {
             let _ = signals.await;
         }
         let _ = (&mut worker.refresh).await;
+        self.completions.reset();
         worker.session.stop().await?;
         *backend = Backend::Parked {
             resume_auth: Some(needs_token),
@@ -972,9 +974,11 @@ async fn attach_front(
         .await?;
     tokio::spawn(editor.watch(front.as_ref().clone(), admission.clone()));
     tokio::spawn(close_on_front_loss(front.clone(), front_owners));
-    let (events, wake) = crate::stock_events::broker_wakes();
+    let stock_root = isolation.as_ref().map(|scope| scope.library.directory().try_clone()).transpose()?;
+    let (events, wake) = crate::stock_events::broker_wakes(stock_root);
     Ok((
         Broker {
+            completions: events.completions(),
             editor,
             front,
             admission,
@@ -1152,6 +1156,7 @@ pub(crate) async fn observe(
     create_in_editor: bool,
     create_in_stock: bool,
     stage_editor_pages: bool,
+    publish_stock_ink: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
@@ -1164,7 +1169,7 @@ pub(crate) async fn observe(
         let retention = parent.join(format!("isolated-stock-{}", isolated.retention_key()?));
         crate::stock_observer::private_directory(&retention)?;
         crate::native_capture::open_separate_capture_directory(&retention, path)?;
-        let (events, _) = crate::stock_events::broker_wakes();
+        let (events, _) = crate::stock_events::broker_wakes(None);
         let editor_wake = Box::new(events.file_waker());
         let editor_state = retention.join("editor");
         let stock_state = retention.join("stock");
@@ -1178,7 +1183,15 @@ pub(crate) async fn observe(
     }).transpose()?;
     let (delivery, sender, mirror) = match (&isolation, &capture) {
         (Some(isolated), Some((_, _, stock_state, pairing))) if publish_pages || create_in_stock => {
-            let writes = Arc::new(RelayWrites::open(isolated, stock_state, config, pairing)?);
+            let epoch = if publish_stock_ink {
+                Some(stock_epoch(
+                    migration.as_ref().ok_or_else(|| io::Error::other("stock ink requires a verified migration"))?,
+                    &isolated.library.retention_key()?,
+                )?)
+            } else {
+                None
+            };
+            let writes = Arc::new(RelayWrites::open(isolated, stock_state, config, pairing, epoch.as_deref())?);
             let mirror = match (&creation_root, create_in_stock) {
                 (Some(root), true) => Some(Arc::new(StockCreations::open(isolated.clone(), root, config, pairing)?)),
                 _ => None,
@@ -1257,14 +1270,15 @@ pub(crate) async fn observe(
                 front: broker.front.clone(),
                 admission: broker.admission.clone(),
             };
-            let editor_return = editor_writes.clone().map(|writes| (writes, broker.editor));
+            let editor_return = editor_writes.clone().map(|writes| (writes, Some(broker.editor)));
+            let stock_return = sender.as_ref().filter(|_| publish_stock_ink).map(|(writes, _)| (writes.clone(), None));
             let recovery_home = capture.as_ref().map(|(_, editor_state, _, _)| editor_state.clone());
             let collect = async {
                 if let (Some(isolation), Some((editor_events, editor_state, stock_state, pairing))) = (isolation, capture) {
                     let stock = &isolation.library;
                     tokio::select! {
                         result = crate::stock_observer::retain_isolated(library, stock.editor_directory(), config, editor_events, &editor_state, &pairing, None, editor_return) => result,
-                        result = crate::stock_observer::retain_isolated(stock.path(), stock.directory(), config, events, &stock_state, &pairing, stock_recovery, None) => result,
+                        result = crate::stock_observer::retain_isolated(stock.path(), stock.directory(), config, events, &stock_state, &pairing, stock_recovery, stock_return) => result,
                     }
                 } else {
                     crate::stock_observer::run(library, config, events).await

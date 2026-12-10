@@ -208,11 +208,12 @@ impl<'a> Publisher<'a> {
             if existing
                 .as_ref()
                 .is_none_or(|anchor| anchor.basis != target)
+                || self.writes.needs_stock_basis(doc, page)
             {
                 if let Some(authority) =
                     confirm(client, config, doc, page, &target, &target, deadline).await
                 {
-                    self.writes.adopt(
+                    self.writes.adopt_current(
                         doc,
                         page,
                         &crate::stock_broker::StockAnchor {

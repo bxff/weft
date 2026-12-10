@@ -10,6 +10,11 @@ pub(crate) struct StockMigration {
     pub observed_sha256: String,
 }
 
+pub(crate) fn stock_epoch(migration: &StockMigration, library: &str) -> io::Result<String> {
+    let plan = format!("{}-{}", migration.base_sha256, migration.observed_sha256);
+    Ok(sha256_hex(&serde_json::to_vec(&(library, plan.as_str()))?))
+}
+
 // This inventory suppresses unchanged captures and our own startup writes.
 // It never gives an observed stock page authority to replace the relay head.
 pub(crate) fn recovery_seed(
@@ -20,8 +25,7 @@ pub(crate) fn recovery_seed(
     let record = read_pinned_manifest(&migration.observed, &migration.observed_sha256)?;
     let journal = directory(journal)?;
     let plan = format!("{}-{}", migration.base_sha256, migration.observed_sha256);
-    let mut recovery =
-        StockRecovery::new(sha256_hex(&serde_json::to_vec(&(epoch, plan.as_str()))?));
+    let mut recovery = StockRecovery::new(stock_epoch(migration, epoch)?);
     for (path, entry) in &record.stock {
         if path.extension() == Some(OsStr::new("rm")) && record.editor.get(path) == Some(entry) {
             let stock = parents(&record, path, |heads| heads.stock.as_ref());

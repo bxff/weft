@@ -51,21 +51,28 @@ pub(crate) struct Job {
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
-pub(crate) struct EditorBasis {
+pub(crate) struct CaptureBasis {
     pub(crate) anchor: Anchor,
-    pub(crate) invocation: String,
+    pub(crate) invocation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stock_epoch: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct AnchorFile {
     anchor: Anchor,
     echoes: Vec<(String, String)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    editor_base: Option<EditorBasis>,
+    #[serde(
+        default,
+        alias = "editor_base",
+        skip_serializing_if = "Option::is_none"
+    )]
+    capture_base: Option<CaptureBasis>,
 }
 
 pub(crate) struct RelayWrites {
     startup: Option<String>,
+    stock_epoch: Option<String>,
     anchors: Mutex<()>,
     library: PathBuf,
     root: File,
@@ -81,14 +88,17 @@ impl RelayWrites {
         state: &Path,
         config: &Path,
         pairing: &[u8],
+        epoch: Option<&str>,
     ) -> io::Result<Self> {
-        Self::open_queue(
+        let mut writes = Self::open_queue(
             isolation.library.path(),
             isolation.library.directory().try_clone()?,
             state.join(format!("relay-writes-{}", sha256_hex(pairing))),
             config,
             pairing,
-        )
+        )?;
+        writes.stock_epoch = epoch.map(str::to_owned);
+        Ok(writes)
     }
 
     pub(crate) fn editor(library: &Path, config: &Path, pairing: &[u8]) -> io::Result<Self> {
@@ -110,6 +120,13 @@ impl RelayWrites {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn stock_fixture(library: &Path, config: &Path, pairing: &[u8]) -> io::Result<Self> {
+        let mut writes = Self::editor(library, config, pairing)?;
+        writes.stock_epoch = Some("fixture-migration".into());
+        Ok(writes)
+    }
+
     fn open_queue(
         library: &Path,
         root: File,
@@ -123,6 +140,7 @@ impl RelayWrites {
         check_directory_path(&root, library)?;
         Ok(Self {
             startup: None,
+            stock_epoch: None,
             anchors: Mutex::new(()),
             library: library.to_owned(),
             root,
@@ -191,17 +209,26 @@ impl RelayWrites {
         self
     }
 
-    pub(crate) fn editor_base(&self, doc: &str, page: &str) -> io::Result<Option<EditorBasis>> {
+    pub(crate) fn capture_base(&self, doc: &str, page: &str) -> io::Result<Option<CaptureBasis>> {
         Ok(self
             .anchor_file(doc, page)?
-            .and_then(|saved| saved.editor_base))
+            .and_then(|saved| saved.capture_base)
+            .filter(|base| self.matches_capture_epoch(base)))
     }
 
-    pub(crate) fn advance_editor(
+    pub(crate) fn stock_epoch(&self) -> Option<&str> {
+        self.stock_epoch.as_deref()
+    }
+
+    pub(crate) fn matches_capture_epoch(&self, base: &CaptureBasis) -> bool {
+        self.stock_epoch == base.stock_epoch
+    }
+
+    pub(crate) fn advance_capture(
         &self,
         doc: &str,
         page: &str,
-        previous: &EditorBasis,
+        previous: &CaptureBasis,
         accepted: &Anchor,
     ) -> io::Result<()> {
         let _guard = self
@@ -212,7 +239,8 @@ impl RelayWrites {
         let Some(mut saved) = self.anchor_file(doc, page)? else {
             return Ok(());
         };
-        if saved.editor_base.as_ref() != Some(previous)
+        if !self.matches_capture_epoch(previous)
+            || saved.capture_base.as_ref() != Some(previous)
             || self.scope(doc, page, &[]).as_ref() != Some(&accepted.scope)
             || !self.matches(doc, page, &accepted.basis.sha256)?
         {
@@ -235,9 +263,10 @@ impl RelayWrites {
             }
             saved.anchor = accepted.clone();
         }
-        saved.editor_base = Some(EditorBasis {
+        saved.capture_base = Some(CaptureBasis {
             anchor: accepted.clone(),
             invocation: previous.invocation.clone(),
+            stock_epoch: previous.stock_epoch.clone(),
         });
         let path = self.files().join(format!("{}.base", key(doc, page)?));
         atomic_write_durable(&path, &serde_json::to_vec(&saved)?)
@@ -261,7 +290,30 @@ impl RelayWrites {
         {
             return Ok(());
         }
-        self.save_anchor(doc, page, anchor, None)
+        self.save_anchor(doc, page, anchor, false)
+    }
+
+    pub(crate) fn needs_stock_basis(&self, doc: &str, page: &str) -> bool {
+        self.stock_epoch.is_some()
+            && self
+                .capture_base(doc, page)
+                .is_ok_and(|base| base.is_none())
+    }
+
+    // A matching current relay head can arm the private stock copy. Imported
+    // precedence from an old companion state can only queue a replacement.
+    pub(crate) fn adopt_current(&self, doc: &str, page: &str, anchor: &Anchor) -> io::Result<()> {
+        let _guard = self
+            .anchors
+            .lock()
+            .map_err(|_| invalid("relay anchor lock poisoned"))?;
+        self.check()?;
+        if self.scope(doc, page, &[]).as_ref() != Some(&anchor.scope)
+            || !self.matches(doc, page, &anchor.basis.sha256)?
+        {
+            return Ok(());
+        }
+        self.save_anchor(doc, page, anchor, self.stock_epoch.is_some())
     }
 
     fn save_anchor(
@@ -269,13 +321,13 @@ impl RelayWrites {
         doc: &str,
         page: &str,
         anchor: &Anchor,
-        certified: Option<&str>,
+        certified: bool,
     ) -> io::Result<()> {
         let path = self.files().join(format!("{}.base", key(doc, page)?));
         let saved = self.anchor_file(doc, page)?;
-        let (mut echoes, editor_base) = saved.map_or_else(
+        let (mut echoes, capture_base) = saved.map_or_else(
             || (Vec::new(), None),
-            |saved| (saved.echoes, saved.editor_base),
+            |saved| (saved.echoes, saved.capture_base),
         );
         let echo = (
             sha256_hex(anchor.scope.parents.as_bytes()),
@@ -289,12 +341,13 @@ impl RelayWrites {
             &serde_json::to_vec(&AnchorFile {
                 anchor: anchor.clone(),
                 echoes,
-                editor_base: certified
-                    .map(|invocation| EditorBasis {
+                capture_base: certified
+                    .then(|| CaptureBasis {
                         anchor: anchor.clone(),
-                        invocation: invocation.to_owned(),
+                        invocation: self.startup.clone(),
+                        stock_epoch: self.stock_epoch.clone(),
                     })
-                    .or(editor_base),
+                    .or(capture_base),
             })?,
         )
     }
@@ -478,13 +531,13 @@ impl RelayWrites {
         let pending = root.join(format!("{key}.job"));
         let anchor = self.anchor(doc, page)?;
         if anchor.as_ref() == Some(&result) {
-            if let Some(invocation) = self.startup.as_deref() {
+            if self.stock_epoch.is_some() || self.startup.is_some() {
                 if self.scope(doc, page, &[]).as_ref() != Some(&result.scope)
                     || !self.matches(doc, page, &result.basis.sha256)?
                 {
                     return Ok(false);
                 }
-                self.save_anchor(doc, page, &result, Some(invocation))?;
+                self.save_anchor(doc, page, &result, true)?;
             }
             fs::remove_file(pending)?;
             self.directory.sync_all()?;
@@ -537,7 +590,12 @@ impl RelayWrites {
         if !authorized() {
             return Err(stopping());
         }
-        self.save_anchor(doc, page, &result, self.startup.as_deref())?;
+        self.save_anchor(
+            doc,
+            page,
+            &result,
+            self.stock_epoch.is_some() || self.startup.is_some(),
+        )?;
         fs::remove_file(pending)?;
         self.directory.sync_all()?;
         Ok(true)
@@ -652,7 +710,8 @@ mod tests {
         };
         let config = root.join("cloud.json");
         fs::write(&config, b"fixture pairing").unwrap();
-        let writes = RelayWrites::open(&isolation, &journal, &config, b"fixture pairing").unwrap();
+        let writes =
+            RelayWrites::open(&isolation, &journal, &config, b"fixture pairing", None).unwrap();
         let scope = writes.scope(DOC, PAGE, &[]).unwrap();
         let base = Anchor {
             basis: NativeBasis {
@@ -699,12 +758,12 @@ mod tests {
             .startup_batch()
             .unwrap()
             .is_empty());
-        assert!(editor_queue.editor_base(DOC, PAGE).unwrap().is_none());
+        assert!(editor_queue.capture_base(DOC, PAGE).unwrap().is_none());
         assert!(editor_queue
             .apply(DOC, PAGE, &job, permission(), || true)
             .unwrap());
-        let proven = editor_queue.editor_base(DOC, PAGE).unwrap().unwrap();
-        assert_eq!(proven.invocation, "editor-invocation");
+        let proven = editor_queue.capture_base(DOC, PAGE).unwrap().unwrap();
+        assert_eq!(proven.invocation.as_deref(), Some("editor-invocation"));
         assert_eq!(proven.anchor.basis.sha256, sha256_hex(TARGET));
         let queued = Job {
             base: proven.anchor.clone(),
@@ -724,7 +783,7 @@ mod tests {
         };
         fs::write(&editor_page, BASE).unwrap();
         editor_queue
-            .advance_editor(DOC, PAGE, &proven, &acknowledged)
+            .advance_capture(DOC, PAGE, &proven, &acknowledged)
             .unwrap();
         assert!(editor_queue.pending().unwrap().is_empty());
         assert!(editor_queue.files().read_dir().unwrap().any(|entry| entry
@@ -762,7 +821,7 @@ mod tests {
         assert_eq!(fs::read(&page).unwrap(), TARGET);
 
         // Recover a durable rename whose queue and anchor were not updated.
-        writes.save_anchor(DOC, PAGE, &base, None).unwrap();
+        writes.save_anchor(DOC, PAGE, &base, false).unwrap();
         assert!(writes.enqueue(DOC, PAGE, &job, TARGET, None).unwrap());
         assert!(writes.apply(DOC, PAGE, &job, None, || true).unwrap());
         assert!(writes.pending().unwrap().is_empty());

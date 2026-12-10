@@ -381,6 +381,13 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--publish-stock-ink")
+        && !(flag("--apply-stock-migration") && flag("--paired-page-publication"))
+    {
+        eprintln!("rmsyncd: --publish-stock-ink requires a verified stock migration and paired page publication");
+        std::process::exit(78);
+    }
+
     if flag("--stage-editor-pages")
         && !(flag("--stock-broker") && flag("--apply-stock-migration"))
     {
@@ -426,7 +433,7 @@ async fn main() {
                         observed: observed.into(), observed_sha256,
                     }
                 });
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations"), flag("--stage-editor-pages")).await {
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations"), flag("--stage-editor-pages"), flag("--publish-stock-ink")).await {
                     eprintln!("stock broker stopped: {error}");
                     std::process::exit(1);
                 }

@@ -37,7 +37,7 @@ On startup, the isolated broker can install a verified ink change from two saved
 
 The isolated broker can also apply a verified Weft edit while it is running. It saves the update, parks stock for the batch, and checks the relay revision and stock page again before replacing it. It leaves a conflicting stock version in place.
 
-With stock recovery enabled, changed pages from the stock copy can appear in Weft’s recovery history. Weft keeps the stock version beside its current version when it cannot tell what the edit was based on. The normal notebook stays open on its current revision.
+With `--publish-stock-ink`, Weft can merge supported ink from the stock working copy into an existing notebook. It rereads the page stock reported as changed and checks it against an exact revision that stock and Weft shared. When stock recovery is enabled, a change the relay cannot merge can appear beside the current page in recovery history.
 
 The isolated broker can deliver new Weft notebooks, folders and supported PDFs to Xochitl. It publishes the notebook only after its pages and linked files are in place. When stock creation is enabled, the broker gives stock a separate copy of the same bundle. It installs parent folders first and holds a creation if stock already has that ID.
 

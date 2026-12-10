@@ -26,14 +26,15 @@ use crate::{
 };
 
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-mod editor_return;
+mod native_return;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-use editor_return::EditorReturn;
+use native_return::NativeReturn;
 
 const MAX_PAGE: u64 = 32 << 20;
 const MAX_CATALOGUE: u64 = 4 << 20;
 const MAX_OUTBOX: u64 = 256 << 20;
 const PREPARING: &str = ".stock-preparing.";
+const STOCK_BRANCH: &str = ".stock-branch.";
 const MAX_PARENTS: usize = 128;
 const MAX_CONTEXT: u64 = (37 * MAX_PARENTS) as u64;
 const MAX_CAPTURE: u64 = MAX_PAGE + MAX_CONTEXT;
@@ -394,7 +395,9 @@ struct Outbox {
     asset_archive: Option<StockAssetArchive>,
     recovery: Option<Arc<StockRecovery>>,
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-    editor_return: Option<Arc<EditorReturn>>,
+    native_return: Option<Arc<NativeReturn>>,
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    stock_completed: Option<(Arc<crate::stock_events::StockCompletions>, u64, crate::stock_events::CompletedPages)>,
 }
 
 impl Outbox {
@@ -415,11 +418,27 @@ impl Outbox {
             asset_archive: None,
             recovery: None,
             #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-            editor_return: None,
+            native_return: None,
+            #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+            stock_completed: None,
         };
         outbox.recover_preparations()?;
         outbox.used = outbox.count_bytes()?;
         Ok(outbox)
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    fn stock_finished(&self, doc: &str, page: &str, stamp: &FileStamp) -> bool {
+        self.stock_completed.as_ref().is_some_and(|(fence, generation, docs)| {
+            docs.get(doc).and_then(|pages| pages.get(page)) == Some(stamp) && fence.is_current(*generation)
+        })
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    fn stock_proof(&self, doc: &str, page: &str, stamp: &FileStamp, save: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+        let Some((fence, generation, docs)) = &self.stock_completed else { return Ok(false) };
+        if docs.get(doc).and_then(|pages| pages.get(page)) != Some(stamp) { return Ok(false) }
+        Ok(fence.while_current(*generation, save).transpose()?.is_some())
     }
 
     fn count_bytes(&self) -> io::Result<u64> {
@@ -447,7 +466,7 @@ impl Outbox {
             if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 continue;
             }
-            let Some((_, _, digest, context)) = capture_parts(target) else {
+            let Some((_, _, digest, context)) = capture_parts(target.strip_prefix(STOCK_BRANCH).unwrap_or(target)) else {
                 continue;
             };
             let Some(name) = name.to_str() else { continue };
@@ -488,12 +507,16 @@ impl Outbox {
         if self.recovery.as_ref().is_some_and(|recovery| recovery.suppresses(&name)) {
             return Ok(());
         }
-        let target = self.files.join(&name);
+        self.stage_frame(&name, &digest, parents, context, bytes)
+    }
+
+    fn stage_frame(&mut self, name: &str, digest: &str, parents: &str, context: &str, bytes: &[u8]) -> io::Result<()> {
+        let target = self.files.join(name);
         if target.try_exists()? {
             // Existing content may be an interrupted capture. Do not cache a
             // native file as staged until its retained copy has been verified.
-            let (_, saved) = read_stable(&self.directory, &name, MAX_CAPTURE)?;
-            if body_offset(&saved, &digest, context).is_none() {
+            let (_, saved) = read_stable(&self.directory, name, MAX_CAPTURE)?;
+            if body_offset(&saved, digest, context).is_none() {
                 return Err(invalid("retained native version failed its digest check"));
             }
             return Ok(());
@@ -593,9 +616,13 @@ fn capture_doc(
             };
             let key = (doc.to_owned(), name.clone());
             let stamp = file_stamp(&file, MAX_PAGE)?;
-            if known
+            #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+            let stock_completed = suffix == ".rm" && outbox.stock_finished(doc, page, &stamp);
+            #[cfg(not(all(feature = "paired-broker", target_os = "linux")))]
+            let stock_completed = false;
+            if (!stock_completed && known
                 .get(&key)
-                .is_some_and(|(prior, ancestry)| *prior == stamp && *ancestry == context)
+                .is_some_and(|(prior, ancestry)| *prior == stamp && *ancestry == context))
                 || !no_assets(&native, page)?
             {
                 return Ok(());
@@ -614,8 +641,8 @@ fn capture_doc(
                 return Err(invalid("native catalogue changed during capture"));
             }
             #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-            if let Some(sender) = outbox.editor_return.clone() {
-                sender.capture(outbox, dir, doc, page, &parents, &context, &bytes, suffix == ".rm")?;
+            if let Some(sender) = outbox.native_return.clone() {
+                sender.capture(outbox, dir, doc, page, &parents, &context, &bytes, &stamp, suffix == ".rm")?;
                 known.insert(key, (stamp, context.clone()));
                 return Ok(());
             }
@@ -1071,9 +1098,9 @@ pub(crate) async fn retain_isolated(
     retention: &Path,
     pairing_config: &[u8],
     recovery: Option<StockRecovery>,
-    editor: Option<(Arc<crate::stock_broker::RelayWrites>, crate::stock_broker::EditorProcess)>,
+    native: Option<(Arc<crate::stock_broker::RelayWrites>, Option<crate::stock_broker::EditorProcess>)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    observe(store, config_path, events, Some((retention, root, pairing_config)), recovery, editor).await
+    observe(store, config_path, events, Some((retention, root, pairing_config)), recovery, native).await
 }
 
 async fn observe(
@@ -1083,7 +1110,7 @@ async fn observe(
     retention: Option<(&Path, &File, &[u8])>,
     recovery: Option<StockRecovery>,
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-    editor: Option<(Arc<crate::stock_broker::RelayWrites>, crate::stock_broker::EditorProcess)>,
+    native: Option<(Arc<crate::stock_broker::RelayWrites>, Option<crate::stock_broker::EditorProcess>)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let original = fs::read(config_path)?;
     if retention.is_some_and(|(_, _, expected)| original != expected) {
@@ -1097,8 +1124,11 @@ async fn observe(
     let pinned = Arc::new(match retention { Some((_, root, _)) => root.try_clone()?, None => directory(store)? });
     let pairing = sha256_hex(&serde_json::to_vec(&[&config.url, &config.token])?);
     let recovery = recovery.map(Arc::new);
-    let queue = match &recovery {
-        Some(recovery) => format!("stock-recovery-{pairing}-{}", recovery.epoch),
+    let epoch = recovery.as_ref().map(|recovery| recovery.epoch.as_str());
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    let epoch = epoch.or_else(|| native.as_ref().and_then(|(writes, _)| writes.stock_epoch()));
+    let queue = match epoch {
+        Some(epoch) => format!("stock-recovery-{pairing}-{epoch}"),
         None => format!("stock-outbox-{pairing}"),
     };
     let path = parent.join(queue);
@@ -1159,9 +1189,13 @@ async fn observe(
     let mut outbox = Outbox::open(path.clone())?;
     outbox.recovery = recovery.clone();
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-    let editor_sender = editor.map(|(writes, editor)| EditorReturn::new(writes, editor)).transpose()?.map(Arc::new);
+    let native_sender = native.map(|(writes, editor)| NativeReturn::new(writes, editor)).transpose()?.map(Arc::new);
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-    { outbox.editor_return = editor_sender.clone(); }
+    { outbox.native_return = native_sender.clone(); }
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    if let Some(native) = &native_sender {
+        native.release_unclaimed(&outbox, None, Some(Duration::ZERO))?;
+    }
     let asset_path = parent.join(format!("stock-assets-{pairing}"));
     let dispatch = Arc::new(Notify::new());
     let sender_wake = Arc::clone(&dispatch);
@@ -1176,36 +1210,36 @@ async fn observe(
         queue: sender_ownership.clone(),
     });
     let sender = tokio::spawn(async move {
+        let _ownership = sender_ownership.clone();
         #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-        if let Some(editor) = editor_sender {
-            let mut after = None;
-            loop {
-                after = editor.deliver(&sender_ownership, &send_path, after).await?;
-                tokio::select! {
-                    _ = sender_wake.notified() => (),
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => (),
-                }
-            }
+        let has_sender = client.is_some() || native_sender.is_some();
+        #[cfg(not(all(feature = "paired-broker", target_os = "linux")))]
+        let has_sender = client.is_some();
+        if !has_sender {
+            return std::future::pending().await;
         }
-        let Some(client) = client else { return std::future::pending().await };
-        let _ownership = sender_ownership;
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        let retry = Duration::from_secs(if native_sender.is_some() { 10 } else { 30 });
+        #[cfg(not(all(feature = "paired-broker", target_os = "linux")))]
+        let retry = Duration::from_secs(30);
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        let mut after = None;
         loop {
             if fs::read(&send_config)? != send_original {
                 return Err(invalid("Weft pairing changed"));
             }
-            if let Err(e) = deliver(
-                &send_path,
-                &send_store,
-                &send_config,
-                &send_original,
-                &client,
-                recovery.as_ref(),
-            )
-            .await
-            {
-                eprintln!("stock observation: {e}");
+            #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+            if let Some(native) = &native_sender {
+                after = native.deliver(&sender_ownership, &send_path, after).await?;
             }
-            tokio::select! { _=sender_wake.notified()=>(), _=tokio::time::sleep(Duration::from_secs(30))=>() }
+            if let Some(client) = &client {
+                if let Err(error) = deliver(
+                    &send_path, &send_store, &send_config, &send_original, client, recovery.as_ref(),
+                ).await {
+                    eprintln!("stock observation: {error}");
+                }
+            }
+            tokio::select! { _ = sender_wake.notified() => (), _ = tokio::time::sleep(retry) => () }
         }
         #[allow(unreachable_code)]
         Ok::<(), io::Error>(())
@@ -1247,9 +1281,33 @@ async fn observe(
                 Err(error) => eprintln!("stock observation: asset recovery is unavailable ({error}); retrying"),
             }
         }
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        let wake = {
+            let completions = events.completions();
+            let (generation, completed) = completions.take();
+            let mut wake = wake;
+            if let StockWake::Documents(docs) = &mut wake {
+                for doc in completed.keys() {
+                    docs.insert(doc.clone(), None);
+                }
+            }
+            outbox.stock_completed = Some((completions, generation, completed));
+            wake
+        };
         let previous = outbox.used;
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        let full_scan = matches!(wake, StockWake::FullScan);
         let folder_changed = scan_pinned(store, &pinned, wake, &mut outbox, &mut known)?;
-        if folder_changed || outbox.used != previous {
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        let released = if let Some(native) = &outbox.native_return {
+            let completed = outbox.stock_completed.as_ref().map(|(_, _, pages)| pages);
+            native.release_unclaimed(&outbox, completed, full_scan.then_some(full_scan_every))?
+        } else {
+            false
+        };
+        #[cfg(not(all(feature = "paired-broker", target_os = "linux")))]
+        let released = false;
+        if released || folder_changed || outbox.used != previous {
             dispatch.notify_one();
         }
     }
@@ -1300,8 +1358,8 @@ mod tests {
         let pairing = sha256_hex(&serde_json::to_vec(&[cloud.url, cloud.token]).unwrap());
         let editor_root = directory(&editor).unwrap();
         let stock_root = directory(&stock).unwrap();
-        let (editor_events, _) = broker_wakes();
-        let (stock_events, _) = broker_wakes();
+        let (editor_events, _) = broker_wakes(None);
+        let (stock_events, _) = broker_wakes(None);
         let editor_observed = retain_isolated(&editor, &editor_root, &config_path, editor_events, &editor_state, config, None, None);
         let stock_observed = retain_isolated(&stock, &stock_root, &config_path, stock_events, &stock_state, config, None, None);
         let has_capture = |state: &Path, bytes: &[u8]| {
