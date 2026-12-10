@@ -3523,6 +3523,26 @@ async fn pull_changes(
     }
 }
 
+fn has_native_parent_cycle(docs: &[crate::store::DocEntry]) -> bool {
+    let parents: HashMap<_, _> = docs.iter()
+        .map(|doc| (doc.id.as_str(), doc.parent.as_str())).collect();
+    let mut visited = HashMap::with_capacity(parents.len());
+    for (chain, doc) in docs.iter().enumerate() {
+        let mut id = doc.id.as_str();
+        while let Some(&parent) = parents.get(id) {
+            if let Some(&previous) = visited.get(id) {
+                if previous == chain {
+                    return true;
+                }
+                break;
+            }
+            visited.insert(id, chain);
+            id = parent;
+        }
+    }
+    false
+}
+
 /// Mirror the document list (names, pages, templates) for the hosted browser.
 /// Returns whether the relay has acknowledged this exact inventory.
 ///
@@ -3541,7 +3561,17 @@ async fn push_documents(
     state_path: &PathBuf,
     exclusions: Option<&std::collections::HashSet<String>>,
 ) -> bool {
-    let mut docs = state.store.list_documents();
+    let mut docs = match state.store.read_authoritative_documents() {
+        Ok(docs) => docs,
+        Err(error) => {
+            eprintln!("cloud: incomplete native catalogue, deferring inventory ({error})");
+            return false;
+        }
+    };
+    if has_native_parent_cycle(&docs) {
+        eprintln!("cloud: native catalogue contains a folder cycle, deferring inventory");
+        return false;
+    }
     // A differing observation ends the echo for that stamp even if this
     // inventory is rejected or the native value later returns to it.
     for doc in &docs {
@@ -4049,6 +4079,76 @@ mod tests {
         std::fs::write(&folder, br#"{"parent":"","type":"CollectionType"}"#).unwrap();
         assert_eq!(apply(&mut cloud), (true, false));
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:parent")], 5);
+    }
+
+    #[tokio::test]
+    async fn inventory_push_waits_for_complete_acyclic_native_catalogue() {
+        use axum::{routing::put, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let uploads = Arc::new(AtomicUsize::new(0));
+        let seen = uploads.clone();
+        let relay = Router::new().route("/api/documents", put(move |Json(body): Json<serde_json::Value>| {
+            let expected = ["First", "Renamed"][seen.fetch_add(1, Ordering::SeqCst)];
+            async move {
+                let docs = body["documents"].as_array().unwrap();
+                assert!(docs.iter().any(|doc| doc["id"] == "inventory-first" && doc["name"] == expected));
+                assert!(docs.iter().any(|doc| doc["id"] == "inventory-second"));
+                assert!(docs.iter().any(|doc| doc["id"] == "inventory-unsupported"));
+                assert!(!docs.iter().any(|doc| doc["id"] == "inventory-deleted" || doc["id"] == "inventory-trashed"));
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "inventory-fixture".into(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let disk = tempfile::tempdir().unwrap();
+        let write = |id: &str, bytes: &str| std::fs::write(
+            disk.path().join(format!("{id}.metadata")), bytes,
+        ).unwrap();
+        write("inventory-first", r#"{"type":"CollectionType","parent":"","visibleName":"First"}"#);
+        write("inventory-second", r#"{"type":"CollectionType","parent":"inventory-first"}"#);
+        write("inventory-unsupported", r#"{"type":"FutureType","parent":""}"#);
+        write("inventory-deleted", r#"{"type":"DocumentType","deleted":true}"#);
+        write("inventory-trashed", r#"{"type":"DocumentType","parent":"trash"}"#);
+        write(".weft-tmp-inventory-first", "incomplete staging");
+        let state = AppState {
+            store: Store::new(disk.path().into()), dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: disk.path().into(),
+        };
+        let state_path = disk.path().join("cloud-state.json");
+        let client = reqwest::Client::new();
+        let mut cloud = reconcile_state_identity(CloudState::default(), &cloud_identity(&config));
+        let key = "inventory-first:name";
+        cloud.applied_meta_values.insert(key.into(), "First".into());
+        cloud.applied_meta.insert(key.into(), 5);
+
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+
+        write("inventory-first", r#"{"type":"CollectionType","parent":"inventory-second","visibleName":"Renamed"}"#);
+        let excluded = ["inventory-second".to_owned()].into_iter().collect();
+        assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, Some(&excluded)).await);
+        assert_eq!(cloud.applied_meta_values[key], "First");
+
+        write("inventory-first", r#"{"type":"CollectionType","parent":"","visibleName":"Renamed"}"#);
+        write("inventory-second", "{");
+        assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(cloud.applied_meta_values[key], "First");
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+
+        let obstruction = disk.path().join("inventory-second.metadata");
+        std::fs::remove_file(&obstruction).unwrap();
+        std::fs::create_dir(&obstruction).unwrap();
+        assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir(obstruction).unwrap();
+
+        write("inventory-second", r#"{"type":"CollectionType","parent":"inventory-first"}"#);
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 
     #[tokio::test]

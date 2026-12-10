@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -245,7 +245,23 @@ impl Store {
         let Ok(entries) = std::fs::read_dir(&self.xochitl_dir) else {
             return Vec::new();
         };
-        self.read_documents(entries.flatten().map(|entry| entry.path()))
+        self.read_documents(entries.map(|entry| entry.map(|entry| entry.path())), false)
+            .unwrap_or_default()
+    }
+
+    /// A paired inventory can imply deletion. Any uncertain catalogue entry
+    /// withholds the whole report, while ordinary local listing remains best effort.
+    pub(crate) fn read_authoritative_documents(&self) -> io::Result<Vec<DocEntry>> {
+        let directory = std::fs::metadata(&self.xochitl_dir)?;
+        let generation = FileStamp::from_metadata(&directory);
+        let entries = std::fs::read_dir(&self.xochitl_dir)?;
+        let docs = self.read_documents(entries.map(|entry| entry.map(|entry| entry.path())), true)?;
+        if generation.is_none()
+            || generation != FileStamp::from_metadata(&std::fs::metadata(&self.xochitl_dir)?)
+        {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "native catalogue changed during scan"));
+        }
+        Ok(docs)
     }
 
     /// Re-read just one document after an upload; use the inventory's parser.
@@ -254,23 +270,46 @@ impl Store {
             return None;
         }
         let path = self.xochitl_dir.join(format!("{id}.metadata"));
-        self.read_documents(std::iter::once(path)).pop()
+        self.read_documents(std::iter::once(Ok(path)), false).ok()?.pop()
     }
 
-    fn read_documents(&self, paths: impl Iterator<Item = PathBuf>) -> Vec<DocEntry> {
+    fn read_documents(
+        &self,
+        paths: impl Iterator<Item = io::Result<PathBuf>>,
+        authoritative: bool,
+    ) -> io::Result<Vec<DocEntry>> {
         let mut out = Vec::new();
-        for path in paths {
+        for entry in paths {
+            let path = match entry {
+                Ok(path) => path,
+                Err(error) if authoritative => return Err(error),
+                Err(_) => continue,
+            };
             if path.extension().and_then(|e| e.to_str()) != Some("metadata") {
                 continue;
             }
             let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+                // Stock document IDs are ASCII. An unrepresentable name
+                // cannot refer to a previously reported catalogue identity.
                 continue;
             };
-            let Ok(meta_raw) = std::fs::read_to_string(&path) else {
-                continue;
+            if authoritative {
+                if id.starts_with('.') {
+                    continue;
+                }
+                if !safe_id(&id) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native metadata filename"));
+                }
+            }
+            let parsed = if authoritative {
+                read_inventory_metadata(&path)
+            } else {
+                std::fs::read(&path).and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
             };
-            let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw) else {
-                continue;
+            let meta: serde_json::Value = match parsed {
+                Ok(meta) => meta,
+                Err(error) if authoritative => return Err(error),
+                Err(_) => continue,
             };
             if meta.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
@@ -288,6 +327,14 @@ impl Store {
             if parent == "trash" {
                 continue;
             }
+            let native_type = meta.get("type").and_then(|value| value.as_str());
+            if authoritative && matches!(native_type, Some("DocumentType" | "CollectionType"))
+                && (meta.get("parent").is_some_and(|value| !value.is_string())
+                    || meta.get("visibleName").is_some_and(|value| !value.is_string())
+                    || meta.get("deleted").is_some_and(|value| !value.is_boolean()))
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native document metadata fields"));
+            }
             let last_modified = meta
                 .get("lastModified")
                 .and_then(|v| v.as_str())
@@ -301,7 +348,7 @@ impl Store {
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse::<u64>().ok());
 
-            let is_collection = meta.get("type").and_then(|v| v.as_str()) == Some("CollectionType");
+            let is_collection = native_type == Some("CollectionType");
             if is_collection {
                 out.push(DocEntry {
                     id,
@@ -405,7 +452,7 @@ impl Store {
                 zoom,
             });
         }
-        out
+        Ok(out)
     }
 
     /// Read a page's bytes + revision. Returns None if the page file is absent.
@@ -1639,6 +1686,26 @@ fn replace_document_file(path: &Path, bytes: &[u8], original: &str) -> std::io::
         // been written. Keep a newer live edit if the source bytes changed.
         verify_document_source(path, original)
     })
+}
+
+fn read_inventory_metadata(path: &Path) -> io::Result<serde_json::Value> {
+    const MAX_METADATA: u64 = 4 << 20;
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.len() > MAX_METADATA {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue file"));
+    }
+    let mut bytes = Vec::new();
+    (&file).take(MAX_METADATA + 1).read_to_end(&mut bytes)?;
+    if FileStamp::from_metadata(&info) != FileStamp::from_metadata(&file.metadata()?) {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "native metadata changed during read"));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if bytes.len() as u64 > MAX_METADATA || !value.is_object() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue metadata"));
+    }
+    Ok(value)
 }
 
 fn verify_document_source(path: &Path, original: &str) -> std::io::Result<()> {
