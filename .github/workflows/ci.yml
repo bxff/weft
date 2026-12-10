@@ -17,6 +17,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  browser-scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: scope
+        run: |
+          required=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            changes="$RUNNER_TEMP/browser-ci-paths"
+            git diff --no-renames --name-only -z HEAD^1 HEAD > "$changes"
+            if [[ -s "$changes" ]]; then
+              required=false
+              while IFS= read -r -d '' file; do
+                case "$file" in
+                  apps/cli/*|README.md) ;;
+                  *) required=true; break ;;
+                esac
+              done < "$changes"
+            fi
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+
   web-and-cloud:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -89,6 +118,8 @@ jobs:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
 
   prepare-e2e:
+    needs: browser-scope
+    if: needs.browser-scope.outputs.required == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -115,8 +146,10 @@ jobs:
           PUBLIC_DOCS_URL: ""
           PUBLIC_TLDRAW_LICENSE_KEY: ""
           PUBLIC_GUARDED_SAVES: "0"
-      # Tar preserves the daemon's executable mode and hidden build files.
-      - run: tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build device/target/release/rmsyncd
+      # Browser loading checks also read the client asset manifest.
+      - run: |
+          tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build \
+            apps/web/.svelte-kit/output/client/.vite/manifest.json device/target/release/rmsyncd
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-inputs
@@ -153,9 +186,7 @@ jobs:
       - run: bash scripts/setup-pdf-parser.sh
         if: matrix.suite != 'self-host'
       - run: bun install --frozen-lockfile
-        if: matrix.suite != 'self-host'
       - run: node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
-        if: matrix.suite != 'self-host'
       - name: Smoke test password-based self-hosting without Weft’s hosted servers
         if: matrix.suite == 'self-host'
         run: bash scripts/test-selfhost.sh
