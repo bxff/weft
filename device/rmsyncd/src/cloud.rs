@@ -150,6 +150,11 @@ pub struct CloudConfig {
     pub token: String,
 }
 
+enum InventoryProtocol {
+    Legacy,
+    Guarded(String),
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct CloudState {
     /// Which cloud this state belongs to: hash of url+token. The maps below are
@@ -158,6 +163,12 @@ struct CloudState {
     /// suppressing every push as "already synced".
     #[serde(default)]
     cloud_identity: String,
+    #[serde(default)]
+    inventory_revision_required: bool,
+    #[serde(skip)]
+    inventory_capability_pending: bool,
+    #[serde(skip)]
+    inventory_protocol: Option<InventoryProtocol>,
     #[serde(skip)]
     sync_window: sync_window::SyncWindow,
     /// "doc/page" -> last cloud revision we are based on
@@ -254,6 +265,14 @@ struct CloudState {
     /// content edit bumps local lm and would otherwise refuse a web move forever.
     #[serde(default)]
     applied_meta: HashMap<String, u64>,
+    /// Exact name and parent values that accompanied those acknowledgments.
+    #[serde(default)]
+    applied_meta_values: HashMap<String, String>,
+    /// The applied value and stamp a pending native edit departed from.
+    #[serde(default)]
+    native_meta_bases: HashMap<String, (String, u64)>,
+    #[serde(skip)]
+    applied_meta_pending: Option<PathBuf>,
     /// change-feed cursor
     since: u64,
     /// The exclusion set as of the last successful fetch. A doc present here but
@@ -519,7 +538,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
         // Allow one early follow-up for transient upload failures, not a new
         // permanent/battery-consuming retry loop (successful uploads dedup).
         let mut startup_sweeps_left = 2u8;
-        if push_documents(&state, &client, &config, exclusions.as_ref()).await {
+        if push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await {
             sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await;
             if let Some(exclusions) = exclusions.as_ref() {
                 sync_window::process(&state, &client, &config, &mut cloud, exclusions, &online_since).await;
@@ -578,7 +597,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                 // Remote doc-list change (rename/move/template/open): apply it to
                 // xochitl immediately instead of on the fallback tick.
                 _ = wake_docs.notified() => {
-                    if pull_documents(&state, &client, &config, &mut cloud).await {
+                    if pull_documents(&state, &client, &config, &mut cloud, &state_path).await {
                         sweep_etag = None;
                         wake_assets.notify_one();
                     }
@@ -610,7 +629,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     // Pull cloud doc-list edits before pushing local state, so the
                     // push reflects the merged result and a concurrent web edit
                     // isn't clobbered by our whole-list push.
-                    if pull_documents(&state, &client, &config, &mut cloud).await {
+                    if pull_documents(&state, &client, &config, &mut cloud, &state_path).await {
                         sweep_etag = None;
                         wake_assets.notify_one();
                     }
@@ -620,7 +639,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     // Exclusions fetch filters the doc-list push and detects
                     // re-included docs (pushed with top priority).
                     let exclusions = refresh_exclusions(&state, &client, &config, &mut cloud).await;
-                    let list_ready = push_documents(&state, &client, &config, exclusions.as_ref()).await;
+                    let list_ready = push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await;
                     if sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await {
                         sweep_etag = None;
                         wake_assets.notify_one();
@@ -779,14 +798,25 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
     // failed write nor a crash may save the cursor without the deferred edit.
     let retire = cloud.asset_install_intents.iter().chain(cloud.page_install_intents.iter())
         .any(asset_install::Intents::needs_retirement);
-    let saved = serde_json::to_vec(cloud).map_err(std::io::Error::other).and_then(|json| {
-        if retire { crate::store::atomic_write_durable(path, &json) }
-        else { crate::store::atomic_write(path, &json) }
-    });
+    let saved = (|| {
+        if let Some(native_dir) = &cloud.applied_meta_pending {
+            // Native metadata is renamed atomically but the library directory
+            // must reach disk before acknowledgments can suppress its retry.
+            crate::store::sync_directory(native_dir)?;
+        }
+        let json = serde_json::to_vec(cloud).map_err(std::io::Error::other)?;
+        if retire || cloud.applied_meta_pending.is_some() || cloud.inventory_capability_pending {
+            crate::store::atomic_write_durable(path, &json)
+        } else {
+            crate::store::atomic_write(path, &json)
+        }
+    })();
     if let Err(error) = saved {
         eprintln!("cloud: could not save local sync state ({error})");
         return false;
     }
+    cloud.applied_meta_pending = None;
+    cloud.inventory_capability_pending = false;
     if retire {
         for intents in cloud.asset_install_intents.iter_mut().chain(cloud.page_install_intents.iter_mut()) {
             intents.retire_saved();
@@ -3505,23 +3535,128 @@ async fn pull_changes(
     }
 }
 
-/// Mirror the document list (names, pages, templates) for the hosted browser.
-/// Returns whether the relay has acknowledged this exact inventory.
-///
-/// This is a whole-list replace (the cloud PUT swaps the stored blob), so it is
-/// coarse LWW: a concurrent web edit the daemon hasn't pulled yet within the
-/// same window can be overwritten. Accepted under the whole-blob doc-tree LWW
-/// (SYNC-ARCHITECTURE §10); the proper fix is the movable-tree CRDT follow-up
-/// (per-doc merge / changed-only push). pull runs before push each tick to
-/// shrink the window. Docs whose local lastModified is absent serialize without
-/// it and are simply excluded from doc-list LWW (never renamed remotely).
+fn has_native_parent_cycle(docs: &[crate::store::DocEntry]) -> bool {
+    let parents: HashMap<_, _> = docs.iter()
+        .map(|doc| (doc.id.as_str(), doc.parent.as_str())).collect();
+    let mut visited = HashMap::with_capacity(parents.len());
+    for (chain, doc) in docs.iter().enumerate() {
+        let mut id = doc.id.as_str();
+        while let Some(&parent) = parents.get(id) {
+            if let Some(&previous) = visited.get(id) {
+                if previous == chain {
+                    return true;
+                }
+                break;
+            }
+            visited.insert(id, chain);
+            id = parent;
+        }
+    }
+    false
+}
+
+const INVENTORY_REVISION: &str = "x-weft-inventory-revision";
+const INVENTORY_BASE: &str = "x-weft-inventory-base";
+
+fn inventory_revision(response: &reqwest::Response) -> Option<String> {
+    let mut values = response.headers().get_all(INVENTORY_REVISION).iter();
+    let value = values.next()?.to_str().ok()?;
+    (values.next().is_none() && (value == "0" || crate::watch::is_uuid(value)))
+        .then(|| value.to_owned())
+}
+
+fn require_inventory_revision(state_path: &PathBuf, cloud: &mut CloudState) -> bool {
+    if !cloud.inventory_revision_required {
+        cloud.inventory_revision_required = true;
+        cloud.inventory_capability_pending = true;
+    }
+    !cloud.inventory_capability_pending || save(state_path, cloud)
+}
+
+async fn pin_inventory(
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    cloud: &mut CloudState,
+    state_path: &PathBuf,
+) -> bool {
+    if cloud.inventory_capability_pending && !save(state_path, cloud) {
+        return false;
+    }
+    if cloud.inventory_protocol.is_some() {
+        return true;
+    }
+    let Ok(response) = client.head(format!("{}/api/documents", config.url))
+        .header("x-device-token", &config.token).send().await
+    else {
+        return false;
+    };
+    if response.status().is_success() {
+        if let Some(revision) = inventory_revision(&response) {
+            cloud.inventory_protocol = Some(InventoryProtocol::Guarded(revision));
+            return require_inventory_revision(state_path, cloud);
+        }
+    }
+    // Older routers either leave HEAD unsupported or automatically use the
+    // ordinary GET route. After a revision has been seen, neither is safe.
+    if !cloud.inventory_revision_required
+        && !response.headers().contains_key(INVENTORY_REVISION)
+        && matches!(response.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED)
+    {
+        cloud.inventory_protocol = Some(InventoryProtocol::Legacy);
+        return true;
+    }
+    false
+}
+
+/// Upload a complete native catalogue. The relay uses the previous inventory
+/// from this pairing to distinguish a tablet deletion from a missing download.
+/// A guarded upload pins that inventory before reading the native files.
 async fn push_documents(
     state: &AppState,
     client: &reqwest::Client,
     config: &CloudConfig,
+    cloud: &mut CloudState,
+    state_path: &PathBuf,
     exclusions: Option<&std::collections::HashSet<String>>,
 ) -> bool {
-    let mut docs = state.store.list_documents();
+    if !pin_inventory(client, config, cloud, state_path).await {
+        return false;
+    }
+    let base = match &cloud.inventory_protocol {
+        Some(InventoryProtocol::Guarded(revision)) => Some(revision.clone()),
+        Some(InventoryProtocol::Legacy) => None,
+        None => return false,
+    };
+    let mut docs = match state.store.read_authoritative_documents() {
+        Ok(docs) => docs,
+        Err(error) => {
+            eprintln!("cloud: incomplete native catalogue, deferring inventory ({error})");
+            return false;
+        }
+    };
+    if has_native_parent_cycle(&docs) {
+        eprintln!("cloud: native catalogue contains a folder cycle, deferring inventory");
+        return false;
+    }
+    // A differing observation ends the echo for that stamp even if this
+    // inventory is rejected or the native value later returns to it.
+    for doc in &docs {
+        for (field, value) in [("name", &doc.name), ("parent", &doc.parent)] {
+            let key = format!("{}:{field}", doc.id);
+            if cloud.applied_meta_values.get(&key).is_some_and(|applied| applied != value) {
+                if let Some(applied) = cloud.applied_meta_values.remove(&key) {
+                    if let Some(&stamp) = cloud.applied_meta.get(&key) {
+                        cloud.native_meta_bases.insert(key, (applied, stamp));
+                    }
+                    cloud.applied_meta_pending.get_or_insert_with(|| state.store.xochitl_dir.clone());
+                }
+            }
+        }
+    }
+    if cloud.applied_meta_pending.is_some() && !save(state_path, cloud) {
+        return false;
+    }
     // Selective sync (#54 phase 1): drop excluded docs (and everything under
     // an excluded folder) from the authoritative list push — they vanish
     // from the web library, and the server's own 403 guard backstops any
@@ -3550,38 +3685,85 @@ async fn push_documents(
         .filter(|doc| !doc.native_deleted_pages.is_empty())
         .map(|doc| (&doc.id, &doc.native_deleted_pages))
         .collect();
-    let body = serde_json::json!({
+    let mut metadata_echoes = std::collections::BTreeMap::new();
+    let mut metadata_bases = std::collections::BTreeMap::new();
+    let mut reported_bases = Vec::new();
+    for doc in &docs {
+        for (field, value) in [("name", &doc.name), ("parent", &doc.parent)] {
+            let key = format!("{}:{field}", doc.id);
+            if let Some(base) = cloud.native_meta_bases.get(&key) {
+                if &base.0 != value {
+                    metadata_bases.entry(&doc.id).or_insert_with(std::collections::BTreeMap::new)
+                        .insert(field, base);
+                }
+                reported_bases.push(key);
+            } else if cloud.applied_meta_values.get(&key) == Some(value) {
+                if let Some(&stamp) = cloud.applied_meta.get(&key) {
+                    metadata_echoes.entry(&doc.id).or_insert_with(std::collections::BTreeMap::new)
+                        .insert(field, stamp);
+                }
+            }
+        }
+    }
+    let mut body = serde_json::json!({
         "documents": docs, "excludedInfo": excluded_info, "nativeDeletedPages": native_deleted_pages,
     });
+    if !metadata_echoes.is_empty() {
+        body["nativeMetadataEchoes"] = serde_json::json!(metadata_echoes);
+    }
+    if !metadata_bases.is_empty() {
+        body["nativeMetadataBases"] = serde_json::json!(metadata_bases);
+    }
     // Dedup like every sibling pusher: the list only changes on metadata
     // edits, but this ran on EVERY 15s tick — a full doc-tree PUT each time.
     // Hash the serialized body and skip when nothing moved. In-memory only:
     // a daemon restart re-pushes once (harmless; the server merge is
     // idempotent), which also covers a repointed cloud.
     let payload = body.to_string();
-    let digest = crate::store::sha256_hex(payload.as_bytes());
-    if LAST_DOC_PUSH
+    let digest = (
+        cloud.cloud_identity.clone(),
+        crate::store::sha256_hex(payload.as_bytes()),
+    );
+    if reported_bases.is_empty() && LAST_DOC_PUSH
         .lock()
         .expect("doc-push digest lock")
-        .as_deref()
-        == Some(digest.as_str())
+        .as_ref() == Some(&digest)
     {
         return true;
     }
-    let ok = matches!(
-        client
-            .put(format!("{}/api/documents", config.url))
-            .header("x-device-token", &config.token)
-            .header("x-weft-sync-window", "1")
-            .header("content-type", "application/json")
-            .body(payload)
-            .send()
-            .await,
-        Ok(r) if r.status().is_success()
-    );
-    // commit the digest only on success: a failed PUT must retry next tick
+    let mut request = client
+        .put(format!("{}/api/documents", config.url))
+        .header("x-device-token", &config.token)
+        .header("x-weft-sync-window", "1")
+        .header("content-type", "application/json");
+    if let Some(base) = &base {
+        request = request.header(INVENTORY_BASE, base);
+    }
+    let reply = request.body(payload).send().await;
+    let revision = reply.as_ref().ok().and_then(inventory_revision);
+    let revision_required = cloud.inventory_revision_required || revision.is_some();
+    let durable = revision.is_none() || require_inventory_revision(state_path, cloud);
+    let ok = durable && reply.as_ref().is_ok_and(|response| response.status().is_success())
+        && (!revision_required || revision.is_some());
     if ok {
+        if let Some(revision) = revision {
+            cloud.inventory_protocol = Some(InventoryProtocol::Guarded(revision));
+        }
         *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = Some(digest);
+        if !reported_bases.is_empty() {
+            for key in reported_bases {
+                cloud.native_meta_bases.remove(&key);
+            }
+            cloud.applied_meta_pending.get_or_insert_with(|| state.store.xochitl_dir.clone());
+            save(state_path, cloud);
+        }
+    } else if revision_required || reply.as_ref().is_ok_and(|response| {
+        matches!(response.status(), reqwest::StatusCode::CONFLICT | reqwest::StatusCode::PRECONDITION_REQUIRED)
+    }) {
+        // A stale or uncertain guarded report is discarded. A later caller
+        // can probe and read a fresh native catalogue; no old body is rebased.
+        cloud.inventory_protocol = None;
+        *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = None;
     }
     ok
 }
@@ -3589,7 +3771,7 @@ async fn push_documents(
 /// Digest of the last doc-list body the server ACCEPTED (see push_documents).
 /// Process-lifetime cache, deliberately not persisted: a restart re-pushes
 /// once, which is idempotent and covers a repointed cloud.
-static LAST_DOC_PUSH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static LAST_DOC_PUSH: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
 /// GET /api/sync-exclusions -> the raw excluded ids, or None on ANY error —
 /// callers must treat None as "unknown", never as "empty": an empty set from
@@ -3672,7 +3854,8 @@ fn apply_stamped_metadata(
             .filter(|stamp| *stamp > *cloud.applied_meta.get(key).unwrap_or(&0))
     };
     let name_stamp = pending("name", &name_key);
-    let parent_stamp = pending("parent", &parent_key);
+    let parent_stamp = pending("parent", &parent_key)
+        .filter(|_| store.can_apply_parent(id, parent));
     let mut meta_changed = false;
     if name_stamp.is_some() || parent_stamp.is_some() {
         match store.apply_doc_fields_stamped(
@@ -3681,11 +3864,13 @@ fn apply_stamped_metadata(
             parent_stamp.map(|_| parent),
         ) {
             Ok(changed) => {
-                if let Some(stamp) = name_stamp {
-                    cloud.applied_meta.insert(name_key, stamp);
-                }
-                if let Some(stamp) = parent_stamp {
-                    cloud.applied_meta.insert(parent_key, stamp);
+                for (key, stamp, value) in [(name_key, name_stamp, name), (parent_key, parent_stamp, parent)] {
+                    if let Some(stamp) = stamp {
+                        cloud.native_meta_bases.remove(&key);
+                        cloud.applied_meta_values.insert(key.clone(), value.to_owned());
+                        cloud.applied_meta.insert(key, stamp);
+                        cloud.applied_meta_pending.get_or_insert_with(|| store.xochitl_dir.clone());
+                    }
                 }
                 if changed {
                     eprintln!("cloud: applied stamped meta {id}");
@@ -3723,6 +3908,7 @@ fn apply_stamped_metadata(
         match store.apply_page_template(id, page, template, u64::MAX) {
             Ok(changed) => {
                 cloud.applied_meta.insert(key, stamp);
+                cloud.applied_meta_pending.get_or_insert_with(|| store.xochitl_dir.clone());
                 if changed {
                     eprintln!("cloud: applied stamped template {id}/{page} -> {template}");
                     content_changed = true;
@@ -3743,6 +3929,7 @@ async fn pull_documents(
     client: &reqwest::Client,
     config: &CloudConfig,
     cloud: &mut CloudState,
+    state_path: &PathBuf,
 ) -> bool {
     let url = format!("{}/api/documents", config.url);
     let Ok(r) = client
@@ -3824,7 +4011,18 @@ async fn pull_documents(
                 eprintln!("cloud: created {kind} {id} ({name})");
             }
         }
-        if state.store.apply_doc_meta(id, name, parent, lm) {
+        let unstamped = |field: &str| {
+            !d.get("fieldStamps")
+                .and_then(|stamps| stamps.get(field))
+                .and_then(|value| value.as_u64())
+                .is_some_and(|stamp| stamp > 0)
+        };
+        if state.store.apply_doc_meta(
+            id,
+            unstamped("name").then_some(name),
+            unstamped("parent").then_some(parent),
+            lm,
+        ) {
             eprintln!("cloud: applied doc meta {id} ({name})");
         }
         // Page templates (#60/C): the web picker PATCHes them into the cloud
@@ -3855,6 +4053,11 @@ async fn pull_documents(
             }
         }
         apply_stamped_metadata(&state.store, cloud, d, id, name, parent);
+    }
+    // Finish a document wake with durable acknowledgments even if no
+    // page work or periodic tick runs before the next process restart.
+    if cloud.applied_meta_pending.is_some() {
+        save(state_path, cloud);
     }
     retry_document_reloads(state).await;
     created_any
@@ -3889,6 +4092,7 @@ mod tests {
     #[test]
     fn stamped_metadata_retries_failed_publications_and_completes_equal_content() {
         let (dir, store) = stamped_store();
+        assert!(store.create_folder("folder", "Projects", ""));
         let marker_temp = dir.path().join(format!(".weft-tmp-{STAMP_DOC}.metadata"));
         std::fs::create_dir(&marker_temp).unwrap();
         let document = serde_json::json!({
@@ -3924,6 +4128,336 @@ mod tests {
     }
 
     #[test]
+    fn stamped_folder_move_waits_until_native_descendant_is_detached() {
+        let (dir, store) = stamped_store();
+        let folder = dir.path().join("folder.metadata");
+        std::fs::write(
+            &folder,
+            serde_json::to_vec(&serde_json::json!({
+                "parent": STAMP_DOC, "type": "CollectionType"
+            })).unwrap(),
+        ).unwrap();
+        let document = serde_json::json!({"fieldStamps": {"name": 4, "parent": 5}});
+        let mut cloud = CloudState::default();
+        let apply = |cloud: &mut CloudState| {
+            apply_stamped_metadata(&store, cloud, &document, STAMP_DOC, "Renamed", "folder")
+        };
+        assert_eq!(apply(&mut cloud), (true, false));
+        assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:name")], 4);
+        assert!(!cloud.applied_meta.contains_key(&format!("{STAMP_DOC}:parent")));
+
+        for unsafe_folder in [
+            r#"{"parent":"","type":"DocumentType"}"#,
+            r#"{"parent":"","type":"CollectionType","deleted":true}"#,
+            r#"{"parent":"trash","type":"CollectionType"}"#,
+            r#"{"parent":"missing","type":"CollectionType"}"#,
+        ] {
+            std::fs::write(&folder, unsafe_folder).unwrap();
+            assert_eq!(apply(&mut cloud), (false, false));
+            assert!(!cloud.applied_meta.contains_key(&format!("{STAMP_DOC}:parent")));
+        }
+
+        std::fs::write(&folder, br#"{"parent":"","type":"CollectionType"}"#).unwrap();
+        assert_eq!(apply(&mut cloud), (true, false));
+        assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:parent")], 5);
+    }
+
+    #[tokio::test]
+    async fn inventory_revision_pins_before_capture_and_never_reuses_rejected_body() {
+        use axum::{http::{HeaderMap, StatusCode}, response::IntoResponse, routing::head, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const R1: &str = "10000000-0000-4000-a000-000000000000";
+        const R2: &str = "20000000-0000-4000-a000-000000000000";
+        const R3: &str = "30000000-0000-4000-a000-000000000000";
+        const R4: &str = "40000000-0000-4000-a000-000000000000";
+        let disk = tempfile::tempdir().unwrap();
+        let metadata = disk.path().join("guarded-inventory.metadata");
+        let write = move |name: &str| {
+            let value = serde_json::json!({"type":"CollectionType","parent":"","visibleName":name});
+            std::fs::write(&metadata, value.to_string()).unwrap();
+        };
+        write("Original");
+        let read_write = write.clone();
+        let heads = Arc::new(AtomicUsize::new(0));
+        let observed_heads = heads.clone();
+        let uploads = Arc::new(AtomicUsize::new(0));
+        let observed_uploads = uploads.clone();
+        let relay = Router::new().route("/api/documents", head(move || {
+            let step = observed_heads.fetch_add(1, Ordering::SeqCst);
+            let write = read_write.clone();
+            async move {
+                if let Some((name, revision)) = [
+                    ("Captured", "0"), ("After conflict", R1), ("After unconfirmed commit", R2),
+                ].get(step) {
+                    write(name);
+                    (StatusCode::NO_CONTENT, [(INVENTORY_REVISION, *revision)]).into_response()
+                } else {
+                    StatusCode::METHOD_NOT_ALLOWED.into_response()
+                }
+            }
+        }).put(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+            let step = observed_uploads.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let expected = ["Captured", "After conflict", "After unconfirmed commit", "Later", "Later"][step];
+                assert_eq!(body["documents"][0]["name"], expected);
+                if let Some(base) = ["0", R1, R2, R3].get(step) {
+                    assert_eq!(headers[INVENTORY_BASE], *base);
+                    assert_eq!(headers["x-device-token"], "paired");
+                } else {
+                    assert!(!headers.contains_key(INVENTORY_BASE));
+                    assert_eq!(headers["x-device-token"], "repaired");
+                }
+                match step {
+                    0 => (StatusCode::CONFLICT, Json(serde_json::json!({"reason":"stale-inventory"}))).into_response(),
+                    1 => StatusCode::OK.into_response(), // Commit occurred, revision acknowledgment was lost.
+                    2 => (StatusCode::OK, [(INVENTORY_REVISION, R3)]).into_response(),
+                    3 => (StatusCode::OK, [(INVENTORY_REVISION, R4)]).into_response(),
+                    _ => StatusCode::OK.into_response(),
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "paired".into(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let state = AppState {
+            store: Store::new(disk.path().into()), dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: disk.path().into(),
+        };
+        let state_path = disk.path().join("cloud-state.json");
+        let client = reqwest::Client::new();
+        let identity = cloud_identity(&config);
+        let mut cloud = reconcile_state_identity(CloudState::default(), &identity);
+
+        for expected in 1..=2 {
+            assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+            assert_eq!(uploads.load(Ordering::SeqCst), expected);
+        }
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 3);
+        assert_eq!(heads.load(Ordering::SeqCst), 3);
+
+        write("Later");
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(heads.load(Ordering::SeqCst), 3);
+        let disk_state = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let mut restarted = reconcile_state_identity(disk_state, &identity);
+        assert!(restarted.inventory_revision_required);
+        assert!(!push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 4);
+
+        config.token = "repaired".into();
+        let mut repaired = reconcile_state_identity(restarted, &cloud_identity(&config));
+        assert!(!repaired.inventory_revision_required);
+        assert!(push_documents(&state, &client, &config, &mut repaired, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 5);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn inventory_push_waits_for_complete_acyclic_native_catalogue() {
+        use axum::{routing::put, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let uploads = Arc::new(AtomicUsize::new(0));
+        let seen = uploads.clone();
+        let relay = Router::new().route("/api/documents", put(move |Json(body): Json<serde_json::Value>| {
+            let expected = ["First", "Renamed"][seen.fetch_add(1, Ordering::SeqCst)];
+            async move {
+                let docs = body["documents"].as_array().unwrap();
+                assert!(docs.iter().any(|doc| doc["id"] == "inventory-first" && doc["name"] == expected));
+                assert!(docs.iter().any(|doc| doc["id"] == "inventory-second"));
+                assert!(docs.iter().any(|doc| doc["id"] == "inventory-unsupported"));
+                assert!(!docs.iter().any(|doc| doc["id"] == "inventory-deleted" || doc["id"] == "inventory-trashed"));
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "inventory-fixture".into(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let disk = tempfile::tempdir().unwrap();
+        let write = |id: &str, bytes: &str| std::fs::write(
+            disk.path().join(format!("{id}.metadata")), bytes,
+        ).unwrap();
+        write("inventory-first", r#"{"type":"CollectionType","parent":"","visibleName":"First"}"#);
+        write("inventory-second", r#"{"type":"CollectionType","parent":"inventory-first"}"#);
+        write("inventory-unsupported", r#"{"type":"FutureType","parent":""}"#);
+        write("inventory-deleted", r#"{"type":"DocumentType","deleted":true}"#);
+        write("inventory-trashed", r#"{"type":"DocumentType","parent":"trash"}"#);
+        write(".weft-tmp-inventory-first", "incomplete staging");
+        let state = AppState {
+            store: Store::new(disk.path().into()), dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: disk.path().into(),
+        };
+        let state_path = disk.path().join("cloud-state.json");
+        let client = reqwest::Client::new();
+        let mut cloud = reconcile_state_identity(CloudState::default(), &cloud_identity(&config));
+        let key = "inventory-first:name";
+        cloud.applied_meta_values.insert(key.into(), "First".into());
+        cloud.applied_meta.insert(key.into(), 5);
+
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+
+        write("inventory-first", r#"{"type":"CollectionType","parent":"inventory-second","visibleName":"Renamed"}"#);
+        let excluded = ["inventory-second".to_owned()].into_iter().collect();
+        assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, Some(&excluded)).await);
+        assert_eq!(cloud.applied_meta_values[key], "First");
+
+        write("inventory-first", r#"{"type":"CollectionType","parent":"","visibleName":"Renamed"}"#);
+        write("inventory-second", "{");
+        assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(cloud.applied_meta_values[key], "First");
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+
+        let obstruction = disk.path().join("inventory-second.metadata");
+        std::fs::remove_file(&obstruction).unwrap();
+        std::fs::create_dir(&obstruction).unwrap();
+        assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir(obstruction).unwrap();
+
+        write("inventory-second", r#"{"type":"CollectionType","parent":"inventory-first"}"#);
+        assert!(push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        assert_eq!(uploads.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn document_wake_persists_stamps_for_restart_but_not_repair() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let observations = pushes.clone();
+        let reads = pushes.clone();
+        let relay = Router::new().route(
+            "/api/documents",
+            get(move || {
+                let newer = reads.load(Ordering::SeqCst) >= 4;
+                async move {
+                    Json(serde_json::json!({"documents": [{
+                        "id": STAMP_DOC,
+                        "name": "Weft title",
+                        "parent": if newer { "" } else { "weft-folder" },
+                        "lastModified": 20_000,
+                        "fieldStamps": {"name": 1, "parent": if newer { 3 } else { 2 }}
+                    }]}))
+                }
+            })
+            .put(move |Json(body): Json<serde_json::Value>| {
+                let step = observations.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let doc = body["documents"].as_array().unwrap()
+                        .iter().find(|doc| doc["id"] == STAMP_DOC).unwrap();
+                    assert_eq!(doc["name"], "Offline title");
+                    assert_eq!(doc["lastModified"], 21_000);
+                    match step {
+                        0 => {
+                            assert_eq!(doc["parent"], "weft-folder");
+                            assert_eq!(body["nativeMetadataEchoes"][STAMP_DOC], serde_json::json!({"parent": 2}));
+                            assert_eq!(body["nativeMetadataBases"][STAMP_DOC], serde_json::json!({"name": ["Weft title", 1]}));
+                        }
+                        1 | 2 => {
+                            assert_eq!(doc["parent"], "offline-folder");
+                            assert!(body.get("nativeMetadataEchoes").is_none());
+                            assert_eq!(body["nativeMetadataBases"][STAMP_DOC], serde_json::json!({"parent": ["weft-folder", 2]}));
+                        }
+                        3 => {
+                            assert_eq!(doc["parent"], "weft-folder");
+                            assert!(body.get("nativeMetadataEchoes").is_none());
+                            assert!(body.get("nativeMetadataBases").is_none());
+                        }
+                        _ => panic!("unexpected catalogue upload"),
+                    }
+                    if step == 1 { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "first-pairing".into(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let (dir, store) = stamped_store();
+        assert!(store.create_folder("weft-folder", "Weft destination", ""));
+        assert!(store.create_folder("offline-folder", "Offline destination", ""));
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: dir.path().to_path_buf(),
+        };
+        let state_path = dir.path().join("cloud-state.json");
+        let client = reqwest::Client::new();
+        let mut cloud = reconcile_state_identity(CloudState::default(), &cloud_identity(&config));
+
+        // A successful native apply is remembered even while saving state fails.
+        std::fs::create_dir(&state_path).unwrap();
+        pull_documents(&state, &client, &config, &mut cloud, &state_path).await;
+        assert!(cloud.applied_meta_pending.is_some());
+        assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        std::fs::remove_dir(&state_path).unwrap();
+        pull_documents(&state, &client, &config, &mut cloud, &state_path).await;
+        assert!(cloud.applied_meta_pending.is_none());
+
+        let metadata = dir.path().join(format!("{STAMP_DOC}.metadata"));
+        let restored = || serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let mut restarted = reconcile_state_identity(restored(), &cloud_identity(&config));
+
+        // A prior Weft move is still on disk after a newer native rename.
+        // Report the raw parent but flag its exact applied stamp.
+        std::fs::write(
+            &metadata,
+            br#"{"visibleName":"Offline title","parent":"weft-folder","lastModified":"21000","version":9}"#,
+        ).unwrap();
+        assert!(push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        let native = br#"{"visibleName":"Offline title","parent":"offline-folder","lastModified":"21000","version":9}"#;
+        std::fs::write(&metadata, native).unwrap();
+        assert!(!push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        // The failed PUT has not changed the relay, but the original echo was
+        // invalidated durably. Pulling the already acknowledged stamp cannot
+        // reinstate it before retry or a genuine move back to the first folder.
+        let mut restarted = reconcile_state_identity(restored(), &cloud_identity(&config));
+        assert!(!restarted.applied_meta_values.contains_key(&format!("{STAMP_DOC}:parent")));
+        assert_eq!(restarted.applied_meta[&format!("{STAMP_DOC}:parent")], 2);
+        assert_eq!(restarted.native_meta_bases[&format!("{STAMP_DOC}:parent")], ("weft-folder".into(), 2));
+        pull_documents(&state, &client, &config, &mut restarted, &state_path).await;
+        assert_eq!(std::fs::read(&metadata).unwrap(), native);
+        assert!(push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        std::fs::write(
+            &metadata,
+            br#"{"visibleName":"Offline title","parent":"weft-folder","lastModified":"21000","version":10}"#,
+        ).unwrap();
+        assert!(push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        assert_eq!(pushes.load(Ordering::SeqCst), 4);
+        let saved: CloudState = restored();
+        assert!(saved.native_meta_bases.is_empty());
+
+        // A higher relay stamp still supersedes the local divergence.
+        pull_documents(&state, &client, &config, &mut restarted, &state_path).await;
+        let fields: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+        assert_eq!(fields["parent"], "");
+        assert_eq!(fields["visibleName"], "Offline title");
+
+        config.token = "second-pairing".into();
+        let mut repaired = reconcile_state_identity(restored(), &cloud_identity(&config));
+        assert!(repaired.applied_meta.is_empty());
+        assert!(repaired.applied_meta_values.is_empty());
+        pull_documents(&state, &client, &config, &mut repaired, &state_path).await;
+        let fields: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+        assert_eq!(fields["parent"], "");
+        assert_eq!(fields["visibleName"], "Weft title");
+        assert_eq!(fields["lastModified"], "21000");
+        server.abort();
+    }
+
+    #[test]
     fn successful_no_change_acknowledges_a_stamp_without_mutation() {
         let (dir, store) = stamped_store();
         let metadata = dir.path().join(format!("{STAMP_DOC}.metadata"));
@@ -3936,6 +4470,8 @@ mod tests {
         );
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:name")], 4);
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:parent")], 5);
+        assert_eq!(cloud.applied_meta_values[&format!("{STAMP_DOC}:name")], "Original");
+        assert_eq!(cloud.applied_meta_values[&format!("{STAMP_DOC}:parent")], "");
         assert_eq!(std::fs::read(metadata).unwrap(), before);
     }
 
