@@ -35,7 +35,8 @@ compatibility still need validation.
    under **Settings → General settings → Storage**. Make sure any cloud-only
    files you want to protect are downloaded onto the tablet first. A file can
    appear in My files without the USB server being able to export it.
-2. With Bun installed, choose a **new** folder for your backup and run:
+2. With Bun installed, run the backup command in your terminal. Choose a **new**
+   folder for the backup.
 
    ```sh
    bunx @bxff/weft backup --output "$HOME/reMarkable backup"

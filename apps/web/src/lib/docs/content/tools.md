@@ -25,7 +25,7 @@ Use [`weft-notebook`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#n
 <a id="read-and-write-a-rm-page"></a>
 [`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) reads and writes reMarkable v6 pages in JavaScript. Install it with `npm install @bxff/rm-format`. The [Node.js example](https://github.com/bxff/weft/tree/main/packages/rm-format) reads the layers from a page and writes a copy.
 
-[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) is the setup and USB backup CLI. Run it with Bun. To back up your notebooks to a new folder, enable the tablet’s USB web interface and run:
+[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) is the setup and USB backup CLI. With Bun installed, enable the tablet’s USB web interface and run the backup command. Choose a new folder for the backup.
 
 ```sh
 bunx @bxff/weft backup --output "$HOME/reMarkable backup"
