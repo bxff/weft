@@ -11,7 +11,12 @@
 // to the device's native 32. Every ink<->px conversion flows through this
 // one constant; changing it requires bumping PROJECTION_VERSION so existing
 // web-authored ink re-projects at the new ratio.
-export const RM_SCALE = 144 / 226
+const editorDpi = 144
+const nativeDpi = 226
+export const RM_SCALE = editorDpi / nativeDpi
+
+/** Keep the full camera precision when converting a sampling lattice. */
+export const paperProRasterScale = (zoom: number) => zoom * editorDpi / nativeDpi
 
 export type RmBrush =
     | 'fineliner'

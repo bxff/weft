@@ -20,3 +20,15 @@ This entry point renders a settled camera from stroke data. A viewer that retain
 On Paper Pro firmware 3.29.1.0, the Pencil and Ballpoint fills use the same 512 lookup bytes published as `stb__perlin_randtab` in stb_perlin.h. The table holds 256 values twice. Weft takes those values from the [pinned upstream source](https://github.com/nothings/stb/blob/6b5799bae8a1fe3792691ef4b72ae26434c3e799/stb_perlin.h) under the [included MIT license](./stb-LICENSE.txt).
 
 The fill interpolates four lookup values in two dimensions. It samples grain at three scales in page coordinates and once along and across the stroke. Pressure sets the threshold for depositing ink. Weft generates the grain from those inputs at render time. Rendering requires no brush texture file or tablet binary.
+
+## Notes editor preview
+
+Append `?paperProInk=1` to a Notes page URL to try the worker-backed paint
+surface on blank notebook sheets. Imported strokes retain their tldraw shape
+records for editing and sync. A visible native ink stack can use the surface
+when it sits below other visible shapes. Templates, PDF backdrops, interleaved
+shapes and unsupported transforms use the editor's existing shape paint.
+
+The worker consumes original stroke records in document order. During zoom
+the editor samples retained ink at the live camera scale. On release it
+publishes a fresh raster at the screen's device pixel ratio.

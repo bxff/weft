@@ -10,6 +10,8 @@ import {
     type RmBrush,
 } from '@weft/rm-ink'
 
+import { paperProPaint } from './ink-ownership'
+
 type Pt = { x: number; y: number }
 
 // This additional paint cache initially stores bounds only.
@@ -36,6 +38,7 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
     }
 
     override component(shape: TLDrawShape) {
+        if (shape.meta.rmPointData && paperProPaint(this.editor).get()) return <></>
         return this.tabletInk(shape, true)?.element ?? super.component(shape)
     }
 

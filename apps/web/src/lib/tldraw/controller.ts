@@ -4,6 +4,8 @@
  * editor. Programmatic editor writes go through mergeRemoteChanges (see remote).
  */
 
+import { readViewerInkArgb, type NativeStroke } from '@weft/rm-ink/paper-pro'
+
 import { getAuthToken, guardedBearer, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope, type GuardedPageScope } from '../auth'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
 import { apiBase, connection, isManagedHosted } from '../settings'
@@ -73,6 +75,7 @@ import {
     paragraphStyleShadows,
     END_MARKER,
     Pen,
+    PenColor,
     type Line,
     type Text,
     writeBlocks,
@@ -680,6 +683,7 @@ export class StudioController {
         }
         this.registerImageDrop()
         this.renderInitial()
+        this.onPaperProInkImported?.()
         lap('render')
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
@@ -1557,6 +1561,55 @@ export class StudioController {
 
     private readonly inkLineSources = new Map<string, Line>()
     private readonly inkImageQuads = new Map<string, readonly number[]>()
+
+    onPaperProInkImported?: () => void
+    private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number }>()
+    private paintColors?: { document: OfflineSession['document']; values: Map<Line, number | undefined> }
+
+    /** Original native records for an ordered ink layer beneath ordinary shapes. */
+    paperProInkScene(): NativeStroke[] | undefined {
+        if (!this.session || this.disposed) return
+        const keys = new Map([...this.inkShapes].map(([key, id]) => [id, key]))
+        const document = this.session.document
+        if (this.paintColors?.document !== document) {
+            const values = new Map<Line, number | undefined>()
+            for (const b of document.blocks) {
+                if (b.type === 'sceneLineItem' && b.line?.color === PenColor.HIGHLIGHT) {
+                    values.set(b.line, readViewerInkArgb(b.extraValueData))
+                }
+            }
+            this.paintColors = { document, values }
+        }
+        const strokes: NativeStroke[] = []
+        let aboveInk = false
+        for (const shape of this.editor.getCurrentPageShapesSorted()) {
+            if (!shape.opacity) continue
+            const key = keys.get(shape.id)
+            const line = key && this.inkLineSources.get(key)
+            if (!line) {
+                if (shape.meta.rmBrush) return
+                aboveInk = true
+                continue
+            }
+            if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
+                shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
+            let origin = this.nativePaintBounds.get(line)
+            if (!origin) {
+                origin = { x: Infinity, y: Infinity }
+                for (const p of line.points) {
+                    origin.x = Math.min(origin.x, p.x)
+                    origin.y = Math.min(origin.y, p.y)
+                }
+                this.nativePaintBounds.set(line, origin)
+            }
+            const { x, y } = origin
+            const dx = (shape.x - x * RM_SCALE) / RM_SCALE
+            const dy = (shape.y - y * RM_SCALE) / RM_SCALE
+            const placed = dx || dy ? { ...line, points: line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })) } : line
+            strokes.push({ line: placed, argb: this.paintColors.values.get(line) })
+        }
+        return strokes
+    }
 
     private dropInkBinding(key: string): void {
         this.inkShapes.delete(key)

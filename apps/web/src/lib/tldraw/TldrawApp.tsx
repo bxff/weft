@@ -3,6 +3,8 @@
  * (border, reMarkable template underlay, PDF underlay, sync status).
  */
 
+import { PaperProInk } from './PaperProInk'
+
 import type { LabelDraftState } from './label-drafts'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
@@ -831,10 +833,19 @@ function PageChrome({
 }
 
 const CanvasPageContext = createContext<React.ComponentProps<typeof PageChrome> | null>(null)
+const InkControllerContext = createContext<StudioController | null>(null)
 
 function CanvasPageChrome() {
     const page = useContext(CanvasPageContext)
-    return page ? <><PageChrome {...page} /><TabletWidthGuides geo={page.geo} /></> : null
+    const controller = useContext(InkControllerContext)
+    const meta = page?.meta ?? controller?.pageMeta
+    const blank = meta && pdfSourcePageIndex(meta) === null && (!meta.template || meta.template === 'Blank')
+    return <>
+        {page && <PageChrome {...page} />}
+        {controller && blank && (!page?.templatePreview || page.templatePreview === 'Blank') &&
+            <PaperProInk controller={controller} />}
+        {page && <TabletWidthGuides geo={page.geo} />}
+    </>
 }
 
 /** Layer list: visibility eyes + active-layer selection + add. */
@@ -1541,6 +1552,8 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 falls back to gif/webp/svg/video). Here they gate the file
                 picker/paste/drop to the only image types RM + our asset path
                 support. */}
+            <InkControllerContext.Provider value={typeof window !== 'undefined' &&
+                new URLSearchParams(window.location.search).get('paperProInk') === '1' ? controller : null}>
             <CanvasPageContext.Provider value={underlay}>
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
@@ -1559,6 +1572,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                     {dock}
                 </Tldraw>
             </CanvasPageContext.Provider>
+            </InkControllerContext.Provider>
             </div>
             {pageBlocked && (openProblem === null ? (
                 <div role="status" className={switchingPage
