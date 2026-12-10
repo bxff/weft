@@ -3,6 +3,8 @@
 use super::*;
 
 mod catalogue;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) mod stock_apply;
 
 const RECEIPT: &str = "reconciliation.json";
 const NATIVE_HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
@@ -320,7 +322,7 @@ fn plan(
     Ok((transfers, held))
 }
 
-fn belongs(path: &Path, id: &str) -> bool {
+pub(super) fn belongs(path: &Path, id: &str) -> bool {
     let first = path
         .iter()
         .next()

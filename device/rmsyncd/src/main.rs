@@ -344,6 +344,12 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--apply-stock-migration")
+        && !(flag("--stock-broker") && flag("--isolated-stock-library"))
+    {
+        eprintln!("rmsyncd: --apply-stock-migration requires an isolated stock broker");
+        std::process::exit(78);
+    }
     if flag("--isolated-stock-library") && !flag("--stock-broker") {
         eprintln!("rmsyncd: --isolated-stock-library requires --stock-broker");
         std::process::exit(78);
@@ -366,7 +372,20 @@ async fn main() {
                     eprintln!("rmsyncd: --isolated-stock-library requires an absolute working-copy path");
                     std::process::exit(78);
                 }
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref()).await {
+                let migration = flag("--apply-stock-migration").then(|| {
+                    let (Some(base), Some(base_sha256), Some(observed), Some(observed_sha256)) = (
+                        arg("--base-migration"), arg("--base-sha256"),
+                        arg("--observed-migration"), arg("--observed-sha256"),
+                    ) else {
+                        eprintln!("rmsyncd: --apply-stock-migration requires both migration paths and SHA-256 digests");
+                        std::process::exit(78);
+                    };
+                    native_capture::migration::StockMigration {
+                        base: base.into(), base_sha256,
+                        observed: observed.into(), observed_sha256,
+                    }
+                });
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration).await {
                     eprintln!("stock broker stopped: {error}");
                     std::process::exit(1);
                 }

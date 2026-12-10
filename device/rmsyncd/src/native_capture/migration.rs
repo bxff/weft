@@ -6,11 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod reconcile;
 pub(crate) use reconcile::reconcile;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) use reconcile::stock_apply::{apply_to_stock, StockMigration};
 
 const MANIFEST: &str = "migration.json";
 const MANIFEST_LIMIT: u64 = 64 << 20;
 
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Entry {
     Directory,
@@ -230,6 +232,7 @@ fn scan(source: &CaptureDirectory, destination: Option<&File>) -> io::Result<Inv
         Path::new(""),
         destination,
         &mut files,
+        None,
     )?;
     source.check_path()?;
     Ok(files)
@@ -241,6 +244,7 @@ fn scan_directory(
     relative: &Path,
     destination: Option<&File>,
     files: &mut Inventory,
+    document: Option<&str>,
 ) -> io::Result<()> {
     let before = FileStamp::from_metadata(&source.metadata()?);
     #[cfg(target_os = "linux")]
@@ -254,13 +258,16 @@ fn scan_directory(
             return Err(invalid("migration filename is not UTF-8"));
         }
         let path = relative.join(&name);
+        if document.is_some_and(|id| !reconcile::belongs(&path, id)) {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             let child = optional_directory(source, &name)?
                 .ok_or_else(|| invalid("migration directory disappeared"))?;
             let target = destination
                 .map(|parent| child_directory(parent, &name))
                 .transpose()?;
-            scan_directory(&child, &named.join(&name), &path, target.as_ref(), files)?;
+            scan_directory(&child, &named.join(&name), &path, target.as_ref(), files, None)?;
             files.insert(path, Entry::Directory);
         } else {
             let input = regular_file(source, &name, i64::MAX as u64)?;

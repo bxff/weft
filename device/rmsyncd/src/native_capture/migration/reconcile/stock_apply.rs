@@ -1,0 +1,343 @@
+//! Install sealed editor changes before the isolated stock worker can write.
+
+use super::*;
+
+pub(crate) struct StockMigration {
+    pub base: PathBuf,
+    pub base_sha256: String,
+    pub observed: PathBuf,
+    pub observed_sha256: String,
+}
+
+pub(crate) fn apply_to_stock(
+    migration: &StockMigration,
+    editor: (&Path, &File),
+    stock: (&Path, &File),
+    journal: &Path,
+    check_session: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    if !is_digest(&migration.base_sha256) || !is_digest(&migration.observed_sha256) {
+        return Err(invalid("expected both migration receipt digests"));
+    }
+    let copy = |root: (&Path, &File)| -> io::Result<CaptureDirectory> {
+        Ok(CaptureDirectory {
+            path: root.0.to_owned(),
+            file: root.1.try_clone()?,
+        })
+    };
+    let editor = copy(editor)?;
+    let stock = copy(stock)?;
+    let journal = CaptureDirectory::open(journal)?;
+    check_roots(&[&stock, &journal], &editor.path)?;
+    require_private(&journal.file, "stock apply journal must be private")?;
+    mounts::require_same_mount(&journal.file, &stock.file)?;
+    let _lock = InboxLock::take(&journal.file)?;
+    let journal_fd = PathBuf::from(format!("/proc/self/fd/{}", journal.file.as_raw_fd()));
+    let plan_id = format!("{}-{}", migration.base_sha256, migration.observed_sha256);
+    let done = format!("complete-v1-{plan_id}");
+    match read_small(&journal.file, OsStr::new(&done), 1) {
+        Ok(bytes) if bytes == b"1" => return journal.file.sync_all(),
+        Ok(_) => return Err(invalid("invalid stock migration completion")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+
+    let base = Archive::open(&migration.base, &editor.path, Some(&migration.base_sha256))?;
+    let observed = Archive::open(
+        &migration.observed,
+        &editor.path,
+        Some(&migration.observed_sha256),
+    )?;
+    check_roots(
+        &[&stock, &base.root, &observed.root, &journal],
+        &editor.path,
+    )?;
+    let (transfers, _) = plan(&base, &observed)?;
+    let mut held = false;
+    for (id, transfer) in transfers {
+        if !matches!(transfer.direction, Direction::ToStock) {
+            continue;
+        }
+        // Keep stock's metadata and index. The frozen plan already checked
+        // that any incidental editor metadata changes were activity timestamps.
+        let mut pages = transfer
+            .paths
+            .iter()
+            .filter(|path| path.extension() == Some(OsStr::new("rm")));
+        let (Some(path), None) = (pages.next(), pages.next()) else {
+            continue;
+        };
+        let receipt_name = format!("installed-{plan_id}-{id}");
+        let receipt_path = journal_fd.join(&receipt_name);
+        // The sealed inputs and their pinned digests are the durable intent.
+        // An installed receipt prevents replay after stock has edited the page.
+        let receipt = serde_json::to_vec(&(
+            path,
+            &observed.record.stock[path],
+            &observed.record.editor[path],
+        ))?;
+        match read_small(&journal.file, OsStr::new(&receipt_name), MANIFEST_LIMIT) {
+            Ok(saved) if saved == receipt => {
+                journal.file.sync_all()?;
+                continue;
+            }
+            Ok(_) => return Err(invalid("stock apply receipt does not match")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+
+        let before = document_files(&observed.record.stock, &id);
+        let mut after = before.clone();
+        after.insert(path.clone(), observed.record.editor[path].clone());
+        let stock_files = scan_document(&stock, &id)?;
+        let page = path.file_stem().and_then(OsStr::to_str).unwrap_or_default();
+        let already_installed = stock_files == after;
+        if !already_installed && stock_files != before {
+            eprintln!("stock broker: retained migration diverged for {id}");
+            held = true;
+            continue;
+        }
+        let parent = open_parent(&stock, path)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("missing stock page name"))?;
+        if already_installed {
+            // Recover an interrupted install before the stock process starts.
+            regular_file(&parent, name, MAX_PAGE_BYTES)?.sync_all()?;
+        } else {
+            let bytes = read_page(&observed.editor, &observed.record.editor, path)?
+                .ok_or_else(|| invalid("missing retained editor page"))?;
+            let preflight = || {
+                let matching_editor = scan_document(&editor, &id)?
+                    == document_files(&observed.record.editor, &id)
+                    && same_page_ancestry(&observed.editor, &editor, &stock, &id, page);
+                let matching_stock = scan_document(&stock, &id)? == before;
+                check_directory_path(&parent, &stock.path.join(&id))?;
+                check_session()?;
+                Ok(matching_editor && matching_stock)
+            };
+            if !install(&journal.file, &journal_fd, &parent, name, &bytes, preflight)? {
+                eprintln!("stock broker: retained migration diverged for {id}");
+                held = true;
+                continue;
+            }
+        }
+        parent.sync_all()?;
+        if scan_document(&stock, &id)? != after {
+            return Err(invalid("stock document changed while recording install"));
+        }
+        stock.check_path()?;
+        journal.check_path()?;
+        crate::store::atomic_write_durable(&receipt_path, &receipt)?;
+    }
+    if !held {
+        crate::store::atomic_write_durable(&journal_fd.join(done), b"1")?;
+    }
+    Ok(())
+}
+
+fn document_files(inventory: &Inventory, id: &str) -> Inventory {
+    inventory
+        .iter()
+        .filter(|(path, _)| belongs(path, id))
+        .map(|(path, entry)| (path.clone(), entry.clone()))
+        .collect()
+}
+
+fn scan_document(root: &CaptureDirectory, id: &str) -> io::Result<Inventory> {
+    let mut files = BTreeMap::new();
+    scan_directory(
+        &root.file,
+        &root.path,
+        Path::new(""),
+        None,
+        &mut files,
+        Some(id),
+    )?;
+    root.check_path()?;
+    Ok(files)
+}
+
+fn install(
+    journal: &File,
+    journal_fd: &Path,
+    parent: &File,
+    name: &OsStr,
+    bytes: &[u8],
+    preflight: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if free_bytes(journal)?.saturating_sub(STOCK_FREE_RESERVE) < bytes.len() as u64 {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".install-")
+        .tempfile_in(journal_fd)?;
+    let original = regular_file(parent, name, MAX_PAGE_BYTES)?.metadata()?;
+    let stamp = FileStamp::from_metadata(&original);
+    temp.as_file().set_permissions(original.permissions())?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    if !preflight()?
+        || FileStamp::from_metadata(&regular_file(parent, name, MAX_PAGE_BYTES)?.metadata()?)
+            != stamp
+    {
+        return Ok(false);
+    }
+    temp.persist(PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name))
+        .map_err(|error| error.error)?;
+    journal.sync_all()?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn stock_install_holds_changed_pages_and_recovers_without_replaying() {
+        const DOC: &str = "11111111-1111-4111-a111-111111111111";
+        const PAGE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        // Keep the scene from a real page and add two simple linked lines.
+        let mut before = include_bytes!("../../../../../../fixtures/ferrari-bridge-real-page.rm")
+            [..424]
+            .to_vec();
+        let line = |id, left_author, left| {
+            let mut body = vec![
+                0x1f,
+                0,
+                11,
+                0x2f,
+                1,
+                id,
+                0x3f,
+                left_author,
+                left,
+                0x4f,
+                0,
+                0,
+                0x54,
+                0,
+                0,
+                0,
+                0,
+                0x6c,
+                47,
+                0,
+                0,
+                0,
+                3,
+                0x14,
+                0,
+                0,
+                0,
+                0,
+                0x24,
+                0,
+                0,
+                0,
+                0,
+                0x38,
+            ];
+            body.extend([0; 8]);
+            body.extend([0x44, 0, 0, 0, 0, 0x5c, 14, 0, 0, 0]);
+            body.extend([0; 14]);
+            body.extend([0x6f, 1, id]);
+            let mut block = (body.len() as u32).to_le_bytes().to_vec();
+            block.extend([0, 2, 2, 5]);
+            block.extend(body);
+            block
+        };
+        before.extend(line(14, 0, 0));
+        let mut after = before.clone();
+        after.extend(line(15, 1, 14));
+        assert!(retains_page(&before, &after));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let path = Path::new(DOC).join(format!("{PAGE}.rm"));
+        let library = |name: &str| {
+            let root = root.join(name);
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(root.join(DOC)).unwrap();
+            fs::write(
+                root.join(format!("{DOC}.metadata")),
+                br#"{"type":"DocumentType","parent":"","lastModified":"1"}"#,
+            )
+            .unwrap();
+            fs::write(
+                root.join(format!("{DOC}.content")),
+                format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#),
+            )
+            .unwrap();
+            fs::write(root.join(&path), &before).unwrap();
+            fs::write(root.join(".tree"), b"stock index").unwrap();
+            root
+        };
+        let editor = library("editor");
+        let stock = library("stock");
+        let archives = root.join("archives");
+        let journal = root.join("journal");
+        for directory in [&archives, &journal] {
+            fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
+        }
+        let base = prepare(&archives, &editor, &stock, &root.join("live"), DOC).unwrap();
+        fs::write(editor.join(&path), &after).unwrap();
+        fs::write(
+            editor.join(format!("{DOC}.metadata")),
+            br#"{"type":"DocumentType","parent":"","lastModified":"2"}"#,
+        )
+        .unwrap();
+        let observed = prepare(&archives, &editor, &stock, &root.join("live"), PAGE).unwrap();
+        let migration = StockMigration {
+            base: base.directory,
+            base_sha256: base.manifest_sha256,
+            observed: observed.directory,
+            observed_sha256: observed.manifest_sha256,
+        };
+        let apply = |check_session: &dyn Fn() -> io::Result<()>| {
+            apply_to_stock(
+                &migration,
+                (&editor, &directory(&editor).unwrap()),
+                (&stock, &directory(&stock).unwrap()),
+                &journal,
+                check_session,
+            )
+            .unwrap()
+        };
+
+        let installed = stock.join(path);
+        let active = || Ok(());
+        apply(&|| fs::write(&installed, b"independent stock head"));
+        assert_eq!(fs::read(&installed).unwrap(), b"independent stock head");
+        fs::write(&installed, before).unwrap();
+        apply(&active);
+        assert_eq!(fs::read(&installed).unwrap(), after);
+        assert_eq!(fs::read(stock.join(".tree")).unwrap(), b"stock index");
+        assert_eq!(
+            fs::read(stock.join(format!("{DOC}.metadata"))).unwrap(),
+            br#"{"type":"DocumentType","parent":"","lastModified":"1"}"#
+        );
+        let receipt = fs::read_dir(&journal)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("installed-")
+            })
+            .unwrap();
+        fs::remove_file(receipt.path()).unwrap();
+        fs::remove_file(journal.join(format!(
+            "complete-v1-{}-{}",
+            migration.base_sha256, migration.observed_sha256
+        )))
+        .unwrap();
+        apply(&active);
+        assert!(receipt.path().is_file());
+        fs::write(&installed, b"newer stock head").unwrap();
+        apply(&active);
+        assert_eq!(fs::read(installed).unwrap(), b"newer stock head");
+    }
+}

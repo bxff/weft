@@ -33,6 +33,8 @@ The migration command publishes its two archives and manifest together. A retry 
 
 The first offline reconciliation pass uses the saved receipt digests to verify both generations. It carries supported one-sided ink additions into a fresh pair of working copies and records which notebooks need review. It preserves each side’s stock index and files outside the transferred pages and their activity timestamps.
 
+On startup, the isolated broker can install a verified ink change from two saved migration generations into stock’s working copy. It checks the current editor copy and the stock notebook before replacing the selected page. The stock worker starts after the write is recorded. On restart, the broker can confirm an interrupted write from the installed bytes and keeps any newer stock edit.
+
 Moves and renames use the last agreed value of each field. The pass checks both proposed folder trees together and holds moves that would create a cycle or lose their destination. A move carries the parent field, so an independent stroke or rename can survive it.
 
 ## Interruptions and conflicts
@@ -50,4 +52,4 @@ Moves and renames use the last agreed value of each field. The pass checks both 
 
 The [native capture tools](native-capture.md#retain-a-sealed-generation) retain changed pages and their image files from independently sealed copies. They verify the archive after a restart. Delivery to either cloud needs its own acknowledgment.
 
-Paired mode still needs a reliable way to close writes on each supported firmware, a durable stock working copy, and a way for people to resolve held changes. On each supported firmware, verify that the isolated stock service can use normal pairing and that the editor can display an incoming change without losing an open page’s pending ink. Before enabling it in the installer, edit the same notebook independently from the official app, the tablet pen and the Weft browser. Verify the resulting ink, text, images and page order in all three. Repeat offline, during a restart, and with a delete against a concurrent edit. Check the rest of the paired library as well as the test notebook.
+Paired mode still needs automatic delivery between the two libraries, a safe way to update an open notebook, and a way for people to resolve held changes. On each supported firmware, verify that the isolated stock service can use normal pairing and that the editor can display an incoming change without losing an open page’s pending ink. Before enabling it in the installer, edit the same notebook independently from the official app, the tablet pen and the Weft browser. Verify the resulting ink, text, images and page order in all three. Repeat offline, during a restart, and with a delete against a concurrent edit. Check the rest of the paired library as well as the test notebook.

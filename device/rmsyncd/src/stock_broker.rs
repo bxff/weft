@@ -14,6 +14,7 @@ mod library;
 mod process;
 use editor::EditorPeer;
 pub(crate) use editor::EditorProcess;
+use crate::native_capture::migration::{apply_to_stock, StockMigration};
 use library::StockLibrary;
 use process::{Lease, Session};
 use tokio::sync::{watch, Mutex, RwLock, RwLockReadGuard, Semaphore};
@@ -38,6 +39,13 @@ type Status = (i32,);
 type Stats = (i32, i32, f64, i32, i32, bool, i32);
 type Auth = (bool, Vec<u8>, (i32, String));
 type Progress = (i32,);
+
+struct PendingMigration {
+    work: StockMigration,
+    journal: PathBuf,
+    config: PathBuf,
+    pairing: Vec<u8>,
+}
 
 struct Isolation {
     library: StockLibrary,
@@ -835,21 +843,54 @@ async fn start(
     stock_path: &Path,
     admission: Arc<Semaphore>,
     isolation: Option<Arc<Isolation>>,
+    migration: Option<PendingMigration>,
 ) -> Result<(Broker, crate::stock_events::StockEvents, Worker), Box<dyn std::error::Error>> {
     let stock_image = Executable::at(stock_path)?;
     if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
         return Err(io::Error::other("unsupported stock sync interface").into());
     }
     let editor_image = Executable::at(Path::new("/usr/bin/xochitl"))?;
-    let (broker, events) = tokio::time::timeout(FRONT_SETUP, async {
+    let (broker, events, editor) = tokio::time::timeout(FRONT_SETUP, async {
         let front = Arc::new(Builder::system()?.build().await?);
         let editor = EditorProcess::current(editor_image).await?;
         if let Some(isolation) = &isolation {
             isolation.library.verify_editor(editor.pid())?;
         }
-        attach_front(front, editor, admission, isolation).await
+        let (broker, events) = attach_front(front, editor, admission, isolation).await?;
+        Ok::<_, Box<dyn std::error::Error>>((broker, events, editor))
     })
     .await??;
+    if let Some(migration) = migration {
+        let isolated = broker.isolation.clone().ok_or_else(|| {
+            io::Error::other("stock migration requires an isolated working copy")
+        })?;
+        let live = PathBuf::from(crate::native_capture::LIVE_ROOT);
+        let admission = broker.admission.clone();
+        // The broker holds the stock lease. Complete or recover the install
+        // before the vendor worker can make its first write.
+        tokio::task::spawn_blocking(move || {
+            let stock = &isolated.library;
+            let check_session = || {
+                if admission.is_closed() || !editor.is_current() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "stock migration stopped"));
+                }
+                if std::fs::read(&migration.config)? != migration.pairing {
+                    return Err(io::Error::other("Weft pairing changed before stock migration"));
+                }
+                stock.verify_editor(editor.pid())
+            };
+            check_session()?;
+            apply_to_stock(
+                &migration.work,
+                (&live, stock.editor_directory()),
+                (stock.path(), stock.directory()),
+                &migration.journal,
+                check_session,
+            )?;
+            check_session()
+        })
+        .await??;
+    }
     match broker.resume(stock_path, stock_image).await {
         Ok(worker) => Ok((broker, events, worker)),
         Err(error) => {
@@ -1046,6 +1087,7 @@ pub(crate) async fn observe(
     config: &PathBuf,
     publish_pages: bool,
     working_copy: Option<&Path>,
+    migration: Option<StockMigration>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
@@ -1076,7 +1118,23 @@ pub(crate) async fn observe(
         gate.close();
         let _ = stopped.send(());
     });
-    let result = match start(stock_path, admission.clone(), isolation.clone()).await {
+    let pending = if let Some(migration) = migration {
+        let (_, _, stock_state, pairing) = capture.as_ref().ok_or_else(|| {
+            io::Error::other("stock migration requires an isolated working copy")
+        })?;
+        let pairing_key = crate::store::sha256_hex(pairing);
+        let journal = stock_state.join(format!("migration-{pairing_key}"));
+        crate::stock_observer::private_directory(&journal)?;
+        Some(PendingMigration {
+            work: migration,
+            journal,
+            config: config.clone(),
+            pairing: pairing.clone(),
+        })
+    } else {
+        None
+    };
+    let result = match start(stock_path, admission.clone(), isolation.clone(), pending).await {
         Ok((broker, events, worker)) => {
             let notifications = PageNotifications {
                 front: broker.front.clone(),
