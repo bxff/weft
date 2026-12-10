@@ -3190,27 +3190,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const historyUpload = kind === "rm-with-history";
         if (kind === "rm" || uploadBranch || historyUpload) {
           if (req.method === "GET" && (kind === "rm" || scopedNative)) {
-            let stockScope: Record<string, string> = {};
             if (scopedNative) {
               if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
               const excluded = excludedUpload(user, doc);
               if (excluded) return excluded;
-              const scope = req.headers.get("x-weft-stock-parents");
-              if (scope !== null) {
-                const parents = scope === "root" ? [] : scope.split(",");
-                if (!isAuthority(doc) || !isAuthority(page) || parents.length > 128 ||
-                    parents.includes(doc) || !parents.every(isAuthority) || new Set(parents).size !== parents.length) {
-                  return json({ error: "Invalid stock folder scope" }, 400);
-                }
-                const token = req.headers.get("x-device-token");
-                if (!token || store.stockNativeAdmission(user, doc, page, token, parents)) {
-                  return json({ error: "Stock page unavailable" }, 403);
-                }
-                if (store.listAssets(user, doc, page).length) {
-                  return json({ error: "Stock page has linked assets" }, 422);
-                }
-                stockScope = { "x-weft-stock-scope": "parents-v2" };
-              }
             }
             if (!scopedNative && req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
               const recovery = store.readRecoveryPage(user, doc, page,
@@ -3243,14 +3226,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             // op-mode page (#45): materialize .rm from the op log for
             // the codec-dumb daemon; legacy pages serve the blob.
             const observation = scopedNative ? {
-              "x-weft-snapshot-authority": snapshotAuthority, "cache-control": "private, no-store", ...stockScope,
+              "x-weft-snapshot-authority": snapshotAuthority, "cache-control": "private, no-store",
             } : auth.via === "device" ? nativeSyncProofHeaders : {};
-            const stockPageError = (bytes: Uint8Array): Response | null => {
-              if (!stockScope["x-weft-stock-scope"]) return null;
-              try { validateNative(bytes, "ordinary-ink"); }
-              catch { return json({ error: "Unsupported native page" }, 422); }
-              return null;
-            };
             const historyToken = !scopedNative && auth.via === "device" &&
               req.headers.get("x-weft-native-history") === "1" ? req.headers.get("x-device-token") : null;
             const basisRevision = historyToken ? req.headers.get("x-base-revision") : null;
@@ -3276,8 +3253,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             }
             if (store.isOpModePage(user, doc, page)) {
               const recon = store.reconstructDevicePage(user, doc, page);
-              const refusal = stockPageError(recon.bytes);
-              if (refusal) return refusal;
               return new Response(recon.bytes as unknown as BodyInit, {
                 headers: {
                   "content-type": "application/octet-stream",
@@ -3290,8 +3265,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             const stored = store.getPage(user, doc, page);
             if (!stored)
               return new Response(null, { status: 404, headers: CORS });
-            const refusal = stockPageError(stored.bytes);
-            if (refusal) return refusal;
             return new Response(stored.bytes as unknown as BodyInit, {
               headers: {
                 "content-type": "application/octet-stream",

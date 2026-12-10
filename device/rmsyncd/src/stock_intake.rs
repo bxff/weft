@@ -53,13 +53,6 @@ pub(crate) struct StockIntake {
     token: String,
 }
 
-#[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
-pub(crate) struct PairedHead {
-    pub authority: String,
-    pub revision: String,
-    pub bytes: Vec<u8>,
-}
-
 pub(crate) fn uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
@@ -72,51 +65,7 @@ pub(crate) fn uuid(value: &str) -> bool {
 }
 
 impl StockIntake {
-    #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
-    pub(crate) async fn paired_head(
-        &self, doc: &str, page: &str, parents: &str,
-    ) -> Result<PairedHead, IntakeError> {
-        if !uuid(doc) || !uuid(page) {
-            return Err("invalid paired page identity".into());
-        }
-        let mut response = self.client.get(format!("{}/api/documents/{doc}/pages/{page}/native-branch-v2", self.relay))
-            .header("x-device-token", &self.token)
-            .header("x-weft-stock-parents", parents)
-            .send().await?.error_for_status()?;
-        Self::require_scope(&response)?;
-        if response.status() != reqwest::StatusCode::OK
-            || !response.headers().get("x-rm-revision").is_some_and(|value| !value.is_empty())
-            || response.content_length().is_some_and(|len| len > MAX_PAGE_BYTES as u64)
-        {
-            return Err("relay did not return a bounded paired page".into());
-        }
-        let revision = response.headers().get("x-rm-revision")
-            .and_then(|value| value.to_str().ok()).filter(|value| !value.is_empty() && value.len() <= 128)
-            .ok_or("relay did not confirm a paired page revision")?.to_owned();
-        let authority = response.headers().get("x-weft-snapshot-authority")
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty() && value.len() <= 128)
-            .ok_or("relay did not confirm a paired page authority")?.to_owned();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > MAX_PAGE_BYTES.saturating_sub(bytes.len()) {
-                return Err("paired page exceeds the size limit".into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(PairedHead { authority, revision, bytes })
-    }
-
     pub(crate) fn new(config: &CloudConfig) -> Result<Self, IntakeError> {
-        Self::connect(config, false)
-    }
-
-    #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
-    pub(crate) fn isolated(config: &CloudConfig) -> Result<Self, IntakeError> {
-        Self::connect(config, true)
-    }
-
-    fn connect(config: &CloudConfig, no_proxy: bool) -> Result<Self, IntakeError> {
         let relay = Url::parse(&config.url)?;
         if !matches!(relay.scheme(), "http" | "https")
             || !relay.username().is_empty()
@@ -128,11 +77,11 @@ impl StockIntake {
             return Err("invalid Weft relay pairing".into());
         }
 
-        let builder = Client::builder()
+        let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none());
-        let client = if no_proxy { builder.no_proxy() } else { builder }.build()?;
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self {
             client,
             relay: relay.as_str().trim_end_matches('/').to_owned(),

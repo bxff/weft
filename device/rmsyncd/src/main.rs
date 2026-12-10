@@ -6,10 +6,6 @@ mod ab_survival;
 mod cloud;
 mod dbus;
 mod native_capture;
-#[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
-mod native_lock;
-#[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
-mod paired_page;
 mod recovery;
 mod server;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
