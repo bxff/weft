@@ -1,7 +1,7 @@
 import {
   ANCHOR_TEXT_START, END_MARKER, Pen, PenColor, ROOT_ID, RmDocument,
   crdtId, crdtIdEquals, crdtIdKey, isEndMarker, parseStyleExtra, writeBlocks,
-  type CrdtId, type RmBlock, type RootTextBlock, type SceneLineItemBlock,
+  type CrdtId, type RmBlock, type RootTextBlock, type SceneGroupItemBlock, type SceneLineItemBlock,
 } from "@weft/rm-format";
 import type { OpRef } from "@weft/sync-engine";
 import { readExactStagedNative } from "./native-branch";
@@ -72,24 +72,41 @@ function readInkPage(bytes: Uint8Array) {
     }
   }
 
-  const [layer, ...others] = doc.layers();
-  requireProof(layer?.visible && !others.length);
+  const layers = doc.layers().filter(layer => layer.visible);
+  requireProof(layers.length);
   const nodes = doc.blocks.filter(block => block.type === "treeNode");
   const trees = doc.blocks.filter(block => block.type === "sceneTree");
   const links = doc.blocks.filter(block => block.type === "sceneGroupItem");
-  const node = nodes.find(block => crdtIdEquals(block.nodeId, layer.nodeId));
-  const root = nodes.find(block => crdtIdEquals(block.nodeId, ROOT_ID));
-  requireProof(nodes.length === 2 && root?.visible.value && node?.visible.value && !root.anchorId && !node.anchorId &&
-    [root, node].every(b => !b.anchorType && !b.anchorThreshold && !b.anchorOriginX) &&
-    trees.length === 1 && crdtIdEquals(trees[0]!.treeId, layer.nodeId) &&
-    crdtIdEquals(trees[0]!.parentId, ROOT_ID) &&
-    links.length === 1 && crdtIdEquals(links[0]!.parentId, ROOT_ID));
+  const nodeIds = new Map(nodes.map(node => [crdtIdKey(node.nodeId), node]));
+  const treeIds = new Map(trees.map(tree => [crdtIdKey(tree.treeId), tree]));
+  const root = crdtIdKey(ROOT_ID);
+  requireProof(nodeIds.get(root)?.visible.value && nodeIds.size === nodes.length &&
+    treeIds.size === trees.length && trees.length === links.length && links.length + 1 === nodes.length);
+  const children = new Map<string, string[]>();
+  const linked = new Set([root]);
+  for (const link of links) {
+    requireProof(link.nodeId && !link.deletedLength);
+    const id = crdtIdKey(link.nodeId), parent = crdtIdKey(link.parentId);
+    const tree = treeIds.get(id);
+    requireProof(!linked.has(id) && nodeIds.has(id) && nodeIds.has(parent) &&
+      tree && crdtIdEquals(link.parentId, tree.parentId));
+    linked.add(id);
+    const list = children.get(parent) ?? [];
+    list.push(id);
+    children.set(parent, list);
+  }
+  const reachable = [root];
+  for (const id of reachable) for (const child of children.get(id) ?? []) reachable.push(child);
+  requireProof(reachable.length === nodes.length);
   const text = doc.blocks.filter(b => b.type === "rootText");
   requireProof(text.length <= 1 && doc.blocks.filter(b => b.type === "pageInfo").length <= 1 &&
     doc.blocks.every(b => ["authorIds", "migrationInfo", "pageInfo", "sceneInfo",
       "sceneTree", "treeNode", "sceneGroupItem", "sceneLineItem", "rootText"].includes(b.type)));
 
   const lines = new Map<string, SceneLineItemBlock>();
+  const items = new Map<string, SceneGroupItemBlock | SceneLineItemBlock>();
+  const frontiers = new Map<string, CrdtId>();
+  const topologySlots = new Set<number>();
   const key = (id: CrdtId) => {
     if (id.part1 === 0) return `system:${id.part2}`;
     const author = authors.get(id.part1);
@@ -98,12 +115,13 @@ function readInkPage(bytes: Uint8Array) {
   };
   const rootText = text[0];
   const textBasis = rootText && rootTextBasis(rootText, authors);
-  const knownReferences = (value: unknown): void => {
+  const knownReferences = (value: unknown, slots?: Set<number>): void => {
     if (!value || typeof value !== "object" || ArrayBuffer.isView(value)) return;
     if ("part1" in value && "part2" in value && typeof value.part1 === "number") {
       requireProof(value.part1 === 0 || authors.has(value.part1));
+      if (value.part1) slots?.add(value.part1);
     } else {
-      for (const member of Object.values(value)) knownReferences(member);
+      for (const member of Object.values(value)) knownReferences(member, slots);
     }
   };
   for (const block of doc.blocks) {
@@ -111,29 +129,41 @@ function readInkPage(bytes: Uint8Array) {
     // Retain the head's opaque extension; all other unknown bytes are held.
     requireProof(block.type === "sceneInfo" || !block.extraData.length);
     if (block.type === "rootText") continue;
-    if (block.type !== "sceneLineItem") {
+    if (block.type !== "sceneLineItem" && block.type !== "sceneGroupItem") {
       if ("extraValueData" in block) requireProof(!block.extraValueData.length);
-      knownReferences(block);
+      knownReferences(block, block.type === "treeNode" || block.type === "sceneTree" ? topologySlots : undefined);
       continue;
     }
     requireProof(!block.extraValueData.length);
-    for (const ref of [block.parentId, block.itemId, block.leftId, block.rightId, block.line?.timestamp, block.line?.moveId]) {
+    if (block.type === "sceneGroupItem") knownReferences(block, topologySlots);
+    else for (const ref of [block.parentId, block.itemId, block.leftId, block.rightId, block.line?.timestamp, block.line?.moveId]) {
       knownReferences(ref);
     }
     const id = key(block.itemId);
-    requireProof(id !== key(links[0]!.itemId) && !lines.has(id) && crdtIdEquals(block.parentId, layer.nodeId));
-    lines.set(id, block);
-  }
-  const group = doc.tree().get(layer.nodeId);
-  requireProof(group);
-  const order = group.children.orderedIds();
-  requireProof(order.length === lines.size);
-  for (const block of lines.values()) {
-    for (const anchor of [block.leftId, block.rightId]) {
-      requireProof(isEndMarker(anchor) || lines.has(key(anchor)));
+    const parent = crdtIdKey(block.parentId);
+    requireProof(!isEndMarker(block.itemId) && !items.has(id) && nodeIds.has(parent));
+    items.set(id, block);
+    frontiers.set(parent, block.itemId);
+    if (block.type === "sceneLineItem") {
+      requireProof(!crdtIdEquals(block.parentId, ROOT_ID));
+      lines.set(id, block);
     }
   }
-  return { doc, layer, nodes, trees, links, lines, authors, slots, tables, order, key, rootText, textBasis };
+  const scene = doc.tree();
+  const orders = new Map<string, CrdtId[]>();
+  for (const node of nodes) {
+    const order = scene.get(node.nodeId)?.children.orderedIds();
+    requireProof(order);
+    orders.set(crdtIdKey(node.nodeId), order);
+    const ranks = new Map(order.map((id, i) => [key(id), i]));
+    for (const [i, id] of order.entries()) {
+      const item = items.get(key(id));
+      requireProof(item && crdtIdEquals(item.parentId, node.nodeId) &&
+        (isEndMarker(item.leftId) || (ranks.get(key(item.leftId)) ?? Infinity) < i) &&
+        (isEndMarker(item.rightId) || (ranks.get(key(item.rightId)) ?? -1) > i));
+    }
+  }
+  return { doc, layers, nodes, trees, links, lines, items, authors, slots, tables, orders, frontiers, topologySlots, key, rootText, textBasis };
 }
 
 function register(page: InkPage, author: string): number {
@@ -163,36 +193,49 @@ function sameRootText(source: InkPage, target: InkPage): boolean {
     [...source.textBasis!.slots].every(slot => source.authors.get(slot) === target.authors.get(slot));
 }
 
+function keepsItemOrder(before: InkPage, after: InkPage, inserted: ReadonlySet<string>): boolean {
+  for (const [group, order] of before.orders) {
+    const actual = after.orders.get(group)?.map(after.key).filter(id => !inserted.has(id));
+    if (!actual || actual.length !== order.length || !order.every((id, i) => before.key(id) === actual[i])) return false;
+  }
+  return true;
+}
+
 export function createNativeInkOrigin(base: Uint8Array, author: string): { bytes: Uint8Array; clock: number; hasRootText: boolean } | null {
   try {
     const page = readInkPage(base);
     author = author.toLowerCase();
     requireProof(uuid.test(author) && !page.slots.has(author));
-    // xochitl can append at a different leaf from the relay's computed
-    // frontier when the preimage already forks. Only enroll a single chain.
-    requireProof(page.order.every((id, index) => {
-      const line = page.lines.get(page.key(id))!;
-      return isEndMarker(line.rightId) &&
-        (index === 0 ? isEndMarker(line.leftId) : crdtIdEquals(line.leftId, page.order[index - 1]!));
-    }));
-    const previous = page.order.at(-1) ?? END_MARKER;
-    const clock = pageClock(page) + 1;
-    requireProof(clock < ANCHOR_TEXT_START.part2 &&
-      crdtIdEquals(previous, page.doc.appendFrontier(page.layer.nodeId)));
+    // Only mark a layer when its physical frontier and its single ordered
+    // chain agree. Another layer may have independently forked.
+    const ends = page.layers.flatMap(({ nodeId }) => {
+      const parent = crdtIdKey(nodeId);
+      const order = page.orders.get(parent)!;
+      if (!order.every((id, i) => {
+        const item = page.items.get(page.key(id))!;
+        return isEndMarker(item.rightId) && crdtIdEquals(item.leftId, order[i - 1] ?? END_MARKER);
+      })) return [];
+      const frontier = order.at(-1) ?? END_MARKER;
+      return crdtIdEquals(frontier, page.frontiers.get(parent) ?? END_MARKER) ? [{ nodeId, frontier }] : [];
+    });
+    let clock = pageClock(page);
+    requireProof(ends.length && clock + ends.length < ANCHOR_TEXT_START.part2);
 
     // xochitl preserves the marker only when the fresh author is present in
     // its existing AuthorIds block. Consolidate compatible native tables.
     consolidateAuthors(page);
-    const id = { part1: register(page, author), part2: clock };
-    page.doc.blocks.push({
-      type: "sceneLineItem", version: { min: 0, current: 2 },
-      parentId: page.layer.nodeId, itemId: id, leftId: previous, rightId: END_MARKER,
+    const slot = register(page, author);
+    const markers = ends.map(({ nodeId, frontier }): SceneLineItemBlock => ({
+      type: "sceneLineItem", version: { min: 0, current: 2 }, parentId: nodeId,
+      itemId: { part1: slot, part2: ++clock }, leftId: frontier, rightId: END_MARKER,
       deletedLength: 1, line: null, extraData: new Uint8Array(), extraValueData: new Uint8Array(),
-    });
+    }));
+    page.doc.blocks.push(...markers);
     const bytes = page.doc.serialize();
     const marked = readInkPage(bytes);
-    requireProof(crdtIdEquals(marked.order.at(-1)!, id) &&
-      marked.order.slice(0, -1).every((item, i) => crdtIdEquals(item, page.order[i]!)));
+    requireProof(markers.every(({ parentId, itemId }) =>
+      crdtIdEquals(marked.orders.get(crdtIdKey(parentId))!.at(-1)!, itemId)) &&
+      keepsItemOrder(page, marked, new Set(markers.map(({ itemId }) => marked.key(itemId)))));
     requireProof(sameRootText(page, marked));
     return { bytes, clock, hasRootText: page.rootText !== undefined };
   } catch {
@@ -250,13 +293,25 @@ export function mergeNativeInkOrigin(
   try {
     const base = readInkPage(markedBase), incoming = readInkPage(branch), current = readInkPage(head);
     const markerAuthor = marker.author.toLowerCase();
-    const markerKey = `${markerAuthor}:${marker.clock}`;
-    const origin = base.lines.get(markerKey);
-    requireProof(origin && !origin.line && origin.deletedLength === 1 && !origin.extraData.length &&
-      !origin.extraValueData.length && isEndMarker(origin.rightId) && base.key(base.order.at(-1)!) === markerKey);
     const baseClock = pageClock(base);
     requireProof(marker.clock === baseClock && marker.clock < ANCHOR_TEXT_START.part2 &&
       [...base.authors].every(([slot, author]) => incoming.authors.get(slot) === author));
+    // The original one-layer record still stores just the highest clock.
+    // The exact marked bytes identify every issued marker and its parent.
+    const markerSlot = base.slots.get(markerAuthor);
+    requireProof(markerSlot);
+    const origins = [...base.lines].filter(([, block]) => block.itemId.part1 === markerSlot)
+      .sort(([, a], [, b]) => a.itemId.part2 - b.itemId.part2);
+    const markerParents = new Set<string>();
+    for (const [i, [id, origin]] of origins.entries()) {
+      const parent = crdtIdKey(origin.parentId);
+      requireProof(!markerParents.has(parent) && base.layers.some(({ nodeId }) => crdtIdKey(nodeId) === parent) &&
+        origin.itemId.part2 === marker.clock - origins.length + i + 1 && !origin.line && origin.deletedLength === 1 &&
+        origin.version.min === 0 && origin.version.current === 2 &&
+        isEndMarker(origin.rightId) && base.key(base.orders.get(parent)!.at(-1)!) === id);
+      markerParents.add(parent);
+    }
+    requireProof(origins.length);
     const introduced = new Map([...incoming.lines].filter(([id]) => !base.lines.has(id)));
     const originalInfo = base.doc.blocks.find(block => block.type === "pageInfo");
     const carried = incoming.doc.blocks.filter(block => block.type !== "authorIds" &&
@@ -268,18 +323,21 @@ export function mergeNativeInkOrigin(
     requireProof(compare(base.doc.blocks.filter(block => block.type !== "authorIds"), carried));
 
     const ordered = [...introduced].sort(([, a], [, b]) => a.itemId.part2 - b.itemId.part2);
-    const chain = new Set([markerKey]);
+    const chain = new Map(origins.map(([id]) => [id, id]));
+    const usedMarkers = new Set<string>();
     let actor: string | undefined;
     for (const [id, block] of ordered) {
       const author = incoming.authors.get(block.itemId.part1);
       actor ??= author;
       const known = previouslyPublished.has(id);
       const line = block.line;
+      const ancestor = chain.get(incoming.key(block.leftId));
       requireProof(author && author === actor && author !== markerAuthor &&
         (nativeAddition(block) || (known && !line && block.deletedLength === 1)) &&
         block.itemId.part2 > Math.max(baseClock, block.leftId.part2) &&
-        block.itemId.part2 < ANCHOR_TEXT_START.part2 && chain.has(incoming.key(block.leftId)));
-      chain.add(id);
+        block.itemId.part2 < ANCHOR_TEXT_START.part2 && ancestor);
+      chain.set(id, ancestor);
+      usedMarkers.add(ancestor);
     }
     requireProof([...incoming.authors].every(([slot, author]) => base.authors.has(slot) || author === actor));
     requireProof(ordered.length);
@@ -291,25 +349,40 @@ export function mergeNativeInkOrigin(
       return { part1: register(current, author), part2: id.part2 };
     };
     requireProof(sameRootText(base, current));
-    // Retain the exact target layer and root link. Branch-side metadata never
-    // wins a merge, even when its marker-linked geometry is eligible.
+    // Preserve the exact topology and the author slots it references.
     requireProof(compare(base.nodes, current.nodes) && compare(base.trees, current.trees) &&
-      compare(base.links, current.links) && crdtIdEquals(origin.parentId, current.layer.nodeId));
-    const priorLine = base.lines.get(base.key(origin.leftId));
-    if (!isEndMarker(origin.leftId)) {
-      const now = current.lines.get(base.key(origin.leftId));
-      requireProof(priorLine && now && compare([remapLine(priorLine, remap)], [now]));
+      compare(base.links, current.links) && [...base.topologySlots].every(slot => base.authors.get(slot) === current.authors.get(slot)));
+    for (const [id, origin] of origins) {
+      if (!usedMarkers.has(id) || isEndMarker(origin.leftId)) continue;
+      const anchor = base.items.get(base.key(origin.leftId));
+      const now = current.items.get(base.key(origin.leftId));
+      requireProof(anchor && now && compare([anchor.type === "sceneLineItem" ? remapLine(anchor, remap) : anchor], [now]));
     }
-    requireProof(!previouslyPublished.size || current.lines.has(markerKey));
-    requireProof([...previouslyPublished.keys()].every(id => introduced.has(id)));
+    requireProof([...previouslyPublished.keys()].every(id => introduced.has(id) && current.lines.has(chain.get(id)!)));
     const high = authorClocks(current);
     const erased = new Set(unmatchedErases.map(ref => `${ref.author?.toLowerCase() ?? "system"}:${ref.clock}`));
     const inserted: SceneLineItemBlock[] = [];
     let retired: { old: SceneLineItemBlock; replacement: SceneLineItemBlock; undo: NativeInkUndo } | undefined;
     const freshIds = ordered.filter(([id]) => !previouslyPublished.has(id));
-    for (const [id, block] of [[markerKey, origin] as const, ...ordered]) {
+    const markers = new Map(origins);
+    const currentMarkerSlot = current.slots.get(markerAuthor);
+    // An already-used higher marker does not consume the lower reserved IDs.
+    // Reject foreign allocations by that author before filling any holes.
+    if (currentMarkerSlot) {
+      const present = [...current.items].filter(([, block]) => block.itemId.part1 === currentMarkerSlot);
+      requireProof(present.every(([id, block]) => {
+        const issued = markers.get(id);
+        return issued && compare([remapLine(issued, remap)], [block]);
+      }) &&
+        (high.get(currentMarkerSlot) ?? 0) === present.reduce((max, [, block]) => Math.max(max, block.itemId.part2), 0));
+    }
+    const layered = base.nodes.length > 2 || base.nodes.some(node =>
+      node.anchorId || node.anchorType || node.anchorThreshold || node.anchorOriginX);
+    for (const [id, block] of [...origins.filter(([id]) => usedMarkers.has(id)), ...ordered]) {
       const mapped = remapLine(block, remap);
       const old = current.lines.get(id);
+      const isMarker = markers.has(id);
+      requireProof(old || !current.items.has(id));
       requireProof(!erased.has(id));
       if (block.line?.moveId && !previouslyPublished.has(id)) {
         const moved = incoming.key(block.line.moveId);
@@ -323,17 +396,22 @@ export function mergeNativeInkOrigin(
       if (old) {
         // An exact matching ID already present on the relay does not establish
         // that this enrollment published it. Never adopt it for a later Undo.
-        requireProof(id === markerKey || previouslyPublished.has(id));
+        requireProof(isMarker || previouslyPublished.has(id));
         const geometry = nativeInkGeometry(old);
         const prior = previouslyPublished.get(id);
         requireProof(!prior?.erased || (!old.line && !mapped.line));
         requireProof(!geometry || !prior?.geometry || geometry === prior.geometry);
         if (compare([old], [mapped])) continue;
-        requireProof(id !== markerKey && previouslyPublished.has(id) && !freshIds.length &&
+        requireProof(!isMarker && previouslyPublished.has(id) && !freshIds.length &&
           !retired && geometry && geometry === prior?.geometry && nativeAddition(old) && compare([nativeInkTombstone(old)], [mapped]));
         retired = { old, replacement: mapped, undo: { id, geometry } };
       } else {
-        requireProof(!previouslyPublished.has(id) && mapped.itemId.part2 > (high.get(mapped.itemId.part1) ?? 0));
+        requireProof(!previouslyPublished.has(id) && (isMarker || mapped.itemId.part2 > (high.get(mapped.itemId.part1) ?? 0)));
+        if (layered) {
+          const parent = crdtIdKey(mapped.parentId);
+          requireProof(crdtIdEquals(mapped.leftId, current.frontiers.get(parent) ?? END_MARKER));
+          current.frontiers.set(parent, mapped.itemId);
+        }
         inserted.push(mapped);
       }
     }
@@ -352,10 +430,8 @@ export function mergeNativeInkOrigin(
     const bytes = current.doc.serialize();
     const merged = readInkPage(bytes);
     requireProof(sameRootText(current, merged));
-    const expected = current.order.map(current.key);
     const newIds = new Set(inserted.map(block => merged.key(block.itemId)));
-    const actual = merged.order.map(merged.key).filter(id => !newIds.has(id));
-    requireProof(expected.length === actual.length && expected.every((id, i) => id === actual[i]));
+    requireProof(keepsItemOrder(current, merged, newIds));
     return { bytes, published, ...(retired && { undo: retired.undo }) };
   } catch {
     return null;

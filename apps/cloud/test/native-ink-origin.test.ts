@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { createRootText, encodeStyleExtra, END_MARKER, insertText, ParagraphStyle, Pen, PenColor, RmDocument, ROOT_ID, writeBlocks, type SceneLineItemBlock } from '@weft/rm-format'
+import { createRootText, crdtIdEquals, encodeStyleExtra, END_MARKER, insertText, ParagraphStyle, Pen, PenColor, RmDocument, ROOT_ID, writeBlocks, type CrdtId, type SceneLineItemBlock } from '@weft/rm-format'
 import { applyRemoteOps, lineBlockToAddOp } from '@weft/sync-engine'
 import type { NativeInkPublication } from '../src/native-ink-origin-protocol'
 import { createNativeInkOrigin, mergeNativeInkOrigin } from '../src/native-ink-origin'
@@ -8,12 +8,12 @@ const tablet = '726a3862-c538-4181-a315-0f58fce78ae1'
 const web = '618d814a-dfcf-46ef-b0ee-d891ef537978'
 const origin = 'a46a75a0-e33e-40a3-b16f-aa7d6c597c18'
 
-function stroke(doc: RmDocument, x: number, author = tablet) {
+function stroke(doc: RmDocument, x: number, author = tablet, parentId?: CrdtId) {
     const block = doc.appendLine({
         kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, thicknessScale: 3, startingLength: 0,
         points: [{ x, y: 45, speed: 0, direction: 0, width: 5, pressure: 100 }],
         timestamp: ROOT_ID, moveId: null,
-    }, { authorUuid: author })
+    }, { authorUuid: author, parentId })
     if (author === tablet) {
         block.version = { min: 2, current: 2 }
         block.line!.timestamp = ROOT_ID
@@ -115,6 +115,53 @@ test('enrollment leaves a forked preimage untouched', () => {
     stroke(base, 2)
     stroke(base, 3, web).leftId = root.itemId
     expect(createNativeInkOrigin(base.serialize(), origin)).toBeNull()
+})
+
+test('layered ink uses its own marker and preserves concurrent ink in another layer', () => {
+    const initial = RmDocument.empty(tablet)
+    const lower = initial.defaultLayerId()!
+    const upper = initial.createLayer('Annotations', { authorUuid: tablet })
+    stroke(initial, 10, tablet, lower)
+    stroke(initial, 20, tablet, upper)
+    const hidden = initial.createLayer('Hidden group', { authorUuid: tablet })
+    const tree = initial.blocks.filter(block => block.type === 'sceneTree').at(-1)!
+    const link = initial.blocks.filter(block => block.type === 'sceneGroupItem').at(-1)!
+    const node = initial.blocks.filter(block => block.type === 'treeNode').at(-1)!
+    tree.parentId = lower
+    link.parentId = lower
+    // The layer helper placed its group link before line blocks on disk.
+    // Keep that physical frontier and make the prior line follow the group.
+    link.leftId = END_MARKER
+    const firstLine = initial.blocks.find(block => block.type === 'sceneLineItem') as SceneLineItemBlock
+    firstLine.leftId = link.itemId
+    node.visible.value = false
+    stroke(initial, 25, tablet, hidden)
+    const base = initial.serialize()
+    const marked = createNativeInkOrigin(base, origin)!
+    const marker = { author: origin, clock: marked.clock }
+    const native = RmDocument.parse(marked.bytes)
+    stroke(native, 40, tablet, upper)
+    const branch = native.serialize()
+    const browser = RmDocument.parse(base)
+    stroke(browser, 30, web, lower)
+
+    const merge = (candidate: Uint8Array, head: Uint8Array, published = new Map<string, NativeInkPublication>()) =>
+        mergeNativeInkOrigin(marked.bytes, candidate, head, marker, [], published)
+    const parallel = merge(branch, browser.serialize())!
+    expect(ink(parallel.bytes)).toEqual([[tablet, 10], [tablet, 20], [tablet, 25], [web, 30], [tablet, 40]])
+    const merged = RmDocument.parse(parallel.bytes)
+    expect(merged.layers()).toEqual(initial.layers())
+    expect(merged.blocks.find(block => block.type === 'treeNode' && crdtIdEquals(block.nodeId, hidden))).toEqual(node)
+    const published = merge(branch, base)!
+    const added = stroke(native, 50, tablet, lower)
+    const both = merge(native.serialize(), published.bytes, published.published)!
+    expect(ink(both.bytes)).toEqual([[tablet, 10], [tablet, 20], [tablet, 25], [tablet, 40], [tablet, 50]])
+    expect(merge(native.serialize(), parallel.bytes, parallel.published)).toBeNull()
+
+    added.leftId = native.appendFrontier(upper)
+    expect(merge(native.serialize(), published.bytes, published.published)).toBeNull()
+    stroke(browser, 60, web, upper)
+    expect(merge(branch, browser.serialize())).toBeNull()
 })
 
 test('native ink preserves exact root text and rejects competing typed changes', () => {
