@@ -16,6 +16,15 @@ pub(super) use page_lists::echoes as page_list_echoes;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod publication;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod stock_publication;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) use stock_publication::revalidate as revalidate_stock_write;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+type StockPublication<'a> = (
+    &'a crate::stock_broker::RelayWrites,
+    &'a tokio::sync::mpsc::Sender<Vec<crate::stock_broker::StockWrite>>,
+);
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 use crate::native_capture::{free_bytes, open_separate_capture_directory, STOCK_FREE_RESERVE};
 use crate::stock_intake::uuid;
 #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
@@ -29,9 +38,10 @@ pub(crate) async fn stage(
     config_path: &Path,
     notifications: Option<&crate::stock_broker::PageNotifications>,
     recovery_home: Option<&Path>,
+    stock: Option<StockPublication<'_>>,
 ) -> ! {
     loop {
-        if let Err(error) = run(library, config_path, notifications, recovery_home).await {
+        if let Err(error) = run(library, config_path, notifications, recovery_home, stock).await {
             eprintln!("paired inbox: {error}; retrying");
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -44,6 +54,7 @@ async fn run(
     config_path: &Path,
     notifications: Option<&crate::stock_broker::PageNotifications>,
     recovery_home: Option<&Path>,
+    stock: Option<StockPublication<'_>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config_bytes = fs::read(config_path)?;
     let mut config: CloudConfig = serde_json::from_slice(&config_bytes)?;
@@ -96,7 +107,10 @@ async fn run(
         Arc::default(),
     );
     let mut publisher = notifications
-        .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity, link));
+        .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity.clone(), link));
+    let mut stock = stock.map(|(writes, sender)| {
+        stock_publication::Publisher::new(writes, sender, config_path, &legacy_identity)
+    });
     let same_pairing = || fs::read(config_path).is_ok_and(|current| current == config_bytes);
     let (creation_scope, mut creation_updates) = tokio::sync::watch::channel(None::<(String, HashSet<String>)>);
     let mut page_list_updates = creation_updates.clone();
@@ -221,6 +235,9 @@ async fn run(
             }
             if free_bytes(&boundary)? > recovery::STORAGE_LIMIT + STOCK_FREE_RESERVE {
                 sweep(&state, &client, &config, &mut cloud, &mut etag).await;
+                if let Some(stock) = &mut stock {
+                    stock.advance(&client, &config, &cloud).await?;
+                }
                 if let Some(publisher) = &mut publisher {
                     publisher
                         .advance(&state.store, &client, &config, &mut cloud)

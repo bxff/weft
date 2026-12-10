@@ -200,7 +200,7 @@ pub(crate) fn apply_to_stock(
                 check_session()?;
                 Ok(matching_editor && matching_stock)
             };
-            if !install(&journal.file, &journal_fd, &parent, name, &bytes, preflight)? {
+            if !install_stock_file(&journal.file, &journal_fd, &parent, name, &bytes, preflight)? {
                 eprintln!("stock broker: retained migration diverged for {id}");
                 held = true;
                 continue;
@@ -242,7 +242,7 @@ fn scan_document(root: &CaptureDirectory, id: &str) -> io::Result<Inventory> {
     Ok(files)
 }
 
-fn install(
+pub(crate) fn install_stock_file(
     journal: &File,
     journal_fd: &Path,
     parent: &File,

@@ -947,7 +947,7 @@ pub(super) async fn next_editor_saves(publisher: Option<&Publisher<'_>>) -> io::
     }
 }
 
-fn supported_publication(head: &recovery::Head, asset_revision: &str) -> bool {
+pub(super) fn supported_publication(head: &recovery::Head, asset_revision: &str) -> bool {
     asset_revision.is_empty()
         && head.assets.is_empty()
         && head.native_overlay_refs_verified.unwrap_or_else(|| {
@@ -955,7 +955,7 @@ fn supported_publication(head: &recovery::Head, asset_revision: &str) -> bool {
         })
 }
 
-async fn confirm_target(
+pub(super) async fn confirm_target(
     client: &reqwest::Client,
     config: &CloudConfig,
     doc: &str,

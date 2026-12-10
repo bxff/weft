@@ -327,18 +327,31 @@ struct RecoveryDelivery {
 pub(crate) struct StockRecovery {
     epoch: String,
     unchanged: BTreeSet<String>,
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    writes: Option<Arc<crate::stock_broker::RelayWrites>>,
 }
 
 impl StockRecovery {
     pub(crate) fn suppresses(&self, capture: &str) -> bool {
-        self.unchanged.contains(capture)
+        if self.unchanged.contains(capture) {
+            return true;
+        }
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        if let (Some(writes), Some((doc, page, digest, context))) = (&self.writes, capture_parts(capture)) {
+            return writes.owns_capture(doc, page, digest, context);
+        }
+        false
     }
 }
 
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 impl StockRecovery {
     pub(crate) fn new(epoch: String) -> Self {
-        Self { epoch, unchanged: BTreeSet::new() }
+        Self { epoch, unchanged: BTreeSet::new(), writes: None }
+    }
+
+    pub(crate) fn track_relay_writes(&mut self, writes: Arc<crate::stock_broker::RelayWrites>) {
+        self.writes = Some(writes);
     }
 
     pub(crate) fn remember(&mut self, path: &Path, digest: Option<&str>, parents: &Option<Ancestors>) {

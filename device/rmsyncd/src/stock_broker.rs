@@ -12,13 +12,21 @@ use std::{
 mod editor;
 mod library;
 mod process;
+mod relay_writes;
+pub(crate) use relay_writes::{Anchor as StockAnchor, Job as StockJob, RelayWrites};
+pub(crate) struct StockWrite {
+    pub(crate) doc: String,
+    pub(crate) page: String,
+    pub(crate) job: StockJob,
+    pub(crate) install: bool,
+}
 use editor::EditorPeer;
 pub(crate) use editor::EditorProcess;
 use crate::native_capture::migration::{apply_to_stock, recovery_seed, StockMigration};
 use crate::stock_observer::StockRecovery;
 use library::StockLibrary;
 use process::{Lease, Session};
-use tokio::sync::{watch, Mutex, RwLock, RwLockReadGuard, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, RwLock, RwLockReadGuard, Semaphore};
 use tokio::task::JoinHandle;
 use zbus::{connection::Builder, fdo, interface, Connection, Proxy};
 use zbus::{
@@ -685,7 +693,7 @@ impl Broker {
         &self,
         path: &Path,
         image: Executable,
-    ) -> Result<Worker, Box<dyn std::error::Error>> {
+    ) -> Result<Worker, Box<dyn std::error::Error + Send + Sync>> {
         let mut backend = self.backend.write().await;
         let Backend::Parked { resume_auth } = *backend else {
             return Err(io::Error::other("stock worker cannot start in this broker state").into());
@@ -715,7 +723,7 @@ impl Broker {
                     io::Error::new(io::ErrorKind::Interrupted, "stock attach canceled").into(),
                 );
             }
-            Ok::<_, Box<dyn std::error::Error>>((owner, owners, signals))
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((owner, owners, signals))
         })
         .await;
         if !matches!(ready, Ok(Ok(_))) {
@@ -767,7 +775,7 @@ impl Broker {
         })
     }
 
-    async fn check_front(&self, resumed: bool) -> Result<(), Box<dyn std::error::Error>> {
+    async fn check_front(&self, resumed: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if self.admission.is_closed() {
             return Err(io::Error::other("stock broker is stopping").into());
         }
@@ -846,7 +854,7 @@ async fn start(
     admission: Arc<Semaphore>,
     isolation: Option<Arc<Isolation>>,
     migration: Option<PendingMigration>,
-) -> Result<(Broker, crate::stock_events::StockEvents, Worker, Option<StockRecovery>), Box<dyn std::error::Error>> {
+) -> Result<(Broker, crate::stock_events::StockEvents, Worker, Option<StockRecovery>), Box<dyn std::error::Error + Send + Sync>> {
     let stock_image = Executable::at(stock_path)?;
     if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
         return Err(io::Error::other("unsupported stock sync interface").into());
@@ -859,7 +867,7 @@ async fn start(
             isolation.library.verify_editor(editor.pid())?;
         }
         let (broker, events) = attach_front(front, editor, admission, isolation).await?;
-        Ok::<_, Box<dyn std::error::Error>>((broker, events, editor))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((broker, events, editor))
     })
     .await??;
     let stock_recovery = if let Some(migration) = migration {
@@ -920,7 +928,7 @@ async fn attach_front(
     editor: EditorProcess,
     admission: Arc<Semaphore>,
     isolation: Option<Arc<Isolation>>,
-) -> Result<(Broker, crate::stock_events::StockEvents), Box<dyn std::error::Error>> {
+) -> Result<(Broker, crate::stock_events::StockEvents), Box<dyn std::error::Error + Send + Sync>> {
     if admission.is_closed() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "stock attach canceled").into());
     }
@@ -1102,8 +1110,8 @@ pub(crate) async fn observe(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
-        if publish_pages {
-            return Err(io::Error::other("shared-store page publication requires a shared library").into());
+        if publish_pages && migration.is_none() {
+            return Err(io::Error::other("isolated page publication requires a verified stock migration").into());
         }
         let isolated = StockLibrary::open(path, library)?;
         let parent = config.parent().ok_or_else(|| io::Error::other("missing Weft configuration directory"))?;
@@ -1119,6 +1127,22 @@ pub(crate) async fn observe(
         crate::stock_observer::private_directory(&stock_state)?;
         (Some(Arc::new(Isolation { library: isolated, editor_wake })), Some((events, editor_state, stock_state, std::fs::read(config)?)))
     } else { (None, None) };
+    let (delivery, sender) = match (&isolation, &capture) {
+        (Some(isolated), Some((_, _, stock_state, pairing))) if publish_pages => {
+            let writes = Arc::new(RelayWrites::open(isolated.clone(), stock_state, config, pairing)?);
+            let (sender, receiver) = mpsc::channel(1);
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let delivery = RuntimeWrites {
+                writes: writes.clone(), receiver, path: stock_path,
+                image: Executable::at(stock_path)?, client,
+            };
+            (Some(delivery), Some((writes, sender)))
+        }
+        _ => (None, None),
+    };
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let admission = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
@@ -1147,7 +1171,10 @@ pub(crate) async fn observe(
         None
     };
     let result = match start(stock_path, admission.clone(), isolation.clone(), pending).await {
-        Ok((broker, events, worker, stock_recovery)) => {
+        Ok((broker, events, worker, mut stock_recovery)) => {
+            if let (Some(recovery), Some((writes, _))) = (&mut stock_recovery, &sender) {
+                recovery.track_relay_writes(writes.clone());
+            }
             let notifications = PageNotifications {
                 front: broker.front.clone(),
                 admission: broker.admission.clone(),
@@ -1167,10 +1194,11 @@ pub(crate) async fn observe(
             run_session(
                 broker,
                 worker,
+                delivery,
                 async {
                     tokio::select! {
                         result = collect => result,
-                        _ = crate::cloud::paired::stage(library, config, publish_pages.then_some(&notifications), recovery_home.as_deref()) => unreachable!(),
+                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().map(|(writes, sender)| (writes.as_ref(), sender))) => unreachable!(),
                     }
                 },
                 async {
@@ -1190,7 +1218,7 @@ pub(crate) async fn verify_library(
     stock_path: &Path,
     working_copy: &Path,
     live: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
         return Err(io::Error::other("unsupported stock sync interface").into());
     }
@@ -1213,33 +1241,94 @@ pub(crate) async fn verify_library(
 
 type ObserveResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+struct RuntimeWrites<'a> {
+    writes: Arc<RelayWrites>,
+    receiver: mpsc::Receiver<Vec<StockWrite>>,
+    path: &'a Path,
+    image: Executable,
+    client: reqwest::Client,
+}
+
+async fn next_stock_writes(delivery: Option<&mut RuntimeWrites<'_>>) -> Vec<StockWrite> {
+    if let Some(delivery) = delivery {
+        if let Some(batch) = delivery.receiver.recv().await {
+            return batch;
+        }
+    }
+    std::future::pending().await
+}
+
 async fn run_session(
     broker: Broker,
     mut worker: Worker,
+    mut delivery: Option<RuntimeWrites<'_>>,
     observe: impl std::future::Future<Output = ObserveResult>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> ObserveResult {
     let mut connection = MessageStream::from(broker.front.as_ref());
-    let result = tokio::select! {
-        biased;
-        _ = shutdown => Ok(()),
-        result = worker.session.wait() => result.map_err(Into::into),
-        _ = worker.signals.as_mut().expect("running stock signal task") => {
-            worker.signals.take();
-            Err(io::Error::other("stock broker lost its stock D-Bus connection").into())
-        },
-        _ = async { while connection.next().await.is_some_and(|message| message.is_ok()) {} } =>
-            Err(io::Error::other("stock broker lost its D-Bus connection").into()),
-        result = observe => result,
+    tokio::pin!(observe, shutdown);
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break Ok(()),
+            result = worker.session.wait() => break result.map_err(Into::into),
+            _ = worker.signals.as_mut().expect("running stock signal task") => {
+                worker.signals.take();
+                break Err(io::Error::other("stock broker lost its stock D-Bus connection").into());
+            },
+            _ = async { while connection.next().await.is_some_and(|message| message.is_ok()) {} } =>
+                break Err(io::Error::other("stock broker lost its D-Bus connection").into()),
+            result = &mut observe => break result,
+            batch = next_stock_writes(delivery.as_mut()) => {
+                let writes = delivery.as_ref().expect("stock write queue");
+                if let Err(error) = broker.park(worker).await {
+                    stop_front(&broker).await;
+                    return Err(error.into());
+                }
+                let checks = batch.into_iter().map(|work| async move {
+                    let excluded = if work.install {
+                        crate::cloud::paired::revalidate_stock_write(
+                            &writes.writes, &writes.client, &work.doc, &work.page, &work.job,
+                        ).await
+                    } else {
+                        None
+                    };
+                    (work, excluded, std::time::Instant::now() + Duration::from_secs(3))
+                });
+                for (work, excluded, expires) in futures_util::future::join_all(checks).await {
+                    let authorized = || !broker.admission.is_closed();
+                    if broker.admission.is_closed() { break; }
+                    if let Err(error) = writes.writes.apply(&work.doc, &work.page, &work.job, excluded.as_deref().map(|scope| (scope, expires)), authorized) {
+                        eprintln!("stock relay install {}/{}: {error}", work.doc, work.page);
+                    }
+                }
+                if broker.admission.is_closed() {
+                    stop_front(&broker).await;
+                    return Ok(());
+                }
+                match broker.resume(writes.path, writes.image).await
+                    .map_err(|error| io::Error::other(error.to_string())) {
+                    Ok(restarted) => worker = restarted,
+                    Err(error) => {
+                        stop_front(&broker).await;
+                        return Err(error.into());
+                    }
+                }
+            },
+        }
     };
+    stop_front(&broker).await;
+    broker.park(worker).await?;
+    result
+}
+
+async fn stop_front(broker: &Broker) {
     broker.admission.close();
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         broker.front.as_ref().clone().close(),
     )
     .await;
-    broker.park(worker).await?;
-    result
 }
 
 #[cfg(test)]
@@ -1742,6 +1831,7 @@ mod tests {
         let service = tokio::spawn(run_session(
             broker,
             worker,
+            None,
             std::future::pending(),
             std::future::pending(),
         ));

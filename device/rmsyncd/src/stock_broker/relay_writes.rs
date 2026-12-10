@@ -1,0 +1,558 @@
+//! Deliver verified Weft revisions while the isolated stock writer is parked.
+
+use super::Isolation;
+use crate::{
+    cloud::{CloudConfig, NativeBasis},
+    native_capture::{
+        check_directory_path, free_bytes, migration::install_stock_file, open_at, regular_file,
+        rename_new_between, require_same_mount, STOCK_FREE_RESERVE,
+    },
+    recovery::is_digest,
+    stock_intake::uuid,
+    stock_observer::{page_ancestry, paired_asset_free_page, paired_ink_scope, private_directory},
+    store::{atomic_write_durable, sha256_hex, FileStamp},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+const MAX_PAGE: usize = 32 << 20;
+const MAX_RECORD: usize = 16 << 10;
+const MAX_QUEUE: u64 = 256 << 20;
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct Scope {
+    pub(crate) parents: String,
+    ordered: Vec<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct Anchor {
+    pub(crate) basis: NativeBasis,
+    pub(crate) scope: Scope,
+    pub(crate) authority: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct Job {
+    pub(crate) base: Anchor,
+    pub(crate) target: NativeBasis,
+    pub(crate) authority: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct AnchorFile {
+    anchor: Anchor,
+    echoes: Vec<(String, String)>,
+}
+
+pub(crate) struct RelayWrites {
+    isolation: Arc<Isolation>,
+    config: PathBuf,
+    pairing: Vec<u8>,
+    path: PathBuf,
+    directory: File,
+}
+
+impl RelayWrites {
+    pub(super) fn open(
+        isolation: Arc<Isolation>,
+        state: &Path,
+        config: &Path,
+        pairing: &[u8],
+    ) -> io::Result<Self> {
+        let path = state.join(format!("relay-writes-{}", sha256_hex(pairing)));
+        private_directory(&path)?;
+        let directory = crate::native_capture::open_separate_capture_directory(
+            &path,
+            isolation.library.path(),
+        )?;
+        require_same_mount(&directory, isolation.library.directory())?;
+        Ok(Self {
+            isolation,
+            config: config.to_owned(),
+            pairing: pairing.to_vec(),
+            path,
+            directory,
+        })
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
+        check_directory_path(&self.directory, &self.path)?;
+        let library = &self.isolation.library;
+        check_directory_path(library.directory(), library.path())?;
+        if fs::read(&self.config)? != self.pairing {
+            return Err(invalid("Weft pairing changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pairing(&self) -> io::Result<CloudConfig> {
+        self.check()?;
+        let mut config: CloudConfig = serde_json::from_slice(&self.pairing)?;
+        config.url = crate::stock_intake::relay_url(&config)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(config)
+    }
+
+    fn files(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
+    }
+
+    pub(crate) fn scope(&self, doc: &str, page: &str, excluded: &[String]) -> Option<Scope> {
+        let store = self.isolation.library.path();
+        Some(Scope {
+            parents: paired_ink_scope(store, doc, page, excluded)?,
+            ordered: page_ancestry(store, doc, page)?,
+        })
+    }
+
+    fn document(&self, doc: &str, page: &str) -> io::Result<File> {
+        key(doc, page)?;
+        let root = self.isolation.library.directory();
+        let parent = open_at(root, OsStr::new(doc), libc::O_RDONLY | libc::O_DIRECTORY)?;
+        require_same_mount(root, &parent)?;
+        Ok(parent)
+    }
+
+    pub(crate) fn matches(&self, doc: &str, page: &str, digest: &str) -> io::Result<bool> {
+        let parent = self.document(doc, page)?;
+        let filename = format!("{page}.rm");
+        let bytes = read(&parent, &filename, MAX_PAGE)?;
+        check_directory_path(&parent, &self.isolation.library.path().join(doc))?;
+        Ok(paired_asset_free_page(&bytes) && sha256_hex(&bytes) == digest)
+    }
+
+    pub(crate) fn anchor(&self, doc: &str, page: &str) -> io::Result<Option<Anchor>> {
+        Ok(self.anchor_file(doc, page)?.map(|saved| saved.anchor))
+    }
+
+    fn anchor_file(&self, doc: &str, page: &str) -> io::Result<Option<AnchorFile>> {
+        let name = format!("{}.base", key(doc, page)?);
+        self.optional(&name, MAX_RECORD)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(crate) fn adopt(&self, doc: &str, page: &str, anchor: &Anchor) -> io::Result<()> {
+        self.check()?;
+        if self.scope(doc, page, &[]).as_ref() != Some(&anchor.scope)
+            || !self.matches(doc, page, &anchor.basis.sha256)?
+        {
+            return Ok(());
+        }
+        self.save_anchor(doc, page, anchor)
+    }
+
+    fn save_anchor(&self, doc: &str, page: &str, anchor: &Anchor) -> io::Result<()> {
+        let path = self.files().join(format!("{}.base", key(doc, page)?));
+        let mut echoes = self
+            .anchor_file(doc, page)?
+            .map_or_else(Vec::new, |saved| saved.echoes);
+        let echo = (
+            sha256_hex(anchor.scope.parents.as_bytes()),
+            anchor.basis.sha256.clone(),
+        );
+        echoes.retain(|previous| previous != &echo);
+        echoes.insert(0, echo);
+        echoes.truncate(16);
+        atomic_write_durable(
+            &path,
+            &serde_json::to_vec(&AnchorFile {
+                anchor: anchor.clone(),
+                echoes,
+            })?,
+        )
+    }
+
+    pub(crate) fn pending(&self) -> io::Result<Vec<(String, String)>> {
+        let mut pages = Vec::new();
+        for entry in fs::read_dir(self.files())? {
+            let name = entry?.file_name();
+            let Some(ids) = name.to_str().and_then(|name| name.strip_suffix(".job")) else {
+                continue;
+            };
+            let Some((doc, page)) = ids.split_once('.') else {
+                continue;
+            };
+            if uuid(doc) && uuid(page) {
+                pages.push((doc.to_owned(), page.to_owned()));
+            }
+        }
+        pages.sort_unstable();
+        Ok(pages)
+    }
+
+    pub(crate) fn job_header(&self, doc: &str, page: &str) -> io::Result<Option<Job>> {
+        let name = format!("{}.job", key(doc, page)?);
+        let file = match regular_file(
+            &self.directory,
+            OsStr::new(&name),
+            (MAX_PAGE + MAX_RECORD + 1) as u64,
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut header = Vec::new();
+        BufReader::new(file.take((MAX_RECORD + 1) as u64)).read_until(b'\n', &mut header)?;
+        if header.pop() != Some(b'\n') {
+            return Err(invalid("missing stock write record"));
+        }
+        Ok(Some(serde_json::from_slice(&header)?))
+    }
+
+    pub(crate) fn job(&self, doc: &str, page: &str) -> io::Result<Option<(Job, Vec<u8>)>> {
+        let name = format!("{}.job", key(doc, page)?);
+        let Some(bytes) = self.optional(&name, MAX_PAGE + MAX_RECORD + 1)? else {
+            return Ok(None);
+        };
+        let (header, body) = bytes.split_at(
+            bytes
+                .iter()
+                .take(MAX_RECORD + 1)
+                .position(|byte| *byte == b'\n')
+                .ok_or_else(|| invalid("missing stock write record"))?,
+        );
+        let job: Job = serde_json::from_slice(header)?;
+        let body = &body[1..];
+        if body.len() > MAX_PAGE
+            || !paired_asset_free_page(body)
+            || sha256_hex(body) != job.target.sha256
+            || !is_digest(&job.base.basis.sha256)
+            || !uuid(&job.authority)
+        {
+            return Err(invalid("stock write payload changed"));
+        }
+        Ok(Some((job, body.to_vec())))
+    }
+
+    pub(crate) fn enqueue(
+        &self,
+        doc: &str,
+        page: &str,
+        job: &Job,
+        bytes: &[u8],
+        replacing: Option<&Job>,
+    ) -> io::Result<bool> {
+        self.check()?;
+        let name = key(doc, page)?;
+        let root = self.files();
+        if root.join(format!("{name}.held")).try_exists()? {
+            return Ok(false);
+        }
+        let pending = format!("{name}.job");
+        if let Some(previous) = replacing {
+            // A newer verified Weft target can replace an uninstalled target.
+            // An applied or locally diverged stock head stays on its own basis.
+            if self.job_header(doc, page)?.as_ref() != Some(previous)
+                || previous.base != job.base
+                || !self.matches(doc, page, &job.base.basis.sha256)?
+            {
+                return Ok(false);
+            }
+        } else if root.join(&pending).try_exists()? {
+            return Ok(false);
+        }
+        let mut frame = serde_json::to_vec(job)?;
+        if frame.len() > MAX_RECORD
+            || bytes.len() > MAX_PAGE
+            || sha256_hex(bytes) != job.target.sha256
+        {
+            return Err(invalid("invalid stock write payload"));
+        }
+        frame.push(b'\n');
+        frame.extend(bytes);
+        let extra = frame.len() as u64;
+        let mut used = 0_u64;
+        for entry in fs::read_dir(&root)? {
+            used = used.saturating_add(entry?.metadata()?.len().max(4096));
+        }
+        if used.saturating_add(extra) > MAX_QUEUE
+            || free_bytes(&self.directory)?.saturating_sub(STOCK_FREE_RESERVE) < extra
+        {
+            return Ok(false);
+        }
+        atomic_write_durable(&root.join(pending), &frame)?;
+        Ok(true)
+    }
+
+    fn optional(&self, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        match read(&self.directory, name, limit) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    // Only the broker supervisor calls this, after both stock processes exit.
+    pub(super) fn apply(
+        &self,
+        doc: &str,
+        page: &str,
+        approved: &Job,
+        install_scope: Option<(&[String], Instant)>,
+        authorized: impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        self.check()?;
+        if !authorized() {
+            return Err(stopping());
+        }
+        let key = key(doc, page)?;
+        let Some((job, body)) = self.job(doc, page)? else {
+            return Ok(false);
+        };
+        if &job != approved {
+            return Ok(false);
+        }
+        let result = Anchor {
+            basis: job.target.clone(),
+            scope: job.base.scope.clone(),
+            authority: job.authority.clone(),
+        };
+        let root = self.files();
+        let pending = root.join(format!("{key}.job"));
+        let anchor = self.anchor(doc, page)?;
+        if anchor.as_ref() == Some(&result) {
+            fs::remove_file(pending)?;
+            self.directory.sync_all()?;
+            return Ok(true);
+        }
+        if anchor.as_ref() != Some(&job.base)
+            || self.scope(doc, page, &[]).as_ref() != Some(&job.base.scope)
+        {
+            self.hold(&pending, &root.join(format!("{key}.held")))?;
+            return Ok(false);
+        }
+        let parent = self.document(doc, page)?;
+        let filename = format!("{page}.rm");
+        let name = OsStr::new(&filename);
+        if !self.matches(doc, page, &job.target.sha256)? {
+            let Some((excluded, expires)) = install_scope else {
+                return Ok(false);
+            };
+            if self.scope(doc, page, excluded).as_ref() != Some(&job.base.scope) {
+                return Ok(false);
+            }
+            let installed =
+                install_stock_file(&self.directory, &root, &parent, name, &body, || {
+                    let matching = self.scope(doc, page, excluded).as_ref()
+                        == Some(&job.base.scope)
+                        && self.matches(doc, page, &job.base.basis.sha256)?;
+                    check_directory_path(&parent, &self.isolation.library.path().join(doc))?;
+                    self.check()?;
+                    if !authorized() {
+                        return Err(stopping());
+                    }
+                    if Instant::now() >= expires {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "stock write confirmation expired",
+                        ));
+                    }
+                    Ok(matching)
+                })?;
+            if !installed {
+                self.hold(&pending, &root.join(format!("{key}.held")))?;
+                return Ok(false);
+            }
+        }
+        regular_file(&parent, name, MAX_PAGE as u64)?.sync_all()?;
+        parent.sync_all()?;
+        if !self.matches(doc, page, &job.target.sha256)? {
+            return Err(invalid("stock page changed during installation"));
+        }
+        if !authorized() {
+            return Err(stopping());
+        }
+        self.save_anchor(doc, page, &result)?;
+        fs::remove_file(pending)?;
+        self.directory.sync_all()?;
+        Ok(true)
+    }
+
+    fn hold(&self, pending: &Path, held: &Path) -> io::Result<()> {
+        let name = |path: &Path| {
+            path.file_name()
+                .map(OsStr::to_os_string)
+                .ok_or_else(|| invalid("invalid stock work filename"))
+        };
+        rename_new_between(
+            &self.directory,
+            &name(pending)?,
+            &self.directory,
+            &name(held)?,
+        )?;
+        self.directory.sync_all()
+    }
+
+    pub(crate) fn owns_capture(&self, doc: &str, page: &str, digest: &str, context: &str) -> bool {
+        let Some(saved) = self.anchor_file(doc, page).ok().flatten() else {
+            return false;
+        };
+        if saved
+            .echoes
+            .iter()
+            .any(|(scope, sha)| scope == context && sha == digest)
+        {
+            return true;
+        }
+        sha256_hex(saved.anchor.scope.parents.as_bytes()) == context
+            && self
+                .job_header(doc, page)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.base == saved.anchor && job.target.sha256 == digest)
+    }
+}
+
+fn read(root: &File, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+    let name = OsStr::new(name);
+    let file = regular_file(root, name, limit as u64)?;
+    let before = FileStamp::from_metadata(&file.metadata()?);
+    let mut bytes = Vec::new();
+    (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit
+        || FileStamp::from_metadata(&file.metadata()?) != before
+        || FileStamp::from_metadata(&regular_file(root, name, limit as u64)?.metadata()?) != before
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "stock file changed during read",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn key(doc: &str, page: &str) -> io::Result<String> {
+    if uuid(doc) && uuid(page) {
+        Ok(format!("{doc}.{page}"))
+    } else {
+        Err(invalid("invalid stock page identity"))
+    }
+}
+
+fn stopping() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "stock broker is stopping")
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stock_broker::library::StockLibrary;
+
+    #[test]
+    fn stock_delivery_preserves_a_newer_file_and_recovers_an_installed_target() {
+        const DOC: &str = "11111111-1111-4111-a111-111111111111";
+        const PAGE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        const BASE: &[u8] = include_bytes!("../../../../fixtures/ferrari-bridge-real-page.rm");
+        const TARGET: &[u8] = include_bytes!("../../../../fixtures/ferrari-text-sizes-numbered.rm");
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let stock = root.join("stock");
+        let editor = root.join("editor");
+        let journal = root.join("state");
+        for path in [&stock, &editor, &journal] {
+            private_directory(path).unwrap();
+        }
+        let page = stock.join(DOC).join(format!("{PAGE}.rm"));
+        fs::create_dir(stock.join(DOC)).unwrap();
+        fs::write(
+            stock.join(format!("{DOC}.metadata")),
+            br#"{"type":"DocumentType","parent":""}"#,
+        )
+        .unwrap();
+        fs::write(
+            stock.join(format!("{DOC}.content")),
+            format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#),
+        )
+        .unwrap();
+        fs::write(stock.join(".tree"), b"stock index").unwrap();
+        fs::write(&page, BASE).unwrap();
+        let library = StockLibrary::open(&stock, &editor).unwrap();
+        let isolation = Arc::new(Isolation {
+            library,
+            editor_wake: Box::new(|_, _| {}),
+        });
+        let config = root.join("cloud.json");
+        fs::write(&config, b"fixture pairing").unwrap();
+        let writes = RelayWrites::open(isolation, &journal, &config, b"fixture pairing").unwrap();
+        let scope = writes.scope(DOC, PAGE, &[]).unwrap();
+        let base = Anchor {
+            basis: NativeBasis {
+                revision: "ops:1+1".into(),
+                sha256: sha256_hex(BASE),
+            },
+            scope,
+            authority: DOC.into(),
+        };
+        writes.adopt(DOC, PAGE, &base).unwrap();
+        let job = Job {
+            base: base.clone(),
+            target: NativeBasis {
+                revision: "ops:2+1".into(),
+                sha256: sha256_hex(TARGET),
+            },
+            authority: DOC.into(),
+        };
+        let permission = || Some((&[][..], Instant::now() + std::time::Duration::from_secs(3)));
+        assert!(writes.enqueue(DOC, PAGE, &job, TARGET, None).unwrap());
+        assert!(writes.owns_capture(DOC, PAGE, &job.target.sha256, &sha256_hex(b"root")));
+        let reauthorized = Job {
+            authority: PAGE.into(),
+            ..job.clone()
+        };
+        assert!(writes
+            .enqueue(DOC, PAGE, &reauthorized, TARGET, Some(&job))
+            .unwrap());
+        assert!(!writes
+            .apply(DOC, PAGE, &job, permission(), || true)
+            .unwrap());
+        let job = reauthorized;
+        assert!(!writes.apply(DOC, PAGE, &job, None, || true).unwrap());
+        assert_eq!(fs::read(&page).unwrap(), BASE);
+
+        assert!(writes
+            .apply(DOC, PAGE, &job, permission(), || false)
+            .is_err());
+        assert_eq!(fs::read(&page).unwrap(), BASE);
+        assert!(writes
+            .apply(DOC, PAGE, &job, permission(), || true)
+            .unwrap());
+        assert_eq!(fs::read(&page).unwrap(), TARGET);
+
+        // Recover a durable rename whose queue and anchor were not updated.
+        writes.save_anchor(DOC, PAGE, &base).unwrap();
+        assert!(writes.enqueue(DOC, PAGE, &job, TARGET, None).unwrap());
+        assert!(writes.apply(DOC, PAGE, &job, None, || true).unwrap());
+        assert!(writes.pending().unwrap().is_empty());
+        assert_eq!(fs::read(stock.join(".tree")).unwrap(), b"stock index");
+
+        let job = Job {
+            base: writes.anchor(DOC, PAGE).unwrap().unwrap(),
+            target: NativeBasis {
+                revision: "ops:3+2".into(),
+                sha256: sha256_hex(BASE),
+            },
+            authority: PAGE.into(),
+        };
+        assert!(writes.enqueue(DOC, PAGE, &job, BASE, None).unwrap());
+        fs::write(&page, b"independent stock version").unwrap();
+        assert!(!writes
+            .apply(DOC, PAGE, &job, permission(), || true)
+            .unwrap());
+        assert!(writes.files().join(format!("{DOC}.{PAGE}.held")).is_file());
+        assert_eq!(fs::read(page).unwrap(), b"independent stock version");
+    }
+}

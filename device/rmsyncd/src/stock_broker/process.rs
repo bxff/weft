@@ -37,7 +37,7 @@ impl Session {
         path: &Path,
         lease: &Lease,
         library: Option<&StockLibrary>,
-    ) -> Result<(Self, Connection, u32), Box<dyn std::error::Error>> {
+    ) -> Result<(Self, Connection, u32), Box<dyn std::error::Error + Send + Sync>> {
         let library_mount = library.map(StockLibrary::prepare).transpose()?;
         let runtime = tempfile::Builder::new()
             .prefix("weft-stock-")
@@ -73,7 +73,7 @@ impl Session {
                 }
                 match fs::symlink_metadata(&socket) {
                     Ok(meta) if meta.file_type().is_socket() && meta.uid() == 0 => {
-                        return Ok::<_, Box<dyn std::error::Error>>(
+                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
                             Builder::address(address.as_str())?.build().await?,
                         );
                     }
@@ -137,7 +137,7 @@ impl Session {
                     io::Error::other("stock worker did not retain its writer lease").into(),
                 );
             }
-            Ok::<_, Box<dyn std::error::Error>>(pid)
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(pid)
         }
         .await;
         if ready.is_err() {

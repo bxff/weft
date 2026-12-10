@@ -35,6 +35,8 @@ The first offline reconciliation pass uses the saved receipt digests to verify b
 
 On startup, the isolated broker can install a verified ink change from two saved migration generations into stock’s working copy. It checks the current editor copy and the stock notebook before replacing the selected page. The stock worker starts after the write is recorded. On restart, the broker can confirm an interrupted write from the installed bytes and keeps any newer stock edit.
 
+The isolated broker can also apply a verified Weft edit while it is running. It saves the update, parks stock for the batch, and checks the relay revision and stock page again before replacing it. It leaves a conflicting stock version in place.
+
 With stock recovery enabled, changed pages from the stock copy can appear in Weft’s recovery history. Weft keeps the stock version beside its current version when it cannot tell what the edit was based on. The normal notebook stays open on its current revision.
 
 Moves and renames use the last agreed value of each field. The pass checks both proposed folder trees together and holds moves that would create a cycle or lose their destination. A move carries the parent field, so an independent stroke or rename can survive it.

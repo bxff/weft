@@ -286,9 +286,9 @@ struct CloudState {
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
-struct NativeBasis {
-    revision: String,
-    sha256: String,
+pub(crate) struct NativeBasis {
+    pub(crate) revision: String,
+    pub(crate) sha256: String,
 }
 
 impl CloudState {

@@ -568,6 +568,11 @@ pub(crate) fn open_separate_capture_directory(path: &Path, native_root: &Path) -
 }
 
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn require_same_mount(first: &File, second: &File) -> io::Result<()> {
+    mounts::require_same_mount(first, second)
+}
+
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 pub(crate) fn open_stock_library(path: &Path, native_root: &Path) -> io::Result<File> {
     let directory = CaptureDirectory::open(path)?;
     check_roots(&[&directory], native_root)?;
