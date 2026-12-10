@@ -170,8 +170,19 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             if (Object.keys(changes.added).length || Object.keys(changes.removed).length ||
                 Object.values(changes.updated).some(([old, next]) => old.typeName === 'shape' &&
                     next.typeName === 'shape' && (old.meta.rmBrush || next.meta.rmBrush ||
+                        (next.type === 'device-text' && old.props !== next.props) ||
                         old.index !== next.index || old.parentId !== next.parentId || old.opacity !== next.opacity))) reload()
         }, { scope: 'document' })
+        let mounted = true
+        let editingText = false
+        const stopEditing = react('Paper Pro text backdrop', () => {
+            const editing = editor.getEditingShape()?.type === 'device-text'
+            if (editing === editingText) return
+            editingText = editing
+            // Run outside this reaction so reload's shape reads do not subscribe
+            // the camera or the next pen sample to a full scene traversal.
+            queueMicrotask(() => { if (mounted) reload() })
+        })
         let wasPinching = false
         const stopCamera = react('Paper Pro viewport', () => {
             editor.getCamera()
@@ -191,6 +202,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             if (controller.onPaperProInkImported === onImport) controller.onPaperProInkImported = undefined
             stopDoc()
             stopCamera()
+            mounted = false
+            stopEditing()
             clearTimeout(timer)
             cancelAnimationFrame(animation)
             window.removeEventListener('resize', resize)

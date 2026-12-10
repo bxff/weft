@@ -1589,6 +1589,14 @@ export class StudioController {
             const line = key && this.inkLineSources.get(key)
             if (!line) {
                 if (shape.meta.rmBrush) return
+                // Blank paragraph and heading records carry native ink anchors even
+                // when the column has no glyphs, list markers or other paint.
+                if (shape.type === 'device-text' && shape.id !== this.editor.getEditingShapeId() &&
+                    shape.props.richText.content.every(node => {
+                        if (!node || typeof node !== 'object' || !('type' in node)) return false
+                        if (node.type !== 'paragraph' && node.type !== 'heading') return false
+                        return !('content' in node) || (Array.isArray(node.content) && !node.content.length)
+                    })) continue
                 aboveInk = true
                 continue
             }
