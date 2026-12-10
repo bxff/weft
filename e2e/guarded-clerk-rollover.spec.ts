@@ -35,6 +35,9 @@ for (const switchBack of [false, true]) test(`the lazy editor keeps its original
     try {
         await page.goto(`/app/${doc}/${sheet}`, { waitUntil: 'domcontentloaded' })
         await bundleRequested.promise
+        // A preload can request the bundle before the route captures its
+        // initial account and installs its storage listener.
+        await expect(page.getByText('Opening this page', { exact: true })).toBeVisible()
         await select(next)
         await expect(page.getByRole('button', { name: 'Reload to reopen' })).toBeVisible()
         if (switchBack) await select(first)
