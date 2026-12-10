@@ -288,6 +288,24 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--check-stock-library") {
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        if xochitl_dir == live_root && stock_override.is_none() && stock_service_excluded() {
+            if let Some(path) = arg("--check-stock-library").filter(|path| Path::new(path).is_absolute()) {
+                match stock_broker::verify_library(stock_path, Path::new(&path), live_root).await {
+                    Ok(()) => println!("Stock opened its isolated library"),
+                    Err(error) => {
+                        eprintln!("rmsyncd: stock library check failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+        }
+        eprintln!("rmsyncd: --check-stock-library requires an absolute working-copy path and inactive stock sync");
+        std::process::exit(78);
+    }
+
     if flag("--stock-broker") {
         #[cfg(all(feature = "paired-broker", target_os = "linux"))]
         {

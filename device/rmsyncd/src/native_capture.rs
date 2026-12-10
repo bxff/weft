@@ -566,6 +566,15 @@ pub(crate) fn open_separate_capture_directory(path: &Path, native_root: &Path) -
     Ok(directory.file)
 }
 
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn open_stock_library(path: &Path, native_root: &Path) -> io::Result<File> {
+    let directory = CaptureDirectory::open(path)?;
+    check_roots(&[&directory], native_root)?;
+    require_private(&directory.file, "stock library must be private to the broker")?;
+    mounts::Table::open()?.require_no_child_mounts(&directory.path)?;
+    Ok(directory.file)
+}
+
 fn open_roots(input: &Path, spool: &Path, native_root: &Path) -> io::Result<CaptureRoots> {
     let source = CaptureDirectory::open(input)?;
     let spool = CaptureDirectory::open(spool)?;
@@ -1513,6 +1522,14 @@ mod mounts {
                 check_directory_path(&dir, backing)?;
                 mount_id(&dir)
             })
+        }
+
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        pub(super) fn require_no_child_mounts(&self, path: &Path) -> io::Result<()> {
+            if self.mounts.iter().any(|mount| mount.point != path && mount.point.starts_with(path)) {
+                return Err(invalid("stock library contains a descendant mount"));
+            }
+            Ok(())
         }
 
         fn origins_at(

@@ -15,7 +15,10 @@ use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use zbus::{connection::Builder, fdo, Connection};
 
-use super::NAME;
+use super::{
+    library::{LibraryMount, StockLibrary},
+    NAME,
+};
 
 const STARTUP: Duration = Duration::from_secs(5);
 const STOCK_STOP: Duration = Duration::from_secs(90);
@@ -33,7 +36,9 @@ impl Session {
     pub(super) async fn start(
         path: &Path,
         lease: &Lease,
+        library: Option<&StockLibrary>,
     ) -> Result<(Self, Connection, u32), Box<dyn std::error::Error>> {
+        let library_mount = library.map(StockLibrary::prepare).transpose()?;
         let runtime = tempfile::Builder::new()
             .prefix("weft-stock-")
             .tempdir_in("/run")?;
@@ -55,7 +60,7 @@ impl Session {
             </busconfig>"#
             ),
         )?;
-        let mut bus = child("/usr/bin/dbus-daemon", None);
+        let mut bus = child("/usr/bin/dbus-daemon", None, None);
         let mut bus = bus
             .arg("--nofork")
             .arg("--config-file")
@@ -88,7 +93,8 @@ impl Session {
             }
         };
 
-        let stock = child(path, Some(&lease.0))
+        let mut stock = child(path, Some(&lease.0), library_mount);
+        stock
             .current_dir("/home/root")
             .env("HOME", "/home/root")
             .env("XDG_DATA_HOME", "/home/root/.local/share")
@@ -96,9 +102,13 @@ impl Session {
             .env("DBUS_SYSTEM_BUS_ADDRESS", &address)
             .env("DBUS_SESSION_BUS_ADDRESS", &address)
             .env_remove("DBUS_STARTER_ADDRESS")
-            .env_remove("DBUS_STARTER_BUS_TYPE")
-            .spawn();
-        let stock = match stock {
+            .env_remove("DBUS_STARTER_BUS_TYPE");
+        if library.is_some() {
+            stock
+                .env("XDG_CONFIG_HOME", runtime.path())
+                .env("TMPDIR", runtime.path());
+        }
+        let stock = match stock.spawn() {
             Ok(stock) => stock,
             Err(error) => {
                 stop_child(&mut bus, BUS_STOP).await?;
@@ -116,6 +126,9 @@ impl Session {
                 .id()
                 .ok_or_else(|| io::Error::other("missing stock worker PID"))?;
             tokio::time::timeout(STARTUP, session.wait_owner(&upstream, pid)).await??;
+            if let Some(library) = library {
+                library.verify_child(pid)?;
+            }
             let fd = lease.0.as_raw_fd();
             let actual = fs::metadata(format!("/proc/{pid}/fd/{fd}"))?;
             let expected = lease.0.metadata()?;
@@ -211,7 +224,11 @@ impl Lease {
     }
 }
 
-fn child(path: impl AsRef<std::ffi::OsStr>, lease: Option<&File>) -> Command {
+fn child(
+    path: impl AsRef<std::ffi::OsStr>,
+    lease: Option<&File>,
+    library_mount: Option<LibraryMount>,
+) -> Command {
     let mut command = Command::new(path);
     command.stdin(Stdio::null()).kill_on_drop(true);
     let parent = unsafe { libc::getpid() };
@@ -234,6 +251,9 @@ fn child(path: impl AsRef<std::ffi::OsStr>, lease: Option<&File>) -> Command {
                 if libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0 {
                     return Err(io::Error::last_os_error());
                 }
+            }
+            if let Some(mount) = &library_mount {
+                mount.enter()?;
             }
             Ok(())
         });

@@ -6,7 +6,9 @@ For example, Alice adds a stroke in Weft while her reMarkable app is offline. La
 
 ## Who writes where
 
-The tablet editor keeps its native library. On the tested firmware, only one service can own the editor-facing D-Bus name `no.remarkable.sync`. In the proposed setup Weft’s `rmsyncd` owns that name. The original `rm-sync` runs on a separate bus with its own durable library and uses the tablet’s normal pairing to talk to reMarkable Cloud. The stock service must be able to use that pairing directly in its isolated environment.
+The tablet editor keeps its native library. Weft owns the editor-facing D-Bus name `no.remarkable.sync` and runs the original `rm-sync` on a separate bus. Stock opens its own durable working copy at the usual library path. The editor still sees its own files at that path. Stock uses the tablet’s normal pairing to talk to reMarkable Cloud.
+
+Weft exchanges changes between the two libraries and the relay. A stock file notification starts that work. Weft tells the editor to reload only after it has applied the change to the editor’s own copy.
 
 Before either sync service starts after boot, verify the firmware interface, the D-Bus owners and the separation of the two stores. Only the designated writer may change each store while a copy is being taken or applied. An open notebook can have unsaved ink in the editor. Defer its replacement until the editor has saved and released it and ownership is guaranteed through the write. If the firmware cannot provide that guarantee, keep the incoming edit for later.
 

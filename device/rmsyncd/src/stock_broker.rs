@@ -10,9 +10,11 @@ use std::{
     time::Duration,
 };
 mod editor;
+mod library;
 mod process;
 use editor::EditorPeer;
 pub(crate) use editor::EditorProcess;
+use library::StockLibrary;
 use process::{Lease, Session};
 use tokio::sync::{watch, Mutex, RwLock, RwLockReadGuard, Semaphore};
 use tokio::task::JoinHandle;
@@ -647,7 +649,7 @@ impl Broker {
         }
         // Cancellation cannot open a second worker under the inherited lease.
         *backend = Backend::Transitioning;
-        let (mut session, stock, pid) = Session::start(path, &self.lease).await?;
+        let (mut session, stock, pid) = Session::start(path, &self.lease, None).await?;
         let ready = tokio::time::timeout(FRONT_SETUP, async {
             let control = fdo::DBusProxy::new(&stock).await?;
             let front = fdo::DBusProxy::new(&self.front).await?;
@@ -1034,6 +1036,31 @@ pub(crate) async fn observe(
     };
     listener.abort();
     result
+}
+
+pub(crate) async fn verify_library(
+    stock_path: &Path,
+    working_copy: &Path,
+    live: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
+        return Err(io::Error::other("unsupported stock sync interface").into());
+    }
+    let image = Executable::at(stock_path)?;
+    let editor = EditorProcess::current(Executable::at(Path::new("/usr/bin/xochitl"))?).await?;
+    let library = StockLibrary::open(working_copy, live)?;
+    library.verify_editor(editor.pid())?;
+    let lease = Lease::acquire()?;
+    let (mut session, _, pid) = Session::start(stock_path, &lease, Some(&library)).await?;
+    let verified = (|| -> io::Result<()> {
+        if Executable::at(Path::new(&format!("/proc/{pid}/exe")))? != image || !editor.is_current() {
+            return Err(io::Error::other("stock or editor process changed during library verification"));
+        }
+        library.verify_editor(editor.pid())
+    })();
+    let stopped = session.stop().await;
+    verified.and(stopped)?;
+    Ok(())
 }
 
 type ObserveResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -1614,7 +1641,7 @@ mod tests {
             Ok("1")
         );
         let lease = Lease::acquire().unwrap();
-        let (mut session, _, stock_pid) = Session::start(Path::new("/usr/bin/rm-sync"), &lease)
+        let (mut session, _, stock_pid) = Session::start(Path::new("/usr/bin/rm-sync"), &lease, None)
             .await
             .unwrap();
         println!("SHADOW_CHILDREN {stock_pid} {}", session.bus_pid());

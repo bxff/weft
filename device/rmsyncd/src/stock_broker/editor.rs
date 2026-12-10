@@ -14,6 +14,10 @@ pub(crate) struct EditorProcess {
 }
 
 impl EditorProcess {
+    pub(super) fn pid(self) -> u32 {
+        self.pid
+    }
+
     pub(crate) fn wrote_event(self, pid: i32) -> bool {
         u32::try_from(pid) == Ok(self.pid) && self.is_current()
     }
