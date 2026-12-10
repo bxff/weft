@@ -10,7 +10,7 @@ import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals,
 import { DataStream } from './bytes.js'
 import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
-import { expandItem, expandRootTextSequence, paragraphStyleWriteExtra } from './text-doc.js'
+import { expandItem, expandRootTextSequence, paragraphStyleWriteExtra, rootTextFormatState } from './text-doc.js'
 import type { RmDocument } from './document.js'
 import { BlockType, storedTextSequence, usesStoredTextOrder, uuidToBytesLE, effectiveRootTextWidth, type RawBlock, type RootTextBlock, type TextItem } from './blocks.js'
 
@@ -93,8 +93,8 @@ export function insertText(
  * Insert an inline FORMAT CODE (1/2 bold on/off, 3/4 italic on/off) after
  * `afterId` (null = document start). Codes are single-value items in the
  * same character sequence — that is how xochitl stores span bold/italic
- * (read from real device files; the linearizer runs them as a state
- * machine). Returns the new item's id so callers can chain insertions.
+ * (the closing clock immediately follows its opening clock for the same
+ * author). Returns the new item's id so callers can chain insertions.
  */
 export function insertFormatCode(
     doc: RmDocument,
@@ -286,16 +286,11 @@ export function planFormatEdits(
     text: Text,
     target: { bold: boolean; italic: boolean }[],
 ): FormatPlan | null {
-    // xochitl cannot render overlapping bold+italic: a nested or crossing
-    // region silently drops the bold (no combo code; 5/6 are ignored).
-    // Sanitize to match the device's own conflict resolution: italic wins.
-    target = target.map((t) => (t.bold && t.italic ? { bold: false, italic: true } : t))
     const seq = expandRootTextSequence(text.items.allItems())
     const ordered = seq.orderedIds()
 
     // pass 1: does the current code stream already produce `target`?
-    let bold = false
-    let italic = false
+    const format = rootTextFormatState(seq, ordered)
     let k = 0
     let mismatch = false
     const liveCodes: CrdtId[] = []
@@ -305,49 +300,38 @@ export function planFormatEdits(
         const v = item.value
         if (typeof v === 'number') {
             liveCodes.push(id)
-            if (v === 1) bold = true
-            else if (v === 2) bold = false
-            else if (v === 3) italic = true
-            else if (v === 4) italic = false
+            format.advance(item)
             continue
         }
         if (v === '\n') continue
         const want = target[k]
         if (!want) return null // more live chars than target
-        if (bold !== want.bold || italic !== want.italic) mismatch = true
+        if (format.bold !== want.bold || format.italic !== want.italic) mismatch = true
         k++
     }
     if (k !== target.length) return null
     if (!mismatch) return { deleteIds: [], inserts: [] }
 
-    // pass 2: fresh minimal toggles (all existing codes get tombstoned, so
-    // they are neither state nor anchors here)
+    // Emit each complete range before allocating IDs for the next style.
+    // Its endpoints must have consecutive clocks even when ranges cross.
     const inserts: FormatPlan['inserts'] = []
-    let b = false
-    let i2 = false
-    let prevId: CrdtId | null = null
-    k = 0
-    for (const id of ordered) {
-        const item = seq.getItem(id)!
-        if ((item.deletedLength ?? 0) > 0) continue
-        const v = item.value
-        if (typeof v === 'number') continue
-        if (v === '\n') {
+    for (const [style, startCode] of [['bold', 1], ['italic', 3]] as const) {
+        let active = false
+        let prevId: CrdtId | null = null
+        let index = 0
+        for (const id of ordered) {
+            const item = seq.getItem(id)!
+            if (item.deletedLength || typeof item.value === 'number') continue
+            if (item.value !== '\n') {
+                const wanted = target[index++]![style]
+                if (wanted !== active) {
+                    inserts.push({ afterId: prevId, codes: [wanted ? startCode : startCode + 1] })
+                    active = wanted
+                }
+            }
             prevId = id
-            continue
         }
-        const want = target[k++]!
-        const codes: number[] = []
-        if (want.bold !== b) {
-            codes.push(want.bold ? 1 : 2)
-            b = want.bold
-        }
-        if (want.italic !== i2) {
-            codes.push(want.italic ? 3 : 4)
-            i2 = want.italic
-        }
-        if (codes.length) inserts.push({ afterId: prevId, codes })
-        prevId = id
+        if (active) inserts.push({ afterId: prevId, codes: [startCode + 1] })
     }
     return { deleteIds: liveCodes, inserts }
 }

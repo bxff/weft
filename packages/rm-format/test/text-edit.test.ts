@@ -228,7 +228,7 @@ describe('inline format codes (bold/italic)', () => {
         ])
     })
 
-    test('default writer normalizes a requested bold+italic overlap to italic', () => {
+    test('default writer preserves a requested bold and italic overlap', () => {
         const doc = RmDocument.empty(WEB)
         createRootText(doc)
         insertText(doc, null, 'mixed both mixed', { authorUuid: WEB })
@@ -237,11 +237,11 @@ describe('inline format codes (bold/italic)', () => {
         expect(spansOf(back)).toEqual([
             [
                 { text: 'mixed ', bold: false, italic: false },
-                { text: 'both', bold: false, italic: true },
+                { text: 'both', bold: true, italic: true },
                 { text: ' mixed', bold: false, italic: false },
             ],
         ])
-        // idempotent under the same conflicted target
+        // Reapplying the same target keeps the existing ranges.
         const again = planFormatEdits(back.tree().rootText!, T('mixed both mixed', '......xxxx......'))!
         expect(again.deleteIds).toHaveLength(0)
         expect(again.inserts).toHaveLength(0)
@@ -258,10 +258,10 @@ describe('inline format codes (bold/italic)', () => {
         setParagraphStyle(doc, id(10), 10, author) // native numbered list
 
         // Construct the native wire codes directly, not through planFormatEdits:
-        // the current compatibility writer does not author overlapping marks.
+        // each range has consecutive marker clocks.
         insertFormatCode(doc, id(5), 1, author)
-        insertFormatCode(doc, id(6), 3, author)
         insertFormatCode(doc, id(7), 2, author)
+        insertFormatCode(doc, id(6), 3, author)
         insertFormatCode(doc, id(8), 4, author)
 
         const layer = doc.blocks.find((b) => b.type === 'treeNode' && crdtIdKey(b.nodeId) === crdtIdKey(doc.defaultLayerId()!))

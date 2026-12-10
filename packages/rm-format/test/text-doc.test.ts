@@ -81,15 +81,13 @@ describe('linearizeRootText', () => {
     })
 
     test('inline bold/italic codes split spans', () => {
-        // 'a' [bold-on] 'b' [italic-on] 'c' [bold-off] 'd'
+        // Consecutive clocks identify the endpoints of each overlapping range.
         const text = textOf([
-            { id: [1, 1], left: [0, 0], right: [0, 0], value: 'a' },
-            { id: [1, 2], left: [1, 1], right: [0, 0], value: 1 },
-            { id: [1, 3], left: [1, 2], right: [0, 0], value: 'b' },
-            { id: [1, 4], left: [1, 3], right: [0, 0], value: 3 },
-            { id: [1, 5], left: [1, 4], right: [0, 0], value: 'c' },
-            { id: [1, 6], left: [1, 5], right: [0, 0], value: 2 },
-            { id: [1, 7], left: [1, 6], right: [0, 0], value: 'd' },
+            { id: [1, 1], left: [0, 0], right: [0, 0], value: 'abcd' },
+            { id: [2, 10], left: [1, 1], right: [1, 2], value: 1 },
+            { id: [2, 11], left: [1, 3], right: [1, 4], value: 2 },
+            { id: [2, 12], left: [1, 2], right: [1, 3], value: 3 },
+            { id: [2, 13], left: [1, 4], right: [0, 0], value: 4 },
         ])
         const spans = linearizeRootText(text)[0]!.spans
         expect(spans).toEqual([

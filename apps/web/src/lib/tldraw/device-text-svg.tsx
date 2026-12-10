@@ -284,9 +284,8 @@ export function DeviceTextSvgContent({
                                 y={l.y}
                                 fontSize={l.emInk}
                                 fontFamily={l.family}
-                                // device renders overlapping bold+italic as plain
-                                fontWeight={r.bold && !r.italic ? 700 : l.weight}
-                                fontStyle={r.italic && !r.bold ? 'italic' : undefined}
+                                fontWeight={r.bold ? 700 : l.weight}
+                                fontStyle={r.italic ? 'italic' : undefined}
                                 fill={DEVICE_TEXT_INK}
                                 // x-list is per glyph: collapsing whitespace
                                 // would shift every later glyph one slot left
