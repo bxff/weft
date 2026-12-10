@@ -3789,7 +3789,6 @@ export class CloudStore {
     const device = this.observationDevice(user, token);
     if (!device) return { status: "unauthorized" } as const;
     if (this.isDocExcluded(user, doc)) return { status: "excluded" } as const;
-    if (!this.isOpModePage(user, doc, page)) return { status: "unknown-page" } as const;
     const catalogue = this.db.query<{ json: string; retired: string }, [string]>(`
       SELECT json, retired_notebook_pages AS retired FROM documents WHERE user_id=?`).get(user);
     if (!catalogue) return { status: "unknown-page" } as const;
@@ -3840,6 +3839,16 @@ export class CloudStore {
     return row ? JSON.parse(row.receipt) as NativeInkReceipt : null;
   }
 
+  private supportsNativeInkOrigin(user: string, doc: string, page: string, observed?: true) {
+    return this.isOpModePage(user, doc, page) || (observed === true && this.getOverlay(user, doc, page) === null);
+  }
+
+  private nativeInkOriginHead(user: string, doc: string, page: string) {
+    if (this.isOpModePage(user, doc, page)) return this.reconstructDevicePage(user, doc, page, true);
+    const legacy = this.getPage(user, doc, page);
+    return legacy && { ...legacy, unmatchedErases: [] as OpRef[] };
+  }
+
   enrollNativeInkOrigin(user: string, doc: string, page: string, token: string,
     request: NativeInkEnrollment, currentAuthority: string, admit: (bytes: number) => void, ancestry?: string,
   ) {
@@ -3847,6 +3856,14 @@ export class CloudStore {
       const scope = this.nativeInkOriginScope(user, doc, page, token, ancestry);
       if (scope.status !== "ready") return scope;
       if (request.authority !== currentAuthority) return { status: "stale-origin" } as const;
+      if (!this.supportsNativeInkOrigin(user, doc, page, request.observed)) {
+        return { status: "unsupported-page" } as const;
+      }
+      const current = this.nativeInkOriginHead(user, doc, page);
+      if (!current) return { status: "unknown-page" } as const;
+      if (request.observed && (ancestry === undefined || request.continuation)) {
+        return { status: "stale-origin" } as const;
+      }
       const key = [user, doc, page, scope.device, request.requestId] as const;
       const previous = this.nativeInkOriginRow(...key);
       if (previous) {
@@ -3854,8 +3871,7 @@ export class CloudStore {
         if (!previous.active || !!previous.state.orderedAncestry !== (ancestry !== undefined)) {
           return { status: "stale-origin" } as const;
         }
-        if (request.continuation) {
-          const current = this.reconstructDevicePage(user, doc, page);
+        if (request.observed || request.continuation) {
           if (current.revision !== request.baseRevision || sha256hex(current.bytes) !== request.baseSha256 ||
               (previous.state.textLineageDigest !== undefined && previous.state.textLineageDigest !==
                 nativeInkTextLineageDigest(this.checkpointTextLineage(user, doc, page, current.revision)))) {
@@ -3865,10 +3881,16 @@ export class CloudStore {
         const sha256 = previous.state.markedSha256;
         return { status: "enrolled", bytes: this.nativeInkOriginBytes(key, sha256), sha256 } as const;
       }
-      const current = this.reconstructDevicePage(user, doc, page);
       if (current.revision !== request.baseRevision || sha256hex(current.bytes) !== request.baseSha256) {
         return { status: "stale-origin" } as const;
       }
+      const pending = this.db.query(`
+        SELECT 1 FROM page_native_ink_origins
+        WHERE user_id=? AND doc=? AND page=? AND device=? AND active=1
+          AND json_extract(state, '$.pending.authority')=?
+          AND json_extract(state, '$.pending.expiresAt')>?`
+      ).get(user, doc, page, scope.device, currentAuthority, Date.now());
+      if (pending) return { status: "stale-origin" } as const;
       const lineage = () => nativeInkTextLineageDigest(this.checkpointTextLineage(user, doc, page, current.revision));
       let bytes: Uint8Array;
       let hasRootText: boolean;
@@ -3885,6 +3907,8 @@ export class CloudStore {
             (source.state.textLineageDigest !== undefined && source.state.textLineageDigest !== lineage())) {
           return { status: "stale-origin" } as const;
         }
+      }
+      if (request.observed || request.continuation) {
         const canonical = inspectNativeInkContinuation(current.bytes);
         if (!canonical) return { status: "unsupported-page" } as const;
         bytes = current.bytes;
@@ -3927,11 +3951,14 @@ export class CloudStore {
       const row = this.nativeInkOriginRow(...key);
       if (!row?.active || (row.state.orderedAncestry && witness.ancestry === undefined) ||
           witness.authority !== currentAuthority ||
-          (row.state.enrollment.continuation !== undefined &&
+          ((row.state.enrollment.continuation || row.state.enrollment.observed) &&
             (row.state.enrollment.authority !== currentAuthority || row.state.generation !== 0)) ||
           witness.journalAnchor !== row.state.enrollment.journalAnchor ||
           witness.generation !== row.state.generation + 1) return { status: "stale-origin" } as const;
       if (this.nativeInkReceipt(key, witness.captureId)) return { status: "reused-capture" } as const;
+      if (!this.supportsNativeInkOrigin(user, doc, page, row.state.enrollment.observed)) {
+        return { status: "unsupported-page" } as const;
+      }
       const now = Date.now();
       const pending = row.state.pending;
       const { ancestry, ...witnessFields } = witness;
@@ -3973,7 +4000,7 @@ export class CloudStore {
     const grant = state.pending;
     const ancestryHash = request.ancestry === undefined ? undefined : sha256hex(Buffer.from(request.ancestry));
     return grant && (!state.orderedAncestry || ancestryHash !== undefined) &&
-      (!state.enrollment.continuation || state.enrollment.authority === authority) &&
+      (!(state.enrollment.continuation || state.enrollment.observed) || state.enrollment.authority === authority) &&
       grant.authority === authority && grant.grantId === request.grant &&
       grant.expiresAt > Date.now() && grant.generation === state.generation + 1 &&
       grant.captureId === request.capture && grant.captureSha256 === request.sha256 &&
@@ -3990,7 +4017,8 @@ export class CloudStore {
       const prior = this.nativeInkReceipt(key, request.capture);
       if (prior) return prior.sha256 === request.sha256 ? null : "reused-capture";
       const row = this.nativeInkOriginRow(...key);
-      return row?.active && this.activeNativeInkGrant(row.state, request, authority) ? null : "stale-origin";
+      if (!row?.active || !this.activeNativeInkGrant(row.state, request, authority)) return "stale-origin";
+      return this.supportsNativeInkOrigin(user, doc, page, row.state.enrollment.observed) ? null : "unsupported-page";
     })();
   }
 
@@ -4010,8 +4038,12 @@ export class CloudStore {
       if (!row?.active) return { status: "stale-origin" } as const;
       const grant = this.activeNativeInkGrant(row.state, request, currentAuthority);
       if (!grant) return { status: "stale-origin" } as const;
+      if (!this.supportsNativeInkOrigin(user, doc, page, row.state.enrollment.observed)) {
+        return { status: "unsupported-page" } as const;
+      }
       const marked = this.nativeInkOriginBytes(key, row.state.markedSha256);
-      const current = this.reconstructDevicePage(user, doc, page, true);
+      const current = this.nativeInkOriginHead(user, doc, page);
+      if (!current) return { status: "unknown-page" } as const;
       const textLineage = this.checkpointTextLineage(user, doc, page, current.revision);
       if (row.state.textLineageDigest !== undefined &&
           row.state.textLineageDigest !== nativeInkTextLineageDigest(textLineage)) {
@@ -4022,7 +4054,8 @@ export class CloudStore {
       >(`SELECT ink_id, geometry, erased FROM page_native_ink_origin_seen
         WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`).all(...key)
         .map(item => [item.ink_id, { geometry: item.geometry, erased: item.erased === 1 }]));
-      if (row.state.enrollment.continuation ? row.state.marker !== undefined : !row.state.marker) {
+      const canonical = row.state.enrollment.continuation || row.state.enrollment.observed;
+      if (canonical ? row.state.marker !== undefined : !row.state.marker) {
         return { status: "stale-origin" } as const;
       }
       const merge = mergeNativeInkOrigin(marked, bytes, current.bytes, row.state.marker ?? null,

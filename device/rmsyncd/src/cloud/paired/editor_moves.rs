@@ -2,7 +2,7 @@
 //! A missing, extra, or unknown canonical transition prevents a merge grant.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CString, OsStr},
     fs::File,
     io::{self, Read},
@@ -59,6 +59,14 @@ impl Moves {
     }
 
     pub(in crate::cloud::paired) fn arm(&self, directory: &Path, page: &str) -> io::Result<i32> {
+        self.watch(directory, page, Transition::Armed)
+    }
+
+    pub(in crate::cloud::paired) fn arm_existing(&self, directory: &Path, page: &str) -> io::Result<i32> {
+        self.watch(directory, page, Transition::Installed)
+    }
+
+    fn watch(&self, directory: &Path, page: &str, initial: Transition) -> io::Result<i32> {
         let mut state = self.inner.lock().unwrap();
         self.drain(&mut state)?;
         let path = CString::new(directory.as_os_str().as_bytes())?;
@@ -66,13 +74,22 @@ impl Moves {
         if wd < 0 {
             return Err(io::Error::last_os_error());
         }
-        state.pages.insert((wd, page.to_owned()), Transition::Armed);
+        state.pages.insert((wd, page.to_owned()), initial);
         Ok(wd)
     }
 
     pub(in crate::cloud::paired) fn witnessed(&self, wd: i32, page: &str) -> bool {
         let mut state = self.inner.lock().unwrap();
         self.drain(&mut state).is_ok() && state.pages.get(&(wd, page.to_owned())) == Some(&Transition::Saved)
+    }
+
+    pub(in crate::cloud::paired) fn invalidated(&self) -> io::Result<HashSet<(i32, String)>> {
+        let mut state = self.inner.lock().unwrap();
+        self.drain(&mut state)?;
+        Ok(state.pages.iter()
+            .filter(|(_, transition)| **transition == Transition::Invalid)
+            .map(|(key, _)| key.clone())
+            .collect())
     }
 
     pub(in crate::cloud::paired) fn remove(&self, wd: i32, page: &str) {
@@ -211,7 +228,15 @@ mod tests {
 
         fs::write(&temp, b"later save").unwrap();
         fs::rename(&page, path.join("page.rm.backup")).unwrap();
-        fs::rename(&temp, page).unwrap();
+        fs::rename(&temp, &page).unwrap();
         assert!(!moves.witnessed(wd, "page"));
+        assert!(moves.invalidated().unwrap().contains(&(wd, "page".into())));
+        moves.remove(wd, "page");
+
+        let wd = moves.arm_existing(path, "page").unwrap();
+        fs::write(&temp, b"save from the untouched page").unwrap();
+        fs::rename(&page, path.join("page.rm.backup")).unwrap();
+        fs::rename(&temp, page).unwrap();
+        assert!(moves.witnessed(wd, "page"));
     }
 }

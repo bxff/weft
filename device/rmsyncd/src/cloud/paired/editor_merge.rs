@@ -21,6 +21,14 @@ pub(super) struct Enrollment {
     pub authority: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observed: bool,
+}
+
+impl Enrollment {
+    pub(super) fn canonical(&self) -> bool {
+        self.observed || self.continuation.is_some()
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -109,7 +117,7 @@ pub(super) async fn enroll(
     enrollment: Enrollment,
     ancestry: Option<&str>,
 ) -> Option<EnrollmentResult> {
-    let canonical = enrollment.continuation.is_some();
+    let canonical = enrollment.canonical();
     let url = if canonical {
         format!("{}/api/documents/{doc}/pages/{page}/native-ink-continuation", config.url)
     } else {
@@ -128,6 +136,7 @@ pub(super) async fn enroll(
         || header(AUTHORITY)? != enrollment.authority
         || header("x-rm-revision")? != enrollment.base_revision
         || (header(CONTINUATION) == Some("1")) != canonical
+        || (header("x-weft-native-observed") == Some("1")) != enrollment.observed
         || ancestry.is_some_and(|expected| header("x-weft-native-ancestry") != Some(expected))
     {
         return None;

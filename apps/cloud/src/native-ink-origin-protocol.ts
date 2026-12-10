@@ -12,6 +12,7 @@ export type NativeInkEnrollment = {
   baseSha256: string;
   authority: string;
   continuation?: { enrollmentId: string; captureId: string; captureSha256: string };
+  observed?: true;
 };
 
 export type NativeInkWitness = {

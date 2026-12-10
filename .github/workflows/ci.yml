@@ -92,7 +92,7 @@ jobs:
         with:
           workspaces: device
           shared-key: device-release
-      - run: cargo test
+      - run: cargo test --locked --features paired-broker
         working-directory: device
       - run: cargo build --release
         working-directory: device

@@ -49,7 +49,7 @@ impl Publication {
     }
 
     fn canonical_origin(&self) -> bool {
-        self.origin.as_ref().is_some_and(|origin| origin.enrollment.continuation.is_some())
+        self.origin.as_ref().is_some_and(|origin| origin.enrollment.canonical())
     }
 
     fn canonical_install(&self) -> bool {
@@ -80,6 +80,7 @@ struct ArmedSave {
     publication: NativeBasis,
     directory: PathBuf,
     merge_allowed: bool,
+    observed: bool,
     moves: Option<i32>,
 }
 
@@ -194,6 +195,14 @@ impl<'a> Publisher<'a> {
             }
         };
         self.editor = Some(editor);
+        if self.armed.values().any(|save| save.observed && save.merge_allowed) {
+            let invalid = self.moves.as_ref().and_then(|moves| moves.invalidated().ok());
+            self.invalidate_idle_observations(store, |save, page| {
+                invalid.as_ref().is_none_or(|keys| {
+                    save.moves.is_none_or(|wd| keys.contains(&(wd, page.to_owned())))
+                })
+            });
+        }
         let mut pages = cloud
             .protected
             .keys()
@@ -359,6 +368,19 @@ impl<'a> Publisher<'a> {
                 armed.scope = parents.clone();
             }
         }
+        let observed = saved.as_ref().is_some_and(|record| {
+            record.origin.as_ref().is_some_and(|origin| origin.enrollment.observed)
+                && record.capture.is_none() && record.names_install(&local, &generation)
+        });
+        if isolated && supported && local == target.sha256 && !self.armed.contains_key(key)
+            && saved.as_ref().is_none_or(|record| !record.pending_install || observed)
+        {
+            let Some(permit) = permit.filter(|permit| permit.is_current()) else { return Ok(false) };
+            return self.observe_existing(
+                store, client, config, key, doc, page, dir, &journal, budget, deadline,
+                permit, &scope, parents, target, generation, &before,
+            ).await;
+        }
         if let Some(record) = saved
             .as_ref()
             .filter(|record| record.origin.is_some() && record.pending_install)
@@ -376,6 +398,7 @@ impl<'a> Publisher<'a> {
                         publication: record.target.clone(),
                         directory: dir.to_owned(),
                         merge_allowed: false,
+                        observed: record.origin.as_ref().is_some_and(|origin| origin.enrollment.observed),
                         moves: None,
                     },
                 );
@@ -582,6 +605,7 @@ impl<'a> Publisher<'a> {
                 base_sha256: target.sha256.clone(),
                 authority,
                 continuation,
+                observed: false,
             };
             let enrolled = tokio::time::timeout_at(
                 deadline,
@@ -590,7 +614,7 @@ impl<'a> Publisher<'a> {
             .await;
             match enrolled {
                 Ok(Some(EnrollmentResult::Ready(issued, bytes))) if paired_asset_free_page(&bytes) => {
-                    if issued.enrollment.continuation.is_none() {
+                    if !issued.enrollment.canonical() {
                         marked = Some(bytes);
                     }
                     origin = Some(issued);
@@ -708,6 +732,7 @@ impl<'a> Publisher<'a> {
                         publication: record.target.clone(),
                         directory: dir.to_owned(),
                         merge_allowed: record.origin.is_some(),
+                        observed: false,
                         moves: move_watch,
                     },
                 );
@@ -727,6 +752,88 @@ impl<'a> Publisher<'a> {
             .notify(store, doc, page, &journal, &mut record, &scope)
             .await?;
         Ok(notified && !self.index_before_write.contains_key(key) && !self.armed.contains_key(key))
+    }
+
+    // The editor can publish a save from a shared exact page even if the
+    // companion has never written its file. Install the watches before the
+    // final digest and generation check, and leave the editor's file alone.
+    async fn observe_existing(
+        &mut self, store: &Store, client: &reqwest::Client, config: &CloudConfig,
+        key: &str, doc: &str, page: &str, dir: &Path, journal: &Path,
+        budget: &mut recovery::Budget, deadline: tokio::time::Instant, permit: InstallPermit<'_>,
+        scope: &impl Fn() -> Option<String>, parents: String, basis: NativeBasis, generation: FileStamp,
+        before: &[u8],
+    ) -> io::Result<bool> {
+        if !paired_asset_free_page(before) {
+            return Ok(true);
+        }
+        let Some(timeout) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Ok(false);
+        };
+        let Some((Some(authority), true)) = confirm_target(
+            client, config, doc, page, &basis, &basis, timeout, Some(&parents),
+        ).await else {
+            return Ok(false);
+        };
+        let document = store.xochitl_dir.join(doc);
+        let Some(saves) = &mut self.saves else { return Ok(false) };
+        if saves.watch(&document).is_err() { return Ok(false); }
+        let Some(moves) = &self.moves else {
+            self.unwatch_idle(store, doc);
+            return Ok(false);
+        };
+        let wd = match moves.arm_existing(&document, page) {
+            Ok(wd) => wd,
+            Err(error) => {
+                self.unwatch_idle(store, doc);
+                return Err(error);
+            }
+        };
+        let result = async {
+            let writer = self.editor.and_then(EditorProcess::invocation);
+            let Some(writer) = writer else { return Ok(false) };
+            let stamped = serde_json::to_string(&generation)?;
+            let pairing = sha256_hex(self.config_bytes);
+            let request_id = editor_merge::derived_id(&[
+                "observe-editor", &pairing, doc, page, &basis.revision, &basis.sha256,
+                &authority, &parents, &stamped, &writer,
+            ]);
+            let enrollment = Enrollment {
+                journal_anchor: editor_merge::derived_id(&["editor-save", &request_id]),
+                request_id, base_revision: basis.revision.clone(), base_sha256: basis.sha256.clone(),
+                authority, continuation: None, observed: true,
+            };
+            let enrolled = tokio::time::timeout_at(deadline,
+                editor_merge::enroll(client, config, doc, page, enrollment, Some(&parents))).await;
+            let origin = match enrolled {
+                Ok(Some(EnrollmentResult::Ready(origin, bytes))) if bytes == before => origin,
+                Ok(Some(EnrollmentResult::Unsupported)) => return Ok(true),
+                _ => return Ok(false),
+            };
+            if tokio::time::Instant::now() >= deadline || !self.same_pairing() || !permit.is_current()
+                || scope().as_ref() != Some(&parents)
+                || !store.read_paired_page(doc, page).is_ok_and(|(bytes, stamp)| stamp == generation && bytes == before)
+            {
+                return Ok(false);
+            }
+            let record = Publication {
+                scope: parents.clone(), ordered_scope: true, base: basis.clone(), target: basis.clone(),
+                preimage: generation.clone(), staged: Some(generation), receipt_install: false,
+                pending_install: true, editor_notified: true, stock_requested: false, stock_indexed: None,
+                origin: Some(origin), capture: None, local_base: None,
+            };
+            budget.write(dir, 4096, || save_record(journal, &record))?;
+            self.armed.insert(key.to_owned(), ArmedSave {
+                scope: parents, publication: basis, directory: dir.to_owned(), merge_allowed: true,
+                observed: true, moves: Some(wd),
+            });
+            Ok(true)
+        }.await;
+        if !self.armed.contains_key(key) {
+            if let Some(moves) = &self.moves { moves.remove(wd, page); }
+            self.unwatch_idle(store, doc);
+        }
+        result
     }
 
     fn unwatch_idle(&mut self, store: &Store, doc: &str) {
@@ -905,6 +1012,24 @@ impl<'a> Publisher<'a> {
         Ok(record.stock_requested)
     }
 
+    fn invalidate_idle_observations(&mut self, store: &Store, invalid: impl Fn(&ArmedSave, &str) -> bool) {
+        let lost = self.armed.iter()
+            .filter(|(key, save)| save.observed && save.merge_allowed
+                && key.split_once('/').is_some_and(|(_, page)| invalid(save, page)))
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in lost {
+            let Some((doc, page)) = key.split_once('/') else { continue };
+            if let Some(save) = self.armed.remove(&key) {
+                if let Some((moves, wd)) = self.moves.as_ref().zip(save.moves) {
+                    moves.remove(wd, page);
+                }
+            }
+            self.done.remove(&key);
+            self.unwatch_idle(store, doc);
+        }
+    }
+
     pub(super) fn retain_editor_saves(
         &mut self,
         store: &Store,
@@ -992,6 +1117,7 @@ impl<'a> Publisher<'a> {
                 if gap {
                     eprintln!("paired editor saves: capture gap");
                     self.witnessed.clear();
+                    self.invalidate_idle_observations(store, |_, _| true);
                     for armed in self.armed.values_mut() {
                         armed.merge_allowed = false;
                     }
@@ -1049,6 +1175,7 @@ impl<'a> Publisher<'a> {
                 }
             }
             Err(error) => {
+                self.invalidate_idle_observations(store, |_, _| true);
                 self.armed.clear();
                 self.witnessed.clear();
                 self.saves = EditorSaves::new().ok();

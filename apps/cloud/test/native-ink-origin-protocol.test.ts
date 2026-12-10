@@ -322,6 +322,92 @@ test('a paired receipt enrolls the exact canonical bytes for the next editor sav
     }
 })
 
+test('an unchanged legacy page can enroll and publish its first witnessed save', async () => {
+    const authority = crypto.randomUUID()
+    const relay = startCloud({ port: 0, experimentalNativeBranch: true, guardedSaveEpoch: authority })
+    const token = relay.store.mintDeviceToken(account, 'tablet')
+    const ancestry = { 'x-weft-native-ancestry': 'root' }
+    const send = (method: string, path: string, body: object | Uint8Array, headers = {}) =>
+        relay.fetch(new Request(`http://localhost${path}`, {
+            method, headers: { 'x-device-token': token, ...headers },
+            body: body instanceof Uint8Array ? Buffer.from(body) : JSON.stringify(body),
+        }))
+    try {
+        relay.store.putDocuments(account, JSON.stringify({ documents: [
+            { id: doc, type: 'notebook', name: 'Fixture', parent: '', pages: [{ id: page }] },
+        ] }))
+        const base = pen(RmDocument.empty(author).serialize(), 1)
+        const baseRevision = hash(base)
+        relay.store.putPage(account, doc, page, '', base, 'fixture')
+        const enrollment = { requestId: crypto.randomUUID(), journalAnchor: crypto.randomUUID(),
+            baseRevision, baseSha256: baseRevision, authority, observed: true }
+        const continuation = origin.replace('-origin', '-continuation')
+        expect((await send('POST', continuation, enrollment)).status).toBe(400)
+        const issued = await send('POST', continuation, enrollment, ancestry)
+        expect(issued.status).toBe(200)
+        expect(issued.headers.get('x-weft-native-observed')).toBe('1')
+        expect(new Uint8Array(await issued.arrayBuffer())).toEqual(base)
+        expect(relay.store.isOpModePage(account, doc, page)).toBe(false)
+
+        const capture = pen(base, 2)
+        const witness = { enrollmentId: enrollment.requestId, journalAnchor: enrollment.journalAnchor,
+            captureId: crypto.randomUUID(), captureSha256: hash(capture), generation: 1,
+            witness: 'editor-current-v1', authority }
+        const granted = await send('PATCH', origin, witness, ancestry)
+        expect(granted.status).toBe(200)
+        const headers = { ...ancestry, 'x-weft-native-enrollment': witness.enrollmentId,
+            'x-weft-stock-capture': witness.captureId, 'x-weft-stock-sha256': witness.captureSha256,
+            'x-weft-native-grant': (await granted.json()).grantId }
+        const replacement = { ...enrollment, requestId: crypto.randomUUID() }
+        expect((await send('POST', continuation, replacement, ancestry)).status).toBe(409)
+        expect((await send('PUT', origin, capture, headers)).status).toBe(200)
+        expect(relay.store.isOpModePage(account, doc, page)).toBe(true)
+        const head = relay.store.reconstructDevicePage(account, doc, page)
+        expect([...RmDocument.parse(head.bytes).tree().walk()].flatMap(([, block]) =>
+            block.kind === 'line' ? [block.points[0]!.x] : [])).toEqual([1, 2])
+    } finally {
+        relay.stop()
+        relay.store.close()
+    }
+})
+
+test('observed saves leave legacy overlays intact', async () => {
+    const authority = crypto.randomUUID()
+    const relay = startCloud({ port: 0, experimentalNativeBranch: true, guardedSaveEpoch: authority })
+    const token = relay.store.mintDeviceToken(account, 'tablet')
+    const base = pen(RmDocument.empty(author).serialize(), 1)
+    const sha256 = hash(base)
+    const request = { requestId: crypto.randomUUID(), journalAnchor: crypto.randomUUID(),
+        baseRevision: sha256, baseSha256: sha256, authority, observed: true as const }
+    const enroll = () => relay.store.enrollNativeInkOrigin(account, doc, page, token, request, authority, () => {}, 'root')
+    try {
+        relay.store.putDocuments(account, JSON.stringify({ documents: [
+            { id: doc, type: 'notebook', name: 'Fixture', parent: '', pages: [{ id: page }] },
+        ] }))
+        relay.store.putPage(account, doc, page, '', base, 'fixture')
+        expect(enroll().status).toBe('enrolled')
+        const bytes = pen(base, 2)
+        const capture = crypto.randomUUID()
+        const grant = relay.store.grantNativeInkWitness(account, doc, page, token, {
+            enrollmentId: request.requestId, journalAnchor: request.journalAnchor, captureId: capture,
+            captureSha256: hash(bytes), generation: 1, witness: 'editor-current-v1', authority, ancestry: 'root',
+        }, authority)
+        if (grant.status !== 'granted') throw new Error(grant.status)
+        const overlay = JSON.stringify({ shapes: [], deletedShapes: { fixture: { actor: 'web', ts: 1 } } })
+        relay.store.putOverlay(account, doc, page, overlay)
+        expect(enroll().status).toBe('unsupported-page')
+        expect(relay.store.publishWitnessedNativeInk(account, doc, page, token, {
+            enrollment: request.requestId, grant: grant.grantId, capture, sha256: hash(bytes), ancestry: 'root',
+        }, bytes, authority, () => {}, () => {}).status).toBe('unsupported-page')
+        expect(relay.store.getOverlay(account, doc, page)).toBe(overlay)
+        expect(relay.store.getPage(account, doc, page)?.bytes).toEqual(base)
+        expect(relay.store.isOpModePage(account, doc, page)).toBe(false)
+    } finally {
+        relay.stop()
+        relay.store.close()
+    }
+})
+
 test('paired recovery confirms the ordered folder chain after a move', async () => {
     const authority = crypto.randomUUID()
     const relay = startCloud({ port: 0, experimentalNativeBranch: true, guardedSaveEpoch: authority })

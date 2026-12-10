@@ -3159,12 +3159,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         const { authority, journalAnchor } = data;
         if (req.method === "POST") {
+          const observed = data.observed === true;
+          if (data.observed !== undefined && (!observed || ancestry === undefined || data.continuation !== undefined)) {
+            return respond({ error: "Invalid observed native base" }, 400);
+          }
           if (!uuid(data.requestId) || typeof data.baseRevision !== "string" ||
-              !/^ops:\d+\+\d+$/.test(data.baseRevision) || !digest(data.baseSha256)) {
+              (!/^ops:\d+\+\d+$/.test(data.baseRevision) && !(observed && data.baseRevision === data.baseSha256)) ||
+              !digest(data.baseSha256)) {
             return respond({ error: "Invalid native origin enrollment" }, 400);
           }
           let continuation;
-          if (nativeContinuation !== (data.continuation !== undefined)) {
+          if (nativeContinuation !== (observed || data.continuation !== undefined)) {
             return respond({ error: "Invalid native continuation route" }, 400);
           }
           if (data.continuation !== undefined) {
@@ -3175,7 +3180,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             continuation = { enrollmentId: candidate.enrollmentId, captureId: candidate.captureId, captureSha256: candidate.captureSha256 };
           }
           const request = { requestId: data.requestId, journalAnchor,
-            baseRevision: data.baseRevision, baseSha256: data.baseSha256, authority, ...(continuation && { continuation }) };
+            baseRevision: data.baseRevision, baseSha256: data.baseSha256, authority, ...(continuation && { continuation }),
+            ...(observed && { observed: true as const }) };
           const result = respondToAdmission(() => store.enrollNativeInkOrigin(
             user, doc, page, token, request, snapshotAuthority, admit, ancestry));
           if (result instanceof Response) return result;
@@ -3184,7 +3190,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             ...nativeOriginHeaders, "content-type": "application/octet-stream",
             "x-weft-native-enrollment": request.requestId, "x-weft-native-marked-sha256": result.sha256,
             "x-weft-snapshot-authority": authority, "x-rm-revision": request.baseRevision,
-            ...(continuation && { "x-weft-native-continuation": "1" }),
+            ...((continuation || observed) && { "x-weft-native-continuation": "1" }),
+            ...(observed && { "x-weft-native-observed": "1" }),
             ...(ancestry !== undefined && { "x-weft-native-ancestry": ancestry }),
           } });
         }
