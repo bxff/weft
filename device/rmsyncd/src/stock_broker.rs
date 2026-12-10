@@ -14,7 +14,8 @@ mod library;
 mod process;
 use editor::EditorPeer;
 pub(crate) use editor::EditorProcess;
-use crate::native_capture::migration::{apply_to_stock, StockMigration};
+use crate::native_capture::migration::{apply_to_stock, recovery_seed, StockMigration};
+use crate::stock_observer::StockRecovery;
 use library::StockLibrary;
 use process::{Lease, Session};
 use tokio::sync::{watch, Mutex, RwLock, RwLockReadGuard, Semaphore};
@@ -45,6 +46,7 @@ struct PendingMigration {
     journal: PathBuf,
     config: PathBuf,
     pairing: Vec<u8>,
+    recover_to_relay: bool,
 }
 
 struct Isolation {
@@ -844,7 +846,7 @@ async fn start(
     admission: Arc<Semaphore>,
     isolation: Option<Arc<Isolation>>,
     migration: Option<PendingMigration>,
-) -> Result<(Broker, crate::stock_events::StockEvents, Worker), Box<dyn std::error::Error>> {
+) -> Result<(Broker, crate::stock_events::StockEvents, Worker, Option<StockRecovery>), Box<dyn std::error::Error>> {
     let stock_image = Executable::at(stock_path)?;
     if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
         return Err(io::Error::other("unsupported stock sync interface").into());
@@ -860,7 +862,7 @@ async fn start(
         Ok::<_, Box<dyn std::error::Error>>((broker, events, editor))
     })
     .await??;
-    if let Some(migration) = migration {
+    let stock_recovery = if let Some(migration) = migration {
         let isolated = broker.isolation.clone().ok_or_else(|| {
             io::Error::other("stock migration requires an isolated working copy")
         })?;
@@ -887,12 +889,20 @@ async fn start(
                 &migration.journal,
                 check_session,
             )?;
-            check_session()
+            check_session()?;
+            if migration.recover_to_relay {
+                let epoch = stock.retention_key()?;
+                recovery_seed(&migration.work, &migration.journal, &epoch).map(Some)
+            } else {
+                Ok(None)
+            }
         })
-        .await??;
-    }
+        .await??
+    } else {
+        None
+    };
     match broker.resume(stock_path, stock_image).await {
-        Ok(worker) => Ok((broker, events, worker)),
+        Ok(worker) => Ok((broker, events, worker, stock_recovery)),
         Err(error) => {
             broker.admission.close();
             let _ = tokio::time::timeout(
@@ -1088,6 +1098,7 @@ pub(crate) async fn observe(
     publish_pages: bool,
     working_copy: Option<&Path>,
     migration: Option<StockMigration>,
+    recover_to_relay: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
@@ -1130,12 +1141,13 @@ pub(crate) async fn observe(
             journal,
             config: config.clone(),
             pairing: pairing.clone(),
+            recover_to_relay,
         })
     } else {
         None
     };
     let result = match start(stock_path, admission.clone(), isolation.clone(), pending).await {
-        Ok((broker, events, worker)) => {
+        Ok((broker, events, worker, stock_recovery)) => {
             let notifications = PageNotifications {
                 front: broker.front.clone(),
                 admission: broker.admission.clone(),
@@ -1145,8 +1157,8 @@ pub(crate) async fn observe(
                 if let (Some(isolation), Some((editor_events, editor_state, stock_state, pairing))) = (isolation, capture) {
                     let stock = &isolation.library;
                     tokio::select! {
-                        result = crate::stock_observer::retain_isolated(library, stock.editor_directory(), config, editor_events, &editor_state, &pairing) => result,
-                        result = crate::stock_observer::retain_isolated(stock.path(), stock.directory(), config, events, &stock_state, &pairing) => result,
+                        result = crate::stock_observer::retain_isolated(library, stock.editor_directory(), config, editor_events, &editor_state, &pairing, None) => result,
+                        result = crate::stock_observer::retain_isolated(stock.path(), stock.directory(), config, events, &stock_state, &pairing, stock_recovery) => result,
                     }
                 } else {
                     crate::stock_observer::run(library, config, events).await

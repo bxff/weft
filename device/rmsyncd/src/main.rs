@@ -344,6 +344,10 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--archive-stock-recovery") && !flag("--apply-stock-migration") {
+        eprintln!("rmsyncd: --archive-stock-recovery requires a verified stock migration");
+        std::process::exit(78);
+    }
     if flag("--apply-stock-migration")
         && !(flag("--stock-broker") && flag("--isolated-stock-library"))
     {
@@ -385,7 +389,7 @@ async fn main() {
                         observed: observed.into(), observed_sha256,
                     }
                 });
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration).await {
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery")).await {
                     eprintln!("stock broker stopped: {error}");
                     std::process::exit(1);
                 }

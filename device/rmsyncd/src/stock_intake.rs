@@ -17,7 +17,7 @@ pub(crate) enum IntakeStatus {
 
 pub(crate) enum Preflight {
     Upload,
-    Received,
+    Received(IntakeStatus),
     UnknownPage,
 }
 
@@ -178,8 +178,7 @@ impl StockIntake {
         if response.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(Preflight::Upload);
         }
-        Self::receipt(response, capture, digest).await?;
-        Ok(Preflight::Received)
+        Ok(Preflight::Received(Self::receipt(response, capture, digest).await?))
     }
 
     fn discovery_request(

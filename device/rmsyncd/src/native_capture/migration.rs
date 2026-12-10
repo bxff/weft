@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 mod reconcile;
 pub(crate) use reconcile::reconcile;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-pub(crate) use reconcile::stock_apply::{apply_to_stock, StockMigration};
+pub(crate) use reconcile::stock_apply::{apply_to_stock, recovery_seed, StockMigration};
 
 const MANIFEST: &str = "migration.json";
 const MANIFEST_LIMIT: u64 = 64 << 20;
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Entry {
     Directory,
@@ -21,7 +21,7 @@ enum Entry {
 
 type Inventory = BTreeMap<PathBuf, Entry>;
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Heads {
     editor: Option<DocumentState>,
@@ -29,7 +29,7 @@ struct Heads {
     equal_local_bytes: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Migration {
     version: u8,
@@ -342,7 +342,7 @@ fn build(
     })
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DocumentState {
     sha256: String,
@@ -351,7 +351,7 @@ struct DocumentState {
     disposition: Disposition,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Disposition {
     Present,

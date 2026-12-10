@@ -19,9 +19,9 @@ use tokio::sync::Notify;
 
 use crate::{
     cloud::CloudConfig,
-    native_capture::{free_bytes, open_at, StockAssetArchive, STOCK_FREE_RESERVE},
+    native_capture::{check_directory_path, free_bytes, open_at, StockAssetArchive, STOCK_FREE_RESERVE},
     stock_events::{StockEvents, StockWake},
-    stock_intake::{uuid, DiscoveryMetadata, Preflight, StockIntake},
+    stock_intake::{uuid, DiscoveryMetadata, IntakeStatus, Preflight, StockIntake},
     store::{sha256_hex, sync_directory, FileStamp},
 };
 
@@ -318,11 +318,56 @@ fn body_offset(frame: &[u8], digest: &str, context: &str) -> Option<usize> {
 type CaptureKey = (String, String);
 type CaptureStamps = BTreeMap<CaptureKey, (FileStamp, String)>;
 
+struct RecoveryDelivery {
+    seed: Arc<StockRecovery>,
+    library: Arc<File>,
+    queue: Arc<File>,
+}
+
+pub(crate) struct StockRecovery {
+    epoch: String,
+    unchanged: BTreeSet<String>,
+}
+
+impl StockRecovery {
+    pub(crate) fn suppresses(&self, capture: &str) -> bool {
+        self.unchanged.contains(capture)
+    }
+}
+
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+impl StockRecovery {
+    pub(crate) fn new(epoch: String) -> Self {
+        Self { epoch, unchanged: BTreeSet::new() }
+    }
+
+    pub(crate) fn remember(&mut self, path: &Path, digest: Option<&str>, parents: &Option<Ancestors>) {
+        let Some(doc) = path.parent().and_then(Path::to_str).filter(|doc| uuid(doc)) else { return };
+        let Some(file) = path.file_name().and_then(OsStr::to_str) else { return };
+        let Some(page) = file.strip_suffix(".rm.remote").or_else(|| file.strip_suffix(".rm"))
+            .filter(|page| uuid(page)) else { return };
+        if let (Some(digest), Some(parents)) = (digest, parents) {
+            let context = sha256_hex(parent_header(parents).as_bytes());
+            self.unchanged.insert(format!("{doc}.{page}.{digest}.{context}"));
+        }
+    }
+}
+
+fn check_root(path: &Path, pinned: &File) -> io::Result<()> {
+    let old = pinned.metadata()?;
+    let current = directory(path)?.metadata()?;
+    if (old.dev(), old.ino()) != (current.dev(), current.ino()) {
+        return Err(invalid("observed library directory changed"));
+    }
+    Ok(())
+}
+
 struct Outbox {
-    path: PathBuf,
+    files: PathBuf,
     directory: Arc<File>,
     used: u64,
     asset_archive: Option<StockAssetArchive>,
+    recovery: Option<Arc<StockRecovery>>,
 }
 
 impl Outbox {
@@ -332,11 +377,16 @@ impl Outbox {
         if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(target_os = "linux")]
+        let files = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        #[cfg(not(target_os = "linux"))]
+        let files = path;
         let mut outbox = Self {
-            path,
+            files,
             directory,
             used: 0,
             asset_archive: None,
+            recovery: None,
         };
         outbox.recover_preparations()?;
         outbox.used = outbox.count_bytes()?;
@@ -345,7 +395,7 @@ impl Outbox {
 
     fn count_bytes(&self) -> io::Result<u64> {
         let mut used: u64 = 0;
-        for entry in fs::read_dir(&self.path)? {
+        for entry in fs::read_dir(&self.files)? {
             match entry?.metadata() {
                 Ok(m) => used = used.saturating_add(m.len().max(4096)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -356,7 +406,7 @@ impl Outbox {
     }
 
     fn recover_preparations(&self) -> io::Result<()> {
-        for entry in fs::read_dir(&self.path)?.collect::<io::Result<Vec<_>>>()? {
+        for entry in fs::read_dir(&self.files)?.collect::<io::Result<Vec<_>>>()? {
             let name = entry.file_name();
             let Some((target, suffix)) = name
                 .to_str()
@@ -387,7 +437,7 @@ impl Outbox {
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     open_at(&self.directory, OsStr::new(name), libc::O_RDONLY)?.sync_all()?;
-                    fs::rename(entry.path(), self.path.join(target))?;
+                    fs::rename(entry.path(), self.files.join(target))?;
                 }
                 _ => continue,
             }
@@ -406,7 +456,10 @@ impl Outbox {
     ) -> io::Result<()> {
         let digest = sha256_hex(bytes);
         let name = format!("{doc}.{page}.{digest}.{context}");
-        let target = self.path.join(&name);
+        if self.recovery.as_ref().is_some_and(|recovery| recovery.suppresses(&name)) {
+            return Ok(());
+        }
+        let target = self.files.join(&name);
         if target.try_exists()? {
             // Existing content may be an interrupted capture. Do not cache a
             // native file as staged until its retained copy has been verified.
@@ -433,7 +486,7 @@ impl Outbox {
         let temp = tempfile::Builder::new()
             .prefix(&prefix)
             .rand_bytes(6)
-            .tempfile_in(&self.path)?;
+            .tempfile_in(&self.files)?;
         // The addressable preparation survives a crash or interrupted write.
         let (mut file, prepared) = temp.keep().map_err(|error| error.error)?;
         self.used += n;
@@ -785,11 +838,32 @@ async fn deliver(
     config_path: &Path,
     original: &[u8],
     client: &StockIntake,
+    recovery: Option<&RecoveryDelivery>,
 ) -> io::Result<()> {
-    let root = directory(outbox)?;
+    let check_source = || {
+        if fs::read(config_path)? != original {
+            return Err(invalid("Weft pairing changed"));
+        }
+        if let Some(recovery) = recovery {
+            check_directory_path(&recovery.library, store)?;
+            check_directory_path(&recovery.queue, outbox)?;
+        }
+        Ok(())
+    };
+    check_source()?;
+    let root = match recovery {
+        Some(recovery) => recovery.queue.try_clone()?,
+        None => directory(outbox)?,
+    };
+    #[cfg(target_os = "linux")]
+    let pinned_path = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()));
+    #[cfg(target_os = "linux")]
+    let queue_path = if recovery.is_some() { &pinned_path } else { outbox };
+    #[cfg(not(target_os = "linux"))]
+    let queue_path = outbox;
     let mut queued = Vec::new();
     let mut antecedents = BTreeMap::<(String, String, String), Option<Ancestors>>::new();
-    for entry in fs::read_dir(outbox)? {
+    for entry in fs::read_dir(queue_path)? {
         let entry = entry?;
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
@@ -797,6 +871,9 @@ async fn deliver(
         let Some((doc, page, digest, context)) = capture_parts(&name) else {
             continue;
         };
+        if recovery.is_some_and(|recovery| recovery.seed.suppresses(&name)) {
+            continue;
+        }
         let key = (doc.to_owned(), page.to_owned(), digest.to_owned());
         let group = antecedents
             .entry(key.clone())
@@ -832,15 +909,17 @@ async fn deliver(
             continue;
         }
         let parents = parent_header(&all_parents);
-        if fs::read(config_path)? != original {
-            return Err(invalid("Weft pairing changed"));
-        }
-        let capture = capture_id(&name);
+        check_source()?;
+        let capture = match recovery {
+            Some(recovery) => capture_id(&format!("isolated-stock-v1:{}:{name}", recovery.seed.epoch)),
+            None => capture_id(&name),
+        };
         let receipt = match client
             .preflight(doc, page, &capture, digest, &parents)
             .await
         {
-            Ok(Preflight::Received) => Ok(()),
+            Ok(Preflight::Received(status)) => enough_status(status, recovery),
+            Ok(Preflight::UnknownPage) if recovery.is_some() => continue,
             Ok(admission) => {
                 let discovery = matches!(admission, Preflight::UnknownPage);
                 let metadata = if discovery {
@@ -869,9 +948,7 @@ async fn deliver(
                 if visible_scope(store, doc, page).as_ref() != Some(&scope) {
                     continue;
                 }
-                if fs::read(config_path)? != original {
-                    return Err(invalid("Weft pairing changed"));
-                }
+                check_source()?;
                 if let Some(metadata) = metadata {
                     if !ordinary_discovery_page(&frame)
                         || !no_nonroot_capture(outbox, doc, page, digest, context)?
@@ -908,15 +985,20 @@ async fn deliver(
                     client
                         .submit_historical(doc, page, &capture, digest, &parents, frame)
                         .await
-                        .map(|_| ())
+                        .and_then(|status| enough_status(status, recovery))
                 }
             }
             Err(e) => Err(e),
         };
         match receipt {
             Ok(_) if visible_scope(store, doc, page).as_ref() == Some(&scope) => {
-                fs::remove_file(outbox.join(&name))?;
-                sync_directory(outbox)?;
+                check_source()?;
+                let retained = capture_header(&root, &name, context)
+                    .is_ok_and(|(current, _)| current == stamp);
+                if retained {
+                    fs::remove_file(queue_path.join(&name))?;
+                    root.sync_all()?;
+                }
             }
             Ok(_) => (),
             Err(e) => {
@@ -927,12 +1009,19 @@ async fn deliver(
     Ok(())
 }
 
+fn enough_status(status: IntakeStatus, recovery: Option<&RecoveryDelivery>) -> Result<(), crate::stock_intake::IntakeError> {
+    if recovery.is_some() && status != IntakeStatus::Held {
+        return Err("isolated stock recovery did not return a held receipt".into());
+    }
+    Ok(())
+}
+
 pub async fn run(
     store: &Path,
     config_path: &Path,
     events: StockEvents,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    observe(store, config_path, events, None).await
+    observe(store, config_path, events, None, None).await
 }
 
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
@@ -943,8 +1032,9 @@ pub(crate) async fn retain_isolated(
     events: StockEvents,
     retention: &Path,
     pairing_config: &[u8],
+    recovery: Option<StockRecovery>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    observe(store, config_path, events, Some((retention, root, pairing_config))).await
+    observe(store, config_path, events, Some((retention, root, pairing_config)), recovery).await
 }
 
 async fn observe(
@@ -952,19 +1042,25 @@ async fn observe(
     config_path: &Path,
     events: StockEvents,
     retention: Option<(&Path, &File, &[u8])>,
+    recovery: Option<StockRecovery>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let original = fs::read(config_path)?;
     if retention.is_some_and(|(_, _, expected)| original != expected) {
         return Err(invalid("Weft pairing changed before isolated capture").into());
     }
     let config: CloudConfig = serde_json::from_slice(&original)?;
-    let client = retention.is_none().then(|| StockIntake::new(&config)).transpose()?;
+    let client = (retention.is_none() || recovery.is_some()).then(|| StockIntake::new(&config)).transpose()?;
     let parent = retention.map(|(path, _, _)| path).or_else(|| config_path.parent())
         .ok_or_else(|| invalid("missing Weft configuration directory"))?;
     let _parent = crate::native_capture::open_separate_capture_directory(parent, store)?;
-    let pinned = match retention { Some((_, root, _)) => root.try_clone()?, None => directory(store)? };
+    let pinned = Arc::new(match retention { Some((_, root, _)) => root.try_clone()?, None => directory(store)? });
     let pairing = sha256_hex(&serde_json::to_vec(&[&config.url, &config.token])?);
-    let path = parent.join(format!("stock-outbox-{pairing}"));
+    let recovery = recovery.map(Arc::new);
+    let queue = match &recovery {
+        Some(recovery) => format!("stock-recovery-{pairing}-{}", recovery.epoch),
+        None => format!("stock-outbox-{pairing}"),
+    };
+    let path = parent.join(queue);
     private_directory(&path)?;
     let _separate_outbox = crate::native_capture::open_separate_capture_directory(&path, store)?;
     let wake = events.file_waker();
@@ -1020,6 +1116,7 @@ async fn observe(
     watcher.watch(store, RecursiveMode::Recursive)?;
     let mut known = BTreeMap::new();
     let mut outbox = Outbox::open(path.clone())?;
+    outbox.recovery = recovery.clone();
     let asset_path = parent.join(format!("stock-assets-{pairing}"));
     let dispatch = Arc::new(Notify::new());
     let sender_wake = Arc::clone(&dispatch);
@@ -1028,6 +1125,11 @@ async fn observe(
     let send_store = store.to_owned();
     let send_original = original.clone();
     let sender_ownership = outbox.directory.clone();
+    let recovery = recovery.map(|seed| RecoveryDelivery {
+        seed,
+        library: pinned.clone(),
+        queue: sender_ownership.clone(),
+    });
     let sender = tokio::spawn(async move {
         let Some(client) = client else { return std::future::pending().await };
         let _ownership = sender_ownership;
@@ -1041,6 +1143,7 @@ async fn observe(
                 &send_config,
                 &send_original,
                 &client,
+                recovery.as_ref(),
             )
             .await
             {
@@ -1075,10 +1178,9 @@ async fn observe(
         if fs::read(config_path)? != original {
             return Err(invalid("Weft pairing changed").into());
         }
-        let previous_root = pinned.metadata()?;
-        let named_root = directory(store)?.metadata()?;
-        if (previous_root.dev(), previous_root.ino()) != (named_root.dev(), named_root.ino()) {
-            return Err(invalid("observed library directory changed").into());
+        check_root(store, &pinned)?;
+        if outbox.recovery.is_some() {
+            check_directory_path(&outbox.directory, &path)?;
         }
         if outbox.asset_archive.is_none() && matches!(wake, StockWake::FullScan) {
             match private_directory(&asset_path).and_then(|_| StockAssetArchive::open(&asset_path, store)).and_then(|archive| {
@@ -1144,8 +1246,8 @@ mod tests {
         let stock_root = directory(&stock).unwrap();
         let (editor_events, _) = broker_wakes();
         let (stock_events, _) = broker_wakes();
-        let editor_observed = retain_isolated(&editor, &editor_root, &config_path, editor_events, &editor_state, config);
-        let stock_observed = retain_isolated(&stock, &stock_root, &config_path, stock_events, &stock_state, config);
+        let editor_observed = retain_isolated(&editor, &editor_root, &config_path, editor_events, &editor_state, config, None);
+        let stock_observed = retain_isolated(&stock, &stock_root, &config_path, stock_events, &stock_state, config, None);
         let has_capture = |state: &Path, bytes: &[u8]| {
             let context = sha256_hex(b"root");
             let path = state.join(format!("stock-outbox-{pairing}/{DOC}.{PAGE}.{}.{context}", sha256_hex(bytes)));
@@ -1162,6 +1264,100 @@ mod tests {
         }
         assert!(!has_capture(&editor_state, stock_bytes));
         assert!(!has_capture(&stock_state, BYTES));
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    #[tokio::test]
+    async fn isolated_recovery_sends_only_changed_bytes_and_requires_held_receipt() {
+        let fixture = tempfile::tempdir().unwrap();
+        let store = fixture.path().join("stock");
+        fs::create_dir(&store).unwrap();
+        notebook(&store, DOC);
+        let queue = fixture.path().join("queue");
+        let mut outbox = Outbox::open(queue.clone()).unwrap();
+        let path = Path::new(DOC).join(format!("{PAGE}.rm"));
+        let mut seed = StockRecovery::new("fixture-epoch".into());
+        seed.remember(&path, Some(&sha256_hex(BYTES)), &Some(Ancestors::new()));
+        let seed = Arc::new(seed);
+        outbox.recovery = Some(seed.clone());
+        let context = sha256_hex(b"root");
+        outbox.stage(DOC, PAGE, "root", &context, BYTES).unwrap();
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 0);
+        let changed = b"changed stock page";
+        outbox.stage(DOC, PAGE, "root", &context, changed).unwrap();
+        let digest = sha256_hex(changed);
+        let name = format!("{DOC}.{PAGE}.{digest}.{context}");
+        let id = capture_id(&format!("isolated-stock-v1:fixture-epoch:{name}"));
+        assert_ne!(id, capture_id(&name));
+        let expect_request = move |headers: &HeaderMap| {
+            assert_eq!(headers["x-weft-stock-capture"], id);
+            assert_eq!(headers["x-weft-stock-sha256"], digest);
+            assert_eq!(headers["x-weft-stock-parents"], "root");
+            (id.clone(), digest.clone())
+        };
+        let phase = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let unexpected = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            &format!("/api/documents/{DOC}/pages/{PAGE}/stock-native"),
+            get({
+                let phase = phase.clone();
+                let check = expect_request.clone();
+                move |headers: HeaderMap| async move {
+                    let (id, digest) = check(&headers);
+                    let scope = [("x-weft-stock-scope", "parents-v2")];
+                    match phase.fetch_add(1, Ordering::SeqCst) {
+                        0 => (scope, Json(serde_json::json!({"status":"accepted","captureId":id,"sha256":digest}))).into_response(),
+                        1 => (StatusCode::NOT_FOUND, scope, Json(serde_json::json!({"reason":"unknown-page"}))).into_response(),
+                        2 => (StatusCode::NO_CONTENT, scope).into_response(),
+                        _ => (scope, Json(serde_json::json!({"status":"held","captureId":id,"sha256":digest}))).into_response(),
+                    }
+                }
+            }).put({
+                let writes = writes.clone();
+                move |headers: HeaderMap, body: Bytes| async move {
+                    expect_request(&headers);
+                    assert_eq!(headers["x-weft-stock-historical"], "1");
+                    assert_eq!(body.as_ref(), changed);
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        ).fallback({
+            let unexpected = unexpected.clone();
+            move || async move {
+                unexpected.fetch_add(1, Ordering::SeqCst);
+                StatusCode::NOT_FOUND
+            }
+        });
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = StockIntake::new(&CloudConfig {
+            url: format!("http://{}", socket.local_addr().unwrap()),
+            token: "fixture-only".into(),
+        }).unwrap();
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let config_path = fixture.path().join("cloud.json");
+        fs::write(&config_path, b"pairing").unwrap();
+        let recovery = RecoveryDelivery {
+            seed,
+            library: Arc::new(directory(&store).unwrap()),
+            queue: outbox.directory.clone(),
+        };
+        let displaced = fixture.path().join("displaced");
+        fs::rename(&queue, &displaced).unwrap();
+        private_directory(&queue).unwrap();
+        assert!(deliver(&queue, &store, &config_path, b"pairing", &config, Some(&recovery)).await.is_err());
+        assert_eq!(phase.load(Ordering::SeqCst), 0);
+        fs::remove_dir(&queue).unwrap();
+        fs::rename(displaced, &queue).unwrap();
+        for acknowledged in [false, false, false, true] {
+            deliver(&queue, &store, &config_path, b"pairing", &config, Some(&recovery)).await.unwrap();
+            assert_eq!(!queue.join(&name).exists(), acknowledged);
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(unexpected.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read(store.join(path)).unwrap(), BYTES);
+        server.abort();
     }
 
     fn notebook(root: &Path, doc: &str) {
@@ -1337,7 +1533,7 @@ mod tests {
         let config = fixture.path().join("config");
         let original = b"fixture config";
         fs::write(&config, original).unwrap();
-        let send = || deliver(&queue, &store, &config, original, &client);
+        let send = || deliver(&queue, &store, &config, original, &client, None);
 
         send().await.unwrap();
         assert_eq!(new_gets.load(Ordering::SeqCst), 0);
@@ -1564,13 +1760,13 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
         let pending = queue.join(&name);
         let client = StockIntake::new(&config).unwrap();
-        deliver(&queue, &store, &config_path, original, &client)
+        deliver(&queue, &store, &config_path, original, &client, None)
             .await
             .unwrap();
         assert!(pending.exists());
         assert_eq!(gets.load(Ordering::SeqCst), 1);
         assert_eq!(puts.load(Ordering::SeqCst), 0);
-        deliver(&queue, &store, &config_path, original, &client)
+        deliver(&queue, &store, &config_path, original, &client, None)
             .await
             .unwrap();
         assert!(pending.exists());
@@ -1580,7 +1776,7 @@ mod tests {
         let catalogue = store.join(format!("{DOC}.content"));
         let saved = fs::read(&catalogue).unwrap();
         fs::write(&catalogue, br#"{"fileType":"notebook","pages":[]}"#).unwrap();
-        deliver(&queue, &store, &config_path, original, &client)
+        deliver(&queue, &store, &config_path, original, &client, None)
             .await
             .unwrap();
         assert!(pending.exists());
@@ -1588,7 +1784,7 @@ mod tests {
 
         fs::write(&catalogue, saved).unwrap();
         let restarted = StockIntake::new(&config).unwrap();
-        deliver(&queue, &store, &config_path, original, &restarted)
+        deliver(&queue, &store, &config_path, original, &restarted, None)
             .await
             .unwrap();
         assert!(!pending.exists());
@@ -1598,7 +1794,7 @@ mod tests {
         atomic_write_durable(&store.join(DOC).join(format!("{PAGE}.rm")), BYTES).unwrap();
         scan(&store, wake(), &mut outbox, &mut known).unwrap();
         assert!(pending.exists());
-        deliver(&queue, &store, &config_path, original, &restarted)
+        deliver(&queue, &store, &config_path, original, &restarted, None)
             .await
             .unwrap();
         assert!(!pending.exists());
@@ -1620,7 +1816,7 @@ mod tests {
             .unwrap();
             scan(&store, wake(), &mut outbox, &mut known).unwrap();
         }
-        deliver(&queue, &store, &config_path, original, &restarted)
+        deliver(&queue, &store, &config_path, original, &restarted, None)
             .await
             .unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 6);
@@ -1654,7 +1850,7 @@ mod tests {
                 format!(r#"{{"type":"CollectionType","parent":"{parent}"}}"#)).unwrap();
         }
         scan(&store, wake(), &mut outbox, &mut known).unwrap();
-        deliver(&queue, &store, &config_path, original, &restarted).await.unwrap();
+        deliver(&queue, &store, &config_path, original, &restarted, None).await.unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 6);
         assert_eq!(puts.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read_dir(&queue).unwrap().count(), 3);

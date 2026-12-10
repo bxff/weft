@@ -95,6 +95,8 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
             {draftPage?.drafts.length ? <p>The relay kept these edits as separate drafts.</p> : null}
             {draftPage?.drafts.map(draft => <div key={draft.id}>
                 <p>
+                    {draft.reason === 'stock-native-branch' && 'reMarkable copy · '}
+                    {draft.reason === 'stock-weft-head' && 'Weft copy · '}
                     <time dateTime={new Date(draft.createdAt).toISOString()}>{new Date(draft.createdAt).toLocaleString()}</time>{' '}
                     <button type="button" disabled={busy} onClick={() => void download(client, draft)}>Download relay draft</button>{' '}
                     <button type="button" disabled={busy} onClick={() => setConfirming(draft.id)}>Remove relay draft</button>

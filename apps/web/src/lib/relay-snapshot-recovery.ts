@@ -8,6 +8,7 @@ export type RelaySnapshotDraft = {
     sha256: string
     size: number
     createdAt: number
+    reason?: string
 }
 
 function isDraft(value: unknown, doc: string, page: string): value is RelaySnapshotDraft {
@@ -17,6 +18,7 @@ function isDraft(value: unknown, doc: string, page: string): value is RelaySnaps
         typeof row.id === 'string' && idPattern.test(row.id) &&
         typeof row.sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.sha256) &&
         typeof row.size === 'number' && Number.isSafeInteger(row.size) && row.size > 0 && row.size <= 32 * 1024 * 1024 &&
+        (row.reason === undefined || typeof row.reason === 'string') &&
         typeof row.createdAt === 'number' && Number.isSafeInteger(row.createdAt) && row.createdAt > 0 && row.createdAt <= 8.64e15
 }
 

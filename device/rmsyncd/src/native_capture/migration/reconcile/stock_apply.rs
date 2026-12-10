@@ -1,12 +1,96 @@
 //! Install sealed editor changes before the isolated stock worker can write.
 
 use super::*;
+use crate::stock_observer::StockRecovery;
 
 pub(crate) struct StockMigration {
     pub base: PathBuf,
     pub base_sha256: String,
     pub observed: PathBuf,
     pub observed_sha256: String,
+}
+
+// This inventory suppresses unchanged captures and our own startup writes.
+// It never gives an observed stock page authority to replace the relay head.
+pub(crate) fn recovery_seed(
+    migration: &StockMigration,
+    journal: &Path,
+    epoch: &str,
+) -> io::Result<StockRecovery> {
+    let observed = CaptureDirectory::open(&migration.observed)?;
+    let bytes = read_small(&observed.file, OsStr::new(MANIFEST), MANIFEST_LIMIT)?;
+    if sha256_hex(&bytes) != migration.observed_sha256 {
+        return Err(invalid("stock recovery migration digest changed"));
+    }
+    let record: Migration = serde_json::from_slice(&bytes)?;
+    if record.version != 1 {
+        return Err(invalid("unsupported stock recovery migration version"));
+    }
+    let journal = directory(journal)?;
+    let plan = format!("{}-{}", migration.base_sha256, migration.observed_sha256);
+    let mut recovery =
+        StockRecovery::new(sha256_hex(&serde_json::to_vec(&(epoch, plan.as_str()))?));
+    for (path, entry) in &record.stock {
+        if path.extension() == Some(OsStr::new("rm")) && record.editor.get(path) == Some(entry) {
+            let stock = parents(&record, path, |heads| heads.stock.as_ref());
+            let editor = parents(&record, path, |heads| heads.editor.as_ref());
+            if stock.is_some() && stock == editor {
+                recovery.remember(path, entry_sha(entry), &stock);
+            }
+        }
+    }
+    for id in record.documents.keys() {
+        let name = format!("installed-{plan}-{id}");
+        let receipt = match read_small(&journal, OsStr::new(&name), MANIFEST_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let (path, before, after): (PathBuf, Entry, Entry) = serde_json::from_slice(&receipt)?;
+        if path.parent() != Some(Path::new(id))
+            || path.extension() != Some(OsStr::new("rm"))
+            || record.stock.get(&path) != Some(&before)
+            || record.editor.get(&path) != Some(&after)
+        {
+            return Err(invalid("stock recovery install receipt changed"));
+        }
+        let scope = parents(&record, &path, |heads| heads.stock.as_ref());
+        recovery.remember(&path, entry_sha(&after), &scope);
+    }
+    Ok(recovery)
+}
+
+fn entry_sha(entry: &Entry) -> Option<&str> {
+    match entry {
+        Entry::File { sha256, .. } => Some(sha256),
+        Entry::Directory => None,
+    }
+}
+
+fn parents(
+    record: &Migration,
+    path: &Path,
+    head: impl Fn(&Heads) -> Option<&DocumentState>,
+) -> Option<BTreeSet<String>> {
+    let doc = path.parent()?.to_str()?;
+    let mut current = doc;
+    let mut parents = BTreeSet::new();
+    loop {
+        let state = head(record.documents.get(current)?)?;
+        if state.disposition != Disposition::Present || state.folder != (current != doc) {
+            return None;
+        }
+        current = state.parent.as_deref()?;
+        if current.is_empty() {
+            return Some(parents);
+        }
+        if !crate::stock_intake::uuid(current)
+            || parents.len() == 128
+            || !parents.insert(current.to_owned())
+        {
+            return None;
+        }
+    }
 }
 
 pub(crate) fn apply_to_stock(
@@ -307,6 +391,7 @@ mod tests {
         };
 
         let installed = stock.join(path);
+        let original_digest = sha256_hex(&before);
         let active = || Ok(());
         apply(&|| fs::write(&installed, b"independent stock head"));
         assert_eq!(fs::read(&installed).unwrap(), b"independent stock head");
@@ -318,6 +403,10 @@ mod tests {
             fs::read(stock.join(format!("{DOC}.metadata"))).unwrap(),
             br#"{"type":"DocumentType","parent":"","lastModified":"1"}"#
         );
+        let seed = recovery_seed(&migration, &journal, "fixture").unwrap();
+        let scope = sha256_hex(b"root");
+        assert!(!seed.suppresses(&format!("{DOC}.{PAGE}.{original_digest}.{scope}")));
+        assert!(seed.suppresses(&format!("{DOC}.{PAGE}.{}.{scope}", sha256_hex(&after))));
         let receipt = fs::read_dir(&journal)
             .unwrap()
             .map(Result::unwrap)
