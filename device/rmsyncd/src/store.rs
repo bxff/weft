@@ -15,6 +15,10 @@ use tokio::sync::Mutex;
 mod document_reload;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod qt_lock;
+#[cfg(any(test, all(feature = "paired-broker", target_os = "linux")))]
+mod stock_index;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) use stock_index::StockIndexedPage;
 
 #[derive(Clone, Copy)]
 enum PageWrite {
@@ -542,6 +546,56 @@ impl Store {
         let _native = qt_lock::NotebookLocks::acquire(doc)?;
         self.sync_installed_page(doc, page, revision)?;
         Ok(())
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    pub(crate) fn stock_index_page(&self, doc: &str, page: &str) -> io::Result<Option<StockIndexedPage>> {
+        if !crate::stock_intake::uuid(doc) || !crate::stock_intake::uuid(page) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid stock index page IDs"));
+        }
+        stock_index::read_page(&self.tree_path(), doc, page)
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    pub(crate) fn stock_index_still_named(&self, indexed: &StockIndexedPage) -> bool {
+        indexed.at_path(&self.tree_path())
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    pub(crate) async fn observe_stock_index(
+        &self, doc: &str, page: &str, revision: &str, before: &StockIndexedPage,
+    ) -> io::Result<Option<StockIndexedPage>> {
+        if self.stock_index_still_named(before) {
+            return Ok(None);
+        }
+        let Some(indexed) = self.stock_index_page(doc, page)? else { return Ok(None) };
+        if !indexed.advanced_from(before, revision) {
+            return Ok(None);
+        }
+        let lock = self.page_lock(doc, page).await;
+        let _guard = lock.lock().await;
+        let native = qt_lock::NotebookLocks::acquire(doc)?;
+        let (bytes, stamp) = self.read_paired_page(doc, page)?;
+        if sha256_hex(&bytes) != revision {
+            return Ok(None);
+        }
+        verify_installed_page_path(&self.page_path(doc, page), &Some(stamp))?;
+        native.verify()?;
+        if !self.stock_index_still_named(&indexed) {
+            return Ok(None);
+        }
+        Ok(Some(indexed))
+    }
+
+    #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
+    pub(crate) fn write_stock_index_fixture(&self, doc: &str, page: &str, bytes: &[u8]) {
+        let key = format!("{doc}/{page}.rm");
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        std::fs::write(
+            self.tree_path(),
+            stock_index::fixture(doc, &[(key.as_str(), sha256, 0)]),
+        )
+        .unwrap();
     }
 
     async fn write_page_inner(

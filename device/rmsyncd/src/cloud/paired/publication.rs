@@ -3,7 +3,7 @@
 use super::*;
 use crate::stock_broker::PageNotifications;
 use crate::stock_observer::{paired_asset_free_page, paired_ink_scope};
-use crate::store::{atomic_write_durable, sha256_hex, FileStamp};
+use crate::store::{atomic_write_durable, sha256_hex, FileStamp, StockIndexedPage};
 use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 
 #[derive(Deserialize, Serialize)]
@@ -15,6 +15,8 @@ struct Publication {
     pending_install: bool,
     editor_notified: bool,
     stock_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stock_indexed: Option<StockIndexedPage>,
 }
 
 pub(super) struct Publisher<'a> {
@@ -23,6 +25,8 @@ pub(super) struct Publisher<'a> {
     previous: Option<CloudState>,
     notifications: &'a PageNotifications,
     done: HashMap<String, (String, String)>,
+    // Only observe transitions from writes made in this broker session.
+    index_before_write: HashMap<String, (NativeBasis, StockIndexedPage)>,
     after: Option<String>,
 }
 
@@ -46,6 +50,7 @@ impl<'a> Publisher<'a> {
             previous,
             notifications,
             done: HashMap::new(),
+            index_before_write: HashMap::new(),
             after: None,
         }
     }
@@ -143,7 +148,7 @@ impl<'a> Publisher<'a> {
     }
 
     async fn publish(
-        &self,
+        &mut self,
         store: &Store,
         client: &reqwest::Client,
         config: &CloudConfig,
@@ -156,7 +161,8 @@ impl<'a> Publisher<'a> {
         budget: &mut recovery::Budget,
         deadline: tokio::time::Instant,
     ) -> io::Result<bool> {
-        if !asset_free(&checkpoint.head, &checkpoint.asset_revision) {
+        let supported = asset_free(&checkpoint.head, &checkpoint.asset_revision);
+        if !supported && !self.index_before_write.contains_key(key) {
             return Ok(true);
         }
         let scope = || paired_ink_scope(&store.xochitl_dir, doc, page, excluded);
@@ -170,15 +176,41 @@ impl<'a> Publisher<'a> {
             sha256: checkpoint.head.native_sha256.clone(),
         };
         let journal = dir.join("paired-publication.json");
-        let saved = read_json::<Publication>(&journal, 4096)?;
-        if saved.as_ref().is_some_and(|record| {
-            record.scope != parents || (record.pending_install && record.target != target)
-        }) {
+        let mut saved = read_json::<Publication>(&journal, 4096)?;
+        if saved.as_ref().is_some_and(|record| record.scope != parents) {
             return Ok(false);
+        }
+        if let Some(record) = saved.as_mut().filter(|record| record.pending_install) {
+            if let Some((written, previous)) = self.index_before_write.get(key) {
+                if written == &record.target && local == record.target.sha256 && self.same_pairing()
+                {
+                    if let Ok(Some(indexed)) =
+                        store.observe_stock_index(doc, page, &local, previous).await
+                    {
+                        if self.same_pairing() && scope().as_ref() == Some(&record.scope) {
+                            // This proves only that the native page and stock index agree.
+                            record.stock_indexed = Some(indexed);
+                            save_record(&journal, record)?;
+                            self.index_before_write.remove(key);
+                        }
+                    }
+                } else {
+                    self.index_before_write.remove(key);
+                }
+            }
+            if supported && record.target != target {
+                return Ok(false);
+            }
+        }
+        if !supported {
+            return Ok(!self.index_before_write.contains_key(key));
         }
         if local == target.sha256 {
             if let Some(record) = saved.filter(|record| record.target == target) {
-                return self.notify(store, doc, page, &journal, record, scope).await;
+                let notified = self
+                    .notify(store, doc, page, &journal, record, scope)
+                    .await?;
+                return Ok(notified && !self.index_before_write.contains_key(key));
             }
             // A byte-identical relay checkpoint supplies a common base. This
             // records no local install and sends no notification.
@@ -190,6 +222,7 @@ impl<'a> Publisher<'a> {
                 pending_install: false,
                 editor_notified: true,
                 stock_requested: true,
+                stock_indexed: None,
             };
             if self.same_pairing() {
                 save_record(&journal, &record)?;
@@ -225,6 +258,11 @@ impl<'a> Publisher<'a> {
         if !confirm_target(client, config, doc, page, &base, &target, timeout).await {
             return Ok(false);
         }
+        let mut index_before = store
+            .stock_index_page(doc, page)
+            .ok()
+            .flatten()
+            .filter(|indexed| hex::encode(indexed.sha256) == local);
         let record = Publication {
             scope: parents,
             base,
@@ -233,6 +271,7 @@ impl<'a> Publisher<'a> {
             pending_install: true,
             editor_notified: false,
             stock_requested: false,
+            stock_indexed: None,
         };
         store
             .write_paired_page(doc, page, &local, &incoming, |stamp| {
@@ -256,6 +295,9 @@ impl<'a> Publisher<'a> {
                         "paired scope changed before publication",
                     ));
                 }
+                index_before = index_before
+                    .take()
+                    .filter(|indexed| store.stock_index_still_named(indexed));
                 Ok(())
             })
             .await
@@ -266,7 +308,14 @@ impl<'a> Publisher<'a> {
                     "paired page changed before write",
                 ),
             })?;
-        self.notify(store, doc, page, &journal, record, scope).await
+        if let Some(index_before) = index_before {
+            self.index_before_write
+                .insert(key.to_owned(), (record.target.clone(), index_before));
+        }
+        let notified = self
+            .notify(store, doc, page, &journal, record, scope)
+            .await?;
+        Ok(notified && !self.index_before_write.contains_key(key))
     }
 
     async fn notify(
@@ -468,7 +517,7 @@ pub(crate) async fn test_publish(
         serde_json::to_vec(&previous).unwrap(),
     )
     .unwrap();
-    let publisher = Publisher::new(&config_path, &config_bytes, identity, notifications);
+    let mut publisher = Publisher::new(&config_path, &config_bytes, identity, notifications);
     let checkpoint = || recovery::Checkpoint {
         version: 1,
         etag: "fixture".into(),
@@ -494,6 +543,7 @@ pub(crate) async fn test_publish(
     )
     .unwrap();
     let client = reqwest::Client::new();
+    store.write_stock_index_fixture(doc, page, before);
     for apply in [false, true] {
         current.store(apply, Ordering::Relaxed);
         assert!(!publisher
@@ -523,6 +573,7 @@ pub(crate) async fn test_publish(
     assert_eq!(pending.base.sha256, old);
     assert_eq!(pending.target.sha256, new);
     assert!(!pending.editor_notified && !pending.stock_requested);
+    assert!(pending.stock_indexed.is_none());
     assert_eq!(
         fs::read(dir.join(format!("paired-{old}.rm"))).unwrap(),
         before
@@ -534,33 +585,40 @@ pub(crate) async fn test_publish(
     let mut newer = checkpoint();
     newer.head.revision = "ops:3+1".into();
     newer.head.native_sha256 = old.clone();
+    newer.head.overlay = serde_json::json!({"shapes": [{}]});
     recovery::commit(&dir, scratch.path(), newer, before, Some(&mut budget)).unwrap();
-    let newer = recovery::load(&dir).unwrap();
-    assert!(!publisher
-        .publish(
-            store,
-            &client,
-            &config,
-            &[],
-            &key,
-            doc,
-            page,
-            &dir,
-            newer,
-            &mut budget,
-            tokio::time::Instant::now() + RECOVERY_TIMEOUT
-        )
-        .await
-        .unwrap());
+    for index_updated in [false, true] {
+        if index_updated {
+            store.write_stock_index_fixture(doc, page, target);
+        }
+        assert_eq!(
+            publisher
+                .publish(
+                    store,
+                    &client,
+                    &config,
+                    &[],
+                    &key,
+                    doc,
+                    page,
+                    &dir,
+                    recovery::load(&dir).unwrap(),
+                    &mut budget,
+                    tokio::time::Instant::now() + RECOVERY_TIMEOUT
+                )
+                .await
+                .unwrap(),
+            index_updated
+        );
+    }
     assert_eq!(store.read_paired_page(doc, page).unwrap().0, target);
-    assert_eq!(
-        read_json::<Publication>(&dir.join("paired-publication.json"), 4096)
-            .unwrap()
-            .unwrap()
-            .target
-            .sha256,
-        new
-    );
+    let pending = read_json::<Publication>(&dir.join("paired-publication.json"), 4096)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.target.sha256, new);
+    assert!(pending.pending_install);
+    assert!(!pending.editor_notified && !pending.stock_requested);
+    assert_eq!(hex::encode(pending.stock_indexed.unwrap().sha256), new);
     println!("Paired publication rejected stale proof, retained both versions, and kept the unfinished install when a new head arrived");
     server.abort();
 }
