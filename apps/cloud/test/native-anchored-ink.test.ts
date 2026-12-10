@@ -190,7 +190,7 @@ test.each([false, true])('a staged anchor edit preserves a concurrent page and s
     }
 })
 
-test('a staged native stroke survives stock bookkeeping and preserves concurrent ink', async () => {
+test('overlapping native saves preserve concurrent browser ink and never replay erased strokes', async () => {
     const authority = crypto.randomUUID()
     const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, guardedSaveEpoch: authority, port: 0 })
     try {
@@ -214,6 +214,12 @@ test('a staged native stroke survives stock bookkeeping and preserves concurrent
         authors.authors = new Map([...authors.authors].reverse())
         info.loadsCount++
         const branch = incoming.serialize()
+        for (const x of [40, 50]) {
+            const stroke = draw(incoming, x, tablet)
+            stroke.version = { min: 2, current: 2 }
+            stroke.line!.timestamp = lineTimestamp
+        }
+        const burst = incoming.serialize()
 
         const browser = RmDocument.parse(base.bytes)
         const concurrent = draw(browser, 20, web)
@@ -221,10 +227,10 @@ test('a staged native stroke survives stock bookkeeping and preserves concurrent
         const head = store.reconstructDevicePage(...key)
         const token = store.mintDeviceToken(user, 'tablet')
         const endpoint = `http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v3`
-        const send = (bytes: Uint8Array, parents = 'root') => fetch(endpoint, {
+        const send = (bytes: Uint8Array, parents = 'root', revision = head.revision) => fetch(endpoint, {
             method: 'PUT', body: Buffer.from(bytes), headers: {
                 'x-device-token': token, 'x-base-revision': base.revision,
-                'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${head.revision}"`,
+                'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${revision}"`,
                 'x-weft-snapshot-authority': authority, 'x-weft-native-parents': parents,
             },
         })
@@ -249,6 +255,36 @@ test('a staged native stroke survives stock bookkeeping and preserves concurrent
             block.type === 'sceneLineItem' && block.line?.points[0]?.x === 30)
         expect(added).toEqual(native)
         expect(writeBlocks(merged.blocks.filter(block => block !== added))).toEqual(head.bytes)
+
+        const first = store.reconstructDevicePage(...key)
+        const differentStroke = RmDocument.parse(burst)
+        const collision = differentStroke.blocks.find(block =>
+            block.type === 'sceneLineItem' && block.line?.points[0]?.x === 30)
+        if (collision?.type !== 'sceneLineItem') throw new Error('Missing fixture stroke')
+        collision.line!.points[0]!.x = 99
+        expect((await send(differentStroke.serialize(), 'root', first.revision)).status).toBe(422)
+        expect(store.reconstructDevicePage(...key)).toEqual(first)
+
+        expect((await send(burst, 'root', first.revision)).status).toBe(200)
+        const accepted = store.reconstructDevicePage(...key)
+        const withBurst = RmDocument.parse(accepted.bytes)
+        expect(withBurst.blocks.flatMap(block =>
+            block.type === 'sceneLineItem' && block.line ? [block.line.points[0]!.x] : []).sort((a, b) => a - b))
+            .toEqual([10, 20, 30, 40, 50])
+        const changes = store.changesSince(user, 0)
+        for (const saved of [branch, burst]) {
+            const overlap = await send(saved, 'root', accepted.revision)
+            expect(overlap.status).toBe(200)
+            expect(await overlap.json()).toMatchObject({ revision: accepted.revision, branchSha256: hash(saved) })
+        }
+        expect(store.changesSince(user, 0)).toEqual(changes)
+        expect(store.reconstructDevicePage(...key)).toEqual(accepted)
+
+        expect(withBurst.tombstone(native.itemId)).toBe(true)
+        store.putSnapshot(...key, encodeSnapshot(withBurst.serialize(), { shapes: [] }))
+        const erased = store.reconstructDevicePage(...key)
+        expect((await send(burst, 'root', erased.revision)).status).toBe(422)
+        expect(store.reconstructDevicePage(...key)).toEqual(erased)
     } finally {
         relay.stop()
         relay.store.close()

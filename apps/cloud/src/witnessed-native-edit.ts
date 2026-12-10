@@ -1,6 +1,6 @@
 import {
   ANCHOR_TEXT_START, Pen, PenColor, RmDocument, ROOT_ID, crdtIdEquals, crdtIdKey,
-  isEndMarker, writeBlocks, type SceneLineItemBlock, type SceneTree,
+  isEndMarker, writeBlocks, type CrdtId, type SceneLineItemBlock, type SceneTree,
 } from "@weft/rm-format";
 
 function unambiguousPage(doc: RmDocument): boolean {
@@ -18,29 +18,19 @@ function unambiguousPage(doc: RmDocument): boolean {
   return true;
 }
 
-function supportedLiveLine(doc: RmDocument, block: SceneLineItemBlock, tree?: SceneTree) {
+function supportedLiveLine(
+  authors: ReadonlyMap<number, string>, block: SceneLineItemBlock, tree: SceneTree,
+) {
   const { line } = block;
-  const authors = doc.authorTable();
   if (!line || block.deletedLength !== 0 || block.version.min !== 2 || block.version.current !== 2 ||
       block.extraData.length || block.extraValueData.length || !authors.has(block.itemId.part1) ||
       [block.parentId, block.leftId].some(id => id.part1 !== 0 && !authors.has(id.part1)) ||
-      !isEndMarker(block.rightId) || !crdtIdEquals(line.timestamp, ROOT_ID) ||
+      !isEndMarker(block.rightId) || !crdtIdEquals(line.timestamp, ROOT_ID) || line.moveId ||
       typeof Pen[line.tool] !== "string" || line.tool === Pen.ERASER || line.tool === Pen.ERASER_AREA ||
       typeof PenColor[line.color] !== "string" || !line.points.length ||
       !Number.isFinite(line.thicknessScale) || !Number.isFinite(line.startingLength) ||
       !line.points.every(point => Number.isFinite(point.x) && Number.isFinite(point.y))) return false;
-
-  // Accept only ordinary visible top-level layers. A native anchor or
-  // ambiguous link changes how the marks attach to the document.
-  const layers = doc.layers().filter(layer => crdtIdEquals(layer.nodeId, block.parentId));
-  const links = doc.blocks.filter(link => link.type === "sceneGroupItem" &&
-    link.nodeId && crdtIdEquals(link.nodeId, block.parentId));
-  const nodes = doc.blocks.filter(node => node.type === "treeNode" && crdtIdEquals(node.nodeId, block.parentId));
-  const node = nodes[0];
-  if (layers.length !== 1 || !layers[0]!.visible || links.length !== 1 || nodes.length !== 1 || node?.type !== "treeNode" ||
-      node.anchorId || node.anchorType || node.anchorThreshold || node.anchorOriginX) return false;
-  const visible = (tree ?? doc.tree()).get(block.parentId)?.children.get(block.itemId);
-  return visible?.kind === "line";
+  return tree.get(block.parentId)?.children.get(block.itemId)?.kind === "line";
 }
 
 export function nativeInkTombstone(block: SceneLineItemBlock): SceneLineItemBlock {
@@ -59,7 +49,7 @@ export function nativeInkGeometry(block: SceneLineItemBlock): string | null {
 
 function samePrefixAfterNativeBookkeeping(beforeBytes: Uint8Array, before: RmDocument, after: RmDocument): boolean {
   if (before.blocks.filter(block => block.type === "pageInfo").length > 1) return false;
-  const carried = after.blocks.slice(0, -1).map((block, i) => {
+  const carried = after.blocks.slice(0, before.blocks.length).map((block, i) => {
     const prior = before.blocks[i];
     if (block.type === "authorIds" && prior?.type === "authorIds" &&
         block.authors.size === prior.authors.size &&
@@ -74,25 +64,48 @@ function samePrefixAfterNativeBookkeeping(beforeBytes: Uint8Array, before: RmDoc
   return Buffer.compare(beforeBytes, writeBlocks(carried)) === 0;
 }
 
-/** The exact-base checkpoint route also permits xochitl's author record
- * order and page load counter changes. Retained wire is otherwise exact. */
+/** Prove a native pen suffix while allowing the editor's bookkeeping changes. */
 export function exactTrailingNativeInk(
   beforeBytes: Uint8Array, afterBytes: Uint8Array, before: RmDocument, after: RmDocument,
-): SceneLineItemBlock | null {
-  if (!unambiguousPage(before) || !unambiguousPage(after)) return null;
-  const line = after.blocks.at(-1);
-  if (after.blocks.length !== before.blocks.length + 1 || line?.type !== "sceneLineItem" ||
-      !line.line || line.line.moveId || afterBytes.length <= beforeBytes.length ||
-      line.itemId.part2 <= before.maxClock() || line.itemId.part2 >= ANCHOR_TEXT_START.part2) return null;
+): SceneLineItemBlock[] | null {
+  if (after.blocks.length <= before.blocks.length || afterBytes.length <= beforeBytes.length ||
+      !unambiguousPage(before) || !unambiguousPage(after)) return null;
   const bytePrefix = Buffer.compare(beforeBytes, afterBytes.subarray(0, beforeBytes.length)) === 0;
   if (!bytePrefix && !samePrefixAfterNativeBookkeeping(beforeBytes, before, after)) return null;
-  const afterTree = after.tree();
-  if (!supportedLiveLine(after, line, afterTree)) return null;
-  const beforeOrder = before.tree().get(line.parentId)?.children.orderedIds();
-  const afterOrder = afterTree.get(line.parentId)?.children.orderedIds();
-  if (!beforeOrder || !afterOrder || afterOrder.length !== beforeOrder.length + 1 ||
-      !beforeOrder.every((id, i) => crdtIdEquals(id, afterOrder[i]!)) ||
-      !crdtIdEquals(afterOrder.at(-1)!, line.itemId)) return null;
-  const previous = beforeOrder.at(-1);
-  return (previous ? crdtIdEquals(line.leftId, previous) : isEndMarker(line.leftId)) ? line : null;
+
+  const beforeTree = before.tree(), afterTree = after.tree(), authors = after.authorTable();
+  const layers = Map.groupBy(after.layers(), layer => crdtIdKey(layer.nodeId));
+  const links = Map.groupBy(after.blocks.filter(block => block.type === "sceneGroupItem"),
+    block => block.nodeId ? crdtIdKey(block.nodeId) : "");
+  const nodes = Map.groupBy(after.blocks.filter(block => block.type === "treeNode"), block => crdtIdKey(block.nodeId));
+  const tails = new Map<string, { beforeCount: number; added: number; order: readonly CrdtId[] }>();
+  const lines: SceneLineItemBlock[] = [];
+  let clock = before.maxClock();
+  for (const block of after.blocks.slice(before.blocks.length)) {
+    if (block.type !== "sceneLineItem" || block.itemId.part2 <= clock || block.itemId.part2 >= ANCHOR_TEXT_START.part2 ||
+        !supportedLiveLine(authors, block, afterTree)) return null;
+    const key = crdtIdKey(block.parentId);
+    let tail = tails.get(key);
+    if (!tail) {
+      const layer = layers.get(key), node = nodes.get(key), link = links.get(key);
+      if (layer?.length !== 1 || !layer[0]!.visible || link?.length !== 1 || node?.length !== 1 ||
+          node[0]!.anchorId || node[0]!.anchorType || node[0]!.anchorThreshold || node[0]!.anchorOriginX) return null;
+      const reachable = afterTree.root.children.get(link[0]!.itemId);
+      if (reachable?.kind !== "group" || !crdtIdEquals(reachable.nodeId, block.parentId)) return null;
+      const retained = beforeTree.get(block.parentId)?.children.orderedIds();
+      const order = afterTree.get(block.parentId)?.children.orderedIds();
+      if (!retained || !order || !retained.every((id, i) => order[i] && crdtIdEquals(id, order[i]!))) return null;
+      tail = { beforeCount: retained.length, added: 0, order };
+      tails.set(key, tail);
+    }
+    const index = tail.beforeCount + tail.added;
+    const previous = tail.order[index - 1], expected = tail.order[index];
+    if (!expected || !crdtIdEquals(block.itemId, expected) ||
+        (index > 0 ? !previous || !crdtIdEquals(block.leftId, previous) : !isEndMarker(block.leftId))) return null;
+    tail.added++;
+    lines.push(block);
+    clock = block.itemId.part2;
+  }
+  return [...tails.values()].every(({ beforeCount, added, order }) => beforeCount + added === order.length)
+    ? lines : null;
 }

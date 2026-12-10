@@ -3102,8 +3102,9 @@ export class CloudStore {
         throw new NativeBranchConflict("unsupported-native-branch");
       }
       const usage = this.usageBytes(user, "created");
-      const changed = checkpoint !== null || (staged?.operations.length ?? 0) > 0;
-      if (checkpoint) {
+      const checkpointChanged = checkpoint !== null && Buffer.compare(checkpoint, current.bytes) !== 0;
+      const changed = checkpointChanged || (staged?.operations.length ?? 0) > 0;
+      if (checkpointChanged) {
         // The ink op log cannot represent nested groups or the captured line
         // timestamps. Pin the lossless checkpoint to the same tail as its overlay.
         const opSeq = this.latestOpSeq(user, doc, page);

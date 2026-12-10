@@ -43,7 +43,7 @@ The isolated broker can deliver new Weft notebooks, folders and supported PDFs t
 
 For an existing page, the isolated broker can queue a verified Weft revision with `--stage-editor-pages`. An opt-in Xochitl `ExecStartPre` running `rmsyncd --apply-editor-startup` can install it at the next editor start. The hook checks that the page still matches its saved base and confirms the current Weft revision before writing. If either side has changed again or the relay is offline, the update stays queued. Weft never restarts Xochitl to deliver a page.
 
-During that editor session, the broker can send saved ink back to Weft from the confirmed page revision. Weft checks the original page before accepting additions, including when the web page has newer ink. Changes it cannot merge stay in the tablet’s outbox. A restart can retry a saved upload without sending it as a new edit.
+During that editor session, the broker can send saved ink back to Weft from the confirmed page revision. Weft checks the original page before accepting additions, including when the web page has newer ink. Overlapping saves can share strokes without duplicating them. Changes whose starting revision is no longer in relay history stay in the tablet’s outbox. A restart can retry a saved upload without sending it as a new edit.
 
 For a paired install, the Xochitl drop-in replaces the exclusive install’s `weft.conf`. Keep its existing environment settings, remove its dependency on `weft.service`, and add the hook directly.
 

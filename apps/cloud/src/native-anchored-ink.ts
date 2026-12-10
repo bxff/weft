@@ -112,15 +112,17 @@ function sameBlock(left: RmBlock, right: RmBlock | undefined): boolean {
 
 /** Fresh native IDs can conflict with any reference in the head, including
  *  character and tombstone spans represented by one stored ID. */
-function latestClock(doc: RmDocument, slot?: number): number {
-  let latest = 0;
-  const observe = (author: number, clock: number) => {
-    if (slot === undefined || author === slot) latest = Math.max(latest, clock);
+function nativeClocks(doc: RmDocument) {
+  let page = 0;
+  const authors = new Map<number, number>();
+  const observe = (author: number, clock: number, countForPage = true) => {
+    authors.set(author, Math.max(authors.get(author) ?? 0, clock));
+    if (countForPage) page = Math.max(page, clock);
   };
   const visit = (value: unknown): void => {
     if (!value || typeof value !== "object" || ArrayBuffer.isView(value)) return;
     if ("part1" in value && "part2" in value && typeof value.part1 === "number" && typeof value.part2 === "number") {
-      if (slot !== undefined || value.part2 < ANCHOR_TEXT_START.part2) observe(value.part1, value.part2);
+      observe(value.part1, value.part2, value.part2 < ANCHOR_TEXT_START.part2);
       return;
     }
     const children = value instanceof Map ? value.values() : Object.values(value);
@@ -140,16 +142,15 @@ function latestClock(doc: RmDocument, slot?: number): number {
     }
     if (block.type !== "rootText") continue;
     for (const item of block.textItems) {
-      if (slot !== undefined && item.itemId.part1 !== slot) continue;
       const span = item.deletedLength || (typeof item.value === "string" ? [...item.value].length : 1);
       observe(item.itemId.part1, item.itemId.part2 + Math.max(1, span) - 1);
     }
     for (const key of block.text.styles.keys()) {
       const [author, clock] = key.split(":").map(Number);
-      if (author !== undefined && clock !== undefined && (slot !== undefined || clock < ANCHOR_TEXT_START.part2)) observe(author, clock);
+      if (author !== undefined && clock !== undefined) observe(author, clock, clock < ANCHOR_TEXT_START.part2);
     }
   }
-  return latest;
+  return { page, authors };
 }
 
 function sceneOrder(doc: RmDocument): Map<string, string> {
@@ -187,6 +188,19 @@ function spliceIntoHead(blocks: readonly RmBlock[], changes: ReadonlyMap<RmBlock
   return next;
 }
 
+function preservesLayerOrder(order: ReadonlyMap<string, string>, layers: ReadonlyMap<string, readonly string[]>) {
+  const positions = new Map([...order.keys()].map((id, index) => [id, index]));
+  for (const ids of layers.values()) {
+    let previous = -1;
+    for (const id of ids) {
+      const index = positions.get(id);
+      if (index === undefined || index <= previous) return false;
+      previous = index;
+    }
+  }
+  return true;
+}
+
 /** Apply additions from an exact-base native branch without rewriting native
  * line timestamps. A bare stock snapshot never enters this path. */
 export function stagedNativeInkCheckpoint(
@@ -207,25 +221,56 @@ export function stagedNativeInkCheckpoint(
     const parentKey = crdtIdKey(parent);
     const target = after.nodes.get(parentKey);
     if (target && !target.anchorId) {
-      // A stock pen stroke has a root timestamp, which the ink operation log
-      // cannot reproduce. Keep the native block in the merged checkpoint.
-      requireProof(lines.length === 1 && exactTrailingNativeInk(base, branch, original, incoming) === first);
-      const author = incoming.authorTable().get(first.itemId.part1)!.toLowerCase();
-      const mapped = remapScene(first, remap);
-      const layer = before.nodes.get(parentKey), layerLink = before.links.get(parentKey);
-      const targetLayer = crdtIdKey(mapped.parentId);
-      requireProof(layer && layerLink && crdtIdEquals(layerLink.parentId, ROOT_ID) &&
-        sameBlock(remapNode(layer, remap), now.nodes.get(targetLayer)) &&
-        sameBlock(remapScene(layerLink, remap), now.links.get(targetLayer)));
-      requireProof(mapped.itemId.part2 > latestClock(current, mapped.itemId.part1) &&
-        !unmatchedErases.some(ref => ref.author?.toLowerCase() === author &&
-          ref.clock === first.itemId.part2));
-      if (!isEndMarker(first.leftId)) {
-        const origin = before.items.get(crdtIdKey(first.leftId));
-        requireProof(origin?.type === "sceneLineItem" && origin.line && !origin.deletedLength &&
-          sameBlock(remapScene(origin, remap), now.items.get(crdtIdKey(mapped.leftId))));
+      const tail = exactTrailingNativeInk(base, branch, original, incoming);
+      requireProof(tail && tail.length === lines.length);
+      const headTree = current.tree(), authors = current.authorTable();
+      const erased = new Set(unmatchedErases.map(ref => `${ref.author?.toLowerCase()}:${ref.clock}`));
+      const capturedLayers = new Map<string, string[]>();
+      const extendedLayers = new Set<string>();
+      const clocks = nativeClocks(current).authors;
+      const added = new Map<string, string>();
+      const imported: SceneLineItemBlock[] = [];
+      for (const line of tail) {
+        const mapped = remapScene(line, remap);
+        const parent = crdtIdKey(line.parentId), targetLayer = crdtIdKey(mapped.parentId);
+        let captured = capturedLayers.get(parent);
+        if (!captured) {
+          const layer = before.nodes.get(parent), link = before.links.get(parent);
+          requireProof(layer && link && crdtIdEquals(link.parentId, ROOT_ID));
+          const mappedLink = remapScene(link, remap);
+          const reachable = headTree.root.children.get(mappedLink.itemId);
+          requireProof(reachable?.kind === "group" && crdtIdEquals(reachable.nodeId, mapped.parentId) &&
+            sameBlock(remapNode(layer, remap), now.nodes.get(targetLayer)) &&
+            sameBlock(mappedLink, now.links.get(targetLayer)));
+          captured = [];
+          capturedLayers.set(parent, captured);
+        }
+        const { part1: slot, part2: clock } = mapped.itemId;
+        const author = authors.get(slot)?.toLowerCase();
+        requireProof(author && !erased.has(`${author}:${clock}`));
+        const key = crdtIdKey(mapped.itemId);
+        captured.push(key);
+        const existing = now.items.get(key);
+        if (existing) {
+          requireProof(!extendedLayers.has(parent) && sameBlock(mapped, existing) &&
+            headTree.get(mapped.parentId)?.children.get(mapped.itemId)?.kind === "line");
+          continue;
+        }
+        requireProof(clock > (clocks.get(slot) ?? 0));
+        if (!isEndMarker(line.leftId) && !added.has(crdtIdKey(mapped.leftId))) {
+          const origin = after.items.get(crdtIdKey(line.leftId));
+          requireProof(origin?.type === "sceneLineItem" && origin.line && !origin.deletedLength &&
+            sameBlock(remapScene(origin, remap), now.items.get(crdtIdKey(mapped.leftId))));
+        }
+        clocks.set(slot, clock);
+        extendedLayers.add(parent);
+        imported.push(mapped);
+        added.set(key, "line");
       }
-      return checkpointWithAddedItems(current, new Map(), [mapped], new Map([[crdtIdKey(mapped.itemId), "line"]]));
+      // The operation log cannot encode the tablet's root timestamps.
+      if (imported.length) return checkpointWithAddedItems(current, new Map(), imported, added, capturedLayers);
+      requireProof(preservesLayerOrder(sceneOrder(current), capturedLayers));
+      return head;
     }
     requireProof([original, current].every(doc => doc.blocks.filter(block => block.type === "rootText").length === 1));
     const tree = after.trees.get(parentKey), link = after.links.get(parentKey);
@@ -281,7 +326,7 @@ export function stagedNativeInkCheckpoint(
 
     const actor = remap(parent).part1;
     const uuid = current.authorTable().get(actor)!.toLowerCase();
-    const floor = Math.max(latestClock(original), latestClock(current, actor));
+    const floor = Math.max(nativeClocks(original).page, nativeClocks(current).authors.get(actor) ?? 0);
     const erased = new Set(unmatchedErases.filter(ref => ref.author?.toLowerCase() === uuid).map(ref => ref.clock));
     const clocks = new Set<number>();
     for (const id of minted) {
@@ -322,6 +367,7 @@ export function stagedNativeInkCheckpoint(
 function checkpointWithAddedItems(
   current: RmDocument, changes: ReadonlyMap<RmBlock, RmBlock>, imported: readonly RmBlock[],
   addedItems: ReadonlyMap<string, string>,
+  capturedLayers?: ReadonlyMap<string, readonly string[]>,
 ) {
   const checkpoint = writeBlocks(spliceIntoHead(current.blocks, changes, imported));
   const headOrder = sceneOrder(current), checkpointOrder = sceneOrder(exactDocument(checkpoint));
@@ -330,5 +376,6 @@ function checkpointWithAddedItems(
   const preserved = [...checkpointOrder].filter(([id]) => !addedItems.has(id));
   requireProof([...headOrder].every(([id, kind], index) =>
     preserved[index]?.[0] === id && preserved[index]?.[1] === kind));
+  requireProof(!capturedLayers || preservesLayerOrder(checkpointOrder, capturedLayers));
   return checkpoint;
 }
