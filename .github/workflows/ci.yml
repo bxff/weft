@@ -28,10 +28,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.22.3"
-      - name: Smoke test the packed npm installer
-        run: npm run test:package --workspace @bxff/weft
       - run: bash scripts/setup-pdf-parser.sh
       - run: bun install --frozen-lockfile
+      - name: Smoke test the packed npm installer
+        run: npm run test:package --workspace @bxff/weft
+      - run: node --test scripts/pages-smoke.test.mjs scripts/selfhost-update-channel.test.mjs scripts/selfhost-upgrade.test.mjs
       - name: Install and use the packed page codec
         run: npm run test:package --workspace @weft/rm-format
       - name: Reject deployment-local font data in Git
@@ -87,20 +88,13 @@ jobs:
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
 
-  e2e:
-    # Use Playwright’s bundled Chromium in its full headless mode.
+  prepare-e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      WEFT_E2E_FULL_CHROMIUM: "1"
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0 # pinned predecessor for the self-host upgrade smoke
-      # the e2e webServer (scripts/e2e-serve.ts) seeds the store through the
-      # REAL rmsyncd, so this job builds the daemon too (cache shared with
-      # the daemon job)
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -112,10 +106,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.22.3"
-      - run: node --test scripts/pages-smoke.test.mjs scripts/selfhost-update-channel.test.mjs scripts/selfhost-upgrade.test.mjs
-      - run: bash scripts/setup-pdf-parser.sh
       - run: bun install --frozen-lockfile
-      - run: node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
       - run: bun run build
         working-directory: apps/web
         env:
@@ -124,55 +115,97 @@ jobs:
           PUBLIC_DOCS_URL: ""
           PUBLIC_TLDRAW_LICENSE_KEY: ""
           PUBLIC_GUARDED_SAVES: "0"
+      # Tar preserves the daemon's executable mode and hidden build files.
+      - run: tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build device/target/release/rmsyncd
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-inputs
+          path: ${{ runner.temp }}/e2e-inputs.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  e2e:
+    needs: prepare-e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [default-1, default-2, default-3, default-4, variants, self-host]
+    env:
+      WEFT_E2E_FULL_CHROMIUM: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # Variants and self-host upgrade test against pinned predecessors.
+          fetch-depth: ${{ startsWith(matrix.suite, 'default-') && 1 || 0 }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: e2e-inputs
+          path: ${{ runner.temp }}
+      - run: tar -xf "$RUNNER_TEMP/e2e-inputs.tar"
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.3"
+      - run: bash scripts/setup-pdf-parser.sh
+        if: matrix.suite != 'self-host'
+      - run: bun install --frozen-lockfile
+        if: matrix.suite != 'self-host'
+      - run: node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
+        if: matrix.suite != 'self-host'
       - name: Smoke test password-based self-hosting without Weft’s hosted servers
+        if: matrix.suite == 'self-host'
         run: bash scripts/test-selfhost.sh
       - name: Upgrade a running self-host install with pending browser edits
+        if: matrix.suite == 'self-host'
         run: bash scripts/test-selfhost-upgrade.sh
       - id: default-e2e
-        # Each shard starts a fresh Chromium process and seeded relay. Keep
-        # their artifacts separate because Playwright clears its output dir.
-        run: |
-          result=0
-          for shard in 1 2 3 4; do
-            node node_modules/@playwright/test/cli.js test \
-              --shard="$shard/4" --output="test-results/default-shard-$shard" || result=1
-          done
-          exit "$result"
+        name: Run the default browser shard
+        if: startsWith(matrix.suite, 'default-')
+        # Keep the short Chromium sessions and give each shard its own runner.
         env:
           PUBLIC_GUARDED_SAVES: "0"
+          SUITE: ${{ matrix.suite }}
+        run: |
+          shard=${SUITE#default-}
+          node node_modules/@playwright/test/cli.js test \
+            --shard="$shard/4" --output="test-results/default-shard-$shard"
       - name: Retain cold and warm notebook loading benchmark
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.default-e2e.outcome == 'success' || steps.default-e2e.outcome == 'failure') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: notebook-loading-benchmark-${{ github.run_attempt }}
+          name: notebook-loading-benchmark-${{ matrix.suite }}-${{ github.run_attempt }}
           path: test-results/default-shard-*/notebook-loading-*/notebook-loading.json
           if-no-files-found: ignore
           retention-days: 14
       # Both filename variants have lost their page context in CI. Retain the
       # failing synthetic fixture's full trace without rerunning its Undo.
       - name: Retain photo history navigation diagnostics
-        if: failure()
+        if: ${{ failure() && steps.default-e2e.outcome == 'failure' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: photo-history-diagnostics-${{ github.run_attempt }}
+          name: photo-history-diagnostics-${{ matrix.suite }}-${{ github.run_attempt }}
           path: test-results/default-shard-*/native-source-geometry-pho-*-ce-UUID-new-filename-*/
           if-no-files-found: ignore
           retention-days: 2
       # The local save/navigation specimen uses only the generated E2E library.
       - name: Retain native text departure diagnostics
-        if: failure()
+        if: ${{ failure() && steps.default-e2e.outcome == 'failure' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: native-text-departure-diagnostics-${{ github.run_attempt }}
+          name: native-text-departure-diagnostics-${{ matrix.suite }}-${{ github.run_attempt }}
           path: test-results/default-shard-*/persistent-editor-departur-*--for-font-and-local-storage/
           if-no-files-found: ignore
           retention-days: 2
       # This fixture drops an image generated by the E2E store, never a user notebook.
       - name: Retain native image departure diagnostics
-        if: failure()
+        if: ${{ failure() && steps.default-e2e.outcome == 'failure' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: native-image-departure-diagnostics-${{ github.run_attempt }}
+          name: native-image-departure-diagnostics-${{ matrix.suite }}-${{ github.run_attempt }}
           path: test-results/default-shard-*/image-departure-audit-native-image-*/
           if-no-files-found: ignore
           retention-days: 2
@@ -181,7 +214,7 @@ jobs:
       # the guarded browser save contract; never reuse this build for deploys.
       - name: Build guarded browser saves for E2E
         id: guarded-build
-        if: ${{ !cancelled() && (steps.default-e2e.outcome == 'success' || steps.default-e2e.outcome == 'failure') }}
+        if: matrix.suite == 'variants'
         run: bun run build
         working-directory: apps/web
         env:
@@ -223,7 +256,7 @@ jobs:
           retention-days: 2
 
       - name: Verify account-scoped notebooks with ordinary saves
-        if: ${{ !cancelled() && (steps.default-e2e.outcome == 'success' || steps.default-e2e.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.guarded-build.outcome != 'skipped' && matrix.suite == 'variants' }}
         env:
           PUBLIC_CLOUD_URL: ""
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
@@ -251,7 +284,7 @@ jobs:
       # These two cases use the same current relay and a simulated managed
       # frontend on another origin. Production flags are independent.
       - name: Verify managed photo rollout defaults
-        if: ${{ !cancelled() && (steps.default-e2e.outcome == 'success' || steps.default-e2e.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.guarded-build.outcome != 'skipped' && matrix.suite == 'variants' }}
         env:
           PUBLIC_CLOUD_URL: http://127.0.0.1:17603
           PUBLIC_WEFT_PAGES_ORIGIN: http://127.0.0.1:17600
