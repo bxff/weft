@@ -36,6 +36,8 @@ struct Job {
 #[derive(Deserialize, Serialize)]
 enum Receipt {
     Installed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        etag: Option<String>,
         ancestors: Vec<String>,
         pages: BTreeMap<String, String>,
     },
@@ -456,6 +458,7 @@ impl StockCreations {
         self.record_receipt(
             doc,
             &Receipt::Installed {
+                etag: Some(job.etag),
                 ancestors: job.ancestors,
                 pages: job.pages,
             },
@@ -465,7 +468,7 @@ impl StockCreations {
 
     pub(crate) fn owns_capture(&self, doc: &str, page: &str, digest: &str, context: &str) -> bool {
         let (ancestors, pages) = match self.receipt(doc).ok().flatten() {
-            Some(Receipt::Installed { ancestors, pages }) => (ancestors, pages),
+            Some(Receipt::Installed { ancestors, pages, .. }) => (ancestors, pages),
             Some(Receipt::Occupied) => return false,
             None => match self.job(doc).ok().flatten() {
                 Some(job) if job.started => (job.ancestors, job.pages),

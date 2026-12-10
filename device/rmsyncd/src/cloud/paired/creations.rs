@@ -77,6 +77,21 @@ struct Pending {
     editor_notified: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum EditorReceipt {
+    Installed { claim: String, etag: String },
+    Claim(String),
+}
+
+impl EditorReceipt {
+    fn claim(&self) -> &str {
+        match self {
+            Self::Installed { claim, .. } | Self::Claim(claim) => claim,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Destination<'a> {
     Shared(&'a PageNotifications),
@@ -687,8 +702,8 @@ async fn resume(
     }
     if let Destination::First { receipts, .. } = destination {
         let expected = creation_claim(&pending)?;
-        if publication::read_json::<String>(&receipts.join(doc), 4096)?
-            .is_some_and(|receipt| receipt != expected)
+        if publication::read_json::<EditorReceipt>(&receipts.join(doc), 4096)?
+            .is_some_and(|receipt| receipt.claim() != expected)
         {
             return Ok(());
         }
@@ -696,6 +711,7 @@ async fn resume(
     let live_metadata = store.xochitl_dir.join(format!("{doc}.metadata"));
     // The private metadata source can disappear only through the last
     // rename. Xochitl may already have rewritten the installed metadata.
+    let mut installed_here = false;
     let consumed_metadata =
         pending.publish_started && !occupied(&stage.join("metadata"))? && occupied(&live_metadata)?;
     if !pending.published && !consumed_metadata && !pending.files.is_published(store, doc) {
@@ -785,12 +801,19 @@ async fn resume(
         pending
             .files
             .publish(store, doc, &pending.parent, &stage, excluded, authorize)?;
+        installed_here = true;
     }
     if !pending.published {
         sync_directory(&store.xochitl_dir)?;
         pending.published = true;
         atomic_write_durable(&record, &serde_json::to_vec(&pending)?)?;
     }
+    let installation_recorded = if let Destination::First { receipts, .. } = destination {
+        let verified = permit() && (installed_here || pending.files.is_fully_published(store, doc, &stage));
+        record_install(&receipts.join(doc), &pending, verified)?
+    } else {
+        false
+    };
     let still_current = || permit() && store.paired_document_is_live(doc, excluded);
     if !pending.editor_notified {
         if !matches!(
@@ -807,7 +830,7 @@ async fn resume(
         atomic_write_durable(&record, &serde_json::to_vec(&pending)?)?;
     }
     if destination.first() {
-        return complete(&stage, directory, &permit);
+        return complete(&stage, directory, || installation_recorded && permit());
     }
     if matches!(
         tokio::time::timeout(Duration::from_secs(3), link.stock(doc, still_current)).await,
@@ -854,7 +877,9 @@ fn withdraw_unpublished(
         if permit() && pending.files.is_private(doc, stage) {
             let receipt = receipts.join(doc);
             let expected = creation_claim(pending)?;
-            if publication::read_json::<String>(&receipt, 4096)?.as_ref() == Some(&expected) {
+            if matches!(publication::read_json::<EditorReceipt>(&receipt, 4096)?,
+                Some(EditorReceipt::Claim(saved)) if saved == expected)
+            {
                 fs::remove_file(&receipt)?;
                 sync_directory(receipts)?;
             }
@@ -873,13 +898,38 @@ fn creation_claim(pending: &Pending) -> io::Result<String> {
 
 fn claim(path: &Path, pending: &Pending) -> io::Result<()> {
     let expected = creation_claim(pending)?;
-    match publication::read_json::<String>(path, 4096)? {
-        Some(saved) if saved == expected => Ok(()),
+    match publication::read_json::<EditorReceipt>(path, 4096)? {
+        Some(saved) if saved.claim() == expected => Ok(()),
         Some(_) => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "native creation already claimed",
         )),
         None => atomic_write_durable(path, &serde_json::to_vec(&expected)?),
+    }
+}
+
+fn record_install(path: &Path, pending: &Pending, verified: bool) -> io::Result<bool> {
+    let expected = creation_claim(pending)?;
+    match publication::read_json::<EditorReceipt>(path, 4096)? {
+        Some(EditorReceipt::Installed { claim, etag })
+            if claim == expected && etag == pending.etag =>
+        {
+            Ok(true)
+        }
+        Some(EditorReceipt::Claim(claim)) if claim == expected => {
+            if verified {
+                atomic_write_durable(
+                    path,
+                    &serde_json::to_vec(&EditorReceipt::Installed {
+                        claim,
+                        etag: pending.etag.clone(),
+                    })?,
+                )?;
+            }
+            Ok(verified)
+        }
+        None if !verified => Ok(false),
+        _ => Err(io::Error::other("native creation claim changed")),
     }
 }
 
@@ -1096,7 +1146,15 @@ mod tests {
         claim(&receipt, &pending).unwrap();
         pending.publish_started = true;
         claim(&receipt, &pending).unwrap();
+        assert!(!record_install(&receipt, &pending, false).unwrap());
+        assert!(matches!(publication::read_json::<EditorReceipt>(&receipt, 4096).unwrap(),
+            Some(EditorReceipt::Claim(_))));
+        assert!(record_install(&receipt, &pending, true).unwrap());
+        assert!(matches!(publication::read_json::<EditorReceipt>(&receipt, 4096).unwrap(),
+            Some(EditorReceipt::Installed { etag, .. }) if etag == "first"));
+        assert!(record_install(&receipt, &pending, false).unwrap());
         pending.etag = "replacement".into();
         assert!(claim(&receipt, &pending).is_err());
+        assert!(record_install(&receipt, &pending, true).is_err());
     }
 }
