@@ -967,6 +967,13 @@ pub async fn run(
         #[allow(unreachable_code)]
         Ok::<(), io::Error>(())
     });
+    struct StopSender(tokio::task::AbortHandle);
+    impl Drop for StopSender {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _stop_sender = StopSender(sender.abort_handle());
     tokio::pin!(sender);
     let full_scan_every = Duration::from_secs(60);
     let mut interval = tokio::time::interval_at(
