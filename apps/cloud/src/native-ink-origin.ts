@@ -201,6 +201,18 @@ function keepsItemOrder(before: InkPage, after: InkPage, inserted: ReadonlySet<s
   return true;
 }
 
+function physicalGroups(page: InkPage, omit?: ReadonlyMap<string, unknown>) {
+  const groups = new Map<string, RmBlock[]>();
+  for (const [id, block] of page.items) {
+    if (omit?.has(id)) continue;
+    const parent = crdtIdKey(block.parentId);
+    const sequence = groups.get(parent) ?? [];
+    sequence.push(block);
+    groups.set(parent, sequence);
+  }
+  return groups;
+}
+
 export function createNativeInkOrigin(base: Uint8Array, author: string): { bytes: Uint8Array; clock: number; hasRootText: boolean } | null {
   try {
     const page = readInkPage(base);
@@ -314,13 +326,20 @@ export function mergeNativeInkOrigin(
     requireProof(origins.length);
     const introduced = new Map([...incoming.lines].filter(([id]) => !base.lines.has(id)));
     const originalInfo = base.doc.blocks.find(block => block.type === "pageInfo");
-    const carried = incoming.doc.blocks.filter(block => block.type !== "authorIds" &&
-      (block.type !== "sceneLineItem" || !introduced.has(incoming.key(block.itemId)))).map(block => {
+    const metadata = (page: InkPage) => page.doc.blocks.filter(block => block.type !== "authorIds" && block.type !== "sceneLineItem");
+    const carried = metadata(incoming).map(block => {
       if (block.type !== "pageInfo" || originalInfo?.type !== "pageInfo") return block;
       requireProof(block.loadsCount >= originalInfo.loadsCount);
       return { ...block, loadsCount: originalInfo.loadsCount };
     });
-    requireProof(compare(base.doc.blocks.filter(block => block.type !== "authorIds"), carried));
+    requireProof(compare(metadata(base), carried));
+    // The editor can write one layer's entire sequence before the next.
+    // Within each parent, keep the exact prior blocks in physical order.
+    const baseGroups = physicalGroups(base), carriedGroups = physicalGroups(incoming, introduced);
+    requireProof(baseGroups.size === carriedGroups.size && [...baseGroups].every(([parent, items]) => {
+      const saved = carriedGroups.get(parent);
+      return saved && compare(items, saved);
+    }));
 
     const ordered = [...introduced].sort(([, a], [, b]) => a.itemId.part2 - b.itemId.part2);
     const chain = new Map(origins.map(([id]) => [id, id]));

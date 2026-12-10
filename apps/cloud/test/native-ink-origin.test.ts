@@ -140,6 +140,12 @@ test('layered ink uses its own marker and preserves concurrent ink in another la
     const marked = createNativeInkOrigin(base, origin)!
     const marker = { author: origin, clock: marked.clock }
     const native = RmDocument.parse(marked.bytes)
+    // Xochitl serializes the lower layer's marker before the upper ink.
+    const lowerMarker = native.blocks.find(block => block.type === 'sceneLineItem' &&
+        block.deletedLength === 1 && crdtIdEquals(block.parentId, lower))!
+    const upperInk = native.blocks.find(block => block.type === 'sceneLineItem' && crdtIdEquals(block.parentId, upper))!
+    native.blocks.splice(native.blocks.indexOf(lowerMarker), 1)
+    native.blocks.splice(native.blocks.indexOf(upperInk), 0, lowerMarker)
     stroke(native, 40, tablet, upper)
     const branch = native.serialize()
     const browser = RmDocument.parse(base)
@@ -147,6 +153,11 @@ test('layered ink uses its own marker and preserves concurrent ink in another la
 
     const merge = (candidate: Uint8Array, head: Uint8Array, published = new Map<string, NativeInkPublication>()) =>
         mergeNativeInkOrigin(marked.bytes, candidate, head, marker, [], published)
+    const movedWithinLayer = RmDocument.parse(branch)
+    const index = movedWithinLayer.blocks.findIndex(block => block.type === 'sceneLineItem' && block.deletedLength === 1)
+    const [tombstone] = movedWithinLayer.blocks.splice(index, 1)
+    movedWithinLayer.blocks.unshift(tombstone!)
+    expect(merge(movedWithinLayer.serialize(), base)).toBeNull()
     const parallel = merge(branch, browser.serialize())!
     expect(ink(parallel.bytes)).toEqual([[tablet, 10], [tablet, 20], [tablet, 25], [web, 30], [tablet, 40]])
     const merged = RmDocument.parse(parallel.bytes)
