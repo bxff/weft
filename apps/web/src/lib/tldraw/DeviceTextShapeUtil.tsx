@@ -23,7 +23,7 @@ import {
     type TLRichText,
 } from 'tldraw'
 import { RM_SCALE } from '@weft/rm-ink'
-import { ensureDeviceTextStyles } from './device-text-style'
+import { DEVICE_TEXT_INK, ensureDeviceTextStyles } from './device-text-style'
 import { buildSvgLines, DeviceTextSvgContent, svgContentBounds } from './device-text-svg'
 import { BODY_FAMILY, BODY_PX } from './text-metrics'
 import { useInteracting } from './use-interacting'
@@ -215,7 +215,7 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
                         verticalAlign="start"
                         wrap
                         isSelected={false}
-                        labelColor="#1a1a18"
+                        labelColor={DEVICE_TEXT_INK}
                         textWidth={shape.props.w}
                         padding={0}
                     />
