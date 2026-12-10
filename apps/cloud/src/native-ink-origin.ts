@@ -315,7 +315,7 @@ function authorClocks(page: InkPage) {
   return clocks;
 }
 
-function safeTextSpan(block: RootTextBlock): number | null {
+function safeTextSpan(block: RootTextBlock, utf16 = false): number | null {
   if (block.textItems.length > MAX_NATIVE_POSITIONS || block.text.styles.size > MAX_NATIVE_POSITIONS) return null;
   const spans: { slot: number; start: number; end: number }[] = [];
   let positions = 0;
@@ -326,7 +326,8 @@ function safeTextSpan(block: RootTextBlock): number | null {
       if (typeof item.value === "number") length = 1;
       else if (typeof item.value === "string") {
         if (item.value.length > 2 * MAX_NATIVE_POSITIONS) return null;
-        for (const _ of item.value) length++;
+        if (utf16) length = item.value.length;
+        else for (const _ of item.value) length++;
       }
     }
     positions += length;
@@ -339,6 +340,45 @@ function safeTextSpan(block: RootTextBlock): number | null {
   spans.sort((a, b) => a.slot - b.slot || a.start - b.start);
   if (spans.some((span, i) => i > 0 && span.slot === spans[i - 1]!.slot && span.start <= spans[i - 1]!.end)) return null;
   return positions;
+}
+
+// When the editor splits after a supplementary character, the fragment's
+// clock advances by UTF-16 units. Rebuild the old run at the witnessed
+// boundaries solely for comparison. The published text keeps its old bytes.
+function splitAtSavedUtf16Offsets(base: InkPage, incoming: InkPage, old: RootTextBlock, saved: RootTextBlock) {
+  const units = safeTextSpan(old, true);
+  if (units === null || safeTextSpan(saved, true) !== units) return null;
+  const cuts = new Map(saved.textItems.map(item => [incoming.key(item.itemId), item]));
+  const items: RootTextBlock["textItems"] = [];
+  for (const item of old.textItems) {
+    const value = item.value;
+    if (item.deletedLength || typeof value !== "string" || !value.length) {
+      const cut = cuts.get(base.key(item.itemId));
+      if (!cut || cut.deletedLength !== item.deletedLength || cut.value !== value ||
+          incoming.key(cut.leftId) !== base.key(item.leftId) ||
+          incoming.key(cut.rightId) !== base.key(item.rightId)) return null;
+      items.push(item);
+      continue;
+    }
+    const at = (offset: number) => crdtId(item.itemId.part1, item.itemId.part2 + offset);
+    for (let offset = 0; offset < value.length;) {
+      const id = at(offset);
+      const cut = cuts.get(base.key(id));
+      if (cut?.deletedLength !== 0 || typeof cut.value !== "string" || !cut.value.length ||
+          !value.startsWith(cut.value, offset)) return null;
+      const next = offset + cut.value.length;
+      const left = offset === 0 ? item.leftId : at(offset - 1);
+      const right = next === value.length ? item.rightId : at(next);
+      if (incoming.key(cut.leftId) !== base.key(left) ||
+          (incoming.key(cut.rightId) !== base.key(right) && !(next < value.length && isEndMarker(cut.rightId)))) {
+        return null;
+      }
+      items.push({ ...item, itemId: id, leftId: left,
+        rightId: isEndMarker(cut.rightId) ? END_MARKER : right, value: cut.value });
+      offset = next;
+    }
+  }
+  return items.length === saved.textItems.length ? { ...old, textItems: items } : null;
 }
 
 function carriedText(base: InkPage, incoming: InkPage): boolean {
@@ -357,7 +397,22 @@ function carriedText(base: InkPage, incoming: InkPage): boolean {
   // Only the pre-existing relay text is published.
   const projection = (page: InkPage, text: RootTextBlock) =>
     rootTextStateKey(RmDocument.parse(writeBlocks([...page.tables, text])));
-  return projection(base, old) === projection(incoming, carried);
+  const savedProjection = projection(incoming, carried);
+  if (projection(base, old) === savedProjection) return true;
+  const split = splitAtSavedUtf16Offsets(base, incoming, old, carried);
+  return split !== null && projection(base, split) === savedProjection;
+}
+
+function utf16TextClock(page: InkPage, author: string) {
+  const slot = page.slots.get(author);
+  if (slot === undefined) return 0;
+  let clock = 0;
+  for (const item of page.rootText?.textItems ?? []) {
+    if (item.itemId.part1 !== slot) continue;
+    const span = item.deletedLength || (typeof item.value === "string" ? item.value.length : 1);
+    clock = Math.max(clock, item.itemId.part2 + Math.max(span, 1) - 1);
+  }
+  return clock;
 }
 
 function relocatedGeometry(source: SceneLineItemBlock, replacement: SceneLineItemBlock, originX: number): boolean {
@@ -457,11 +512,12 @@ function mergeTypedAnchorSave(
   const published = new Map<string, NativeInkPublication>();
   const moves = new Map<string, ItemRef>();
   const occupied = nativeClocks(current.doc).authors;
-  const floor = pageClock(base);
+  const baseClock = pageClock(base);
+  const floor = Math.max(baseClock, utf16TextClock(current, actor), utf16TextClock(incoming, actor));
   if (marker) {
     const slot = current.slots.get(markerAuthor!);
     const carriedMarkers = [...current.items].filter(([, item]) => item.itemId.part1 === slot);
-    requireProof(marker.clock === floor && carriedMarkers.every(([key, found]) => {
+    requireProof(marker.clock === baseClock && carriedMarkers.every(([key, found]) => {
       const expected = base.lines.get(key);
       return expected && base.authors.get(expected.itemId.part1) === markerAuthor &&
         same(remapScene(expected, baseToCurrent), found);

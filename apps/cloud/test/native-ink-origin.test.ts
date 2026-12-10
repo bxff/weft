@@ -236,7 +236,7 @@ test('a text reanchor preserves cumulative pen saves and the relay redirects lat
     try {
         const original = RmDocument.empty(tablet)
         createRootText(original)
-        insertText(original, null, 'A line of text', { authorUuid: tablet })
+        insertText(original, null, 'A 🪶😀🧭 line of text', { authorUuid: tablet })
         const source = stroke(original, 10, web)
         source.line!.points.push({ ...source.line!.points[0]!, x: 12, y: 48 })
         const account = 'typed-reanchor-fixture'
@@ -272,15 +272,18 @@ test('a text reanchor preserves cumulative pen saves and the relay redirects lat
         const text = saved.rootTextBlock!.textItems
         const run = text[0]!
         const value = run.value as string
-        text.splice(0, 1, { ...run, value: value.slice(0, 3) }, {
-            ...run, itemId: crdtId(run.itemId.part1, run.itemId.part2 + 3),
-            leftId: crdtId(run.itemId.part1, run.itemId.part2 + 2), value: value.slice(3),
+        const split = 'A 🪶😀🧭'.length
+        text.splice(0, 1, { ...run, value: value.slice(0, split) }, {
+            ...run, itemId: crdtId(run.itemId.part1, run.itemId.part2 + split),
+            leftId: crdtId(run.itemId.part1, run.itemId.part2 + split - 1), value: value.slice(split),
         })
         const old = saved.findLineItem(source.itemId)!
         const oldInk = old.line!
         saved.tombstone(old.itemId)
         let left = saved.blocks.findLast(block => block.type === 'sceneLineItem')!.itemId
-        let clock = marker.clock
+        const utf16Tail = run.itemId.part2 + value.length - 1
+        expect(utf16Tail).toBeGreaterThan(marker.clock)
+        let clock = utf16Tail
         const id = () => crdtId(saved.resolveAuthor(tablet), ++clock)
         const empty = new Uint8Array()
         const addAnchor = (x: number, relocation = false) => {
@@ -320,6 +323,20 @@ test('a text reanchor preserves cumulative pen saves and the relay redirects lat
         stroke(head, 20, web)
         const merge = (capture: Uint8Array, bytes: Uint8Array, published = new Map<string, NativeInkPublication>()) =>
             mergeNativeInkOrigin(marked, capture, bytes, marker, [], published)
+        const unmarked = RmDocument.parse(first)
+        unmarked.blocks = unmarked.blocks.filter(block =>
+            block.type !== 'sceneLineItem' || !crdtIdEquals(block.itemId, markerId))
+        for (const block of unmarked.blocks) {
+            if (block.type === 'authorIds') block.authors.delete(markerId.part1)
+            if (block.type === 'sceneGroupItem' && crdtIdEquals(block.leftId, markerId)) block.leftId = source.itemId
+        }
+        const replayUnmarked = () => mergeNativeInkOrigin(base.bytes, unmarked.serialize(), base.bytes, null, [], new Map())
+        expect(replayUnmarked()?.published.size).toBe(2)
+        const freshPen = unmarked.blocks.find(block =>
+            block.type === 'sceneLineItem' && block.line?.points[0]?.x === 30)
+        if (freshPen?.type !== 'sceneLineItem') throw new Error('fixture pen missing')
+        freshPen.itemId = crdtId(freshPen.itemId.part1, utf16Tail)
+        expect(replayUnmarked()).toBeNull()
         const accepted = merge(first, head.serialize())!
         expect(accepted?.moves?.size).toBe(1)
         const cumulative = merge(second, accepted.bytes, accepted.published)!
