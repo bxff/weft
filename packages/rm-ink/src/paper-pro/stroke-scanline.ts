@@ -109,17 +109,24 @@ export function rasterizeTriangle(
   visit: (x: number, y: number, varyings: readonly number[]) => void,
   roundRight = Math.floor,
 ) {
-  const components = [0, ...triangle[0].slice(2).map((_, i) => i + 2)];
-  const [top, middle, bottom] = [...triangle].sort((a, b) => a[1] - b[1]) as [
-    Vertex,
-    Vertex,
-    Vertex,
-  ];
+  let [top, middle, bottom] = triangle;
+  if (middle[1] < top[1]) [top, middle] = [middle, top];
+  if (bottom[1] < middle[1]) [middle, bottom] = [bottom, middle];
+  if (middle[1] < top[1]) [top, middle] = [middle, top];
   if (top[1] === bottom[1]) return;
+  // The scanline interpolates X and the varyings. Y is the independent axis.
+  const componentCount = top.length - 1;
+  const varyingCount = componentCount - 1;
   const slope = (from: number, to: number, distance: number) =>
     f32(f32(to - from) / distance);
-  const gradient = (from: Vertex, to: Vertex) =>
-    components.map((i) => slope(from[i]!, to[i]!, f32(to[1] - from[1])));
+  function gradient(from: Vertex, to: Vertex) {
+    const dy = f32(to[1] - from[1]);
+    const result = [slope(from[0], to[0], dy)];
+    for (let i = 2; i < from.length; i++) {
+      result.push(slope(from[i]!, to[i]!, dy));
+    }
+    return result;
+  }
   const long = gradient(top, bottom);
   function half(start: Vertex, end: Vertex, upper: boolean) {
     if (end[1] <= start[1]) return;
@@ -133,35 +140,48 @@ export function rasterizeTriangle(
     const right = longLeft ? short : long;
     const onEdge = (y: number, steps: number[]) => {
       const dy = f32(y + 0.5 - anchor[1]);
-      return components.map((i, j) => multiplyAdd(dy, steps[j]!, anchor[i]!));
+      const result = [multiplyAdd(dy, steps[0]!, anchor[0])];
+      for (let i = 1; i < componentCount; i++) {
+        result.push(multiplyAdd(dy, steps[i]!, anchor[i + 1]!));
+      }
+      return result;
     };
     const slopeY = upper ? lastY : firstY;
     const leftAtSlope = onEdge(slopeY, left);
     const rightAtSlope = onEdge(slopeY, right);
     const span = f32(rightAtSlope[0]! - leftAtSlope[0]!);
-    const across = leftAtSlope.map((value, i) =>
-      span ? slope(value, rightAtSlope[i]!, span) : 0,
-    );
+    const across = Array<number>(varyingCount);
+    for (let i = 0; i < varyingCount; i++) {
+      across[i] = span
+        ? slope(leftAtSlope[i + 1]!, rightAtSlope[i + 1]!, span)
+        : 0;
+    }
     const leftValues = onEdge(firstY, left);
-    let rightX = onEdge(firstY, right)[0]!;
+    let rightX = multiplyAdd(
+      f32(firstY + 0.5 - anchor[1]),
+      right[0]!,
+      anchor[0],
+    );
+    // Visitors consume these values synchronously. Reset them at each row.
+    const varyings = Array<number>(varyingCount);
     for (let y = firstY; y <= lastY; y++) {
       if (y >= 0 && y < height) {
         const firstX = Math.max(0, Math.trunc(f32(leftValues[0]! + 0.5)));
         const lastX = Math.min(width - 1, roundRight(f32(rightX - 0.5)));
         const offset = f32(firstX + 0.5 - leftValues[0]!);
-        const varyings = leftValues
-          .slice(1)
-          .map((value, i) => multiplyAdd(offset, across[i + 1]!, value));
+        for (let i = 0; i < varyingCount; i++) {
+          varyings[i] = multiplyAdd(offset, across[i]!, leftValues[i + 1]!);
+        }
         for (let x = firstX; x <= lastX; x++) {
           visit(x, y, varyings);
-          for (let i = 0; i < varyings.length; i++) {
-            varyings[i] = f32(varyings[i]! + across[i + 1]!);
+          for (let i = 0; i < varyingCount; i++) {
+            varyings[i] = f32(varyings[i]! + across[i]!);
           }
         }
       }
-      leftValues.forEach((value, i) => {
-        leftValues[i] = f32(value + left[i]!);
-      });
+      for (let i = 0; i < componentCount; i++) {
+        leftValues[i] = f32(leftValues[i]! + left[i]!);
+      }
       rightX = f32(rightX + right[0]!);
     }
   }
