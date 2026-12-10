@@ -321,3 +321,75 @@ test('a paired receipt enrolls the exact canonical bytes for the next editor sav
         rmSync(directory, { recursive: true, force: true })
     }
 })
+
+test('paired recovery confirms the ordered folder chain after a move', async () => {
+    const authority = crypto.randomUUID()
+    const relay = startCloud({ port: 0, experimentalNativeBranch: true, guardedSaveEpoch: authority })
+    const token = relay.store.mintDeviceToken(account, 'tablet')
+    const [outer, inner] = [crypto.randomUUID(), crypto.randomUUID()]
+    const bytes = pen(RmDocument.empty(author).serialize(), 1)
+    let basis = '', revision = ''
+    const read = (ancestry: string) => relay.fetch(new Request(
+        `http://localhost/api/documents/${doc}/pages/${page}/rm`, {
+            headers: {
+                'x-device-token': token, 'x-weft-paired-inbox': '1', 'x-weft-recovery': '1',
+                'x-base-revision': revision, 'x-weft-native-base-sha256': basis,
+                'x-weft-native-ancestry': ancestry,
+            },
+        },
+    ))
+    try {
+        relay.store.putDocuments(account, JSON.stringify({ documents: [
+            { id: outer, type: 'folder', name: 'Outer', parent: '' },
+            { id: inner, type: 'folder', name: 'Inner', parent: outer },
+            { id: doc, type: 'notebook', name: 'Notebook', parent: inner, pages: [{ id: page }] },
+        ] }))
+        relay.store.putSnapshot(account, doc, page, encodeSnapshot(bytes, { shapes: [] }))
+        const head = relay.store.reconstructDevicePage(account, doc, page)
+        basis = hash(head.bytes)
+        revision = head.revision
+        const earlier = `${inner},${outer}`
+        const moved = `${outer},${inner}`
+        expect((await read(earlier)).headers.get('x-weft-native-ancestry')).toBe(earlier)
+        const send = (method: string, ancestry: string | undefined, body: string | Uint8Array, headers = {}) =>
+            relay.fetch(new Request(`http://localhost${origin}`, {
+                method, body: typeof body === 'string' ? body : Buffer.from(body), headers: {
+                    'x-device-token': token, ...(ancestry !== undefined && { 'x-weft-native-ancestry': ancestry }), ...headers,
+                },
+            }))
+        const requestId = crypto.randomUUID(), journalAnchor = crypto.randomUUID()
+        const issued = await send('POST', earlier, JSON.stringify({
+            requestId, journalAnchor, baseRevision: revision, baseSha256: basis, authority,
+        }))
+        expect(issued.status).toBe(200)
+        const capture = pen(new Uint8Array(await issued.arrayBuffer()), 2)
+        const captureId = crypto.randomUUID(), captureSha256 = hash(capture)
+        const witness = JSON.stringify({ enrollmentId: requestId, journalAnchor, authority,
+            captureId, captureSha256, generation: 1, witness: 'editor-current-v1' })
+        expect((await send('PATCH', undefined, witness)).status).toBe(409)
+        const grant = await send('PATCH', earlier, witness)
+        expect(grant.status).toBe(200)
+        const { grantId } = await grant.json()
+        const publish = (ancestry: string) => send('PUT', ancestry, capture, {
+            'x-weft-native-enrollment': requestId, 'x-weft-native-grant': grantId,
+            'x-weft-stock-capture': captureId, 'x-weft-stock-sha256': captureSha256,
+        })
+
+        expect(relay.store.moveLibraryItems(account, [inner], outer, '')).toBe('moved')
+        expect(relay.store.moveLibraryItems(account, [outer], '', inner)).toBe('moved')
+        expect(relay.store.moveLibraryItems(account, [doc], inner, outer)).toBe('moved')
+        expect((await read(earlier)).status).toBe(409)
+        expect((await send('PATCH', earlier, witness)).status).toBe(409)
+        expect((await publish(earlier)).status).toBe(409)
+        expect((await publish(moved)).status).toBe(409)
+        expect(relay.store.reconstructDevicePage(account, doc, page).revision).toBe(revision)
+        const current = await read(moved)
+        expect(current.status).toBe(200)
+        expect(current.headers.get('x-weft-native-ancestry')).toBe(moved)
+        relay.store.setSyncExclusions(account, [inner])
+        expect((await read(moved)).ok).toBe(false)
+    } finally {
+        relay.stop()
+        relay.store.close()
+    }
+})

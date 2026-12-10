@@ -776,7 +776,7 @@ fn visible_scope(store: &Path, doc: &str, page: &str) -> Option<PageScope> {
 }
 
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-pub(crate) fn paired_ink_scope(store: &Path, doc: &str, page: &str, excluded: &[String]) -> Option<String> {
+pub(crate) fn paired_ink_scope(store: &Path, doc: &str, page: &str, excluded: &[String]) -> Option<(String, Vec<String>)> {
     let scope = page_scope(store, doc, page).ok()??;
     if excluded.iter().any(|id| id == doc || scope.catalogue.ancestors.contains(id)) {
         return None;
@@ -790,7 +790,18 @@ pub(crate) fn paired_ink_scope(store: &Path, doc: &str, page: &str, excluded: &[
     ].iter().any(|path| !path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)) {
         return None;
     }
-    Some(parent_header(&scope.catalogue.ancestors))
+    Some((
+        parent_header(&scope.catalogue.ancestors),
+        scope.catalogue.stamps.into_iter().map(|(name, _)| name).collect(),
+    ))
+}
+
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn ancestry_header(catalogue_files: &[String]) -> String {
+    let ordered = catalogue_files.iter().skip(1)
+        .filter_map(|name| name.strip_suffix(".metadata"))
+        .collect::<Vec<_>>();
+    if ordered.is_empty() { "root".into() } else { ordered.join(",") }
 }
 
 // Discovery sends only an ordinary v6 ink scene. The relay validates its

@@ -125,11 +125,9 @@ impl<'a> Publisher<'a> {
         let Some(scope) = self.writes.scope(doc, page, &cloud.exclusions) else {
             return Ok(None);
         };
-        let previous = self.writes.job_header(doc, page)?;
-        if let Some(job) = &previous {
-            if scope != job.base.scope {
-                return Ok(None);
-            }
+        let ancestry = scope.ancestry();
+        let mut previous = self.writes.job_header(doc, page)?;
+        if let Some(job) = previous.as_ref().filter(|job| scope == job.base.scope) {
             // An already installed target can be certified locally. This
             // observation never permits a second replacement after parking.
             if self.writes.matches(doc, page, &job.target.sha256)? {
@@ -143,6 +141,7 @@ impl<'a> Publisher<'a> {
                 &job.base.basis,
                 &job.target,
                 deadline,
+                &ancestry,
             )
             .await
             {
@@ -184,23 +183,42 @@ impl<'a> Publisher<'a> {
         if !valid_ops_revision(&target.revision) && target.revision != target.sha256 {
             return Ok(None);
         }
-        if previous.as_ref().is_some_and(|job| {
-            job.target.revision == target.revision
-                || regressed_revision(Some(&job.target.revision), &target.revision)
-        }) {
-            return Ok(None);
-        }
         let Some(body) = recovery::read_verified_native(&dir, &saved)
             .filter(|body| paired_asset_free_page(body))
         else {
             return Ok(None);
         };
-        let existing = self.writes.anchor(doc, page)?;
+        let mut existing = self.writes.anchor(doc, page)?;
         if existing.as_ref().is_some_and(|anchor| {
-            anchor.scope != scope
-                || regressed_revision(Some(&anchor.basis.revision), &target.revision)
+            regressed_revision(Some(&anchor.basis.revision), &target.revision)
                 || (target.revision == anchor.basis.revision
                     && target.sha256 != anchor.basis.sha256)
+        }) {
+            return Ok(None);
+        }
+        let mut confirmed = None;
+        if let Some(prior) = existing.as_ref().filter(|anchor| anchor.scope != scope) {
+            let Some(stamp) = self.writes.matching_page(doc, page, &prior.basis.sha256)? else {
+                return Ok(None);
+            };
+            let Some(authority) = confirm(client, config, doc, page, &prior.basis, &target, deadline, &ancestry).await else {
+                return Ok(None);
+            };
+            let next = crate::stock_broker::StockAnchor {
+                basis: prior.basis.clone(),
+                scope: scope.clone(),
+                authority: authority.clone(),
+            };
+            if !self.writes.rebind(doc, page, prior, &next, &stamp, &cloud.exclusions, deadline.into_std())? {
+                return Ok(None);
+            }
+            existing = Some(next);
+            previous = None;
+            confirmed = Some(authority);
+        }
+        if previous.as_ref().is_some_and(|job| {
+            job.base.scope != scope || job.target.revision == target.revision
+                || regressed_revision(Some(&job.target.revision), &target.revision)
         }) {
             return Ok(None);
         }
@@ -211,7 +229,7 @@ impl<'a> Publisher<'a> {
                 || self.writes.needs_stock_basis(doc, page)
             {
                 if let Some(authority) =
-                    confirm(client, config, doc, page, &target, &target, deadline).await
+                    confirm(client, config, doc, page, &target, &target, deadline, &ancestry).await
                 {
                     self.writes.adopt_current(
                         doc,
@@ -241,8 +259,11 @@ impl<'a> Publisher<'a> {
                 basis
             }
         };
-        let Some(authority) = confirm(client, config, doc, page, &basis, &target, deadline).await
-        else {
+        let confirmed = match confirmed {
+            Some(authority) => Some(authority),
+            None => confirm(client, config, doc, page, &basis, &target, deadline, &ancestry).await,
+        };
+        let Some(authority) = confirmed else {
             return Ok(None);
         };
         let base = if let Some(base) = existing {
@@ -279,9 +300,10 @@ async fn confirm(
     base: &NativeBasis,
     target: &NativeBasis,
     deadline: tokio::time::Instant,
+    ancestry: &str,
 ) -> Option<String> {
     let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
-    publication::confirm_target(client, config, doc, page, base, target, remaining)
+    publication::confirm_target(client, config, doc, page, base, target, remaining, Some(ancestry))
         .await?
         .0
 }
@@ -311,6 +333,7 @@ pub(crate) async fn revalidate(
             &job.base.basis,
             &job.target,
             deadline,
+            &job.base.scope.ancestry(),
         )
         .await
         .as_deref()

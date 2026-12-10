@@ -9,7 +9,7 @@ use crate::{
     },
     recovery::is_digest,
     stock_intake::uuid,
-    stock_observer::{page_ancestry, paired_asset_free_page, paired_ink_scope, private_directory},
+    stock_observer::{paired_asset_free_page, paired_ink_scope, private_directory},
     store::{atomic_write_durable, sha256_hex, FileStamp},
 };
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,12 @@ const MAX_QUEUE: u64 = 256 << 20;
 pub(crate) struct Scope {
     pub(crate) parents: String,
     ordered: Vec<String>,
+}
+
+impl Scope {
+    pub(crate) fn ancestry(&self) -> String {
+        crate::stock_observer::ancestry_header(&self.ordered)
+    }
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -179,10 +185,8 @@ impl RelayWrites {
 
     pub(crate) fn scope(&self, doc: &str, page: &str, excluded: &[String]) -> Option<Scope> {
         let store = &self.library;
-        Some(Scope {
-            parents: paired_ink_scope(store, doc, page, excluded)?,
-            ordered: page_ancestry(store, doc, page)?,
-        })
+        let (parents, ordered) = paired_ink_scope(store, doc, page, excluded)?;
+        Some(Scope { parents, ordered })
     }
 
     fn document(&self, doc: &str, page: &str) -> io::Result<File> {
@@ -194,11 +198,15 @@ impl RelayWrites {
     }
 
     pub(crate) fn matches(&self, doc: &str, page: &str, digest: &str) -> io::Result<bool> {
+        self.matching_page(doc, page, digest).map(|stamp| stamp.is_some())
+    }
+
+    pub(crate) fn matching_page(&self, doc: &str, page: &str, digest: &str) -> io::Result<Option<FileStamp>> {
         let parent = self.document(doc, page)?;
         let filename = format!("{page}.rm");
-        let bytes = read(&parent, &filename, MAX_PAGE)?;
+        let (stamp, bytes) = read_stamped(&parent, &filename, MAX_PAGE)?;
         check_directory_path(&parent, &self.library.join(doc))?;
-        Ok(paired_asset_free_page(&bytes) && sha256_hex(&bytes) == digest)
+        Ok((paired_asset_free_page(&bytes) && sha256_hex(&bytes) == digest).then_some(stamp))
     }
 
     pub(crate) fn anchor(&self, doc: &str, page: &str) -> io::Result<Option<Anchor>> {
@@ -415,7 +423,11 @@ impl RelayWrites {
 
     pub(crate) fn job(&self, doc: &str, page: &str) -> io::Result<Option<(Job, Vec<u8>)>> {
         let name = format!("{}.job", key(doc, page)?);
-        let Some(bytes) = self.optional(&name, MAX_PAGE + MAX_RECORD + 1)? else {
+        self.job_frame(&name)
+    }
+
+    fn job_frame(&self, name: &str) -> io::Result<Option<(Job, Vec<u8>)>> {
+        let Some(bytes) = self.optional(name, MAX_PAGE + MAX_RECORD + 1)? else {
             return Ok(None);
         };
         let (header, body) = bytes.split_at(
@@ -436,6 +448,47 @@ impl RelayWrites {
             return Err(invalid("stock write payload changed"));
         }
         Ok(Some((job, body.to_vec())))
+    }
+
+    pub(crate) fn rebind(
+        &self, doc: &str, page: &str, prior: &Anchor, next: &Anchor,
+        stamp: &FileStamp, excluded: &[String], deadline: Instant,
+    ) -> io::Result<bool> {
+        let _guard = self.anchors.lock().map_err(|_| invalid("relay anchor lock poisoned"))?;
+        let current = || -> io::Result<bool> {
+            self.check()?;
+            Ok(Instant::now() < deadline
+                && self.anchor(doc, page)?.as_ref() == Some(prior)
+                && self.scope(doc, page, excluded).as_ref() == Some(&next.scope)
+                && self.matching_page(doc, page, &prior.basis.sha256)?.as_ref() == Some(stamp))
+        };
+        if prior.basis != next.basis || prior.scope == next.scope || !current()? {
+            return Ok(false);
+        }
+        let key = key(doc, page)?;
+        let root = self.files();
+        for extension in ["job", "held"] {
+            let name = format!("{key}.{extension}");
+            let Some((job, _)) = self.job_frame(&name)? else { continue };
+            if job.base != *prior || !current()? {
+                return Ok(false);
+            }
+            let hash = sha256_hex(&serde_json::to_vec(&job)?);
+            let archived = format!("{key}.{hash}.retained");
+            if self.job_frame(&archived)?.is_some_and(|(saved, _)| saved == job) {
+                fs::remove_file(root.join(&name))?;
+                self.directory.sync_all()?;
+            } else {
+                self.hold(&root.join(name), &root.join(archived))?;
+            }
+        }
+        if !current()? {
+            return Ok(false);
+        }
+        let certified = self.stock_epoch.is_some()
+            && self.capture_base(doc, page)?.is_some_and(|base| base.anchor == *prior);
+        self.save_anchor(doc, page, next, certified)?;
+        Ok(true)
     }
 
     pub(crate) fn enqueue(
@@ -642,21 +695,26 @@ impl RelayWrites {
 }
 
 fn read(root: &File, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+    read_stamped(root, name, limit).map(|(_, bytes)| bytes)
+}
+
+fn read_stamped(root: &File, name: &str, limit: usize) -> io::Result<(FileStamp, Vec<u8>)> {
     let name = OsStr::new(name);
     let file = regular_file(root, name, limit as u64)?;
-    let before = FileStamp::from_metadata(&file.metadata()?);
+    let before = FileStamp::from_metadata(&file.metadata()?)
+        .ok_or_else(|| invalid("missing stock file generation"))?;
     let mut bytes = Vec::new();
     (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit
-        || FileStamp::from_metadata(&file.metadata()?) != before
-        || FileStamp::from_metadata(&regular_file(root, name, limit as u64)?.metadata()?) != before
+        || FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(&before)
+        || FileStamp::from_metadata(&regular_file(root, name, limit as u64)?.metadata()?).as_ref() != Some(&before)
     {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "stock file changed during read",
         ));
     }
-    Ok(bytes)
+    Ok((before, bytes))
 }
 
 fn key(doc: &str, page: &str) -> io::Result<String> {
@@ -842,11 +900,34 @@ mod tests {
             authority: PAGE.into(),
         };
         assert!(writes.enqueue(DOC, PAGE, &job, BASE, None).unwrap());
+        let old_stamp = writes.matching_page(DOC, PAGE, &job.base.basis.sha256).unwrap().unwrap();
         fs::write(&page, b"independent stock version").unwrap();
         assert!(!writes
             .apply(DOC, PAGE, &job, permission(), || true)
             .unwrap());
         assert!(writes.files().join(format!("{DOC}.{PAGE}.held")).is_file());
-        assert_eq!(fs::read(page).unwrap(), b"independent stock version");
+        assert_eq!(fs::read(&page).unwrap(), b"independent stock version");
+
+        let folder = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        fs::write(stock.join(format!("{folder}.metadata")), br#"{"type":"CollectionType","parent":""}"#).unwrap();
+        fs::write(
+            stock.join(format!("{DOC}.metadata")),
+            format!(r#"{{"type":"DocumentType","parent":"{folder}"}}"#),
+        ).unwrap();
+        let moved = Anchor { scope: writes.scope(DOC, PAGE, &[]).unwrap(), ..job.base.clone() };
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        assert!(!writes.rebind(DOC, PAGE, &job.base, &moved, &old_stamp, &[], deadline).unwrap());
+        assert!(writes.files().join(format!("{DOC}.{PAGE}.held")).is_file());
+        fs::write(&page, TARGET).unwrap();
+        let stamp = writes.matching_page(DOC, PAGE, &job.base.basis.sha256).unwrap().unwrap();
+        assert!(!writes.rebind(DOC, PAGE, &job.base, &moved, &stamp, &[folder.into()], deadline).unwrap());
+        assert!(writes.rebind(DOC, PAGE, &job.base, &moved, &stamp, &[], deadline).unwrap());
+        assert_eq!(writes.anchor(DOC, PAGE).unwrap().unwrap().scope.ancestry(), folder);
+        let archived = sha256_hex(&serde_json::to_vec(&job).unwrap());
+        assert_eq!(writes.job_frame(&format!("{DOC}.{PAGE}.{archived}.retained")).unwrap().unwrap().1, BASE);
+        let resumed = Job { base: moved, ..job };
+        assert!(writes.enqueue(DOC, PAGE, &resumed, BASE, None).unwrap());
+        assert!(writes.apply(DOC, PAGE, &resumed, permission(), || true).unwrap());
+        assert_eq!(fs::read(page).unwrap(), BASE);
     }
 }

@@ -22,6 +22,7 @@ export type NativeInkWitness = {
   generation: number;
   authority: string;
   witness: "editor-current-v1";
+  ancestry?: string;
 };
 
 export type NativeInkReceipt = {
@@ -36,7 +37,9 @@ export type NativeInkPublication = { geometry: string | null; erased: boolean };
 
 export type NativeInkUndo = { id: string; geometry: string };
 
-type NativeInkGrant = NativeInkWitness & { grantId: string; expiresAt: number };
+type NativeInkGrant = Omit<NativeInkWitness, "ancestry"> & {
+  grantId: string; expiresAt: number; ancestryHash?: string;
+};
 
 export type NativeInkOriginState = {
   enrollment: NativeInkEnrollment;
@@ -45,6 +48,7 @@ export type NativeInkOriginState = {
   generation: number;
   lastCaptureId?: string;
   pending?: NativeInkGrant;
+  orderedAncestry?: true;
   undo?: NativeInkUndo;
 };
 

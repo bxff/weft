@@ -3112,6 +3112,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         };
         if (!token) return refuse("excluded");
         if (!uuid(doc) || !uuid(page)) return respond({ error: "Invalid native origin path" }, 400);
+        const ancestry = req.headers.get("x-weft-native-ancestry") ?? undefined;
 
         if (req.method === "GET" || req.method === "PUT") {
           const enrollment = req.headers.get("x-weft-native-enrollment");
@@ -3129,7 +3130,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
           const grant = req.headers.get("x-weft-native-grant");
           if (!uuid(grant)) return respond({ error: "Native editor witness required" }, 400);
-          const captureRequest = { enrollment, grant, capture, sha256 };
+          const captureRequest = { enrollment, grant, capture, sha256, ...(ancestry !== undefined && { ancestry }) };
           const blocked = store.preflightWitnessedNativeInk(user, doc, page, token, captureRequest, snapshotAuthority);
           if (blocked) return refuse(blocked);
           const body = await readBytes(req, MAX_RM, touchDevice);
@@ -3176,7 +3177,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const request = { requestId: data.requestId, journalAnchor,
             baseRevision: data.baseRevision, baseSha256: data.baseSha256, authority, ...(continuation && { continuation }) };
           const result = respondToAdmission(() => store.enrollNativeInkOrigin(
-            user, doc, page, token, request, snapshotAuthority, admit));
+            user, doc, page, token, request, snapshotAuthority, admit, ancestry));
           if (result instanceof Response) return result;
           if (result.status !== "enrolled") return refuse(result.status);
           return new Response(result.bytes as unknown as BodyInit, { headers: {
@@ -3184,6 +3185,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             "x-weft-native-enrollment": request.requestId, "x-weft-native-marked-sha256": result.sha256,
             "x-weft-snapshot-authority": authority, "x-rm-revision": request.baseRevision,
             ...(continuation && { "x-weft-native-continuation": "1" }),
+            ...(ancestry !== undefined && { "x-weft-native-ancestry": ancestry }),
           } });
         }
 
@@ -3198,8 +3200,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const result = store.grantNativeInkWitness(user, doc, page, token, {
           enrollmentId: data.enrollmentId, journalAnchor, captureId: data.captureId,
           captureSha256: data.captureSha256, generation: data.generation, authority, witness: data.witness,
+          ...(ancestry !== undefined && { ancestry }),
         }, snapshotAuthority);
-        return result.status === "granted" ? respond({ grantId: result.grantId, expiresAt: result.expiresAt })
+        return result.status === "granted" ? respond({ grantId: result.grantId, expiresAt: result.expiresAt, ancestry })
           : refuse(result.status);
       }
 
@@ -3336,14 +3339,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             if (!scopedNative && req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
               const basisRevision = pairedInbox ? req.headers.get("x-base-revision") : null;
               const basisSha = pairedInbox ? req.headers.get("x-weft-native-base-sha256") : null;
+              const ancestry = pairedInbox ? req.headers.get("x-weft-native-ancestry") : null;
               let confirmed: { revision: string; sha256: string } | undefined;
-              if (basisRevision !== null || basisSha !== null) {
+              if (basisRevision !== null || basisSha !== null || ancestry !== null) {
                 const token = req.headers.get("x-device-token");
                 if (!token || !basisRevision || !basisSha || !/^[a-f0-9]{64}$/.test(basisSha)) {
                   return json({ reason: "missing-native-page-basis" }, 428);
                 }
-                const result = store.readNativeHistory(user, doc, page, token, { revision: basisRevision, sha256: basisSha });
+                const result = store.readNativeHistory(user, doc, page, token,
+                  { revision: basisRevision, sha256: basisSha }, ancestry ?? undefined);
                 if (result.status === "unauthorized") return json({ error: "unauthorized" }, 401);
+                if (result.status === "ancestry-changed") return json({ reason: "native-ancestry-changed" }, 409);
                 if (result.status === "basis-changed" || !result.page) return json({ reason: "missing-tablet-base" }, 412);
                 confirmed = {
                   revision: result.page.revision,
@@ -3362,6 +3368,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 vary: "X-Weft-Recovery, X-Weft-Native-Sha256, X-Weft-Paired-Inbox, Accept-Encoding",
                 ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
                 ...(confirmed && { "x-weft-native-base-verified": "1" }),
+                ...(confirmed && ancestry !== null && { "x-weft-native-ancestry": ancestry }),
                 ...(confirmed && experimentalNativeBranch && {
                   "x-weft-snapshot-authority": snapshotAuthority, "x-weft-native-continuation": "1",
                 }),

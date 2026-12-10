@@ -2988,10 +2988,18 @@ export class CloudStore {
   /** Verify a tablet's retained base and issue the next observation in one view.
    * A receipt survives normal pruning. It cannot override a contradictory base.
    */
-  readNativeHistory(user: string, doc: string, page: string, token: string, basis?: { revision: string; sha256: string }) {
+  readNativeHistory(user: string, doc: string, page: string, token: string,
+    basis?: { revision: string; sha256: string }, ancestry?: string) {
     return this.db.transaction(() => {
       const device = this.observationDevice(user, token);
       if (!device) return { status: "unauthorized" } as const;
+      if (ancestry !== undefined) {
+        const entries = nativeOriginCatalogue(this.getDocuments(user));
+        const chain = this.confirmNativeAncestry(user, entries, doc, ancestry);
+        if (!chain || this.stockNativeAdmission(user, doc, page, token, chain) !== null) {
+          return { status: "ancestry-changed" } as const;
+        }
+      }
       const current = this.isOpModePage(user, doc, page)
         ? this.reconstructDevicePage(user, doc, page) : this.getPage(user, doc, page);
       if (!current) {
@@ -3765,7 +3773,12 @@ export class CloudStore {
     });
   }
 
-  private nativeInkOriginScope(user: string, doc: string, page: string, token: string) {
+  private confirmNativeAncestry(user: string, entries: ReturnType<typeof nativeOriginCatalogue>, doc: string, ancestry: string) {
+    const chain = pairedCatalogueChain(entries, doc, new Set(this.getSyncExclusions(user)), {})?.slice(1);
+    return chain && chain.length <= 128 && (chain.join(",") || "root") === ancestry ? chain : null;
+  }
+
+  private nativeInkOriginScope(user: string, doc: string, page: string, token: string, ancestry?: string) {
     if (this.isAccountFenced(user)) return { status: "closed" } as const;
     const device = this.observationDevice(user, token);
     if (!device) return { status: "unauthorized" } as const;
@@ -3775,7 +3788,11 @@ export class CloudStore {
       SELECT json, retired_notebook_pages AS retired FROM documents WHERE user_id=?`).get(user);
     if (!catalogue) return { status: "unknown-page" } as const;
     const retired = JSON.parse(catalogue.retired) as Record<string, string[]>;
-    if (retired[doc]?.includes(page) || !nativeOriginLivePages(nativeOriginCatalogue(catalogue.json), doc)?.has(page)) {
+    const entries = nativeOriginCatalogue(catalogue.json);
+    if (ancestry !== undefined && !this.confirmNativeAncestry(user, entries, doc, ancestry)) {
+      return { status: "ancestry-changed" } as const;
+    }
+    if (retired[doc]?.includes(page) || !nativeOriginLivePages(entries, doc)?.has(page)) {
       return { status: "unknown-page" } as const;
     }
     const retention = this.retentionState(user, doc);
@@ -3818,17 +3835,19 @@ export class CloudStore {
   }
 
   enrollNativeInkOrigin(user: string, doc: string, page: string, token: string,
-    request: NativeInkEnrollment, currentAuthority: string, admit: (bytes: number) => void,
+    request: NativeInkEnrollment, currentAuthority: string, admit: (bytes: number) => void, ancestry?: string,
   ) {
     return this.publishNativeInkOrigin(user, doc, page, () => {
-      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      const scope = this.nativeInkOriginScope(user, doc, page, token, ancestry);
       if (scope.status !== "ready") return scope;
       if (request.authority !== currentAuthority) return { status: "stale-origin" } as const;
       const key = [user, doc, page, scope.device, request.requestId] as const;
       const previous = this.nativeInkOriginRow(...key);
       if (previous) {
         if (!isDeepStrictEqual(previous.state.enrollment, request)) return { status: "reused-capture" } as const;
-        if (!previous.active) return { status: "stale-origin" } as const;
+        if (!previous.active || !!previous.state.orderedAncestry !== (ancestry !== undefined)) {
+          return { status: "stale-origin" } as const;
+        }
         if (request.continuation) {
           const current = this.reconstructDevicePage(user, doc, page);
           if (current.revision !== request.baseRevision || sha256hex(current.bytes) !== request.baseSha256 ||
@@ -3874,6 +3893,7 @@ export class CloudStore {
       }
       const state: StoredNativeInkOrigin = {
         enrollment: request, ...(marker && { marker }), ...(hasRootText && { textLineageDigest: lineage() }),
+        ...(ancestry !== undefined && { orderedAncestry: true as const }),
         markedSha256: sha256hex(bytes), generation: 0,
       };
       const serialized = JSON.stringify(state);
@@ -3895,11 +3915,12 @@ export class CloudStore {
     witness: NativeInkWitness, currentAuthority: string,
   ) {
     return this.publishNativeInkOrigin(user, doc, page, () => {
-      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      const scope = this.nativeInkOriginScope(user, doc, page, token, witness.ancestry);
       if (scope.status !== "ready") return scope;
       const key = [user, doc, page, scope.device, witness.enrollmentId] as const;
       const row = this.nativeInkOriginRow(...key);
-      if (!row?.active || witness.authority !== currentAuthority ||
+      if (!row?.active || (row.state.orderedAncestry && witness.ancestry === undefined) ||
+          witness.authority !== currentAuthority ||
           (row.state.enrollment.continuation !== undefined &&
             (row.state.enrollment.authority !== currentAuthority || row.state.generation !== 0)) ||
           witness.journalAnchor !== row.state.enrollment.journalAnchor ||
@@ -3907,15 +3928,19 @@ export class CloudStore {
       if (this.nativeInkReceipt(key, witness.captureId)) return { status: "reused-capture" } as const;
       const now = Date.now();
       const pending = row.state.pending;
+      const { ancestry, ...witnessFields } = witness;
+      const scopedWitness = ancestry === undefined ? witnessFields
+        : { ...witnessFields, ancestryHash: sha256hex(Buffer.from(ancestry)) };
       if (pending && pending.expiresAt > now && pending.authority === currentAuthority) {
         const { grantId, expiresAt, ...capture } = pending;
-        return isDeepStrictEqual(capture, witness)
+        return isDeepStrictEqual(capture, scopedWitness)
           ? { status: "granted", grantId, expiresAt } as const
           : { status: "stale-origin" } as const;
       }
       const grantId = crypto.randomUUID();
       const expiresAt = now + NATIVE_INK_GRANT_MS;
-      row.state.pending = { ...witness, grantId, expiresAt };
+      row.state.pending = { ...scopedWitness, grantId, expiresAt };
+      if (ancestry !== undefined) row.state.orderedAncestry = true;
       this.requireDatabaseHeadroom(row.size);
       this.db.run(`UPDATE page_native_ink_origins SET state=?
         WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`,
@@ -3937,20 +3962,23 @@ export class CloudStore {
   }
 
   private activeNativeInkGrant(state: NativeInkOriginState,
-    request: { grant: string; capture: string; sha256: string }, authority: string,
+    request: { grant: string; capture: string; sha256: string; ancestry?: string }, authority: string,
   ) {
     const grant = state.pending;
-    return grant && (!state.enrollment.continuation || state.enrollment.authority === authority) &&
+    const ancestryHash = request.ancestry === undefined ? undefined : sha256hex(Buffer.from(request.ancestry));
+    return grant && (!state.orderedAncestry || ancestryHash !== undefined) &&
+      (!state.enrollment.continuation || state.enrollment.authority === authority) &&
       grant.authority === authority && grant.grantId === request.grant &&
       grant.expiresAt > Date.now() && grant.generation === state.generation + 1 &&
-      grant.captureId === request.capture && grant.captureSha256 === request.sha256 ? grant : null;
+      grant.captureId === request.capture && grant.captureSha256 === request.sha256 &&
+      grant.ancestryHash === ancestryHash ? grant : null;
   }
 
   preflightWitnessedNativeInk(user: string, doc: string, page: string, token: string,
-    request: { enrollment: string; grant: string; capture: string; sha256: string }, authority: string,
+    request: { enrollment: string; grant: string; capture: string; sha256: string; ancestry?: string }, authority: string,
   ) {
     return this.db.transaction(() => {
-      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      const scope = this.nativeInkOriginScope(user, doc, page, token, request.ancestry);
       if (scope.status !== "ready") return scope.status;
       const key = [user, doc, page, scope.device, request.enrollment] as const;
       const prior = this.nativeInkReceipt(key, request.capture);
@@ -3961,11 +3989,11 @@ export class CloudStore {
   }
 
   publishWitnessedNativeInk(user: string, doc: string, page: string, token: string,
-    request: { enrollment: string; grant: string; capture: string; sha256: string }, bytes: Uint8Array,
+    request: { enrollment: string; grant: string; capture: string; sha256: string; ancestry?: string }, bytes: Uint8Array,
     currentAuthority: string, admit: (bytes: number) => void, checkQuota: (before: number, after: number) => void,
   ) {
     return this.publishNativeInkOrigin(user, doc, page, () => {
-      const scope = this.nativeInkOriginScope(user, doc, page, token);
+      const scope = this.nativeInkOriginScope(user, doc, page, token, request.ancestry);
       if (scope.status !== "ready") return scope;
       if (sha256hex(bytes) !== request.sha256) return { status: "reused-capture" } as const;
       const key = [user, doc, page, scope.device, request.enrollment] as const;

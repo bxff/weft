@@ -5,7 +5,7 @@ use super::editor_saves::{Batch, EditorSaves, Moves};
 use super::*;
 use crate::native_capture::{free_bytes, STOCK_FREE_RESERVE};
 use crate::stock_broker::{EditorCreationPermit, EditorProcess, PageNotifications, StockInstallPermit};
-use crate::stock_observer::{paired_asset_free_page, paired_ink_scope};
+use crate::stock_observer::{ancestry_header, paired_asset_free_page, paired_ink_scope};
 use crate::store::{atomic_write_durable, sha256_hex, FileStamp, StockIndexedPage};
 use std::{
     fs::{File, OpenOptions},
@@ -15,6 +15,8 @@ use std::{
 #[derive(Deserialize, Serialize)]
 struct Publication {
     scope: String,
+    #[serde(default)]
+    ordered_scope: bool,
     base: NativeBasis,
     preimage: FileStamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,7 +307,9 @@ impl<'a> Publisher<'a> {
         if !supported && !saved.as_ref().is_some_and(|record| record.pending_install) {
             return Ok(true);
         }
-        let scope = || paired_ink_scope(&store.xochitl_dir, doc, page, excluded);
+        let isolated = self.destination.isolated();
+        let scope = || paired_ink_scope(&store.xochitl_dir, doc, page, excluded)
+            .map(|(parents, files)| if isolated { ancestry_header(&files) } else { parents });
         let Some(parents) = scope() else {
             return Ok(false);
         };
@@ -315,8 +319,45 @@ impl<'a> Publisher<'a> {
             revision: checkpoint.head.revision.clone(),
             sha256: checkpoint.head.native_sha256.clone(),
         };
-        if saved.as_ref().is_some_and(|record| record.scope != parents) {
-            return Ok(false);
+        let mut confirmed = None;
+        if let Some(record) = saved.as_mut().filter(|record| {
+            record.scope != parents || record.ordered_scope != isolated
+        }) {
+            // A move can carry the same installed editor generation. Keep
+            // its enrollment intact, and never move an attempted capture.
+            let known = if record.pending_install {
+                record.editor_notified && record.capture.is_none()
+                    && record.staged.is_some() && record.names_install(&local, &generation)
+            } else {
+                record.target.sha256 == local
+            };
+            if !isolated || !supported || !known || !paired_asset_free_page(&before)
+                || !permit.is_some_and(InstallPermit::is_current)
+            {
+                return Ok(false);
+            }
+            let Some(timeout) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                return Ok(false);
+            };
+            confirmed = confirm_target(client, config, doc, page, &record.target, &target,
+                timeout, Some(&parents)).await;
+            let Some((authority, _)) = &confirmed else { return Ok(false) };
+            if record.origin.as_ref().is_some_and(|origin| {
+                authority.as_ref() != Some(&origin.enrollment.authority)
+            }) || tokio::time::Instant::now() >= deadline || !self.same_pairing() || !permit.is_some_and(InstallPermit::is_current)
+                || scope().as_ref() != Some(&parents)
+                || !store.read_paired_page(doc, page).is_ok_and(|(bytes, stamp)| {
+                    stamp == generation && sha256_hex(&bytes) == local
+                })
+            {
+                return Ok(false);
+            }
+            record.scope = parents.clone();
+            record.ordered_scope = true;
+            save_record(&journal, record)?;
+            if let Some(armed) = self.armed.get_mut(key) {
+                armed.scope = parents.clone();
+            }
         }
         if let Some(record) = saved
             .as_ref()
@@ -422,6 +463,7 @@ impl<'a> Publisher<'a> {
             // records no local install and sends no notification.
             let record = Publication {
                 scope: parents,
+                ordered_scope: isolated,
                 base: target.clone(),
                 preimage: generation,
                 staged: None,
@@ -478,9 +520,12 @@ impl<'a> Publisher<'a> {
         let Some(timeout) = confirmation else {
             return Ok(false);
         };
-        let Some((authority, can_continue)) =
-            confirm_target(client, config, doc, page, &base, &target, timeout).await
-        else {
+        let ancestry = isolated.then_some(parents.as_str());
+        let proof = match confirmed {
+            Some(proof) => Some(proof),
+            None => confirm_target(client, config, doc, page, &base, &target, timeout, ancestry).await,
+        };
+        let Some((authority, can_continue)) = proof else {
             return Ok(false);
         };
         if receipt_authority.is_some() && receipt_authority != authority {
@@ -517,8 +562,9 @@ impl<'a> Publisher<'a> {
                 &target.sha256,
                 &authority,
                 &context,
+                parents.as_str(),
             ];
-            let request_id = editor_merge::derived_id(&inputs);
+            let request_id = editor_merge::derived_id(if isolated { &inputs } else { &inputs[..inputs.len() - 1] });
             let journal_anchor = editor_merge::derived_id(&["editor-save", &request_id]);
             let continuation = if receipt_base.as_ref() == Some(&target) {
                 let Some(continuation) = receipt_continuation else {
@@ -539,7 +585,7 @@ impl<'a> Publisher<'a> {
             };
             let enrolled = tokio::time::timeout_at(
                 deadline,
-                editor_merge::enroll(client, config, doc, page, enrollment),
+                editor_merge::enroll(client, config, doc, page, enrollment, ancestry),
             )
             .await;
             match enrolled {
@@ -584,6 +630,7 @@ impl<'a> Publisher<'a> {
         };
         let mut record = Publication {
             scope: parents,
+            ordered_scope: isolated,
             local_base: (base.sha256 != local).then(|| local.clone()),
             base,
             preimage: generation,
@@ -600,6 +647,7 @@ impl<'a> Publisher<'a> {
         let expected_scope = record.scope.clone();
         let authorize = || {
             if scope().as_ref() == Some(&expected_scope) && self.same_pairing() && permit.is_current()
+                && (!isolated || tokio::time::Instant::now() < deadline)
             {
                 Ok(())
             } else {
@@ -747,6 +795,7 @@ impl<'a> Publisher<'a> {
                 &capture.id,
                 &capture.sha256,
                 bytes,
+                self.destination.isolated().then_some(record.scope.as_str()),
                 current,
             ),
         )
@@ -909,9 +958,10 @@ impl<'a> Publisher<'a> {
                             &save.page,
                             &cloud.exclusions,
                         )
-                        .as_ref()
-                            == Some(&armed.scope)
-                            && paired_asset_free_page(&save.bytes)
+                        .is_some_and(|(parents, files)| {
+                            if self.destination.isolated() { ancestry_header(&files) == armed.scope }
+                            else { parents == armed.scope }
+                        }) && paired_asset_free_page(&save.bytes)
                     });
                     let saved = serde_json::to_vec(&RetainedSave {
                         paired_revision: &armed.publication,
@@ -1032,6 +1082,7 @@ pub(super) async fn confirm_target(
     base: &NativeBasis,
     target: &NativeBasis,
     timeout: Duration,
+    ancestry: Option<&str>,
 ) -> Option<(Option<String>, bool)> {
     let request = client
         .get(format!(
@@ -1045,10 +1096,18 @@ pub(super) async fn confirm_target(
         .header("x-base-revision", &base.revision)
         .header("x-weft-native-base-sha256", &base.sha256)
         .timeout(timeout);
+    let request = if let Some(ancestry) = ancestry {
+        request.header("x-weft-native-ancestry", ancestry)
+    } else {
+        request
+    };
     let Ok(response) = request.send().await else {
         return None;
     };
     if !response.status().is_success()
+        || ancestry.is_some_and(|ancestry| {
+            !response.headers().get("x-weft-native-ancestry").is_some_and(|value| value == ancestry)
+        })
         || ![PAIRED_INBOX, NATIVE_BASE_VERIFIED].iter().all(|key| {
             response
                 .headers()
@@ -1219,6 +1278,7 @@ pub(crate) async fn test_publish(
     save_record(
         &dir.join("paired-publication.json"),
         &Publication {
+            ordered_scope: false,
             scope: "root".into(),
             base: NativeBasis {
                 revision: "ops:1+1".into(),

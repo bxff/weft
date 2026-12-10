@@ -61,6 +61,7 @@ impl Origin {
 #[serde(rename_all = "camelCase")]
 struct Grant {
     grant_id: String,
+    ancestry: Option<String>,
 }
 
 pub(super) enum MergeResult {
@@ -106,6 +107,7 @@ pub(super) async fn enroll(
     doc: &str,
     page: &str,
     enrollment: Enrollment,
+    ancestry: Option<&str>,
 ) -> Option<EnrollmentResult> {
     let canonical = enrollment.continuation.is_some();
     let url = if canonical {
@@ -113,13 +115,8 @@ pub(super) async fn enroll(
     } else {
         endpoint(config, doc, page)
     };
-    let mut response = client
-        .post(url)
-        .header("x-device-token", &config.token)
-        .json(&enrollment)
-        .send()
-        .await
-        .ok()?;
+    let request = client.post(url).header("x-device-token", &config.token).json(&enrollment);
+    let mut response = with_ancestry(request, ancestry).send().await.ok()?;
     if canonical && response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         return Some(EnrollmentResult::Unsupported);
     }
@@ -131,6 +128,7 @@ pub(super) async fn enroll(
         || header(AUTHORITY)? != enrollment.authority
         || header("x-rm-revision")? != enrollment.base_revision
         || (header(CONTINUATION) == Some("1")) != canonical
+        || ancestry.is_some_and(|expected| header("x-weft-native-ancestry") != Some(expected))
     {
         return None;
     }
@@ -166,6 +164,7 @@ pub(super) async fn merge(
     capture: &str,
     sha256: &str,
     bytes: Vec<u8>,
+    ancestry: Option<&str>,
     still_current: impl Fn() -> bool,
 ) -> io::Result<MergeResult> {
     let url = endpoint(config, doc, page);
@@ -204,8 +203,7 @@ pub(super) async fn merge(
     if !still_current() || sha256_hex(&bytes) != sha256 {
         return Ok(MergeResult::Waiting);
     }
-    let grant = client
-        .patch(&url)
+    let grant = client.patch(&url)
         .header("x-device-token", &config.token)
         .json(&serde_json::json!({
             "enrollmentId": origin.enrollment.request_id,
@@ -215,24 +213,20 @@ pub(super) async fn merge(
             "captureSha256": sha256,
             "generation": 1,
             "witness": "editor-current-v1",
-        }))
-        .send()
-        .await
-        .map_err(status)?;
+        }));
+    let grant = with_ancestry(grant, ancestry).send().await.map_err(status)?;
     if !grant.status().is_success() {
         return Ok(MergeResult::Waiting);
     }
     let grant: Grant = bounded_json(grant, 4096)
         .await
-        .filter(|grant: &Grant| uuid(&grant.grant_id))
+        .filter(|grant: &Grant| uuid(&grant.grant_id) && grant.ancestry.as_deref() == ancestry)
         .ok_or_else(|| io::Error::other("invalid native merge grant"))?;
     if !still_current() {
         return Ok(MergeResult::Waiting);
     }
-    let response = identified(reqwest::Method::PUT)
-        .header("x-weft-native-grant", grant.grant_id)
-        .body(bytes)
-        .send()
+    let request = identified(reqwest::Method::PUT).header("x-weft-native-grant", grant.grant_id).body(bytes);
+    let response = with_ancestry(request, ancestry).send()
         .await
         .map_err(status)?;
     match response.status() {
@@ -245,4 +239,11 @@ pub(super) async fn merge(
 fn parse_ops_revision(revision: &str) -> Option<(u64, u64)> {
     let (op, snapshot) = revision.strip_prefix("ops:")?.split_once('+')?;
     Some((op.parse().ok()?, snapshot.parse().ok()?))
+}
+
+fn with_ancestry(request: reqwest::RequestBuilder, ancestry: Option<&str>) -> reqwest::RequestBuilder {
+    match ancestry {
+        Some(ancestry) => request.header("x-weft-native-ancestry", ancestry),
+        None => request,
+    }
 }
