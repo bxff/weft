@@ -55,10 +55,21 @@ impl StagedCreation {
         ]
     }
 
+    pub(crate) fn is_folder(&self) -> bool {
+        self.content.is_none()
+    }
+
     pub(crate) fn is_published(&self, store: &Store, doc: &str) -> bool {
         store
             .paired_metadata_identity(doc)
             .is_ok_and(|(_, current)| current.installed_from(&self.metadata))
+    }
+
+    pub(crate) fn is_fully_published(&self, store: &Store, doc: &str, stage: &Path) -> bool {
+        self.is_published(store, doc)
+            && self
+                .placements(doc, stage, &store.xochitl_dir)
+                .is_ok_and(|parts| parts.into_iter().all(|staged| !staged))
     }
 
     pub(crate) fn is_private(&self, doc: &str, stage: &Path) -> bool {
@@ -71,6 +82,26 @@ impl StagedCreation {
                         .is_some_and(|current| current.installed_from(expected))
                 })
             })
+            && self.book.as_ref().is_none_or(|book| {
+                book_members(&stage.join("book")).is_ok_and(|members| members == book.members)
+            })
+    }
+
+    pub(crate) fn independent_copy(
+        &self,
+        doc: &str,
+        source: &Path,
+        destination: &Path,
+        live: &Path,
+    ) -> io::Result<Self> {
+        if !self.is_private(doc, source) {
+            return Err(held());
+        }
+        crate::native_capture::migration::copy_creation_bundle(source, destination, live)?;
+        if !self.is_private(doc, source) {
+            return Err(held());
+        }
+        Self::record(destination, self.book.is_some(), self.source.is_some())
     }
 
     pub(crate) fn publish(
@@ -205,6 +236,49 @@ impl StagedCreation {
 }
 
 impl Store {
+    pub(crate) fn paired_parent_chain(
+        &self,
+        doc: &str,
+        parent: &str,
+        excluded: &HashSet<String>,
+    ) -> Option<Vec<String>> {
+        if !crate::stock_intake::uuid(doc) || excluded.contains(doc) {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut parent = parent.to_owned();
+        while !parent.is_empty() {
+            if !crate::stock_intake::uuid(&parent)
+                || parent == doc
+                || excluded.contains(&parent)
+                || !visited.insert(parent.clone())
+            {
+                return None;
+            }
+            for suffix in ["tombstone", "cloudarchive"] {
+                if present(&self.xochitl_dir.join(format!("{parent}.{suffix}"))).ok()? {
+                    return None;
+                }
+            }
+            let meta = read_inventory_file(
+                &self.xochitl_dir.join(format!("{parent}.metadata")),
+                4 << 20,
+            )
+            .ok()?;
+            if meta["type"] != "CollectionType"
+                || meta
+                    .get("deleted")
+                    .is_some_and(|flag| flag.as_bool() != Some(false))
+            {
+                return None;
+            }
+            chain.push(parent);
+            parent = meta["parent"].as_str()?.to_owned();
+        }
+        Some(chain)
+    }
+
     pub(crate) fn paired_document_paths_absent(&self, doc: &str) -> io::Result<bool> {
         if !crate::stock_intake::uuid(doc) || present(&self.xochitl_dir.join(doc))? {
             return Ok(false);

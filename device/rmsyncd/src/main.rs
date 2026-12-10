@@ -344,6 +344,10 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--paired-stock-creations") && !flag("--paired-editor-creations") {
+        eprintln!("rmsyncd: --paired-stock-creations requires paired editor creations");
+        std::process::exit(78);
+    }
     if flag("--paired-editor-creations") && !flag("--apply-stock-migration") {
         eprintln!("rmsyncd: --paired-editor-creations requires a verified stock migration");
         std::process::exit(78);
@@ -393,7 +397,7 @@ async fn main() {
                         observed: observed.into(), observed_sha256,
                     }
                 });
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations")).await {
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations")).await {
                     eprintln!("stock broker stopped: {error}");
                     std::process::exit(1);
                 }

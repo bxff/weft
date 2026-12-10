@@ -6,6 +6,13 @@ mod catalogue_moves;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod creations;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) use creations::{confirm_stock_creation, prepare as prepare_creation_directory, BUNDLE_LIMIT as CREATION_BUDGET};
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn creation_bytes(path: &Path) -> io::Result<u64> {
+    creations::resident_bytes(path, 0)
+}
+
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod editor_merge;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod editor_saves;
@@ -22,10 +29,12 @@ pub(crate) use stock_publication::revalidate as revalidate_stock_write;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 type StockPublication<'a> = (
     &'a crate::stock_broker::RelayWrites,
-    &'a tokio::sync::mpsc::Sender<Vec<crate::stock_broker::StockWrite>>,
+    &'a tokio::sync::mpsc::Sender<Vec<crate::stock_broker::StockWork>>,
 );
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 type FirstDelivery<'a> = (&'a crate::stock_broker::PageNotifications, &'a Path, &'a HashSet<String>);
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+type StockDelivery<'a> = (&'a crate::stock_broker::StockCreations, &'a tokio::sync::mpsc::Sender<Vec<crate::stock_broker::StockWork>>);
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 use crate::native_capture::{free_bytes, open_separate_capture_directory, STOCK_FREE_RESERVE};
 use crate::stock_intake::uuid;
@@ -42,9 +51,10 @@ pub(crate) async fn stage(
     recovery_home: Option<&Path>,
     stock: Option<StockPublication<'_>>,
     first: Option<FirstDelivery<'_>>,
+    mirror: Option<StockDelivery<'_>>,
 ) -> ! {
     loop {
-        if let Err(error) = run(library, config_path, notifications, recovery_home, stock, first).await {
+        if let Err(error) = run(library, config_path, notifications, recovery_home, stock, first, mirror).await {
             eprintln!("paired inbox: {error}; retrying");
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -59,6 +69,7 @@ async fn run(
     recovery_home: Option<&Path>,
     stock: Option<StockPublication<'_>>,
     first: Option<FirstDelivery<'_>>,
+    mirror: Option<StockDelivery<'_>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config_bytes = fs::read(config_path)?;
     let mut config: CloudConfig = serde_json::from_slice(&config_bytes)?;
@@ -173,7 +184,7 @@ async fn run(
     // off the folder-move and page loops.
     let deliver_catalogue = async {
         let destination = match (first, notifications) {
-            (Some((link, receipts, retained)), _) => creations::Destination::First { link, receipts, retained },
+            (Some((link, receipts, retained)), _) => creations::Destination::First { link, receipts, retained, stock: mirror.map(|(queue, _)| queue) },
             (None, Some(link)) => creations::Destination::Shared(link),
             (None, None) => return std::future::pending::<io::Result<()>>().await,
         };
@@ -197,6 +208,14 @@ async fn run(
                     false
                 }
             };
+            if !more {
+                if let (Some((queue, sender)), Some((_, _, retained))) = (mirror, first) {
+                    let ready = creations.ready_stock(queue, &config, excluded, retained)?;
+                    if !ready.is_empty() {
+                        let _ = sender.try_send(ready.into_iter().map(crate::stock_broker::StockWork::Creation).collect());
+                    }
+                }
+            }
         }
     };
     let update_page_lists = async {

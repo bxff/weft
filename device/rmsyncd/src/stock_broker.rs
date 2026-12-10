@@ -13,6 +13,12 @@ mod editor;
 mod library;
 mod process;
 mod relay_writes;
+mod stock_creations;
+pub(crate) use stock_creations::{CreationProof, StockCreations};
+pub(crate) enum StockWork {
+    Page(StockWrite),
+    Creation(String),
+}
 pub(crate) use relay_writes::{Anchor as StockAnchor, Job as StockJob, RelayWrites};
 pub(crate) struct StockWrite {
     pub(crate) doc: String,
@@ -854,6 +860,7 @@ async fn start(
     admission: Arc<Semaphore>,
     isolation: Option<Arc<Isolation>>,
     migration: Option<PendingMigration>,
+    creation_recovery: Option<(&Path, &Path, &[u8])>,
 ) -> Result<(Broker, crate::stock_events::StockEvents, Worker, Option<StockRecovery>), Box<dyn std::error::Error + Send + Sync>> {
     let stock_image = Executable::at(stock_path)?;
     if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
@@ -909,6 +916,10 @@ async fn start(
     } else {
         None
     };
+    if let (Some((root, config, pairing)), Some(isolated)) = (creation_recovery, &broker.isolation) {
+        StockCreations::recover_before_start(isolated, root, config, pairing,
+            &|| !broker.admission.is_closed() && editor.is_current())?;
+    }
     match broker.resume(stock_path, stock_image).await {
         Ok(worker) => Ok((broker, events, worker, stock_recovery)),
         Err(error) => {
@@ -1136,6 +1147,7 @@ pub(crate) async fn observe(
     migration: Option<StockMigration>,
     recover_to_relay: bool,
     create_in_editor: bool,
+    create_in_stock: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
@@ -1156,9 +1168,17 @@ pub(crate) async fn observe(
         crate::stock_observer::private_directory(&stock_state)?;
         (Some(Arc::new(Isolation { library: isolated, editor_wake })), Some((events, editor_state, stock_state, std::fs::read(config)?)))
     } else { (None, None) };
-    let (delivery, sender) = match (&isolation, &capture) {
-        (Some(isolated), Some((_, _, stock_state, pairing))) if publish_pages => {
+    let creation_root = isolation.as_ref().map(|isolated| -> io::Result<PathBuf> {
+        let parent = isolated.library.path().parent().ok_or_else(|| io::Error::other("missing stock library parent"))?;
+        Ok(parent.join(format!(".weft-stock-creations-{}", isolated.library.stock_key()?)))
+    }).transpose()?;
+    let (delivery, sender, mirror) = match (&isolation, &capture) {
+        (Some(isolated), Some((_, _, stock_state, pairing))) if publish_pages || create_in_stock => {
             let writes = Arc::new(RelayWrites::open(isolated.clone(), stock_state, config, pairing)?);
+            let mirror = match (&creation_root, create_in_stock) {
+                (Some(root), true) => Some(Arc::new(StockCreations::open(isolated.clone(), root, config, pairing)?)),
+                _ => None,
+            };
             let (sender, receiver) = mpsc::channel(1);
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -1166,11 +1186,11 @@ pub(crate) async fn observe(
                 .build()?;
             let delivery = RuntimeWrites {
                 writes: writes.clone(), receiver, path: stock_path,
-                image: Executable::at(stock_path)?, client,
+                image: Executable::at(stock_path)?, client, creations: mirror.clone(),
             };
-            (Some(delivery), Some((writes, sender)))
+            (Some(delivery), Some((writes, sender)), mirror)
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     let first_delivery = if create_in_editor {
         let isolated = isolation.as_ref().ok_or_else(|| io::Error::other("first delivery requires an isolated stock library"))?;
@@ -1210,10 +1230,15 @@ pub(crate) async fn observe(
     } else {
         None
     };
-    let result = match start(stock_path, admission.clone(), isolation.clone(), pending).await {
+    let result = match start(stock_path, admission.clone(), isolation.clone(), pending,
+        creation_root.as_deref().zip(capture.as_ref()).map(|(root, (_, _, _, pairing))| (root, config.as_path(), pairing.as_slice()))
+    ).await {
         Ok((broker, events, worker, mut stock_recovery)) => {
             if let (Some(recovery), Some((writes, _))) = (&mut stock_recovery, &sender) {
                 recovery.track_relay_writes(writes.clone());
+            }
+            if let (Some(recovery), Some(creations)) = (&mut stock_recovery, &mirror) {
+                recovery.track_creations(creations.clone());
             }
             let notifications = PageNotifications {
                 front: broker.front.clone(),
@@ -1238,7 +1263,7 @@ pub(crate) async fn observe(
                 async {
                     tokio::select! {
                         result = collect => result,
-                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().map(|(writes, sender)| (writes.as_ref(), sender)), first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained))) => unreachable!(),
+                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().filter(|_| publish_pages).map(|(writes, sender)| (writes.as_ref(), sender)), first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained)), mirror.as_deref().zip(sender.as_ref().map(|(_, sender)| sender))) => unreachable!(),
                     }
                 },
                 async {
@@ -1283,19 +1308,25 @@ type ObserveResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 struct RuntimeWrites<'a> {
     writes: Arc<RelayWrites>,
-    receiver: mpsc::Receiver<Vec<StockWrite>>,
+    receiver: mpsc::Receiver<Vec<StockWork>>,
+    creations: Option<Arc<StockCreations>>,
     path: &'a Path,
     image: Executable,
     client: reqwest::Client,
 }
 
-async fn next_stock_writes(delivery: Option<&mut RuntimeWrites<'_>>) -> Vec<StockWrite> {
+async fn next_stock_writes(delivery: Option<&mut RuntimeWrites<'_>>) -> Vec<StockWork> {
     if let Some(delivery) = delivery {
         if let Some(batch) = delivery.receiver.recv().await {
             return batch;
         }
     }
     std::future::pending().await
+}
+
+enum ApprovedWork {
+    Page(StockWrite, Option<Vec<String>>, std::time::Instant),
+    Creation(String, CreationProof),
 }
 
 async fn run_session(
@@ -1326,20 +1357,53 @@ async fn run_session(
                     return Err(error.into());
                 }
                 let checks = batch.into_iter().map(|work| async move {
-                    let excluded = if work.install {
-                        crate::cloud::paired::revalidate_stock_write(
-                            &writes.writes, &writes.client, &work.doc, &work.page, &work.job,
-                        ).await
-                    } else {
-                        None
-                    };
-                    (work, excluded, std::time::Instant::now() + Duration::from_secs(3))
+                    match work {
+                        StockWork::Page(page) => {
+                            let excluded = if page.install {
+                                crate::cloud::paired::revalidate_stock_write(
+                                    &writes.writes, &writes.client, &page.doc, &page.page, &page.job,
+                                ).await
+                            } else {
+                                None
+                            };
+                            ApprovedWork::Page(page, excluded, std::time::Instant::now() + Duration::from_secs(3))
+                        }
+                        StockWork::Creation(doc) => {
+                            let proof = if let Some(queue) = &writes.creations {
+                                crate::cloud::paired::confirm_stock_creation(queue, &writes.client, &doc).await
+                            } else {
+                                CreationProof::Waiting
+                            };
+                            ApprovedWork::Creation(doc, proof)
+                        }
+                    }
                 });
-                for (work, excluded, expires) in futures_util::future::join_all(checks).await {
-                    let authorized = || !broker.admission.is_closed();
-                    if broker.admission.is_closed() { break; }
-                    if let Err(error) = writes.writes.apply(&work.doc, &work.page, &work.job, excluded.as_deref().map(|scope| (scope, expires)), authorized) {
-                        eprintln!("stock relay install {}/{}: {error}", work.doc, work.page);
+                let authorized = || !broker.admission.is_closed();
+                let mut created = false;
+                for work in futures_util::future::join_all(checks).await {
+                    if !authorized() { break; }
+                    match work {
+                        ApprovedWork::Page(page, excluded, expires) => {
+                            if let Err(error) = writes.writes.apply(&page.doc, &page.page, &page.job, excluded.as_deref().map(|scope| (scope, expires)), authorized) {
+                                eprintln!("stock relay install {}/{}: {error}", page.doc, page.page);
+                            }
+                        }
+                        ApprovedWork::Creation(doc, proof) => {
+                            created = true;
+                            if let Some(queue) = &writes.creations {
+                                if let Err(error) = queue.apply(&doc, proof, &authorized) {
+                                    eprintln!("stock document creation {doc}: {error}");
+                                }
+                            }
+                        }
+                    }
+                }
+                if created && authorized() {
+                    if let Some(queue) = &writes.creations {
+                        if let Err(error) = queue.recover(&authorized) {
+                            stop_front(&broker).await;
+                            return Err(error.into());
+                        }
                     }
                 }
                 if broker.admission.is_closed() {

@@ -593,7 +593,7 @@ function nativeOriginCatalogue(json: string) {
   return entries;
 }
 
-function pairedCatalogueDepth(entries: ReturnType<typeof nativeOriginCatalogue>, id: string,
+function pairedCatalogueChain(entries: ReturnType<typeof nativeOriginCatalogue>, id: string,
   excluded: ReadonlySet<string>, unavailable: object,
 ) {
   if (!pairedCatalogueId(id)) return null;
@@ -606,7 +606,13 @@ function pairedCatalogueDepth(entries: ReturnType<typeof nativeOriginCatalogue>,
     visited.add(current);
     current = entry.parent;
   }
-  return visited.size;
+  return [...visited];
+}
+
+function pairedCatalogueDepth(entries: ReturnType<typeof nativeOriginCatalogue>, id: string,
+  excluded: ReadonlySet<string>, unavailable: object,
+) {
+  return pairedCatalogueChain(entries, id, excluded, unavailable)?.length ?? null;
 }
 
 function nativeOriginLivePages(entries: ReturnType<typeof nativeOriginCatalogue>, doc: string) {
@@ -6795,9 +6801,11 @@ export class CloudStore {
           pages: { id: string; deleted?: boolean; fileIndex?: number }[];
         }) | null | undefined;
         if (!document || known.has(id) || (firstDelivery && document.create !== true)) return null;
-        const level = pairedCatalogueDepth(catalogue, id, excluded, unavailable);
-        if (level === null) return null;
-        if (document.type === "folder" || document.type === "notebook") return { document, level };
+        const chain = pairedCatalogueChain(catalogue, id, excluded, unavailable);
+        if (!chain) return null;
+        const level = chain.length;
+        const ancestors = chain.slice(1);
+        if (document.type === "folder" || document.type === "notebook") return { document, level, ancestors };
         if (document.type !== "pdf" || document.pdfPageMapVerified !== true) return null;
         const imported = this.importedPdf(user, id);
         const source = this.getFileRef(user, id);
@@ -6806,7 +6814,7 @@ export class CloudStore {
             source.size !== recorded?.size ||
             !/^[a-f0-9]{64}$/.test(imported.pdf_sha256) || source.etag !== imported.pdf_sha256 ||
             document.importedPdfSha256 !== imported.pdf_sha256 || document.importedPdfPageCount !== imported.pdf_pages) return null;
-        return { document, level, source: { sha256: imported.pdf_sha256, size: source.size } };
+        return { document, level, ancestors, source: { sha256: imported.pdf_sha256, size: source.size } };
       };
       if (docId === undefined) {
         const ready = documents.map(({ id }) => candidate(id)).filter(entry => entry !== null);
@@ -6836,8 +6844,9 @@ export class CloudStore {
           pages.push(payload);
         }
       }
-      const { document, source } = selected;
-      return { status: "ready", manifest: { document, pages, ...(source && { source }) } } as const;
+      const { document, source, ancestors } = selected;
+      return { status: "ready", manifest: { document, pages, ...(source && { source }),
+        ...(firstDelivery && { ancestors }) } } as const;
     })();
   }
 

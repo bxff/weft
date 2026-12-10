@@ -224,6 +224,18 @@ fn read_small(parent: &File, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn copy_creation_bundle(source: &Path, destination: &Path, live: &Path) -> io::Result<()> {
+    let source = CaptureDirectory::open(source)?;
+    let destination = CaptureDirectory::open(destination)?;
+    check_roots(&[&source, &destination], live)?;
+    let copied = scan(&source, Some(&destination.file))?;
+    if copied != scan(&destination, None)? {
+        return Err(invalid("creation bundle changed while making an independent copy"));
+    }
+    destination.file.sync_all()
+}
+
 fn scan(source: &CaptureDirectory, destination: Option<&File>) -> io::Result<Inventory> {
     let mut files = BTreeMap::new();
     scan_directory(

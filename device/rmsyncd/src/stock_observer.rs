@@ -329,6 +329,8 @@ pub(crate) struct StockRecovery {
     unchanged: BTreeSet<String>,
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
     writes: Option<Arc<crate::stock_broker::RelayWrites>>,
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    creations: Option<Arc<crate::stock_broker::StockCreations>>,
 }
 
 impl StockRecovery {
@@ -337,8 +339,9 @@ impl StockRecovery {
             return true;
         }
         #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-        if let (Some(writes), Some((doc, page, digest, context))) = (&self.writes, capture_parts(capture)) {
-            return writes.owns_capture(doc, page, digest, context);
+        if let Some((doc, page, digest, context)) = capture_parts(capture) {
+            return self.writes.as_ref().is_some_and(|writes| writes.owns_capture(doc, page, digest, context))
+                || self.creations.as_ref().is_some_and(|creations| creations.owns_capture(doc, page, digest, context));
         }
         false
     }
@@ -347,11 +350,15 @@ impl StockRecovery {
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 impl StockRecovery {
     pub(crate) fn new(epoch: String) -> Self {
-        Self { epoch, unchanged: BTreeSet::new(), writes: None }
+        Self { epoch, unchanged: BTreeSet::new(), writes: None, creations: None }
     }
 
     pub(crate) fn track_relay_writes(&mut self, writes: Arc<crate::stock_broker::RelayWrites>) {
         self.writes = Some(writes);
+    }
+
+    pub(crate) fn track_creations(&mut self, creations: Arc<crate::stock_broker::StockCreations>) {
+        self.creations = Some(creations);
     }
 
     pub(crate) fn remember(&mut self, path: &Path, digest: Option<&str>, parents: &Option<Ancestors>) {

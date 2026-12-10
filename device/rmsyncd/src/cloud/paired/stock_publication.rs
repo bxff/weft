@@ -2,7 +2,7 @@
 
 use super::{publication, *};
 use crate::{
-    stock_broker::{RelayWrites, StockJob, StockWrite},
+    stock_broker::{RelayWrites, StockJob, StockWork, StockWrite},
     stock_intake::uuid,
     stock_observer::paired_asset_free_page,
 };
@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 pub(super) struct Publisher<'a> {
     writes: &'a RelayWrites,
-    sender: &'a mpsc::Sender<Vec<StockWrite>>,
+    sender: &'a mpsc::Sender<Vec<StockWork>>,
     after: Option<(String, String)>,
     previous: Option<CloudState>,
     state_path: PathBuf,
@@ -19,7 +19,7 @@ pub(super) struct Publisher<'a> {
 impl<'a> Publisher<'a> {
     pub(super) fn new(
         writes: &'a RelayWrites,
-        sender: &'a mpsc::Sender<Vec<StockWrite>>,
+        sender: &'a mpsc::Sender<Vec<StockWork>>,
         config_path: &Path,
         previous_identity: &str,
     ) -> Self {
@@ -92,12 +92,12 @@ impl<'a> Publisher<'a> {
                 .prepare(client, config, cloud, doc, page, deadline)
                 .await
             {
-                Ok(Some((job, install))) => batch.push(StockWrite {
+                Ok(Some((job, install))) => batch.push(StockWork::Page(StockWrite {
                     doc: doc.clone(),
                     page: page.clone(),
                     job,
                     install,
-                }),
+                })),
                 Ok(None) => (),
                 Err(error) => eprintln!("stock relay publication {doc}/{page}: {error}"),
             }

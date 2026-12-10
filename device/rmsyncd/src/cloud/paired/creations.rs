@@ -1,11 +1,14 @@
 use super::*;
 use crate::native_capture::rename_new_between;
-use crate::stock_broker::{EditorCreationPermit, PageNotifications, PageReadiness};
+use crate::stock_broker::{
+    CreationProof, EditorCreationPermit, PageNotifications, PageReadiness, StockCreations,
+};
 use crate::store::{
     atomic_write_durable, sync_directory, valid_asset_filename, Orientation, PageEntry,
     PdfCatalogue, StagedCreation, ZoomInfo,
 };
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
@@ -13,7 +16,7 @@ use std::io::Write;
 const LIST: &str = "/api/paired/creations";
 pub(super) const MANIFEST_LIMIT: usize = 2 << 20;
 pub(super) const PAGE_LIMIT: u64 = 32 << 20;
-pub(super) const BUNDLE_LIMIT: u64 = recovery::STORAGE_LIMIT;
+pub(crate) const BUNDLE_LIMIT: u64 = recovery::STORAGE_LIMIT;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +58,7 @@ struct Offer {
     document: Document,
     pages: Vec<Page>,
     source: Option<Source>,
+    ancestors: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -62,6 +66,10 @@ struct Pending {
     etag: String,
     parent: String,
     files: StagedCreation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ancestors: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pages: BTreeMap<String, String>,
     #[serde(default)]
     publish_started: bool,
     #[serde(default)]
@@ -76,6 +84,7 @@ pub(super) enum Destination<'a> {
         link: &'a PageNotifications,
         receipts: &'a Path,
         retained: &'a HashSet<String>,
+        stock: Option<&'a StockCreations>,
     },
 }
 
@@ -182,9 +191,11 @@ pub(super) struct Creations {
     after: Option<String>,
     resume_after: Option<String>,
     first_baseline: Option<HashSet<String>>,
+    deferred_after: Option<String>,
+    blocked_after: Option<String>,
 }
 
-pub(super) fn prepare(directory: &Path) -> io::Result<()> {
+pub(crate) fn prepare(directory: &Path) -> io::Result<()> {
     crate::stock_observer::private_directory(directory)?;
     // Hidden downloads have not been given to the native store yet.
     for entry in fs::read_dir(directory)? {
@@ -202,6 +213,21 @@ pub(super) fn prepare(directory: &Path) -> io::Result<()> {
 }
 
 impl Creations {
+    pub(super) fn ready_stock(
+        &self,
+        queue: &StockCreations,
+        config: &CloudConfig,
+        excluded: &HashSet<String>,
+        retained: &HashSet<String>,
+    ) -> io::Result<Vec<String>> {
+        let Some(baseline) = &self.first_baseline else {
+            return Ok(Vec::new());
+        };
+        queue.ready(excluded, |doc| {
+            !known_before(config, doc, retained, baseline)
+        })
+    }
+
     pub(super) async fn advance(
         &mut self,
         store: &Store,
@@ -291,7 +317,7 @@ impl Creations {
                 .expect("initialized creation baseline");
             catalogue
                 .documents
-                .retain(|doc| !known_before(&relay, doc, retained, baseline));
+                .retain(|doc| !known_before(relay.config, doc, retained, baseline));
         }
         for doc in after(&catalogue.documents, self.after.as_deref()).take(4) {
             self.after = Some(doc.clone());
@@ -333,6 +359,56 @@ impl Creations {
                 return Ok(true);
             }
         }
+        if let Destination::First {
+            stock: Some(stock),
+            retained,
+            ..
+        } = destination
+        {
+            let baseline = self
+                .first_baseline
+                .as_ref()
+                .expect("initialized creation baseline");
+            let eligible = |doc: &str| {
+                !excluded.contains(doc) && !known_before(config, doc, retained, baseline)
+            };
+            if let Some(doc) =
+                stock.blocked_parent(excluded, eligible, self.blocked_after.as_deref())?
+            {
+                self.blocked_after = Some(doc.clone());
+                if let Some(etag) = stock.offer(&doc)? {
+                    let reply = relay
+                        .offer(&format!("{LIST}/{doc}"))
+                        .header("if-match", &etag)
+                        .send()
+                        .await
+                        .map_err(io::Error::other)?;
+                    if relay.accepts(&reply)
+                        && reply.status() == reqwest::StatusCode::PRECONDITION_FAILED
+                    {
+                        stock.defer_stale(&doc, &etag)?;
+                    }
+                }
+            }
+            if let Some(doc) = stock.next_deferred(
+                |doc| eligible(doc) && catalogue.documents.iter().any(|known| known == doc),
+                self.deferred_after.as_deref(),
+            )? {
+                self.deferred_after = Some(doc.clone());
+                let work = tempfile::Builder::new()
+                    .prefix(".incoming-")
+                    .tempdir_in(directory)?;
+                if stage(&relay, store, work.path(), &doc, excluded, may_stage).await? {
+                    let source = work.path().join(&doc);
+                    let pending: Pending =
+                        publication::read_json(&source.join("pending.json"), MANIFEST_LIMIT)?
+                            .ok_or_else(unavailable)?;
+                    if stage_stock(stock, &doc, &pending, &source)? {
+                        stock.clear_deferred(&doc)?;
+                    }
+                }
+            }
+        }
         Ok(false)
     }
 }
@@ -368,6 +444,10 @@ async fn stage(
     };
     if offer.document.id != doc
         || !store.permitted_parent(doc, &offer.document.parent, excluded)
+        || (relay.first
+            && (offer.ancestors.is_none()
+                || store.paired_parent_chain(doc, &offer.document.parent, excluded)
+                    != offer.ancestors))
         || !same_pairing()
     {
         return Ok(false);
@@ -442,6 +522,16 @@ async fn stage(
         etag,
         parent: offer.document.parent,
         files: StagedCreation::record(path, content.is_some(), offer.source.is_some())?,
+        ancestors: offer.ancestors,
+        pages: if relay.first {
+            offer
+                .pages
+                .into_iter()
+                .map(|page| (page.id, page.sha256))
+                .collect()
+        } else {
+            BTreeMap::new()
+        },
         publish_started: false,
         published: false,
         editor_notified: false,
@@ -560,12 +650,12 @@ impl Offer {
 }
 
 fn known_before(
-    relay: &Relay<'_>,
+    config: &CloudConfig,
     doc: &str,
     retained: &HashSet<String>,
     baseline: &HashSet<String>,
 ) -> bool {
-    let device = crate::store::sha256_hex(relay.config.token.as_bytes());
+    let device = crate::store::sha256_hex(config.token.as_bytes());
     retained.contains(doc)
         || baseline.contains(&crate::store::sha256_hex(
             format!("{device}:{doc}").as_bytes(),
@@ -584,7 +674,7 @@ async fn resume(
 ) -> io::Result<()> {
     let stage = directory.join(doc);
     let record = stage.join("pending.json");
-    let Some(mut pending) = publication::read_json::<Pending>(&record, 4096)? else {
+    let Some(mut pending) = publication::read_json::<Pending>(&record, MANIFEST_LIMIT)? else {
         return Ok(());
     };
     let Some(ready) = destination.readiness().await else {
@@ -625,7 +715,7 @@ async fn resume(
             let Some(baseline) = baseline else {
                 return Ok(());
             };
-            if known_before(relay, doc, retained, baseline) {
+            if known_before(relay.config, doc, retained, baseline) {
                 return withdraw_unpublished(
                     store,
                     directory,
@@ -635,6 +725,18 @@ async fn resume(
                     Some(receipts),
                     &permit,
                 );
+            }
+        }
+        if let Destination::First {
+            stock: Some(stock), ..
+        } = destination
+        {
+            if pending.ancestors.is_some() {
+                if stage_stock(stock, doc, &pending, &stage)? {
+                    stock.clear_deferred(doc)?;
+                } else {
+                    stock.defer(doc, &stage)?;
+                }
             }
         }
         let confirmed = relay
@@ -647,8 +749,9 @@ async fn resume(
             return Ok(());
         }
         match confirmed.status() {
-            status if status == reqwest::StatusCode::PRECONDITION_FAILED
-                || (relay.first && status == reqwest::StatusCode::NOT_FOUND) =>
+            status
+                if status == reqwest::StatusCode::PRECONDITION_FAILED
+                    || (relay.first && status == reqwest::StatusCode::NOT_FOUND) =>
             {
                 let receipts = match destination {
                     Destination::First { receipts, .. } => Some(receipts),
@@ -664,6 +767,16 @@ async fn resume(
         if !permit() {
             return Ok(());
         }
+        let authorize = || {
+            permit()
+                && (!destination.first()
+                    || (pending.ancestors.is_some()
+                        && store.paired_parent_chain(doc, &pending.parent, excluded)
+                            == pending.ancestors))
+        };
+        if !authorize() {
+            return Ok(());
+        }
         if let Destination::First { receipts, .. } = destination {
             claim(&receipts.join(doc), &pending)?;
         }
@@ -671,7 +784,7 @@ async fn resume(
         atomic_write_durable(&record, &serde_json::to_vec(&pending)?)?;
         pending
             .files
-            .publish(store, doc, &pending.parent, &stage, excluded, permit)?;
+            .publish(store, doc, &pending.parent, &stage, excluded, authorize)?;
     }
     if !pending.published {
         sync_directory(&store.xochitl_dir)?;
@@ -703,6 +816,26 @@ async fn resume(
         complete(&stage, directory, &permit)?;
     }
     Ok(())
+}
+
+fn stage_stock(
+    stock: &StockCreations,
+    doc: &str,
+    pending: &Pending,
+    source: &Path,
+) -> io::Result<bool> {
+    match stock.capture(
+        doc,
+        &pending.etag,
+        &pending.parent,
+        pending.ancestors.as_deref().ok_or_else(unavailable)?,
+        &pending.pages,
+        source,
+        &pending.files,
+    ) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => Ok(false),
+        result => result,
+    }
 }
 
 fn withdraw_unpublished(
@@ -865,6 +998,55 @@ pub(super) fn resident_bytes(path: &Path, depth: usize) -> io::Result<u64> {
     Ok(bytes)
 }
 
+pub(crate) async fn confirm_stock_creation(
+    queue: &StockCreations,
+    client: &reqwest::Client,
+    doc: &str,
+) -> CreationProof {
+    let proof = async {
+        let etag = queue.offer(doc).ok().flatten()?;
+        let config = queue.pairing().ok()?;
+        let inventory = client
+            .head(format!("{}/api/paired/catalogue", config.url))
+            .header("x-device-token", &config.token)
+            .send();
+        let (reply, excluded) = tokio::join!(inventory, fetch_exclusions(client, &config));
+        let reply = reply.ok()?;
+        if !reply.status().is_success() {
+            return None;
+        }
+        let revision = inventory_revision(&reply)?;
+        let excluded = excluded?;
+        let mut relay = Relay::new(client, &config, &revision, &excluded).ok()?;
+        relay.first = true;
+        let reply = relay
+            .offer(&format!("{LIST}/{doc}"))
+            .header("if-match", &etag)
+            .send()
+            .await
+            .ok()?;
+        if !relay.accepts(&reply) {
+            return None;
+        }
+        match reply.status() {
+            reqwest::StatusCode::PRECONDITION_FAILED => Some(CreationProof::Gone(etag.clone())),
+            reqwest::StatusCode::OK if tag(&reply).as_ref() == Some(&etag) => {
+                Some(CreationProof::Current {
+                    etag,
+                    excluded,
+                    expires: std::time::Instant::now() + Duration::from_secs(3),
+                })
+            }
+            _ => None,
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), proof)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(CreationProof::Waiting)
+}
+
 fn unavailable() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
@@ -885,16 +1067,14 @@ mod tests {
             url: "http://localhost".into(),
             token: "fixture".into(),
         };
-        let client = reqwest::Client::new();
         let empty = HashSet::new();
-        let relay = Relay::new(&client, &config, "0", &empty).unwrap();
         let digest =
             sha256_hex(format!("{}:{OLD}", sha256_hex(config.token.as_bytes())).as_bytes());
         let baseline = HashSet::from([digest]);
-        assert!(known_before(&relay, OLD, &empty, &baseline));
-        assert!(!known_before(&relay, NEW, &empty, &baseline));
+        assert!(known_before(&config, OLD, &empty, &baseline));
+        assert!(!known_before(&config, NEW, &empty, &baseline));
         assert!(known_before(
-            &relay,
+            &config,
             NEW,
             &HashSet::from([NEW.into()]),
             &baseline
@@ -907,6 +1087,8 @@ mod tests {
             etag: "first".into(),
             parent: String::new(),
             files: StagedCreation::record(fixture.path(), false, false).unwrap(),
+            ancestors: Some(Vec::new()),
+            pages: BTreeMap::new(),
             publish_started: false,
             published: false,
             editor_notified: false,

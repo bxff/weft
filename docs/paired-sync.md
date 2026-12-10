@@ -39,7 +39,7 @@ The isolated broker can also apply a verified Weft edit while it is running. It 
 
 With stock recovery enabled, changed pages from the stock copy can appear in Weft’s recovery history. Weft keeps the stock version beside its current version when it cannot tell what the edit was based on. The normal notebook stays open on its current revision.
 
-The isolated broker can deliver new Weft notebooks, folders and supported PDFs to Xochitl. It publishes the notebook only after its pages and linked files are in place. Updates to existing notebooks stay staged for reconciliation.
+The isolated broker can deliver new Weft notebooks, folders and supported PDFs to Xochitl. It publishes the notebook only after its pages and linked files are in place. When stock creation is enabled, the broker gives stock a separate copy of the same bundle. It installs parent folders first and holds a creation if stock already has that ID. Updates to existing notebooks stay staged for reconciliation.
 
 Moves and renames use the last agreed value of each field. The pass checks both proposed folder trees together and holds moves that would create a cycle or lose their destination. A move carries the parent field, so an independent stroke or rename can survive it.
 

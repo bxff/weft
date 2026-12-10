@@ -99,6 +99,11 @@ impl StockLibrary {
         Ok(crate::store::sha256_hex(format!("{device}:{inode}").as_bytes()))
     }
 
+    pub(super) fn stock_key(&self) -> io::Result<String> {
+        let DirectoryId(device, inode) = identity(&self.root.metadata()?);
+        Ok(crate::store::sha256_hex(format!("{device}:{inode}").as_bytes()))
+    }
+
     pub(super) fn retention_key(&self) -> io::Result<String> {
         let mut key = self.path.as_os_str().as_bytes().to_vec();
         for root in [&self.root, &self.editor_root] {
