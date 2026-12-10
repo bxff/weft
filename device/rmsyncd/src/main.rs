@@ -326,6 +326,20 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--apply-editor-startup") {
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        if xochitl_dir == live_root && stock_override.is_none() {
+            let config = PathBuf::from(arg("--cloud-config")
+                .unwrap_or_else(|| "/home/root/weft/cloud.json".into()));
+            if let Err(error) = stock_broker::editor_startup::apply(live_root, &config).await {
+                eprintln!("paired editor startup deferred: {error}");
+            }
+            return;
+        }
+        eprintln!("editor page delivery requires the paired tablet build");
+        std::process::exit(78);
+    }
+
     if flag("--check-stock-library") {
         #[cfg(all(feature = "paired-broker", target_os = "linux"))]
         if xochitl_dir == live_root && stock_override.is_none() && stock_service_excluded() {
@@ -367,6 +381,21 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--stage-editor-pages")
+        && !(flag("--stock-broker") && flag("--apply-stock-migration"))
+    {
+        eprintln!("rmsyncd: --stage-editor-pages requires an isolated stock migration");
+        std::process::exit(78);
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    let _editor_writer = on_tablet.then(|| {
+        stock_broker::editor_startup::writer_lease().unwrap_or_else(|error| {
+            eprintln!("rmsyncd: editor writer lease unavailable: {error}");
+            std::process::exit(1);
+        })
+    });
+
     if flag("--stock-broker") {
         #[cfg(all(feature = "paired-broker", target_os = "linux"))]
         {
@@ -397,7 +426,7 @@ async fn main() {
                         observed: observed.into(), observed_sha256,
                     }
                 });
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations")).await {
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations"), flag("--stage-editor-pages")).await {
                     eprintln!("stock broker stopped: {error}");
                     std::process::exit(1);
                 }

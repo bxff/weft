@@ -23,6 +23,8 @@ mod paired_page_list;
 pub(crate) use paired_page_list::PageListOffer;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod qt_lock;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) use qt_lock::NotebookLocks;
 #[cfg(any(test, all(feature = "paired-broker", target_os = "linux")))]
 mod stock_index;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]

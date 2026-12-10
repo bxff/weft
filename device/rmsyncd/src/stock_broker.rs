@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 mod editor;
+pub(crate) mod editor_startup;
 mod library;
 mod process;
 mod relay_writes;
@@ -1148,6 +1149,7 @@ pub(crate) async fn observe(
     recover_to_relay: bool,
     create_in_editor: bool,
     create_in_stock: bool,
+    stage_editor_pages: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
@@ -1174,7 +1176,7 @@ pub(crate) async fn observe(
     }).transpose()?;
     let (delivery, sender, mirror) = match (&isolation, &capture) {
         (Some(isolated), Some((_, _, stock_state, pairing))) if publish_pages || create_in_stock => {
-            let writes = Arc::new(RelayWrites::open(isolated.clone(), stock_state, config, pairing)?);
+            let writes = Arc::new(RelayWrites::open(isolated, stock_state, config, pairing)?);
             let mirror = match (&creation_root, create_in_stock) {
                 (Some(root), true) => Some(Arc::new(StockCreations::open(isolated.clone(), root, config, pairing)?)),
                 _ => None,
@@ -1191,6 +1193,15 @@ pub(crate) async fn observe(
             (Some(delivery), Some((writes, sender)), mirror)
         }
         _ => (None, None, None),
+    };
+    let editor_writes = if stage_editor_pages {
+        let (_, _, _, pairing) = capture.as_ref().ok_or_else(|| io::Error::other("editor page staging requires an isolated stock library"))?;
+        if migration.is_none() {
+            return Err(io::Error::other("editor page staging requires a verified migration").into());
+        }
+        Some(RelayWrites::editor(library, config, pairing)?)
+    } else {
+        None
     };
     let first_delivery = if create_in_editor {
         let isolated = isolation.as_ref().ok_or_else(|| io::Error::other("first delivery requires an isolated stock library"))?;
@@ -1263,7 +1274,7 @@ pub(crate) async fn observe(
                 async {
                     tokio::select! {
                         result = collect => result,
-                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().filter(|_| publish_pages).map(|(writes, sender)| (writes.as_ref(), sender)), first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained)), mirror.as_deref().zip(sender.as_ref().map(|(_, sender)| sender))) => unreachable!(),
+                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().filter(|_| publish_pages).map(|(writes, sender)| (writes.as_ref(), sender)), editor_writes.as_ref(), first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained)), mirror.as_deref().zip(sender.as_ref().map(|(_, sender)| sender))) => unreachable!(),
                     }
                 },
                 async {
@@ -1360,7 +1371,7 @@ async fn run_session(
                     match work {
                         StockWork::Page(page) => {
                             let excluded = if page.install {
-                                crate::cloud::paired::revalidate_stock_write(
+                                crate::cloud::paired::revalidate_page_write(
                                     &writes.writes, &writes.client, &page.doc, &page.page, &page.job,
                                 ).await
                             } else {

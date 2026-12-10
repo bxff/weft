@@ -25,7 +25,7 @@ mod publication;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod stock_publication;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-pub(crate) use stock_publication::revalidate as revalidate_stock_write;
+pub(crate) use stock_publication::revalidate as revalidate_page_write;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 type StockPublication<'a> = (
     &'a crate::stock_broker::RelayWrites,
@@ -50,11 +50,12 @@ pub(crate) async fn stage(
     notifications: Option<&crate::stock_broker::PageNotifications>,
     recovery_home: Option<&Path>,
     stock: Option<StockPublication<'_>>,
+    editor_startup: Option<&crate::stock_broker::RelayWrites>,
     first: Option<FirstDelivery<'_>>,
     mirror: Option<StockDelivery<'_>>,
 ) -> ! {
     loop {
-        if let Err(error) = run(library, config_path, notifications, recovery_home, stock, first, mirror).await {
+        if let Err(error) = run(library, config_path, notifications, recovery_home, stock, editor_startup, first, mirror).await {
             eprintln!("paired inbox: {error}; retrying");
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -68,6 +69,7 @@ async fn run(
     notifications: Option<&crate::stock_broker::PageNotifications>,
     recovery_home: Option<&Path>,
     stock: Option<StockPublication<'_>>,
+    editor_startup: Option<&crate::stock_broker::RelayWrites>,
     first: Option<FirstDelivery<'_>>,
     mirror: Option<StockDelivery<'_>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -126,7 +128,10 @@ async fn run(
     let mut publisher = notifications
         .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity.clone(), link));
     let mut stock = stock.map(|(writes, sender)| {
-        stock_publication::Publisher::new(writes, sender, config_path, &legacy_identity)
+        stock_publication::Publisher::new(writes, Some(sender), config_path, &legacy_identity)
+    });
+    let mut editor_startup = editor_startup.map(|writes| {
+        stock_publication::Publisher::new(writes, None, config_path, &legacy_identity)
     });
     let same_pairing = || fs::read(config_path).is_ok_and(|current| current == config_bytes);
     let (creation_scope, mut creation_updates) = tokio::sync::watch::channel(None::<(String, HashSet<String>)>);
@@ -276,6 +281,9 @@ async fn run(
                 sweep(&state, &client, &config, &mut cloud, &mut etag).await;
                 if let Some(stock) = &mut stock {
                     stock.advance(&client, &config, &cloud).await?;
+                }
+                if let Some(editor) = &mut editor_startup {
+                    editor.advance(&client, &config, &cloud).await?;
                 }
                 if let Some(publisher) = &mut publisher {
                     publisher

@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 pub(super) struct Publisher<'a> {
     writes: &'a RelayWrites,
-    sender: &'a mpsc::Sender<Vec<StockWork>>,
+    sender: Option<&'a mpsc::Sender<Vec<StockWork>>>,
     after: Option<(String, String)>,
     previous: Option<CloudState>,
     state_path: PathBuf,
@@ -19,7 +19,7 @@ pub(super) struct Publisher<'a> {
 impl<'a> Publisher<'a> {
     pub(super) fn new(
         writes: &'a RelayWrites,
-        sender: &'a mpsc::Sender<Vec<StockWork>>,
+        sender: Option<&'a mpsc::Sender<Vec<StockWork>>>,
         config_path: &Path,
         previous_identity: &str,
     ) -> Self {
@@ -60,7 +60,7 @@ impl<'a> Publisher<'a> {
         config: &CloudConfig,
         cloud: &CloudState,
     ) -> io::Result<()> {
-        if self.sender.capacity() == 0 {
+        if self.sender.is_some_and(|sender| sender.capacity() == 0) {
             return Ok(());
         }
         self.writes.check()?;
@@ -99,16 +99,16 @@ impl<'a> Publisher<'a> {
                     install,
                 })),
                 Ok(None) => (),
-                Err(error) => eprintln!("stock relay publication {doc}/{page}: {error}"),
+                Err(error) => eprintln!("paired relay publication {doc}/{page}: {error}"),
             }
             examined = Some((doc.clone(), page.clone()));
         }
         if examined.is_some() {
             self.after = examined;
         }
-        if !batch.is_empty() {
+        if let Some(sender) = self.sender.filter(|_| !batch.is_empty()) {
             self.writes.check()?;
-            let _ = self.sender.try_send(batch);
+            let _ = sender.try_send(batch);
         }
         Ok(())
     }

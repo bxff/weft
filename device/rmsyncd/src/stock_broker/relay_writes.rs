@@ -1,4 +1,4 @@
-//! Deliver verified Weft revisions while the isolated stock writer is parked.
+//! Persist and apply exact Weft page revisions at an exclusive writer boundary.
 
 use super::Isolation;
 use crate::{
@@ -15,11 +15,13 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read},
-    os::fd::AsRawFd,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
-    sync::Arc,
     time::Instant,
 };
 
@@ -54,7 +56,8 @@ struct AnchorFile {
 }
 
 pub(crate) struct RelayWrites {
-    isolation: Arc<Isolation>,
+    library: PathBuf,
+    root: File,
     config: PathBuf,
     pairing: Vec<u8>,
     path: PathBuf,
@@ -63,20 +66,53 @@ pub(crate) struct RelayWrites {
 
 impl RelayWrites {
     pub(super) fn open(
-        isolation: Arc<Isolation>,
+        isolation: &Isolation,
         state: &Path,
         config: &Path,
         pairing: &[u8],
     ) -> io::Result<Self> {
-        let path = state.join(format!("relay-writes-{}", sha256_hex(pairing)));
-        private_directory(&path)?;
-        let directory = crate::native_capture::open_separate_capture_directory(
-            &path,
+        Self::open_queue(
             isolation.library.path(),
-        )?;
-        require_same_mount(&directory, isolation.library.directory())?;
+            isolation.library.directory().try_clone()?,
+            state.join(format!("relay-writes-{}", sha256_hex(pairing))),
+            config,
+            pairing,
+        )
+    }
+
+    pub(super) fn editor(library: &Path, config: &Path, pairing: &[u8]) -> io::Result<Self> {
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(library)?;
+        let info = root.metadata()?;
+        let parent = config
+            .parent()
+            .ok_or_else(|| invalid("missing Weft config directory"))?;
+        let key = format!("{}:{}:{}", info.dev(), info.ino(), sha256_hex(pairing));
+        Self::open_queue(
+            library,
+            root,
+            parent.join(format!("editor-writes-{}", sha256_hex(key.as_bytes()))),
+            config,
+            pairing,
+        )
+    }
+
+    fn open_queue(
+        library: &Path,
+        root: File,
+        path: PathBuf,
+        config: &Path,
+        pairing: &[u8],
+    ) -> io::Result<Self> {
+        private_directory(&path)?;
+        let directory = crate::native_capture::open_separate_capture_directory(&path, library)?;
+        require_same_mount(&directory, &root)?;
+        check_directory_path(&root, library)?;
         Ok(Self {
-            isolation,
+            library: library.to_owned(),
+            root,
             config: config.to_owned(),
             pairing: pairing.to_vec(),
             path,
@@ -86,8 +122,7 @@ impl RelayWrites {
 
     pub(crate) fn check(&self) -> io::Result<()> {
         check_directory_path(&self.directory, &self.path)?;
-        let library = &self.isolation.library;
-        check_directory_path(library.directory(), library.path())?;
+        check_directory_path(&self.root, &self.library)?;
         if fs::read(&self.config)? != self.pairing {
             return Err(invalid("Weft pairing changed"));
         }
@@ -107,7 +142,7 @@ impl RelayWrites {
     }
 
     pub(crate) fn scope(&self, doc: &str, page: &str, excluded: &[String]) -> Option<Scope> {
-        let store = self.isolation.library.path();
+        let store = &self.library;
         Some(Scope {
             parents: paired_ink_scope(store, doc, page, excluded)?,
             ordered: page_ancestry(store, doc, page)?,
@@ -116,7 +151,7 @@ impl RelayWrites {
 
     fn document(&self, doc: &str, page: &str) -> io::Result<File> {
         key(doc, page)?;
-        let root = self.isolation.library.directory();
+        let root = &self.root;
         let parent = open_at(root, OsStr::new(doc), libc::O_RDONLY | libc::O_DIRECTORY)?;
         require_same_mount(root, &parent)?;
         Ok(parent)
@@ -126,7 +161,7 @@ impl RelayWrites {
         let parent = self.document(doc, page)?;
         let filename = format!("{page}.rm");
         let bytes = read(&parent, &filename, MAX_PAGE)?;
-        check_directory_path(&parent, &self.isolation.library.path().join(doc))?;
+        check_directory_path(&parent, &self.library.join(doc))?;
         Ok(paired_asset_free_page(&bytes) && sha256_hex(&bytes) == digest)
     }
 
@@ -188,6 +223,25 @@ impl RelayWrites {
         }
         pages.sort_unstable();
         Ok(pages)
+    }
+
+    pub(super) fn startup_batch(&self) -> io::Result<Vec<(String, String)>> {
+        let after = self
+            .optional("startup-cursor", MAX_RECORD)?
+            .map(|bytes| serde_json::from_slice::<(String, String)>(&bytes))
+            .transpose()?;
+        let mut pages = self.pending()?;
+        let split = after.map_or(0, |after| pages.partition_point(|key| key <= &after));
+        pages.rotate_left(split);
+        pages.truncate(8);
+        Ok(pages)
+    }
+
+    pub(super) fn set_startup_cursor(&self, doc: &str, page: &str) -> io::Result<()> {
+        atomic_write_durable(
+            &self.files().join("startup-cursor"),
+            &serde_json::to_vec(&(doc, page))?,
+        )
     }
 
     pub(crate) fn job_header(&self, doc: &str, page: &str) -> io::Result<Option<Job>> {
@@ -292,7 +346,7 @@ impl RelayWrites {
         }
     }
 
-    // Only the broker supervisor calls this, after both stock processes exit.
+    // The caller holds the destination's writer boundary through application.
     pub(super) fn apply(
         &self,
         doc: &str,
@@ -346,7 +400,7 @@ impl RelayWrites {
                     let matching = self.scope(doc, page, excluded).as_ref()
                         == Some(&job.base.scope)
                         && self.matches(doc, page, &job.base.basis.sha256)?;
-                    check_directory_path(&parent, &self.isolation.library.path().join(doc))?;
+                    check_directory_path(&parent, &self.library.join(doc))?;
                     self.check()?;
                     if !authorized() {
                         return Err(stopping());
@@ -481,13 +535,13 @@ mod tests {
         fs::write(stock.join(".tree"), b"stock index").unwrap();
         fs::write(&page, BASE).unwrap();
         let library = StockLibrary::open(&stock, &editor).unwrap();
-        let isolation = Arc::new(Isolation {
+        let isolation = Isolation {
             library,
             editor_wake: Box::new(|_, _| {}),
-        });
+        };
         let config = root.join("cloud.json");
         fs::write(&config, b"fixture pairing").unwrap();
-        let writes = RelayWrites::open(isolation, &journal, &config, b"fixture pairing").unwrap();
+        let writes = RelayWrites::open(&isolation, &journal, &config, b"fixture pairing").unwrap();
         let scope = writes.scope(DOC, PAGE, &[]).unwrap();
         let base = Anchor {
             basis: NativeBasis {
@@ -508,6 +562,19 @@ mod tests {
         };
         let permission = || Some((&[][..], Instant::now() + std::time::Duration::from_secs(3)));
         assert!(writes.enqueue(DOC, PAGE, &job, TARGET, None).unwrap());
+        let editor_queue = RelayWrites::editor(&editor, &config, b"fixture pairing").unwrap();
+        assert!(editor_queue.startup_batch().unwrap().is_empty());
+        assert!(editor_queue.enqueue(DOC, PAGE, &job, TARGET, None).unwrap());
+        assert_eq!(
+            editor_queue.startup_batch().unwrap(),
+            vec![(DOC.into(), PAGE.into())]
+        );
+        assert!(RelayWrites::editor(&editor, &config, b"new pairing")
+            .unwrap()
+            .startup_batch()
+            .unwrap()
+            .is_empty());
+
         assert!(writes.owns_capture(DOC, PAGE, &job.target.sha256, &sha256_hex(b"root")));
         let reauthorized = Job {
             authority: PAGE.into(),

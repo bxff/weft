@@ -8,13 +8,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct NotebookLocks {
+pub(crate) struct NotebookLocks {
     library: QtLock,
     entry: QtLock,
 }
 
 impl NotebookLocks {
-    pub(super) fn acquire(doc: &str) -> io::Result<Self> {
+    pub(crate) fn acquire(doc: &str) -> io::Result<Self> {
         if !crate::stock_intake::uuid(doc) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -28,7 +28,7 @@ impl NotebookLocks {
         Ok(Self { library, entry })
     }
 
-    pub(super) fn verify(&self) -> io::Result<()> {
+    pub(crate) fn verify(&self) -> io::Result<()> {
         self.entry.verify()?;
         self.library.verify()
     }

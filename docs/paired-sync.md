@@ -39,7 +39,25 @@ The isolated broker can also apply a verified Weft edit while it is running. It 
 
 With stock recovery enabled, changed pages from the stock copy can appear in Weft’s recovery history. Weft keeps the stock version beside its current version when it cannot tell what the edit was based on. The normal notebook stays open on its current revision.
 
-The isolated broker can deliver new Weft notebooks, folders and supported PDFs to Xochitl. It publishes the notebook only after its pages and linked files are in place. When stock creation is enabled, the broker gives stock a separate copy of the same bundle. It installs parent folders first and holds a creation if stock already has that ID. Updates to existing notebooks stay staged for reconciliation.
+The isolated broker can deliver new Weft notebooks, folders and supported PDFs to Xochitl. It publishes the notebook only after its pages and linked files are in place. When stock creation is enabled, the broker gives stock a separate copy of the same bundle. It installs parent folders first and holds a creation if stock already has that ID.
+
+For an existing page, the isolated broker can queue a verified Weft revision with `--stage-editor-pages`. An opt-in Xochitl `ExecStartPre` running `rmsyncd --apply-editor-startup` can install it at the next editor start. The hook checks that the page still matches its saved base and confirms the current Weft revision before writing. If either side has changed again or the relay is offline, the update stays queued. Weft never restarts Xochitl to deliver a page.
+
+For a paired install, the Xochitl drop-in replaces the exclusive install’s `weft.conf`. Keep its existing environment settings, remove its dependency on `weft.service`, and add the hook directly.
+
+```ini
+[Service]
+ExecStartPre=-/home/root/weft/rmsyncd --apply-editor-startup --cloud-config /home/root/weft/cloud.json
+```
+
+The paired `weft.service` replaces the exclusive unit. Its `ExecStart` runs the isolated broker with `--stage-editor-pages` and the verified migration arguments. Use these dependencies so it releases the writer lease before Xochitl restarts and reacquires it after the startup hook.
+
+```ini
+[Unit]
+Wants=xochitl.service
+After=xochitl.service dbus.service home.mount
+PartOf=xochitl.service
+```
 
 Moves and renames use the last agreed value of each field. The pass checks both proposed folder trees together and holds moves that would create a cycle or lose their destination. A move carries the parent field, so an independent stroke or rename can survive it.
 
