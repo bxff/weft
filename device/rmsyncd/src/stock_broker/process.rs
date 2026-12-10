@@ -51,6 +51,9 @@ impl Session {
         let runtime = tempfile::Builder::new()
             .prefix("weft-stock-")
             .tempdir_in("/run")?;
+        if let Some(approval) = approval {
+            approval.prepare_settings(runtime.path())?;
+        }
         let socket = runtime.path().join("stock.bus");
         let address = format!("unix:path={}", socket.display());
         let config = runtime.path().join("bus.conf");

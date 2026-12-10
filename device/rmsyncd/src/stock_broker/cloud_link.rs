@@ -20,6 +20,7 @@ struct Approval {
     account_sha256: String,
     observed_sha256: String,
     stock_binary_sha256: String,
+    stock_schema: Option<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,7 @@ impl CloudLink {
         if !is_digest(&approval.account_sha256)
             || approval.observed_sha256 != observed
             || !is_digest(&approval.stock_binary_sha256)
+            || approval.stock_schema.is_some_and(|schema| !matches!(schema, 3 | 4))
         {
             return Err(io::Error::other("invalid stock cloud approval"));
         }
@@ -63,6 +65,20 @@ impl CloudLink {
             account: watch::Sender::new(Account::Pending),
             online: watch::Sender::new(false),
         })
+    }
+
+    pub(super) fn prepare_settings(&self, runtime: &Path) -> io::Result<()> {
+        let Some(schema) = self.approval.stock_schema else {
+            return Ok(());
+        };
+        // Keep stock's Qt settings private, but select the format of the
+        // independently verified cloud snapshot.
+        let settings = runtime.join("remarkable");
+        fs::create_dir(&settings)?;
+        fs::write(
+            settings.join("xochitl.conf"),
+            format!("[Experimental]\nLatestSchemaVersion={}\n", schema == 4),
+        )
     }
 
     pub(super) fn arm(&self, admission: CloudAdmission) -> io::Result<()> {
@@ -328,6 +344,7 @@ mod tests {
                 account_sha256: String::new(),
                 observed_sha256: String::new(),
                 stock_binary_sha256: String::new(),
+                stock_schema: None,
             },
             path: PathBuf::new(),
             contents: Vec::new(),
@@ -342,5 +359,29 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn approved_schema_is_set_in_the_private_stock_config() {
+        let runtime = tempfile::tempdir().unwrap();
+        let cloud = CloudLink {
+            approval: Approval {
+                account_sha256: String::new(),
+                observed_sha256: String::new(),
+                stock_binary_sha256: String::new(),
+                stock_schema: Some(4),
+            },
+            path: PathBuf::new(),
+            contents: Vec::new(),
+            pairing: (PathBuf::new(), Vec::new()),
+            admission: OnceLock::new(),
+            account: watch::Sender::new(Account::Pending),
+            online: watch::Sender::new(false),
+        };
+        cloud.prepare_settings(runtime.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(runtime.path().join("remarkable/xochitl.conf")).unwrap(),
+            "[Experimental]\nLatestSchemaVersion=true\n",
+        );
     }
 }
