@@ -4,7 +4,7 @@ use super::editor_merge::{self, Enrollment, EnrollmentResult, MergeResult, Origi
 use super::editor_saves::{Batch, EditorSaves, Moves};
 use super::*;
 use crate::native_capture::{free_bytes, STOCK_FREE_RESERVE};
-use crate::stock_broker::{EditorProcess, PageNotifications, StockInstallPermit};
+use crate::stock_broker::{EditorCreationPermit, EditorProcess, PageNotifications, StockInstallPermit};
 use crate::stock_observer::{paired_asset_free_page, paired_ink_scope};
 use crate::store::{atomic_write_durable, sha256_hex, FileStamp, StockIndexedPage};
 use std::{
@@ -55,8 +55,10 @@ impl Publication {
     }
 
     fn names_install(&self, local: &str, generation: &FileStamp) -> bool {
-        local == self.installed_sha() && (!self.canonical_install() ||
-            self.staged.as_ref().is_some_and(|staged| generation.installed_from(staged)))
+        local == self.installed_sha()
+            && self.staged.as_ref().map_or(!self.canonical_install(), |staged| {
+                generation.installed_from(staged)
+            })
     }
 }
 
@@ -88,11 +90,44 @@ struct RetainedSave<'a> {
     named_generation: Option<&'a FileStamp>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Destination<'a> {
+    Shared(&'a PageNotifications),
+    Isolated(&'a PageNotifications),
+}
+
+impl<'a> Destination<'a> {
+    fn notifications(self) -> &'a PageNotifications {
+        match self {
+            Self::Shared(link) | Self::Isolated(link) => link,
+        }
+    }
+
+    fn isolated(self) -> bool {
+        matches!(self, Self::Isolated(_))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InstallPermit<'a> {
+    Shared(&'a StockInstallPermit),
+    Isolated(&'a EditorCreationPermit),
+}
+
+impl InstallPermit<'_> {
+    fn is_current(self) -> bool {
+        match self {
+            Self::Shared(permit) => permit.is_current(),
+            Self::Isolated(permit) => permit.is_current(),
+        }
+    }
+}
+
 pub(super) struct Publisher<'a> {
     config_path: &'a Path,
     config_bytes: &'a [u8],
     previous: Option<CloudState>,
-    notifications: &'a PageNotifications,
+    destination: Destination<'a>,
     done: HashMap<String, (String, String)>,
     // Only observe transitions from writes made in this broker session.
     index_before_write: HashMap<String, (NativeBasis, StockIndexedPage)>,
@@ -109,7 +144,7 @@ impl<'a> Publisher<'a> {
         config_path: &'a Path,
         config_bytes: &'a [u8],
         previous_identity: String,
-        notifications: &'a PageNotifications,
+        destination: Destination<'a>,
     ) -> Self {
         let previous = read_json::<CloudState>(
             &config_path.with_file_name("cloud-state.json"),
@@ -122,7 +157,7 @@ impl<'a> Publisher<'a> {
             config_path,
             config_bytes,
             previous,
-            notifications,
+            destination,
             done: HashMap::new(),
             index_before_write: HashMap::new(),
             saves: EditorSaves::new().ok(),
@@ -141,10 +176,22 @@ impl<'a> Publisher<'a> {
         config: &CloudConfig,
         cloud: &mut CloudState,
     ) {
-        let Some(ready) = self.notifications.ready().await else {
-            return;
+        let (editor, shared, isolated);
+        let permit = match self.destination {
+            Destination::Shared(link) => {
+                let Some(ready) = link.ready().await else { return };
+                editor = ready.editor;
+                shared = ready.install;
+                shared.as_ref().map(InstallPermit::Shared)
+            }
+            Destination::Isolated(link) => {
+                let Some(permit) = link.first_creation().await else { return };
+                editor = permit.editor();
+                isolated = permit;
+                Some(InstallPermit::Isolated(&isolated))
+            }
         };
-        self.editor = Some(ready.editor);
+        self.editor = Some(editor);
         let mut pages = cloud
             .protected
             .keys()
@@ -200,7 +247,7 @@ impl<'a> Publisher<'a> {
                     checkpoint,
                     budget,
                     deadline,
-                    ready.install.as_ref(),
+                    permit,
                 )
                 .await
             {
@@ -215,7 +262,7 @@ impl<'a> Publisher<'a> {
     }
 
     fn same_pairing(&self) -> bool {
-        self.notifications.is_live()
+        self.destination.notifications().is_live()
             && fs::read(self.config_path).is_ok_and(|bytes| bytes == self.config_bytes)
     }
 
@@ -250,7 +297,7 @@ impl<'a> Publisher<'a> {
         checkpoint: recovery::Checkpoint,
         budget: &mut recovery::Budget,
         deadline: tokio::time::Instant,
-        permit: Option<&StockInstallPermit>,
+        permit: Option<InstallPermit<'_>>,
     ) -> io::Result<bool> {
         let supported = supported_publication(&checkpoint.head, &checkpoint.asset_revision);
         let journal = dir.join("paired-publication.json");
@@ -318,7 +365,7 @@ impl<'a> Publisher<'a> {
         let mut installed_base = None;
         if let Some(record) = saved.as_mut().filter(|record| record.pending_install) {
             self.merge_capture(
-                store, client, config, key, doc, page, &journal, record, &scope,
+                store, client, config, key, doc, page, &journal, record, &scope, permit,
             )
             .await?;
             accepted = record.capture.as_ref().and_then(|capture| {
@@ -382,7 +429,7 @@ impl<'a> Publisher<'a> {
                 target,
                 pending_install: false,
                 editor_notified: true,
-                stock_requested: true,
+                stock_requested: !self.destination.isolated(),
                 stock_indexed: None,
                 origin: None,
                 capture: None,
@@ -509,6 +556,12 @@ impl<'a> Publisher<'a> {
                 }
             }
         }
+        if self.destination.isolated() && origin.is_none()
+            && !(retry_receipt_install || receipt_base.as_ref() == Some(&target))
+        {
+            self.unwatch_idle(store, doc);
+            return Ok(false);
+        }
         let mut move_watch = None;
         if origin.is_some() {
             move_watch = self
@@ -520,11 +573,15 @@ impl<'a> Publisher<'a> {
                 return Ok(false);
             }
         }
-        let mut index_before = store
-            .stock_index_page(doc, page)
-            .ok()
-            .flatten()
-            .filter(|indexed| hex::encode(indexed.sha256) == local);
+        let mut index_before = if self.destination.isolated() {
+            None
+        } else {
+            store
+                .stock_index_page(doc, page)
+                .ok()
+                .flatten()
+                .filter(|indexed| hex::encode(indexed.sha256) == local)
+        };
         let mut record = Publication {
             scope: parents,
             local_base: (base.sha256 != local).then(|| local.clone()),
@@ -568,7 +625,7 @@ impl<'a> Publisher<'a> {
                     }
                     let reserve =
                         before.len() + incoming.len() + marked.as_ref().map_or(0, Vec::len) + 4096;
-                    if record.canonical_install() {
+                    if self.destination.isolated() || record.canonical_install() {
                         record.staged = Some(staged.clone());
                     }
                     budget.write(dir, reserve as u64, || {
@@ -648,6 +705,7 @@ impl<'a> Publisher<'a> {
         journal: &Path,
         record: &mut Publication,
         scope: &impl Fn() -> Option<String>,
+        permit: Option<InstallPermit<'_>>,
     ) -> io::Result<()> {
         let (Some(origin), Some(capture)) = (&record.origin, &mut record.capture) else {
             return Ok(());
@@ -657,6 +715,7 @@ impl<'a> Publisher<'a> {
         }
         let current = || {
             self.witnessed.contains(key)
+                && (!self.destination.isolated() || permit.is_some_and(InstallPermit::is_current))
                 && self.editor.is_some_and(EditorProcess::is_current)
                 && self.same_pairing()
                 && scope().as_ref() == Some(&record.scope)
@@ -719,13 +778,21 @@ impl<'a> Publisher<'a> {
         record: &mut Publication,
         scope: &impl Fn() -> Option<String>,
     ) -> io::Result<bool> {
-        if record.editor_notified && record.stock_requested {
+        let isolated = self.destination.isolated();
+        let link = self.destination.notifications();
+        if record.editor_notified && (isolated || record.stock_requested) {
             return Ok(true);
         }
         let installed_sha = record.installed_sha().to_owned();
         let canonical = record.canonical_install();
         let marked_origin = record.origin.is_some() && !record.canonical_origin();
-        let device_generation = if canonical {
+        let isolation_permit = if isolated {
+            let Some(permit) = link.first_creation().await else { return Ok(false) };
+            Some(permit)
+        } else {
+            None
+        };
+        let device_generation = if canonical || isolated {
             let (bytes, stamp) = store.read_paired_page(doc, page)?;
             if !record.names_install(&sha256_hex(&bytes), &stamp) {
                 return Ok(false);
@@ -739,14 +806,16 @@ impl<'a> Publisher<'a> {
             self.same_pairing()
                 && scope().as_ref() == Some(&expected_scope)
                 && (!canonical || self.editor.is_some_and(EditorProcess::is_current))
+                && isolation_permit.as_ref().is_none_or(EditorCreationPermit::is_current)
                 && store
                     .read_paired_page(doc, page)
                     .is_ok_and(|(bytes, stamp)| {
-                        sha256_hex(&bytes) == installed_sha && (!canonical || device_generation.as_ref() == Some(&stamp))
+                        sha256_hex(&bytes) == installed_sha
+                            && device_generation.as_ref().is_none_or(|expected| expected == &stamp)
                     })
         };
         if !current()
-            || self.notifications.ready().await.is_none()
+            || (!isolated && link.ready().await.is_none())
             || store
                 .certify_paired_page(doc, page, &installed_sha)
                 .await
@@ -757,7 +826,7 @@ impl<'a> Publisher<'a> {
         }
         if !record.editor_notified {
             if !matches!(
-                tokio::time::timeout(Duration::from_secs(2), self.notifications.editor(doc, page, &current))
+                tokio::time::timeout(Duration::from_secs(2), link.editor(doc, page, &current))
                     .await,
                 Ok(Ok(()))
             ) {
@@ -771,13 +840,13 @@ impl<'a> Publisher<'a> {
         }
         // A later canonical install requests stock sync. Avoid advertising
         // the temporary enrollment marker with a supplemental stock request.
-        if marked_origin {
+        if isolated || marked_origin {
             return Ok(true);
         }
         if !record.stock_requested
             && current()
             && matches!(
-                tokio::time::timeout(Duration::from_secs(3), self.notifications.stock(doc, &current)).await,
+                tokio::time::timeout(Duration::from_secs(3), link.stock(doc, &current)).await,
                 Ok(Ok(()))
             )
         {
@@ -1113,7 +1182,7 @@ pub(crate) async fn test_publish(
         serde_json::to_vec(&previous).unwrap(),
     )
     .unwrap();
-    let mut publisher = Publisher::new(&config_path, &config_bytes, identity, notifications);
+    let mut publisher = Publisher::new(&config_path, &config_bytes, identity, Destination::Shared(notifications));
     let checkpoint = || recovery::Checkpoint {
         version: 1,
         etag: "fixture".into(),
@@ -1189,7 +1258,7 @@ pub(crate) async fn test_publish(
                 checkpoint(),
                 &mut budget,
                 tokio::time::Instant::now() + RECOVERY_TIMEOUT,
-                Some(permit),
+                Some(InstallPermit::Shared(permit)),
             )
             .await;
         if phase == 1 {
@@ -1421,7 +1490,7 @@ async fn test_live_merge(store: &Store, notices: &PageNotifications, doc: &str, 
         .build()
         .unwrap();
     let journal = dir.join("paired-publication.json");
-    let new_publisher = || Publisher::new(config_path, &config_bytes, identity.clone(), notices);
+    let new_publisher = || Publisher::new(config_path, &config_bytes, identity.clone(), Destination::Shared(notices));
     let mut publisher = new_publisher();
     let (permit, _keep_permit) = StockInstallPermit::fixture();
     let mut etag = None;
@@ -1442,7 +1511,7 @@ async fn test_live_merge(store: &Store, notices: &PageNotifications, doc: &str, 
             checkpoint,
             cloud.recovery_budget.as_mut().unwrap(),
             tokio::time::Instant::now() + RECOVERY_TIMEOUT,
-            Some(&permit),
+            Some(InstallPermit::Shared(&permit)),
         )
         .await
         .unwrap();
@@ -1512,7 +1581,7 @@ async fn test_live_merge(store: &Store, notices: &PageNotifications, doc: &str, 
             merged,
             cloud.recovery_budget.as_mut().unwrap(),
             tokio::time::Instant::now() + RECOVERY_TIMEOUT,
-            Some(&permit),
+            Some(InstallPermit::Shared(&permit)),
         )
         .await
         .unwrap();

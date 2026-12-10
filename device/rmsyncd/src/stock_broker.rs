@@ -1236,6 +1236,10 @@ pub(crate) struct EditorCreationPermit {
 }
 
 impl EditorCreationPermit {
+    pub(crate) fn editor(&self) -> EditorProcess {
+        self.editor
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         let library = &self.isolation.library;
         !self.admission.is_closed()
@@ -1367,6 +1371,7 @@ pub(crate) async fn observe(
     create_in_editor: bool,
     create_in_stock: bool,
     stage_editor_pages: bool,
+    publish_live_editor: bool,
     publish_stock_ink: bool,
     cloud_approval: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1490,6 +1495,7 @@ pub(crate) async fn observe(
             let editor_return = editor_writes.clone().map(|writes| (writes, Some(broker.editor)));
             let stock_return = sender.as_ref().filter(|_| publish_stock_ink).map(|(writes, _)| (writes.clone(), None));
             let recovery_home = capture.as_ref().map(|(_, editor_state, _, _)| editor_state.clone());
+            let isolated_editor = publish_live_editor.then_some(&notifications);
             let collect = async {
                 if let (Some(isolation), Some((editor_events, editor_state, stock_state, pairing))) = (isolation, capture) {
                     let stock = &isolation.library;
@@ -1508,7 +1514,17 @@ pub(crate) async fn observe(
                 async {
                     tokio::select! {
                         result = collect => result,
-                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().filter(|_| publish_pages).map(|(writes, sender)| (writes.as_ref(), sender)), editor_writes.as_deref(), first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained)), mirror.as_deref().zip(sender.as_ref().map(|(_, sender)| sender))) => unreachable!(),
+                        _ = crate::cloud::paired::stage(
+                            library,
+                            config,
+                            (publish_pages && sender.is_none()).then_some(&notifications),
+                            isolated_editor,
+                            recovery_home.as_deref(),
+                            sender.as_ref().filter(|_| publish_pages).map(|(writes, sender)| (writes.as_ref(), sender)),
+                            editor_writes.as_deref(),
+                            first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained)),
+                            mirror.as_deref().zip(sender.as_ref().map(|(_, sender)| sender)),
+                        ) => unreachable!(),
                     }
                 },
                 async {

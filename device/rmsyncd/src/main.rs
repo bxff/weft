@@ -414,6 +414,14 @@ async fn main() {
         std::process::exit(78);
     }
 
+    if flag("--paired-live-editor")
+        && !(flag("--apply-stock-migration") && flag("--paired-page-publication")
+            && !flag("--stage-editor-pages"))
+    {
+        eprintln!("rmsyncd: --paired-live-editor requires isolated page publication without startup editor return");
+        std::process::exit(78);
+    }
+
     if flag("--stage-editor-pages")
         && !(flag("--stock-broker") && flag("--apply-stock-migration"))
     {
@@ -459,7 +467,7 @@ async fn main() {
                         observed: observed.into(), observed_sha256,
                     }
                 });
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations"), flag("--stage-editor-pages"), flag("--publish-stock-ink"), stock_cloud.as_deref()).await {
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations"), flag("--stage-editor-pages"), flag("--paired-live-editor"), flag("--publish-stock-ink"), stock_cloud.as_deref()).await {
                     eprintln!("stock broker stopped: {error}");
                     if stock_cloud.is_some()
                         && error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)

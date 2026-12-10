@@ -50,6 +50,7 @@ pub(crate) async fn stage(
     library: &Path,
     config_path: &Path,
     notifications: Option<&crate::stock_broker::PageNotifications>,
+    isolated_editor: Option<&crate::stock_broker::PageNotifications>,
     recovery_home: Option<&Path>,
     stock: Option<StockPublication<'_>>,
     editor_startup: Option<&crate::stock_broker::RelayWrites>,
@@ -57,7 +58,7 @@ pub(crate) async fn stage(
     mirror: Option<StockDelivery<'_>>,
 ) -> ! {
     loop {
-        if let Err(error) = run(library, config_path, notifications, recovery_home, stock, editor_startup, first, mirror).await {
+        if let Err(error) = run(library, config_path, notifications, isolated_editor, recovery_home, stock, editor_startup, first, mirror).await {
             eprintln!("paired inbox: {error}; retrying");
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -69,6 +70,7 @@ async fn run(
     library: &Path,
     config_path: &Path,
     notifications: Option<&crate::stock_broker::PageNotifications>,
+    isolated_editor: Option<&crate::stock_broker::PageNotifications>,
     recovery_home: Option<&Path>,
     stock: Option<StockPublication<'_>>,
     editor_startup: Option<&crate::stock_broker::RelayWrites>,
@@ -129,7 +131,9 @@ async fn run(
         Arc::default(),
     );
     let mut publisher = notifications
-        .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity.clone(), link));
+        .map(publication::Destination::Shared)
+        .or_else(|| isolated_editor.map(publication::Destination::Isolated))
+        .map(|destination| publication::Publisher::new(config_path, &config_bytes, legacy_identity.clone(), destination));
     let mut stock_pages = stock.map(|(writes, sender)| {
         stock_publication::Publisher::new(writes, Some(sender), config_path, &legacy_identity)
     });

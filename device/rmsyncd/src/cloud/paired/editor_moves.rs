@@ -22,11 +22,20 @@ pub(in crate::cloud::paired) struct Moves {
 
 #[derive(Default)]
 struct State {
-    pages: HashMap<(i32, String), u8>,
+    pages: HashMap<(i32, String), Transition>,
     from: HashMap<u32, (i32, String)>,
 }
 
-const INVALID: u8 = u8::MAX;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transition {
+    Armed,
+    Installed,
+    BackingUp(u32),
+    BackedUp,
+    Saved,
+    Invalid,
+}
+
 const MASK: u32 = libc::IN_MOVED_FROM
     | libc::IN_MOVED_TO
     | libc::IN_CREATE
@@ -57,13 +66,13 @@ impl Moves {
         if wd < 0 {
             return Err(io::Error::last_os_error());
         }
-        state.pages.insert((wd, page.to_owned()), 0);
+        state.pages.insert((wd, page.to_owned()), Transition::Armed);
         Ok(wd)
     }
 
     pub(in crate::cloud::paired) fn witnessed(&self, wd: i32, page: &str) -> bool {
         let mut state = self.inner.lock().unwrap();
-        self.drain(&mut state).is_ok() && state.pages.get(&(wd, page.to_owned())) == Some(&2)
+        self.drain(&mut state).is_ok() && state.pages.get(&(wd, page.to_owned())) == Some(&Transition::Saved)
     }
 
     pub(in crate::cloud::paired) fn remove(&self, wd: i32, page: &str) {
@@ -121,7 +130,7 @@ impl State {
         {
             for ((wd, _), stage) in &mut self.pages {
                 if event.wd < 0 || event.wd == *wd {
-                    *stage = INVALID;
+                    *stage = Transition::Invalid;
                 }
             }
             self.from.clear();
@@ -142,18 +151,67 @@ impl State {
         let Some(stage) = self.pages.get_mut(&(event.wd, page.to_owned())) else {
             return;
         };
-        if suffix == ".remote" {
-            *stage = INVALID;
-        } else if suffix.is_empty() {
-            *stage = match (*stage, source) {
-                (0, Some((wd, from)))
-                    if wd == event.wd && from.starts_with(crate::store::DURABLE_TEMP_PREFIX) =>
-                {
-                    1
+        let canonical = || format!("{page}.rm");
+        match suffix {
+            ".remote" => *stage = Transition::Invalid,
+            ".backup" if matches!(*stage, Transition::BackingUp(_)) => {
+                *stage = match (*stage, source) {
+                    (Transition::BackingUp(cookie), Some((wd, from)))
+                        if event.wd == wd && event.cookie == cookie && from == canonical() =>
+                    {
+                        Transition::BackedUp
+                    }
+                    _ => Transition::Invalid,
+                };
+            }
+            "" => {
+                *stage = match (*stage, source) {
+                    (Transition::Armed, Some((wd, from)))
+                        if wd == event.wd && from.starts_with(crate::store::DURABLE_TEMP_PREFIX) =>
+                    {
+                        Transition::Installed
+                    }
+                    (Transition::Installed, _) if event.mask & libc::IN_MOVED_FROM != 0 => {
+                        Transition::BackingUp(event.cookie)
+                    }
+                    (Transition::Installed | Transition::BackedUp, Some((wd, from)))
+                        if wd == event.wd && from == format!("{page}.rm.tmp") =>
+                    {
+                        Transition::Saved
+                    }
+                    _ => Transition::Invalid,
                 }
-                (1, Some((wd, from))) if wd == event.wd && from == format!("{page}.rm.tmp") => 2,
-                _ => INVALID,
-            };
+            }
+            _ => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn observes_editor_backup_and_rename_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let moves = Moves::new().unwrap();
+        let wd = moves.arm(path, "page").unwrap();
+        let staged = path.join(format!("{}fixture", crate::store::DURABLE_TEMP_PREFIX));
+        fs::write(&staged, b"published").unwrap();
+        let page = path.join("page.rm");
+        fs::rename(staged, &page).unwrap();
+
+        let temp = path.join("page.rm.tmp");
+        fs::write(&temp, b"editor").unwrap();
+        fs::rename(&page, path.join("page.rm.backup")).unwrap();
+        fs::rename(&temp, &page).unwrap();
+        assert!(moves.witnessed(wd, "page"));
+
+        fs::write(&temp, b"later save").unwrap();
+        fs::rename(&page, path.join("page.rm.backup")).unwrap();
+        fs::rename(&temp, page).unwrap();
+        assert!(!moves.witnessed(wd, "page"));
     }
 }
