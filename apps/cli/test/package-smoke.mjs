@@ -28,7 +28,7 @@ try {
     const bin = join(consumer, 'node_modules/.bin/weft')
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
-    for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup', 'verify-native-capture']) {
+    for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup', 'restore', 'verify-native-capture']) {
         assert.ok(help.includes(subcommand))
     }
     assert.throws(
@@ -36,6 +36,7 @@ try {
         error => error.status === 1 && /^Usage: weft backup --output NEW_FOLDER/m.test(error.stderr),
         'packed backup should load its implementation and ZIP dependency',
     )
+    assert.match(run(bin, ['restore', '--help'], consumer), /weft restore --input BACKUP_FOLDER/)
     const dryRelink = run(join(consumer, 'node_modules/.bin/weft'), [
         'link', '--cloud', 'https://relay.example', '--token', 'test-token', '--dry-run',
     ], consumer)

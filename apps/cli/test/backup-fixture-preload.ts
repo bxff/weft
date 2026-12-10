@@ -8,8 +8,17 @@ import { basename } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 
 const directGet = http.get
+const directRequest = http.request
 mock.module('node:http', () => ({
     ...http,
+    request(url: string, options: http.RequestOptions, callback: (response: http.IncomingMessage) => void) {
+        const target = new URL(url)
+        if (target.origin !== 'http://10.11.99.1' || target.pathname !== '/upload' ||
+            options.method !== 'POST' || options.agent !== false) {
+            throw Error('Restore attempted a non-stock USB request')
+        }
+        return directRequest(new URL(target.pathname, process.env.WEFT_TEST_USB_FIXTURE), options, callback)
+    },
     get(url: string, options: http.RequestOptions, callback: (response: http.IncomingMessage) => void) {
         const target = new URL(url)
         if (target.origin !== 'http://10.11.99.1' || options.agent !== false) {

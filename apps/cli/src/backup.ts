@@ -1,15 +1,15 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
-import { get, type IncomingMessage } from 'node:http'
+import { get, request, type IncomingMessage, type RequestOptions } from 'node:http'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { addAbortSignal, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
 import { openPromise } from 'yauzl'
 
-const USB_ORIGIN = 'http://10.11.99.1'
-const USB_IMPORT_LIMIT = 100_000_000
+export const USB_ORIGIN = 'http://10.11.99.1'
+export const USB_IMPORT_LIMIT = 100_000_000
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const CONNECT_HELP =
     'Connect and unlock your tablet, then turn on USB web interface in Settings › General settings › Storage.'
@@ -61,7 +61,7 @@ export function bytes(n: number | bigint): string {
     return `${new Intl.NumberFormat('en').format(n)} bytes`
 }
 
-function display(path: string[]): string {
+export function displayStockPath(path: string[]): string {
     // Escape terminal control sequences and make ambiguous names (such as "Math/1") visible.
     return path.map((segment) => JSON.stringify(segment).replace(/[\u007f-\u009f\p{Cf}]/gu, (char) =>
         `\\u{${char.codePointAt(0)!.toString(16)}}`)).join(' / ')
@@ -123,23 +123,90 @@ async function showAvailableSpace(output: string, reported: bigint): Promise<big
     return available
 }
 
-function readUsb(origin: string, path: string, signal?: AbortSignal): Promise<IncomingMessage> {
-    // Only fixed-origin GETs, no proxy, cookies, discovery or redirects.
+function requestUsb(
+    origin: string, path: string, signal?: AbortSignal,
+    upload?: { parts: Buffer[]; headers: RequestOptions['headers'] },
+): Promise<IncomingMessage> {
+    // Fixed-origin requests with no proxy, cookies, discovery or redirects.
     return new Promise((resolveResponse, reject) => {
-        const req = get(origin + path, { agent: false, signal, headers: { 'Accept-Encoding': 'identity' } }, (response) => {
-            if (response.statusCode !== 200) {
+        const options: RequestOptions = {
+            agent: false, signal, headers: { 'Accept-Encoding': 'identity', ...upload?.headers },
+        }
+        const onResponse = (response: IncomingMessage) => {
+            const status = response.statusCode ?? 0
+            if (upload ? status < 200 || status >= 300 : status !== 200) {
                 response.destroy()
                 reject(Error(`USB interface returned HTTP ${response.statusCode}`))
                 return
             }
             resolveResponse(response)
-        })
+        }
+        const req = upload ? request(origin + path, { ...options, method: 'POST' }, onResponse)
+            : get(origin + path, options, onResponse)
         const connectTimer = setTimeout(() => req.destroy(Error('Could not connect to the stock USB interface')), 10_000)
         req.on('error', reject)
         req.on('response', () => clearTimeout(connectTimer))
         req.on('close', () => clearTimeout(connectTimer))
         req.on('socket', (socket) => socket.once('connect', () => clearTimeout(connectTimer)))
         req.setTimeout(30_000, () => req.destroy(Error('USB transfer timed out (30 seconds without data)')))
+        if (upload) {
+            for (const part of upload.parts) req.write(part)
+            req.end()
+        }
+    })
+}
+
+export async function uploadStockArchive(origin: string, filename: string, archive: Buffer, signal?: AbortSignal) {
+    // The filename comes from a validated local backup path and cannot contain
+    // header delimiters or control characters.
+    const boundary = `weft-${randomUUID()}`
+    const start = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`)
+    const end = Buffer.from(`\r\n--${boundary}--\r\n`)
+    const response = await requestUsb(origin, '/upload', signal, {
+        parts: [start, archive, end],
+        headers: {
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            'Content-Length': start.length + archive.length + end.length,
+            Origin: origin,
+            Referer: `${origin}/`,
+        },
+    })
+    for await (const _chunk of response) { /* Consume the response before reading the destination. */ }
+    if (!response.complete) throw Error('USB upload response was interrupted')
+}
+
+type StockFolderEntry = Omit<StockItem, 'sourcePath' | 'localPath'> & { name: string }
+
+export async function listStockFolder(origin: string, folderId: string, signal?: AbortSignal): Promise<StockFolderEntry[]> {
+    const response = await requestUsb(origin, `/documents/${folderId}`, signal)
+    const chunks: Buffer[] = []
+    let length = 0
+    for await (const chunk of response) {
+        length += chunk.length
+        if (length > 32 * 1024 * 1024) throw Error('USB folder listing is unexpectedly large')
+        chunks.push(chunk)
+    }
+    const rows: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (!Array.isArray(rows)) throw Error('USB interface did not return a folder listing')
+    const seen = new Set<string>()
+    return rows.map((row) => {
+        const name = row?.VisibleName ?? row?.VissibleName
+        if (!row || typeof row.ID !== 'string' || !UUID.test(row.ID) || typeof name !== 'string' ||
+            (row.Type !== 'CollectionType' && row.Type !== 'DocumentType')) {
+            throw Error('USB interface returned an unrecognized library entry')
+        }
+        const id = row.ID.toLowerCase()
+        if (seen.has(id) || (typeof row.Parent === 'string' && row.Parent.toLowerCase() !== folderId)) {
+            throw Error('The folder listing changed or returned the same item twice')
+        }
+        seen.add(id)
+        return {
+            id, name, kind: row.Type === 'CollectionType' ? 'folder' : 'document',
+            fileType: typeof row.fileType === 'string' ? row.fileType : null,
+            tabletBytes: byteEstimate(row.sizeInBytes),
+            revision: typeof row.Version === 'number' || typeof row.Version === 'string' ? row.Version : null,
+            modified: typeof row.ModifiedClient === 'string' ? row.ModifiedClient : null,
+        }
     })
 }
 
@@ -150,29 +217,11 @@ export async function scanStockLibrary(origin = USB_ORIGIN, signal?: AbortSignal
     for (let i = 0; i < pending.length; i++) {
         const folder = pending[i]!
         try {
-            const response = await readUsb(origin, `/documents/${folder.id}`, signal)
-            const chunks: Buffer[] = []
-            let length = 0
-            for await (const chunk of response) {
-                length += chunk.length
-                if (length > 32 * 1024 * 1024) throw Error('USB folder listing is unexpectedly large')
-                chunks.push(chunk)
-            }
-            const rows: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-            if (!Array.isArray(rows)) throw Error('USB interface did not return a folder listing')
             const used = new Set<string>()
-            for (const row of rows) {
-                const name = row?.VisibleName ?? row?.VissibleName
-                if (!row || typeof row.ID !== 'string' || !UUID.test(row.ID) || typeof name !== 'string' ||
-                    (row.Type !== 'CollectionType' && row.Type !== 'DocumentType')) {
-                    throw Error('USB interface returned an unrecognized library entry')
-                }
-                const id = row.ID.toLowerCase()
-                if (seen.has(id) || (typeof row.Parent === 'string' && row.Parent.toLowerCase() !== folder.id)) {
-                    throw Error('The folder listing changed or returned the same item twice')
-                }
+            for (const { name, ...item } of await listStockFolder(origin, folder.id, signal)) {
+                const { id, kind } = item
+                if (seen.has(id)) throw Error('The folder listing changed or returned the same item twice')
                 seen.add(id)
-                const kind = row.Type === 'CollectionType' ? 'folder' : 'document'
                 const sourcePath = [...folder.path, name]
                 const leaf = safeName(name)
                 const ext = kind === 'document' ? '.rmdoc' : ''
@@ -182,17 +231,11 @@ export async function scanStockLibrary(origin = USB_ORIGIN, signal?: AbortSignal
                 }
                 used.add(local.normalize('NFKC').toLowerCase())
                 const localPath = `${folder.local}/${local}`
-                result.push({
-                    id, kind, sourcePath, localPath,
-                    fileType: typeof row.fileType === 'string' ? row.fileType : null,
-                    tabletBytes: byteEstimate(row.sizeInBytes),
-                    revision: typeof row.Version === 'number' || typeof row.Version === 'string' ? row.Version : null,
-                    modified: typeof row.ModifiedClient === 'string' ? row.ModifiedClient : null,
-                })
+                result.push({ ...item, sourcePath, localPath })
                 if (kind === 'folder') pending.push({ id, path: sourcePath, local: localPath })
             }
         } catch (error) {
-            const name = folder.path.length ? display(folder.path) : 'My files'
+            const name = folder.path.length ? displayStockPath(folder.path) : 'My files'
             throw Error(`Could not list ${name}: ${describe(error)}. ${CONNECT_HELP}`)
         }
     }
@@ -256,7 +299,7 @@ async function exportDocument(origin: string, output: string, document: StockIte
     const destination = join(output, document.localPath)
     const temporary = join(output, `.${document.id}.partial`)
     try {
-        const response = await readUsb(origin, `/download/${document.id}/rmdoc`, signal)
+        const response = await requestUsb(origin, `/download/${document.id}/rmdoc`, signal)
         const hash = createHash('sha256')
         const checksum = new Transform({
             transform(chunk, _encoding, done) {
@@ -305,7 +348,7 @@ export async function backupLibrary(options: {
     const available = output ? await showAvailableSpace(output, reported) : null
     if (options.dryRun) {
         for (const document of documents) {
-            console.log(`  ${display(document.sourcePath)}: ${document.tabletBytes === null ? 'unknown size' : bytes(document.tabletBytes) + ' on tablet'}`)
+            console.log(`  ${displayStockPath(document.sourcePath)}: ${document.tabletBytes === null ? 'unknown size' : bytes(document.tabletBytes) + ' on tablet'}`)
         }
         console.log('Scan only: no archives downloaded. Do not reset based on this scan.')
         return 'scan'
@@ -356,7 +399,7 @@ export async function saveStockBackup(options: {
     let overLimit = 0
     const results: SavedDocument[] = []
     for (const [index, document] of documents.entries()) {
-        const prefix = `[${index + 1}/${documents.length}] ${display(document.sourcePath)}`
+        const prefix = `[${index + 1}/${documents.length}] ${displayStockPath(document.sourcePath)}`
         try {
             const archive = await exportDocument(origin, output, document, signal)
             const { archiveBytes } = archive
