@@ -661,6 +661,95 @@ test("paired creations bind complete unknown documents to their exact ordered pa
   }
 });
 
+test("paired page lists preserve concurrent native additions and require an exact intermediate offer echo", async () => {
+  const previousDev = process.env.CLOUD_DEV_USER;
+  process.env.CLOUD_DEV_USER = "1";
+  const server = startCloud({ port: 0 });
+  const user = "paired-page-lists";
+  const token = server.store.mintDeviceToken(user, "tablet");
+  const sibling = server.store.mintDeviceToken(user, "sibling");
+  const doc = crypto.randomUUID();
+  const [a, b, c, added, native] = Array.from({ length: 5 }, () => crypto.randomUUID()) as [string, string, string, string, string];
+  const book = (order: string[], lastModified = Date.now() + 1000) => ({
+    id: doc, type: "notebook", name: "Notebook", parent: "", lastModified,
+    pages: order.map(id => ({ id, template: "Blank" })),
+  });
+  let revision = "0";
+  const scope = server.store.syncExclusionsRevision(user);
+  const request = (path: string, method: string, headers: Record<string, string>, body?: object) =>
+    server.fetch(new Request(`http://localhost/api/${path}`, {
+      method, headers, ...(body && { body: JSON.stringify(body) }),
+    }));
+  const browser = (path: string, method: string, body: object) =>
+    request(path, method, { authorization: `Bearer dev:${user}`, "content-type": "application/json" }, body);
+  const device = (path: string, method = "GET", body?: object, etag?: string) => request(path, method, {
+    "x-device-token": token, "x-weft-inventory-base": revision, "x-weft-catalogue-exclusions": scope,
+    ...(etag === undefined ? {} : { "if-match": etag }),
+  }, body);
+  const report = async (order: string[], hash: string, echo?: string) => {
+    const reply = await device("paired/catalogue", "PUT", {
+      documents: [book(order)], nativeNotebookContents: { [doc]: hash },
+      ...(echo && { nativeNotebookOrderEchoes: { [doc]: echo } }),
+    });
+    expect(reply.status).toBe(200);
+    revision = reply.headers.get("x-weft-inventory-revision")!;
+  };
+  const path = `paired/page-lists/${doc}`;
+  const hashA = "a".repeat(64), hashB = "b".repeat(64), hashC = "c".repeat(64);
+  try {
+    await report([a, b, c], hashA);
+    const siblingReport = (base: string, order: string[], echo?: string) => request("paired/catalogue", "PUT", {
+      "x-device-token": sibling, "x-weft-inventory-base": base, "x-weft-catalogue-exclusions": scope,
+    }, {
+      documents: [book(order)], nativeNotebookContents: { [doc]: hashA },
+      ...(echo && { nativeNotebookOrderEchoes: { [doc]: echo } }),
+    });
+    const siblingStart = await siblingReport("0", [a, b, c]);
+    expect(siblingStart.status).toBe(200);
+    expect(await (await device("paired/page-lists")).json()).toEqual({ documents: [] });
+    expect((await browser(`documents/${doc}/pages`, "POST", { id: added })).status).toBe(201);
+    expect((await browser("documents", "PUT", { documents: [book([b, a, c, added])] })).status).toBe(200);
+    const offer = await device(path);
+    const issued = offer.headers.get("etag")!;
+    const first = await offer.json();
+    expect(first).toMatchObject({
+      doc, previous: [a, b, c], previousSha256: hashA, order: [b, a, c, added],
+      pages: [{ id: added, template: "Blank", assets: [] }],
+    });
+    expect((await device(path, "GET", undefined, issued)).headers.get("etag")).toBe(issued);
+
+    const target = [a, c, added, b];
+    expect((await browser("documents", "PUT", { documents: [book(target)] })).status).toBe(200);
+    expect((await device(path, "GET", undefined, issued)).status).toBe(412);
+    const siblingEcho = await siblingReport(siblingStart.headers.get("x-weft-inventory-revision")!, [b, a, c, added], issued);
+    expect(siblingEcho.status).toBe(200);
+    expect((await request(path, "GET", {
+      "x-device-token": sibling, "x-weft-inventory-base": siblingEcho.headers.get("x-weft-inventory-revision")!,
+      "x-weft-catalogue-exclusions": scope,
+    })).status).toBe(404);
+    const nativeBytes = RmDocument.empty(crypto.randomUUID()).serialize();
+    server.store.putPage(user, doc, native, "", nativeBytes, "tablet");
+    await report([c, b, a, native], hashC);
+    expect(JSON.parse(server.store.getDocuments(user)).documents[0].pages.map((page: { id: string }) => page.id))
+      .toEqual([...target, native]);
+    expect(await (await device("paired/page-lists")).json()).toEqual({ documents: [] });
+
+    await report([b, a, c, added], hashB, '"not-an-issued-etag"');
+    expect((await device(path)).status).toBe(404);
+    await report([b, a, c, added], hashB, issued);
+    expect(await (await device(path)).json()).toMatchObject({
+      previous: [b, a, c, added], previousSha256: hashB, order: [...target, native], pages: [{ id: native }],
+    });
+    expect((await browser("documents", "PUT", { documents: [book([a, c, added, native], Date.now() + 2000)] })).status).toBe(200);
+    expect(await (await device("paired/page-lists")).json()).toEqual({ documents: [] });
+  } finally {
+    server.stop();
+    server.store.close();
+    if (previousDev === undefined) delete process.env.CLOUD_DEV_USER;
+    else process.env.CLOUD_DEV_USER = previousDev;
+  }
+});
+
 test("an EMPTY authoritative push never wipes the library (malformed body / factory-reset guard)", () => {
   const s = freshStore();
   put(s, [

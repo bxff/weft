@@ -11,9 +11,9 @@ use std::fs::File;
 use std::io::Write;
 
 const LIST: &str = "/api/paired/creations";
-const MANIFEST_LIMIT: usize = 2 << 20;
-const PAGE_LIMIT: u64 = 32 << 20;
-const BUNDLE_LIMIT: u64 = recovery::STORAGE_LIMIT;
+pub(super) const MANIFEST_LIMIT: usize = 2 << 20;
+pub(super) const PAGE_LIMIT: u64 = 32 << 20;
+pub(super) const BUNDLE_LIMIT: u64 = recovery::STORAGE_LIMIT;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,21 +69,24 @@ struct Pending {
     editor_notified: bool,
 }
 
-struct Relay<'a> {
+pub(super) struct Relay<'a> {
     client: &'a reqwest::Client,
     config: &'a CloudConfig,
     revision: &'a str,
     scope: String,
 }
 
-impl Relay<'_> {
+impl<'a> Relay<'a> {
+    pub(super) fn new(client: &'a reqwest::Client, config: &'a CloudConfig, revision: &'a str, excluded: &HashSet<String>) -> io::Result<Self> {
+        Ok(Self { client, config, revision, scope: catalogue_scope_digest(excluded)? })
+    }
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
         self.client
             .get(format!("{}{path}", self.config.url))
             .header("x-device-token", &self.config.token)
     }
 
-    fn offer(&self, path: &str) -> reqwest::RequestBuilder {
+    pub(super) fn offer(&self, path: &str) -> reqwest::RequestBuilder {
         self.get(path)
             .header(INVENTORY_BASE, self.revision)
             .header(CATALOGUE_SCOPE, &self.scope)
@@ -126,12 +129,7 @@ impl Creations {
         may_stage: &impl Fn() -> bool,
         same_pairing: &impl Fn() -> bool,
     ) -> io::Result<bool> {
-        let relay = Relay {
-            client,
-            config,
-            revision,
-            scope: catalogue_scope_digest(excluded)?,
-        };
+        let relay = Relay::new(client, config, revision, excluded)?;
         let mut pending = fs::read_dir(directory)?
             .filter_map(Result::ok)
             .filter_map(|entry| entry.file_name().into_string().ok())
@@ -189,7 +187,7 @@ impl Creations {
     }
 }
 
-fn after<'a>(documents: &'a [String], previous: Option<&str>) -> impl Iterator<Item = &'a String> {
+pub(super) fn after<'a>(documents: &'a [String], previous: Option<&str>) -> impl Iterator<Item = &'a String> {
     let start = previous
         .and_then(|previous| documents.iter().position(|id| id == previous))
         .map_or(0, |index| index + 1);
@@ -212,16 +210,7 @@ async fn stage(
     if !reply.status().is_success() {
         return Ok(false);
     }
-    let Some(etag) = tag(&reply) else {
-        return Ok(false);
-    };
-    let Some(body) = bounded_body(reply, MANIFEST_LIMIT).await else {
-        return Ok(false);
-    };
-    if etag != format!("\"{}\"", crate::store::sha256_hex(&body)) {
-        return Ok(false);
-    }
-    let offer: Offer = serde_json::from_slice(&body)?;
+    let Some((etag, offer)) = decode_offer::<Offer>(reply).await? else { return Ok(false); };
     if offer.document.id != doc
         || !store.permitted_parent(doc, &offer.document.parent, excluded)
         || !same_pairing()
@@ -507,7 +496,7 @@ async fn resume(
     Ok(())
 }
 
-fn complete(stage: &Path, directory: &Path, permit: impl FnOnce() -> bool) -> io::Result<()> {
+pub(super) fn complete(stage: &Path, directory: &Path, permit: impl FnOnce() -> bool) -> io::Result<()> {
     if permit() {
         fs::remove_dir_all(stage)?;
         sync_directory(directory)?;
@@ -515,7 +504,7 @@ fn complete(stage: &Path, directory: &Path, permit: impl FnOnce() -> bool) -> io
     Ok(())
 }
 
-async fn download(
+pub(super) async fn download(
     relay: &Relay<'_>,
     url: &str,
     path: &Path,
@@ -566,7 +555,14 @@ async fn download(
     Ok(())
 }
 
-fn tag(reply: &reqwest::Response) -> Option<String> {
+pub(super) async fn decode_offer<T: serde::de::DeserializeOwned>(reply: reqwest::Response) -> io::Result<Option<(String, T)>> {
+    let Some(etag) = tag(&reply) else { return Ok(None); };
+    let Some(body) = bounded_body(reply, MANIFEST_LIMIT).await else { return Ok(None); };
+    if etag != format!("\"{}\"", crate::store::sha256_hex(&body)) { return Ok(None); }
+    Ok(Some((etag, serde_json::from_slice(&body)?)))
+}
+
+pub(super) fn tag(reply: &reqwest::Response) -> Option<String> {
     let value = reply.headers().get("etag")?.to_str().ok()?;
     recovery::is_digest(value.strip_prefix('"')?.strip_suffix('"')?).then(|| value.to_owned())
 }
@@ -586,7 +582,7 @@ fn occupied(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn resident_bytes(path: &Path, depth: usize) -> io::Result<u64> {
+pub(super) fn resident_bytes(path: &Path, depth: usize) -> io::Result<u64> {
     if depth > 3 {
         return Err(unavailable());
     }

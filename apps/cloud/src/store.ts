@@ -98,7 +98,21 @@ type DeviceMetadataReport = {
   lastModified: number;
   agreedParent?: { parent: string; sha256?: string };
   parentOffers?: { source: string; destination: string; stamp: number }[];
+  notebookOrder?: { observed?: string[]; agreed?: string[]; sha256?: string; offers?: { etag: string; order: string[] }[] };
 };
+
+const pairedCatalogueId = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+const samePageOrder = (left: readonly string[], right: readonly string[]) =>
+  left.length === right.length && left.every((id, index) => id === right[index]);
+const pairedContentDigest = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+function pairedNotebookOrder(doc: { type?: unknown; pages?: unknown }) {
+  const ids = notebookPageIds(doc);
+  if (!ids?.every(pairedCatalogueId) || (doc.pages as { deleted?: unknown }[]).some(page => page.deleted)) return null;
+  return ids;
+}
 
 type AssetGeneration = { generation: number; token: string };
 type AssetGenerationRecord = AssetGeneration & { fingerprint: string; root: string };
@@ -518,7 +532,7 @@ type RetainedPayloadRow = Record<string, SQLQueryBindings>;
 
 type NativeOriginCatalogueEntry = {
   id: string; type: string; parent: string; deleted?: boolean;
-  pages: { id: string; deleted?: boolean }[];
+  pages: { id: string; deleted?: boolean; template?: string }[];
 };
 
 function nativeOriginCatalogue(json: string) {
@@ -532,6 +546,22 @@ function nativeOriginCatalogue(json: string) {
     if (typeof entry?.id === "string") entries.set(entry.id, entries.has(entry.id) ? null : entry);
   }
   return entries;
+}
+
+function pairedCatalogueDepth(entries: ReturnType<typeof nativeOriginCatalogue>, id: string,
+  excluded: ReadonlySet<string>, unavailable: object,
+) {
+  if (!pairedCatalogueId(id)) return null;
+  const visited = new Set<string>();
+  for (let current = id; current !== ""; ) {
+    const entry = entries.get(current);
+    if (!pairedCatalogueId(current) || !entry || entry.deleted || excluded.has(current) ||
+        Object.hasOwn(unavailable, current) || (current !== id && entry.type !== "folder") ||
+        visited.has(current) || typeof entry.parent !== "string") return null;
+    visited.add(current);
+    current = entry.parent;
+  }
+  return visited.size;
 }
 
 function nativeOriginLivePages(entries: ReturnType<typeof nativeOriginCatalogue>, doc: string) {
@@ -6017,7 +6047,7 @@ export class CloudStore {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeBlankTemplates?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; nativeMetadataSha256?: unknown; excludedInfo?: unknown } => {
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeBlankTemplates?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; nativeMetadataSha256?: unknown; nativeNotebookContents?: unknown; nativeNotebookOrderEchoes?: unknown; excludedInfo?: unknown } => {
       try { return JSON.parse(json) ?? {}; }
       catch { return {}; }
     };
@@ -6037,6 +6067,11 @@ export class CloudStore {
     const incoming = parseDocs(report.documents).filter(isDoc);
     const metadataProofs = preserveAbsent && report.nativeMetadataSha256 && typeof report.nativeMetadataSha256 === "object"
       ? new Map(Object.entries(report.nativeMetadataSha256)) : new Map<string, unknown>();
+    const contentProofs = preserveAbsent && report.nativeNotebookContents && typeof report.nativeNotebookContents === "object"
+      ? new Map(Object.entries(report.nativeNotebookContents)) : new Map<string, unknown>();
+    const orderEchoes = preserveAbsent && report.nativeNotebookOrderEchoes && typeof report.nativeNotebookOrderEchoes === "object"
+      ? new Map(Object.entries(report.nativeNotebookOrderEchoes)) : new Map<string, unknown>();
+    const reportedNotebookOrders = new Map<string, string[] | null>();
     const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents);
     const deletedSidecar = deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
       ? new Map(Object.entries(report.nativeDeletedPages)) : new Map<string, unknown>();
@@ -6174,9 +6209,19 @@ export class CloudStore {
         // restore a natively retired page, or erase the last live page.
         const requested = !deviceKey && nextWins
           ? notebookPageIds(next)?.filter(pid => !deleted.has(pid)) : undefined;
+        const previousOrder = previousReport?.notebookOrder;
+        const agreed = previousOrder?.agreed;
+        const exactOrder = reported && pairedContentDigest(contentProofs.get(id));
+        const installedOffer = exactOrder && previousOrder?.offers?.some(offer =>
+          offer.etag === orderEchoes.get(id) && samePageOrder(offer.order, reported));
+        const divergentOrder = !!reported && (installedOffer || (agreed
+          ? !samePageOrder(current, agreed) && !samePageOrder(reported, agreed)
+          : !!exactOrder && !samePageOrder(current, reported)));
+        const nativeOrder = installedOffer && reported
+          ? reported.filter(page => current.includes(page) || agreed?.includes(page)) : reported;
         const catalogue = requested?.length
           ? requested
-          : mergeNotebookCatalogue(current, reported, priorReports?.get(id)?.pages, deleted, nativeDeletes);
+          : mergeNotebookCatalogue(current, nativeOrder, priorReports?.get(id)?.pages, deleted, nativeDeletes, divergentOrder);
         const preferred = nextWins ? nextPages : prevPages;
         out.type = "notebook";
         out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
@@ -6312,7 +6357,7 @@ export class CloudStore {
         const templates = Object.fromEntries([...pagesOf(d)].flatMap(([page, value]) =>
           typeof value.template === "string" && value.template
             ? [[`t:${page}`, value.template] as const] : []));
-        reportedMetadata.set(d.id, prior && lastModified < prior.lastModified ? prior : {
+        reportedMetadata.set(d.id, prior && lastModified < prior.lastModified ? { ...prior } : {
           name: typeof d.name === "string" ? d.name : prior?.name,
           parent: typeof d.parent === "string" ? d.parent : prior?.parent,
           ...(Object.keys(templates).length ? { templates } : {}),
@@ -6320,6 +6365,8 @@ export class CloudStore {
           ...(prior?.parentOffers && { parentOffers: prior.parentOffers }),
           lastModified,
         });
+        const order = pairedNotebookOrder(d);
+        reportedNotebookOrders.set(d.id, reportedNotebookOrders.has(d.id) ? null : order);
       }
       const catalogue = deviceKey ? notebookPageIds(d) : null;
       const deletedIds = deletedSidecar.get(d.id);
@@ -6519,6 +6566,33 @@ export class CloudStore {
     }
 
     if (deviceKey && incoming.length > 0) {
+      for (const [id, order] of reportedNotebookOrders) {
+        const metadata = reportedMetadata.get(id)!;
+        const prior = priorReports?.get(id)?.metadata?.notebookOrder;
+        const sha256 = contentProofs.get(id);
+        const final = merged.get(id);
+        if (final?.type !== "notebook") {
+          delete metadata.notebookOrder;
+          continue;
+        }
+        if (!prior && (!order || !pairedContentDigest(sha256))) continue;
+        const basis: NonNullable<DeviceMetadataReport["notebookOrder"]> = {
+          ...(prior?.agreed && { agreed: prior.agreed }),
+          ...(prior?.offers && { offers: prior.offers }),
+        };
+        metadata.notebookOrder = basis;
+        if (!order || !pairedContentDigest(sha256)) continue;
+        basis.observed = order;
+        const canonical = pairedNotebookOrder(final);
+        const echo = orderEchoes.get(id);
+        if ((canonical && samePageOrder(canonical, order)) ||
+            (prior?.agreed && samePageOrder(prior.agreed, order)) ||
+            prior?.offers?.some(offer => offer.etag === echo && samePageOrder(offer.order, order))) {
+          basis.agreed = order;
+          basis.sha256 = sha256;
+          if (!prior?.agreed || !samePageOrder(prior.agreed, order)) delete basis.offers;
+        }
+      }
       for (const doc of incoming) {
         const metadata = reportedMetadata.get(doc.id);
         const sha256 = metadataProofs.get(doc.id);
@@ -6589,6 +6663,73 @@ export class CloudStore {
     }).immediate();
   }
 
+  private pairedDocumentPage(user: string, doc: string, id: string) {
+    const recovered = this.readRecoveryPage(user, doc, id, null, null,
+      { omitNativeBytes: true, verifyNativeAssets: true })?.body;
+    // A missing native revision is not evidence of a blank page.
+    if (!recovered || !Array.isArray(recovered.overlay.shapes) || recovered.overlay.shapes.length ||
+        recovered.missingAssets.length) return null;
+    return { id, sha256: recovered.nativeSha256, assets: recovered.assets };
+  }
+
+  readPairedPageLists(user: string, token: string, deviceKey: string, base: string | null,
+    scope: string | null, expected: string | null, docId?: string,
+  ) {
+    return this.db.transaction(() => {
+      const inventory = this.deviceInventoryState(user, token);
+      if (!inventory?.paired || inventory.revision !== base || scope !== this.syncExclusionsRevision(user) ||
+          this.isAccountFenced(user)) return { status: "stale" } as const;
+      const row = this.db.query<{ json: string; retired: string }, [string]>(
+        "SELECT json, retired_notebook_pages AS retired FROM documents WHERE user_id=?",
+      ).get(user);
+      const catalogue = nativeOriginCatalogue(row?.json ?? "");
+      const excluded = this.catalogueExclusions([...catalogue.values()].filter(entry => entry !== null),
+        new Set(this.getSyncExclusions(user)));
+      const unavailable = this.retentionStates(user);
+      const reports = this.deviceReports(user, deviceKey);
+      const retired = JSON.parse(row?.retired ?? "{}") as Record<string, string[]>;
+      const candidate = (id: string) => {
+        const document = catalogue.get(id);
+        const metadata = reports.get(id)?.metadata;
+        const basis = metadata?.notebookOrder;
+        if (!document || !metadata || !basis?.agreed || !basis.observed || !basis.sha256 ||
+            !samePageOrder(basis.agreed, basis.observed) ||
+            pairedCatalogueDepth(catalogue, id, excluded, unavailable) === null) return null;
+        const order = pairedNotebookOrder(document);
+        if (!order || samePageOrder(basis.agreed, order)) return null;
+        const target = new Set(order);
+        if (basis.agreed.some(page => !target.has(page)) || retired[id]?.some(page => target.has(page))) return null;
+        return { document, metadata, basis, order, previous: basis.agreed, previousSha256: basis.sha256 };
+      };
+      if (docId === undefined) {
+        return { status: "listed", documents: [...reports.keys()].filter(id => candidate(id)) } as const;
+      }
+      const offer = candidate(docId);
+      if (!offer) return { status: "absent" } as const;
+      const existing = new Set(offer.previous);
+      const pages = [];
+      for (const { id, template } of offer.document.pages) {
+        if (existing.has(id)) continue;
+        const payload = this.pairedDocumentPage(user, docId, id);
+        if (!payload) return { status: "unsupported" } as const;
+        pages.push({ ...payload, ...(typeof template === "string" && template && { template }) });
+      }
+      const body = JSON.stringify({
+        doc: docId, previous: offer.previous, previousSha256: offer.previousSha256, order: offer.order, pages,
+      });
+      const etag = `"${sha256hex(Buffer.from(body))}"`;
+      if (expected !== null && expected !== etag) return { status: "changed" } as const;
+      const issued = offer.basis.offers ??= [];
+      if (!issued.some(offer => offer.etag === etag)) {
+        if (issued.length === 32) issued.shift();
+        issued.push({ etag, order: offer.order });
+        this.db.run("UPDATE device_doc_manifests SET reported_metadata=? WHERE user_id=? AND device=? AND doc=?",
+          [JSON.stringify(offer.metadata), user, deviceKey, docId]);
+      }
+      return { status: "ready", body, etag } as const;
+    }).immediate();
+  }
+
   readPairedCreations(user: string, token: string, deviceKey: string, base: string | null, scope: string | null, docId?: string) {
     return this.db.transaction(() => {
       const inventory = this.deviceInventoryState(user, token);
@@ -6602,27 +6743,13 @@ export class CloudStore {
       const excluded = this.catalogueExclusions(documents, new Set(this.getSyncExclusions(user)));
       const known = this.deviceManifest(user, deviceKey);
       const unavailable = this.retentionStates(user);
-      const uuid = (value: unknown): value is string =>
-        typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
-      const depth = (id: string) => {
-        const visited = new Set<string>();
-        for (let current = id; current !== ""; ) {
-          const entry = catalogue.get(current);
-          if (!uuid(current) || !entry || entry.deleted || excluded.has(current) ||
-              Object.hasOwn(unavailable, current) || (current !== id && entry.type !== "folder") ||
-              visited.has(current) || typeof entry.parent !== "string") return null;
-          visited.add(current);
-          current = entry.parent;
-        }
-        return visited.size;
-      };
       const candidate = (id: string) => {
         const document = catalogue.get(id) as (NativeOriginCatalogueEntry & {
           pdfPageMapVerified?: boolean; importedPdfSha256?: string; importedPdfPageCount?: number;
           pages: { id: string; deleted?: boolean; fileIndex?: number }[];
         }) | null | undefined;
         if (!document || known.has(id)) return null;
-        const level = depth(id);
+        const level = pairedCatalogueDepth(catalogue, id, excluded, unavailable);
         if (level === null) return null;
         if (document.type === "folder" || document.type === "notebook") return { document, level };
         if (document.type !== "pdf" || document.pdfPageMapVerified !== true) return null;
@@ -6649,17 +6776,13 @@ export class CloudStore {
         if (!Array.isArray(ordered) || !ordered.length) return { status: "unsupported" } as const;
         const seen = new Set<string>();
         for (const page of ordered) {
-          if (!uuid(page?.id) || page.deleted || retired.has(page.id) || seen.has(page.id)) return { status: "unsupported" } as const;
+          if (!pairedCatalogueId(page?.id) || page.deleted || retired.has(page.id) || seen.has(page.id)) return { status: "unsupported" } as const;
           if (selected.source && page.fileIndex !== undefined && (!Number.isSafeInteger(page.fileIndex) ||
               page.fileIndex < 0 || page.fileIndex >= selected.document.importedPdfPageCount!)) return { status: "unsupported" } as const;
           seen.add(page.id);
-          const recovered = this.readRecoveryPage(user, docId, page.id, null, null,
-            { omitNativeBytes: true, verifyNativeAssets: true })?.body;
-          // Current browser-created blank pages are seeded with real native
-          // bytes. An absent revision is not evidence of a blank page.
-          if (!recovered || !Array.isArray(recovered.overlay.shapes) || recovered.overlay.shapes.length ||
-              recovered.missingAssets.length) return { status: "unsupported" } as const;
-          pages.push({ id: page.id, sha256: recovered.nativeSha256, assets: recovered.assets });
+          const payload = this.pairedDocumentPage(user, docId, page.id);
+          if (!payload) return { status: "unsupported" } as const;
+          pages.push(payload);
         }
       }
       const { document, source } = selected;

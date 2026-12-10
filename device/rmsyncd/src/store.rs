@@ -18,6 +18,10 @@ mod paired_creation;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 pub(crate) use paired_creation::StagedCreation;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod paired_page_list;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) use paired_page_list::PageListOffer;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod qt_lock;
 #[cfg(any(test, all(feature = "paired-broker", target_os = "linux")))]
 mod stock_index;
@@ -91,6 +95,8 @@ pub struct DocEntry {
     pub native_deleted_pages: Vec<String>,
     #[serde(skip)]
     pub(crate) native_metadata_sha256: Option<String>,
+    #[serde(skip)]
+    pub(crate) native_notebook_content: Option<String>,
     #[serde(rename = "lastModified", skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<u64>,
     /// .metadata createdTime (epoch ms).
@@ -401,6 +407,7 @@ impl Store {
                     orientation: None,
                     native_deleted_pages: vec![],
                     native_metadata_sha256,
+                    native_notebook_content: None,
                     last_modified,
                     created_time,
                     last_opened: None,
@@ -412,16 +419,21 @@ impl Store {
             }
 
             let content_path = self.xochitl_dir.join(format!("{id}.content"));
-            let content = if paired {
-                let Ok(content) = read_inventory_file(&content_path, 32 << 20) else {
+            let (content, native_notebook_content) = if paired {
+                let Ok(raw) = read_inventory_bytes(&content_path, 32 << 20) else {
                     continue;
                 };
-                content
+                let Ok(content) = parse_inventory_object(&raw) else { continue; };
+                #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+                let proof = paired_page_list::live_order(&content).map(|_| sha256_hex(&raw));
+                #[cfg(not(all(feature = "paired-broker", target_os = "linux")))]
+                let proof = None;
+                (content, proof)
             } else {
-                std::fs::read_to_string(&content_path)
+                (std::fs::read_to_string(&content_path)
                     .ok()
                     .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or(serde_json::Value::Null)
+                    .unwrap_or(serde_json::Value::Null), None)
             };
 
             let kind = match content.get("fileType").and_then(|v| v.as_str()) {
@@ -494,6 +506,7 @@ impl Store {
                 orientation,
                 native_deleted_pages,
                 native_metadata_sha256,
+                native_notebook_content,
                 last_modified,
                 created_time,
                 last_opened,

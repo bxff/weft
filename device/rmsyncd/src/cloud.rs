@@ -3792,6 +3792,17 @@ async fn push_catalogue(
             Some((&doc.id, doc.native_metadata_sha256.as_ref()?))
         }).collect();
         body["nativeMetadataSha256"] = serde_json::json!(proofs);
+        let contents: std::collections::BTreeMap<_, _> = docs.iter().filter_map(|doc| {
+            Some((&doc.id, doc.native_notebook_content.as_ref()?))
+        }).collect();
+        if !contents.is_empty() {
+            body["nativeNotebookContents"] = serde_json::json!(contents);
+            #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+            if let Some(directory) = state_path.parent() {
+                let Some(echoes) = paired::page_list_echoes(directory, &docs) else { return false };
+                body["nativeNotebookOrderEchoes"] = serde_json::json!(echoes);
+            }
+        }
     }
     if !native_blank_templates.is_empty() {
         body["nativeBlankTemplates"] = serde_json::json!(native_blank_templates);
@@ -6816,6 +6827,7 @@ mod exclusion_tests {
             orientation: None,
             native_deleted_pages: vec![],
             native_metadata_sha256: None,
+            native_notebook_content: None,
             last_modified: None,
             created_time: None,
             last_opened: None,

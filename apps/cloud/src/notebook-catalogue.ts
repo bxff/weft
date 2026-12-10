@@ -18,7 +18,7 @@ export function notebookPageIds(doc: { type?: unknown; pages?: unknown }): strin
  * Retain deletion evidence across tablet replacement or re-pairing. */
 export function mergeNotebookCatalogue(
   current: string[], incoming: string[] | null, observed: string[] | undefined,
-  deleted: Set<string>, nativeDeletes: ReadonlySet<string>,
+  deleted: Set<string>, nativeDeletes: ReadonlySet<string>, preserveOrder = false,
 ): string[] {
   if (!incoming) return current;
   const known = new Set([...current, ...(observed ?? []), ...deleted]);
@@ -32,6 +32,7 @@ export function mergeNotebookCatalogue(
   if (!live.length && !additions.length) return current; // no empty/retired-only catalogue
   for (const id of removed) deleted.add(id);
 
+  if (preserveOrder) return live.concat(additions);
   if (current.length === observed.length && current.every((id, i) => id === observed[i]) &&
       live.every(id => received.has(id))) {
     return incoming.filter(id => !deleted.has(id)); // current, complete base: take the intentional order

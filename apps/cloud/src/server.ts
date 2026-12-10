@@ -1396,6 +1396,28 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // An older relay must reject paired reports rather than infer deletions.
       const pairedCatalogue = path === "/api/paired/catalogue";
       const inventoryRoute = path === "/api/documents" || pairedCatalogue;
+      const pairedPageList = /^\/api\/paired\/page-lists(?:\/([^/]+))?$/.exec(path);
+      if (pairedPageList && req.method === "GET") {
+        const headers = { "cache-control": "private, no-store" };
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const device = token ? deviceKeyOf(req) : null;
+        if (!token || !device) return json({ error: "requires device" }, 403, headers);
+        const id = pairedPageList[1];
+        if (id !== undefined && !isAuthority(id)) return json({ error: "invalid document" }, 400, headers);
+        const expected = id === undefined ? null : req.headers.get("if-match");
+        const result = store.readPairedPageLists(user, token, device, req.headers.get("x-weft-inventory-base"),
+          req.headers.get("x-weft-catalogue-exclusions"), expected, id);
+        if (result.status === "stale") return json({ error: "stale-inventory" }, 409, headers);
+        if (result.status === "listed") return json({ documents: result.documents }, 200, headers);
+        if (result.status !== "ready") {
+          if (expected !== null) return json({ error: "page list changed" }, 412, headers);
+          return result.status === "absent" ? json({ error: "page list unavailable" }, 404, headers)
+            : json({ error: "page list payload unavailable" }, 422, headers);
+        }
+        return new Response(result.body, {
+          headers: { ...CORS, ...headers, "content-type": "application/json", etag: result.etag },
+        });
+      }
       const pairedCreation = /^\/api\/paired\/creations(?:\/([^/]+))?$/.exec(path);
       if (pairedCreation && req.method === "GET") {
         const headers = { "cache-control": "private, no-store" };

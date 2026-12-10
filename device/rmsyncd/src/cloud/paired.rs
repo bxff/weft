@@ -10,6 +10,10 @@ mod editor_merge;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod editor_saves;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod page_lists;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(super) use page_lists::echoes as page_list_echoes;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod publication;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 use crate::native_capture::{free_bytes, open_separate_capture_directory, STOCK_FREE_RESERVE};
@@ -55,9 +59,11 @@ async fn run(
     let catalogue_path = pairing.join("catalogue-state.json");
     let move_journal = pairing.join("catalogue-moves");
     let creation_journal = pairing.join("catalogue-creations");
+    let page_list_journal = pairing.join(page_lists::DIRECTORY);
     if notifications.is_some() {
         crate::stock_observer::private_directory(&move_journal)?;
         creations::prepare(&creation_journal)?;
+        creations::prepare(&page_list_journal)?;
     }
     let mut cloud = CloudState {
         recovery_root: Some(pairing),
@@ -92,6 +98,7 @@ async fn run(
         .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity, link));
     let same_pairing = || fs::read(config_path).is_ok_and(|current| current == config_bytes);
     let (creation_scope, mut creation_updates) = tokio::sync::watch::channel(None::<(String, HashSet<String>)>);
+    let mut page_list_updates = creation_updates.clone();
     let report_catalogue = async {
         let Some(link) = notifications else { return std::future::pending().await };
         let identity = cloud_identity(&config);
@@ -157,6 +164,30 @@ async fn run(
             };
         }
     };
+    let update_page_lists = async {
+        let Some(link) = notifications else { return std::future::pending::<io::Result<()>>().await };
+        let mut lists = page_lists::PageLists::default();
+        let mut more = false;
+        loop {
+            if !more && page_list_updates.changed().await.is_err() { return Ok(()); }
+            let scope = page_list_updates.borrow_and_update().clone();
+            let Some((revision, excluded)) = &scope else { more = false; continue };
+            let permitted = || same_pairing() && *page_list_updates.borrow() == scope;
+            let may_stage = || same_pairing() && page_list_updates.borrow().as_ref()
+                .is_some_and(|(_, latest_exclusions)| latest_exclusions == excluded);
+            more = match lists.advance(&state.store, link, &client, &config, revision,
+                &page_list_journal, excluded, &may_stage, &permitted).await {
+                Ok(delivered) => {
+                    if delivered { wake.notify_one(); }
+                    delivered
+                }
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::WouldBlock { eprintln!("paired catalogue page list: {error}"); }
+                    false
+                }
+            };
+        }
+    };
     let stage = async {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -202,6 +233,7 @@ async fn run(
         result = stage => result.map_err(Into::into),
         result = report_catalogue => result.map_err(Into::into),
         result = deliver_catalogue => result.map_err(Into::into),
+        result = update_page_lists => result.map_err(Into::into),
         _ = socket => Ok(()),
     }
 }
