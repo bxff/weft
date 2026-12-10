@@ -75,7 +75,7 @@ impl Pending {
 
 pub struct StockEvents {
     pending: Arc<Pending>,
-    worker: JoinHandle<()>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl StockEvents {
@@ -91,7 +91,9 @@ impl StockEvents {
 
 impl Drop for StockEvents {
     fn drop(&mut self) {
-        self.worker.abort();
+        if let Some(worker) = &self.worker {
+            worker.abort();
+        }
     }
 }
 
@@ -124,7 +126,22 @@ pub fn start(stock_binary: &Path) -> io::Result<StockEvents> {
             tokio::time::sleep(RETRY).await;
         }
     });
-    Ok(StockEvents { pending, worker })
+    Ok(StockEvents { pending, worker: Some(worker) })
+}
+
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) fn broker_wakes() -> (StockEvents, impl Fn(&zbus::Message) + Send) {
+    let pending = Arc::new(Pending::default());
+    pending.push(None, None);
+    let queue = pending.clone();
+    let receive = move |message: &zbus::Message| {
+        match message.header().member().map(|member| member.as_str()) {
+            Some("documentFinished") => queue.push(document_id(message), None),
+            Some("pathsDeleted") => queue.push(None, None),
+            _ => {}
+        }
+    };
+    (StockEvents { pending, worker: None }, receive)
 }
 
 enum ExpectedOwner {
@@ -203,7 +220,11 @@ async fn listen(
 fn document_id(message: &zbus::Message) -> Option<String> {
     type Entry = (Vec<u8>,);
     type Paths = (Vec<Vec<u8>>,);
-    let ((id,), _, _) = message.body().deserialize::<(Entry, Paths, Paths)>().ok()?;
+    let body = message.body();
+    let id = body.deserialize::<(Entry, Paths, Paths)>()
+        .map(|((id,), _, _)| id)
+        .or_else(|_| body.deserialize::<(Entry, Vec<Entry>, Vec<Entry>)>().map(|((id,), _, _)| id))
+        .ok()?;
     String::from_utf8(id)
         .ok()
         .filter(|id| crate::stock_intake::uuid(id))

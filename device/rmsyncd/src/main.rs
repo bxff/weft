@@ -8,6 +8,8 @@ mod dbus;
 mod native_capture;
 mod recovery;
 mod server;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod stock_broker;
 mod stock_events;
 mod stock_observer;
 mod stock_intake;
@@ -283,6 +285,27 @@ async fn main() {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     if no_dbus && on_tablet {
         eprintln!("rmsyncd: --no-dbus is unavailable on a tablet with a live library");
+        std::process::exit(78);
+    }
+
+    if flag("--stock-broker") {
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        {
+            if !no_dbus && !flag("--stock-owner") && stock_override.is_none()
+                && xochitl_dir == live_root && stock_service_excluded()
+            {
+                let config = PathBuf::from(arg("--cloud-config")
+                    .unwrap_or_else(|| "/home/root/weft/cloud.json".into()));
+                if let Some(peer) = arg("--editor-peer").and_then(|peer| peer.try_into().ok()) {
+                    if let Err(error) = stock_broker::observe(stock_path, peer, live_root, &config).await {
+                        eprintln!("stock broker stopped: {error}");
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+            }
+        }
+        eprintln!("stock broker requires the opt-in build and the supervised tablet services");
         std::process::exit(78);
     }
 
