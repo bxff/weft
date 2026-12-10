@@ -41,7 +41,7 @@ import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } fr
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
-import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateNative, type DocumentImport } from "./document-import";
+import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateImportParent, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
@@ -1401,20 +1401,20 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const availability = store.retentionStates(user);
           const key = deviceKeyOf(req);
           const manifest = key ? store.deviceManifest(user, key) : new Set();
-          const excluded = new Set(store.getSyncExclusions(user));
           const parsed = JSON.parse(store.getDocuments(user)) as {
             documents?: Record<string, unknown>[];
           };
           const docs = Array.isArray(parsed.documents) ? parsed.documents : [];
+          const excluded = store.catalogueExclusions(docs, new Set(store.getSyncExclusions(user)));
           for (const d of docs) {
             const id = typeof d.id === "string" ? d.id : "";
             const kind = d.type;
-            if (Object.hasOwn(availability, id)) {
+            if (Object.hasOwn(availability, id) || excluded.has(id)) {
               delete d.create;
               continue;
             }
             if (kind === "pdf" && d.create === true && (d.deleted === true || manifest.has(id) ||
-                d.pdfPageMapVerified !== true || (excluded.size && store.isDocExcluded(user, id)))) {
+                d.pdfPageMapVerified !== true)) {
               delete d.create;
             }
             if (
@@ -1422,7 +1422,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               !manifest.has(id) &&
               d.deleted !== true &&
               d.create !== true &&
-              !excluded.has(id) &&
               (kind === "notebook" || kind === "folder") &&
               // only DEVICE-BACKED docs materialize on siblings: a legacy
               // pre-manifest doc (backed by nothing) must never re-appear
@@ -1635,6 +1634,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410);
           if (body.id && JSON.parse(store.getDocuments(user)).documents.some((d: { id: string }) => d.id === docId)) {
             return json({ error: "Document ID already exists", id: docId }, 409);
+          }
+          try { validateImportParent(store, user, doc.parent); }
+          catch (error) {
+            if (error instanceof ImportError) return json({ error: error.message }, error.status);
+            throw error;
           }
           const seed = kind === "notebook" ? RmDocument.empty(crypto.randomUUID()).serialize() : null;
           const gate = storageGuard(user, seed?.length ?? 0, docId);
@@ -1982,6 +1986,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           string,
         ];
         const revision = url.searchParams.get("for-rm-revision");
+        const liveProof = url.searchParams.get("live-rm-proof") === "1";
+        if (auth.via === "device" && (revision || liveProof)) {
+          const excluded = excludedUpload(user, doc);
+          if (excluded) return excluded;
+        }
         const wantsLineage = auth.via === "device" && req.headers.get(assetLineageHeader) === "1";
         const lineage = wantsLineage ? parseAssetLineage(req) : undefined;
         const lineageHeaders = wantsLineage ? { [assetLineageHeader]: "1" } : {};
@@ -1992,7 +2001,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return manifest ? json(manifest, 200, headers)
             : json({ reason: "initial-page-revision-changed" }, 412, headers);
         }
-        if (url.searchParams.get("live-rm-proof") === "1" && auth.via === "device") {
+        if (liveProof && auth.via === "device") {
           const headers = { ...nativeSyncProofHeaders, ...lineageHeaders };
           const baseRevision = req.headers.get("x-base-revision");
           const baseSha256 = req.headers.get("x-weft-native-base-sha256");

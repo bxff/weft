@@ -3,6 +3,10 @@ title: Library and PDFs
 description: Import files and carry handwriting from one PDF draft to the next.
 ---
 
+## Move items
+
+Drag a notebook onto a folder. To move several items together, choose **Select items**, select the notebooks or folders, then choose **Move**. Open the destination and choose **Move here**. Moving a folder keeps its contents together.
+
 ## Import a file
 
 Drop a PDF into a folder in [your library](/library), or choose **Import files**. You can also import a single reMarkable v6 `.rm` page as a notebook if the page has no linked images.

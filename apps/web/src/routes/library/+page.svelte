@@ -34,7 +34,7 @@
     const setFolder = (id: string) => {
         revision = null
         finishSelection()
-        bulkFeedback = null
+        moveFeedback = null
         currentFolder = id
         const url = new URL(page.url)
         if (id) url.searchParams.set('folder', id)
@@ -100,7 +100,7 @@
         if (viewScope !== scope) {
             closeCardDialog()
             finishSelection()
-            bulkFeedback = null
+            moveFeedback = null
             duplicateTarget = null
             pdfDownloadError = null
             revision = null
@@ -140,7 +140,7 @@
             if (wasUnauthorized) {
                 closeCardDialog()
                 finishSelection()
-                bulkFeedback = null
+                moveFeedback = null
                 rejectedScope = libraryViewScope()
                 docs = []
                 viewScope = null
@@ -265,7 +265,7 @@
         }, { signal })
         return () => {
             renameSession?.abort()
-            bulkMoveSession?.abort()
+            moveSession?.abort()
             upload?.abort()
             cancelFolderHold()
             relayWatcher.abort()
@@ -341,24 +341,24 @@
         }
     }
     // Move = drag a notebook onto a folder card (or "library" in the breadcrumb
-    // for root). A partial doc-list PUT; the daemon moves it on-device on its
-    // next pull.
-    let dragId = $state<string | null>(null)
+    // for root). Capture the source when the drag starts.
+    let draggedDocument = $state<{ id: string; parent: string; scope: string } | null>(null)
+    const dragId = $derived(draggedDocument?.id ?? null)
     let dropTarget = $state<string | null>(null)
     let cardDialog: HTMLDialogElement | undefined = $state()
     let renameField: HTMLInputElement | undefined = $state()
     let cardAction = $state<
-        { kind: 'rename' | 'move'; doc: DocumentInfo } | { kind: 'bulk-move'; ids: string[] } | null
+        { kind: 'rename' | 'move'; doc: DocumentInfo } | { kind: 'bulk-move'; ids: string[]; source: string } | null
     >(null)
     let selecting = $state(false)
     let selected = $state<string[]>([])
     let selectionTrigger: string | null = null
     let doneButton: HTMLButtonElement | undefined = $state()
     let bulkMoveButton: HTMLButtonElement | undefined = $state()
-    let bulkMoveBusy = $state(false)
-    let bulkMoveSession: ReturnType<typeof importSession> | undefined
-    let bulkError = $state('')
-    let bulkFeedback = $state<{ message: string; warning: boolean } | null>(null)
+    let moveBusy = $state(false)
+    let moveSession: ReturnType<typeof importSession> | undefined
+    let moveError = $state('')
+    let moveFeedback = $state<{ message: string; warning: boolean } | null>(null)
     const selectables = $derived(docs.filter(doc => doc.parent === currentFolder &&
         (doc.type === 'folder' || doc.pages.length > 0)))
     const visibleSelected = $derived(selectables.filter(doc => selected.includes(doc.id)))
@@ -372,7 +372,7 @@
         if (!selectables.length || revision || importBusy || selecting) return
         selectionTrigger = trigger
         selected = [initialId]
-        bulkFeedback = null
+        moveFeedback = null
         selecting = true
         await tick()
         doneButton?.focus()
@@ -448,9 +448,9 @@
     async function openBulkMove() {
         const scope = viewScope
         const ids = visibleSelected.map(doc => doc.id)
-        if (!scope || !ids.length) return
-        cardAction = { kind: 'bulk-move', ids }
-        bulkError = ''
+        if (!scope || !ids.length || moveBusy) return
+        cardAction = { kind: 'bulk-move', ids, source: currentFolder }
+        moveError = ''
         moveFolder = folderPath(currentFolder).at(-1)?.id ?? ''
         await tick()
         if (cardAction?.kind !== 'bulk-move' || scope !== viewScope || scope !== libraryViewScope()) return
@@ -458,19 +458,25 @@
         moveLocation?.focus()
     }
 
-    async function submitBulkMove(parent: string) {
+    async function submitMove(parent: string, drag?: NonNullable<typeof draggedDocument>) {
         const scope = viewScope
         const action = cardAction
-        if (!scope || action?.kind !== 'bulk-move' || bulkMoveBusy) return
-        const session = bulkMoveSession = importSession(scope)
-        const sourceFolder = currentFolder
-        bulkMoveBusy = true
-        bulkError = ''
+        if (!scope || moveBusy || scope !== libraryViewScope() || (drag && drag.scope !== scope) ||
+            (!drag && action?.kind !== 'move' && action?.kind !== 'bulk-move')) return
+        const bulk = !drag && action?.kind === 'bulk-move'
+        const single = drag ?? (action?.kind === 'move' ? action.doc : null)
+        const ids = bulk ? action.ids : single ? [single.id] : []
+        const source = bulk ? action.source : single?.parent
+        if (!ids.length || source === undefined || source === parent || !canMoveInto(parent, ids, docs)) return
+        const session = moveSession = importSession(scope)
+        moveBusy = true
+        moveFeedback = null
+        moveError = ''
         let moveAccepted = false
         try {
             const result = await session.request('/api/library/move', {
                 method: 'POST', headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ ids: action.ids, source: sourceFolder, destination: parent }),
+                body: JSON.stringify({ ids, source, destination: parent }),
             })
             moveAccepted = true
             if ((await result.json() as { ok?: boolean }).ok !== true) throw Error('Unrecognized move response.')
@@ -478,37 +484,50 @@
             const verified = (await response.json() as { documents: DocumentInfo[] }).documents
             if (!session.current()) return
             const destination = parent ? verified.find(doc => doc.id === parent)?.name ?? 'the destination' : 'Library'
-            const moved = verified.filter(doc => action.ids.includes(doc.id) && doc.parent === parent).length
-            const wanted = action.ids.length
+            const moved = verified.filter(doc => ids.includes(doc.id) && doc.parent === parent).length
+            const wanted = ids.length
             docs = verified
-            closeCardDialog()
-            await exitSelection()
+            if (!drag) closeCardDialog()
+            if (bulk) await exitSelection()
+            else if (!drag) {
+                await tick()
+                if (viewScope === scope && libraryViewScope() === scope) {
+                    document.getElementById('library-sort-trigger')?.focus()
+                }
+            }
             if (viewScope !== scope || libraryViewScope() !== scope) return
-            bulkFeedback = moved === wanted
+            moveFeedback = moved === wanted
                 ? { message: `Moved ${moved} ${moved === 1 ? 'item' : 'items'} to ${destination}.`, warning: false }
                 : { message: `Only ${moved} of ${wanted} items are in ${destination}. Check the Library before retrying.`, warning: true }
         } catch (cause) {
             if (!session.current()) return
             if (!moveAccepted && cause instanceof DocumentRequestError && [404, 405, 501].includes(cause.status)) {
-                bulkError = 'This relay does not support moving multiple items. Update it to use this action.'
+                const message = 'This relay does not support this move. Update it to use this action.'
+                if (drag) moveFeedback = { message, warning: true }
+                else moveError = message
                 return
             }
             if (!moveAccepted && cause instanceof DocumentRequestError && cause.status < 500) {
-                bulkError = cause.message
+                if (drag) {
+                    const message = cause.status === 409
+                        ? 'The item or destination changed. Check the Library before retrying.'
+                        : cause.message
+                    moveFeedback = { message, warning: true }
+                } else moveError = cause.message
                 if (cause.status === 409) void loadDocuments(transport(), true)
                 return
             }
             // A lost response is not proof that the operation failed.
-            closeCardDialog()
-            await exitSelection()
+            if (!drag) closeCardDialog()
+            if (bulk) await exitSelection()
             if (viewScope !== scope || libraryViewScope() !== scope) return
-            bulkFeedback = { message: 'Could not confirm the move. Check the Library before retrying.', warning: true }
+            moveFeedback = { message: 'Could not confirm the move. Check the Library before retrying.', warning: true }
             void loadDocuments(transport(), true)
         } finally {
             session.abort()
-            if (bulkMoveSession === session) {
-                bulkMoveSession = undefined
-                bulkMoveBusy = false
+            if (moveSession === session) {
+                moveSession = undefined
+                moveBusy = false
             }
         }
     }
@@ -527,17 +546,19 @@
     )).sort((a, b) => a.name.localeCompare(b.name)))
 
     async function browseMoveFolder(id: string) {
-        if (bulkMoveBusy || !canMoveInto(id, movingIds, docs)) return
+        if (moveBusy || !canMoveInto(id, movingIds, docs)) return
         moveFolder = id
         await tick()
         moveLocation?.focus()
     }
 
     async function openCardDialog(kind: 'rename' | 'move', doc: DocumentInfo) {
+        if (moveBusy) return
         const scope = viewScope
         cardAction = { kind, doc }
         renameValue = doc.name
         renameError = ''
+        moveError = ''
         moveFolder = folderPath(doc.parent).at(-1)?.id ?? ''
         await tick()
         if (!cardAction || scope !== viewScope || scope !== libraryViewScope()) return
@@ -551,7 +572,7 @@
     function closeCardDialog() {
         const action = cardAction
         renameSession?.abort()
-        bulkMoveSession?.abort()
+        moveSession?.abort()
         cardDialog?.close()
         cardAction = null
         if (action?.kind === 'bulk-move') bulkMoveButton?.focus()
@@ -582,14 +603,6 @@
             renameSession = undefined
             renameBusy = false
         }
-    }
-
-    async function pickMoveDestination(parent: string) {
-        const action = cardAction
-        if (action?.kind !== 'move' || viewScope !== libraryViewScope() ||
-            (parent && !docs.some(doc => doc.id === parent && doc.type === 'folder'))) return
-        closeCardDialog()
-        await moveDoc(action.doc.id, parent)
     }
 
     // New notebook / folder via an inline name field. The daemon materializes
@@ -707,70 +720,6 @@
         }
     }
 
-    async function moveDoc(id: string, parent: string) {
-        const cached = docs.find((d) => d.id === id)
-        if (!cached || cached.parent === parent) return
-        // Never move a folder into itself or a descendant (parent cycle). The
-        // server clamps cycles to root, but catching it here avoids an
-        // optimistic UI flip that reverts on the next fetch.
-        if (cached.type === 'folder') {
-            const byId = new Map(docs.map((d) => [d.id, d]))
-            const seen = new Set<string>()
-            let p: string | undefined = parent
-            while (p && !seen.has(p)) {
-                if (p === id) return // target sits under the folder being moved
-                seen.add(p)
-                p = byId.get(p)?.parent
-            }
-        }
-        const { apiBase } = await import('$lib/settings')
-        const { authHeaders } = await import('$lib/authedAsset')
-        // Reflect the move in the grid immediately, not after the round-trip.
-        // The doc-list is whole-doc LWW on the server, so the PUT below only
-        // persists; the UI can lead. Revert to prevParent if the PUT fails.
-        const prevParent = cached.parent
-        docs = docs.map((d) => (d.id === id ? { ...d, parent } : d))
-        // Base the PUT on the doc's CURRENT server state, not the cached grid
-        // copy. The server merge is whole-doc LWW on lastModified, so PUTting a
-        // stale cached doc stamped "now" would revert any newer tablet state we
-        // haven't pulled yet — e.g. a rename the tablet just made (#76). Refetch
-        // fresh, then change only `parent`. (A sub-second window remains if the
-        // tablet edits again between this fetch and the PUT; closing it fully
-        // needs the movable-tree CRDT follow-up, #80.)
-        let doc = { ...cached, parent }
-        try {
-            const fresh = await cachedDocuments(transport(), true)
-            const f = fresh.find((d) => d.id === id)
-            if (!f) {
-                docs = fresh // deleted on the tablet meanwhile — adopt server truth
-                return
-            }
-            // adopt fresh fields for everything, but KEEP our optimistic parent
-            // on the moved doc so the grid doesn't flicker back mid-flight
-            docs = fresh.map((d) => (d.id === id ? { ...d, parent } : d))
-            doc = { ...f, parent }
-        } catch {
-            // offline / fetch failed: fall back to the cached copy. There is no
-            // fresher server state reachable to clobber, so this is best-effort.
-        }
-        // #80: claim ONLY the parent field (fieldStamps) — the carried name
-        // must not win over a concurrent tablet rename. lastModified still
-        // bumps so the daemon's device-ward apply fires.
-        const now = Date.now()
-        const r = await fetch(`${apiBase()}/api/documents`, {
-            method: 'PUT',
-            headers: { ...(await authHeaders()), 'content-type': 'application/json' },
-            body: JSON.stringify({
-                documents: [
-                    { ...doc, parent, lastModified: now, fieldStamps: { parent: now } },
-                ],
-            }),
-        })
-        if (!r.ok) {
-            // persist failed: undo the optimistic move so the grid matches reality
-            docs = docs.map((d) => (d.id === id ? { ...d, parent: prevParent } : d))
-        }
-    }
     const notebooks = $derived.by(() => {
         const list = docs.filter((d) => d.type !== 'folder' && d.parent === currentFolder)
         const byName = (a: DocumentInfo, b: DocumentInfo) => a.name.localeCompare(b.name)
@@ -999,8 +948,8 @@
                                 ondragleave={() => (dropTarget = null)}
                                 ondrop={(e) => {
                                     e.preventDefault()
-                                    if (dragId) void moveDoc(dragId, '')
-                                    dragId = null
+                                    if (draggedDocument) void submitMove('', draggedDocument)
+                                    draggedDocument = null
                                     dropTarget = null
                                 }}
                             >
@@ -1039,8 +988,8 @@
                 </div>
             {/if}
 
-            {#if bulkFeedback}
-                <p class="bulk-feedback" role={bulkFeedback.warning ? 'alert' : 'status'}>{bulkFeedback.message}</p>
+            {#if moveFeedback}
+                <p class="bulk-feedback" role={moveFeedback.warning ? 'alert' : 'status'}>{moveFeedback.message}</p>
             {/if}
 
             {#if docs.length === 0}
@@ -1092,8 +1041,8 @@
                                 ondragleave={() => (dropTarget = null)}
                                 ondrop={(e) => {
                                     e.preventDefault()
-                                    if (dragId) void moveDoc(dragId, folder.id)
-                                    dragId = null
+                                    if (draggedDocument) void submitMove(folder.id, draggedDocument)
+                                    draggedDocument = null
                                     dropTarget = null
                                 }}
                             >
@@ -1164,12 +1113,16 @@
                             inert={selecting}
                             draggable={!selecting}
                             ondragstart={(e) => {
-                                dragId = doc.id
+                                if (!viewScope || moveBusy) {
+                                    e.preventDefault()
+                                    return
+                                }
+                                draggedDocument = { id: doc.id, parent: doc.parent, scope: viewScope }
                                 e.dataTransfer?.setData('text/plain', doc.id)
                                 if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
                             }}
                             ondragend={() => {
-                                dragId = null
+                                draggedDocument = null
                                 dropTarget = null
                             }}
                         >
@@ -1308,10 +1261,10 @@
             data-testid={cardAction && cardAction.kind !== 'rename' ? 'move-dialog' : undefined}
             oncancel={event => {
                 event.preventDefault()
-                if (!renameBusy && !bulkMoveBusy) closeCardDialog()
+                if (!renameBusy && !moveBusy) closeCardDialog()
             }}
             onpointerdown={event => {
-                if (renameBusy || bulkMoveBusy || event.target !== cardDialog) return
+                if (renameBusy || moveBusy || event.target !== cardDialog) return
                 const bounds = cardDialog.getBoundingClientRect()
                 if (event.clientX < bounds.left || event.clientX > bounds.right ||
                     event.clientY < bounds.top || event.clientY > bounds.bottom) closeCardDialog()
@@ -1333,7 +1286,6 @@
                     </div>
                 </form>
             {:else if cardAction}
-                {@const bulk = cardAction.kind === 'bulk-move'}
                 <h3 id="library-action-title">Move {cardAction.kind === 'bulk-move'
                     ? `${cardAction.ids.length} ${cardAction.ids.length === 1 ? 'item' : 'items'}`
                     : cardAction.doc.type === 'notebook' ? 'notebook' : 'file'}</h3>
@@ -1346,7 +1298,7 @@
                         {#if index === movePath.length - 1}
                             <span bind:this={moveLocation} tabindex="-1" aria-current="location" title={folder.name}>{folder.name}</span>
                         {:else}
-                            <button type="button" disabled={bulkMoveBusy || !canMoveInto(folder.id, movingIds, docs)}
+                            <button type="button" disabled={moveBusy || !canMoveInto(folder.id, movingIds, docs)}
                                 onclick={() => void browseMoveFolder(folder.id)} title={folder.name}>{folder.name}</button>
                         {/if}
                     {/each}
@@ -1356,7 +1308,7 @@
                         {#each moveFolders as folder (folder.id)}
                             <li>
                                 <button type="button" class="wf-library-folder" title={folder.name}
-                                    disabled={bulkMoveBusy || !canMoveInto(folder.id, movingIds, docs)}
+                                    disabled={moveBusy || !canMoveInto(folder.id, movingIds, docs)}
                                     onclick={() => void browseMoveFolder(folder.id)}>
                                     <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
                                     <span class="wf-library-folder-name">{folder.name}</span>
@@ -1368,13 +1320,13 @@
                 {:else}
                     <p class="wf-library-move-empty">No subfolders</p>
                 {/if}
-                {#if bulk && bulkError}<p class="mt-2" role="alert">{bulkError}</p>{/if}
+                {#if moveError}<p class="mt-2" role="alert">{moveError}</p>{/if}
                 <div class="wf-dialog-actions">
-                    <button type="button" class="wf-dialog-button" onclick={closeCardDialog} disabled={bulkMoveBusy}>Cancel</button>
+                    <button type="button" class="wf-dialog-button" onclick={closeCardDialog} disabled={moveBusy}>Cancel</button>
                     <button type="button" class="wf-dialog-button wf-library-dialog-primary"
-                        disabled={bulkMoveBusy || !canUseMoveFolder || moveFolder === (cardAction.kind === 'bulk-move' ? currentFolder : cardAction.doc.parent)}
-                        onclick={() => void (bulk ? submitBulkMove(moveFolder) : pickMoveDestination(moveFolder))}>
-                        {bulkMoveBusy ? 'Moving…' : 'Move here'}
+                        disabled={moveBusy || !canUseMoveFolder || moveFolder === (cardAction.kind === 'bulk-move' ? cardAction.source : cardAction.doc.parent)}
+                        onclick={() => void submitMove(moveFolder)}>
+                        {moveBusy ? 'Moving…' : 'Move here'}
                     </button>
                 </div>
             {/if}

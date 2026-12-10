@@ -674,7 +674,7 @@ impl Store {
         last_modified: u64,
         pages: &[PageEntry],
     ) -> bool {
-        if !safe_id(doc) || pages.is_empty() {
+        if !safe_id(doc) || pages.is_empty() || !self.can_apply_parent(doc, parent) {
             return false;
         }
         let meta_path = self.xochitl_dir.join(format!("{doc}.metadata"));
@@ -831,7 +831,7 @@ impl Store {
     /// Materialize a new folder: a `CollectionType` `.metadata`, no `.content`,
     /// pages, or `.tree`. Idempotent: false if `<doc>.metadata` already exists.
     pub fn create_folder(&self, doc: &str, name: &str, parent: &str) -> bool {
-        if !safe_id(doc) {
+        if !safe_id(doc) || !self.can_apply_parent(doc, parent) {
             return false;
         }
         let meta_path = self.xochitl_dir.join(format!("{doc}.metadata"));
@@ -862,13 +862,41 @@ impl Store {
             && atomic_write(&meta_path, meta_json.as_bytes()).is_ok()
     }
 
+    // A valid relay move can still form a cycle with an offline native move.
+    pub(crate) fn can_apply_parent(&self, doc: &str, parent: &str) -> bool {
+        let mut ancestor = parent.to_owned();
+        let mut visited = std::collections::HashSet::new();
+        while !ancestor.is_empty() {
+            if ancestor == doc || ancestor == "trash" || !safe_id(&ancestor) || !visited.insert(ancestor.clone()) {
+                return false;
+            }
+            let path = self.xochitl_dir.join(format!("{ancestor}.metadata"));
+            let Ok(raw) = std::fs::read(path) else {
+                return false;
+            };
+            let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                return false;
+            };
+            if metadata["type"] != "CollectionType"
+                || metadata.get("deleted").is_some_and(|value| value.as_bool() != Some(false))
+            {
+                return false;
+            }
+            let Some(parent) = metadata["parent"].as_str() else { return false };
+            ancestor = parent.to_owned();
+        }
+        true
+    }
+
     /// Apply a cloud rename/move to `.metadata` by per-doc LWW: only when the
     /// cloud lastModified is strictly newer than local. Adopts the cloud
     /// lastModified (so it doesn't bounce back) and bumps `version` (xochitl's
     /// live re-read signal). Never creates or deletes a doc (delete-by-absence
     /// would risk data loss on a partial/stale cloud list).
-    pub fn apply_doc_meta(&self, doc: &str, name: &str, parent: &str, last_modified: u64) -> bool {
-        if !safe_id(doc) {
+    pub fn apply_doc_meta(
+        &self, doc: &str, name: Option<&str>, parent: Option<&str>, last_modified: u64,
+    ) -> bool {
+        if !safe_id(doc) || (name.is_none() && parent.is_none()) {
             return false;
         }
         let path = self.xochitl_dir.join(format!("{doc}.metadata"));
@@ -898,12 +926,22 @@ impl Store {
         }
         let cur_name = value.get("visibleName").and_then(|v| v.as_str()).unwrap_or("");
         let cur_parent = value.get("parent").and_then(|v| v.as_str()).unwrap_or("");
-        if cur_name == name && cur_parent == parent {
-            return false; // newer timestamp but no rename/move: nothing to do
+        let name = name.filter(|name| *name != cur_name);
+        let parent = parent.filter(|parent| *parent != cur_parent);
+        let deferred_parent = parent.is_some_and(|parent| !self.can_apply_parent(doc, parent));
+        let parent = parent.filter(|_| !deferred_parent);
+        if name.is_none() && parent.is_none() {
+            return false;
         }
-        value["visibleName"] = serde_json::Value::String(name.to_string());
-        value["parent"] = serde_json::Value::String(parent.to_string());
-        value["lastModified"] = serde_json::Value::String(last_modified.to_string());
+        if let Some(name) = name {
+            value["visibleName"] = serde_json::Value::String(name.to_owned());
+        }
+        if let Some(parent) = parent {
+            value["parent"] = serde_json::Value::String(parent.to_owned());
+        }
+        if !deferred_parent {
+            value["lastModified"] = serde_json::Value::String(last_modified.to_string());
+        }
         let ver = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
         value["version"] = serde_json::Value::from(ver + 1);
         match serde_json::to_string(&value) {
@@ -1639,13 +1677,13 @@ mod tests {
         })).unwrap()).unwrap();
         let store = Store::new(native.clone()).with_document_reload_queue(queue.clone());
         assert!(store.apply_page_template(DOC, PAGE, "P Grid large", u64::MAX).unwrap());
-        assert!(store.apply_doc_meta(DOC, "New", "", 2000));
+        assert!(store.apply_doc_meta(DOC, Some("New"), Some(""), 2000));
         assert!(store.apply_last_opened(DOC, PAGE, 3000));
         drop(store);
 
         let restarted = Store::new(native).with_document_reload_queue(queue);
         let saved = std::fs::read(&meta).unwrap();
-        assert!(!restarted.apply_doc_meta(DOC, "New", "", 2000));
+        assert!(!restarted.apply_doc_meta(DOC, Some("New"), Some(""), 2000));
         assert!(!restarted.apply_last_opened(DOC, PAGE, 3000));
         assert_eq!(std::fs::read(meta).unwrap(), saved);
         assert_eq!(restarted.pending_document_reloads().unwrap(), vec![(DOC.to_owned(), true)]);
@@ -1840,7 +1878,7 @@ mod tests {
         std::fs::write(&content, &original_content).unwrap();
         let store = Store::new(root.path().to_owned()).with_document_reload_queue(queue);
 
-        assert!(!store.apply_doc_meta(DOC, "New", "", 2000));
+        assert!(!store.apply_doc_meta(DOC, Some("New"), Some(""), 2000));
         assert!(!store.apply_last_opened(DOC, PAGE, 3000));
         let new_doc = "bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb";
         let page = PageEntry {
@@ -2016,8 +2054,9 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap()
         };
 
+        assert!(store.create_folder("folder1", "First folder", ""));
         // newer cloud edit: rename + move applies, lastModified adopted, version bumped
-        assert!(store.apply_doc_meta(DOC, "New", "folder1", 2000));
+        assert!(store.apply_doc_meta(DOC, Some("New"), Some("folder1"), 2000));
         let m = read();
         assert_eq!(m["visibleName"], "New");
         assert_eq!(m["parent"], "folder1");
@@ -2025,20 +2064,25 @@ mod tests {
         assert_eq!(m["version"], 3);
 
         // older cloud edit: ignored (LWW keeps local)
-        assert!(!store.apply_doc_meta(DOC, "Stale", "x", 1500));
+        assert!(!store.apply_doc_meta(DOC, Some("Stale"), Some("x"), 1500));
         assert_eq!(read()["visibleName"], "New");
 
         // newer timestamp but identical name/parent: no churn
-        assert!(!store.apply_doc_meta(DOC, "New", "folder1", 9999));
+        assert!(!store.apply_doc_meta(DOC, Some("New"), Some("folder1"), 9999));
         assert_eq!(read()["lastModified"], "2000");
 
-        // move-only (name unchanged, parent changes) applies
-        assert!(store.apply_doc_meta(DOC, "New", "folder2", 3000));
+        // A rename can succeed while the destination is missing. When it
+        // materializes, the same relay timestamp can still apply the move.
+        assert!(store.apply_doc_meta(DOC, Some("Renamed"), Some("folder2"), 3000));
+        assert_eq!(read()["parent"], "folder1");
+        assert_eq!(read()["lastModified"], "2000");
+        assert!(store.create_folder("folder2", "Second folder", ""));
+        assert!(store.apply_doc_meta(DOC, Some("Renamed"), Some("folder2"), 3000));
         assert_eq!(read()["parent"], "folder2");
-        assert_eq!(read()["visibleName"], "New");
+        assert_eq!(read()["visibleName"], "Renamed");
 
         // unknown doc is never created
-        assert!(!store.apply_doc_meta("ffffffff-ffff-4fff-afff-ffffffffffff", "Ghost", "", 5000));
+        assert!(!store.apply_doc_meta("ffffffff-ffff-4fff-afff-ffffffffffff", Some("Ghost"), Some(""), 5000));
         assert!(!store
             .xochitl_dir
             .join("ffffffff-ffff-4fff-afff-ffffffffffff.metadata")
@@ -2147,7 +2191,7 @@ mod tests {
             r#"{"visibleName":"Old","parent":"","type":"DocumentType","deleted":false}"#,
         )
         .unwrap();
-        assert!(!store.apply_doc_meta(DOC, "New", "f", 9_999_999_999_999));
+        assert!(!store.apply_doc_meta(DOC, Some("New"), Some("f"), 9_999_999_999_999));
         let m: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
         assert_eq!(m["visibleName"], "Old");
@@ -2480,7 +2524,10 @@ mod template_tests {
     #[test]
     fn create_notebook_with_template_surfaces_it() {
         let (_dir, s) = empty_store();
-        assert!(s.create_notebook(DOC, "Grid", "folder1", 1234, &[replica_page(PAGE, "P Grid large")]));
+        let create = || s.create_notebook(DOC, "Grid", "folder1", 1234, &[replica_page(PAGE, "P Grid large")]);
+        assert!(!create());
+        assert!(s.create_folder("folder1", "Projects", ""));
+        assert!(create());
         let docs = s.list_documents();
         let d = docs.iter().find(|d| d.id == DOC).unwrap();
         assert_eq!(d.parent, "folder1");
@@ -2490,6 +2537,8 @@ mod template_tests {
     #[test]
     fn create_folder_round_trips_as_a_collection() {
         let (_dir, s) = empty_store();
+        assert!(!s.create_folder(DOC, "Projects", "folder1"));
+        assert!(!s.create_folder(DOC, "Projects", "trash"));
         assert!(s.create_folder(DOC, "Projects", ""));
         assert!(!s.create_folder(DOC, "Projects", "")); // idempotent
         let docs = s.list_documents();

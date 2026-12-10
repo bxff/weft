@@ -254,6 +254,14 @@ struct CloudState {
     /// content edit bumps local lm and would otherwise refuse a web move forever.
     #[serde(default)]
     applied_meta: HashMap<String, u64>,
+    /// Exact name and parent values that accompanied those acknowledgments.
+    #[serde(default)]
+    applied_meta_values: HashMap<String, String>,
+    /// The applied value and stamp a pending native edit departed from.
+    #[serde(default)]
+    native_meta_bases: HashMap<String, (String, u64)>,
+    #[serde(skip)]
+    applied_meta_pending: Option<PathBuf>,
     /// change-feed cursor
     since: u64,
     /// The exclusion set as of the last successful fetch. A doc present here but
@@ -519,7 +527,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
         // Allow one early follow-up for transient upload failures, not a new
         // permanent/battery-consuming retry loop (successful uploads dedup).
         let mut startup_sweeps_left = 2u8;
-        if push_documents(&state, &client, &config, exclusions.as_ref()).await {
+        if push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await {
             sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await;
             if let Some(exclusions) = exclusions.as_ref() {
                 sync_window::process(&state, &client, &config, &mut cloud, exclusions, &online_since).await;
@@ -578,7 +586,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                 // Remote doc-list change (rename/move/template/open): apply it to
                 // xochitl immediately instead of on the fallback tick.
                 _ = wake_docs.notified() => {
-                    if pull_documents(&state, &client, &config, &mut cloud).await {
+                    if pull_documents(&state, &client, &config, &mut cloud, &state_path).await {
                         sweep_etag = None;
                         wake_assets.notify_one();
                     }
@@ -610,7 +618,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     // Pull cloud doc-list edits before pushing local state, so the
                     // push reflects the merged result and a concurrent web edit
                     // isn't clobbered by our whole-list push.
-                    if pull_documents(&state, &client, &config, &mut cloud).await {
+                    if pull_documents(&state, &client, &config, &mut cloud, &state_path).await {
                         sweep_etag = None;
                         wake_assets.notify_one();
                     }
@@ -620,7 +628,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     // Exclusions fetch filters the doc-list push and detects
                     // re-included docs (pushed with top priority).
                     let exclusions = refresh_exclusions(&state, &client, &config, &mut cloud).await;
-                    let list_ready = push_documents(&state, &client, &config, exclusions.as_ref()).await;
+                    let list_ready = push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await;
                     if sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await {
                         sweep_etag = None;
                         wake_assets.notify_one();
@@ -779,14 +787,24 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
     // failed write nor a crash may save the cursor without the deferred edit.
     let retire = cloud.asset_install_intents.iter().chain(cloud.page_install_intents.iter())
         .any(asset_install::Intents::needs_retirement);
-    let saved = serde_json::to_vec(cloud).map_err(std::io::Error::other).and_then(|json| {
-        if retire { crate::store::atomic_write_durable(path, &json) }
-        else { crate::store::atomic_write(path, &json) }
-    });
+    let saved = (|| {
+        if let Some(native_dir) = &cloud.applied_meta_pending {
+            // Native metadata is renamed atomically but the library directory
+            // must reach disk before acknowledgments can suppress its retry.
+            crate::store::sync_directory(native_dir)?;
+        }
+        let json = serde_json::to_vec(cloud).map_err(std::io::Error::other)?;
+        if retire || cloud.applied_meta_pending.is_some() {
+            crate::store::atomic_write_durable(path, &json)
+        } else {
+            crate::store::atomic_write(path, &json)
+        }
+    })();
     if let Err(error) = saved {
         eprintln!("cloud: could not save local sync state ({error})");
         return false;
     }
+    cloud.applied_meta_pending = None;
     if retire {
         for intents in cloud.asset_install_intents.iter_mut().chain(cloud.page_install_intents.iter_mut()) {
             intents.retire_saved();
@@ -3519,9 +3537,29 @@ async fn push_documents(
     state: &AppState,
     client: &reqwest::Client,
     config: &CloudConfig,
+    cloud: &mut CloudState,
+    state_path: &PathBuf,
     exclusions: Option<&std::collections::HashSet<String>>,
 ) -> bool {
     let mut docs = state.store.list_documents();
+    // A differing observation ends the echo for that stamp even if this
+    // inventory is rejected or the native value later returns to it.
+    for doc in &docs {
+        for (field, value) in [("name", &doc.name), ("parent", &doc.parent)] {
+            let key = format!("{}:{field}", doc.id);
+            if cloud.applied_meta_values.get(&key).is_some_and(|applied| applied != value) {
+                if let Some(applied) = cloud.applied_meta_values.remove(&key) {
+                    if let Some(&stamp) = cloud.applied_meta.get(&key) {
+                        cloud.native_meta_bases.insert(key, (applied, stamp));
+                    }
+                    cloud.applied_meta_pending.get_or_insert_with(|| state.store.xochitl_dir.clone());
+                }
+            }
+        }
+    }
+    if cloud.applied_meta_pending.is_some() && !save(state_path, cloud) {
+        return false;
+    }
     // Selective sync (#54 phase 1): drop excluded docs (and everything under
     // an excluded folder) from the authoritative list push — they vanish
     // from the web library, and the server's own 403 guard backstops any
@@ -3550,9 +3588,35 @@ async fn push_documents(
         .filter(|doc| !doc.native_deleted_pages.is_empty())
         .map(|doc| (&doc.id, &doc.native_deleted_pages))
         .collect();
-    let body = serde_json::json!({
+    let mut metadata_echoes = std::collections::BTreeMap::new();
+    let mut metadata_bases = std::collections::BTreeMap::new();
+    let mut reported_bases = Vec::new();
+    for doc in &docs {
+        for (field, value) in [("name", &doc.name), ("parent", &doc.parent)] {
+            let key = format!("{}:{field}", doc.id);
+            if let Some(base) = cloud.native_meta_bases.get(&key) {
+                if &base.0 != value {
+                    metadata_bases.entry(&doc.id).or_insert_with(std::collections::BTreeMap::new)
+                        .insert(field, base);
+                }
+                reported_bases.push(key);
+            } else if cloud.applied_meta_values.get(&key) == Some(value) {
+                if let Some(&stamp) = cloud.applied_meta.get(&key) {
+                    metadata_echoes.entry(&doc.id).or_insert_with(std::collections::BTreeMap::new)
+                        .insert(field, stamp);
+                }
+            }
+        }
+    }
+    let mut body = serde_json::json!({
         "documents": docs, "excludedInfo": excluded_info, "nativeDeletedPages": native_deleted_pages,
     });
+    if !metadata_echoes.is_empty() {
+        body["nativeMetadataEchoes"] = serde_json::json!(metadata_echoes);
+    }
+    if !metadata_bases.is_empty() {
+        body["nativeMetadataBases"] = serde_json::json!(metadata_bases);
+    }
     // Dedup like every sibling pusher: the list only changes on metadata
     // edits, but this ran on EVERY 15s tick — a full doc-tree PUT each time.
     // Hash the serialized body and skip when nothing moved. In-memory only:
@@ -3560,7 +3624,7 @@ async fn push_documents(
     // idempotent), which also covers a repointed cloud.
     let payload = body.to_string();
     let digest = crate::store::sha256_hex(payload.as_bytes());
-    if LAST_DOC_PUSH
+    if reported_bases.is_empty() && LAST_DOC_PUSH
         .lock()
         .expect("doc-push digest lock")
         .as_deref()
@@ -3582,6 +3646,13 @@ async fn push_documents(
     // commit the digest only on success: a failed PUT must retry next tick
     if ok {
         *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = Some(digest);
+        if !reported_bases.is_empty() {
+            for key in reported_bases {
+                cloud.native_meta_bases.remove(&key);
+            }
+            cloud.applied_meta_pending.get_or_insert_with(|| state.store.xochitl_dir.clone());
+            save(state_path, cloud);
+        }
     }
     ok
 }
@@ -3672,7 +3743,8 @@ fn apply_stamped_metadata(
             .filter(|stamp| *stamp > *cloud.applied_meta.get(key).unwrap_or(&0))
     };
     let name_stamp = pending("name", &name_key);
-    let parent_stamp = pending("parent", &parent_key);
+    let parent_stamp = pending("parent", &parent_key)
+        .filter(|_| store.can_apply_parent(id, parent));
     let mut meta_changed = false;
     if name_stamp.is_some() || parent_stamp.is_some() {
         match store.apply_doc_fields_stamped(
@@ -3681,11 +3753,13 @@ fn apply_stamped_metadata(
             parent_stamp.map(|_| parent),
         ) {
             Ok(changed) => {
-                if let Some(stamp) = name_stamp {
-                    cloud.applied_meta.insert(name_key, stamp);
-                }
-                if let Some(stamp) = parent_stamp {
-                    cloud.applied_meta.insert(parent_key, stamp);
+                for (key, stamp, value) in [(name_key, name_stamp, name), (parent_key, parent_stamp, parent)] {
+                    if let Some(stamp) = stamp {
+                        cloud.native_meta_bases.remove(&key);
+                        cloud.applied_meta_values.insert(key.clone(), value.to_owned());
+                        cloud.applied_meta.insert(key, stamp);
+                        cloud.applied_meta_pending.get_or_insert_with(|| store.xochitl_dir.clone());
+                    }
                 }
                 if changed {
                     eprintln!("cloud: applied stamped meta {id}");
@@ -3723,6 +3797,7 @@ fn apply_stamped_metadata(
         match store.apply_page_template(id, page, template, u64::MAX) {
             Ok(changed) => {
                 cloud.applied_meta.insert(key, stamp);
+                cloud.applied_meta_pending.get_or_insert_with(|| store.xochitl_dir.clone());
                 if changed {
                     eprintln!("cloud: applied stamped template {id}/{page} -> {template}");
                     content_changed = true;
@@ -3743,6 +3818,7 @@ async fn pull_documents(
     client: &reqwest::Client,
     config: &CloudConfig,
     cloud: &mut CloudState,
+    state_path: &PathBuf,
 ) -> bool {
     let url = format!("{}/api/documents", config.url);
     let Ok(r) = client
@@ -3824,7 +3900,18 @@ async fn pull_documents(
                 eprintln!("cloud: created {kind} {id} ({name})");
             }
         }
-        if state.store.apply_doc_meta(id, name, parent, lm) {
+        let unstamped = |field: &str| {
+            !d.get("fieldStamps")
+                .and_then(|stamps| stamps.get(field))
+                .and_then(|value| value.as_u64())
+                .is_some_and(|stamp| stamp > 0)
+        };
+        if state.store.apply_doc_meta(
+            id,
+            unstamped("name").then_some(name),
+            unstamped("parent").then_some(parent),
+            lm,
+        ) {
             eprintln!("cloud: applied doc meta {id} ({name})");
         }
         // Page templates (#60/C): the web picker PATCHes them into the cloud
@@ -3855,6 +3942,11 @@ async fn pull_documents(
             }
         }
         apply_stamped_metadata(&state.store, cloud, d, id, name, parent);
+    }
+    // Finish a document wake with durable acknowledgments even if no
+    // page work or periodic tick runs before the next process restart.
+    if cloud.applied_meta_pending.is_some() {
+        save(state_path, cloud);
     }
     retry_document_reloads(state).await;
     created_any
@@ -3889,6 +3981,7 @@ mod tests {
     #[test]
     fn stamped_metadata_retries_failed_publications_and_completes_equal_content() {
         let (dir, store) = stamped_store();
+        assert!(store.create_folder("folder", "Projects", ""));
         let marker_temp = dir.path().join(format!(".weft-tmp-{STAMP_DOC}.metadata"));
         std::fs::create_dir(&marker_temp).unwrap();
         let document = serde_json::json!({
@@ -3924,6 +4017,170 @@ mod tests {
     }
 
     #[test]
+    fn stamped_folder_move_waits_until_native_descendant_is_detached() {
+        let (dir, store) = stamped_store();
+        let folder = dir.path().join("folder.metadata");
+        std::fs::write(
+            &folder,
+            serde_json::to_vec(&serde_json::json!({
+                "parent": STAMP_DOC, "type": "CollectionType"
+            })).unwrap(),
+        ).unwrap();
+        let document = serde_json::json!({"fieldStamps": {"name": 4, "parent": 5}});
+        let mut cloud = CloudState::default();
+        let apply = |cloud: &mut CloudState| {
+            apply_stamped_metadata(&store, cloud, &document, STAMP_DOC, "Renamed", "folder")
+        };
+        assert_eq!(apply(&mut cloud), (true, false));
+        assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:name")], 4);
+        assert!(!cloud.applied_meta.contains_key(&format!("{STAMP_DOC}:parent")));
+
+        for unsafe_folder in [
+            r#"{"parent":"","type":"DocumentType"}"#,
+            r#"{"parent":"","type":"CollectionType","deleted":true}"#,
+            r#"{"parent":"trash","type":"CollectionType"}"#,
+            r#"{"parent":"missing","type":"CollectionType"}"#,
+        ] {
+            std::fs::write(&folder, unsafe_folder).unwrap();
+            assert_eq!(apply(&mut cloud), (false, false));
+            assert!(!cloud.applied_meta.contains_key(&format!("{STAMP_DOC}:parent")));
+        }
+
+        std::fs::write(&folder, br#"{"parent":"","type":"CollectionType"}"#).unwrap();
+        assert_eq!(apply(&mut cloud), (true, false));
+        assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:parent")], 5);
+    }
+
+    #[tokio::test]
+    async fn document_wake_persists_stamps_for_restart_but_not_repair() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let observations = pushes.clone();
+        let reads = pushes.clone();
+        let relay = Router::new().route(
+            "/api/documents",
+            get(move || {
+                let newer = reads.load(Ordering::SeqCst) >= 4;
+                async move {
+                    Json(serde_json::json!({"documents": [{
+                        "id": STAMP_DOC,
+                        "name": "Weft title",
+                        "parent": if newer { "" } else { "weft-folder" },
+                        "lastModified": 20_000,
+                        "fieldStamps": {"name": 1, "parent": if newer { 3 } else { 2 }}
+                    }]}))
+                }
+            })
+            .put(move |Json(body): Json<serde_json::Value>| {
+                let step = observations.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let doc = body["documents"].as_array().unwrap()
+                        .iter().find(|doc| doc["id"] == STAMP_DOC).unwrap();
+                    assert_eq!(doc["name"], "Offline title");
+                    assert_eq!(doc["lastModified"], 21_000);
+                    match step {
+                        0 => {
+                            assert_eq!(doc["parent"], "weft-folder");
+                            assert_eq!(body["nativeMetadataEchoes"][STAMP_DOC], serde_json::json!({"parent": 2}));
+                            assert_eq!(body["nativeMetadataBases"][STAMP_DOC], serde_json::json!({"name": ["Weft title", 1]}));
+                        }
+                        1 | 2 => {
+                            assert_eq!(doc["parent"], "offline-folder");
+                            assert!(body.get("nativeMetadataEchoes").is_none());
+                            assert_eq!(body["nativeMetadataBases"][STAMP_DOC], serde_json::json!({"parent": ["weft-folder", 2]}));
+                        }
+                        3 => {
+                            assert_eq!(doc["parent"], "weft-folder");
+                            assert!(body.get("nativeMetadataEchoes").is_none());
+                            assert!(body.get("nativeMetadataBases").is_none());
+                        }
+                        _ => panic!("unexpected catalogue upload"),
+                    }
+                    if step == 1 { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "first-pairing".into(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let (dir, store) = stamped_store();
+        assert!(store.create_folder("weft-folder", "Weft destination", ""));
+        assert!(store.create_folder("offline-folder", "Offline destination", ""));
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: dir.path().to_path_buf(),
+        };
+        let state_path = dir.path().join("cloud-state.json");
+        let client = reqwest::Client::new();
+        let mut cloud = reconcile_state_identity(CloudState::default(), &cloud_identity(&config));
+
+        // A successful native apply is remembered even while saving state fails.
+        std::fs::create_dir(&state_path).unwrap();
+        pull_documents(&state, &client, &config, &mut cloud, &state_path).await;
+        assert!(cloud.applied_meta_pending.is_some());
+        assert!(!push_documents(&state, &client, &config, &mut cloud, &state_path, None).await);
+        std::fs::remove_dir(&state_path).unwrap();
+        pull_documents(&state, &client, &config, &mut cloud, &state_path).await;
+        assert!(cloud.applied_meta_pending.is_none());
+
+        let metadata = dir.path().join(format!("{STAMP_DOC}.metadata"));
+        let restored = || serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let mut restarted = reconcile_state_identity(restored(), &cloud_identity(&config));
+
+        // A prior Weft move is still on disk after a newer native rename.
+        // Report the raw parent but flag its exact applied stamp.
+        std::fs::write(
+            &metadata,
+            br#"{"visibleName":"Offline title","parent":"weft-folder","lastModified":"21000","version":9}"#,
+        ).unwrap();
+        assert!(push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        let native = br#"{"visibleName":"Offline title","parent":"offline-folder","lastModified":"21000","version":9}"#;
+        std::fs::write(&metadata, native).unwrap();
+        assert!(!push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        // The failed PUT has not changed the relay, but the original echo was
+        // invalidated durably. Pulling the already acknowledged stamp cannot
+        // reinstate it before retry or a genuine move back to the first folder.
+        let mut restarted = reconcile_state_identity(restored(), &cloud_identity(&config));
+        assert!(!restarted.applied_meta_values.contains_key(&format!("{STAMP_DOC}:parent")));
+        assert_eq!(restarted.applied_meta[&format!("{STAMP_DOC}:parent")], 2);
+        assert_eq!(restarted.native_meta_bases[&format!("{STAMP_DOC}:parent")], ("weft-folder".into(), 2));
+        pull_documents(&state, &client, &config, &mut restarted, &state_path).await;
+        assert_eq!(std::fs::read(&metadata).unwrap(), native);
+        assert!(push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        std::fs::write(
+            &metadata,
+            br#"{"visibleName":"Offline title","parent":"weft-folder","lastModified":"21000","version":10}"#,
+        ).unwrap();
+        assert!(push_documents(&state, &client, &config, &mut restarted, &state_path, None).await);
+        assert_eq!(pushes.load(Ordering::SeqCst), 4);
+        let saved: CloudState = restored();
+        assert!(saved.native_meta_bases.is_empty());
+
+        // A higher relay stamp still supersedes the local divergence.
+        pull_documents(&state, &client, &config, &mut restarted, &state_path).await;
+        let fields: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+        assert_eq!(fields["parent"], "");
+        assert_eq!(fields["visibleName"], "Offline title");
+
+        config.token = "second-pairing".into();
+        let mut repaired = reconcile_state_identity(restored(), &cloud_identity(&config));
+        assert!(repaired.applied_meta.is_empty());
+        assert!(repaired.applied_meta_values.is_empty());
+        pull_documents(&state, &client, &config, &mut repaired, &state_path).await;
+        let fields: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+        assert_eq!(fields["parent"], "");
+        assert_eq!(fields["visibleName"], "Weft title");
+        assert_eq!(fields["lastModified"], "21000");
+        server.abort();
+    }
+
+    #[test]
     fn successful_no_change_acknowledges_a_stamp_without_mutation() {
         let (dir, store) = stamped_store();
         let metadata = dir.path().join(format!("{STAMP_DOC}.metadata"));
@@ -3936,6 +4193,8 @@ mod tests {
         );
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:name")], 4);
         assert_eq!(cloud.applied_meta[&format!("{STAMP_DOC}:parent")], 5);
+        assert_eq!(cloud.applied_meta_values[&format!("{STAMP_DOC}:name")], "Original");
+        assert_eq!(cloud.applied_meta_values[&format!("{STAMP_DOC}:parent")], "");
         assert_eq!(std::fs::read(metadata).unwrap(), before);
     }
 
