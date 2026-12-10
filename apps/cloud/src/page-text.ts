@@ -7,7 +7,7 @@ import {
 const API_AUTHOR = 'c10d0000-0000-4000-a000-000000000003'
 const SYSTEM_AUTHOR = '00000000-0000-0000-0000-000000000000'
 export const MAX_TEXT_UNITS = 32_768
-const MAX_NATIVE_POSITIONS = 131_072
+export const MAX_NATIVE_POSITIONS = 131_072
 
 export class PageTextError extends Error {
     constructor(readonly status: 404 | 409 | 413 | 422, message: string) { super(message) }

@@ -1,10 +1,12 @@
 import {
   ANCHOR_TEXT_START, END_MARKER, Pen, PenColor, ROOT_ID, RmDocument,
-  crdtId, crdtIdEquals, crdtIdKey, isEndMarker, parseStyleExtra, writeBlocks,
+  crdtId, crdtIdEquals, crdtIdKey, isEndMarker, parseStyleExtra, rootTextStateKey, writeBlocks,
   type CrdtId, type RmBlock, type RootTextBlock, type SceneGroupItemBlock, type SceneLineItemBlock,
 } from "@weft/rm-format";
-import type { OpRef } from "@weft/sync-engine";
+import type { ItemRef, OpRef } from "@weft/sync-engine";
+import { isObservedAnchor, nativeClocks, remapNode, remapScene, version } from "./native-anchored-ink";
 import { readExactStagedNative } from "./native-branch";
+import { MAX_NATIVE_POSITIONS } from "./page-text";
 import type { NativeInkPublication, NativeInkUndo } from "./native-ink-origin-protocol";
 import { nativeInkGeometry, nativeInkTombstone } from "./witnessed-native-edit";
 
@@ -313,6 +315,267 @@ function authorClocks(page: InkPage) {
   return clocks;
 }
 
+function safeTextSpan(block: RootTextBlock): number | null {
+  if (block.textItems.length > MAX_NATIVE_POSITIONS || block.text.styles.size > MAX_NATIVE_POSITIONS) return null;
+  const spans: { slot: number; start: number; end: number }[] = [];
+  let positions = 0;
+  for (const item of block.textItems) {
+    if (!Number.isSafeInteger(item.deletedLength) || item.deletedLength < 0) return null;
+    let length = item.deletedLength;
+    if (!length) {
+      if (typeof item.value === "number") length = 1;
+      else if (typeof item.value === "string") {
+        if (item.value.length > 2 * MAX_NATIVE_POSITIONS) return null;
+        for (const _ of item.value) length++;
+      }
+    }
+    positions += length;
+    const { part1: slot, part2: start } = item.itemId;
+    const end = start + Math.max(length, 1) - 1;
+    if (positions > MAX_NATIVE_POSITIONS || !Number.isSafeInteger(start) || start < 0 ||
+        !Number.isSafeInteger(end) || end >= ANCHOR_TEXT_START.part2) return null;
+    spans.push({ slot, start, end });
+  }
+  spans.sort((a, b) => a.slot - b.slot || a.start - b.start);
+  if (spans.some((span, i) => i > 0 && span.slot === spans[i - 1]!.slot && span.start <= spans[i - 1]!.end)) return null;
+  return positions;
+}
+
+function carriedText(base: InkPage, incoming: InkPage): boolean {
+  const old = base.rootText, saved = incoming.rootText;
+  if (!old || !saved) return false;
+  const width = saved.widthData;
+  const defaultWidth = !old.widthData && width && width.legacy === old.text.width &&
+    width.register?.value === 0 && isEndMarker(width.register.timestamp) &&
+    !width.register.timestampMissing && !width.register.valueMissing;
+  const { widthData: _, ...withoutWidth } = saved;
+  const carried = defaultWidth ? withoutWidth : saved;
+  const positions = safeTextSpan(old);
+  if (positions === null || safeTextSpan(carried) !== positions) return false;
+  // Take the portable text projection without the ink anchors. An editor can
+  // split a text run without changing any characters, identities, or layout.
+  // Only the pre-existing relay text is published.
+  const projection = (page: InkPage, text: RootTextBlock) =>
+    rootTextStateKey(RmDocument.parse(writeBlocks([...page.tables, text])));
+  return projection(base, old) === projection(incoming, carried);
+}
+
+function relocatedGeometry(source: SceneLineItemBlock, replacement: SceneLineItemBlock, originX: number): boolean {
+  const before = source.line, after = replacement.line;
+  if (!before?.points.length || !after || before.points.length !== after.points.length ||
+      !crdtIdEquals(before.timestamp, after.timestamp)) return false;
+  const dy = after.points[0]!.y - before.points[0]!.y;
+  // The forward float32 projection alone could let a huge translation
+  // collapse distinct points. Require the inverse to preserve positions.
+  const tolerance = 1 / 1024;
+  const reversible = before.points.every((point, i) => {
+    const saved = after.points[i]!;
+    return Math.abs(saved.x + originX - point.x) <= tolerance && Math.abs(saved.y - dy - point.y) <= tolerance;
+  });
+  return reversible && nativeInkGeometry(replacement) === nativeInkGeometry({
+    ...source, line: { ...before, points: before.points.map(point => ({
+      ...point, x: Math.fround(point.x - originX), y: Math.fround(point.y + dy),
+    })) },
+  });
+}
+
+/** An attributed save may wrap each stroke in a new text anchor. Check the
+ * carried scene separately, then import the exact new groups and any proved
+ * relocation. Preserve all unrelated blocks from the current relay head. */
+function mergeTypedAnchorSave(
+  base: InkPage, incoming: InkPage, current: InkPage, marker: Marker | null,
+  unmatchedErases: readonly OpRef[], previouslyPublished: ReadonlyMap<string, NativeInkPublication>,
+) {
+  requireProof(carriedText(base, incoming) && sameRootText(base, current));
+  const indexed = <T>(page: InkPage, blocks: readonly T[], id: (block: T) => CrdtId) =>
+    new Map(blocks.map(block => [page.key(id(block)), block]));
+  const baseNodes = indexed(base, base.nodes, block => block.nodeId);
+  const incomingNodes = indexed(incoming, incoming.nodes, block => block.nodeId);
+  const currentNodes = indexed(current, current.nodes, block => block.nodeId);
+  const incomingTrees = indexed(incoming, incoming.trees, block => block.treeId);
+  const currentTrees = indexed(current, current.trees, block => block.treeId);
+  const groups = incoming.links.filter(link => !base.items.has(incoming.key(link.itemId)));
+  requireProof(groups.length && incoming.nodes.length === base.nodes.length + groups.length);
+  const actor = incoming.authors.get(groups[0]!.itemId.part1);
+  const markerAuthor = marker?.author.toLowerCase();
+  requireProof(actor && actor !== markerAuthor && [...base.slots.keys()].every(author => incoming.slots.has(author)) &&
+    [...incoming.slots.keys()].every(author => base.slots.has(author) || author === actor));
+  const mappedTo = (source: InkPage, target: InkPage, admit = false) => (id: CrdtId): CrdtId => {
+    if (!id.part1) return id;
+    const author = source.authors.get(id.part1);
+    requireProof(author);
+    const local = target.slots.get(author) ?? (admit && (author === actor || author === markerAuthor)
+      ? register(target, author) : undefined);
+    requireProof(local);
+    return crdtId(local, id.part2);
+  };
+  const toIncoming = mappedTo(base, incoming);
+  const baseToCurrent = mappedTo(base, current, true);
+  const toCurrent = mappedTo(incoming, current, true);
+  const treeIn = (tree: InkPage["trees"][number], remap: (id: CrdtId) => CrdtId) => ({
+    ...tree, treeId: remap(tree.treeId), nodeId: remap(tree.nodeId), parentId: remap(tree.parentId),
+  });
+  const same = (expected: RmBlock, actual: RmBlock | undefined) => !!actual && compare([expected], [actual]);
+  const migration = (page: InkPage) => page.doc.blocks.filter(block => block.type === "migrationInfo");
+  requireProof(compare(migration(base).map(block => ({ ...block, migrationId: toIncoming(block.migrationId) })), migration(incoming)));
+  const oldInfo = base.doc.blocks.find(block => block.type === "pageInfo");
+  const info = incoming.doc.blocks.find(block => block.type === "pageInfo");
+  requireProof(!oldInfo ? !info : info && info.loadsCount >= oldInfo.loadsCount &&
+    info.mergesCount >= oldInfo.mergesCount && info.typeFolioUseCount === oldInfo.typeFolioUseCount &&
+    version(info, oldInfo.version.min, oldInfo.version.current));
+  const oldScene = base.doc.blocks.filter(block => block.type === "sceneInfo");
+  requireProof(compare(oldScene, current.doc.blocks.filter(block => block.type === "sceneInfo")));
+  const savedScene = incoming.doc.blocks.filter(block => block.type === "sceneInfo");
+  const deviceScene = savedScene[0];
+  requireProof(compare(oldScene, savedScene) || (!oldScene.length && savedScene.length === 1 &&
+    deviceScene && deviceScene.version.min === 0 && deviceScene.version.current === 1 &&
+    isEndMarker(deviceScene.currentLayer.value) && isEndMarker(deviceScene.currentLayer.timestamp) &&
+    deviceScene.backgroundVisible?.value === true && isEndMarker(deviceScene.backgroundVisible.timestamp) &&
+    deviceScene.rootDocumentVisible?.value === true && isEndMarker(deviceScene.rootDocumentVisible.timestamp) &&
+    deviceScene.paperSize?.[0] === 1404 && deviceScene.paperSize[1] === 1872));
+  for (const node of base.nodes) {
+    const key = base.key(node.nodeId);
+    requireProof(same(remapNode(node, toIncoming), incomingNodes.get(key)) &&
+      same(remapNode(node, baseToCurrent), currentNodes.get(key)));
+  }
+  for (const tree of base.trees) {
+    const key = base.key(tree.treeId);
+    requireProof(same(treeIn(tree, toIncoming), incomingTrees.get(key)) &&
+      same(treeIn(tree, baseToCurrent), currentTrees.get(key)));
+  }
+  for (const link of base.links) {
+    const key = base.key(link.itemId);
+    requireProof(same(remapScene(link, toIncoming), incoming.items.get(key)) &&
+      same(remapScene(link, baseToCurrent), current.items.get(key)));
+  }
+
+  const layerFrontiers = canonicalFrontiers(base);
+  const pending = new Map<string, CrdtId>();
+  const inserted: RmBlock[] = [];
+  const addedItems = new Set<string>();
+  const edited = new Map<string, { source: SceneLineItemBlock; alreadyApplied: boolean }>();
+  const published = new Map<string, NativeInkPublication>();
+  const moves = new Map<string, ItemRef>();
+  const occupied = nativeClocks(current.doc).authors;
+  const floor = pageClock(base);
+  if (marker) {
+    const slot = current.slots.get(markerAuthor!);
+    const carriedMarkers = [...current.items].filter(([, item]) => item.itemId.part1 === slot);
+    requireProof(marker.clock === floor && carriedMarkers.every(([key, found]) => {
+      const expected = base.lines.get(key);
+      return expected && base.authors.get(expected.itemId.part1) === markerAuthor &&
+        same(remapScene(expected, baseToCurrent), found);
+    }) && (!slot || (occupied.get(slot) ?? 0) === carriedMarkers.reduce((high, [, block]) =>
+      Math.max(high, block.itemId.part2), 0)));
+  }
+  const erased = new Set(unmatchedErases.map(ref => `${ref.author?.toLowerCase()}:${ref.clock}`));
+  const minted = new Set<number>();
+  const newLines = new Set<string>();
+  const importedChains = new Map<string, string[]>();
+  for (const link of groups) {
+    requireProof(link.nodeId && !link.deletedLength && !link.extraValueData.length && version(link, 1, 1) &&
+      isEndMarker(link.rightId) && incoming.authors.get(link.itemId.part1) === actor);
+    const layer = baseNodes.get(incoming.key(link.parentId));
+    requireProof(layer && base.layers.some(item => crdtIdEquals(item.nodeId, layer.nodeId)));
+    const parent = crdtIdKey(layer.nodeId);
+    const expected = pending.get(parent) ?? (() => {
+      const frontier = layerFrontiers.get(parent);
+      requireProof(frontier);
+      if (marker) {
+        const item = base.lines.get(base.key(frontier));
+        requireProof(item && base.authors.get(item.itemId.part1) === markerAuthor && !item.line &&
+          item.deletedLength === 1 && item.version.min === 0 && item.version.current === 2 &&
+          isEndMarker(item.rightId) && !erased.has(base.key(item.itemId)));
+        const mapped = remapScene(item, baseToCurrent);
+        const known = current.items.get(base.key(item.itemId));
+        requireProof(!known || same(mapped, known));
+        if (!known) {
+          inserted.push(mapped);
+          addedItems.add(base.key(item.itemId));
+        }
+      }
+      const carrying = base.items.get(base.key(frontier));
+      if (carrying && !marker) requireProof(same(remapScene(carrying, baseToCurrent), current.items.get(base.key(frontier))));
+      return toIncoming(frontier);
+    })();
+    requireProof(crdtIdEquals(link.leftId, expected));
+    pending.set(parent, link.itemId);
+    const linkKey = incoming.key(link.itemId);
+    const chain = importedChains.get(parent) ?? [];
+    chain.push(linkKey);
+    importedChains.set(parent, chain);
+
+    const nodeKey = incoming.key(link.nodeId);
+    const node = incomingNodes.get(nodeKey), tree = incomingTrees.get(nodeKey);
+    requireProof(!baseNodes.has(nodeKey) && isObservedAnchor(node) && tree && version(tree, 1, 1) &&
+      tree.isUpdate && isEndMarker(tree.nodeId) && crdtIdEquals(tree.parentId, link.parentId) &&
+      crdtIdEquals(node.anchorOriginX.timestamp, node.nodeId));
+    const children = incoming.orders.get(crdtIdKey(node.nodeId));
+    requireProof(children?.length === 1);
+    const itemKey = incoming.key(children[0]!);
+    const item = incoming.lines.get(itemKey);
+    requireProof(item?.line && !base.items.has(itemKey) && !item.deletedLength && !item.extraValueData.length &&
+      isEndMarker(item.leftId) && isEndMarker(item.rightId) && !erased.has(itemKey));
+    newLines.add(itemKey);
+    const old = previouslyPublished.get(itemKey);
+    const blocks = [treeIn(tree, toCurrent), remapNode(node, toCurrent), remapScene(link, toCurrent), remapScene(item, toCurrent)];
+    const live = current.lines.get(itemKey);
+    if (old) {
+      requireProof(!old.erased && old.geometry === nativeInkGeometry(item) && same(blocks[0]!, currentTrees.get(nodeKey)) &&
+        same(blocks[1]!, currentNodes.get(nodeKey)) && same(blocks[2]!, current.items.get(linkKey)) && same(blocks[3]!, live));
+    } else {
+      for (const id of [node.nodeId, link.itemId, node.anchorId.timestamp, node.anchorType.timestamp,
+        node.anchorThreshold.timestamp, item.itemId]) {
+        const clock = id.part2;
+        requireProof(incoming.authors.get(id.part1) === actor && clock > floor && clock < ANCHOR_TEXT_START.part2 &&
+          clock > (occupied.get(toCurrent(id).part1) ?? 0) && !minted.has(clock) && !erased.has(incoming.key(id)));
+        minted.add(clock);
+      }
+      requireProof(!currentNodes.has(nodeKey) && !current.items.has(linkKey) && !current.items.has(itemKey));
+      inserted.push(...blocks);
+      addedItems.add(linkKey);
+      addedItems.add(itemKey);
+    }
+    const origin = item.line.moveId;
+    if (origin) {
+      const key = incoming.key(origin);
+      const prior = base.lines.get(key), target = current.lines.get(key);
+      requireProof(prior?.line && !prior.line.moveId && crdtIdEquals(prior.line.timestamp, prior.itemId) &&
+        prior.itemId.part1 !== 0 && target && !edited.has(key) && !erased.has(key) &&
+        crdtIdEquals(prior.parentId, layer.nodeId) &&
+        same(remapScene(nativeInkTombstone(prior), toIncoming), incoming.items.get(key)) &&
+        same(remapScene(old ? nativeInkTombstone(prior) : prior, baseToCurrent), target) &&
+        relocatedGeometry(remapScene(prior, toIncoming), item, node.anchorOriginX.value));
+      edited.set(key, { source: target, alreadyApplied: !!old });
+      if (!old) moves.set(key, { authorUuid: actor, clock: item.itemId.part2 });
+    } else {
+      requireProof(nativeAddition(item));
+    }
+    published.set(itemKey, old ?? { geometry: nativeInkGeometry(item), erased: false });
+  }
+
+  requireProof(inserted.length && incoming.items.size === base.items.size + groups.length + newLines.size &&
+    [...previouslyPublished.keys()].every(key => published.has(key)));
+  for (const [key, line] of base.lines) {
+    if (!edited.has(key)) requireProof(same(remapScene(line, toIncoming), incoming.lines.get(key)));
+  }
+  for (const { source, alreadyApplied } of edited.values()) {
+    if (!alreadyApplied) current.doc.blocks[current.doc.blocks.indexOf(source)] = nativeInkTombstone(source);
+  }
+  consolidateAuthors(current);
+  current.doc.blocks.push(...inserted);
+  const bytes = current.doc.serialize();
+  const merged = readInkPage(bytes);
+  requireProof(sameRootText(current, merged) && keepsItemOrder(current, merged, addedItems));
+  for (const [parent, chain] of importedChains) {
+    const layer = base.nodes.find(node => crdtIdKey(node.nodeId) === parent)!;
+    const ids = new Set(chain);
+    const found = merged.orders.get(crdtIdKey(baseToCurrent(layer.nodeId)))!.map(merged.key).filter(key => ids.has(key));
+    requireProof(found.length === chain.length && found.every((key, i) => key === chain[i]));
+  }
+  return { bytes, published, moves };
+}
+
 /** Merge a capture against its persisted marked preimage. Keep a durable set
  * of accepted portable ink IDs for each issued marker, including after
  * checkpoint pruning. A UUID in the author table is not a positive witness. */
@@ -320,9 +583,13 @@ export function mergeNativeInkOrigin(
   markedBase: Uint8Array, branch: Uint8Array, head: Uint8Array,
   marker: Marker | null, unmatchedErases: readonly OpRef[], previouslyPublished: ReadonlyMap<string, NativeInkPublication>,
   pendingUndo?: NativeInkUndo,
-): { bytes: Uint8Array; published: Map<string, NativeInkPublication>; undo?: NativeInkUndo } | null {
+): { bytes: Uint8Array; published: Map<string, NativeInkPublication>; undo?: NativeInkUndo; moves?: Map<string, ItemRef> } | null {
   try {
     const base = readInkPage(markedBase), incoming = readInkPage(branch), current = readInkPage(head);
+    if (incoming.links.length > base.links.length) {
+      requireProof(!pendingUndo);
+      return mergeTypedAnchorSave(base, incoming, current, marker, unmatchedErases, previouslyPublished);
+    }
     const markerAuthor = marker?.author.toLowerCase();
     const baseClock = pageClock(base);
     requireProof(baseClock < ANCHOR_TEXT_START.part2 && (marker ? marker.clock === baseClock : !previouslyPublished.size) &&

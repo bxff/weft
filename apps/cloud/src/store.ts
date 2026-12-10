@@ -42,7 +42,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "n
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
-import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdKey, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdKey, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, crdtIdEquals, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { createNativeInkOrigin, inspectNativeInkContinuation, mergeNativeInkOrigin } from "./native-ink-origin";
 import { NATIVE_INK_GRANT_MS, type NativeInkEnrollment, type NativeInkOriginState,
   type NativeInkReceipt, type NativeInkWitness } from "./native-ink-origin-protocol";
@@ -400,6 +400,7 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["page_native_ink_origin_bases", "marked", "created"],
   ["page_native_ink_origin_receipts", "size", "created"],
   ["page_native_ink_origin_seen", null, "created"],
+  ["page_native_ink_reanchors", "size", "created"],
 ];
 
 function storedUnmatchedErases(raw: string | null | undefined): OpRef[] {
@@ -462,7 +463,7 @@ function hasLiveOverlayInkRefs(document: RmDocument, overlay: OverlayDocument): 
   const expected = new Set<string>();
   const shapes = new Set<string>();
   for (const shape of overlay.shapes) {
-    if (shape.state !== "live" || !projectedOverlayKinds.has(shape.kind) ||
+    if ((shape.state !== "live" && shape.state !== "detached") || !projectedOverlayKinds.has(shape.kind) ||
         shapes.has(shape.shapeId) || !shape.rendered.length) return false;
     shapes.add(shape.shapeId);
     for (const part of shape.rendered) {
@@ -944,6 +945,11 @@ export class CloudStore {
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
                 enrollment TEXT NOT NULL, ink_id TEXT NOT NULL, geometry TEXT, erased INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, doc, page, device, enrollment, ink_id)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS page_native_ink_reanchors (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, source TEXT NOT NULL,
+                author TEXT NOT NULL, clock INTEGER NOT NULL, size INTEGER NOT NULL,
+                PRIMARY KEY (user_id, doc, page, source, author, clock)
             ) WITHOUT ROWID;
             CREATE TRIGGER IF NOT EXISTS prune_inactive_native_ink_origin
             AFTER UPDATE OF active ON page_native_ink_origins WHEN OLD.active=1 AND NEW.active=0
@@ -4027,8 +4033,26 @@ export class CloudStore {
       const usage = this.usageBytes(user, "created");
       const nativeSha256 = sha256hex(merge.bytes);
       const overlay = this.overlayAtHead(user, doc, page, true);
+      let aliasBytes = 0;
+      for (const [source, ref] of merge.moves ?? []) {
+        aliasBytes += saveReceiptBytes(user, doc, page, source, ref.authorUuid, String(ref.clock));
+      }
+      const moves = merge.moves;
+      if (moves?.size) {
+        for (const shape of overlay.shapes) {
+          if (!shape.rendered.some(part => part.items.some(item => moves.has(itemRefKey(item))))) continue;
+          if (!shape.version || !canFoldVersion(shape.version)) return { status: "unsupported-page" } as const;
+          // Raw anchor coordinates are local to the text. Retain the semantic
+          // shape for reattachment, and adopt the detached state on warm clients.
+          const ts = Math.max(Date.now(), shape.version.ts + 1);
+          if (!Number.isSafeInteger(ts)) return { status: "unsupported-page" } as const;
+          shape.version = { ts, actor: DEVICE_BRIDGE_AUTHOR };
+          shape.state = "detached";
+          for (const part of shape.rendered) part.items = part.items.map(item => moves.get(itemRefKey(item)) ?? item);
+        }
+      }
       const snapshot = encodeSnapshot(merge.bytes, overlay);
-      admit(snapshot.length + saveReceiptBytes(user, doc, page));
+      admit(snapshot.length + saveReceiptBytes(user, doc, page) + aliasBytes);
       this.putSnapshot(user, doc, page, snapshot, false, opSeq, {
         unmatchedErases: current.unmatchedErases,
         textLineage,
@@ -4047,7 +4071,13 @@ export class CloudStore {
       const size = Buffer.byteLength(serialized) + 2048;
       const body = JSON.stringify(receipt);
       const freshInk = [...merge.published.keys()].filter(id => !published.has(id)).length;
-      this.requireDatabaseHeadroom(size + Buffer.byteLength(body) + freshInk * 256);
+      this.requireDatabaseHeadroom(size + Buffer.byteLength(body) + freshInk * 256 + aliasBytes);
+      for (const [source, ref] of merge.moves ?? []) {
+        this.db.run(`INSERT OR IGNORE INTO page_native_ink_reanchors
+          (user_id,doc,page,source,author,clock,size) VALUES (?,?,?,?,?,?,?)`,
+          [user, doc, page, source, ref.authorUuid, ref.clock,
+            saveReceiptBytes(user, doc, page, source, ref.authorUuid, String(ref.clock))]);
+      }
       this.db.run(`UPDATE page_native_ink_origins SET state=?,size=?
         WHERE user_id=? AND doc=? AND page=? AND device=? AND enrollment=?`, [serialized, size, ...key]);
       this.db.run(`INSERT INTO page_native_ink_origin_receipts
@@ -7104,6 +7134,37 @@ export class CloudStore {
     return result;
   }
 
+  // Rewrite only tombstones whose source-to-target transition was proved by
+  // this relay. Imported scene metadata cannot grant an erase alias.
+  private resolveReanchoredErases(user: string, doc: string, page: string, ops: Uint8Array[]) {
+    const aliases = this.db.query<{ source: string; author: string; clock: number }, [string, string, string]>(
+      "SELECT source,author,clock FROM page_native_ink_reanchors WHERE user_id=? AND doc=? AND page=?",
+    ).all(user, doc, page);
+    if (!aliases.length) return ops;
+    const bySource = Map.groupBy(aliases, row => row.source);
+    let head: RmDocument | undefined, refs: RefResolver | undefined;
+    return ops.map(wire => {
+      let op: Op;
+      try { op = decodeOp(wire); } catch { return wire; }
+      if (op?.op !== "tombstone" || !isExplicitInkRef(op.id)) return wire;
+      const candidates = bySource.get(`${op.id.author.toLowerCase()}:${op.id.clock}`);
+      if (!candidates) return wire;
+      head ??= RmDocument.parse(this.reconstructDevicePage(user, doc, page, true).bytes);
+      refs ??= new RefResolver(head);
+      const id = refs.toId({ authorUuid: op.id.author, clock: op.id.clock });
+      const source = id && head.findLineItem(id);
+      if (!source || source.deletedLength !== 1 || source.line) return wire;
+      const targets = candidates.filter(row => {
+        const targetId = refs!.toId({ authorUuid: row.author, clock: row.clock });
+        const target = targetId && head!.findLineItem(targetId);
+        return target && !target.deletedLength && target.line?.moveId && crdtIdEquals(target.line.moveId, source.itemId);
+      });
+      if (targets.length > 1) throw new UnsupportedEraseFold();
+      const target = targets[0];
+      return target ? encodeOp({ op: "tombstone", id: { author: target.author, clock: target.clock } }) : wire;
+    });
+  }
+
   private insertOps(
     user: string, doc: string, page: string, ops: Uint8Array[], author: string | null,
   ): { firstSeq: number; lastSeq: number } {
@@ -7111,7 +7172,6 @@ export class CloudStore {
       const last = this.latestOpSeq(user, doc, page);
       return { firstSeq: last, lastSeq: last };
     }
-    if (this.storageReserve) this.requireDatabaseHeadroom(ops.reduce((total, bytes) => total + bytes.length, 0));
     const ts = Date.now();
     const packed = this.opColumn === "stored_op";
     const insert = this.db.query(packed
@@ -7121,7 +7181,9 @@ export class CloudStore {
     let firstSeq = 0;
     let lastSeq = 0;
     this.db.transaction(() => {
-      for (const bytes of ops) {
+      const resolved = this.resolveReanchoredErases(user, doc, page, ops);
+      if (this.storageReserve) this.requireDatabaseHeadroom(resolved.reduce((total, bytes) => total + bytes.length, 0));
+      for (const bytes of resolved) {
         const stored = packed ? packOp(this.opColumn, bytes) : null;
         const seq = (stored ? insert.run(user, doc, page, stored.op, stored.rawLength, author, ts)
           : insert.run(user, doc, page, bytes, author, ts)).lastInsertRowid as number;

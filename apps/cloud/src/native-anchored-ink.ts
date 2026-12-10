@@ -70,7 +70,7 @@ function retainedAuthorRefs(source: RmDocument, head: RmDocument): Remap {
   };
 }
 
-function remapNode(block: TreeNodeBlock, remap: Remap): TreeNodeBlock {
+export function remapNode(block: TreeNodeBlock, remap: Remap): TreeNodeBlock {
   const stamp = <T>(value: LwwValue<T>) => ({ ...value, timestamp: remap(value.timestamp) });
   return {
     ...block, nodeId: remap(block.nodeId), label: stamp(block.label), visible: stamp(block.visible),
@@ -81,7 +81,7 @@ function remapNode(block: TreeNodeBlock, remap: Remap): TreeNodeBlock {
   };
 }
 
-function remapScene<T extends SceneGroupItemBlock | SceneLineItemBlock>(block: T, remap: Remap): T {
+export function remapScene<T extends SceneGroupItemBlock | SceneLineItemBlock>(block: T, remap: Remap): T {
   const fields = {
     itemId: remap(block.itemId), parentId: remap(block.parentId),
     leftId: remap(block.leftId), rightId: remap(block.rightId),
@@ -95,11 +95,11 @@ function remapScene<T extends SceneGroupItemBlock | SceneLineItemBlock>(block: T
   } };
 }
 
-function version(block: RmBlock, min: number, current: number): boolean {
+export function version(block: RmBlock, min: number, current: number): boolean {
   return block.version.min === min && block.version.current === current && block.extraData.length === 0;
 }
 
-function isObservedAnchor(node: TreeNodeBlock | undefined): node is AnchoredNode {
+export function isObservedAnchor(node: TreeNodeBlock | undefined): node is AnchoredNode {
   return !!(node && version(node, 1, 2) && node.anchorId && node.anchorType && node.anchorThreshold &&
     node.anchorOriginX && node.anchorType.value === 2 && crdtIdEquals(node.anchorId.value, ANCHOR_TEXT_END) && node.visible.value &&
     node.label.value === "" && isEndMarker(node.label.timestamp) && isEndMarker(node.visible.timestamp) &&
@@ -112,7 +112,7 @@ function sameBlock(left: RmBlock, right: RmBlock | undefined): boolean {
 
 /** Fresh native IDs can conflict with any reference in the head, including
  *  character and tombstone spans represented by one stored ID. */
-function nativeClocks(doc: RmDocument) {
+export function nativeClocks(doc: RmDocument) {
   let page = 0;
   const authors = new Map<number, number>();
   const observe = (author: number, clock: number, countForPage = true) => {

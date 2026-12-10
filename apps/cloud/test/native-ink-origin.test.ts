@@ -1,8 +1,12 @@
 import { expect, test } from 'bun:test'
-import { createRootText, crdtIdEquals, encodeStyleExtra, END_MARKER, insertText, ParagraphStyle, Pen, PenColor, RmDocument, ROOT_ID, writeBlocks, type CrdtId, type SceneLineItemBlock } from '@weft/rm-format'
-import { applyRemoteOps, lineBlockToAddOp } from '@weft/sync-engine'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ANCHOR_TEXT_END, createRootText, crdtId, crdtIdEquals, encodeStyleExtra, END_MARKER, insertText, ParagraphStyle, Pen, PenColor, RmDocument, ROOT_ID, writeBlocks, type CrdtId, type SceneLineItemBlock } from '@weft/rm-format'
+import { applyRemoteOps, decodeOp, encodeOp, encodeSnapshot, idToOpRef, lineBlockToAddOp, mergeOverlayDocuments, type OverlayDocument } from '@weft/sync-engine'
 import type { NativeInkPublication } from '../src/native-ink-origin-protocol'
 import { createNativeInkOrigin, mergeNativeInkOrigin } from '../src/native-ink-origin'
+import { startCloud } from '../src/server'
 
 const tablet = '726a3862-c538-4181-a315-0f58fce78ae1'
 const web = '618d814a-dfcf-46ef-b0ee-d891ef537978'
@@ -222,4 +226,158 @@ test('native ink preserves exact root text and rejects competing typed changes',
     expect(merge(native.serialize(), edited.serialize())).toBeNull()
     insertText(native, null, 'different', { authorUuid: tablet })
     expect(merge(native.serialize())).toBeNull()
+})
+
+test('a text reanchor preserves cumulative pen saves and the relay redirects late erases', async () => {
+    const authority = crypto.randomUUID()
+    const dir = mkdtempSync(join(tmpdir(), 'weft-reanchor-test-'))
+    const options = { port: 0, db: join(dir, 'relay.db'), experimentalNativeBranch: true, guardedSaveEpoch: authority }
+    let relay = startCloud(options)
+    try {
+        const original = RmDocument.empty(tablet)
+        createRootText(original)
+        insertText(original, null, 'A line of text', { authorUuid: tablet })
+        const source = stroke(original, 10, web)
+        source.line!.points.push({ ...source.line!.points[0]!, x: 12, y: 48 })
+        const account = 'typed-reanchor-fixture'
+        const doc = crypto.randomUUID(), page = crypto.randomUUID()
+        let { store } = relay
+        store.putDocuments(account, JSON.stringify({ documents: [
+            { id: doc, type: 'notebook', name: 'Reanchor fixture', parent: '', pages: [{ id: page }] },
+        ] }))
+        const overlay: OverlayDocument = { shapes: [{
+            shapeId: 'rectangle', kind: 'draw-native', props: {}, x: 10, y: 45, rotation: 0,
+            rendered: [{ partKey: 'whole', items: [{ authorUuid: web, clock: source.itemId.part2 }], contentHash: 'ink' }],
+            renderRevision: 'before-reanchor', state: 'live', version: { ts: 100, actor: web },
+        }] }
+        store.putSnapshot(account, doc, page, encodeSnapshot(original.serialize(), overlay))
+        const base = store.reconstructDevicePage(account, doc, page)
+        const token = store.mintDeviceToken(account, 'tablet')
+        const requestId = crypto.randomUUID(), journalAnchor = crypto.randomUUID()
+        const hash = (value: Uint8Array) => new Bun.CryptoHasher('sha256').update(value).digest('hex')
+        const send = (method: string, body: string | Uint8Array, headers = {}) => relay.fetch(new Request(
+            `http://localhost/api/documents/${doc}/pages/${page}/native-ink-origin`, {
+                method, body: typeof body === 'string' ? body : Buffer.from(body),
+                headers: { 'x-device-token': token, 'x-weft-native-ancestry': 'root', ...headers },
+            },
+        ))
+        const issued = await send('POST', JSON.stringify({
+            requestId, journalAnchor, authority, baseRevision: base.revision, baseSha256: hash(base.bytes),
+        }))
+        expect(issued.status).toBe(200)
+        const marked = new Uint8Array(await issued.arrayBuffer())
+        const saved = RmDocument.parse(marked)
+        const markerId = saved.blocks.findLast(block => block.type === 'sceneLineItem')!.itemId
+        const marker = { author: saved.authorTable().get(markerId.part1)!, clock: markerId.part2 }
+        const text = saved.rootTextBlock!.textItems
+        const run = text[0]!
+        const value = run.value as string
+        text.splice(0, 1, { ...run, value: value.slice(0, 3) }, {
+            ...run, itemId: crdtId(run.itemId.part1, run.itemId.part2 + 3),
+            leftId: crdtId(run.itemId.part1, run.itemId.part2 + 2), value: value.slice(3),
+        })
+        const old = saved.findLineItem(source.itemId)!
+        const oldInk = old.line!
+        saved.tombstone(old.itemId)
+        let left = saved.blocks.findLast(block => block.type === 'sceneLineItem')!.itemId
+        let clock = marker.clock
+        const id = () => crdtId(saved.resolveAuthor(tablet), ++clock)
+        const empty = new Uint8Array()
+        const addAnchor = (x: number, relocation = false) => {
+            const group = id()
+            const link = id()
+            saved.blocks.push({
+                type: 'sceneTree', version: { min: 1, current: 1 }, extraData: empty,
+                treeId: group, parentId: old.parentId, nodeId: END_MARKER, isUpdate: true,
+            }, {
+                type: 'treeNode', version: { min: 1, current: 2 }, extraData: empty, nodeId: group,
+                label: { timestamp: END_MARKER, value: '' }, visible: { timestamp: END_MARKER, value: true },
+                anchorId: { timestamp: id(), value: ANCHOR_TEXT_END },
+                anchorType: { timestamp: id(), value: 2 },
+                anchorThreshold: { timestamp: id(), value: 36 },
+                anchorOriginX: { timestamp: group, value: -5 },
+            }, {
+                type: 'sceneGroupItem', version: { min: 1, current: 1 }, extraData: empty, extraValueData: empty,
+                nodeId: group, parentId: old.parentId, itemId: link, leftId: left,
+                rightId: END_MARKER, deletedLength: 0,
+            })
+            left = link
+            const line = relocation ? {
+                ...oldInk, moveId: old.itemId, points: oldInk.points.map(point => ({ ...point, x: point.x + 5 })),
+            } : { ...oldInk, timestamp: ROOT_ID, points: [{ ...oldInk.points[0]!, x }] }
+            saved.blocks.push({
+                ...old, version: { min: relocation ? 0 : 2, current: 2 }, itemId: id(),
+                leftId: END_MARKER, rightId: END_MARKER, parentId: group, deletedLength: 0, line,
+            })
+        }
+        addAnchor(30)
+        addAnchor(15, true)
+        const first = saved.serialize()
+        addAnchor(40)
+        const second = saved.serialize()
+        const erase = { op: 'tombstone' as const, id: idToOpRef(original, source.itemId) }
+        const head = RmDocument.parse(base.bytes)
+        stroke(head, 20, web)
+        const merge = (capture: Uint8Array, bytes: Uint8Array, published = new Map<string, NativeInkPublication>()) =>
+            mergeNativeInkOrigin(marked, capture, bytes, marker, [], published)
+        const accepted = merge(first, head.serialize())!
+        expect(accepted?.moves?.size).toBe(1)
+        const cumulative = merge(second, accepted.bytes, accepted.published)!
+        expect(ink(cumulative.bytes)).toEqual([[tablet, 15], [web, 20], [tablet, 30], [tablet, 40]])
+        expect(merge(second, head.serialize())?.bytes).toEqual(cumulative.bytes)
+        const collapsed = RmDocument.parse(first)
+        for (const block of collapsed.blocks) {
+            if (block.type === 'sceneLineItem' && block.line?.moveId) {
+                for (const point of block.line.points) point.x = Math.fround(1e20)
+                const anchor = collapsed.blocks.find(node => node.type === 'treeNode' && crdtIdEquals(node.nodeId, block.parentId))
+                if (anchor?.type === 'treeNode') anchor.anchorOriginX!.value = Math.fround(-1e20)
+            }
+        }
+        expect(merge(collapsed.serialize(), head.serialize())).toBeNull()
+        const changedText = RmDocument.parse(first)
+        changedText.rootTextBlock!.textItems[0]!.value = 'New'
+        expect(merge(changedText.serialize(), head.serialize())).toBeNull()
+        const inflated = RmDocument.parse(first)
+        inflated.rootTextBlock!.textItems[0]!.deletedLength = 100_000_000
+        expect(merge(inflated.serialize(), head.serialize())).toBeNull()
+        const overlap = RmDocument.parse(first)
+        const overlappingRun = overlap.rootTextBlock!.textItems[1]!
+        overlappingRun.itemId = crdtId(overlappingRun.itemId.part1, overlappingRun.itemId.part2 - 1)
+        expect(merge(overlap.serialize(), head.serialize())).toBeNull()
+
+        const imported = RmDocument.parse(cumulative.bytes)
+        applyRemoteOps(imported, { shapes: [] }, [erase])
+        expect(ink(imported.serialize())).toEqual(ink(cumulative.bytes))
+        applyRemoteOps(head, { shapes: [] }, [erase])
+        expect(merge(first, head.serialize())).toBeNull()
+
+        const captureId = crypto.randomUUID(), captureSha256 = hash(second)
+        const grant = await send('PATCH', JSON.stringify({ enrollmentId: requestId, journalAnchor, authority,
+            captureId, captureSha256, generation: 1, witness: 'editor-current-v1' }))
+        expect(grant.status).toBe(200)
+        const { grantId } = await grant.json()
+        const committed = await send('PUT', second, { 'x-weft-native-enrollment': requestId, 'x-weft-native-grant': grantId,
+            'x-weft-stock-capture': captureId, 'x-weft-stock-sha256': captureSha256 })
+        expect(committed.status).toBe(200)
+        const recovered = store.readRecoveryPage(account, doc, page, null, null, { checkOverlayInk: true })?.body
+        expect(recovered?.nativeOverlayRefsVerified).toBe(true)
+        const adopted = mergeOverlayDocuments(overlay, recovered!.overlay)
+        expect(adopted.shapes[0]?.state).toBe('detached')
+        expect(adopted.shapes[0]?.x).toBe(10)
+        expect(adopted.shapes[0]?.rendered[0]?.items).toEqual(recovered!.overlay.shapes[0]!.rendered[0]!.items)
+        relay.stop()
+        store.close()
+        relay = startCloud(options)
+        store = relay.store
+        const cursor = store.latestOpSeq(account, doc, page)
+        store.appendOps(account, doc, page, [encodeOp(erase)], web)
+        const moved = adopted.shapes[0]!.rendered[0]!.items[0]!
+        expect(store.opsSince(account, doc, page, cursor).map(row => decodeOp(row.op)))
+            .toEqual([{ op: 'tombstone', id: { author: moved.authorUuid, clock: moved.clock } }])
+        expect(ink(store.reconstructDevicePage(account, doc, page).bytes)).toEqual([[tablet, 30], [tablet, 40]])
+    } finally {
+        relay.stop()
+        relay.store.close()
+        rmSync(dir, { recursive: true, force: true })
+    }
 })
