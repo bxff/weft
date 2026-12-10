@@ -11,7 +11,8 @@ use std::{
 };
 mod editor;
 mod process;
-use editor::{EditorPeer, EditorProcess};
+use editor::EditorPeer;
+pub(crate) use editor::EditorProcess;
 use process::{Lease, Session};
 use tokio::sync::{watch, Mutex, RwLock, RwLockReadGuard, Semaphore};
 use tokio::task::JoinHandle;
@@ -890,6 +891,7 @@ impl StockInstallPermit {
 
 pub(crate) struct PageReadiness {
     pub(crate) install: Option<StockInstallPermit>,
+    pub(crate) editor: EditorProcess,
 }
 
 impl PageNotifications {
@@ -918,7 +920,10 @@ impl PageNotifications {
                 .ok()
                 .map(|backend| StockInstallPermit(backend.auth_acknowledged.subscribe()))
                 .filter(StockInstallPermit::is_current);
-            Some(PageReadiness { install })
+            Some(PageReadiness {
+                install,
+                editor: iface.0.editor_peer.process(),
+            })
         })
         .await
         .ok()

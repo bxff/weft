@@ -1,10 +1,15 @@
 //! Publish an exact Weft ink revision to a notebook that stock already has.
 
+use super::editor_saves::{Batch, EditorSaves};
 use super::*;
-use crate::stock_broker::{PageNotifications, StockInstallPermit};
+use crate::native_capture::{free_bytes, STOCK_FREE_RESERVE};
+use crate::stock_broker::{EditorProcess, PageNotifications, StockInstallPermit};
 use crate::stock_observer::{paired_asset_free_page, paired_ink_scope};
 use crate::store::{atomic_write_durable, sha256_hex, FileStamp, StockIndexedPage};
-use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+use std::{
+    fs::{File, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
+};
 
 #[derive(Deserialize, Serialize)]
 struct Publication {
@@ -19,6 +24,21 @@ struct Publication {
     stock_indexed: Option<StockIndexedPage>,
 }
 
+struct ArmedSave {
+    scope: String,
+    publication: NativeBasis,
+    directory: PathBuf,
+}
+
+#[derive(Serialize)]
+struct RetainedSave<'a> {
+    // The publication that armed this watch. A later close event does not
+    // prove that the editor based its save on those bytes.
+    paired_revision: &'a NativeBasis,
+    sha256: &'a str,
+    named_generation: Option<&'a FileStamp>,
+}
+
 pub(super) struct Publisher<'a> {
     config_path: &'a Path,
     config_bytes: &'a [u8],
@@ -27,6 +47,9 @@ pub(super) struct Publisher<'a> {
     done: HashMap<String, (String, String)>,
     // Only observe transitions from writes made in this broker session.
     index_before_write: HashMap<String, (NativeBasis, StockIndexedPage)>,
+    saves: Option<EditorSaves>,
+    armed: HashMap<String, ArmedSave>,
+    editor: Option<EditorProcess>,
     after: Option<String>,
 }
 
@@ -51,6 +74,9 @@ impl<'a> Publisher<'a> {
             notifications,
             done: HashMap::new(),
             index_before_write: HashMap::new(),
+            saves: EditorSaves::new().ok(),
+            armed: HashMap::new(),
+            editor: None,
             after: None,
         }
     }
@@ -65,6 +91,7 @@ impl<'a> Publisher<'a> {
         let Some(ready) = self.notifications.ready().await else {
             return;
         };
+        self.editor = Some(ready.editor);
         let mut pages = cloud
             .protected
             .keys()
@@ -293,6 +320,17 @@ impl<'a> Publisher<'a> {
             stock_requested: false,
             stock_indexed: None,
         };
+        let native_directory = store.xochitl_dir.join(doc);
+        let watched = match &mut self.saves {
+            Some(saves) => match saves.watch(&native_directory) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("paired editor saves: {error}");
+                    false
+                }
+            },
+            None => false,
+        };
         let authorize = || {
             if scope().as_ref() == Some(&record.scope) && self.same_pairing() && permit.is_current()
             {
@@ -304,7 +342,7 @@ impl<'a> Publisher<'a> {
                 ))
             }
         };
-        store
+        let result = store
             .write_paired_page(
                 doc,
                 page,
@@ -337,7 +375,28 @@ impl<'a> Publisher<'a> {
                     io::ErrorKind::WouldBlock,
                     "paired page changed before write",
                 ),
-            })?;
+            });
+        if watched {
+            if result.is_ok() {
+                self.armed.insert(
+                    key.to_owned(),
+                    ArmedSave {
+                        scope: record.scope.clone(),
+                        publication: record.target.clone(),
+                        directory: dir.to_owned(),
+                    },
+                );
+            } else if !self
+                .armed
+                .keys()
+                .any(|key| key.split_once('/').is_some_and(|(id, _)| id == doc))
+            {
+                if let Some(saves) = &mut self.saves {
+                    let _ = saves.unwatch(&native_directory);
+                }
+            }
+        }
+        result?;
         if let Some(index_before) = index_before {
             self.index_before_write
                 .insert(key.to_owned(), (record.target.clone(), index_before));
@@ -400,6 +459,117 @@ impl<'a> Publisher<'a> {
         }
         Ok(record.stock_requested)
     }
+
+    pub(super) fn retain_editor_saves(
+        &mut self,
+        store: &Store,
+        boundary: &File,
+        cloud: &mut CloudState,
+        batch: io::Result<Batch>,
+    ) {
+        let Some(mut saves) = self.saves.take() else {
+            return;
+        };
+        let Some(editor) = self.editor else {
+            self.saves = Some(saves);
+            return;
+        };
+        let Some(budget) = cloud.recovery_budget.as_mut() else {
+            self.saves = Some(saves);
+            return;
+        };
+        let mut completed = Vec::new();
+        let result = batch.map(|batch| {
+            saves.captures(
+                batch,
+                |pid| editor.wrote_event(pid),
+                |doc, page| self.armed.contains_key(&format!("{doc}/{page}")),
+                |save| {
+                    let key = format!("{}/{}", save.doc, save.page);
+                    let Some(armed) = self.armed.get(&key) else {
+                        return Ok(());
+                    };
+                    if !self.same_pairing() {
+                        return Ok(());
+                    }
+                    let digest = sha256_hex(&save.bytes);
+                    if digest == armed.publication.sha256 {
+                        return Ok(());
+                    }
+                    let journal = armed.directory.join(format!("editor-save-{digest}.json"));
+                    if journal.try_exists()? {
+                        let retained = armed.directory.join(format!("paired-{digest}.rm"));
+                        return match retained_page_present(&retained, &save.bytes)? {
+                            true => Ok(()),
+                            false => {
+                                Err(io::Error::other("editor save journal has no retained page"))
+                            }
+                        };
+                    }
+                    let named_generation = save.named_generation.as_ref().filter(|_| {
+                        paired_ink_scope(
+                            &store.xochitl_dir,
+                            &save.doc,
+                            &save.page,
+                            &cloud.exclusions,
+                        )
+                        .as_ref()
+                            == Some(&armed.scope)
+                            && paired_asset_free_page(&save.bytes)
+                    });
+                    let saved = serde_json::to_vec(&RetainedSave {
+                        paired_revision: &armed.publication,
+                        sha256: &digest,
+                        named_generation,
+                    })?;
+                    let bytes = (save.bytes.len() + 4096) as u64;
+                    if free_bytes(boundary)? <= STOCK_FREE_RESERVE.saturating_add(bytes) {
+                        return Err(io::Error::other(
+                            "insufficient space for retained editor save",
+                        ));
+                    }
+                    budget.write(&armed.directory, bytes, || {
+                        retain(&armed.directory, &digest, &save.bytes)?;
+                        atomic_write_durable(&journal, &saved)
+                    })?;
+                    if named_generation.is_some() {
+                        completed.push((key, save.doc));
+                    }
+                    Ok(())
+                },
+            )
+        });
+        match result {
+            Ok(gap) => {
+                if gap {
+                    eprintln!("paired editor saves: capture gap");
+                }
+                for (key, doc) in completed {
+                    self.armed.remove(&key);
+                    if !self
+                        .armed
+                        .keys()
+                        .any(|key| key.split_once('/').is_some_and(|(id, _)| id == doc))
+                    {
+                        let _ = saves.unwatch(&store.xochitl_dir.join(doc));
+                    }
+                }
+                self.saves = Some(saves);
+            }
+            Err(error) => {
+                self.armed.clear();
+                self.saves = EditorSaves::new().ok();
+                eprintln!("paired editor saves: {error}");
+            }
+        }
+    }
+}
+
+pub(super) async fn next_editor_saves(publisher: Option<&Publisher<'_>>) -> io::Result<Batch> {
+    match publisher.and_then(|publisher| publisher.saves.as_ref()) {
+        Some(saves) => saves.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn asset_free(head: &recovery::Head, asset_revision: &str) -> bool {
@@ -458,14 +628,21 @@ async fn confirm_target(
 
 fn retain(dir: &Path, sha: &str, bytes: &[u8]) -> io::Result<()> {
     let file = dir.join(format!("paired-{sha}.rm"));
-    match fs::symlink_metadata(&file) {
+    if retained_page_present(&file, bytes)? {
+        return Ok(());
+    }
+    atomic_write_durable(&file, bytes)
+}
+
+fn retained_page_present(file: &Path, bytes: &[u8]) -> io::Result<bool> {
+    match fs::symlink_metadata(file) {
         Ok(meta)
-            if meta.is_file() && meta.len() == bytes.len() as u64 && fs::read(&file)? == bytes =>
+            if meta.is_file() && meta.len() == bytes.len() as u64 && fs::read(file)? == bytes =>
         {
-            Ok(())
+            Ok(true)
         }
         Ok(_) => Err(io::Error::other("retained paired page differs")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => atomic_write_durable(&file, bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -678,7 +855,9 @@ pub(crate) async fn test_publish(
         .call::<_, _, ()>("authTokenChanged", &(logged_out,))
         .await
         .unwrap();
-    assert!(notifications.ready().await.unwrap().install.is_none());
+    let ready = notifications.ready().await.unwrap();
+    assert!(ready.install.is_none());
+    publisher.editor = Some(ready.editor);
     for index_updated in [false, true] {
         if index_updated {
             store.write_stock_index_fixture(doc, page, target);
@@ -721,5 +900,77 @@ pub(crate) async fn test_publish(
     assert!(pending.editor_notified && !pending.stock_requested);
     assert_eq!(hex::encode(pending.stock_indexed.unwrap().sha256), new);
     println!("Paired publication recovered an interrupted install and retried the installed page reload once after a newer head arrived");
+    if std::env::var_os("WEFT_TEST_EDITOR_SAVES").is_some() {
+        let native = store.xochitl_dir.join(doc).join(format!("{page}.rm"));
+        let temp = native.with_extension("rm.tmp");
+        let mut cloud = CloudState {
+            recovery_budget: Some(budget),
+            ..CloudState::default()
+        };
+        assert!(
+            publisher.armed.contains_key(&key),
+            "kernel watch was not armed"
+        );
+        let foreign = b"foreign fixture write";
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && mv \"$2\" \"$3\"",
+                "sh",
+            ])
+            .arg(std::str::from_utf8(foreign).unwrap())
+            .arg(&temp)
+            .arg(&native)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for save in [before, &interrupted] {
+            fs::write(&temp, save).unwrap();
+            fs::rename(&temp, &native).unwrap();
+        }
+        for _ in 0..8 {
+            let batch = tokio::time::timeout(
+                Duration::from_millis(250),
+                next_editor_saves(Some(&publisher)),
+            )
+            .await;
+            match batch {
+                Ok(batch) => publisher.retain_editor_saves(
+                    store,
+                    &File::open(&base).unwrap(),
+                    &mut cloud,
+                    batch,
+                ),
+                Err(_) => break,
+            }
+            if dir.join(format!("editor-save-{old}.json")).is_file()
+                && dir
+                    .join(format!("editor-save-{interrupted_sha}.json"))
+                    .is_file()
+            {
+                break;
+            }
+        }
+        let saved = |sha: &str| {
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(dir.join(format!("editor-save-{sha}.json"))).unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(saved(&old)["named_generation"].is_null());
+        assert!(saved(&interrupted_sha)["named_generation"].is_object());
+        assert!(!dir
+            .join(format!("editor-save-{}.json", sha256_hex(foreign)))
+            .exists());
+        assert_eq!(
+            fs::read(dir.join(format!("paired-{old}.rm"))).unwrap(),
+            before
+        );
+        assert_eq!(
+            fs::read(dir.join(format!("paired-{interrupted_sha}.rm"))).unwrap(),
+            interrupted
+        );
+        println!("Kernel close-write descriptors preserved both editor saves, including the displaced file");
+    }
     server.abort();
 }

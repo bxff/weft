@@ -7,13 +7,17 @@ use zbus::{fdo, message::Type, names::OwnedUniqueName, Connection, Message};
 use super::{close_on_editor_departure, watch_name_owner, Executable, IFACE, PATH};
 
 #[derive(Clone, Copy)]
-pub(super) struct EditorProcess {
+pub(crate) struct EditorProcess {
     pid: u32,
     started: u64,
     image: Executable,
 }
 
 impl EditorProcess {
+    pub(crate) fn wrote_event(self, pid: i32) -> bool {
+        u32::try_from(pid) == Ok(self.pid) && self.is_current()
+    }
+
     pub(super) async fn current(image: Executable) -> io::Result<Self> {
         let result = tokio::process::Command::new("/usr/bin/systemctl")
             .args(["show", "--property=MainPID", "--value", "xochitl.service"])
@@ -96,6 +100,10 @@ impl EditorPeer {
 
     pub(super) fn destination(&self) -> Option<&OwnedUniqueName> {
         self.pinned.get().filter(|_| self.process.is_current())
+    }
+
+    pub(super) fn process(&self) -> EditorProcess {
+        self.process
     }
 
     pub(super) async fn authorize(

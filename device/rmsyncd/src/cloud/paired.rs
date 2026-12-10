@@ -2,6 +2,8 @@
 
 use super::*;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod editor_saves;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod publication;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 use crate::native_capture::{free_bytes, open_separate_capture_directory, STOCK_FREE_RESERVE};
@@ -83,6 +85,12 @@ async fn run(
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                batch = publication::next_editor_saves(publisher.as_ref()) => {
+                    if let Some(publisher) = &mut publisher {
+                        publisher.retain_editor_saves(&state.store, &boundary, &mut cloud, batch);
+                    }
+                    continue;
+                },
                 _ = interval.tick() => (),
                 _ = wake.notified() => (),
                 _ = refresh.tick() => {
