@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -209,9 +210,18 @@ impl Store {
         path: &Path,
         bytes: &[u8],
         original: &str,
+        destination: Option<&str>,
     ) -> std::io::Result<()> {
         self.record_document_reload(doc, false)?;
-        replace_document_file(path, bytes, original)
+        atomic_write_checked(path, bytes, false, |_| {
+            if destination.is_some_and(|parent| !self.can_apply_parent(doc, parent)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "native destination changed during move",
+                ));
+            }
+            verify_document_source(path, original)
+        })
     }
 
     pub fn page_path(&self, doc: &str, page: &str) -> PathBuf {
@@ -691,12 +701,12 @@ impl Store {
             return false;
         }
         let content_path = self.xochitl_dir.join(format!("{doc}.content"));
-        // A failed .content write must not expose an empty local catalogue
-        // that a subsequent inventory push could publish as authoritative.
+        // Keep notebook content resumable with the latest catalogue. Native
+        // metadata remains unpublished until the complete catalogue is installed.
         if atomic_write(&content_path, content.to_string().as_bytes()).is_err() {
             return false;
         }
-        atomic_write(&meta_path, metadata.to_string().as_bytes()).is_ok()
+        self.publish_document_metadata(doc, parent, metadata.to_string().as_bytes(), || Ok(())).is_ok()
     }
 
     /// Make one complete native catalogue. Page position keys are shared by PDF
@@ -858,8 +868,47 @@ impl Store {
             return false;
         };
         self.record_document_reload(doc, false).is_ok()
-            && !meta_path.exists()
-            && atomic_write(&meta_path, meta_json.as_bytes()).is_ok()
+            && self.publish_document_metadata(doc, parent, meta_json.as_bytes(), || {
+                for path in [
+                    self.xochitl_dir.join(doc),
+                    self.xochitl_dir.join(format!("{doc}.content")),
+                    self.xochitl_dir.join(format!("{doc}.pdf")),
+                    self.xochitl_dir.join(format!("{doc}.epub")),
+                ] {
+                    match std::fs::symlink_metadata(path) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                        Ok(_) => return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "document ID has existing native files",
+                        )),
+                    }
+                }
+                Ok(())
+            }).is_ok()
+    }
+
+    fn publish_document_metadata(
+        &self,
+        doc: &str,
+        parent: &str,
+        bytes: &[u8],
+        check: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if !safe_id(doc) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe document ID"));
+        }
+        let path = self.xochitl_dir.join(format!("{doc}.metadata"));
+        install_new_file(&path, bytes, || {
+            check()?;
+            if !self.can_apply_parent(doc, parent) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "native destination changed during creation",
+                ));
+            }
+            Ok(())
+        })
     }
 
     // A valid relay move can still form a cycle with an offline native move.
@@ -945,7 +994,7 @@ impl Store {
         let ver = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
         value["version"] = serde_json::Value::from(ver + 1);
         match serde_json::to_string(&value) {
-            Ok(json) => self.write_cloud_metadata(doc, &path, json.as_bytes(), &raw).is_ok(),
+            Ok(json) => self.write_cloud_metadata(doc, &path, json.as_bytes(), &raw, parent).is_ok(),
             Err(_) => false,
         }
     }
@@ -1214,11 +1263,10 @@ impl Store {
                 changed = true;
             }
         }
-        if let Some(p) = parent {
-            if value.get("parent").and_then(|v| v.as_str()) != Some(p) {
-                value["parent"] = serde_json::Value::String(p.to_string());
-                changed = true;
-            }
+        let destination = parent.filter(|p| value.get("parent").and_then(|v| v.as_str()) != Some(*p));
+        if let Some(p) = destination {
+            value["parent"] = serde_json::Value::String(p.to_owned());
+            changed = true;
         }
         if !changed {
             return Ok(false);
@@ -1227,7 +1275,7 @@ impl Store {
         value["version"] = serde_json::Value::from(ver.checked_add(1).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata version overflow")
         })?);
-        self.write_cloud_metadata(doc, &path, &serde_json::to_vec(&value)?, &raw)?;
+        self.write_cloud_metadata(doc, &path, &serde_json::to_vec(&value)?, &raw, destination)?;
         Ok(true)
     }
 
@@ -1265,7 +1313,7 @@ impl Store {
         let ver = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
         value["version"] = serde_json::Value::from(ver + 1);
         match serde_json::to_string(&value) {
-            Ok(json) => self.write_cloud_metadata(doc, &path, json.as_bytes(), &raw).is_ok(),
+            Ok(json) => self.write_cloud_metadata(doc, &path, json.as_bytes(), &raw, None).is_ok(),
             Err(_) => false,
         }
     }
@@ -1280,25 +1328,30 @@ impl Store {
 
     fn touch_metadata_at(&self, doc: &str, now_ms: u64) {
         let path = self.xochitl_dir.join(format!("{doc}.metadata"));
-        let Ok(raw) = std::fs::read_to_string(&path) else { return };
-        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
-        if !value.is_object() {
-            return; // non-object metadata: indexing would panic
-        }
-        let previous = &value["lastModified"];
-        let previous_ms = previous
-            .as_u64()
-            .or_else(|| previous.as_str()?.parse().ok());
-        let next_ms = previous_ms.map_or(now_ms, |previous_ms| {
-            now_ms.max(previous_ms.saturating_add(1))
-        });
-        value["lastModified"] = serde_json::Value::String(next_ms.to_string());
-        // The version bump is xochitl's live re-read signal: a bare field write
-        // is inert until reload.
-        let ver = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
-        value["version"] = serde_json::Value::from(ver + 1);
-        if let Ok(json) = serde_json::to_string(&value) {
-            let _ = atomic_write(&path, json.as_bytes());
+        for _ in 0..3 {
+            let Ok(raw) = std::fs::read_to_string(&path) else { return };
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+            if !value.is_object() {
+                return; // non-object metadata: indexing would panic
+            }
+            let previous = &value["lastModified"];
+            let previous_ms = previous
+                .as_u64()
+                .or_else(|| previous.as_str()?.parse().ok());
+            let next_ms = previous_ms.map_or(now_ms, |previous_ms| {
+                now_ms.max(previous_ms.saturating_add(1))
+            });
+            value["lastModified"] = serde_json::Value::String(next_ms.to_string());
+            // The version bump is xochitl's live re-read signal: a bare field write
+            // is inert until reload.
+            let ver = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+            value["version"] = serde_json::Value::from(ver + 1);
+            let Ok(json) = serde_json::to_string(&value) else { return };
+            if !replace_document_file(&path, json.as_bytes(), &raw)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                return;
+            }
         }
     }
 
@@ -1597,6 +1650,18 @@ fn verify_document_source(path: &Path, original: &str) -> std::io::Result<()> {
 
 pub(crate) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     atomic_write_checked(path, bytes, true, |_| Ok(()))
+}
+
+fn install_new_file(path: &Path, bytes: &[u8], check: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    let directory = path.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
+    let mut staged = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(directory)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    check()?;
+    staged.persist_noclobber(path).map_err(|error| error.error)?;
+    sync_directory(directory)
 }
 
 pub(crate) const DURABLE_TEMP_PREFIX: &str = ".weft-durable-";
@@ -1902,6 +1967,26 @@ mod tests {
         std::fs::write(&path, "newer native write").unwrap();
 
         let error = replace_document_file(&path, b"relay write", "old native bytes").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer native write");
+
+        let store = Store::new(directory.path().into());
+        let error = store.publish_document_metadata("document", "", b"new", || Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer native write");
+
+        assert!(store.create_folder("folder", "Folder", ""));
+        let folder = directory.path().join("folder.metadata");
+        let error = store.publish_document_metadata("child", "folder", b"new", || {
+            std::fs::remove_file(&folder)
+        }).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!directory.path().join("child.metadata").exists());
+
+        let error = store.write_cloud_metadata(
+            "document", &path, b"moved", "newer native write", Some("folder"),
+        ).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "newer native write");
     }
@@ -2527,6 +2612,13 @@ mod template_tests {
         let create = || s.create_notebook(DOC, "Grid", "folder1", 1234, &[replica_page(PAGE, "P Grid large")]);
         assert!(!create());
         assert!(s.create_folder("folder1", "Projects", ""));
+
+        // A retry after a partial prior publication uses the latest catalogue.
+        let content_path = s.xochitl_dir.join(format!("{DOC}.content"));
+        let (_, older_content) = Store::document_catalogue(
+            "Grid", "folder1", 1234, &[replica_page(PAGE, "Blank")], None,
+        ).unwrap();
+        std::fs::write(&content_path, older_content.to_string()).unwrap();
         assert!(create());
         let docs = s.list_documents();
         let d = docs.iter().find(|d| d.id == DOC).unwrap();
@@ -2539,6 +2631,11 @@ mod template_tests {
         let (_dir, s) = empty_store();
         assert!(!s.create_folder(DOC, "Projects", "folder1"));
         assert!(!s.create_folder(DOC, "Projects", "trash"));
+        let partial = s.xochitl_dir.join(format!("{DOC}.content"));
+        std::fs::write(&partial, b"partly published notebook").unwrap();
+        assert!(!s.create_folder(DOC, "Projects", ""));
+        assert_eq!(std::fs::read(&partial).unwrap(), b"partly published notebook");
+        std::fs::remove_file(partial).unwrap();
         assert!(s.create_folder(DOC, "Projects", ""));
         assert!(!s.create_folder(DOC, "Projects", "")); // idempotent
         let docs = s.list_documents();
