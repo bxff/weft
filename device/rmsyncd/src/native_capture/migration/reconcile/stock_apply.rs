@@ -10,6 +10,45 @@ pub(crate) struct StockMigration {
     pub observed_sha256: String,
 }
 
+type PageInstall = (PathBuf, Entry, Entry);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum InstallReceipt {
+    Page(PageInstall),
+    Notebook(Vec<PageInstall>),
+}
+
+impl InstallReceipt {
+    fn pages(&self) -> &[PageInstall] {
+        match self {
+            Self::Page(page) => std::slice::from_ref(page),
+            Self::Notebook(pages) => pages,
+        }
+    }
+}
+
+fn planned_install(transfer: Transfer, observed: &Migration) -> Option<InstallReceipt> {
+    if !matches!(transfer.direction, Direction::ToStock) {
+        return None;
+    }
+    let mut pages: Vec<_> = transfer
+        .paths
+        .into_iter()
+        .filter(|path| path.extension() == Some(OsStr::new("rm")))
+        .map(|path| {
+            let before = observed.stock[&path].clone();
+            let after = observed.editor[&path].clone();
+            (path, before, after)
+        })
+        .collect();
+    match pages.len() {
+        0 => None,
+        1 => pages.pop().map(InstallReceipt::Page),
+        _ => Some(InstallReceipt::Notebook(pages)),
+    }
+}
+
 pub(crate) fn stock_epoch(migration: &StockMigration, library: &str) -> io::Result<String> {
     let plan = format!("{}-{}", migration.base_sha256, migration.observed_sha256);
     Ok(sha256_hex(&serde_json::to_vec(&(library, plan.as_str()))?))
@@ -42,16 +81,23 @@ pub(crate) fn recovery_seed(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let (path, before, after): (PathBuf, Entry, Entry) = serde_json::from_slice(&receipt)?;
-        if path.parent() != Some(Path::new(id))
-            || path.extension() != Some(OsStr::new("rm"))
-            || record.stock.get(&path) != Some(&before)
-            || record.editor.get(&path) != Some(&after)
-        {
+        let receipt: InstallReceipt = serde_json::from_slice(&receipt)?;
+        if receipt.pages().is_empty() {
             return Err(invalid("stock recovery install receipt changed"));
         }
-        let scope = parents(&record, &path, |heads| heads.stock.as_ref());
-        recovery.remember(&path, entry_sha(&after), &scope);
+        let mut seen = BTreeSet::new();
+        for (path, before, after) in receipt.pages() {
+            if path.parent() != Some(Path::new(id))
+                || path.extension() != Some(OsStr::new("rm"))
+                || !seen.insert(path)
+                || record.stock.get(path) != Some(before)
+                || record.editor.get(path) != Some(after)
+            {
+                return Err(invalid("stock recovery install receipt changed"));
+            }
+            let scope = parents(&record, path, |heads| heads.stock.as_ref());
+            recovery.remember(path, entry_sha(after), &scope);
+        }
     }
     Ok(recovery)
 }
@@ -137,7 +183,7 @@ pub(crate) fn apply_to_stock(
     let _lock = InboxLock::take(&journal.file)?;
     let journal_fd = PathBuf::from(format!("/proc/self/fd/{}", journal.file.as_raw_fd()));
     let plan_id = format!("{}-{}", migration.base_sha256, migration.observed_sha256);
-    let done = format!("complete-v1-{plan_id}");
+    let done = format!("complete-v2-{plan_id}");
     match read_small(&journal.file, OsStr::new(&done), 1) {
         Ok(bytes) if bytes == b"1" => return journal.file.sync_all(),
         Ok(_) => return Err(invalid("invalid stock migration completion")),
@@ -157,28 +203,15 @@ pub(crate) fn apply_to_stock(
     )?;
     let (transfers, _) = plan(&base, &observed)?;
     let mut held = false;
-    for (id, transfer) in transfers {
-        if !matches!(transfer.direction, Direction::ToStock) {
-            continue;
-        }
-        // Keep stock's metadata and index. The frozen plan already checked
-        // that any incidental editor metadata changes were activity timestamps.
-        let mut pages = transfer
-            .paths
-            .iter()
-            .filter(|path| path.extension() == Some(OsStr::new("rm")));
-        let (Some(path), None) = (pages.next(), pages.next()) else {
+    'documents: for (id, transfer) in transfers {
+        let Some(install) = planned_install(transfer, &observed.record) else {
             continue;
         };
         let receipt_name = format!("installed-{plan_id}-{id}");
         let receipt_path = journal_fd.join(&receipt_name);
         // The sealed inputs and their pinned digests are the durable intent.
         // An installed receipt prevents replay after stock has edited the page.
-        let receipt = serde_json::to_vec(&(
-            path,
-            &observed.record.stock[path],
-            &observed.record.editor[path],
-        ))?;
+        let receipt = serde_json::to_vec(&install)?;
         match read_small(&journal.file, OsStr::new(&receipt_name), MANIFEST_LIMIT) {
             Ok(saved) if saved == receipt => {
                 journal.file.sync_all()?;
@@ -189,43 +222,54 @@ pub(crate) fn apply_to_stock(
             Err(error) => return Err(error),
         }
 
-        let before = document_files(&observed.record.stock, &id);
-        let mut after = before.clone();
-        after.insert(path.clone(), observed.record.editor[path].clone());
+        let mut expected = document_files(&observed.record.stock, &id);
+        let mut after = expected.clone();
         let stock_files = scan_document(&stock, &id)?;
-        let page = path.file_stem().and_then(OsStr::to_str).unwrap_or_default();
-        let already_installed = stock_files == after;
-        if !already_installed && stock_files != before {
+        for (path, _, target) in install.pages() {
+            after.insert(path.clone(), target.clone());
+            if stock_files.get(path) == Some(target) {
+                expected.insert(path.clone(), target.clone());
+            }
+        }
+        if stock_files != expected {
             eprintln!("stock broker: retained migration diverged for {id}");
             held = true;
             continue;
         }
-        let parent = open_parent(&stock, path)?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| invalid("missing stock page name"))?;
-        if already_installed {
-            // Recover an interrupted install before the stock process starts.
-            regular_file(&parent, name, MAX_PAGE_BYTES)?.sync_all()?;
-        } else {
+        let parent = open_parent(&stock, &install.pages()[0].0)?;
+        let editor_head = document_files(&observed.record.editor, &id);
+        let catalogue = [format!("{id}.metadata"), format!("{id}.content")];
+        for (path, _, target) in install.pages() {
+            let name = path.file_name().ok_or_else(|| invalid("missing stock page name"))?;
+            if stock_files.get(path) == Some(target) {
+                // Complete interrupted installs before stock can write again.
+                regular_file(&parent, name, MAX_PAGE_BYTES)?.sync_all()?;
+                parent.sync_all()?;
+                continue;
+            }
             let bytes = read_page(&observed.editor, &observed.record.editor, path)?
                 .ok_or_else(|| invalid("missing retained editor page"))?;
+            let page = path.file_stem().and_then(OsStr::to_str).unwrap_or_default();
             let preflight = || {
-                let matching_editor = scan_document(&editor, &id)?
-                    == document_files(&observed.record.editor, &id)
-                    && same_page_ancestry(&observed.editor, &editor, &stock, &id, page);
-                let matching_stock = scan_document(&stock, &id)? == before;
+                let matches_editor = scan_document(&editor, &id)? == editor_head;
+                let matches_stock = read_page(&stock, &observed.record.stock, path)
+                    .is_ok_and(|page| page.is_some())
+                    && catalogue.iter().all(|name| {
+                        catalogue_file(&observed.record.stock, &stock.file, Path::new(name))
+                            .is_ok_and(|entry| entry.is_some())
+                    });
                 check_directory_path(&parent, &stock.path.join(&id))?;
                 check_session()?;
-                Ok(matching_editor && matching_stock)
+                Ok(matches_editor && matches_stock
+                    && same_page_ancestry(&observed.editor, &editor, &stock, &id, page))
             };
             if !install_stock_file(&journal.file, &journal_fd, &parent, name, &bytes, preflight)? {
                 eprintln!("stock broker: retained migration diverged for {id}");
                 held = true;
-                continue;
+                continue 'documents;
             }
+            parent.sync_all()?;
         }
-        parent.sync_all()?;
         if scan_document(&stock, &id)? != after {
             return Err(invalid("stock document changed while recording install"));
         }
@@ -345,17 +389,15 @@ pub(crate) fn admit_stock_cloud(
     let (transfers, _) = plan(&base, &observed)?;
     let mut expected_stock = observed.record.stock.clone();
     for (id, transfer) in transfers {
-        if !matches!(transfer.direction, Direction::ToStock) {
-            continue;
-        }
-        let mut pages = transfer.paths.iter().filter(|path| path.extension() == Some(OsStr::new("rm")));
-        let (Some(path), None) = (pages.next(), pages.next()) else { continue };
-        let receipt = serde_json::to_vec(&(path, &observed.record.stock[path], &observed.record.editor[path]))?;
+        let Some(install) = planned_install(transfer, &observed.record) else { continue };
+        let receipt = serde_json::to_vec(&install)?;
         let name = format!("installed-{plan_id}-{id}");
         if read_small(&admission.journal.file, OsStr::new(&name), MANIFEST_LIMIT)? != receipt {
             return Err(invalid("stock cloud migration install differs from its archive"));
         }
-        expected_stock.insert(path.clone(), observed.record.editor[path].clone());
+        for (path, _, target) in install.pages() {
+            expected_stock.insert(path.clone(), target.clone());
+        }
     }
     admission.expected = Some(expected_stock);
     Ok(admission)
@@ -423,6 +465,7 @@ mod tests {
     fn stock_install_holds_changed_pages_and_recovers_without_replaying() {
         const DOC: &str = "11111111-1111-4111-a111-111111111111";
         const PAGE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        const SECOND: &str = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
         // Keep the scene from a real page and add two simple linked lines.
         let mut before = include_bytes!("../../../../../../fixtures/ferrari-bridge-real-page.rm")
             [..424]
@@ -481,6 +524,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().canonicalize().unwrap();
         let path = Path::new(DOC).join(format!("{PAGE}.rm"));
+        let second = Path::new(DOC).join(format!("{SECOND}.rm"));
         let library = |name: &str| {
             let root = root.join(name);
             fs::create_dir(&root).unwrap();
@@ -492,10 +536,11 @@ mod tests {
             .unwrap();
             fs::write(
                 root.join(format!("{DOC}.content")),
-                format!(r#"{{"fileType":"notebook","pages":["{PAGE}"]}}"#),
+                format!(r#"{{"fileType":"notebook","pages":["{PAGE}","{SECOND}"]}}"#),
             )
             .unwrap();
             fs::write(root.join(&path), &before).unwrap();
+            fs::write(root.join(&second), &before).unwrap();
             fs::write(root.join(".tree"), b"stock index").unwrap();
             root
         };
@@ -508,6 +553,7 @@ mod tests {
         }
         let base = prepare(&archives, &editor, &stock, &root.join("live"), DOC).unwrap();
         fs::write(editor.join(&path), &after).unwrap();
+        fs::write(editor.join(&second), &after).unwrap();
         fs::write(
             editor.join(format!("{DOC}.metadata")),
             br#"{"type":"DocumentType","parent":"","lastModified":"2"}"#,
@@ -534,11 +580,19 @@ mod tests {
         let installed = stock.join(path);
         let original_digest = sha256_hex(&before);
         let active = || Ok(());
+        let sidecar = editor.join(DOC).join(format!("{PAGE}.rm.remote"));
+        fs::write(&sidecar, b"pending editor replacement").unwrap();
+        apply(&active);
+        assert_eq!(fs::read(&installed).unwrap(), before);
+        fs::remove_file(sidecar).unwrap();
         apply(&|| fs::write(&installed, b"independent stock head"));
         assert_eq!(fs::read(&installed).unwrap(), b"independent stock head");
+        assert_eq!(fs::read(stock.join(&second)).unwrap(), before);
         fs::write(&installed, before).unwrap();
+        fs::write(stock.join(&second), &after).unwrap();
         apply(&active);
         assert_eq!(fs::read(&installed).unwrap(), after);
+        assert_eq!(fs::read(stock.join(&second)).unwrap(), after);
         assert_eq!(fs::read(stock.join(".tree")).unwrap(), b"stock index");
         assert_eq!(
             fs::read(stock.join(format!("{DOC}.metadata"))).unwrap(),
@@ -548,6 +602,7 @@ mod tests {
         let scope = sha256_hex(b"root");
         assert!(!seed.suppresses(&format!("{DOC}.{PAGE}.{original_digest}.{scope}")));
         assert!(seed.suppresses(&format!("{DOC}.{PAGE}.{}.{scope}", sha256_hex(&after))));
+        assert!(seed.suppresses(&format!("{DOC}.{SECOND}.{}.{scope}", sha256_hex(&after))));
         let receipt = fs::read_dir(&journal)
             .unwrap()
             .map(Result::unwrap)
@@ -558,9 +613,14 @@ mod tests {
                     .starts_with("installed-")
             })
             .unwrap();
+        let saved: InstallReceipt = serde_json::from_slice(&fs::read(receipt.path()).unwrap()).unwrap();
+        assert_eq!(saved.pages().len(), 2);
+        let legacy = serde_json::to_vec(&saved.pages()[0]).unwrap();
+        let replayed: InstallReceipt = serde_json::from_slice(&legacy).unwrap();
+        assert!(replayed.pages() == &saved.pages()[..1]);
         fs::remove_file(receipt.path()).unwrap();
         fs::remove_file(journal.join(format!(
-            "complete-v1-{}-{}",
+            "complete-v2-{}-{}",
             migration.base_sha256, migration.observed_sha256
         )))
         .unwrap();

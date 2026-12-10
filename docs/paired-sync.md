@@ -35,7 +35,7 @@ The migration command publishes its two archives and manifest together. A retry 
 
 The first offline reconciliation pass uses the saved receipt digests to verify both generations. It carries supported one-sided ink additions into a fresh pair of working copies and records which notebooks need review. It preserves each side’s stock index and files outside the transferred pages and their activity timestamps.
 
-On startup, the isolated broker can install a verified ink change from two saved migration generations into stock’s working copy. It checks the current editor copy and the stock notebook before replacing the selected page. The stock worker starts after the write is recorded. On restart, the broker can confirm an interrupted write from the installed bytes and keeps any newer stock edit.
+On startup, the isolated broker installs verified ink changes from two saved migration generations into stock’s working copy. It checks the editor and the stock notebook before replacing each page. If interrupted, it resumes where the installed bytes match the migration and keeps any newer stock edit.
 
 The isolated broker can also apply a verified Weft edit while it is running. It saves the update, parks stock for the batch, and checks the relay revision and stock page again before replacing it. It leaves a conflicting stock version in place.
 
