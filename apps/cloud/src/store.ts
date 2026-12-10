@@ -5552,6 +5552,55 @@ export class CloudStore {
     }).immediate(), "at-least-FULL");
   }
 
+  moveLibraryItems(
+    user: string, ids: readonly string[], source: string, destination: string,
+  ): "moved" | "unchanged" | "stale" | "invalid-destination" | "closed" {
+    return this.db.transaction(() => {
+      if (this.isAccountFenced(user)) return "closed";
+      const list = JSON.parse(this.getDocuments(user)) as {
+        documents: (DocumentInfo & { deleted?: boolean; fieldStamps?: Record<string, number> })[];
+      };
+      const byId = new Map(list.documents.map(doc => [doc.id, doc]));
+      const excluded = new Set(this.getSyncExclusions(user));
+      const selected = new Set(ids);
+      const liveFolderPath = (parent: string, disallowed?: ReadonlySet<string>): boolean => {
+        const seen = new Set<string>();
+        while (parent !== "") {
+          if (seen.has(parent) || excluded.has(parent) || disallowed?.has(parent)) return false;
+          const folder = byId.get(parent);
+          if (!folder || folder.deleted === true || folder.type !== "folder" || typeof folder.parent !== "string") return false;
+          seen.add(parent);
+          parent = folder.parent;
+        }
+        return true;
+      };
+      if (!liveFolderPath(source)) return "stale";
+      if (source === destination || !liveFolderPath(destination, selected)) return "invalid-destination";
+
+      const moving = [];
+      for (const id of selected) {
+        const doc = byId.get(id);
+        if (!doc || doc.deleted === true || excluded.has(id) ||
+            (doc.parent !== source && doc.parent !== destination)) return "stale";
+        if (doc.parent !== destination) moving.push(doc);
+      }
+      if (!moving.length) return "unchanged";
+
+      // Edit the current record in place, inside the write transaction. Only
+      // the parent register advances; the whole-document stamp (and therefore
+      // catalogue ordering, deletion fences, and all other metadata) does not.
+      for (const doc of moving) {
+        const stamps = doc.fieldStamps ??= {};
+        const previous = stamps.parent ?? Number(doc.lastModified);
+        const stamp = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 0);
+        doc.parent = destination;
+        stamps.parent = stamp;
+      }
+      this.putDocuments(user, JSON.stringify(list));
+      return "moved";
+    }).immediate();
+  }
+
   renameNotebook(user: string, id: string, name: string): boolean {
     return this.db.transaction(() => {
       const list = JSON.parse(this.getDocuments(user)) as {

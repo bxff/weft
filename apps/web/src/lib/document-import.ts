@@ -1,6 +1,12 @@
 import { getAuthToken, libraryViewScope } from './auth'
 import { apiBase } from './settings'
 
+export class DocumentRequestError extends Error {
+    constructor(message: string, readonly status: number) {
+        super(message)
+    }
+}
+
 /** A file chosen in one account must never be uploaded after switching accounts. */
 export function importSession(scope: string) {
     const relay = apiBase()
@@ -18,7 +24,7 @@ export function importSession(scope: string) {
         }
         if (!response.ok) {
             const detail = await response.json().catch(() => null)
-            throw Error(detail?.error || `The relay returned HTTP ${response.status}.`)
+            throw new DocumentRequestError(detail?.error || `The relay returned HTTP ${response.status}.`, response.status)
         }
         return response
     }

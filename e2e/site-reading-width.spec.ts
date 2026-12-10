@@ -36,17 +36,31 @@ for (const width of [320, 390, 900, 1100, 1440]) {
 }
 
 for (const width of [390, 900, 1100, 1440]) {
-    test(`docs and legal pages share a reading column at ${width}px`, async ({ page }) => {
+    test(`docs, setup, and settings align without changing legal page alignment at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })
-        let reference: number | undefined
-        for (const url of ['/docs', '/privacy', '/terms']) {
+        for (const [url, selector] of [
+            ['/docs', '.wf-docs-article'],
+            ['/install', 'main'],
+            ['/settings', 'main'],
+        ]) {
+            expect((await page.goto(url))?.status(), url).toBe(200)
+            const content = page.locator(selector)
+            await expect(content).toBeVisible()
+            const column = (await content.boundingBox())!
+            expect(column.width).toBeCloseTo(Math.min(width - 32, 760), 0)
+            expect(column.x).toBeCloseTo((width - column.width) / 2, 0)
+            expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+        }
+
+        let legalWidth: number | undefined
+        for (const url of ['/privacy', '/terms']) {
             expect((await page.goto(url))?.status(), url).toBe(200)
             const article = page.locator('.wf-docs-article')
             await expect(article).toBeVisible()
             await page.evaluate(() => document.fonts.ready)
             const articleWidth = (await article.boundingBox())!.width
-            reference ??= articleWidth
-            expect(articleWidth).toBeCloseTo(reference, 0)
+            legalWidth ??= articleWidth
+            expect(articleWidth).toBeCloseTo(legalWidth, 0)
         }
     })
 }

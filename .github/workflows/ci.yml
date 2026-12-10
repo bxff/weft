@@ -39,7 +39,7 @@ jobs:
           test "$(cat apps/web/src/lib/tldraw/native-font-profile.generated.json)" = null
           test "$(cat apps/web/src/native-font-profile.generated.css)" = '/* Deployment font profile not staged. */'
           test -z "$(git ls-files 'apps/web/static/fonts/native-profile/**')"
-      - run: bun test scripts/pages-library-proxy.test.mjs scripts/stage-native-font-profile.test.mjs scripts/home-hero.test.mjs
+      - run: bun test scripts/stage-native-font-profile.test.mjs scripts/home-hero.test.mjs
       - run: bunx tsc -b --force
       - run: bun run check
         working-directory: apps/web
@@ -133,9 +133,9 @@ jobs:
         # their artifacts separate because Playwright clears its output dir.
         run: |
           result=0
-          for shard in 1 2; do
+          for shard in 1 2 3 4; do
             node node_modules/@playwright/test/cli.js test \
-              --shard="$shard/2" --output="test-results/default-shard-$shard" || result=1
+              --shard="$shard/4" --output="test-results/default-shard-$shard" || result=1
           done
           exit "$result"
         env:

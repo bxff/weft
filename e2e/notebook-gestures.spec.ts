@@ -69,7 +69,7 @@ test('notebook pinch stays with the canvas across page changes', async ({ page, 
         await expect.poll(async () => (await editorInput(page)).zoom).toBeGreaterThan(initialZoom)
 
         await page.getByRole('button', { name: 'Page 1', exact: true }).click()
-        await page.locator(`a[href="${nextHref}"]`).click()
+        await page.getByRole('navigation', { name: 'Pages' }).locator(`a[href="${nextHref}"]`).click()
         await pageRequested.promise
         await expect(page.locator(opening)).toBeAttached()
         await expect(page.locator(`${canvas}:is([inert] *)`)).toHaveCount(1)
