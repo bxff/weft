@@ -161,6 +161,25 @@ async fn main() {
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
+    if flag("--reconcile-paired-migration") {
+        let (Some(output), Some(base), Some(base_sha), Some(observed), Some(observed_sha), Some(id)) = (
+            arg("--reconcile-paired-migration"), arg("--base-migration"), arg("--base-sha256"),
+            arg("--observed-migration"), arg("--observed-sha256"), arg("--reconciliation-id"),
+        ) else {
+            eprintln!("Usage: rmsyncd --reconcile-paired-migration DIRECTORY --base-migration DIRECTORY --base-sha256 SHA256 --observed-migration DIRECTORY --observed-sha256 SHA256 --reconciliation-id UUID");
+            std::process::exit(2);
+        };
+        match native_capture::migration::reconcile(
+            Path::new(&output), (Path::new(&base), &base_sha), (Path::new(&observed), &observed_sha), &xochitl_dir, &id,
+        ) {
+            Ok((path, journal)) => println!("{}", serde_json::json!({"directory":path,"reconciliation":journal})),
+            Err(error) => {
+                eprintln!("paired reconciliation: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if flag("--prepare-paired-migration") {
         let (Some(output), Some(editor), Some(stock), Some(id)) = (
             arg("--prepare-paired-migration"), arg("--editor-snapshot"),

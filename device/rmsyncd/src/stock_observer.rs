@@ -230,11 +230,19 @@ impl Catalogue {
 }
 
 pub(crate) fn eligible_page(path: &Path, doc: &str, page: &str, excluded: &[String]) -> bool {
-    let Ok(root) = directory(path) else { return false };
-    let Ok(Some(scope)) = Catalogue::read(&root, doc) else { return false };
-    scope.members.iter().any(|id| id == page)
+    page_catalogue(path, doc, page, excluded).is_some()
+}
+
+fn page_catalogue(path: &Path, doc: &str, page: &str, excluded: &[String]) -> Option<Catalogue> {
+    let root = directory(path).ok()?;
+    let scope = Catalogue::read(&root, doc).ok()??;
+    (scope.members.iter().any(|id| id == page)
         && !excluded.iter().any(|id| id == doc || scope.ancestors.contains(id))
-        && scope.unchanged(&root).unwrap_or(false)
+        && scope.unchanged(&root).unwrap_or(false)).then_some(scope)
+}
+
+pub(crate) fn page_ancestry(path: &Path, doc: &str, page: &str) -> Option<Vec<String>> {
+    Some(page_catalogue(path, doc, page, &[])?.stamps.into_iter().map(|(name, _)| name).collect())
 }
 
 fn parent_header(parents: &Ancestors) -> String {
@@ -657,7 +665,7 @@ pub(crate) fn paired_ink_scope(store: &Path, doc: &str, page: &str, excluded: &[
 
 // Discovery sends only an ordinary v6 ink scene. The relay validates its
 // full semantics. Never send unknown block kinds or image sidecars here.
-fn ordinary_discovery_page(bytes: &[u8]) -> bool {
+pub(crate) fn ordinary_discovery_page(bytes: &[u8]) -> bool {
     native_page_matches(bytes, |kind| matches!(kind, 0 | 1 | 2 | 4 | 5 | 9 | 10 | 13))
 }
 

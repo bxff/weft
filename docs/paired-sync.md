@@ -29,6 +29,8 @@ Save independent copies of the tablet and stock libraries before the first sync.
 
 The migration command publishes its two archives and manifest together. A retry with the same migration ID checks the saved copies against the original inputs. If an interruption leaves a `.paired-migration-*` staging directory, it can be removed once the command has stopped.
 
+The first offline reconciliation pass uses the saved receipt digests to verify both generations. It carries supported one-sided ink additions into a fresh pair of working copies and records which notebooks need review. It preserves each side’s stock index and files outside the transferred pages and their activity timestamps.
+
 ## Interruptions and conflicts
 
 | Situation | Required behavior |

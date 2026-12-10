@@ -4,6 +4,9 @@ use super::*;
 use crate::store::{sha256_hex, FileStamp};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod reconcile;
+pub(crate) use reconcile::reconcile;
+
 const MANIFEST: &str = "migration.json";
 const MANIFEST_LIMIT: u64 = 64 << 20;
 
@@ -92,30 +95,13 @@ pub(crate) fn prepare(
             published.sync_all()?;
             (saved, encoded)
         } else {
-            let draft = tempfile::Builder::new()
-                .prefix(".paired-migration-")
-                .tempdir_in(&output.path)?;
-            let temporary = draft
-                .path()
-                .file_name()
-                .ok_or_else(|| invalid("missing migration staging path"))?;
-            let pending = optional_directory(&output.file, temporary)?
-                .ok_or_else(|| invalid("migration draft moved"))?;
-            check_directory_path(&pending, draft.path())?;
-            let editor_copy = CaptureDirectory {
-                path: draft.path().join("editor"),
-                file: child_directory(&pending, OsStr::new("editor"))?,
-            };
-            let stock_copy = CaptureDirectory {
-                path: draft.path().join("stock"),
-                file: child_directory(&pending, OsStr::new("stock"))?,
-            };
-            let editor_files = scan(&editor, Some(&editor_copy.file))?;
-            let stock_files = scan(&stock, Some(&stock_copy.file))?;
+            let draft = Draft::create(&output)?;
+            let editor_files = scan(&editor, Some(&draft.editor.file))?;
+            let stock_files = scan(&stock, Some(&draft.stock.file))?;
             if scan(&editor, None)? != editor_files
                 || scan(&stock, None)? != stock_files
-                || scan(&editor_copy, None)? != editor_files
-                || scan(&stock_copy, None)? != stock_files
+                || scan(&draft.editor, None)? != editor_files
+                || scan(&draft.stock, None)? != stock_files
             {
                 return Err(invalid(
                     "migration input or stored copy changed while preparing",
@@ -124,17 +110,12 @@ pub(crate) fn prepare(
             let record = build(
                 editor_files,
                 stock_files,
-                &editor_copy.path,
-                &stock_copy.path,
+                &draft.editor.path,
+                &draft.stock.path,
             )?;
-            let encoded = serde_json::to_vec(&record)?;
-            if encoded.len() as u64 > MANIFEST_LIMIT {
-                return Err(invalid("migration manifest exceeds its size limit"));
-            }
-            write_manifest(&pending, MANIFEST, &encoded)?;
+            let encoded = write_migration(&draft.file, &record)?;
             verify_roots()?;
-            check_directory_path(&pending, draft.path())?;
-            rename_new(&output.file, temporary, OsStr::new(&name))?;
+            draft.publish(&output, &name)?;
             (record, encoded)
         };
     output.file.sync_all()?;
@@ -168,6 +149,61 @@ fn retained_side(parent: &File, path: &Path, name: &str) -> io::Result<CaptureDi
     };
     retained.check_path()?;
     Ok(retained)
+}
+
+struct Draft {
+    temporary: tempfile::TempDir,
+    file: File,
+    editor: CaptureDirectory,
+    stock: CaptureDirectory,
+}
+
+impl Draft {
+    fn create(output: &CaptureDirectory) -> io::Result<Self> {
+        let temporary = tempfile::Builder::new()
+            .prefix(".paired-migration-")
+            .tempdir_in(&output.path)?;
+        let path = temporary.path();
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("missing migration staging path"))?;
+        let file = optional_directory(&output.file, name)?
+            .ok_or_else(|| invalid("migration draft moved"))?;
+        check_directory_path(&file, path)?;
+        let editor = CaptureDirectory {
+            path: path.join("editor"),
+            file: child_directory(&file, OsStr::new("editor"))?,
+        };
+        let stock = CaptureDirectory {
+            path: path.join("stock"),
+            file: child_directory(&file, OsStr::new("stock"))?,
+        };
+        Ok(Self {
+            temporary,
+            file,
+            editor,
+            stock,
+        })
+    }
+
+    fn publish(&self, output: &CaptureDirectory, name: &str) -> io::Result<()> {
+        let path = self.temporary.path();
+        check_directory_path(&self.file, path)?;
+        let temporary = path
+            .file_name()
+            .ok_or_else(|| invalid("missing migration staging path"))?;
+        rename_new(&output.file, temporary, OsStr::new(name))?;
+        output.file.sync_all()
+    }
+}
+
+fn write_migration(file: &File, record: &Migration) -> io::Result<Vec<u8>> {
+    let encoded = serde_json::to_vec(record)?;
+    if encoded.len() as u64 > MANIFEST_LIMIT {
+        return Err(invalid("migration manifest exceeds its size limit"));
+    }
+    write_manifest(file, MANIFEST, &encoded)?;
+    Ok(encoded)
 }
 
 fn read_small(parent: &File, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
