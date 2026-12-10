@@ -35,12 +35,11 @@ compatibility still need validation.
    under **Settings → General settings → Storage**. Make sure any cloud-only
    files you want to protect are downloaded onto the tablet first. A file can
    appear in My files without the USB server being able to export it.
-2. From a current Weft source checkout with Bun installed, run `bun install`.
-   Choose a **new** folder outside the Weft checkout so your private
-   notebooks cannot be accidentally committed, and run:
+2. With Bun installed, run the backup command in your terminal. Choose a **new**
+   folder for the backup.
 
    ```sh
-   bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"
+   bunx @bxff/weft backup --output "$HOME/reMarkable backup"
    ```
 
    Before it starts, the command shows any sizes the tablet reports and how

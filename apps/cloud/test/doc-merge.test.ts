@@ -584,6 +584,9 @@ test("authenticated exclusion sidecar hides a moved folder and its other-device 
     expect(visible().map(doc => doc.id)).toEqual([unrelated.id]);
     expect(server.store.getSyncExclusions(account)).toEqual([excluded.id]);
 
+    const fresh = server.store.mintDeviceToken(account, "fresh tablet");
+    const catalogue = await (await fetch(base, { headers: { "x-device-token": fresh } })).json();
+    expect(byId(catalogue.documents, child.id)?.create).toBeUndefined();
     const route = `${base}/${child.id}/pages/${page}`;
     const headers = { "x-device-token": sibling };
     expect((await fetch(route + "/native-branch-v2", { headers })).status).toBe(403);
@@ -633,7 +636,6 @@ test("authenticated exclusion sidecar hides a moved folder and its other-device 
     server.store.close();
   }
 });
-
 
 test("a page edit carrying the tablet's previous relay folder cannot undo a second browser move", () => {
   const store = freshStore();
