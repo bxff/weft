@@ -528,18 +528,8 @@ itDaemon('cloud -> daemon: a doc rename/move in the cloud applies to local metad
         headers: { ...auth, 'content-type': 'application/json' },
         body: JSON.stringify({
             documents: [
-                // the target folder must EXIST in the tree — the server's
-                // #50-lite dangling-parent guard clamps moves into unknown
-                // folder ids to root (on a real tablet folders are doc-list
-                // entries; the daemon ignores entries with no local doc).
-                {
-                    id: 'folder-x',
-                    name: 'Folder X',
-                    parent: '',
-                    type: 'folder',
-                    pages: [],
-                    lastModified: Date.now() + 600_000,
-                },
+                { id: 'folder-x', name: 'Folder X', parent: '', type: 'folder',
+                  create: true, pages: [], lastModified: Date.now() + 600_000 },
                 {
                     id: DOC,
                     name: newName,

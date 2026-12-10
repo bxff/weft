@@ -15,9 +15,18 @@ export function hash(bytes: Uint8Array | string) {
 
 /** The editor tolerates partial files; the tablet import boundary requires a
  * complete, inspectable native scene and a known resource for each placement. */
-export function validateNative(bytes: Uint8Array, standalone: boolean): Set<string> {
+export function validateNative(bytes: Uint8Array, standalone: boolean | "ordinary-ink"): Set<string> {
   try {
     const blocks = [...readBlocks(bytes, { strictFraming: true })];
+    if (standalone === "ordinary-ink") {
+      const kinds = new Set<string>(blocks.map(block => block.type));
+      for (const kind of ["sceneTree", "treeNode", "sceneGroupItem", "authorIds"]) {
+        if (!kinds.delete(kind)) throw Error();
+      }
+      for (const kind of kinds) {
+        if (!["migrationInfo", "sceneLineItem", "pageInfo", "sceneInfo"].includes(kind)) throw Error();
+      }
+    }
     const images = new Map<string, string>();
     const placements = new Set<string>();
     if (!blocks.some(b => b.type === "treeNode" || b.type === "rootText")) throw Error();

@@ -21,7 +21,7 @@ use crate::{
     cloud::CloudConfig,
     native_capture::open_at,
     stock_events::{StockEvents, StockWake},
-    stock_intake::{uuid, StockIntake},
+    stock_intake::{uuid, DiscoveryMetadata, Preflight, StockIntake},
     store::{sha256_hex, sync_directory, FileStamp},
 };
 
@@ -91,6 +91,7 @@ fn read_stable(dir: &File, name: &str, limit: u64) -> io::Result<(FileStamp, Vec
 #[derive(PartialEq, Eq)]
 struct Catalogue {
     members: Vec<String>,
+    discovery: Option<DiscoveryMetadata>,
     ancestors: Ancestors,
     stamps: Vec<(String, FileStamp)>,
 }
@@ -100,6 +101,7 @@ impl Catalogue {
         let mut id = doc.to_owned();
         let mut stamps = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut discovery = None;
         loop {
             if !uuid(&id) || !seen.insert(id.clone()) || seen.len() > 64 {
                 return Err(invalid("invalid native ancestry"));
@@ -118,6 +120,25 @@ impl Catalogue {
                     .is_some_and(|v| v.as_bool() != Some(false))
             {
                 return Ok(None);
+            }
+            if id == doc {
+                discovery = meta["visibleName"]
+                    .as_str()
+                    .filter(|name| {
+                        !name.trim().is_empty()
+                            && name.len() <= 240
+                            && !name.chars().any(char::is_control)
+                    })
+                    .map(|title| DiscoveryMetadata {
+                        title: title.to_owned(),
+                        times: ["createdTime", "lastModified", "lastOpened"].map(|key| {
+                            meta[key]
+                                .as_str()?
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|n| *n <= 9_007_199_254_740_991)
+                        }),
+                    });
             }
             stamps.push((name, stamp));
             match meta["parent"].as_str() {
@@ -144,10 +165,10 @@ impl Catalogue {
         } else {
             None
         };
-        for entry in entries
+        let entries = entries
             .and_then(Value::as_array)
-            .ok_or_else(|| invalid("unsupported native catalogue"))?
-        {
+            .ok_or_else(|| invalid("unsupported native catalogue"))?;
+        for entry in entries {
             let id = (if modern { &entry["id"] } else { entry })
                 .as_str()
                 .filter(|id| uuid(id))
@@ -165,8 +186,23 @@ impl Catalogue {
             pages.push(id.to_owned());
         }
         seen.remove(doc);
+        let single_blank = modern
+            && entries.len() == 1
+            && pages.len() == 1
+            && entries[0]
+                .pointer("/template/value")
+                .and_then(Value::as_str)
+                == Some("Blank")
+            && (entries[0].get("redir").is_none()
+                || entries[0].pointer("/redir/value").and_then(Value::as_i64) == Some(-1))
+            && (content.get("pageCount").is_none() || content["pageCount"].as_u64() == Some(1));
         Ok(Some(Self {
             members: pages,
+            discovery: if single_blank && seen.is_empty() {
+                discovery
+            } else {
+                None
+            },
             ancestors: seen,
             stamps,
         }))
@@ -543,6 +579,97 @@ fn visible_scope(store: &Path, doc: &str, page: &str) -> Option<PageScope> {
     }
 }
 
+// Discovery sends only an ordinary v6 ink scene. The relay validates its
+// full semantics. Never send unknown block kinds or image sidecars here.
+fn ordinary_discovery_page(bytes: &[u8]) -> bool {
+    let Some(mut blocks) = bytes.strip_prefix(b"reMarkable .lines file, version=6          ")
+    else {
+        return false;
+    };
+    let mut seen = 0_u16;
+    while !blocks.is_empty() {
+        let Some(header) = blocks.get(..8) else {
+            return false;
+        };
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let kind = header[7];
+        if len == 0
+            || header[4] != 0
+            || header[5] > header[6]
+            || !matches!(kind, 0 | 1 | 2 | 4 | 5 | 9 | 10 | 13)
+        {
+            return false;
+        }
+        let Some(rest) = blocks[8..].get(len..) else {
+            return false;
+        };
+        blocks = rest;
+        seen |= 1 << kind;
+    }
+    const SCENE: u16 = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 9);
+    seen & SCENE == SCENE
+}
+
+fn discovery_generation(
+    store: &Path,
+    doc: &str,
+    page: &str,
+    scope: &PageScope,
+    bytes: &[u8],
+) -> io::Result<Option<FileStamp>> {
+    let root = directory(store)?;
+    for suffix in ["pdf", "epub", "pagedata", "tombstone"] {
+        let sidecar = format!("{doc}.{suffix}");
+        match open_at(&root, OsStr::new(&sidecar), libc::O_RDONLY) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Ok(None),
+        }
+    }
+    let native = open_at(&root, OsStr::new(doc), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let page_file = format!("{page}.rm");
+    for entry in fs::read_dir(store.join(doc))? {
+        if entry?.file_name() != page_file.as_str() {
+            return Ok(None);
+        }
+    }
+    let (stamp, current) = read_stable(&native, &page_file, MAX_PAGE)?;
+    let metadata = native.metadata()?;
+    if (metadata.dev(), metadata.ino()) != scope.directory
+        || current != bytes
+        || visible_scope(store, doc, page).as_ref() != Some(scope)
+    {
+        return Ok(None);
+    }
+    Ok(Some(stamp))
+}
+
+fn no_nonroot_capture(
+    outbox: &Path,
+    doc: &str,
+    page: &str,
+    digest: &str,
+    context: &str,
+) -> io::Result<bool> {
+    let legacy = format!("{doc}.{page}.{digest}");
+    for entry in fs::read_dir(outbox)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == legacy {
+            return Ok(false);
+        }
+        let framed = name
+            .strip_prefix(PREPARING)
+            .and_then(|n| n.rsplit_once('.'))
+            .map_or(name, |(n, _)| n);
+        if let Some((d, p, sha, other)) = capture_parts(framed) {
+            if (d, p, sha) == (doc, page, digest) && other != context {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 async fn deliver(
     outbox: &Path,
     store: &Path,
@@ -604,8 +731,22 @@ async fn deliver(
             .preflight(doc, page, &capture, digest, &parents)
             .await
         {
-            Ok(Some(receipt)) => Ok(receipt),
-            Ok(None) => {
+            Ok(Preflight::Received) => Ok(()),
+            Ok(admission) => {
+                let discovery = matches!(admission, Preflight::UnknownPage);
+                let metadata = if discovery {
+                    let Some(metadata) = scope
+                        .catalogue
+                        .discovery
+                        .as_ref()
+                        .filter(|_| all_parents.is_empty())
+                    else {
+                        continue;
+                    };
+                    Some(metadata)
+                } else {
+                    None
+                };
                 let Ok((actual, mut frame)) = read_stable(&root, &name, MAX_CAPTURE) else {
                     continue;
                 };
@@ -622,9 +763,44 @@ async fn deliver(
                 if fs::read(config_path)? != original {
                     return Err(invalid("Weft pairing changed"));
                 }
-                client
-                    .submit_historical(doc, page, &capture, digest, &parents, frame)
-                    .await
+                if let Some(metadata) = metadata {
+                    if !ordinary_discovery_page(&frame)
+                        || !no_nonroot_capture(outbox, doc, page, digest, context)?
+                    {
+                        continue;
+                    }
+                    let Ok(Some(before)) = discovery_generation(store, doc, page, &scope, &frame)
+                    else {
+                        continue;
+                    };
+                    match client
+                        .preflight_discovery(doc, page, &capture, digest)
+                        .await
+                    {
+                        Ok(()) => {
+                            if !capture_header(&root, &name, context)
+                                .is_ok_and(|(current, _)| current == stamp)
+                                || !no_nonroot_capture(outbox, doc, page, digest, context)?
+                                || !discovery_generation(store, doc, page, &scope, &frame)
+                                    .is_ok_and(|after| after.as_ref() == Some(&before))
+                            {
+                                continue;
+                            }
+                            if fs::read(config_path)? != original {
+                                return Err(invalid("Weft pairing changed"));
+                            }
+                            client
+                                .submit_discovery(doc, page, &capture, digest, metadata, frame)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    client
+                        .submit_historical(doc, page, &capture, digest, &parents, frame)
+                        .await
+                        .map(|_| ())
+                }
             }
             Err(e) => Err(e),
         };
@@ -832,6 +1008,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_page_discovers_only_a_still_current_scoped_blank_notebook() {
+        const NATIVE: &[u8] = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+        let fixture = tempfile::tempdir().unwrap();
+        let store = fixture.path().join("library");
+        fs::create_dir(&store).unwrap();
+        notebook(&store, DOC);
+        let metadata = store.join(format!("{DOC}.metadata"));
+        let title = "☕ Notes";
+        let write_metadata = |title| {
+            serde_json::to_vec(&serde_json::json!({
+                "type": "DocumentType", "parent": "", "visibleName": title,
+                "createdTime": "10", "lastModified": "9007199254740992", "lastOpened": "12",
+            }))
+            .unwrap()
+        };
+        fs::write(&metadata, write_metadata("Initial")).unwrap();
+        fs::write(
+            store.join(format!("{DOC}.content")),
+            serde_json::to_vec(&serde_json::json!({
+                "formatVersion": 2, "fileType": "notebook", "pageCount": 1, "cPages": { "pages": [
+                    { "id": PAGE, "template": {"value": "Blank"}, "redir": {"value": -1} }
+                ]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let page_path = store.join(DOC).join(format!("{PAGE}.rm"));
+        fs::write(&page_path, NATIVE).unwrap();
+
+        let queue = fixture.path().canonicalize().unwrap().join("outbox");
+        let mut outbox = Outbox::open(queue.clone()).unwrap();
+        scan(
+            &store,
+            StockWake::FullScan,
+            &mut outbox,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        let native_gets = Arc::new(AtomicUsize::new(0));
+        let new_gets = Arc::new(AtomicUsize::new(0));
+        let new_puts = Arc::new(AtomicUsize::new(0));
+        let prefix = format!("/api/documents/{DOC}/pages/{PAGE}");
+        const SCOPE: [(&str, &str); 1] = [("x-weft-stock-scope", "parents-v2")];
+        let check = move |headers: &HeaderMap| {
+            let digest = sha256_hex(NATIVE);
+            let context = sha256_hex(b"root");
+            assert_eq!(headers["x-device-token"], "fixture-only");
+            assert_eq!(
+                headers["x-weft-stock-capture"],
+                capture_id(&format!("{DOC}.{PAGE}.{digest}.{context}"))
+            );
+            assert_eq!(headers["x-weft-stock-sha256"], digest);
+            assert_eq!(headers["x-weft-stock-parents"], "root");
+            assert_eq!(headers["x-weft-stock-template"], "Blank");
+        };
+        let server = Router::new()
+            .route(
+                &format!("{prefix}/stock-native"),
+                get({
+                    let (native_gets, new_puts) = (native_gets.clone(), new_puts.clone());
+                    move |headers: HeaderMap| async move {
+                        let first = native_gets.fetch_add(1, Ordering::SeqCst) == 0;
+                        if new_puts.load(Ordering::SeqCst) > 0 {
+                            return (
+                                SCOPE,
+                                Json(serde_json::json!({
+                                    "captureId": headers["x-weft-stock-capture"].to_str().unwrap(),
+                                    "sha256": sha256_hex(NATIVE), "status": "accepted"
+                                })),
+                            )
+                                .into_response();
+                        }
+                        let reason = if first {
+                            "route-not-found"
+                        } else {
+                            "unknown-page"
+                        };
+                        (
+                            StatusCode::NOT_FOUND,
+                            SCOPE,
+                            Json(serde_json::json!({ "reason": reason })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                &format!("{prefix}/stock-new"),
+                get({
+                    let (new_gets, metadata) = (new_gets.clone(), metadata.clone());
+                    move |headers: HeaderMap| async move {
+                        check(&headers);
+                        assert!(!headers.contains_key("x-weft-stock-title"));
+                        assert!(!headers.contains_key("x-weft-stock-times"));
+                        match new_gets.fetch_add(1, Ordering::SeqCst) {
+                            0 => {
+                                fs::write(metadata, write_metadata(title)).unwrap();
+                                (SCOPE, StatusCode::NO_CONTENT).into_response()
+                            }
+                            1 => (SCOPE, StatusCode::NO_CONTENT).into_response(),
+                            _ => panic!("committed discovery retried outside stock-native"),
+                        }
+                    }
+                })
+                .put({
+                    let new_puts = new_puts.clone();
+                    move |headers: HeaderMap, bytes: Bytes| async move {
+                        check(&headers);
+                        assert_eq!(headers["x-weft-stock-title"], "%E2%98%95%20%4E%6F%74%65%73");
+                        assert_eq!(headers["x-weft-stock-times"], "[10,null,12]");
+                        assert_eq!(&bytes[..], NATIVE);
+                        new_puts.fetch_add(1, Ordering::SeqCst);
+                        // The relay committed but the successful reply was lost.
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = StockIntake::new(&CloudConfig {
+            url: format!("http://{}", socket.local_addr().unwrap()),
+            token: "fixture-only".into(),
+        })
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+        let config = fixture.path().join("config");
+        let original = b"fixture config";
+        fs::write(&config, original).unwrap();
+        let send = || deliver(&queue, &store, &config, original, &client);
+
+        send().await.unwrap();
+        assert_eq!(new_gets.load(Ordering::SeqCst), 0);
+        fs::write(&page_path, b"newer page").unwrap();
+        send().await.unwrap();
+        assert_eq!(new_gets.load(Ordering::SeqCst), 0);
+        fs::write(&page_path, NATIVE).unwrap();
+        send().await.unwrap();
+        assert_eq!(new_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(new_puts.load(Ordering::SeqCst), 0);
+        send().await.unwrap();
+        assert_eq!(new_puts.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
+        send().await.unwrap();
+        assert_eq!(new_puts.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn document_wakes_and_receipt_retries_preserve_unmapped_captures() {
         let fixture = tempfile::tempdir().unwrap();
         let store = fixture.path().join("library");
@@ -920,12 +1244,12 @@ mod tests {
                     }
                     if puts.load(Ordering::SeqCst) == 0 {
                         (
-                            [("x-weft-stock-scope", "parents-v1")],
+                            [("x-weft-stock-scope", "parents-v2")],
                             StatusCode::NO_CONTENT,
                         )
                             .into_response()
                     } else {
-                        ([("x-weft-stock-scope", "parents-v1")], proof).into_response()
+                        ([("x-weft-stock-scope", "parents-v2")], proof).into_response()
                     }
                 }
             })
@@ -1015,6 +1339,18 @@ mod tests {
         assert_eq!(puts.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read_dir(&queue).unwrap().count(), 3);
         assert_eq!(fs::read(legacy).unwrap(), BYTES);
+
+        // Stock delivered two folder moves before a queued page was sent.
+        for (id, parent) in [(PARENT_A, PARENT_B), (PARENT_B, PARENT_A)] {
+            fs::write(store.join(format!("{id}.metadata")),
+                format!(r#"{{"type":"CollectionType","parent":"{parent}"}}"#)).unwrap();
+        }
+        scan(&store, wake(), &mut outbox, &mut known).unwrap();
+        deliver(&queue, &store, &config_path, original, &restarted).await.unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 6);
+        assert_eq!(puts.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 3);
+        assert_eq!(fs::read(store.join(DOC).join(format!("{PAGE}.rm"))).unwrap(), BYTES);
         server.abort();
     }
 }

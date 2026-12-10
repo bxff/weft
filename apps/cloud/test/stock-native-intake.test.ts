@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { END_MARKER, Pen, PenColor, RmDocument } from '@weft/rm-format'
+import { createRootText, END_MARKER, insertText, Pen, PenColor, RmDocument } from '@weft/rm-format'
 import { decodeSnapshot, encodeSnapshot } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 
@@ -77,12 +77,22 @@ test('stock intake retains unproven changes and checks prior receipts across a r
         const scoped = (parents: string, bytes?: Uint8Array) =>
             request('/stock-native', token, bytes, bytes ? initialId : undefined, false, parents)
         expect((await scoped('invalid')).status).toBe(400)
-        expect((await scoped(folder)).headers.get('x-weft-stock-scope')).toBe('parents-v1')
+        expect((await scoped(folder)).headers.get('x-weft-stock-scope')).toBe('parents-v2')
         relay.store.setSyncExclusions(user, [folder])
         expect((await scoped(folder)).status).toBe(403)
         expect((await scoped(folder, initial)).status).toBe(403)
         expect((await scoped('root')).status).toBe(204)
         expect((await submit(initialId, initial)).status).toBe(403)
+        relay.store.setSyncExclusions(user, [])
+        // The tablet still reports a folder as top-level after a browser move.
+        const destination = crypto.randomUUID()
+        relay.store.mergeDocuments(user, JSON.stringify({ documents: [folder, destination].map(id =>
+            ({ id, type: 'folder', name: id, parent: '', pages: [] })) }), null)
+        expect(relay.store.moveLibraryItems(user, [folder], '', destination)).toBe('moved')
+        relay.store.setSyncExclusions(user, [destination])
+        expect((await scoped(folder)).status).toBe(403)
+        expect((await scoped(folder, initial)).status).toBe(403)
+        expect((await scoped('root')).status).toBe(204)
         relay.store.setSyncExclusions(user, [])
         const newer = append(initial, stock, 2)
         relay.store.setUserQuota(user, 'created', 1)
@@ -174,5 +184,156 @@ test('stock intake retains unproven changes and checks prior receipts across a r
         rmSync(directory, { recursive: true, force: true })
         if (previousDevMode === undefined) delete process.env.CLOUD_DEV_USER
         else process.env.CLOUD_DEV_USER = previousDevMode
+    }
+})
+
+test('discovers one stock notebook atomically and refuses excluded, stale or unsupported claims', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'weft-stock-discovery-'))
+    const db = join(directory, 'relay.db')
+    const options = { db, port: 0 }
+    let relay = startCloud(options)
+    const account = 'stock-discovery-owner'
+    const token = relay.store.mintDeviceToken(account, 'source tablet')
+    const peer = relay.store.mintDeviceToken(account, 'sibling tablet')
+    const createdTime = 1_700_000_000_000
+    const lastModified = createdTime + 40
+    const lastOpened = lastModified + 60
+    const title = '☕ Notes'
+    const empty = RmDocument.empty(stock).serialize()
+    const version = (x: number) => append(empty, stock, x)
+    const identity = (bytes = empty, doc = crypto.randomUUID()) =>
+        ({ doc, page: crypto.randomUUID(), capture: crypto.randomUUID(), bytes })
+    type Claim = ReturnType<typeof identity>
+    const url = () => `http://127.0.0.1:${relay.port}`
+    const claimUrl = (claim: Claim, suffix = 'stock-new') =>
+        `${url()}/api/documents/${claim.doc}/pages/${claim.page}/${suffix}`
+    const claimHeaders = (claim: Claim, method: 'GET' | 'PUT') => ({
+        'x-device-token': token, 'x-weft-stock-parents': 'root', 'x-weft-stock-template': 'Blank',
+        'x-weft-stock-capture': claim.capture, 'x-weft-stock-sha256': sha256(claim.bytes),
+        ...(method === 'PUT' && {
+            'x-weft-stock-title': encodeURIComponent(title),
+            'x-weft-stock-times': JSON.stringify([createdTime, lastModified, lastOpened]),
+        }),
+    })
+    const send = (claim: Claim, method: 'GET' | 'PUT', suffix?: string) =>
+        fetch(claimUrl(claim, suffix), {
+            method, headers: claimHeaders(claim, method),
+            ...(method === 'PUT' && { body: Buffer.from(claim.bytes) }),
+        })
+    const list = () => JSON.parse(relay.store.getDocuments(account)).documents
+    const unchanged = async (claim: Claim, status: number) => {
+        const before = list()
+        expect((await send(claim, 'PUT')).status).toBe(status)
+        expect(list()).toEqual(before)
+        expect(relay.store.getPage(account, claim.doc, claim.page)).toBeNull()
+    }
+    try {
+        const unrelated = { id: crypto.randomUUID(), type: 'notebook', parent: '', name: 'Existing', pages: [] }
+        relay.store.putDocuments(account, JSON.stringify({ documents: [unrelated] }))
+        const inventory = (method: 'HEAD' | 'PUT', base?: string, documents = [unrelated]) => fetch(url() + '/api/documents', {
+            method,
+            headers: { 'x-device-token': token, ...(base !== undefined && { 'x-weft-inventory-base': base }) },
+            ...(method === 'PUT' && { body: JSON.stringify({ documents }) }),
+        })
+        const enabled = await inventory('PUT', '0', [])
+        expect(enabled.status).toBe(200)
+        const inventoryBase = enabled.headers.get('x-weft-inventory-revision')!
+
+        const denied = identity()
+        const preflight = await send(denied, 'GET')
+        expect(preflight.status).toBe(204)
+        expect(preflight.headers.get('x-weft-stock-scope')).toBe('parents-v2')
+        const reading = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const body = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+                reading.resolve()
+                await release.promise
+                controller.enqueue(denied.bytes)
+                controller.close()
+            },
+        }, { highWaterMark: 0 })
+        const inFlight = relay.fetch(new Request(claimUrl(denied), {
+            method: 'PUT', headers: claimHeaders(denied, 'PUT'), body,
+        }))
+        // The request passed admission and is now waiting for the page bytes.
+        await Promise.race([reading.promise, inFlight.then(() => { throw new Error('Discovery did not read the body') })])
+        relay.store.setSyncExclusions(account, [crypto.randomUUID()])
+        release.resolve()
+        expect((await inFlight).status).toBe(403)
+        expect(list()).toEqual([unrelated])
+        expect(relay.store.getPage(account, denied.doc, denied.page)).toBeNull()
+        relay.store.setSyncExclusions(account, [])
+
+        relay.store.setUserQuota(account, 'created', 1)
+        await unchanged(denied, 507)
+        relay.store.setUserQuota(account, 'created', 64 * 1024 * 1024)
+
+        const typed = RmDocument.empty(stock)
+        createRootText(typed)
+        insertText(typed, null, 'Not ordinary ink', { authorUuid: stock })
+        await unchanged(identity(typed.serialize()), 422)
+
+        const orphan = identity()
+        relay.store.putPage(account, orphan.doc, crypto.randomUUID(), '', version(4), 'fixture')
+        await unchanged(orphan, 409)
+
+        // A rename receipt can survive a title-only catalogue entry.
+        const retired = identity()
+        relay.store.putDocuments(account, JSON.stringify({ documents: [...list(), { ...unrelated, id: retired.doc }] }))
+        const base = relay.store.readPairedNotebookTitle(account, retired.doc, token)
+        if (base.status !== 'ready') throw new Error('Missing enrolled title')
+        const authority = crypto.randomUUID()
+        expect(relay.store.renamePairedNotebook(account, retired.doc, token, {
+            requestId: crypto.randomUUID(), name: 'Renamed', expectedName: base.name,
+            expectedStamp: base.stamp, expectedGeneration: base.generation, authority,
+        }, authority).status).toBe('renamed')
+        relay.store.putDocuments(account, JSON.stringify({ documents: [unrelated] }))
+        await unchanged(retired, 409)
+
+        expect((await inventory('HEAD')).headers.get('x-weft-inventory-revision')).toBe(inventoryBase)
+        const first = identity(version(1))
+        const contender = { ...first, capture: crypto.randomUUID(), bytes: version(2) }
+        const claims = [first, contender]
+        for (const claim of claims) expect((await send(claim, 'GET')).status).toBe(204)
+        const results = await Promise.all(claims.map(claim => send(claim, 'PUT')))
+        expect(results.map(result => result.status).sort()).toEqual([201, 409])
+        const winner = results.findIndex(result => result.status === 201)
+        const accepted = claims[winner]!
+        const rejected = claims[1 - winner]!
+        const digest = sha256(accepted.bytes)
+        expect(await results[winner]!.json()).toMatchObject({ id: accepted.doc, page: accepted.page, sha256: digest })
+        expect(list()).toEqual([unrelated, expect.objectContaining({
+            id: accepted.doc, name: title, type: 'notebook', parent: '', createdTime, lastModified, lastOpened,
+            pages: [{ id: accepted.page, template: 'Blank' }],
+        })])
+        expect(relay.store.getPage(account, accepted.doc, accepted.page)?.bytes).toEqual(accepted.bytes)
+        const deviceCatalogue = async (credential: string) =>
+            (await (await fetch(url() + '/api/documents', { headers: { 'x-device-token': credential } })).json())
+                .documents.find((item: { id: string }) => item.id === accepted.doc)
+        expect((await deviceCatalogue(token)).create).toBeUndefined()
+        expect((await deviceCatalogue(peer)).create).toBe(true)
+        const staleInventory = await inventory('PUT', inventoryBase)
+        expect(staleInventory.status).toBe(409)
+        const discoveredRevision = staleInventory.headers.get('x-weft-inventory-revision')
+        expect(discoveredRevision).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/)
+        expect(discoveredRevision).not.toBe(inventoryBase)
+
+        relay.stop()
+        relay.store.close()
+        relay = startCloud(options)
+        const legacyInventory = await inventory('PUT')
+        expect(legacyInventory.status).toBe(409)
+        expect(legacyInventory.headers.get('x-weft-inventory-revision')).toBe(discoveredRevision)
+        expect((await deviceCatalogue(token)).id).toBe(accepted.doc)
+        const receipt = await send(accepted, 'GET', 'stock-native')
+        expect(receipt.status).toBe(200)
+        expect(await receipt.json()).toEqual({ status: 'accepted', captureId: accepted.capture, sha256: digest })
+        expect((await send(rejected, 'GET', 'stock-native')).status).toBe(204)
+        expect(relay.store.getPage(account, accepted.doc, accepted.page)?.bytes).toEqual(accepted.bytes)
+    } finally {
+        relay.stop()
+        relay.store.close()
+        rmSync(directory, { recursive: true, force: true })
     }
 })

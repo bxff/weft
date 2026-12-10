@@ -41,7 +41,7 @@ import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } fr
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
-import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateNative, type DocumentImport } from "./document-import";
+import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateImportParent, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
@@ -446,11 +446,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256, x-weft-native-text-convergence",
-    "access-control-allow-methods": "GET, PUT, POST, PATCH, DELETE, OPTIONS",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256, x-weft-native-text-convergence, x-weft-inventory-base",
+    "access-control-allow-methods": "GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
-      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-recoverable-snapshot, x-weft-publication-status, x-weft-snapshot-recovery, x-weft-snapshot-recovery-id, x-op-batch-id, x-snapshot-publication-id, etag",
+      "x-rm-revision, content-range, accept-ranges, content-length, x-snapshot-seq, x-snapshot-op-seq, x-snapshot-revert, x-snapshot-complete, x-weft-snapshot-authority, x-weft-guarded-save, x-weft-native-text-convergence, x-weft-recoverable-snapshot, x-weft-publication-status, x-weft-snapshot-recovery, x-weft-snapshot-recovery-id, x-op-batch-id, x-snapshot-publication-id, x-weft-inventory-revision, etag",
   };
 
   // Body caps (DoS guard). Assets keep their own 20MB cap below. Rejected early
@@ -937,6 +937,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (nativeInkOrigin && !experimentalNativeBranch) {
         return json({ error: "native-origin-disabled" }, 403, nativeOriginHeaders);
       }
+      const stockNew = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-new$/.exec(path);
       const stockNative = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-native$/.exec(path);
       const stockReceiptHeaders = { "cache-control": "private, no-store" };
       const pageMatch =
@@ -962,7 +963,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
         }
       }
-      if (!auth) return json({ error: "unauthorized" }, 401, stockNative ? stockReceiptHeaders : nativeInkOrigin ? nativeOriginHeaders : undefined);
+      if (!auth) return json({ error: "unauthorized" }, 401, stockNative || stockNew ? stockReceiptHeaders : nativeInkOrigin ? nativeOriginHeaders : undefined);
       const user = auth.userId;
       if (prepared && !deleteAccount) {
         witnessedRequestUsers.set(req, user);
@@ -970,7 +971,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const admitGuardedSaves = guardedSaves && (guardedSavesAccount === undefined ||
         (!!guardedSavesAccount && guardedSavesAccount === user));
       if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
-        return json({ error: "account-closed" }, 410, stockNative ? stockReceiptHeaders : deletionHeaders);
+        return json({ error: "account-closed" }, 410, stockNative || stockNew ? stockReceiptHeaders : deletionHeaders);
       }
       // Tablet SYNC-LOOP heartbeat (per device — one live tablet must not
       // mask a dead sibling). Touched on EVERY device-authed request, not
@@ -1390,6 +1391,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ ok: true }, 200, retentionHeaders);
       }
 
+      if (path === "/api/documents" && req.method === "HEAD") {
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const headers = { ...CORS, "cache-control": "no-store" };
+        if (!token) return new Response(null, { status: 403, headers });
+        const inventory = store.deviceInventoryState(user, token);
+        if (!inventory) return new Response(null, { status: 401, headers });
+        return new Response(null, { status: 204, headers: { ...headers, "x-weft-inventory-revision": inventory.revision } });
+      }
       if (path === "/api/documents" && req.method === "GET") {
         // The DAEMON (device) needs the full authoritative tree (it manages it);
         // every other caller (the web app) gets the excluded docs filtered OUT
@@ -1408,20 +1417,20 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const availability = store.retentionStates(user);
           const key = deviceKeyOf(req);
           const manifest = key ? store.deviceManifest(user, key) : new Set();
-          const excluded = new Set(store.getSyncExclusions(user));
           const parsed = JSON.parse(store.getDocuments(user)) as {
             documents?: Record<string, unknown>[];
           };
           const docs = Array.isArray(parsed.documents) ? parsed.documents : [];
+          const excluded = store.catalogueExclusions(docs, new Set(store.getSyncExclusions(user)));
           for (const d of docs) {
             const id = typeof d.id === "string" ? d.id : "";
             const kind = d.type;
-            if (Object.hasOwn(availability, id)) {
+            if (Object.hasOwn(availability, id) || excluded.has(id)) {
               delete d.create;
               continue;
             }
             if (kind === "pdf" && d.create === true && (d.deleted === true || manifest.has(id) ||
-                d.pdfPageMapVerified !== true || (excluded.size && store.isDocExcluded(user, id)))) {
+                d.pdfPageMapVerified !== true)) {
               delete d.create;
             }
             if (
@@ -1429,7 +1438,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               !manifest.has(id) &&
               d.deleted !== true &&
               d.create !== true &&
-              !excluded.has(id) &&
               (kind === "notebook" || kind === "folder") &&
               // only DEVICE-BACKED docs materialize on siblings: a legacy
               // pre-manifest doc (backed by nothing) must never re-appear
@@ -1467,68 +1475,41 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         });
       }
       if (path === "/api/documents" && req.method === "PUT") {
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const deviceKey = token ? deviceKeyOf(req) : null;
+        // Legacy clients omit the base. Bind their authority to the revision
+        // present before the body streams so an older inventory cannot use
+        // the manifest established by a newer concurrent request.
+        const inventory = token ? store.deviceInventoryState(user, token) : null;
+        if (auth.via === "device" && (!inventory || !token || !deviceKey)) {
+          return json({ error: "unauthorized" }, 401);
+        }
+        const offeredBase = token ? req.headers.get("x-weft-inventory-base") : null;
+        const inventoryHeaders = (revision: string) => ({
+          "cache-control": "no-store", "x-weft-inventory-revision": revision,
+        });
+        if (inventory && (offeredBase === null ? inventory.requiresBase : offeredBase !== inventory.revision)) {
+          return json({ error: "stale-inventory" }, 409, inventoryHeaders(inventory.revision));
+        }
         const body = await readJson(req, MAX_JSON, touchDevice);
         if ("error" in body) return body.error;
-        // Per-doc LWW merge (#50-lite, D11), not a blind swap: newer
-        // lastModified wins per doc, so a web rename and a daemon push in the
-        // same window can't erase each other. Only the daemon (device token —
-        // its list is the device's complete tree) removes docs by absence,
-        // preserving today's tablet-delete propagation; browser/API-key
-        // writers merge only and can never wipe the library.
-        const previouslyListed = freeWindow && auth.via === "device" && req.headers.get("x-weft-sync-window") === "1"
-          ? new Set<string>(JSON.parse(store.getDocuments(user)).documents.map((d: { id: string }) => d.id)) : null;
-        store.mergeDocuments(
-          user,
-          body.text,
-          auth.via === "device" ? deviceKeyOf(req) : null,
-        );
-        if (previouslyListed) {
-          const submitted = JSON.parse(body.text).documents;
-          if (Array.isArray(submitted)) {
-            store.seedRetentionDocuments(user, submitted.filter(d => d && typeof d.id === "string" && !previouslyListed.has(d.id)), Date.now());
+        let headers: Record<string, string> = {};
+        if (token && deviceKey && inventory) {
+          const result = store.commitDeviceInventory(
+            user, token, deviceKey, inventory.revision, offeredBase, body.text,
+            freeWindow && req.headers.get("x-weft-sync-window") === "1",
+          );
+          if (result.status === "closed") return json({ error: "account-closed" }, 410, deletionHeaders);
+          if (result.status === "revoked") return json({ error: "unauthorized" }, 401);
+          if ("revision" in result) {
+            headers = inventoryHeaders(result.revision);
           }
-        }
-        // #83: the daemon FILTERS excluded docs out of the list, so a doc
-        // excluded before the name-capture fix kept a null name forever (the
-        // settings UI showed a raw uuid). The daemon now attaches a
-        // names-only identity sidecar for the docs it filtered; backfill the
-        // exclusion rows from it (device pushes only — the daemon is the
-        // authority on tablet-side names).
-        if (auth.via === "device") {
-          try {
-            const parsed = JSON.parse(body.text) as {
-              excludedInfo?: {
-                id?: unknown;
-                name?: unknown;
-                type?: unknown;
-                parent?: unknown;
-              }[];
-            };
-            if (Array.isArray(parsed.excludedInfo)) {
-              const entries = parsed.excludedInfo.filter(
-                (e): e is { id: string; name: string; type?: string; parent?: string } =>
-                  typeof e?.id === "string" && typeof e?.name === "string",
-              );
-              store.backfillExclusionInfo(user, entries);
-              // the sidecar is also the authoritative "which excluded docs
-              // does this device still HAVE" - prune ghost exclusion rows
-              // (doc deleted on-tablet while excluded showed as an unticked
-              // settings entry forever)
-              const key = deviceKeyOf(req);
-              if (key) {
-                store.reconcileExcludedPresence(
-                  user,
-                  key,
-                  entries.map((e) => e.id),
-                );
-              }
-            }
-          } catch {
-            // sidecar is best-effort; the doc list already merged
-          }
+          if (result.status === "stale") return json({ error: "stale-inventory" }, 409, headers);
+        } else {
+          store.mergeDocuments(user, body.text, null);
         }
         emit(user, { type: "doc.list.changed" });
-        return json({ ok: true });
+        return json({ ok: true }, 200, headers);
       }
 
       if (path === "/api/recovery/duplicate" && req.method === "POST") {
@@ -1642,6 +1623,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410);
           if (body.id && JSON.parse(store.getDocuments(user)).documents.some((d: { id: string }) => d.id === docId)) {
             return json({ error: "Document ID already exists", id: docId }, 409);
+          }
+          try { validateImportParent(store, user, doc.parent); }
+          catch (error) {
+            if (error instanceof ImportError) return json({ error: error.message }, error.status);
+            throw error;
           }
           const seed = kind === "notebook" ? RmDocument.empty(crypto.randomUUID()).serialize() : null;
           const gate = storageGuard(user, seed?.length ?? 0, docId);
@@ -1989,6 +1975,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           string,
         ];
         const revision = url.searchParams.get("for-rm-revision");
+        const liveProof = url.searchParams.get("live-rm-proof") === "1";
+        if (auth.via === "device" && (revision || liveProof)) {
+          const excluded = excludedUpload(user, doc);
+          if (excluded) return excluded;
+        }
         const wantsLineage = auth.via === "device" && req.headers.get(assetLineageHeader) === "1";
         const lineage = wantsLineage ? parseAssetLineage(req) : undefined;
         const lineageHeaders = wantsLineage ? { [assetLineageHeader]: "1" } : {};
@@ -1999,7 +1990,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return manifest ? json(manifest, 200, headers)
             : json({ reason: "initial-page-revision-changed" }, 412, headers);
         }
-        if (url.searchParams.get("live-rm-proof") === "1" && auth.via === "device") {
+        if (liveProof && auth.via === "device") {
           const headers = { ...nativeSyncProofHeaders, ...lineageHeaders };
           const baseRevision = req.headers.get("x-base-revision");
           const baseSha256 = req.headers.get("x-weft-native-base-sha256");
@@ -3074,6 +3065,59 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           : refuse(result.status);
       }
 
+      if (stockNew && (req.method === "GET" || req.method === "PUT")) {
+        const { doc, page } = pageParams(stockNew);
+        const headers = { ...stockReceiptHeaders, "x-weft-stock-scope": "parents-v2" };
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        if (!token) return json({ error: "Device credential required" }, 403, headers);
+        const digest = req.headers.get("x-weft-stock-sha256");
+        const capture = req.headers.get("x-weft-stock-capture");
+        if (!isAuthority(doc) || !isAuthority(page) || doc === page || !isAuthority(capture) ||
+            !digest || !/^[0-9a-f]{64}$/.test(digest) || req.headers.get("x-weft-stock-parents") !== "root" ||
+            req.headers.get("x-weft-stock-template") !== "Blank") return json({ error: "Invalid native notebook" }, 400, headers);
+        const refusal = (status: ReturnType<typeof store.stockNotebookAdmission>) => {
+          if (status === "unauthorized") return json({ error: status }, 401, headers);
+          if (status === "closed" || status === "excluded") return json({ error: status }, 403, headers);
+          if (status === "known") return json({ error: "Notebook already known" }, 409, headers);
+          return null;
+        };
+        const blocked = refusal(store.stockNotebookAdmission(user, doc, token));
+        if (blocked) return blocked;
+        const capacity = storageGuard(user, 0, doc);
+        if (capacity) return capacity;
+        if (req.method === "GET") return new Response(null, { status: 204, headers });
+        let title: string;
+        try { title = decodeURIComponent(req.headers.get("x-weft-stock-title") ?? ""); }
+        catch { return json({ error: "Invalid notebook name" }, 400, headers); }
+        if (!title.trim() || title.length > 256 || /[\x00-\x1f\x7f]/u.test(title)) return json({ error: "Invalid notebook name" }, 400, headers);
+        const times: { createdTime?: number; lastModified?: number; lastOpened?: number } = {};
+        const rawTimes = req.headers.get("x-weft-stock-times");
+        if (rawTimes !== null) {
+          try {
+            const values: unknown = JSON.parse(rawTimes);
+            if (!Array.isArray(values) || values.length !== 3) throw Error();
+            for (const [index, key] of (["createdTime", "lastModified", "lastOpened"] as const).entries()) {
+              const value = values[index];
+              if (value === null) continue;
+              if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw Error();
+              times[key] = value;
+            }
+          } catch { return json({ error: "Invalid notebook dates" }, 400, headers); }
+        }
+        const body = await readBytes(req, MAX_RM, touchDevice);
+        if ("error" in body) return body.error;
+        if (hash(body.bytes) !== digest) return json({ error: "Native page checksum mismatch" }, 400, headers);
+        try { validateNative(body.bytes, "ordinary-ink"); }
+        catch { return json({ error: "Unsupported native page" }, 422, headers); }
+        const result = respondToAdmission(() => store.discoverStockNotebook(user, doc, page, token, title,
+          times, capture, body.bytes, size => { const gate = storageGuard(user, size, doc); if (gate) throw gate; },
+          checkRetainedCheckpointQuota(user)));
+        if (result instanceof Response) return result;
+        if (result !== "created") return refusal(result)!;
+        emit(user, { type: "doc.list.changed" });
+        return json({ id: doc, page, sha256: digest }, 201, headers);
+      }
+
       if (stockNative && (req.method === "GET" || req.method === "PUT")) {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         if (!token) return json({ error: "Device credential required" }, 403, stockReceiptHeaders);
@@ -3084,15 +3128,15 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         const scope = req.headers.get("x-weft-stock-parents");
         const parents = scope === null ? null : scope === "root" ? [] : scope.split(",");
-        if (parents && (parents.length > 128 || !parents.every(isAuthority) || new Set(parents).size !== parents.length)) {
+        if (parents && (parents.length > 128 || parents.includes(doc) || !parents.every(isAuthority) || new Set(parents).size !== parents.length)) {
           return json({ error: "Invalid stock folder scope" }, 400, stockReceiptHeaders);
         }
         const receiptHeaders = parents === null ? stockReceiptHeaders
-          : { ...stockReceiptHeaders, "x-weft-stock-scope": "parents-v1" };
+          : { ...stockReceiptHeaders, "x-weft-stock-scope": "parents-v2" };
         const rejectedStockCapture = (reason: ReturnType<typeof store.stockNativeAdmission> | "reused-capture") => {
           if (reason === "unauthorized") return json({ error: "Unauthorized" }, 401, receiptHeaders);
           if (reason === "excluded") return json({ error: "Document excluded from sync" }, 403, receiptHeaders);
-          if (reason === "unknown-page") return json({ error: "Unknown stock capture page" }, 404, receiptHeaders);
+          if (reason === "unknown-page") return json({ error: "Unknown stock capture page", reason: "unknown-page" }, 404, receiptHeaders);
           if (reason === "retention") return json({ error: "Stock capture page is not resident" }, 409, receiptHeaders);
           if (reason === "reused-capture") return json({ error: "Stock capture identity reused" }, 409, receiptHeaders);
           return null;

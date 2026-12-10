@@ -135,15 +135,15 @@ describe('POST /api/documents/new (#54)', () => {
         expect(doc.create).toBe(true)
     })
 
-    test('defaults name + parent, respects parent', async () => {
-        const r = await fetch(`${base}/api/documents/new`, {
-            method: 'POST',
-            headers: SESSION,
-            body: JSON.stringify({ kind: 'notebook', parent: 'somefolder' }),
+    test('sets the default notebook name inside a live folder and rejects a missing destination', async () => {
+        const create = (body: object) => fetch(`${base}/api/documents/new`, {
+            method: 'POST', headers: SESSION, body: JSON.stringify(body),
         })
-        const { doc } = (await r.json()) as { doc: { name: string; parent: string } }
+        const folder = await (await create({ kind: 'folder' })).json()
+        const { doc } = await (await create({ parent: folder.id })).json()
         expect(doc.name).toBe('Untitled')
-        expect(doc.parent).toBe('somefolder')
+        expect(doc.parent).toBe(folder.id)
+        expect((await create({ parent: crypto.randomUUID() })).status).toBe(409)
     })
 
     test('device callers are forbidden (containment)', async () => {

@@ -15,6 +15,30 @@ pub(crate) enum IntakeStatus {
     Held,
 }
 
+pub(crate) enum Preflight {
+    Upload,
+    Received,
+    UnknownPage,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct DiscoveryMetadata {
+    pub(crate) title: String,
+    pub(crate) times: [Option<u64>; 3],
+}
+
+#[derive(Deserialize)]
+struct Rejection {
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct DiscoveryReceipt {
+    id: String,
+    page: String,
+    sha256: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Receipt {
@@ -71,6 +95,7 @@ impl StockIntake {
         page: &str,
         capture: &str,
         digest: &str,
+        path: &str,
     ) -> Result<String, IntakeError> {
         if ![doc, page, capture].into_iter().all(uuid)
             || digest.len() != 64
@@ -81,7 +106,7 @@ impl StockIntake {
             return Err("invalid stock page capture".into());
         }
         Ok(format!(
-            "{}/api/documents/{doc}/pages/{page}/stock-native",
+            "{}/api/documents/{doc}/pages/{page}/{path}",
             self.relay
         ))
     }
@@ -90,7 +115,7 @@ impl StockIntake {
         if response
             .headers()
             .get("x-weft-stock-scope")
-            .is_some_and(|h| h == "parents-v1")
+            .is_some_and(|h| h == "parents-v2")
         {
             Ok(())
         } else {
@@ -123,22 +148,128 @@ impl StockIntake {
         capture: &str,
         digest: &str,
         parents: &str,
-    ) -> Result<Option<IntakeStatus>, IntakeError> {
+    ) -> Result<Preflight, IntakeError> {
         let response = self
             .client
-            .get(self.endpoint(doc, page, capture, digest)?)
+            .get(self.endpoint(doc, page, capture, digest, "stock-native")?)
             .header("x-device-token", &self.token)
             .header("x-weft-stock-capture", capture)
             .header("x-weft-stock-sha256", digest)
             .header("x-weft-stock-parents", parents)
             .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            Self::require_scope(&response)?;
+            let denial: Rejection = crate::cloud::bounded_json(response, 4096)
+                .await
+                .ok_or("untyped stock page rejection")?;
+            if denial.reason == "unknown-page" {
+                return Ok(Preflight::UnknownPage);
+            }
+            return Err("stock page admission refused".into());
+        }
+        let response = response.error_for_status()?;
+        Self::require_scope(&response)?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(Preflight::Upload);
+        }
+        Self::receipt(response, capture, digest).await?;
+        Ok(Preflight::Received)
+    }
+
+    fn discovery_request(
+        &self,
+        method: reqwest::Method,
+        doc: &str,
+        page: &str,
+        capture: &str,
+        digest: &str,
+    ) -> Result<reqwest::RequestBuilder, IntakeError> {
+        Ok(self
+            .client
+            .request(
+                method,
+                self.endpoint(doc, page, capture, digest, "stock-new")?,
+            )
+            .header("x-device-token", &self.token)
+            .header("x-weft-stock-capture", capture)
+            .header("x-weft-stock-sha256", digest)
+            .header("x-weft-stock-parents", "root")
+            .header("x-weft-stock-template", "Blank"))
+    }
+
+    async fn confirm_discovery(
+        response: reqwest::Response,
+        doc: &str,
+        page: &str,
+        digest: &str,
+    ) -> Result<(), IntakeError> {
+        let receipt: DiscoveryReceipt = crate::cloud::bounded_json(response, 4096)
+            .await
+            .ok_or("invalid stock discovery receipt")?;
+        if receipt.id != doc || receipt.page != page || receipt.sha256 != digest {
+            return Err("stock discovery receipt does not match the capture".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn preflight_discovery(
+        &self,
+        doc: &str,
+        page: &str,
+        capture: &str,
+        digest: &str,
+    ) -> Result<(), IntakeError> {
+        let response = self
+            .discovery_request(reqwest::Method::GET, doc, page, capture, digest)?
+            .send()
             .await?
             .error_for_status()?;
         Self::require_scope(&response)?;
         if response.status() == reqwest::StatusCode::NO_CONTENT {
-            return Ok(None);
+            Ok(())
+        } else {
+            Err("stock discovery preflight was not confirmed".into())
         }
-        Ok(Some(Self::receipt(response, capture, digest).await?))
+    }
+
+    pub(crate) async fn submit_discovery(
+        &self,
+        doc: &str,
+        page: &str,
+        capture: &str,
+        digest: &str,
+        metadata: &DiscoveryMetadata,
+        bytes: Vec<u8>,
+    ) -> Result<(), IntakeError> {
+        if bytes.is_empty() || bytes.len() > MAX_PAGE_BYTES {
+            return Err("invalid stock discovery capture".into());
+        }
+        let title = metadata
+            .title
+            .as_bytes()
+            .iter()
+            .flat_map(|b| {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                [b'%', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]
+            })
+            .collect::<Vec<_>>();
+        let mut request = self
+            .discovery_request(reqwest::Method::PUT, doc, page, capture, digest)?
+            .header("x-weft-stock-title", title)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+        if metadata.times.iter().any(Option::is_some) {
+            request = request.header(
+                "x-weft-stock-times",
+                serde_json::to_string(&metadata.times)?,
+            );
+        }
+        let response = request.body(bytes).send().await?.error_for_status()?;
+        Self::require_scope(&response)?;
+        if response.status() != reqwest::StatusCode::CREATED {
+            return Err("stock discovery did not return a receipt".into());
+        }
+        Self::confirm_discovery(response, doc, page, digest).await
     }
 
     /// A passive file capture supplies no trustworthy editor predecessor.
@@ -156,7 +287,7 @@ impl StockIntake {
         }
         let response = self
             .client
-            .put(self.endpoint(doc, page, capture, digest)?)
+            .put(self.endpoint(doc, page, capture, digest, "stock-native")?)
             .header("x-device-token", &self.token)
             .header("x-weft-stock-capture", capture)
             .header("x-weft-stock-sha256", digest)
