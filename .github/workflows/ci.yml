@@ -165,15 +165,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [default-1, default-2, default-3, default-4, variants, self-host]
+        suite: [default-1, default-2, default-3, default-4, save-variants, managed-photo, self-host]
     env:
       WEFT_E2E_FULL_CHROMIUM: "1"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          # Variants and self-host upgrade test against pinned predecessors.
-          fetch-depth: ${{ startsWith(matrix.suite, 'default-') && 1 || 0 }}
+          # Account-scoped saves and self-host upgrades use pinned predecessors.
+          fetch-depth: ${{ matrix.suite != 'save-variants' && matrix.suite != 'self-host' && 1 || 0 }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: e2e-inputs
@@ -245,7 +245,7 @@ jobs:
       # the guarded browser save contract; never reuse this build for deploys.
       - name: Build guarded browser saves for E2E
         id: guarded-build
-        if: matrix.suite == 'variants'
+        if: matrix.suite == 'save-variants'
         run: bun run build
         working-directory: apps/web
         env:
@@ -287,7 +287,7 @@ jobs:
           retention-days: 2
 
       - name: Verify account-scoped notebooks with ordinary saves
-        if: ${{ !cancelled() && steps.guarded-build.outcome != 'skipped' && matrix.suite == 'variants' }}
+        if: ${{ !cancelled() && steps.guarded-build.outcome != 'skipped' && matrix.suite == 'save-variants' }}
         env:
           PUBLIC_CLOUD_URL: ""
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
@@ -315,7 +315,7 @@ jobs:
       # These two cases use the same current relay and a simulated managed
       # frontend on another origin. Production flags are independent.
       - name: Verify managed photo rollout defaults
-        if: ${{ !cancelled() && steps.guarded-build.outcome != 'skipped' && matrix.suite == 'variants' }}
+        if: matrix.suite == 'managed-photo'
         env:
           PUBLIC_CLOUD_URL: http://127.0.0.1:17603
           PUBLIC_WEFT_PAGES_ORIGIN: http://127.0.0.1:17600
