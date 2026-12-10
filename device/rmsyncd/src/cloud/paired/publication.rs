@@ -1,7 +1,7 @@
 //! Publish an exact Weft ink revision to a notebook that stock already has.
 
 use super::*;
-use crate::stock_broker::PageNotifications;
+use crate::stock_broker::{PageNotifications, StockInstallPermit};
 use crate::stock_observer::{paired_asset_free_page, paired_ink_scope};
 use crate::store::{atomic_write_durable, sha256_hex, FileStamp, StockIndexedPage};
 use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
@@ -62,9 +62,9 @@ impl<'a> Publisher<'a> {
         config: &CloudConfig,
         cloud: &mut CloudState,
     ) {
-        if !self.notifications.ready().await {
+        let Some(ready) = self.notifications.ready().await else {
             return;
-        }
+        };
         let mut pages = cloud
             .protected
             .keys()
@@ -111,6 +111,7 @@ impl<'a> Publisher<'a> {
                     checkpoint,
                     budget,
                     deadline,
+                    ready.install.as_ref(),
                 )
                 .await
             {
@@ -160,9 +161,12 @@ impl<'a> Publisher<'a> {
         checkpoint: recovery::Checkpoint,
         budget: &mut recovery::Budget,
         deadline: tokio::time::Instant,
+        permit: Option<&StockInstallPermit>,
     ) -> io::Result<bool> {
         let supported = asset_free(&checkpoint.head, &checkpoint.asset_revision);
-        if !supported && !self.index_before_write.contains_key(key) {
+        let journal = dir.join("paired-publication.json");
+        let mut saved = read_json::<Publication>(&journal, 4096)?;
+        if !supported && !saved.as_ref().is_some_and(|record| record.pending_install) {
             return Ok(true);
         }
         let scope = || paired_ink_scope(&store.xochitl_dir, doc, page, excluded);
@@ -175,8 +179,6 @@ impl<'a> Publisher<'a> {
             revision: checkpoint.head.revision.clone(),
             sha256: checkpoint.head.native_sha256.clone(),
         };
-        let journal = dir.join("paired-publication.json");
-        let mut saved = read_json::<Publication>(&journal, 4096)?;
         if saved.as_ref().is_some_and(|record| record.scope != parents) {
             return Ok(false);
         }
@@ -198,20 +200,35 @@ impl<'a> Publisher<'a> {
                     self.index_before_write.remove(key);
                 }
             }
-            if supported && record.target != target {
+        }
+        if let Some(record) = saved.as_ref().filter(|record| record.pending_install) {
+            if local == record.target.sha256 {
+                if !paired_asset_free_page(&before) {
+                    return Ok(false);
+                }
+                let target_is_current = record.target == target;
+                let notified = self
+                    .notify(store, doc, page, &journal, saved.unwrap(), scope)
+                    .await?;
+                return Ok(notified
+                    && (target_is_current || !supported)
+                    && !self.index_before_write.contains_key(key));
+            }
+            // A journal can reach disk even if the final rename never happened.
+            // Reuse its retained base only while the original inode is unchanged.
+            if record.base.sha256 != local
+                || record.preimage != generation
+                || record.editor_notified
+                || record.stock_requested
+                || record.stock_indexed.is_some()
+            {
                 return Ok(false);
             }
         }
         if !supported {
-            return Ok(!self.index_before_write.contains_key(key));
+            return Ok(true);
         }
         if local == target.sha256 {
-            if let Some(record) = saved.filter(|record| record.target == target) {
-                let notified = self
-                    .notify(store, doc, page, &journal, record, scope)
-                    .await?;
-                return Ok(notified && !self.index_before_write.contains_key(key));
-            }
             // A byte-identical relay checkpoint supplies a common base. This
             // records no local install and sends no notification.
             let record = Publication {
@@ -229,6 +246,9 @@ impl<'a> Publisher<'a> {
             }
             return Ok(true);
         }
+        let Some(permit) = permit.filter(|permit| permit.is_current()) else {
+            return Ok(false);
+        };
         let base = match saved {
             Some(record) if !record.pending_install && record.target.sha256 == local => {
                 Some(record.target)
@@ -273,33 +293,43 @@ impl<'a> Publisher<'a> {
             stock_requested: false,
             stock_indexed: None,
         };
-        store
-            .write_paired_page(doc, page, &local, &incoming, |stamp| {
-                if !self.same_pairing()
-                    || *stamp != record.preimage
-                    || scope().as_ref() != Some(&record.scope)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "paired page changed before publication",
-                    ));
-                }
-                budget.write(dir, (before.len() + incoming.len() + 4096) as u64, || {
-                    retain(dir, &record.base.sha256, &before)?;
-                    retain(dir, &record.target.sha256, &incoming)?;
-                    save_record(&journal, &record)
-                })?;
-                if !self.same_pairing() || scope().as_ref() != Some(&record.scope) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "paired scope changed before publication",
-                    ));
-                }
-                index_before = index_before
-                    .take()
-                    .filter(|indexed| store.stock_index_still_named(indexed));
+        let authorize = || {
+            if scope().as_ref() == Some(&record.scope) && self.same_pairing() && permit.is_current()
+            {
                 Ok(())
-            })
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "paired scope changed before publication",
+                ))
+            }
+        };
+        store
+            .write_paired_page(
+                doc,
+                page,
+                &local,
+                &incoming,
+                |stamp| {
+                    authorize()?;
+                    if *stamp != record.preimage {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "paired page changed before publication",
+                        ));
+                    }
+                    budget.write(dir, (before.len() + incoming.len() + 4096) as u64, || {
+                        retain(dir, &record.base.sha256, &before)?;
+                        retain(dir, &record.target.sha256, &incoming)?;
+                        save_record(&journal, &record)
+                    })?;
+                    index_before = index_before
+                        .take()
+                        .filter(|indexed| store.stock_index_still_named(indexed));
+                    Ok(())
+                },
+                authorize,
+            )
             .await
             .map_err(|error| match error {
                 WriteError::Io(error) => error,
@@ -338,7 +368,7 @@ impl<'a> Publisher<'a> {
                     .is_ok_and(|(bytes, _)| sha256_hex(&bytes) == record.target.sha256)
         };
         if !current()
-            || !self.notifications.ready().await
+            || self.notifications.ready().await.is_none()
             || store
                 .certify_paired_page(doc, page, &record.target.sha256)
                 .await
@@ -358,7 +388,8 @@ impl<'a> Publisher<'a> {
             record.editor_notified = true;
             save_record(journal, &record)?;
         }
-        if current()
+        if !record.stock_requested
+            && current()
             && matches!(
                 tokio::time::timeout(Duration::from_secs(3), self.notifications.stock(doc)).await,
                 Ok(Ok(()))
@@ -469,25 +500,31 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> io::R
 pub(crate) async fn test_publish(
     store: &Store,
     notifications: &PageNotifications,
+    editor: &zbus::Connection,
     doc: &str,
     page: &str,
     before: &[u8],
     target: &[u8],
 ) {
     use axum::{http::HeaderMap, routing::get, Json, Router};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     let old = sha256_hex(before);
     let new = sha256_hex(target);
     let base_sha = old.clone();
     let target_sha = new.clone();
-    let current = Arc::new(AtomicBool::new(false));
+    let current = Arc::new(AtomicU8::new(0));
     let correct = current.clone();
+    let (revoked, sign_out) = StockInstallPermit::fixture();
+    let sign_out = Arc::new(sign_out);
     let relay = Router::new().route("/api/documents/{doc}/pages/{page}/rm", get(move |headers: HeaderMap| async move {
         assert_eq!(headers["x-base-revision"], "ops:1+1");
         assert_eq!(headers["x-weft-native-base-sha256"], base_sha);
         assert_eq!(headers["x-weft-native-sha256"], target_sha);
-        let revision = if correct.load(Ordering::Relaxed) { "ops:2+1" } else { "ops:3+1" };
+        let phase = correct.load(Ordering::Relaxed);
+        if phase == 1 { sign_out(); }
+        let revision = if phase != 0 { "ops:2+1" } else { "ops:3+1" };
         ([(PAIRED_INBOX, "1"), (NATIVE_BASE_VERIFIED, "1")], Json(serde_json::json!({
             "revision": revision, "snapshotSeq": 1, "opSeq": 2, "assetRevision": "", "assets": [],
             "nativeSha256": target_sha, "nativeBase64": null, "overlay": {"shapes": []},
@@ -544,9 +581,37 @@ pub(crate) async fn test_publish(
     .unwrap();
     let client = reqwest::Client::new();
     store.write_stock_index_fixture(doc, page, before);
-    for apply in [false, true] {
-        current.store(apply, Ordering::Relaxed);
-        assert!(!publisher
+    // Recover a journal that was persisted before its write reached the page.
+    retain(&dir, &old, before).unwrap();
+    let interrupted = fs::read("/work/baseline.rm").unwrap();
+    let interrupted_sha = sha256_hex(&interrupted);
+    assert_ne!(interrupted_sha, new);
+    retain(&dir, &interrupted_sha, &interrupted).unwrap();
+    save_record(
+        &dir.join("paired-publication.json"),
+        &Publication {
+            scope: "root".into(),
+            base: NativeBasis {
+                revision: "ops:1+1".into(),
+                sha256: old.clone(),
+            },
+            preimage: store.read_paired_page(doc, page).unwrap().1,
+            target: NativeBasis {
+                revision: "ops:1+2".into(),
+                sha256: interrupted_sha.clone(),
+            },
+            pending_install: true,
+            editor_notified: false,
+            stock_requested: false,
+            stock_indexed: None,
+        },
+    )
+    .unwrap();
+    let (authorized, _keep_authorized) = StockInstallPermit::fixture();
+    for phase in [0, 1, 2] {
+        current.store(phase, Ordering::Relaxed);
+        let permit = if phase == 1 { &revoked } else { &authorized };
+        let result = publisher
             .publish(
                 store,
                 &client,
@@ -558,15 +623,24 @@ pub(crate) async fn test_publish(
                 &dir,
                 checkpoint(),
                 &mut budget,
-                tokio::time::Instant::now() + RECOVERY_TIMEOUT
+                tokio::time::Instant::now() + RECOVERY_TIMEOUT,
+                Some(permit),
             )
-            .await
-            .unwrap());
+            .await;
+        if phase == 1 {
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        } else {
+            assert!(!result.unwrap());
+        }
         assert_eq!(
             store.read_paired_page(doc, page).unwrap().0,
-            if apply { target } else { before }
+            if phase == 2 { target } else { before }
         );
     }
+    assert_eq!(
+        fs::read(dir.join(format!("paired-{interrupted_sha}.rm"))).unwrap(),
+        interrupted
+    );
     let pending = read_json::<Publication>(&dir.join("paired-publication.json"), 4096)
         .unwrap()
         .unwrap();
@@ -587,29 +661,56 @@ pub(crate) async fn test_publish(
     newer.head.native_sha256 = old.clone();
     newer.head.overlay = serde_json::json!({"shapes": [{}]});
     recovery::commit(&dir, scratch.path(), newer, before, Some(&mut budget)).unwrap();
+    let editor_proxy = zbus::Proxy::new(
+        editor,
+        "no.remarkable.sync",
+        "/Synchronizer",
+        "no.remarkable.sync.Synchronizer",
+    )
+    .await
+    .unwrap();
+    let mut reloads = editor_proxy
+        .receive_signal("documentFinished")
+        .await
+        .unwrap();
+    let logged_out = (false, Vec::<u8>::new(), ((0_i32,), String::new()));
+    editor_proxy
+        .call::<_, _, ()>("authTokenChanged", &(logged_out,))
+        .await
+        .unwrap();
+    assert!(notifications.ready().await.unwrap().install.is_none());
     for index_updated in [false, true] {
         if index_updated {
             store.write_stock_index_fixture(doc, page, target);
         }
-        assert_eq!(
-            publisher
-                .publish(
-                    store,
-                    &client,
-                    &config,
-                    &[],
-                    &key,
-                    doc,
-                    page,
-                    &dir,
-                    recovery::load(&dir).unwrap(),
-                    &mut budget,
-                    tokio::time::Instant::now() + RECOVERY_TIMEOUT
-                )
-                .await
-                .unwrap(),
-            index_updated
-        );
+        assert!(!publisher
+            .publish(
+                store,
+                &client,
+                &config,
+                &[],
+                &key,
+                doc,
+                page,
+                &dir,
+                recovery::load(&dir).unwrap(),
+                &mut budget,
+                tokio::time::Instant::now() + RECOVERY_TIMEOUT,
+                None,
+            )
+            .await
+            .unwrap());
+        let next = tokio::time::timeout(Duration::from_millis(200), reloads.next()).await;
+        if index_updated {
+            assert!(next.is_err());
+        } else {
+            type Reload = ((Vec<u8>,), (Vec<Vec<u8>>,), (Vec<Vec<u8>>,));
+            let (entry, paths, deleted): Reload =
+                next.unwrap().unwrap().body().deserialize().unwrap();
+            assert_eq!(entry.0, doc.as_bytes());
+            assert_eq!(paths.0, [format!("{doc}/{page}.rm").into_bytes()]);
+            assert!(deleted.0.is_empty());
+        }
     }
     assert_eq!(store.read_paired_page(doc, page).unwrap().0, target);
     let pending = read_json::<Publication>(&dir.join("paired-publication.json"), 4096)
@@ -617,8 +718,8 @@ pub(crate) async fn test_publish(
         .unwrap();
     assert_eq!(pending.target.sha256, new);
     assert!(pending.pending_install);
-    assert!(!pending.editor_notified && !pending.stock_requested);
+    assert!(pending.editor_notified && !pending.stock_requested);
     assert_eq!(hex::encode(pending.stock_indexed.unwrap().sha256), new);
-    println!("Paired publication rejected stale proof, retained both versions, and kept the unfinished install when a new head arrived");
+    println!("Paired publication recovered an interrupted install and retried the installed page reload once after a newer head arrived");
     server.abort();
 }

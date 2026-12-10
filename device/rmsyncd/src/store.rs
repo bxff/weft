@@ -498,7 +498,7 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, None::<fn(Option<&FileStamp>) -> io::Result<()>>).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, None::<fn(Option<&FileStamp>) -> io::Result<()>>, None).await
     }
 
     pub(crate) async fn write_pulled_page(
@@ -509,7 +509,7 @@ impl Store {
         bytes: &[u8],
         record_install: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, Some(|_: Option<&FileStamp>| record_install())).await
+        self.write_page_inner(doc, page, base_revision, bytes, PageWrite::WeftIndex, Some(|_: Option<&FileStamp>| record_install()), None).await
     }
 
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
@@ -520,10 +520,11 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
         record_install: impl FnOnce(&FileStamp) -> io::Result<()>,
+        authorize: impl Fn() -> io::Result<()> + Sync,
     ) -> Result<String, WriteError> {
         self.write_page_inner(doc, page, base_revision, bytes, PageWrite::StockIndex, Some(|stamp: Option<&FileStamp>| {
             record_install(stamp.ok_or_else(|| io::Error::other("missing paired page generation"))?)
-        })).await
+        }), Some(&authorize)).await
     }
 
     #[cfg(all(feature = "paired-broker", target_os = "linux"))]
@@ -606,6 +607,7 @@ impl Store {
         bytes: &[u8],
         index: PageWrite,
         record_install: Option<impl FnOnce(Option<&FileStamp>) -> io::Result<()>>,
+        authorize: Option<&(dyn Fn() -> io::Result<()> + Sync)>,
     ) -> Result<String, WriteError> {
         if !safe_id(doc) || !safe_id(page) {
             return Err(WriteError::Io(std::io::Error::new(
@@ -681,6 +683,9 @@ impl Store {
                 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
                 if let Some(locks) = &native {
                     locks.verify()?;
+                }
+                if let Some(authorize) = authorize {
+                    authorize()?;
                 }
                 Ok(())
             })?;

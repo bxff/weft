@@ -13,7 +13,7 @@ mod editor;
 mod process;
 use editor::{EditorPeer, EditorProcess};
 use process::{Lease, Session};
-use tokio::sync::{watch, RwLock, RwLockReadGuard, Semaphore};
+use tokio::sync::{watch, Mutex, RwLock, RwLockReadGuard, Semaphore};
 use tokio::task::JoinHandle;
 use zbus::{connection::Builder, fdo, interface, Connection, Proxy};
 use zbus::{
@@ -66,6 +66,8 @@ struct StockBroker {
     backend: Arc<RwLock<Backend>>,
     editor_peer: EditorPeer,
     admission: Arc<Semaphore>,
+    auth_sequence: std::sync::Mutex<Option<zbus::message::Sequence>>,
+    forward_auth: Mutex<()>,
 }
 
 impl StockBroker {
@@ -236,6 +238,22 @@ impl StockFront {
             Handoff::NoToken
         };
         let backend = self.0.backend()?;
+        let position = incoming.recv_position();
+        {
+            // Revoke old permits as soon as a newer validated handoff arrives.
+            let mut last = self.0.auth_sequence.lock().map_err(|_| failure())?;
+            if last.is_some_and(|previous| previous >= position) {
+                return Err(failure());
+            }
+            *last = Some(position);
+            backend.auth_acknowledged.send_replace(Handoff::Pending);
+        }
+        let _forward = tokio::time::timeout(Duration::from_secs(3), self.0.forward_auth.lock())
+            .await
+            .map_err(|_| failure())?;
+        if *self.0.auth_sequence.lock().map_err(|_| failure())? != Some(position) {
+            return Err(failure());
+        }
         let conn = &backend.connection;
         let stock = &backend.owner;
         let builder = Message::method(PATH, "authTokenChanged")
@@ -281,7 +299,10 @@ impl StockFront {
                         .sender()
                         .is_some_and(|n| n.as_str() == stock.as_str())
                 {
-                    backend.auth_acknowledged.send_replace(handoff);
+                    let last = self.0.auth_sequence.lock().map_err(|_| failure())?;
+                    if *last == Some(position) {
+                        backend.auth_acknowledged.send_replace(handoff);
+                    }
                     return Ok(());
                 }
                 let h = answer.header();
@@ -825,6 +846,8 @@ async fn attach_front(
                 backend: backend.clone(),
                 editor_peer: EditorPeer::discover(editor),
                 admission: admission.clone(),
+                auth_sequence: std::sync::Mutex::default(),
+                forward_auth: Mutex::default(),
             }),
         )
         .await?;
@@ -849,42 +872,57 @@ pub(crate) struct PageNotifications {
     admission: Arc<Semaphore>,
 }
 
-impl PageNotifications {
-    #[cfg(test)]
-    pub(crate) fn for_fixture(front: Connection) -> Self {
-        Self {
-            front: Arc::new(front),
-            admission: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
-        }
+pub(crate) struct StockInstallPermit(watch::Receiver<Handoff>);
+
+impl StockInstallPermit {
+    pub(crate) fn is_current(&self) -> bool {
+        *self.0.borrow() == Handoff::Token && matches!(self.0.has_changed(), Ok(false))
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture() -> (Self, impl Fn() + Send + Sync + 'static) {
+        let (sender, receiver) = watch::channel(Handoff::Token);
+        (Self(receiver), move || {
+            sender.send_replace(Handoff::NoToken);
+        })
+    }
+}
+
+pub(crate) struct PageReadiness {
+    pub(crate) install: Option<StockInstallPermit>,
+}
+
+impl PageNotifications {
     pub(crate) fn is_live(&self) -> bool {
         !self.admission.is_closed()
     }
 
-    pub(crate) async fn ready(&self) -> bool {
-        matches!(
-            tokio::time::timeout(Duration::from_secs(2), async {
-                let control = fdo::DBusProxy::new(&self.front).await.ok()?;
-                let owner = control.get_name_owner(NAME.try_into().ok()?).await.ok()?;
-                if self.front.unique_name()?.as_str() != owner.as_str() || !self.is_live() {
-                    return None;
-                }
-                let iface = self
-                    .front
-                    .object_server()
-                    .interface::<_, StockFront>(PATH)
-                    .await
-                    .ok()?;
-                let iface = iface.get().await;
-                iface.0.editor_peer.destination()?;
-                let backend = iface.0.backend().ok()?;
-                let signed_in = *backend.auth_acknowledged.borrow() == Handoff::Token;
-                signed_in.then_some(())
-            })
-            .await,
-            Ok(Some(()))
-        )
+    pub(crate) async fn ready(&self) -> Option<PageReadiness> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let control = fdo::DBusProxy::new(&self.front).await.ok()?;
+            let owner = control.get_name_owner(NAME.try_into().ok()?).await.ok()?;
+            if self.front.unique_name()?.as_str() != owner.as_str() || !self.is_live() {
+                return None;
+            }
+            let iface = self
+                .front
+                .object_server()
+                .interface::<_, StockFront>(PATH)
+                .await
+                .ok()?;
+            let iface = iface.get().await;
+            iface.0.editor_peer.destination()?;
+            let install = iface
+                .0
+                .backend()
+                .ok()
+                .map(|backend| StockInstallPermit(backend.auth_acknowledged.subscribe()))
+                .filter(StockInstallPermit::is_current);
+            Some(PageReadiness { install })
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub(crate) async fn editor(&self, doc: &str, page: &str) -> zbus::Result<()> {
@@ -1017,7 +1055,7 @@ mod tests {
     async fn paired_store_writes_with_stock_running_before_its_first_request() {
         use crate::store::{sha256_hex, Store, WriteError};
         use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
         assert_eq!(std::env::var("WEFT_TEST_STOCK_STORE").as_deref(), Ok("1"));
         for (kind, variable) in [
@@ -1075,10 +1113,57 @@ mod tests {
         create(&native, &before);
         fs::set_permissions(&native, fs::Permissions::from_mode(0o640)).unwrap();
 
-        let lease = Lease::acquire().unwrap();
-        let (mut worker, stock, stock_pid) = Session::start(Path::new("/usr/bin/rm-sync"), &lease)
+        let mut editor_bus = tokio::process::Command::new("/usr/bin/dbus-daemon")
+            .args([
+                "--config-file=/work/editor.conf",
+                "--nofork",
+                "--print-address=1",
+            ])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut editor_address = String::new();
+        let mut bus_output = BufReader::new(editor_bus.stdout.take().unwrap());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            bus_output.read_line(&mut editor_address),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let editor_address = editor_address.trim();
+        let editor = Builder::address(editor_address)
+            .unwrap()
+            .build()
             .await
             .unwrap();
+        let front = Arc::new(
+            Builder::address(editor_address)
+                .unwrap()
+                .build()
+                .await
+                .unwrap(),
+        );
+        let process = EditorProcess::pin(
+            std::process::id(),
+            Executable::at(Path::new("/proc/self/exe")).unwrap(),
+        )
+        .unwrap();
+        let admission = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
+        let (broker, _) = attach_front(front.clone(), process, admission.clone())
+            .await
+            .unwrap();
+        let stock_path = Path::new("/usr/bin/rm-sync");
+        let mut worker = broker
+            .resume(stock_path, Executable::at(stock_path).unwrap())
+            .await
+            .unwrap();
+        let stock_pid = worker.session.stock_pid();
+        let stock = match &*broker.backend.read().await {
+            Backend::Running(endpoint) => endpoint.connection.clone(),
+            _ => panic!("fixture worker missing"),
+        };
         let store = Store::new(root.to_owned());
         for probe in [DOC, "--test-library-lock"] {
             let mut qt = tokio::process::Command::new("/work/qt-lab-lock.bin")
@@ -1098,9 +1183,14 @@ mod tests {
             .unwrap();
             assert_eq!(&reply, b"LOCKED\n");
             let busy = store
-                .write_paired_page(DOC, PAGE, &base, &incoming, |_| {
-                    panic!("contended write reached journal")
-                })
+                .write_paired_page(
+                    DOC,
+                    PAGE,
+                    &base,
+                    &incoming,
+                    |_| panic!("contended write reached journal"),
+                    || Ok(()),
+                )
                 .await;
             assert!(
                 matches!(busy, Err(WriteError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
@@ -1111,36 +1201,67 @@ mod tests {
         }
 
         let stale = store
-            .write_paired_page(DOC, PAGE, &base, &incoming, |_| {
-                fs::write(&content, br#"{"fileType":"notebook","pages":[]}"#)
-            })
+            .write_paired_page(
+                DOC,
+                PAGE,
+                &base,
+                &incoming,
+                |_| fs::write(&content, br#"{"fileType":"notebook","pages":[]}"#),
+                || Ok(()),
+            )
             .await;
         assert!(
             matches!(stale, Err(WriteError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
         );
         assert_eq!(fs::read(&native).unwrap(), before);
         fs::write(&content, original_content).unwrap();
+        let changed_permit = store
+            .write_paired_page(
+                DOC,
+                PAGE,
+                &base,
+                &incoming,
+                |_| Ok(()),
+                || {
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "fixture authorization changed",
+                    ))
+                },
+            )
+            .await;
+        assert!(
+            matches!(changed_permit, Err(WriteError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(fs::read(&native).unwrap(), before);
 
         let journal = Path::new("/work/store-install.json");
         let started = tokio::time::Instant::now();
         let revision = store
-            .write_paired_page(DOC, PAGE, &base, &incoming, |_| {
-                for probe in [DOC, "--test-library-lock"] {
-                    let status = std::process::Command::new("/work/qt-lab-lock.bin")
-                        .arg(probe)
-                        .stdin(Stdio::null())
-                        .status()?;
-                    assert_eq!(
-                        status.code(),
-                        Some(75),
-                        "Qt acquired a lock during a Store write"
-                    );
-                }
-                crate::store::atomic_write_durable(
-                    journal,
-                    format!("{}\n{}\n", base, sha256_hex(&incoming)).as_bytes(),
-                )
-            })
+            .write_paired_page(
+                DOC,
+                PAGE,
+                &base,
+                &incoming,
+                |_| {
+                    for probe in [DOC, "--test-library-lock"] {
+                        let status = std::process::Command::new("/work/qt-lab-lock.bin")
+                            .arg(probe)
+                            .stdin(Stdio::null())
+                            .status()?;
+                        assert_eq!(
+                            status.code(),
+                            Some(75),
+                            "Qt acquired a lock during a Store write"
+                        );
+                    }
+                    crate::store::atomic_write_durable(
+                        journal,
+                        format!("{}\n{}\n", base, sha256_hex(&incoming)).as_bytes(),
+                    )
+                },
+                || Ok(()),
+            )
             .await
             .unwrap();
         assert_eq!(revision, sha256_hex(&incoming));
@@ -1158,7 +1279,8 @@ mod tests {
         );
         crate::cloud::paired::test_publish(
             &store,
-            &PageNotifications::for_fixture(stock.clone()),
+            &PageNotifications { front, admission },
+            &editor,
             DOC,
             PAGE,
             &incoming,
@@ -1180,12 +1302,13 @@ mod tests {
                 .unwrap(),
             stock_pid
         );
-        assert!(worker.stock_is_running().unwrap());
+        assert!(worker.session.stock_is_running().unwrap());
         println!(
             "Native Store write and post-write stock request used one worker, elapsed {} ms",
             started.elapsed().as_millis()
         );
-        worker.stop().await.unwrap();
+        broker.park(worker).await.unwrap();
+        editor_bus.kill().await.unwrap();
     }
 
     #[tokio::test]
