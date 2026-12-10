@@ -96,7 +96,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                         (
                             url.pathname === '/install' ||
                             /^\/(?:_app|fonts)\//.test(url.pathname) ||
-                            (req.resourceType() === 'image' && /^\/setup\/paper-pro-[\w-]+-tablet(?:-mobile)?\.webp$/.test(url.pathname))
+                            (req.resourceType() === 'image' && /^\/setup\/paper-pro-[\w-]+-scene-(?:mobile|medium|desktop)\.webp$/.test(url.pathname))
                         )
                     ) return route.continue()
                     if (url.href !== pairUrl || req.method() !== 'POST') {
