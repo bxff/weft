@@ -2,6 +2,8 @@
 
 use super::*;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod editor_merge;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod editor_saves;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod publication;
@@ -87,7 +89,9 @@ async fn run(
             tokio::select! {
                 batch = publication::next_editor_saves(publisher.as_ref()) => {
                     if let Some(publisher) = &mut publisher {
-                        publisher.retain_editor_saves(&state.store, &boundary, &mut cloud, batch);
+                        if publisher.retain_editor_saves(&state.store, &boundary, &mut cloud, batch) {
+                            publisher.advance(&state.store, &client, &config, &mut cloud).await;
+                        }
                     }
                     continue;
                 },

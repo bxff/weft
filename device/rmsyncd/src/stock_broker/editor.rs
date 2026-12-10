@@ -52,7 +52,7 @@ impl EditorProcess {
         Ok(process)
     }
 
-    fn is_current(self) -> bool {
+    pub(crate) fn is_current(self) -> bool {
         start_time(self.pid).is_ok_and(|start| start == self.started)
             && Executable::at(std::path::Path::new(&format!("/proc/{}/exe", self.pid)))
                 .is_ok_and(|image| image == self.image)

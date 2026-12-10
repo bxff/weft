@@ -3724,6 +3724,7 @@ export class CloudStore {
     return this.publishNativeInkOrigin(user, doc, page, () => {
       const scope = this.nativeInkOriginScope(user, doc, page, token);
       if (scope.status !== "ready") return scope;
+      if (request.authority !== currentAuthority) return { status: "stale-origin" } as const;
       const key = [user, doc, page, scope.device, request.requestId] as const;
       const previous = this.nativeInkOriginRow(...key);
       if (previous) {
@@ -3732,7 +3733,6 @@ export class CloudStore {
         const sha256 = previous.state.markedSha256;
         return { status: "enrolled", bytes: this.nativeInkOriginBytes(key, sha256), sha256 } as const;
       }
-      if (request.authority !== currentAuthority) return { status: "stale-origin" } as const;
       const current = this.reconstructDevicePage(user, doc, page);
       if (current.revision !== request.baseRevision || sha256hex(current.bytes) !== request.baseSha256) {
         return { status: "stale-origin" } as const;

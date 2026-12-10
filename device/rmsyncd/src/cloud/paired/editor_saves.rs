@@ -17,6 +17,9 @@ use std::{
 use tokio::io::{unix::AsyncFd, Interest};
 
 use crate::store::FileStamp;
+#[path = "editor_moves.rs"]
+mod moves;
+pub(super) use moves::Moves;
 
 const MAX_DIRECTORIES: usize = 128;
 const MAX_FILES: usize = 32;
@@ -132,6 +135,10 @@ impl EditorSaves {
                 }
                 self.pending
                     .push((file, Instant::now() + Duration::from_millis(250)));
+            } else if u32::try_from(pid) != Ok(std::process::id()) {
+                // Preserve bytes, but do not qualify ancestry through a
+                // competing writer in the notification group.
+                gap = true;
             }
         }
         for (file, deadline) in std::mem::take(&mut self.pending) {

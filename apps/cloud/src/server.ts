@@ -3234,6 +3234,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 vary: "X-Weft-Recovery, X-Weft-Native-Sha256, X-Weft-Paired-Inbox, Accept-Encoding",
                 ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
                 ...(confirmed && { "x-weft-native-base-verified": "1" }),
+                ...(confirmed && experimentalNativeBranch && { "x-weft-snapshot-authority": snapshotAuthority }),
               };
               if (!recovery.body) return new Response(null, {
                 status: 304, headers: { ...CORS, ...headers },

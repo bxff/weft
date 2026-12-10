@@ -57,6 +57,12 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
         const base = primary()
         const enrollment = { requestId: crypto.randomUUID(), journalAnchor: crypto.randomUUID(),
             baseRevision: base.revision, baseSha256: hash(base.bytes), authority }
+        const paired = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${doc}/pages/${page}/rm`, {
+            headers: { 'x-device-token': tablet, 'x-weft-paired-inbox': '1', 'x-weft-recovery': '1',
+                'x-base-revision': base.revision, 'x-weft-native-base-sha256': hash(base.bytes) },
+        })
+        expect(paired.status).toBe(200)
+        expect(paired.headers.get('x-weft-snapshot-authority')).toBe(authority)
         expect((await send('POST', { ...enrollment, baseSha256: 'a'.repeat(64) })).status).toBe(409)
         expect((await send('POST', enrollment, {}, peer)).status).toBe(404)
         const enrolled = await send('POST', enrollment)
@@ -94,6 +100,7 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
         relay.store.close()
         authority = crypto.randomUUID()
         relay = startCloud({ ...opts, guardedSaveEpoch: authority })
+        expect((await send('POST', enrollment)).status).toBe(409)
         expect((await send('PUT', capture, { ...headers, 'x-weft-native-grant': grant.grantId })).status).toBe(409)
         const issued = await (await send('PATCH', { ...witness, authority })).json()
         const concurrentAuthor = crypto.randomUUID()

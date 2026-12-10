@@ -1,0 +1,159 @@
+//! Correlate directory renames with the separately attributed editor close.
+//! A missing, extra, or unknown canonical transition prevents a merge grant.
+
+use std::{
+    collections::HashMap,
+    ffi::{CString, OsStr},
+    fs::File,
+    io::{self, Read},
+    mem::size_of,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
+    sync::Mutex,
+};
+
+pub(in crate::cloud::paired) struct Moves {
+    events: File,
+    inner: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    pages: HashMap<(i32, String), u8>,
+    from: HashMap<u32, (i32, String)>,
+}
+
+const INVALID: u8 = u8::MAX;
+const MASK: u32 = libc::IN_MOVED_FROM
+    | libc::IN_MOVED_TO
+    | libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_MODIFY
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF
+    | libc::IN_ONLYDIR
+    | libc::IN_DONT_FOLLOW;
+
+impl Moves {
+    pub(in crate::cloud::paired) fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            events: unsafe { File::from_raw_fd(fd) },
+            inner: Mutex::default(),
+        })
+    }
+
+    pub(in crate::cloud::paired) fn arm(&self, directory: &Path, page: &str) -> io::Result<i32> {
+        let mut state = self.inner.lock().unwrap();
+        self.drain(&mut state)?;
+        let path = CString::new(directory.as_os_str().as_bytes())?;
+        let wd = unsafe { libc::inotify_add_watch(self.events.as_raw_fd(), path.as_ptr(), MASK) };
+        if wd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        state.pages.insert((wd, page.to_owned()), 0);
+        Ok(wd)
+    }
+
+    pub(in crate::cloud::paired) fn witnessed(&self, wd: i32, page: &str) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        self.drain(&mut state).is_ok() && state.pages.get(&(wd, page.to_owned())) == Some(&2)
+    }
+
+    pub(in crate::cloud::paired) fn remove(&self, wd: i32, page: &str) {
+        let mut state = self.inner.lock().unwrap();
+        state.pages.remove(&(wd, page.to_owned()));
+        if !state.pages.keys().any(|(other, _)| *other == wd) {
+            unsafe { libc::inotify_rm_watch(self.events.as_raw_fd(), wd) };
+        }
+    }
+
+    fn drain(&self, state: &mut State) -> io::Result<()> {
+        let mut buf = [0; 16384];
+        loop {
+            let len = match (&self.events).read(&mut buf) {
+                Ok(len) => len,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if len == 0 {
+                return Err(io::Error::other("paired native transition watch closed"));
+            }
+            let mut pending = &buf[..len];
+            while !pending.is_empty() {
+                let (header, rest) = pending
+                    .split_at_checked(size_of::<libc::inotify_event>())
+                    .ok_or_else(|| io::Error::other("short native transition event"))?;
+                let event = unsafe {
+                    header
+                        .as_ptr()
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
+                };
+                let (name, rest) = rest
+                    .split_at_checked(event.len as usize)
+                    .ok_or_else(|| io::Error::other("short native transition name"))?;
+                let end = name
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(name.len());
+                state.observe(
+                    event,
+                    OsStr::from_bytes(&name[..end]).to_str().unwrap_or(""),
+                );
+                pending = rest;
+            }
+        }
+    }
+}
+
+impl State {
+    fn observe(&mut self, event: libc::inotify_event, name: &str) {
+        if event.mask
+            & (libc::IN_Q_OVERFLOW | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF | libc::IN_IGNORED)
+            != 0
+        {
+            for ((wd, _), stage) in &mut self.pages {
+                if event.wd < 0 || event.wd == *wd {
+                    *stage = INVALID;
+                }
+            }
+            self.from.clear();
+            return;
+        }
+        if event.mask & libc::IN_MOVED_FROM != 0 {
+            if self.from.len() >= 128 {
+                self.from.clear();
+            }
+            self.from.insert(event.cookie, (event.wd, name.to_owned()));
+        }
+        let source = (event.mask & libc::IN_MOVED_TO != 0)
+            .then(|| self.from.remove(&event.cookie))
+            .flatten();
+        let Some((page, suffix)) = name.split_once(".rm") else {
+            return;
+        };
+        let Some(stage) = self.pages.get_mut(&(event.wd, page.to_owned())) else {
+            return;
+        };
+        if suffix == ".remote" {
+            *stage = INVALID;
+        } else if suffix.is_empty() {
+            *stage = match (*stage, source) {
+                (0, Some((wd, from)))
+                    if wd == event.wd && from.starts_with(crate::store::DURABLE_TEMP_PREFIX) =>
+                {
+                    1
+                }
+                (1, Some((wd, from))) if wd == event.wd && from == format!("{page}.rm.tmp") => 2,
+                _ => INVALID,
+            };
+        }
+    }
+}

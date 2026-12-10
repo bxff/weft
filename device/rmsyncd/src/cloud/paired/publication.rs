@@ -1,6 +1,7 @@
 //! Publish an exact Weft ink revision to a notebook that stock already has.
 
-use super::editor_saves::{Batch, EditorSaves};
+use super::editor_merge::{self, Enrollment, MergeResult, Origin, Receipt};
+use super::editor_saves::{Batch, EditorSaves, Moves};
 use super::*;
 use crate::native_capture::{free_bytes, STOCK_FREE_RESERVE};
 use crate::stock_broker::{EditorProcess, PageNotifications, StockInstallPermit};
@@ -22,12 +23,43 @@ struct Publication {
     stock_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stock_indexed: Option<StockIndexedPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture: Option<InkCapture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_base: Option<String>,
+}
+
+impl Publication {
+    fn installed_sha(&self) -> &str {
+        self.origin
+            .as_ref()
+            .map_or(&self.target.sha256, |origin| &origin.marked_sha256)
+    }
+
+    fn preimage_sha(&self) -> &str {
+        self.local_base.as_deref().unwrap_or(&self.base.sha256)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct InkCapture {
+    id: String,
+    sha256: String,
+    stamp: FileStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<Receipt>,
+    #[serde(default)]
+    held: bool,
 }
 
 struct ArmedSave {
     scope: String,
     publication: NativeBasis,
     directory: PathBuf,
+    merge_allowed: bool,
+    moves: Option<i32>,
 }
 
 #[derive(Serialize)]
@@ -48,8 +80,10 @@ pub(super) struct Publisher<'a> {
     // Only observe transitions from writes made in this broker session.
     index_before_write: HashMap<String, (NativeBasis, StockIndexedPage)>,
     saves: Option<EditorSaves>,
+    moves: Option<Moves>,
     armed: HashMap<String, ArmedSave>,
     editor: Option<EditorProcess>,
+    witnessed: HashSet<String>,
     after: Option<String>,
 }
 
@@ -75,8 +109,10 @@ impl<'a> Publisher<'a> {
             done: HashMap::new(),
             index_before_write: HashMap::new(),
             saves: EditorSaves::new().ok(),
+            moves: Moves::new().ok(),
             armed: HashMap::new(),
             editor: None,
+            witnessed: HashSet::new(),
             after: None,
         }
     }
@@ -95,7 +131,9 @@ impl<'a> Publisher<'a> {
         let mut pages = cloud
             .protected
             .keys()
-            .filter(|key| self.done.get(*key) != cloud.protected.get(*key))
+            .filter(|key| {
+                self.done.get(*key) != cloud.protected.get(*key) || self.witnessed.contains(*key)
+            })
             .cloned()
             .collect::<Vec<_>>();
         pages.sort_unstable();
@@ -103,7 +141,14 @@ impl<'a> Publisher<'a> {
             pages.partition_point(|key| key <= after) % pages.len().max(1)
         });
         let deadline = tokio::time::Instant::now() + RECOVERY_TIMEOUT;
-        for key in pages.iter().cycle().skip(start).take(pages.len()).take(8) {
+        let mut ordered = pages
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(pages.len())
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|key| !self.witnessed.contains(*key));
+        for key in ordered.into_iter().take(8) {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
@@ -209,9 +254,33 @@ impl<'a> Publisher<'a> {
         if saved.as_ref().is_some_and(|record| record.scope != parents) {
             return Ok(false);
         }
+        if let Some(record) = saved
+            .as_ref()
+            .filter(|record| record.origin.is_some() && record.pending_install)
+        {
+            if !self.armed.contains_key(key)
+                && self
+                    .saves
+                    .as_mut()
+                    .is_some_and(|saves| saves.watch(&store.xochitl_dir.join(doc)).is_ok())
+            {
+                self.armed.insert(
+                    key.to_owned(),
+                    ArmedSave {
+                        scope: record.scope.clone(),
+                        publication: record.target.clone(),
+                        directory: dir.to_owned(),
+                        merge_allowed: false,
+                        moves: None,
+                    },
+                );
+            }
+        }
         if let Some(record) = saved.as_mut().filter(|record| record.pending_install) {
             if let Some((written, previous)) = self.index_before_write.get(key) {
-                if written == &record.target && local == record.target.sha256 && self.same_pairing()
+                if written == &record.target
+                    && local == record.installed_sha()
+                    && self.same_pairing()
                 {
                     if let Ok(Some(indexed)) =
                         store.observe_stock_index(doc, page, &local, previous).await
@@ -228,8 +297,20 @@ impl<'a> Publisher<'a> {
                 }
             }
         }
-        if let Some(record) = saved.as_ref().filter(|record| record.pending_install) {
-            if local == record.target.sha256 {
+        let mut accepted = None;
+        if let Some(record) = saved.as_mut().filter(|record| record.pending_install) {
+            self.merge_capture(
+                store, client, config, key, doc, page, &journal, record, &scope,
+            )
+            .await?;
+            accepted = record.capture.as_ref().and_then(|capture| {
+                let receipt = capture.receipt.as_ref()?;
+                (capture.sha256 == local && capture.stamp == generation).then(|| NativeBasis {
+                    revision: receipt.revision.clone(),
+                    sha256: receipt.native_sha256.clone(),
+                })
+            });
+            if local == record.installed_sha() {
                 if !paired_asset_free_page(&before) {
                     return Ok(false);
                 }
@@ -239,15 +320,17 @@ impl<'a> Publisher<'a> {
                     .await?;
                 return Ok(notified
                     && (target_is_current || !supported)
-                    && !self.index_before_write.contains_key(key));
+                    && !self.index_before_write.contains_key(key)
+                    && !self.armed.contains_key(key));
             }
             // A journal can reach disk even if the final rename never happened.
             // Reuse its retained base only while the original inode is unchanged.
-            if record.base.sha256 != local
-                || record.preimage != generation
-                || record.editor_notified
-                || record.stock_requested
-                || record.stock_indexed.is_some()
+            if accepted.is_none()
+                && (record.preimage_sha() != local
+                    || record.preimage != generation
+                    || record.editor_notified
+                    || record.stock_requested
+                    || record.stock_indexed.is_some())
             {
                 return Ok(false);
             }
@@ -267,6 +350,9 @@ impl<'a> Publisher<'a> {
                 editor_notified: true,
                 stock_requested: true,
                 stock_indexed: None,
+                origin: None,
+                capture: None,
+                local_base: None,
             };
             if self.same_pairing() {
                 save_record(&journal, &record)?;
@@ -276,18 +362,23 @@ impl<'a> Publisher<'a> {
         let Some(permit) = permit.filter(|permit| permit.is_current()) else {
             return Ok(false);
         };
-        let base = match saved {
+        let receipt_base = accepted.clone();
+        let receipt_authority = saved.as_ref().and_then(|record| {
+            receipt_base.as_ref()?;
+            Some(record.origin.as_ref()?.enrollment.authority.clone())
+        });
+        let base = accepted.or_else(|| match saved {
             Some(record) if !record.pending_install && record.target.sha256 == local => {
                 Some(record.target)
             }
-            Some(record) if record.base.sha256 == local && record.preimage == generation => {
+            Some(record) if record.preimage_sha() == local && record.preimage == generation => {
                 Some(record.base)
             }
             None => self.imported_base(key, &local),
             _ => None, // A native save or stock transfer produced different bytes.
-        };
+        });
         let Some(base) = base else { return Ok(false) };
-        if target.revision == base.revision
+        if (target.revision == base.revision && target.sha256 != base.sha256)
             || regressed_revision(Some(&base.revision), &target.revision)
         {
             return Ok(false);
@@ -302,24 +393,14 @@ impl<'a> Publisher<'a> {
         let Some(timeout) = confirmation else {
             return Ok(false);
         };
-        if !confirm_target(client, config, doc, page, &base, &target, timeout).await {
+        let Some(authority) =
+            confirm_target(client, config, doc, page, &base, &target, timeout).await
+        else {
+            return Ok(false);
+        };
+        if receipt_authority.is_some() && receipt_authority != authority {
             return Ok(false);
         }
-        let mut index_before = store
-            .stock_index_page(doc, page)
-            .ok()
-            .flatten()
-            .filter(|indexed| hex::encode(indexed.sha256) == local);
-        let record = Publication {
-            scope: parents,
-            base,
-            preimage: generation,
-            target,
-            pending_install: true,
-            editor_notified: false,
-            stock_requested: false,
-            stock_indexed: None,
-        };
         let native_directory = store.xochitl_dir.join(doc);
         let watched = match &mut self.saves {
             Some(saves) => match saves.watch(&native_directory) {
@@ -330,6 +411,78 @@ impl<'a> Publisher<'a> {
                 }
             },
             None => false,
+        };
+        let mut marked = None;
+        let mut origin = None;
+        if let Some(authority) = authority.filter(|_| receipt_base.as_ref() != Some(&target)) {
+            if !watched {
+                return Ok(false);
+            }
+            let context = serde_json::to_string(&generation)?;
+            let pairing = sha256_hex(self.config_bytes);
+            let inputs = [
+                pairing.as_str(),
+                doc,
+                page,
+                &target.revision,
+                &target.sha256,
+                &authority,
+                &context,
+            ];
+            let request_id = editor_merge::derived_id(&inputs);
+            let journal_anchor = editor_merge::derived_id(&["editor-save", &request_id]);
+            let enrollment = Enrollment {
+                request_id,
+                journal_anchor,
+                base_revision: target.revision.clone(),
+                base_sha256: target.sha256.clone(),
+                authority,
+            };
+            let enrolled = tokio::time::timeout_at(
+                deadline,
+                editor_merge::enroll(client, config, doc, page, enrollment),
+            )
+            .await;
+            if let Ok(Some((issued, bytes))) = enrolled {
+                if !paired_asset_free_page(&bytes) {
+                    self.unwatch_idle(store, doc);
+                    return Ok(false);
+                }
+                marked = Some(bytes);
+                origin = Some(issued);
+            } else {
+                self.unwatch_idle(store, doc);
+                return Ok(false);
+            }
+        }
+        let mut move_watch = None;
+        if origin.is_some() {
+            move_watch = self
+                .moves
+                .as_ref()
+                .and_then(|moves| moves.arm(&native_directory, page).ok());
+            if move_watch.is_none() {
+                self.unwatch_idle(store, doc);
+                return Ok(false);
+            }
+        }
+        let mut index_before = store
+            .stock_index_page(doc, page)
+            .ok()
+            .flatten()
+            .filter(|indexed| hex::encode(indexed.sha256) == local);
+        let record = Publication {
+            scope: parents,
+            local_base: (base.sha256 != local).then(|| local.clone()),
+            base,
+            preimage: generation,
+            target,
+            pending_install: true,
+            editor_notified: false,
+            stock_requested: false,
+            stock_indexed: None,
+            origin,
+            capture: None,
         };
         let authorize = || {
             if scope().as_ref() == Some(&record.scope) && self.same_pairing() && permit.is_current()
@@ -347,7 +500,7 @@ impl<'a> Publisher<'a> {
                 doc,
                 page,
                 &local,
-                &incoming,
+                marked.as_deref().unwrap_or(&incoming),
                 |stamp| {
                     authorize()?;
                     if *stamp != record.preimage {
@@ -356,9 +509,14 @@ impl<'a> Publisher<'a> {
                             "paired page changed before publication",
                         ));
                     }
-                    budget.write(dir, (before.len() + incoming.len() + 4096) as u64, || {
-                        retain(dir, &record.base.sha256, &before)?;
+                    let reserve =
+                        before.len() + incoming.len() + marked.as_ref().map_or(0, Vec::len) + 4096;
+                    budget.write(dir, reserve as u64, || {
+                        retain(dir, record.preimage_sha(), &before)?;
                         retain(dir, &record.target.sha256, &incoming)?;
+                        if let Some(marked) = &marked {
+                            retain(dir, record.installed_sha(), marked)?;
+                        }
                         save_record(&journal, &record)
                     })?;
                     index_before = index_before
@@ -384,16 +542,15 @@ impl<'a> Publisher<'a> {
                         scope: record.scope.clone(),
                         publication: record.target.clone(),
                         directory: dir.to_owned(),
+                        merge_allowed: record.origin.is_some(),
+                        moves: move_watch,
                     },
                 );
-            } else if !self
-                .armed
-                .keys()
-                .any(|key| key.split_once('/').is_some_and(|(id, _)| id == doc))
-            {
-                if let Some(saves) = &mut self.saves {
-                    let _ = saves.unwatch(&native_directory);
+            } else {
+                if let Some((moves, wd)) = self.moves.as_ref().zip(move_watch) {
+                    moves.remove(wd, page);
                 }
+                self.unwatch_idle(store, doc);
             }
         }
         result?;
@@ -404,7 +561,93 @@ impl<'a> Publisher<'a> {
         let notified = self
             .notify(store, doc, page, &journal, record, scope)
             .await?;
-        Ok(notified && !self.index_before_write.contains_key(key))
+        Ok(notified && !self.index_before_write.contains_key(key) && !self.armed.contains_key(key))
+    }
+
+    fn unwatch_idle(&mut self, store: &Store, doc: &str) {
+        if self
+            .armed
+            .keys()
+            .any(|key| key.split_once('/').is_some_and(|(id, _)| id == doc))
+        {
+            return;
+        }
+        if let Some(saves) = &mut self.saves {
+            let _ = saves.unwatch(&store.xochitl_dir.join(doc));
+        }
+    }
+
+    async fn merge_capture(
+        &mut self,
+        store: &Store,
+        client: &reqwest::Client,
+        config: &CloudConfig,
+        key: &str,
+        doc: &str,
+        page: &str,
+        journal: &Path,
+        record: &mut Publication,
+        scope: &impl Fn() -> Option<String>,
+    ) -> io::Result<()> {
+        let (Some(origin), Some(capture)) = (&record.origin, &mut record.capture) else {
+            return Ok(());
+        };
+        if capture.receipt.is_some() || capture.held || !self.same_pairing() {
+            return Ok(());
+        }
+        let current = || {
+            self.witnessed.contains(key)
+                && self.editor.is_some_and(EditorProcess::is_current)
+                && self.same_pairing()
+                && scope().as_ref() == Some(&record.scope)
+                && self
+                    .moves
+                    .as_ref()
+                    .zip(self.armed.get(key).and_then(|armed| armed.moves))
+                    .is_some_and(|(moves, wd)| moves.witnessed(wd, page))
+                && store
+                    .read_paired_page(doc, page)
+                    .is_ok_and(|(bytes, stamp)| {
+                        stamp == capture.stamp && sha256_hex(&bytes) == capture.sha256
+                    })
+        };
+        let bytes = if current() {
+            store.read_paired_page(doc, page)?.0
+        } else {
+            // A historical receipt is safe to query after restart.
+            Vec::new()
+        };
+        let result = tokio::time::timeout(
+            RECOVERY_TIMEOUT,
+            editor_merge::merge(
+                client,
+                config,
+                doc,
+                page,
+                origin,
+                &capture.id,
+                &capture.sha256,
+                bytes,
+                current,
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok(MergeResult::Committed(receipt))) => capture.receipt = Some(receipt),
+            Ok(Ok(MergeResult::Held)) => capture.held = true,
+            Ok(Ok(MergeResult::Waiting)) | Err(_) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+        }
+        if self.same_pairing() {
+            save_record(journal, record)?;
+            self.witnessed.remove(key);
+            if let Some(armed) = self.armed.get_mut(key) {
+                if let Some((moves, wd)) = self.moves.as_ref().zip(armed.moves.take()) {
+                    moves.remove(wd, page);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn notify(
@@ -419,17 +662,18 @@ impl<'a> Publisher<'a> {
         if record.editor_notified && record.stock_requested {
             return Ok(true);
         }
+        let installed_sha = record.installed_sha().to_owned();
         let current = || {
             self.same_pairing()
                 && scope().as_ref() == Some(&record.scope)
                 && store
                     .read_paired_page(doc, page)
-                    .is_ok_and(|(bytes, _)| sha256_hex(&bytes) == record.target.sha256)
+                    .is_ok_and(|(bytes, _)| sha256_hex(&bytes) == installed_sha)
         };
         if !current()
             || self.notifications.ready().await.is_none()
             || store
-                .certify_paired_page(doc, page, &record.target.sha256)
+                .certify_paired_page(doc, page, &installed_sha)
                 .await
                 .is_err()
             || !current()
@@ -446,6 +690,11 @@ impl<'a> Publisher<'a> {
             }
             record.editor_notified = true;
             save_record(journal, &record)?;
+        }
+        // A later canonical install requests stock sync. Avoid advertising
+        // the temporary enrollment marker with a supplemental stock request.
+        if record.origin.is_some() {
+            return Ok(true);
         }
         if !record.stock_requested
             && current()
@@ -466,17 +715,17 @@ impl<'a> Publisher<'a> {
         boundary: &File,
         cloud: &mut CloudState,
         batch: io::Result<Batch>,
-    ) {
+    ) -> bool {
         let Some(mut saves) = self.saves.take() else {
-            return;
+            return false;
         };
         let Some(editor) = self.editor else {
             self.saves = Some(saves);
-            return;
+            return false;
         };
         let Some(budget) = cloud.recovery_budget.as_mut() else {
             self.saves = Some(saves);
-            return;
+            return false;
         };
         let mut completed = Vec::new();
         let result = batch.map(|batch| {
@@ -532,36 +781,83 @@ impl<'a> Publisher<'a> {
                         retain(&armed.directory, &digest, &save.bytes)?;
                         atomic_write_durable(&journal, &saved)
                     })?;
-                    if named_generation.is_some() {
-                        completed.push((key, save.doc));
+                    if let Some(stamp) = named_generation {
+                        completed.push((key, save.doc, digest, stamp.clone()));
                     }
                     Ok(())
                 },
             )
         });
+        let mut queued = false;
+        self.saves = Some(saves);
         match result {
             Ok(gap) => {
                 if gap {
                     eprintln!("paired editor saves: capture gap");
-                }
-                for (key, doc) in completed {
-                    self.armed.remove(&key);
-                    if !self
-                        .armed
-                        .keys()
-                        .any(|key| key.split_once('/').is_some_and(|(id, _)| id == doc))
-                    {
-                        let _ = saves.unwatch(&store.xochitl_dir.join(doc));
+                    self.witnessed.clear();
+                    for armed in self.armed.values_mut() {
+                        armed.merge_allowed = false;
                     }
                 }
-                self.saves = Some(saves);
+                for (key, doc, digest, stamp) in completed {
+                    let Some(armed) = self.armed.get_mut(&key) else {
+                        continue;
+                    };
+                    let page = key.split_once('/').map(|(_, page)| page).unwrap_or("");
+                    let Some((moves, wd)) = self.moves.as_ref().zip(armed.moves) else {
+                        if !armed.merge_allowed {
+                            self.armed.remove(&key);
+                            self.unwatch_idle(store, &doc);
+                        }
+                        continue;
+                    };
+                    if !armed.merge_allowed || !moves.witnessed(wd, page) {
+                        continue;
+                    }
+                    let journal = armed.directory.join("paired-publication.json");
+                    let saved = read_json::<Publication>(&journal, 4096).and_then(|record| {
+                        let Some(mut record) = record.filter(|record| {
+                            record.target == armed.publication
+                                && record.capture.is_none()
+                                && record.pending_install
+                                && record.editor_notified
+                        }) else {
+                            return Ok(false);
+                        };
+                        let Some(origin) = &record.origin else {
+                            return Ok(false);
+                        };
+                        let id =
+                            editor_merge::derived_id(&[&origin.enrollment.request_id, &digest]);
+                        record.capture = Some(InkCapture {
+                            id,
+                            sha256: digest,
+                            stamp,
+                            receipt: None,
+                            held: false,
+                        });
+                        budget.write(&armed.directory, 4096, || save_record(&journal, &record))?;
+                        Ok(true)
+                    });
+                    match saved {
+                        Ok(true) => {
+                            armed.merge_allowed = false;
+                            self.witnessed.insert(key);
+                            queued = true;
+                        }
+                        Ok(false) => (),
+                        Err(error) => eprintln!("paired editor saves: {error}"),
+                    }
+                }
             }
             Err(error) => {
                 self.armed.clear();
+                self.witnessed.clear();
                 self.saves = EditorSaves::new().ok();
                 eprintln!("paired editor saves: {error}");
             }
         }
+        queued
     }
 }
 
@@ -590,7 +886,7 @@ async fn confirm_target(
     base: &NativeBasis,
     target: &NativeBasis,
     timeout: Duration,
-) -> bool {
+) -> Option<Option<String>> {
     let request = client
         .get(format!(
             "{}/api/documents/{doc}/pages/{page}/rm",
@@ -604,7 +900,7 @@ async fn confirm_target(
         .header("x-weft-native-base-sha256", &base.sha256)
         .timeout(timeout);
     let Ok(response) = request.send().await else {
-        return false;
+        return None;
     };
     if !response.status().is_success()
         || ![PAIRED_INBOX, NATIVE_BASE_VERIFIED].iter().all(|key| {
@@ -614,8 +910,14 @@ async fn confirm_target(
                 .is_some_and(|value| value == "1")
         })
     {
-        return false;
+        return None;
     }
+    let authority = response
+        .headers()
+        .get(editor_merge::AUTHORITY)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| crate::stock_intake::uuid(value))
+        .map(str::to_owned);
     bounded_json::<recovery::Response>(response, RECOVERY_RESPONSE_LIMIT)
         .await
         .is_some_and(|head| {
@@ -624,6 +926,7 @@ async fn confirm_target(
                 && head.missing_assets.is_empty()
                 && asset_free(&head.head, &head.asset_revision)
         })
+        .then_some(authority)
 }
 
 fn retain(dir: &Path, sha: &str, bytes: &[u8]) -> io::Result<()> {
@@ -781,6 +1084,9 @@ pub(crate) async fn test_publish(
             editor_notified: false,
             stock_requested: false,
             stock_indexed: None,
+            origin: None,
+            capture: None,
+            local_base: None,
         },
     )
     .unwrap();
@@ -935,12 +1241,14 @@ pub(crate) async fn test_publish(
             )
             .await;
             match batch {
-                Ok(batch) => publisher.retain_editor_saves(
-                    store,
-                    &File::open(&base).unwrap(),
-                    &mut cloud,
-                    batch,
-                ),
+                Ok(batch) => {
+                    publisher.retain_editor_saves(
+                        store,
+                        &File::open(&base).unwrap(),
+                        &mut cloud,
+                        batch,
+                    );
+                }
                 Err(_) => break,
             }
             if dir.join(format!("editor-save-{old}.json")).is_file()
@@ -973,4 +1281,165 @@ pub(crate) async fn test_publish(
         println!("Kernel close-write descriptors preserved both editor saves, including the displaced file");
     }
     server.abort();
+    if std::env::var_os("WEFT_TEST_LIVE_EDITOR_MERGE").is_some() {
+        test_live_merge(store, notifications, doc, page).await;
+    }
+}
+
+#[cfg(test)]
+async fn test_live_merge(store: &Store, notices: &PageNotifications, doc: &str, page: &str) {
+    let config_path = Path::new("/work/merge-relay/cloud.json");
+    let config_bytes = fs::read(config_path).unwrap();
+    let config: CloudConfig = serde_json::from_slice(&config_bytes).unwrap();
+    let native = store.xochitl_dir.join(doc).join(format!("{page}.rm"));
+    let baseline = fs::read(config_path.with_file_name("before.rm")).unwrap();
+    let local_sha = sha256_hex(&baseline);
+    fs::write(&native, baseline).unwrap();
+    let key = format!("{doc}/{page}");
+    let identity = cloud_identity(&config);
+    let mut previous = CloudState {
+        cloud_identity: identity.clone(),
+        ..CloudState::default()
+    };
+    previous.remember_native(
+        &key,
+        fs::read_to_string(config_path.with_file_name("revision")).unwrap(),
+        Some(local_sha.clone()),
+    );
+    previous.pushed.insert(key.clone(), local_sha);
+    fs::write(
+        config_path.with_file_name("cloud-state.json"),
+        serde_json::to_vec(&previous).unwrap(),
+    )
+    .unwrap();
+    let scratch = tempfile::tempdir_in("/work").unwrap();
+    let root = scratch.path();
+    let dir = root.join(doc).join(page);
+    let mut cloud = CloudState {
+        recovery_root: Some(root.to_owned()),
+        recovery_budget: Some(recovery::Budget::open(root).unwrap()),
+        ..CloudState::default()
+    };
+    let state = AppState {
+        store: store.clone(),
+        dbus: None,
+        events: tokio::sync::broadcast::channel(1).0,
+        firmware: String::new(),
+        model: String::new(),
+        templates_dir: PathBuf::new(),
+    };
+    let headers = reqwest::header::HeaderMap::from_iter([(
+        reqwest::header::HeaderName::from_static(PAIRED_INBOX),
+        reqwest::header::HeaderValue::from_static("1"),
+    )]);
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .timeout(RECOVERY_TIMEOUT)
+        .build()
+        .unwrap();
+    let journal = dir.join("paired-publication.json");
+    let new_publisher = || Publisher::new(config_path, &config_bytes, identity.clone(), notices);
+    let mut publisher = new_publisher();
+    let (permit, _keep_permit) = StockInstallPermit::fixture();
+    let mut etag = None;
+    super::sweep(&state, &client, &config, &mut cloud, &mut etag).await;
+    publisher.editor = notices.ready().await.map(|ready| ready.editor);
+    let checkpoint = recovery::load(&dir).unwrap();
+    let browser_sha = checkpoint.head.native_sha256.clone();
+    publisher
+        .publish(
+            store,
+            &client,
+            &config,
+            &[],
+            &key,
+            doc,
+            page,
+            &dir,
+            checkpoint,
+            cloud.recovery_budget.as_mut().unwrap(),
+            tokio::time::Instant::now() + RECOVERY_TIMEOUT,
+            Some(&permit),
+        )
+        .await
+        .unwrap();
+    let marked = fs::read(&native).unwrap();
+    let enrolled = read_json::<Publication>(&journal, 4096).unwrap().unwrap();
+    assert_eq!(enrolled.origin.unwrap().marked_sha256, sha256_hex(&marked));
+    assert_ne!(sha256_hex(&marked), browser_sha);
+    assert!(enrolled.editor_notified);
+
+    let pen = client
+        .post("http://127.0.0.1:45182/pen")
+        .body(marked)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let pen_sha = sha256_hex(&pen);
+    let temp = native.with_extension("rm.tmp");
+    fs::write(&temp, &pen).unwrap();
+    fs::rename(temp, &native).unwrap();
+    let boundary = File::open(root).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let batch = next_editor_saves(Some(&publisher)).await;
+            if publisher.retain_editor_saves(store, &boundary, &mut cloud, batch) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    publisher.advance(store, &client, &config, &mut cloud).await;
+    let mut journaled = read_json::<Publication>(&journal, 4096).unwrap().unwrap();
+    let capture = journaled.capture.as_mut().unwrap();
+    let receipt = capture.receipt.take().unwrap();
+    assert_eq!(capture.sha256, pen_sha);
+    assert_ne!(receipt.native_sha256, pen_sha);
+    save_record(&journal, &journaled).unwrap();
+    publisher = new_publisher();
+    publisher.advance(store, &client, &config, &mut cloud).await;
+    let recovered = read_json::<Publication>(&journal, 4096)
+        .unwrap()
+        .unwrap()
+        .capture
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_eq!(recovered.revision, receipt.revision);
+    assert_eq!(recovered.native_sha256, receipt.native_sha256);
+    super::sweep(&state, &client, &config, &mut cloud, &mut etag).await;
+    let merged = recovery::load(&dir).unwrap();
+    assert_eq!(merged.head.native_sha256, receipt.native_sha256);
+    publisher
+        .publish(
+            store,
+            &client,
+            &config,
+            &[],
+            &key,
+            doc,
+            page,
+            &dir,
+            merged,
+            cloud.recovery_budget.as_mut().unwrap(),
+            tokio::time::Instant::now() + RECOVERY_TIMEOUT,
+            Some(&permit),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sha256_hex(&fs::read(&native).unwrap()),
+        receipt.native_sha256
+    );
+    assert_eq!(
+        fs::read(dir.join(format!("paired-{pen_sha}.rm"))).unwrap(),
+        &pen[..]
+    );
+    println!("Paired editor save merged with concurrent browser ink, recovered its receipt after restart, and installed the exact relay result");
 }
