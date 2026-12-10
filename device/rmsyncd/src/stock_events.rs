@@ -130,7 +130,7 @@ pub fn start(stock_binary: &Path) -> io::Result<StockEvents> {
 }
 
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
-pub(crate) fn broker_wakes() -> (StockEvents, impl Fn(&zbus::Message) + Send) {
+pub(crate) fn broker_wakes() -> (StockEvents, impl Fn(&zbus::Message) + Send + Sync) {
     let pending = Arc::new(Pending::default());
     pending.push(None, None);
     let queue = pending.clone();

@@ -6,17 +6,15 @@ use std::{
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
 mod editor;
 mod process;
 use editor::{EditorPeer, EditorProcess};
-use process::Session;
-use tokio::sync::Semaphore;
+use process::{Lease, Session};
+use tokio::sync::{watch, RwLock, RwLockReadGuard, Semaphore};
+use tokio::task::JoinHandle;
 use zbus::{connection::Builder, fdo, interface, Connection, Proxy};
 use zbus::{
     message::{Message, Type},
@@ -38,19 +36,50 @@ type Stats = (i32, i32, f64, i32, i32, bool, i32);
 type Auth = (bool, Vec<u8>, (i32, String));
 type Progress = (i32,);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    Pending,
+    NoToken,
+    Token,
+}
+
+impl Handoff {
+    fn permits_work(self, needs_token: bool) -> bool {
+        self == Self::Token || (!needs_token && self == Self::NoToken)
+    }
+}
+
+struct StockEndpoint {
+    connection: Connection,
+    owner: zbus::names::OwnedUniqueName,
+    auth_acknowledged: watch::Sender<Handoff>,
+    resume_auth: Option<bool>,
+}
+
+enum Backend {
+    Parked { resume_auth: Option<bool> },
+    Transitioning,
+    Running(StockEndpoint),
+}
+
 struct StockBroker {
-    upstream: Connection,
-    stock_owner: zbus::names::OwnedUniqueName,
+    backend: Arc<RwLock<Backend>>,
     editor_peer: EditorPeer,
-    auth_acknowledged: AtomicBool,
     admission: Arc<Semaphore>,
 }
 
 impl StockBroker {
-    async fn backend(&self) -> fdo::Result<Proxy<'_>> {
-        Proxy::new(&self.upstream, self.stock_owner.as_str(), PATH, IFACE)
-            .await
-            .map_err(|_| fdo::Error::Failed("stock sync proxy unavailable".into()))
+    fn backend(&self) -> fdo::Result<RwLockReadGuard<'_, StockEndpoint>> {
+        let unavailable = || fdo::Error::Failed("stock worker temporarily unavailable".into());
+        let slot = self.backend.try_read().map_err(|_| unavailable())?;
+        if self.admission.is_closed() {
+            return Err(unavailable());
+        }
+        RwLockReadGuard::try_map(slot, |state| match state {
+            Backend::Running(endpoint) => Some(endpoint),
+            _ => None,
+        })
+        .map_err(|_| unavailable())
     }
     async fn send<B: serde::ser::Serialize + zbus::zvariant::DynamicType>(
         &self,
@@ -62,9 +91,19 @@ impl StockBroker {
             .acquire()
             .await
             .map_err(|_| fdo::Error::Failed("stock session is stopping".into()))?;
+        let backend = self.backend()?;
         tokio::time::timeout(Duration::from_secs(3), async {
-            self.backend()
-                .await?
+            if let Some(needs_token) = backend.resume_auth.filter(|_| method == "execute") {
+                let mut auth = backend.auth_acknowledged.subscribe();
+                auth.wait_for(|received| received.permits_work(needs_token))
+                    .await
+                    .map_err(|_| {
+                        fdo::Error::Failed("stock authentication handoff unavailable".into())
+                    })?;
+            }
+            Proxy::new(&backend.connection, backend.owner.as_str(), PATH, IFACE)
+                .await
+                .map_err(|_| fdo::Error::Failed("stock sync proxy unavailable".into()))?
                 .call(method, &body)
                 .await
                 .map_err(|_| fdo::Error::Failed("stock sync request failed".into()))
@@ -176,8 +215,29 @@ impl StockFront {
             eprintln!("peer broker: refused sign-in frame metadata");
             return Err(failure());
         }
-        let conn = &self.0.upstream;
-        let stock = &self.0.stock_owner;
+        // Read the Qt result discriminator and length without copying the token.
+        let bytes = body.data().bytes();
+        let field = |start| {
+            let word: [u8; 4] = bytes.get(start..start + 4)?.try_into().ok()?;
+            Some(if body.data().context().endian() == zbus::zvariant::LE {
+                u32::from_le_bytes(word)
+            } else {
+                u32::from_be_bytes(word)
+            })
+        };
+        let success = field(0).ok_or_else(failure)?;
+        let length = field(4).ok_or_else(failure)?;
+        if success > 1 || length as usize > bytes.len() - 8 {
+            return Err(failure());
+        }
+        let handoff = if success == 1 && length > 0 {
+            Handoff::Token
+        } else {
+            Handoff::NoToken
+        };
+        let backend = self.0.backend()?;
+        let conn = &backend.connection;
+        let stock = &backend.owner;
         let builder = Message::method(PATH, "authTokenChanged")
             .and_then(|x| x.interface(IFACE))
             .and_then(|x| x.destination(stock.clone()))
@@ -204,12 +264,12 @@ impl StockFront {
         }
         let serial = msg.primary_header().serial_num();
         let mut events = MessageStream::from(conn);
-        conn.send(&msg).await.map_err(|_| {
-            eprintln!("peer broker: stock handoff transport failed");
-            failure()
-        })?;
-        eprintln!("peer broker: stock handoff sent");
         tokio::time::timeout(Duration::from_secs(3), async {
+            conn.send(&msg).await.map_err(|_| {
+                eprintln!("peer broker: stock handoff transport failed");
+                failure()
+            })?;
+            eprintln!("peer broker: stock handoff sent");
             while let Some(next) = events.next().await {
                 let answer = next.map_err(|_| failure())?;
                 if answer.header().reply_serial() != Some(serial) {
@@ -221,6 +281,7 @@ impl StockFront {
                         .sender()
                         .is_some_and(|n| n.as_str() == stock.as_str())
                 {
+                    backend.auth_acknowledged.send_replace(handoff);
                     return Ok(());
                 }
                 let h = answer.header();
@@ -237,7 +298,7 @@ impl StockFront {
         })
         .await
         .map_err(|_| {
-            eprintln!("peer broker: stock handoff reply timed out");
+            eprintln!("peer broker: stock handoff timed out");
             failure()
         })?
     }
@@ -277,7 +338,6 @@ impl Interface for StockFront {
                     eprintln!("peer broker: local sign-in handoff did not complete");
                     return Err(error);
                 }
-                self.0.auth_acknowledged.store(true, Ordering::Relaxed);
                 eprintln!("peer broker: stock acknowledged the local sign-in handoff");
                 Ok::<(), fdo::Error>(())
             });
@@ -453,8 +513,7 @@ async fn run_stock_forwarder(
             }
         }
     }
-    eprintln!("stock broker: stock owner changed or disconnected; closing the broker");
-    let _ = front.as_ref().clone().close().await;
+    eprintln!("stock broker: stock signal stream closed");
 }
 
 async fn close_on_editor_departure(
@@ -530,154 +589,258 @@ impl Executable {
 
 struct Broker {
     front: Arc<Connection>,
-    events: crate::stock_events::StockEvents,
     admission: Arc<Semaphore>,
+    backend: Arc<RwLock<Backend>>,
+    wake: Arc<dyn Fn(&Message) + Send + Sync>,
+    lease: Lease,
 }
 
-async fn start(
-    stock_path: &Path,
-    admission: Arc<Semaphore>,
-) -> Result<(Broker, Session), Box<dyn std::error::Error>> {
-    let stock_image = Executable::at(stock_path)?;
-    if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
-        return Err(io::Error::other("unsupported stock sync interface").into());
-    }
-    let editor_image = Executable::at(Path::new("/usr/bin/xochitl"))?;
+struct Worker {
+    session: Session,
+    signals: Option<JoinHandle<()>>,
+    refresh: JoinHandle<()>,
+}
 
-    let (front, editor) = tokio::time::timeout(FRONT_SETUP, async {
-        let front = Arc::new(Builder::system()?.build().await?);
-        let control = fdo::DBusProxy::new(front.as_ref()).await?;
-        let editor = EditorProcess::current(editor_image).await?;
-        if control.name_has_owner(NAME.try_into()?).await? {
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(signals) = &self.signals {
+            signals.abort();
+        }
+        self.refresh.abort();
+    }
+}
+
+impl Broker {
+    async fn resume(
+        &self,
+        path: &Path,
+        image: Executable,
+    ) -> Result<Worker, Box<dyn std::error::Error>> {
+        let mut backend = self.backend.write().await;
+        let Backend::Parked { resume_auth } = *backend else {
+            return Err(io::Error::other("stock worker cannot start in this broker state").into());
+        };
+        if self.admission.is_closed() {
+            return Err(io::Error::other("stock broker is stopping").into());
+        }
+        // Cancellation cannot open a second worker under the inherited lease.
+        *backend = Backend::Transitioning;
+        let (mut session, stock, pid) = Session::start(path, &self.lease).await?;
+        let ready = tokio::time::timeout(FRONT_SETUP, async {
+            let control = fdo::DBusProxy::new(&stock).await?;
+            let front = fdo::DBusProxy::new(&self.front).await?;
+            if control.get_id().await? == front.get_id().await? {
+                return Err(io::Error::other("stock and editor must use separate buses").into());
+            }
+            let owners = watch_name_owner(&stock, NAME).await?;
+            let owner = control.get_name_owner(NAME.try_into()?).await?;
+            if image.check(&control, &owner).await? != pid {
+                return Err(io::Error::other("unexpected stock worker PID").into());
+            }
+            let proxy = Proxy::new_owned(stock.clone(), owner.clone(), PATH, IFACE).await?;
+            let signals = proxy.receive_all_signals().await?;
+            if self.admission.is_closed() {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "stock attach canceled").into(),
+                );
+            }
+            Ok::<_, Box<dyn std::error::Error>>((owner, owners, signals))
+        })
+        .await;
+        if !matches!(ready, Ok(Ok(_))) {
+            session.stop().await?;
+        }
+        let (owner, owners, signals) = ready??;
+        // A restarted worker is callable only once the original front is still
+        // confirmed as owner. On first boot the worker must be ready before the claim.
+        if resume_auth.is_some() {
+            let owner = tokio::time::timeout(FRONT_SETUP, self.check_front(true)).await;
+            if !matches!(owner, Ok(Ok(()))) {
+                session.stop().await?;
+                owner??;
+            }
+        }
+        let (auth, received) = watch::channel(Handoff::Pending);
+        *backend = Backend::Running(StockEndpoint {
+            connection: stock,
+            owner: owner.clone(),
+            auth_acknowledged: auth,
+            resume_auth,
+        });
+        drop(backend);
+        if resume_auth.is_none() {
+            let claim = tokio::time::timeout(FRONT_SETUP, self.check_front(false)).await;
+            if !matches!(claim, Ok(Ok(()))) {
+                *self.backend.write().await = Backend::Transitioning;
+                session.stop().await?;
+                claim??;
+            }
+        }
+        let wake = self.wake.clone();
+        Ok(Worker {
+            session,
+            signals: Some(tokio::spawn(run_stock_forwarder(
+                self.front.clone(),
+                owner,
+                owners,
+                signals,
+                move |signal| wake(signal),
+            ))),
+            refresh: tokio::spawn(refresh_editor_token(
+                self.front.clone(),
+                self.admission.clone(),
+                received,
+                resume_auth == Some(true),
+            )),
+        })
+    }
+
+    async fn check_front(&self, resumed: bool) -> Result<(), Box<dyn std::error::Error>> {
+        if self.admission.is_closed() {
+            return Err(io::Error::other("stock broker is stopping").into());
+        }
+        let owns_name = if resumed {
+            let control = fdo::DBusProxy::new(&self.front).await?;
+            let owner = control.get_name_owner(NAME.try_into()?).await?;
+            self.front
+                .unique_name()
+                .is_some_and(|name| name.as_str() == owner.as_str())
+        } else {
+            self.front
+                .request_name_with_flags(NAME, fdo::RequestNameFlags::DoNotQueue.into())
+                .await?
+                == fdo::RequestNameReply::PrimaryOwner
+        };
+        if !owns_name {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "editor-facing sync name is occupied",
             )
             .into());
         }
-        Ok::<_, Box<dyn std::error::Error>>((front, editor))
-    })
-    .await??;
-    if admission.is_closed() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "stock startup canceled").into());
+        Ok(())
     }
-    let (mut session, stock, pid) = Session::start(stock_path).await?;
-    let cleanup_front = front.clone();
-    let attached = tokio::time::timeout(
-        FRONT_SETUP,
-        attach(stock, front, stock_image, pid, editor, admission.clone()),
-    )
-    .await;
-    if !matches!(attached, Ok(Ok(_))) {
-        admission.close();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            cleanup_front.as_ref().clone().close(),
-        )
-        .await;
-        session.stop().await;
+
+    async fn park(&self, mut worker: Worker) -> io::Result<()> {
+        let mut backend = self.backend.write().await;
+        let Backend::Running(endpoint) = &*backend else {
+            return Err(io::Error::other("no attached stock worker"));
+        };
+        let needs_token = match *endpoint.auth_acknowledged.borrow() {
+            Handoff::Token => true,
+            Handoff::NoToken => false,
+            Handoff::Pending => endpoint.resume_auth.unwrap_or(false),
+        };
+        *backend = Backend::Transitioning;
+        worker.refresh.abort();
+        if let Some(signals) = worker.signals.take() {
+            signals.abort();
+            let _ = signals.await;
+        }
+        let _ = (&mut worker.refresh).await;
+        worker.session.stop().await?;
+        *backend = Backend::Parked {
+            resume_auth: Some(needs_token),
+        };
+        Ok(())
     }
-    Ok((attached??, session))
 }
 
-async fn attach(
-    stock: Connection,
+async fn refresh_editor_token(
     front: Arc<Connection>,
-    stock_image: Executable,
-    stock_pid: u32,
+    admission: Arc<Semaphore>,
+    auth: watch::Receiver<Handoff>,
+    needs_token: bool,
+) {
+    // Allow Xochitl to attach its signal handlers after the name appears.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..3 {
+        if admission.is_closed() || auth.borrow().permits_work(needs_token) {
+            break;
+        }
+        let Ok(iface) = front.object_server().interface::<_, StockFront>(PATH).await else {
+            break;
+        };
+        if let Err(error) = StockBroker::request_token_refresh(iface.signal_context()).await {
+            eprintln!("stock broker: editor refresh request failed: {error}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn start(
+    stock_path: &Path,
+    admission: Arc<Semaphore>,
+) -> Result<(Broker, crate::stock_events::StockEvents, Worker), Box<dyn std::error::Error>> {
+    let stock_image = Executable::at(stock_path)?;
+    if crate::dbus::Profile::detect(stock_path)? != crate::dbus::Profile::Current {
+        return Err(io::Error::other("unsupported stock sync interface").into());
+    }
+    let editor_image = Executable::at(Path::new("/usr/bin/xochitl"))?;
+    let (broker, events) = tokio::time::timeout(FRONT_SETUP, async {
+        let front = Arc::new(Builder::system()?.build().await?);
+        let editor = EditorProcess::current(editor_image).await?;
+        attach_front(front, editor, admission).await
+    })
+    .await??;
+    match broker.resume(stock_path, stock_image).await {
+        Ok(worker) => Ok((broker, events, worker)),
+        Err(error) => {
+            broker.admission.close();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                broker.front.as_ref().clone().close(),
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
+async fn attach_front(
+    front: Arc<Connection>,
     editor: EditorProcess,
     admission: Arc<Semaphore>,
-) -> Result<Broker, Box<dyn std::error::Error>> {
-    let upstream_control = fdo::DBusProxy::new(&stock).await?;
-    let front_control = fdo::DBusProxy::new(&front).await?;
-    if upstream_control.get_id().await? == front_control.get_id().await? {
-        return Err(io::Error::other("stock and editor must use separate buses").into());
-    }
-
-    let owners = watch_name_owner(&stock, NAME).await?;
-    let front_owners = watch_name_owner(&front, NAME).await?;
-    let owner = upstream_control.get_name_owner(NAME.try_into()?).await?;
-    if stock_image.check(&upstream_control, &owner).await? != stock_pid {
-        return Err(io::Error::other("unexpected stock worker PID").into());
-    }
-    let proxy = Proxy::new_owned(stock.clone(), owner.clone(), PATH, IFACE).await?;
-    let signals = proxy.receive_all_signals().await?;
-
+) -> Result<(Broker, crate::stock_events::StockEvents), Box<dyn std::error::Error>> {
     if admission.is_closed() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "stock attach canceled").into());
     }
-    front
-        .object_server()
-        .at(
-            PATH,
-            StockFront(StockBroker {
-                upstream: stock.clone(),
-                stock_owner: owner.clone(),
-                editor_peer: EditorPeer::discover(editor),
-                auth_acknowledged: AtomicBool::new(false),
-                admission: admission.clone(),
-            }),
-        )
-        .await?;
-    let claim = front
-        .request_name_with_flags(NAME, fdo::RequestNameFlags::DoNotQueue.into())
-        .await?;
-    if !matches!(
-        claim,
-        fdo::RequestNameReply::PrimaryOwner | fdo::RequestNameReply::AlreadyOwner
-    ) {
+    let front_control = fdo::DBusProxy::new(&front).await?;
+    if front_control.name_has_owner(NAME.try_into()?).await? {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "editor-facing sync name is occupied",
         )
         .into());
     }
-    let (events, wake) = crate::stock_events::broker_wakes();
-    tokio::spawn(run_stock_forwarder(
-        front.clone(),
-        owner,
-        owners,
-        signals,
-        wake,
-    ));
+    let lease = Lease::acquire()?;
+    let front_owners = watch_name_owner(&front, NAME).await?;
+    let backend = Arc::new(RwLock::new(Backend::Parked { resume_auth: None }));
+    front
+        .object_server()
+        .at(
+            PATH,
+            StockFront(StockBroker {
+                backend: backend.clone(),
+                editor_peer: EditorPeer::discover(editor),
+                admission: admission.clone(),
+            }),
+        )
+        .await?;
     tokio::spawn(editor.watch(front.as_ref().clone(), admission.clone()));
     tokio::spawn(close_on_front_loss(front.clone(), front_owners));
-
-    let notify_editor = front.clone();
-    let gate = admission.clone();
-    tokio::spawn(async move {
-        // Allow Xochitl to attach its signal handlers after the name appears.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        for _ in 0..3 {
-            let Ok(iface) = notify_editor
-                .object_server()
-                .interface::<_, StockFront>(PATH)
-                .await
-            else {
-                break;
-            };
-            if gate.is_closed()
-                || iface
-                    .get()
-                    .await
-                    .0
-                    .auth_acknowledged
-                    .load(Ordering::Relaxed)
-            {
-                break;
-            }
-            if let Err(error) = StockBroker::request_token_refresh(iface.signal_context()).await {
-                eprintln!("stock broker: editor refresh request failed: {error}");
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
-    Ok(Broker {
-        front,
+    let (events, wake) = crate::stock_events::broker_wakes();
+    Ok((
+        Broker {
+            front,
+            admission,
+            backend,
+            wake: Arc::new(wake),
+            lease,
+        },
         events,
-        admission,
-    })
+    ))
 }
 
 pub(crate) async fn observe(
@@ -697,18 +860,10 @@ pub(crate) async fn observe(
         let _ = stopped.send(());
     });
     let result = match start(stock_path, admission.clone()).await {
-        Ok((
-            Broker {
-                front,
-                events,
-                admission,
-            },
-            session,
-        )) => {
+        Ok((broker, events, worker)) => {
             run_session(
-                front,
-                session,
-                admission,
+                broker,
+                worker,
                 async {
                     tokio::select! {
                         result = crate::stock_observer::run(library, config, events) => result,
@@ -731,24 +886,31 @@ pub(crate) async fn observe(
 type ObserveResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 async fn run_session(
-    front: Arc<Connection>,
-    mut session: Session,
-    admission: Arc<Semaphore>,
+    broker: Broker,
+    mut worker: Worker,
     observe: impl std::future::Future<Output = ObserveResult>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> ObserveResult {
-    let mut connection = MessageStream::from(front.as_ref());
+    let mut connection = MessageStream::from(broker.front.as_ref());
     let result = tokio::select! {
         biased;
         _ = shutdown => Ok(()),
-        result = session.wait() => result.map_err(Into::into),
+        result = worker.session.wait() => result.map_err(Into::into),
+        _ = worker.signals.as_mut().expect("running stock signal task") => {
+            worker.signals.take();
+            Err(io::Error::other("stock broker lost its stock D-Bus connection").into())
+        },
         _ = async { while connection.next().await.is_some_and(|message| message.is_ok()) {} } =>
             Err(io::Error::other("stock broker lost its D-Bus connection").into()),
         result = observe => result,
     };
-    admission.close();
-    let _ = tokio::time::timeout(Duration::from_secs(2), front.as_ref().clone().close()).await;
-    session.stop().await;
+    broker.admission.close();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        broker.front.as_ref().clone().close(),
+    )
+    .await;
+    broker.park(worker).await?;
     result
 }
 
@@ -761,8 +923,6 @@ mod tests {
     async fn isolated_stock_worker_receives_a_request_from_the_pinned_editor() {
         let front_address = std::env::var("WEFT_TEST_EDITOR_BUS").unwrap();
         let stock_path = Path::new("/usr/bin/rm-sync");
-        let (session, stock, stock_pid) = Session::start(stock_path).await.unwrap();
-        assert!(Session::start(stock_path).await.is_err());
         let editor = Builder::address(front_address.as_str())
             .unwrap()
             .build()
@@ -808,16 +968,9 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(attach(
-            stock.clone(),
-            contender,
-            stock_image,
-            stock_pid,
-            editor_process,
-            admission.clone(),
-        )
-        .await
-        .is_err());
+        assert!(attach_front(contender, editor_process, admission.clone())
+            .await
+            .is_err());
         assert_eq!(
             fdo::DBusProxy::new(&already_owned)
                 .await
@@ -829,23 +982,13 @@ mod tests {
             already_owned.unique_name().unwrap().as_str()
         );
         already_owned.release_name(NAME).await.unwrap();
-        let broker = attach(
-            stock,
-            front,
-            stock_image,
-            stock_pid,
-            editor_process,
-            admission,
-        )
-        .await
-        .unwrap();
-        let service = tokio::spawn(run_session(
-            broker.front.clone(),
-            session,
-            broker.admission.clone(),
-            std::future::pending(),
-            std::future::pending(),
-        ));
+        let (broker, _) = attach_front(front, editor_process, admission)
+            .await
+            .unwrap();
+        let worker = broker.resume(stock_path, stock_image).await.unwrap();
+        let stock_pid = worker.session.stock_pid();
+        let front_owner = broker.front.unique_name().unwrap().to_owned();
+        assert!(Lease::acquire().is_err());
         assert!(
             matches!(tokio::time::timeout(Duration::from_secs(2), events.next()).await,
                 Ok(Some(Ok(event))) if event.header().member().is_some_and(|member| member.as_str() == "requestTokenRefresh")
@@ -901,32 +1044,114 @@ mod tests {
             Vec::new(),
             false,
         );
-        trusted.call::<_, _, ()>("execute", &(work,)).await.unwrap();
+        trusted
+            .call::<_, _, ()>("execute", &(work.clone(),))
+            .await
+            .unwrap();
         assert_eq!(iface.get().await.0.editor_peer.pinned.get(), Some(&owner));
         assert!(
             matches!(tokio::time::timeout(Duration::from_secs(3), events.next()).await,
                 Ok(Some(Ok(event))) if event.header().member().is_some_and(|member| member.as_str() == "requestTokenRefresh")
             )
         );
-        drop(events);
         let logged_out = (false, Vec::<u8>::new(), ((0_i32,), String::new()));
         trusted
-            .call::<_, _, ()>("authTokenChanged", &(logged_out,))
+            .call::<_, _, ()>("authTokenChanged", &(logged_out.clone(),))
             .await
             .unwrap();
         assert!(iface
             .get()
             .await
             .0
+            .backend()
+            .unwrap()
             .auth_acknowledged
-            .load(Ordering::Relaxed));
+            .borrow()
+            .permits_work(false));
+        assert!(!iface
+            .get()
+            .await
+            .0
+            .backend()
+            .unwrap()
+            .auth_acknowledged
+            .borrow()
+            .permits_work(true));
         assert!(matches!(
             untrusted.call::<_, _, ()>("networkAvailabilityChanged", &(false,)).await,
             Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"
         ));
 
-        drop(trusted);
+        let parked = tokio::time::Instant::now();
+        broker.park(worker).await.unwrap();
+        println!(
+            "Stopped and reaped both stock processes in {} ms",
+            parked.elapsed().as_millis()
+        );
+        assert!(!Path::new(&format!("/proc/{stock_pid}")).exists());
+        assert!(Lease::acquire().is_err());
+        assert_eq!(iface.get().await.0.editor_peer.pinned.get(), Some(&owner));
+        assert_eq!(
+            fdo::DBusProxy::new(&editor)
+                .await
+                .unwrap()
+                .get_name_owner(NAME.try_into().unwrap())
+                .await
+                .unwrap()
+                .as_str(),
+            front_owner.as_str()
+        );
+        assert!(
+            matches!(trusted.call::<_, _, ()>("execute", &(work.clone(),)).await,
+            Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.freedesktop.DBus.Error.Failed")
+        );
+        println!("Editor bus owner stayed available with the stock worker reaped");
+        let resumed = tokio::time::Instant::now();
+        let worker = broker.resume(stock_path, stock_image).await.unwrap();
+        println!(
+            "Verified the new local stock process in {} ms",
+            resumed.elapsed().as_millis()
+        );
+        let next_pid = worker.session.stock_pid();
+        assert_ne!(stock_pid, next_pid);
+        assert!(!iface
+            .get()
+            .await
+            .0
+            .backend()
+            .unwrap()
+            .auth_acknowledged
+            .borrow()
+            .permits_work(false));
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(2), events.next()).await,
+            Ok(Some(Ok(event))) if event.header().member().is_some_and(|member| member.as_str() == "requestTokenRefresh"))
+        );
+        {
+            let work = (work,);
+            let execute = trusted.call::<_, _, ()>("execute", &work);
+            tokio::pin!(execute);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut execute)
+                    .await
+                    .is_err()
+            );
+            trusted
+                .call::<_, _, ()>("authTokenChanged", &(logged_out,))
+                .await
+                .unwrap();
+            execute.await.unwrap();
+        }
+        println!("The same editor peer handed authentication and work to the new stock worker");
+
         let mut front_stream = MessageStream::from(broker.front.as_ref());
+        let service = tokio::spawn(run_session(
+            broker,
+            worker,
+            std::future::pending(),
+            std::future::pending(),
+        ));
+        drop(trusted);
         editor.close().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while front_stream
@@ -942,10 +1167,8 @@ mod tests {
             .unwrap()
             .unwrap()
             .is_err());
-        assert!(!Path::new(&format!("/proc/{stock_pid}")).exists());
-        let (mut restarted, _, next_pid) = Session::start(stock_path).await.unwrap();
-        assert_ne!(stock_pid, next_pid);
-        restarted.stop().await;
+        assert!(!Path::new(&format!("/proc/{next_pid}")).exists());
+        assert!(Lease::acquire().is_ok());
     }
 
     #[tokio::test]
@@ -971,12 +1194,14 @@ mod tests {
             std::env::var("WEFT_TEST_SUPERVISOR_CRASH").as_deref(),
             Ok("1")
         );
-        let (mut session, _, stock_pid) =
-            Session::start(Path::new("/usr/bin/rm-sync")).await.unwrap();
+        let lease = Lease::acquire().unwrap();
+        let (mut session, _, stock_pid) = Session::start(Path::new("/usr/bin/rm-sync"), &lease)
+            .await
+            .unwrap();
         println!("SHADOW_CHILDREN {stock_pid} {}", session.bus_pid());
         use std::io::Write;
         std::io::stdout().flush().unwrap();
         std::future::pending::<()>().await;
-        session.stop().await;
+        session.stop().await.unwrap();
     }
 }

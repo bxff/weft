@@ -21,18 +21,19 @@ const STARTUP: Duration = Duration::from_secs(5);
 const STOCK_STOP: Duration = Duration::from_secs(90);
 const BUS_STOP: Duration = Duration::from_secs(2);
 
+pub(super) struct Lease(File);
+
 pub(super) struct Session {
     stock: Child,
     bus: Child,
     _runtime: TempDir,
-    _lease: File,
 }
 
 impl Session {
     pub(super) async fn start(
         path: &Path,
+        lease: &Lease,
     ) -> Result<(Self, Connection, u32), Box<dyn std::error::Error>> {
-        let lease = take_lease()?;
         let runtime = tempfile::Builder::new()
             .prefix("weft-stock-")
             .tempdir_in("/run")?;
@@ -82,12 +83,12 @@ impl Session {
         let upstream = match upstream {
             Ok(Ok(connection)) => connection,
             error => {
-                stop_child(&mut bus, BUS_STOP).await;
+                stop_child(&mut bus, BUS_STOP).await?;
                 error??
             }
         };
 
-        let stock = child(path, Some(&lease))
+        let stock = child(path, Some(&lease.0))
             .current_dir("/home/root")
             .env("HOME", "/home/root")
             .env("XDG_DATA_HOME", "/home/root/.local/share")
@@ -100,7 +101,7 @@ impl Session {
         let stock = match stock {
             Ok(stock) => stock,
             Err(error) => {
-                stop_child(&mut bus, BUS_STOP).await;
+                stop_child(&mut bus, BUS_STOP).await?;
                 return Err(error.into());
             }
         };
@@ -108,7 +109,6 @@ impl Session {
             stock,
             bus,
             _runtime: runtime,
-            _lease: lease,
         };
         let ready = async {
             let pid = session
@@ -116,9 +116,9 @@ impl Session {
                 .id()
                 .ok_or_else(|| io::Error::other("missing stock worker PID"))?;
             tokio::time::timeout(STARTUP, session.wait_owner(&upstream, pid)).await??;
-            let fd = session._lease.as_raw_fd();
+            let fd = lease.0.as_raw_fd();
             let actual = fs::metadata(format!("/proc/{pid}/fd/{fd}"))?;
-            let expected = session._lease.metadata()?;
+            let expected = lease.0.metadata()?;
             if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
                 return Err(
                     io::Error::other("stock worker did not retain its writer lease").into(),
@@ -128,7 +128,7 @@ impl Session {
         }
         .await;
         if ready.is_err() {
-            session.stop().await;
+            session.stop().await?;
         }
         Ok((session, upstream, ready?))
     }
@@ -168,9 +168,15 @@ impl Session {
         }
     }
 
-    pub(super) async fn stop(&mut self) {
-        stop_child(&mut self.stock, STOCK_STOP).await;
-        stop_child(&mut self.bus, BUS_STOP).await;
+    pub(super) async fn stop(&mut self) -> io::Result<()> {
+        let stock = stop_child(&mut self.stock, STOCK_STOP).await;
+        let bus = stop_child(&mut self.bus, BUS_STOP).await;
+        stock.and(bus)
+    }
+
+    #[cfg(test)]
+    pub(super) fn stock_pid(&self) -> u32 {
+        self.stock.id().expect("running fixture worker")
     }
 
     #[cfg(test)]
@@ -179,23 +185,25 @@ impl Session {
     }
 }
 
-fn take_lease() -> io::Result<File> {
-    let lease = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open("/run/weft-stock-worker.lock")?;
-    let info = lease.metadata()?;
-    if !info.is_file() || info.uid() != 0 || info.nlink() != 1 || info.mode() & 0o077 != 0 {
-        return Err(io::Error::other("untrusted stock worker lease"));
+impl Lease {
+    pub(super) fn acquire() -> io::Result<Self> {
+        let lease = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open("/run/weft-stock-worker.lock")?;
+        let info = lease.metadata()?;
+        if !info.is_file() || info.uid() != 0 || info.nlink() != 1 || info.mode() & 0o077 != 0 {
+            return Err(io::Error::other("untrusted stock worker lease"));
+        }
+        // The file descriptor remains open in the parent and the stock worker.
+        if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(lease))
     }
-    // The file descriptor remains open in the parent and the stock worker.
-    if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(lease)
 }
 
 fn child(path: impl AsRef<std::ffi::OsStr>, lease: Option<&File>) -> Command {
@@ -228,14 +236,26 @@ fn child(path: impl AsRef<std::ffi::OsStr>, lease: Option<&File>) -> Command {
     command
 }
 
-async fn stop_child(child: &mut Child, grace: Duration) {
-    let Some(pid) = child.id() else { return };
+async fn stop_child(child: &mut Child, grace: Duration) -> io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    let pid = child
+        .id()
+        .ok_or_else(|| io::Error::other("missing stock session child PID"))?;
     // Child owns the PID until it is reaped. SIGTERM matches stock's service.
-    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    if !matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))) {
-        eprintln!("stock session: child did not exit after SIGTERM");
-        if let Err(error) = child.kill().await {
-            eprintln!("stock session: failed to stop child: {error}");
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    match tokio::time::timeout(grace, child.wait()).await {
+        Ok(result) => result.map(|_| ()),
+        Err(_) => {
+            eprintln!("stock session: child did not exit after SIGTERM");
+            tokio::time::timeout(BUS_STOP, child.kill()).await??;
+            Ok(())
         }
     }
 }
