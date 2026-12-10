@@ -245,10 +245,11 @@ test('a canvas asset replaced under the same filename has a different validator'
     expect((await put(Uint8Array.of(12))).ok).toBe(true)
     const before = await fetch(url, { headers: auth })
     expect(before.headers.get('cache-control')).toBe('private, no-store')
-    expect(before.headers.get('vary')).toBe('Authorization')
+    expect(before.headers.get('vary')).toBe('Authorization, X-Weft-Paired-Inbox')
     const old = before.headers.get('etag')!
     expect(old).toMatch(/^"[0-9a-f]{64}"$/)
     expect((await fetch(url, { headers: { ...auth, 'if-none-match': old } })).status).toBe(304)
+    expect((await fetch(url, { headers: { ...auth, 'if-none-match': old, 'x-weft-paired-inbox': '1' } })).status).toBe(403)
 
     expect((await put(Uint8Array.of(34))).ok).toBe(true)
     const after = await fetch(url, { headers: { ...auth, 'if-none-match': old } })
