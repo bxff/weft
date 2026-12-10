@@ -1034,7 +1034,7 @@ fn save_record(path: &Path, record: &Publication) -> io::Result<()> {
     atomic_write_durable(path, &serde_json::to_vec(record)?)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Option<T>> {
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Option<T>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)

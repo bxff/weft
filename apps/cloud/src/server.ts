@@ -1396,6 +1396,15 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // An older relay must reject paired reports rather than infer deletions.
       const pairedCatalogue = path === "/api/paired/catalogue";
       const inventoryRoute = path === "/api/documents" || pairedCatalogue;
+      if (pairedCatalogue && req.method === "GET") {
+        const headers = { "cache-control": "private, no-store" };
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const device = token ? deviceKeyOf(req) : null;
+        if (!token || !device) return json({ error: "requires device" }, 403, headers);
+        const moves = store.pairedCatalogueMoves(user, token, device, req.headers.get("x-weft-inventory-base"),
+          req.headers.get("x-weft-catalogue-exclusions"));
+        return moves ? json({ moves }, 200, headers) : json({ error: "stale-inventory" }, 409, headers);
+      }
       if (inventoryRoute && req.method === "HEAD") {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         const headers = { ...CORS, "cache-control": "no-store" };

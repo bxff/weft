@@ -3579,6 +3579,13 @@ fn has_native_parent_cycle(docs: &[crate::store::DocEntry]) -> bool {
 
 const INVENTORY_REVISION: &str = "x-weft-inventory-revision";
 const INVENTORY_BASE: &str = "x-weft-inventory-base";
+const CATALOGUE_SCOPE: &str = "x-weft-catalogue-exclusions";
+
+fn catalogue_scope_digest(exclusions: &HashSet<String>) -> Result<String, serde_json::Error> {
+    let mut ordered: Vec<_> = exclusions.iter().collect();
+    ordered.sort_unstable();
+    Ok(crate::store::sha256_hex(&serde_json::to_vec(&ordered)?))
+}
 
 fn catalogue_route(paired: bool) -> &'static str {
     if paired {
@@ -3776,6 +3783,12 @@ async fn push_catalogue(
     let mut body = serde_json::json!({
         "documents": docs, "excludedInfo": excluded_info, "nativeDeletedPages": native_deleted_pages,
     });
+    if paired {
+        let proofs: std::collections::BTreeMap<_, _> = docs.iter().filter_map(|doc| {
+            Some((&doc.id, doc.native_metadata_sha256.as_ref()?))
+        }).collect();
+        body["nativeMetadataSha256"] = serde_json::json!(proofs);
+    }
     if !native_blank_templates.is_empty() {
         body["nativeBlankTemplates"] = serde_json::json!(native_blank_templates);
     }
@@ -3815,10 +3828,8 @@ async fn push_catalogue(
             return false;
         }
         let Some(exclusions) = exclusions else { return false };
-        let mut ordered: Vec<_> = exclusions.iter().collect();
-        ordered.sort_unstable();
-        let Ok(encoded) = serde_json::to_vec(&ordered) else { return false };
-        request = request.header("x-weft-catalogue-exclusions", crate::store::sha256_hex(&encoded));
+        let Ok(scope) = catalogue_scope_digest(exclusions) else { return false };
+        request = request.header(CATALOGUE_SCOPE, scope);
     }
     let reply = request.body(payload).send().await;
     let revision = reply.as_ref().ok().and_then(inventory_revision);
@@ -6800,6 +6811,7 @@ mod exclusion_tests {
             pdf_page_map_verified: None,
             orientation: None,
             native_deleted_pages: vec![],
+            native_metadata_sha256: None,
             last_modified: None,
             created_time: None,
             last_opened: None,

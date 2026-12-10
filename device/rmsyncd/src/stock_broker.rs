@@ -931,6 +931,14 @@ impl PageNotifications {
     }
 
     pub(crate) async fn editor(&self, doc: &str, page: &str, still_current: impl FnOnce() -> bool) -> zbus::Result<()> {
+        self.editor_changed(doc, format!("{doc}/{page}.rm"), still_current).await
+    }
+
+    pub(crate) async fn editor_metadata(&self, doc: &str, still_current: impl FnOnce() -> bool) -> zbus::Result<()> {
+        self.editor_changed(doc, format!("{doc}.metadata"), still_current).await
+    }
+
+    async fn editor_changed(&self, doc: &str, changed_path: String, still_current: impl FnOnce() -> bool) -> zbus::Result<()> {
         let iface = self
             .front
             .object_server()
@@ -943,7 +951,7 @@ impl PageNotifications {
             .destination()
             .ok_or_else(|| io::Error::other("editor is unavailable"))?;
         let id = (doc.as_bytes().to_vec(),);
-        let changed = (vec![format!("{doc}/{page}.rm").into_bytes()],);
+        let changed = (vec![changed_path.into_bytes()],);
         let deleted: Paths = (Vec::new(),);
         if !still_current() {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "native page changed before editor reload").into());

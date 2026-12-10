@@ -96,6 +96,8 @@ type DeviceMetadataReport = {
   parent?: string | undefined;
   templates?: Record<string, string>;
   lastModified: number;
+  agreedParent?: { parent: string; sha256?: string };
+  parentOffers?: { source: string; destination: string; stamp: number }[];
 };
 
 type AssetGeneration = { generation: number; token: string };
@@ -5999,7 +6001,7 @@ export class CloudStore {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeBlankTemplates?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; excludedInfo?: unknown } => {
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeBlankTemplates?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; nativeMetadataSha256?: unknown; excludedInfo?: unknown } => {
       try { return JSON.parse(json) ?? {}; }
       catch { return {}; }
     };
@@ -6017,6 +6019,8 @@ export class CloudStore {
       ((d as Doc).id as string).length > 0;
     const report = parseManifest(incomingJson);
     const incoming = parseDocs(report.documents).filter(isDoc);
+    const metadataProofs = preserveAbsent && report.nativeMetadataSha256 && typeof report.nativeMetadataSha256 === "object"
+      ? new Map(Object.entries(report.nativeMetadataSha256)) : new Map<string, unknown>();
     const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents);
     const deletedSidecar = deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
       ? new Map(Object.entries(report.nativeDeletedPages)) : new Map<string, unknown>();
@@ -6296,6 +6300,8 @@ export class CloudStore {
           name: typeof d.name === "string" ? d.name : prior?.name,
           parent: typeof d.parent === "string" ? d.parent : prior?.parent,
           ...(Object.keys(templates).length ? { templates } : {}),
+          ...(prior?.agreedParent && { agreedParent: { parent: prior.agreedParent.parent } }),
+          ...(prior?.parentOffers && { parentOffers: prior.parentOffers }),
           lastModified,
         });
       }
@@ -6464,12 +6470,6 @@ export class CloudStore {
         (doc as { deleted?: boolean }).deleted = true;
         doc.lastModified = Math.max(Date.now(), lm(doc) + 1);
       }
-      this.putDeviceManifest(
-        userId,
-        deviceKey,
-        [...incomingIds],
-        reportedCatalogues, reportedMetadata, preserveAbsent,
-      );
     }
 
     // Correct only the document with the broken parent edge. Its surviving
@@ -6502,6 +6502,25 @@ export class CloudStore {
       for (const id of path.keys()) visited.add(id);
     }
 
+    if (deviceKey && incoming.length > 0) {
+      for (const doc of incoming) {
+        const metadata = reportedMetadata.get(doc.id);
+        const sha256 = metadataProofs.get(doc.id);
+        if (!metadata || metadata.lastModified !== lm(doc) || typeof doc.parent !== "string" ||
+            metadata.parent !== doc.parent || typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) continue;
+        // Only agreement established against the final catalogue can allow a
+        // later relay move. A merely observed losing native move cannot.
+        const prior = priorReports?.get(doc.id)?.metadata;
+        const echo = echoes.get(doc.id) as { parent?: unknown } | undefined;
+        const applied = prior?.parentOffers?.some(offer => offer.stamp === echo?.parent &&
+          offer.source === prior.agreedParent?.parent && offer.destination === doc.parent);
+        if (merged.get(doc.id)?.parent === doc.parent || prior?.agreedParent?.parent === doc.parent || applied) {
+          metadata.agreedParent = { parent: doc.parent, sha256 };
+          if (doc.parent !== prior?.agreedParent?.parent) delete metadata.parentOffers;
+        }
+      }
+      this.putDeviceManifest(userId, deviceKey, [...incomingIds], reportedCatalogues, reportedMetadata, preserveAbsent);
+    }
     const json = JSON.stringify({ documents: [...merged.values()] });
     this.putDocuments(userId, json);
     if (retiredChanged) {
@@ -6519,6 +6538,39 @@ export class CloudStore {
       pages: row.page_catalogue ? JSON.parse(row.page_catalogue) as string[] : undefined,
       metadata: row.reported_metadata ? JSON.parse(row.reported_metadata) as DeviceMetadataReport : undefined,
     }]));
+  }
+
+  pairedCatalogueMoves(user: string, token: string, deviceKey: string, base: string | null, scope: string | null) {
+    return this.db.transaction(() => {
+      const inventory = this.deviceInventoryState(user, token);
+      if (!inventory?.paired || inventory.revision !== base || scope !== this.syncExclusionsRevision(user) ||
+          this.isAccountFenced(user)) return null;
+      const list = JSON.parse(this.getDocuments(user)).documents as (DocumentInfo & {
+        deleted?: boolean; fieldStamps?: { parent?: number };
+      })[];
+      const excluded = this.catalogueExclusions(list, new Set(this.getSyncExclusions(user)));
+      const reports = this.deviceReports(user, deviceKey);
+      const liveFolders = new Set(list.filter(doc => doc.type === "folder" && !doc.deleted && !excluded.has(doc.id)).map(doc => doc.id));
+      return list.flatMap(doc => {
+        const observed = reports.get(doc.id)?.metadata;
+        const source = observed?.agreedParent;
+        const destination = doc.parent;
+        const stamp = doc.fieldStamps?.parent;
+        if (!observed || !source?.sha256 || source.parent !== observed.parent || source.parent === destination ||
+            doc.deleted || excluded.has(doc.id) || excluded.has(source.parent) ||
+            (destination !== "" && !liveFolders.has(destination)) || typeof stamp !== "number" || !Number.isSafeInteger(stamp)) return [];
+        const offers = observed.parentOffers ??= [];
+        if (!offers.some(offer => offer.stamp === stamp && offer.source === source.parent && offer.destination === destination)) {
+          // Acknowledgements can arrive after a second browser move. Keep
+          // recent offers so a delayed tablet cannot block new moves.
+          if (offers.length === 32) offers.shift();
+          offers.push({ source: source.parent, destination, stamp });
+          this.db.run("UPDATE device_doc_manifests SET reported_metadata=? WHERE user_id=? AND device=? AND doc=?",
+            [JSON.stringify(observed), user, deviceKey, doc.id]);
+        }
+        return [{ doc: doc.id, source: source.parent, destination, sourceSha256: source.sha256, stamp }];
+      });
+    }).immediate();
   }
 
   /** True when ANY device's manifest contains this doc (device-backed). */

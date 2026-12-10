@@ -502,6 +502,64 @@ test("paired inventory reconciles reported notebooks and preserves absent ones a
   }
 });
 
+test("paired move offers require an agreed parent and preserve a different native move", async () => {
+  const server = startCloud({ port: 0 });
+  const user = "paired-move-offer";
+  const token = server.store.mintDeviceToken(user, "tablet");
+  const scope = server.store.syncExclusionsRevision(user);
+  const folder = (id: string) => ({ id, name: id, parent: "", type: "folder", lastModified: 10 });
+  const folders = [folder("original"), folder("browser"), folder("tablet"), folder("successor")];
+  const doc = { id: "notebook", name: "Notebook", parent: "original", type: "notebook", lastModified: 10 };
+  const original = "a".repeat(64), changed = "b".repeat(64);
+  let revision = "0";
+  const request = (method: string, body?: object, base = revision) => server.fetch(new Request("http://localhost/api/paired/catalogue", {
+    method,
+    headers: { "x-device-token": token, "x-weft-inventory-base": base, "x-weft-catalogue-exclusions": scope },
+    ...(body && { body: JSON.stringify(body) }),
+  }));
+  const report = async (value: typeof doc, digest: string, echo?: number) => {
+    const result = await request("PUT", {
+      documents: [value, ...folders], nativeMetadataSha256: { [doc.id]: digest },
+      ...(echo === undefined ? {} : { nativeMetadataEchoes: { [doc.id]: { parent: echo } } }),
+    });
+    expect(result.status).toBe(200);
+    revision = result.headers.get("x-weft-inventory-revision")!;
+  };
+  const moves = async () => (await (await request("GET")).json()).moves;
+  try {
+    await report(doc, original);
+    let parent = doc.parent;
+    for (let i = 0; i < 34; i++) {
+      const destination = i % 2 === 0 ? "browser" : "successor";
+      server.store.moveLibraryItems(user, [doc.id], parent, destination);
+      expect(await moves()).toMatchObject([{ doc: doc.id, source: "original", destination }]);
+      parent = destination;
+    }
+    expect(server.store.moveLibraryItems(user, [doc.id], parent, "browser")).toBe("moved");
+    expect(await moves()).toMatchObject([{ doc: doc.id, source: "original", destination: "browser", sourceSha256: original }]);
+    expect((await request("GET", undefined, "0")).status).toBe(409);
+
+    await report({ ...doc, parent: "tablet", lastModified: 12 }, changed);
+    expect(await moves()).toEqual([]);
+    expect(JSON.parse(server.store.getDocuments(user)).documents.find((value: Doc) => value.id === doc.id)?.parent).toBe("browser");
+
+    await report({ ...doc, lastModified: 13 }, changed);
+    const [first] = await moves();
+    expect(first).toMatchObject({ doc: doc.id, source: "original", destination: "browser", sourceSha256: changed });
+    expect(server.store.moveLibraryItems(user, [doc.id], "browser", "successor")).toBe("moved");
+    expect(await moves()).toMatchObject([{ doc: doc.id, source: "original", destination: "successor" }]);
+    await report({ ...doc, parent: "browser", lastModified: 14 }, changed);
+    expect(await moves()).toEqual([]);
+    await report({ ...doc, parent: "browser", lastModified: 14 }, changed, first.stamp);
+    expect(await moves()).toMatchObject([{ doc: doc.id, source: "browser", destination: "successor", sourceSha256: changed }]);
+    server.store.setSyncExclusions(user, [doc.id]);
+    expect((await request("GET")).status).toBe(409);
+  } finally {
+    server.stop();
+    server.store.close();
+  }
+});
+
 test("an EMPTY authoritative push never wipes the library (malformed body / factory-reset guard)", () => {
   const s = freshStore();
   put(s, [

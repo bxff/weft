@@ -2,6 +2,8 @@
 
 use super::*;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod catalogue_moves;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod editor_merge;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod editor_saves;
@@ -49,6 +51,10 @@ async fn run(
     crate::stock_observer::private_directory(&pairing)?;
     let boundary = open_separate_capture_directory(&pairing, library)?;
     let catalogue_path = pairing.join("catalogue-state.json");
+    let move_journal = pairing.join("catalogue-moves");
+    if notifications.is_some() {
+        crate::stock_observer::private_directory(&move_journal)?;
+    }
     let mut cloud = CloudState {
         recovery_root: Some(pairing),
         recovery_budget: Some(recovery::Budget::open(&root)?),
@@ -70,10 +76,11 @@ async fn run(
         templates_dir: PathBuf::new(),
     };
     let wake = Arc::new(Notify::new());
+    let catalogue_wake = Arc::new(Notify::new());
     let socket = ws_wake_loop(
         config.clone(),
         wake.clone(),
-        wake.clone(),
+        catalogue_wake.clone(),
         wake.clone(),
         Arc::default(),
     );
@@ -81,23 +88,34 @@ async fn run(
         .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity, link));
     let report_catalogue = async {
         let Some(link) = notifications else { return std::future::pending().await };
-        let mut inventory = CloudState {
-            cloud_identity: cloud_identity(&config),
-            ..CloudState::default()
-        };
+        let identity = cloud_identity(&config);
+        let mut inventory = publication::read_json::<CloudState>(&catalogue_path, RECOVERY_RESPONSE_LIMIT)
+            .ok().flatten().filter(|state| state.cloud_identity == identity)
+            .unwrap_or(CloudState { cloud_identity: identity, ..CloudState::default() });
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let same_pairing = || fs::read(config_path).is_ok_and(|current| current == config_bytes);
         loop {
-            interval.tick().await;
-            if fs::read(config_path)? != config_bytes {
+            let scan = tokio::select! { _ = interval.tick() => true, _ = catalogue_wake.notified() => false };
+            if !same_pairing() {
                 return Err(io::Error::other("Weft pairing changed"));
             }
             if !link.is_live() || free_bytes(&boundary)? <= STOCK_FREE_RESERVE {
                 continue;
             }
             if let Some(excluded) = fetch_exclusions(&client, &config).await {
-                push_catalogue(&state, &client, &config, &mut inventory, &catalogue_path, Some(&excluded),
-                    Some((config_path, &config_bytes))).await;
+                if let Err(error) = catalogue_moves::resume(&state.store, link, &mut inventory,
+                    &catalogue_path, &move_journal, &excluded, &same_pairing).await {
+                    eprintln!("paired catalogue move recovery: {error}");
+                }
+                if scan {
+                    push_catalogue(&state, &client, &config, &mut inventory, &catalogue_path, Some(&excluded),
+                        Some((config_path, &config_bytes))).await;
+                }
+                if let Err(error) = catalogue_moves::apply(&state.store, link, &client, &config, &mut inventory,
+                    &catalogue_path, &move_journal, &excluded, &same_pairing).await {
+                    eprintln!("paired catalogue moves: {error}");
+                }
             }
         }
     };

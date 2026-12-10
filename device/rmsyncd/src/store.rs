@@ -85,6 +85,8 @@ pub struct DocEntry {
     /// stand for deletion (older clients skipped unreadable .content entries).
     #[serde(skip)]
     pub native_deleted_pages: Vec<String>,
+    #[serde(skip)]
+    pub(crate) native_metadata_sha256: Option<String>,
     #[serde(rename = "lastModified", skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<u64>,
     /// .metadata createdTime (epoch ms).
@@ -330,13 +332,16 @@ impl Store {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native metadata filename"));
                 }
             }
-            let parsed = if authoritative {
-                read_inventory_file(&path, 4 << 20)
+            let raw = if authoritative {
+                read_inventory_bytes(&path, 4 << 20)
             } else {
-                std::fs::read(&path).and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
+                std::fs::read(&path)
             };
-            let meta: serde_json::Value = match parsed {
-                Ok(meta) => meta,
+            let (meta, native_metadata_sha256) = match raw.and_then(|bytes| {
+                let meta = if authoritative { parse_inventory_object(&bytes)? } else { serde_json::from_slice(&bytes)? };
+                Ok((meta, paired.then(|| sha256_hex(&bytes))))
+            }) {
+                Ok(parsed) => parsed,
                 Err(error) if authoritative => return Err(error),
                 Err(_) => continue,
             };
@@ -391,6 +396,7 @@ impl Store {
                     pdf_page_map_verified: None,
                     orientation: None,
                     native_deleted_pages: vec![],
+                    native_metadata_sha256,
                     last_modified,
                     created_time,
                     last_opened: None,
@@ -483,6 +489,7 @@ impl Store {
                 pdf_page_map_verified,
                 orientation,
                 native_deleted_pages,
+                native_metadata_sha256,
                 last_modified,
                 created_time,
                 last_opened,
@@ -1140,17 +1147,20 @@ impl Store {
 
     // A valid relay move can still form a cycle with an offline native move.
     pub(crate) fn can_apply_parent(&self, doc: &str, parent: &str) -> bool {
+        self.permitted_parent(doc, parent, &HashSet::new())
+    }
+
+    pub(crate) fn permitted_parent(&self, doc: &str, parent: &str, excluded: &HashSet<String>) -> bool {
+        if excluded.contains(doc) { return false }
         let mut ancestor = parent.to_owned();
         let mut visited = std::collections::HashSet::new();
         while !ancestor.is_empty() {
-            if ancestor == doc || ancestor == "trash" || !safe_id(&ancestor) || !visited.insert(ancestor.clone()) {
+            if ancestor == doc || ancestor == "trash" || !safe_id(&ancestor)
+                || excluded.contains(&ancestor) || !visited.insert(ancestor.clone()) {
                 return false;
             }
             let path = self.xochitl_dir.join(format!("{ancestor}.metadata"));
-            let Ok(raw) = std::fs::read(path) else {
-                return false;
-            };
-            let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            let Ok(metadata) = read_inventory_file(&path, 4 << 20) else {
                 return false;
             };
             if metadata["type"] != "CollectionType"
@@ -1498,12 +1508,58 @@ impl Store {
         if !changed {
             return Ok(false);
         }
-        let ver = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
-        value["version"] = serde_json::Value::from(ver.checked_add(1).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata version overflow")
-        })?);
+        bump_metadata_version(&mut value)?;
         self.write_cloud_metadata(doc, &path, &serde_json::to_vec(&value)?, &raw, destination)?;
         Ok(true)
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    pub(crate) fn paired_metadata_identity(&self, doc: &str) -> io::Result<(String, FileStamp)> {
+        if !crate::stock_intake::uuid(doc) { return Err(io::Error::other("invalid native document ID")) }
+        let path = self.xochitl_dir.join(format!("{doc}.metadata"));
+        let named = ExistingPage::open(&path)?;
+        let bytes = named.read()?;
+        Ok((sha256_hex(&bytes), named.stamp.ok_or_else(|| io::Error::other("no native metadata stamp"))?))
+    }
+
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    pub(crate) fn apply_paired_parent(
+        &self, doc: &str, source: &str, destination: &str, expected_sha256: &str,
+        excluded: &HashSet<String>, authorize: impl Fn() -> bool,
+        journal: impl FnOnce(String, FileStamp) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use crate::stock_intake::uuid;
+        if !uuid(doc) || source == destination || (!source.is_empty() && !uuid(source)) ||
+            (!destination.is_empty() && !uuid(destination)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid paired move"));
+        }
+        let locks = qt_lock::NotebookLocks::acquire(doc)?;
+        let path = self.xochitl_dir.join(format!("{doc}.metadata"));
+        let existing = ExistingPage::open(&path)?;
+        let raw = existing.read()?;
+        let mut meta = parse_inventory_object(&raw)?;
+        let permitted = || authorize() && self.permitted_parent(doc, source, excluded)
+            && self.permitted_parent(doc, destination, excluded);
+        if sha256_hex(&raw) != expected_sha256 || meta["parent"].as_str() != Some(source) ||
+            meta.get("deleted").is_some_and(|value| value.as_bool() != Some(false)) ||
+            !matches!(meta["type"].as_str(), Some("DocumentType" | "CollectionType")) || !permitted() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "paired move preimage changed"));
+        }
+        meta["parent"] = serde_json::Value::String(destination.to_owned());
+        bump_metadata_version(&mut meta)?;
+        let bytes = serde_json::to_vec(&meta)?;
+        atomic_write_checked(&path, &bytes, true, |temp| {
+            temp.set_permissions(existing.file.metadata()?.permissions())?;
+            temp.sync_all()?;
+            let stamp = FileStamp::from_metadata(&temp.metadata()?)
+                .ok_or_else(|| io::Error::other("no staged metadata stamp"))?;
+            journal(sha256_hex(&bytes), stamp)?;
+            locks.verify()?;
+            if existing.read()? != raw || !permitted() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "paired move changed before install"));
+            }
+            Ok(())
+        })
     }
 
     /// Move a locally-present doc to trash because a sibling device deleted it
@@ -1913,6 +1969,10 @@ fn replace_document_file(path: &Path, bytes: &[u8], original: &str) -> std::io::
 }
 
 fn read_inventory_file(path: &Path, limit: u64) -> io::Result<serde_json::Value> {
+    parse_inventory_object(&read_inventory_bytes(path, limit)?)
+}
+
+fn read_inventory_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
     let info = file.metadata()?;
@@ -1921,11 +1981,19 @@ fn read_inventory_file(path: &Path, limit: u64) -> io::Result<serde_json::Value>
     }
     let mut bytes = Vec::new();
     (&file).take(limit + 1).read_to_end(&mut bytes)?;
-    if FileStamp::from_metadata(&info) != FileStamp::from_metadata(&file.metadata()?) {
+    let stamp = FileStamp::from_metadata(&info);
+    if stamp != FileStamp::from_metadata(&file.metadata()?) || stamp != FileStamp::from_metadata(&std::fs::symlink_metadata(path)?) {
         return Err(io::Error::new(io::ErrorKind::WouldBlock, "native catalogue file changed during read"));
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if bytes.len() as u64 > limit || !value.is_object() {
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "native catalogue file too large"));
+    }
+    Ok(bytes)
+}
+
+fn parse_inventory_object(bytes: &[u8]) -> io::Result<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if !value.is_object() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue JSON"));
     }
     Ok(value)
@@ -1935,6 +2003,13 @@ fn verify_document_source(path: &Path, original: &str) -> std::io::Result<()> {
     if std::fs::read_to_string(path)? != original {
         return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "native document changed during update"));
     }
+    Ok(())
+}
+
+fn bump_metadata_version(value: &mut serde_json::Value) -> io::Result<()> {
+    let version = value.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+    value["version"] = serde_json::Value::from(version.checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "metadata version overflow"))?);
     Ok(())
 }
 
@@ -2016,6 +2091,44 @@ fn atomic_write_checked<T>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+    #[test]
+    fn paired_parent_move_checks_the_original_file_and_destination() {
+        use super::*;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().to_owned());
+        let doc = "11634e42-50de-40a0-81a1-9fad0c648a2d";
+        let destination = "8b0b5db3-9888-4898-a959-49de259c508d";
+        let metadata = |id: &str| directory.path().join(format!("{id}.metadata"));
+        let source = br#"{"type":"CollectionType","parent":"","visibleName":"Independent rename","version":3}"#;
+        std::fs::write(metadata(doc), source).unwrap();
+        std::fs::write(metadata(destination), format!(r#"{{"type":"CollectionType","parent":"{doc}"}}"#)).unwrap();
+        std::fs::write(directory.path().join(".tree"), b"stock-owned").unwrap();
+        let digest = sha256_hex(source);
+        let excluded = HashSet::new();
+        let attempt = |digest: &str| store.apply_paired_parent(doc, "", destination, digest, &excluded,
+            || true, |_, _| panic!("unexpected metadata write"));
+        assert_eq!(attempt(&digest).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        std::fs::write(metadata(destination), br#"{"type":"CollectionType","parent":""}"#).unwrap();
+        assert_eq!(attempt(&"0".repeat(64)).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let mut journal = None;
+        store.apply_paired_parent(doc, "", destination, &digest, &excluded, || true, |sha, staged| {
+            assert_eq!(std::fs::read(metadata(doc))?, source);
+            journal = Some((sha, staged));
+            Ok(())
+        }).unwrap();
+        let (hash, stamp) = store.paired_metadata_identity(doc).unwrap();
+        let (expected, staged) = journal.unwrap();
+        assert_eq!(hash, expected);
+        assert!(stamp.installed_from(&staged));
+        let result = read_inventory_file(&metadata(doc), 4 << 20).unwrap();
+        assert_eq!(result["parent"], destination);
+        assert_eq!(result["visibleName"], "Independent rename");
+        assert_eq!(result["version"], 4);
+        assert_eq!(std::fs::read(directory.path().join(".tree")).unwrap(), b"stock-owned");
+    }
     use super::*;
 
     #[test]
