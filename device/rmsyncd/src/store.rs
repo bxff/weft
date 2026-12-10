@@ -14,6 +14,10 @@ use tokio::sync::Mutex;
 
 mod document_reload;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod paired_creation;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
+pub(crate) use paired_creation::StagedCreation;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod qt_lock;
 #[cfg(any(test, all(feature = "paired-broker", target_os = "linux")))]
 mod stock_index;

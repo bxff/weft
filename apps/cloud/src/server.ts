@@ -1396,6 +1396,29 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // An older relay must reject paired reports rather than infer deletions.
       const pairedCatalogue = path === "/api/paired/catalogue";
       const inventoryRoute = path === "/api/documents" || pairedCatalogue;
+      const pairedCreation = /^\/api\/paired\/creations(?:\/([^/]+))?$/.exec(path);
+      if (pairedCreation && req.method === "GET") {
+        const headers = { "cache-control": "private, no-store" };
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const device = token ? deviceKeyOf(req) : null;
+        if (!token || !device) return json({ error: "requires device" }, 403, headers);
+        const id = pairedCreation[1];
+        if (id !== undefined && !isAuthority(id)) return json({ error: "invalid document" }, 400, headers);
+        const expected = id === undefined ? null : req.headers.get("if-match");
+        const result = store.readPairedCreations(user, token, device, req.headers.get("x-weft-inventory-base"),
+          req.headers.get("x-weft-catalogue-exclusions"), id);
+        if (result.status === "stale") return json({ error: "stale-inventory" }, 409, headers);
+        if (result.status === "listed") return json({ documents: result.documents }, 200, headers);
+        if (result.status !== "ready") {
+          if (expected !== null) return json({ error: "creation changed" }, 412, headers);
+          return result.status === "absent" ? json({ error: "creation unavailable" }, 404, headers)
+            : json({ error: "creation payload unavailable" }, 422, headers);
+        }
+        const body = JSON.stringify(result.manifest);
+        const etag = quoteEtag(new Bun.CryptoHasher("sha256").update(body).digest("hex"));
+        if (expected !== null && expected !== etag) return json({ error: "creation changed" }, 412, headers);
+        return new Response(body, { headers: { ...CORS, ...headers, "content-type": "application/json", etag } });
+      }
       if (pairedCatalogue && req.method === "GET") {
         const headers = { "cache-control": "private, no-store" };
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
@@ -2213,7 +2236,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ ok: true });
         }
         if (req.method === "GET") {
-          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Authorization" };
+          if (pairedInbox) {
+            if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
+            const excluded = excludedUpload(user, doc);
+            if (excluded) return excluded;
+          }
+          const privateHeaders = { ...CORS, "cache-control": "private, no-store", vary: "Authorization, X-Weft-Paired-Inbox",
+            ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
+          };
           const noSource = () => new Response(null, { status: 204, headers: privateHeaders });
           for (let attempt = 0; attempt < 2; attempt++) {
             const ref = store.getFileRef(user, doc);
@@ -3234,7 +3264,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const historyUpload = kind === "rm-with-history";
         if (kind === "rm" || uploadBranch || historyUpload) {
           if (req.method === "GET" && (kind === "rm" || scopedNative)) {
-            if (scopedNative) {
+            if (scopedNative || pairedInbox) {
               if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
               const excluded = excludedUpload(user, doc);
               if (excluded) return excluded;
@@ -3242,10 +3272,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             if (!scopedNative && req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
               const basisRevision = pairedInbox ? req.headers.get("x-base-revision") : null;
               const basisSha = pairedInbox ? req.headers.get("x-weft-native-base-sha256") : null;
-              if (pairedInbox) {
-                const excluded = excludedUpload(user, doc);
-                if (excluded) return excluded;
-              }
               let confirmed: { revision: string; sha256: string } | undefined;
               if (basisRevision !== null || basisSha !== null) {
                 const token = req.headers.get("x-device-token");
@@ -3299,7 +3325,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             // the codec-dumb daemon; legacy pages serve the blob.
             const observation = scopedNative ? {
               "x-weft-snapshot-authority": snapshotAuthority, "cache-control": "private, no-store",
-            } : auth.via === "device" ? nativeSyncProofHeaders : {};
+            } : auth.via === "device" ? { ...nativeSyncProofHeaders, ...(pairedInbox && {
+              "x-weft-paired-inbox": "1", "cache-control": "private, no-store", vary: "Authorization, X-Weft-Paired-Inbox",
+            }) } : {};
             const historyToken = !scopedNative && auth.via === "device" &&
               req.headers.get("x-weft-native-history") === "1" ? req.headers.get("x-device-token") : null;
             const basisRevision = historyToken ? req.headers.get("x-base-revision") : null;

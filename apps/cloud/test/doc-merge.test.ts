@@ -14,6 +14,7 @@
  */
 
 import { expect, test } from "bun:test";
+import { RmDocument, crdtId, lww, uuidToBytesLE } from "@weft/rm-format";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -554,6 +555,106 @@ test("paired move offers require an agreed parent and preserve a different nativ
     expect(await moves()).toMatchObject([{ doc: doc.id, source: "browser", destination: "successor", sourceSha256: changed }]);
     server.store.setSyncExclusions(user, [doc.id]);
     expect((await request("GET")).status).toBe(409);
+  } finally {
+    server.stop();
+    server.store.close();
+  }
+});
+
+test("paired creations bind complete unknown documents to their exact ordered payloads", async () => {
+  const server = startCloud({ port: 0 });
+  const user = "paired-creations";
+  const token = server.store.mintDeviceToken(user, "tablet");
+  const scope = server.store.syncExclusionsRevision(user);
+  const doc = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID();
+  const folder = crypto.randomUUID();
+  const parent = { id: folder, name: "Folder", type: "folder", parent: "", pages: [], lastModified: 10 };
+  const notebook = { id: doc, name: "Notebook", type: "notebook", parent: folder, pages: [{ id: second }, { id: first }], lastModified: 10 };
+  let revision = "0";
+  const send = (path: string, method = "GET", body?: object, expected?: string) =>
+    server.fetch(new Request(`http://localhost/api/paired/${path}`, {
+      method,
+      headers: {
+        "x-device-token": token, "x-weft-inventory-base": revision, "x-weft-catalogue-exclusions": scope,
+        ...(expected === undefined ? {} : { "if-match": expected }),
+      },
+      ...(body && { body: JSON.stringify(body) }),
+    }));
+  const report = async (documents: object[]) => {
+    const reply = await send("catalogue", "PUT", { documents });
+    expect(reply.status).toBe(200);
+    revision = reply.headers.get("x-weft-inventory-revision")!;
+  };
+  const payloadGet = (path: string) => server.fetch(new Request(`http://localhost/api/documents/${path}`, {
+    headers: { "x-device-token": token, "x-weft-paired-inbox": "1" },
+  }));
+  try {
+    server.store.putDocuments(user, JSON.stringify({ documents: [notebook, parent] }));
+    expect((await send("creations")).status).toBe(409);
+    await report([]);
+    expect(await (await send("creations")).json()).toEqual({ documents: [folder, doc] });
+    expect(await (await send(`creations/${folder}`)).json()).toEqual({ document: parent, pages: [] });
+    const path = `creations/${doc}`;
+    expect((await send(path)).status).toBe(422);
+    const native = RmDocument.empty(crypto.randomUUID()).serialize();
+    const hash = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+    server.store.putPage(user, doc, first, "", native, "web-new");
+    expect((await send(path)).status).toBe(422);
+    const author = crypto.randomUUID();
+    const image = crypto.randomUUID();
+    const filename = image + ".png";
+    const imagePage = RmDocument.empty(author);
+    imagePage.blocks.push({
+      type: "sceneImageInfo", extraData: new Uint8Array(), version: { min: 1, current: 1 },
+      images: [{ uuid: image, filename: lww(crdtId(1, 11), filename), flags: lww(crdtId(1, 12), new Uint8Array([17, 0])) }],
+    });
+    imagePage.appendImage({
+      kind: "image", uuid: lww(crdtId(1, 12), uuidToBytesLE(image)), timestamp: crdtId(0, 0),
+      vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
+    }, { authorUuid: author });
+    const imageNative = imagePage.serialize();
+    server.store.putPage(user, doc, second, "", imageNative, "web-new");
+    const nativePayload = await payloadGet(`${doc}/pages/${second}/rm`);
+    expect(nativePayload.headers.get("x-weft-paired-inbox")).toBe("1");
+    expect(hash(new Uint8Array(await nativePayload.arrayBuffer()))).toBe(hash(imageNative));
+    expect((await send(path)).status).toBe(422);
+    const assetBytes = new Uint8Array([1, 2, 3]);
+    server.store.putAsset(user, doc, second, filename, assetBytes);
+    const offered = await send(path);
+    const payload = await offered.text();
+    const etag = offered.headers.get("etag")!;
+    expect(etag).toBe(`"${hash(Buffer.from(payload))}"`);
+    expect(JSON.parse(payload)).toEqual({
+      document: notebook,
+      pages: [
+        { id: second, sha256: hash(imageNative), assets: [{ name: filename, sha256: hash(assetBytes) }] },
+        { id: first, sha256: hash(native), assets: [] },
+      ],
+    });
+    expect((await send(path, "GET", undefined, etag)).headers.get("etag")).toBe(etag);
+    server.store.putDocuments(user, JSON.stringify({ documents: [parent, { ...notebook, name: "Renamed" }] }));
+    expect((await send(path, "GET", undefined, etag)).status).toBe(412);
+    await report([parent, notebook]);
+    expect(await (await send("creations")).json()).toEqual({ documents: [] });
+    expect((await send(path)).status).toBe(404);
+    const pdf = Buffer.from("%PDF fixture source");
+    const { id: imported } = server.store.importDocument(user, {
+      key: "paired-import", digest: hash(pdf), name: "Imported", parent: folder, pageCount: 1,
+      pdf: { bytes: pdf, sha256: hash(pdf) }, prepare: () => () => ({ native }),
+    }, () => {});
+    expect(await (await send("creations")).json()).toEqual({ documents: [imported] });
+    expect(await (await send(`creations/${imported}`)).json()).toMatchObject({
+      document: { id: imported, type: "pdf", pages: [{ fileIndex: 0 }] },
+      source: { sha256: hash(pdf), size: pdf.length },
+      pages: [{ sha256: hash(native), assets: [] }],
+    });
+    const source = await payloadGet(`${imported}/file`);
+    expect(source.headers.get("x-weft-paired-inbox")).toBe("1");
+    expect(hash(new Uint8Array(await source.arrayBuffer()))).toBe(hash(pdf));
+    server.store.setSyncExclusions(user, [folder]);
+    expect((await send(`creations/${imported}`)).status).toBe(409);
+    expect((await payloadGet(`${imported}/file`)).status).toBe(403);
+    expect((await payloadGet(`${doc}/pages/${second}/rm`)).status).toBe(403);
   } finally {
     server.stop();
     server.store.close();

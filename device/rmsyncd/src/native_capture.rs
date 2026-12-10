@@ -427,7 +427,12 @@ fn discard_draft<'a>(
 }
 
 fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
-    let fd = dir.as_raw_fd();
+    rename_new_between(dir, from, dir, to)
+}
+
+pub(crate) fn rename_new_between(input: &File, from: &OsStr, output: &File, to: &OsStr) -> io::Result<()> {
+    let input = input.as_raw_fd();
+    let output = output.as_raw_fd();
     let from = CString::new(from.as_bytes())?;
     let to = CString::new(to.as_bytes())?;
     // SAFETY: The directory fd stays open and both names are NUL-terminated.
@@ -435,9 +440,9 @@ fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            fd,
+            input,
             from.as_ptr(),
-            fd,
+            output,
             to.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -445,10 +450,10 @@ fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
     // SAFETY: The directory fd stays open and both names are NUL-terminated.
     #[cfg(target_os = "macos")]
     let result =
-        unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
+        unsafe { libc::renameatx_np(input, from.as_ptr(), output, to.as_ptr(), libc::RENAME_EXCL) };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let result = {
-        let _ = (fd, from, to);
+        let _ = (input, output, from, to);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "exclusive directory rename is unavailable",

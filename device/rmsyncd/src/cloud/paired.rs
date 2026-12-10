@@ -4,6 +4,8 @@ use super::*;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod catalogue_moves;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+mod creations;
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod editor_merge;
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
 mod editor_saves;
@@ -52,8 +54,10 @@ async fn run(
     let boundary = open_separate_capture_directory(&pairing, library)?;
     let catalogue_path = pairing.join("catalogue-state.json");
     let move_journal = pairing.join("catalogue-moves");
+    let creation_journal = pairing.join("catalogue-creations");
     if notifications.is_some() {
         crate::stock_observer::private_directory(&move_journal)?;
+        creations::prepare(&creation_journal)?;
     }
     let mut cloud = CloudState {
         recovery_root: Some(pairing),
@@ -86,6 +90,8 @@ async fn run(
     );
     let mut publisher = notifications
         .map(|link| publication::Publisher::new(config_path, &config_bytes, legacy_identity, link));
+    let same_pairing = || fs::read(config_path).is_ok_and(|current| current == config_bytes);
+    let (creation_scope, mut creation_updates) = tokio::sync::watch::channel(None::<(String, HashSet<String>)>);
     let report_catalogue = async {
         let Some(link) = notifications else { return std::future::pending().await };
         let identity = cloud_identity(&config);
@@ -94,7 +100,6 @@ async fn run(
             .unwrap_or(CloudState { cloud_identity: identity, ..CloudState::default() });
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let same_pairing = || fs::read(config_path).is_ok_and(|current| current == config_bytes);
         loop {
             let scan = tokio::select! { _ = interval.tick() => true, _ = catalogue_wake.notified() => false };
             if !same_pairing() {
@@ -116,7 +121,40 @@ async fn run(
                     &catalogue_path, &move_journal, &excluded, &same_pairing).await {
                     eprintln!("paired catalogue moves: {error}");
                 }
+                let permitted = match &inventory.inventory_protocol {
+                    Some(InventoryProtocol::Guarded(revision)) => Some((revision.clone(), excluded)),
+                    _ => None,
+                };
+                creation_scope.send_replace(permitted);
+            } else {
+                creation_scope.send_replace(None);
             }
+        }
+    };
+    // Source downloads may take longer than a catalogue refresh. Keep them
+    // off the folder-move and page loops.
+    let deliver_catalogue = async {
+        let Some(link) = notifications else { return std::future::pending::<io::Result<()>>().await };
+        let mut creations = creations::Creations::default();
+        let mut more = false;
+        loop {
+            if !more && creation_updates.changed().await.is_err() { return Ok(()); }
+            let scope = creation_updates.borrow_and_update().clone();
+            let Some((revision, excluded)) = &scope else { more = false; continue };
+            let permitted = || same_pairing() && *creation_updates.borrow() == scope;
+            let may_stage = || same_pairing() && creation_updates.borrow().as_ref()
+                .is_some_and(|(_, latest_exclusions)| latest_exclusions == excluded);
+            more = match creations.advance(&state.store, link, &client, &config, revision,
+                &creation_journal, excluded, &may_stage, &permitted).await {
+                Ok(delivered) => {
+                    if delivered { wake.notify_one(); }
+                    delivered
+                }
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::WouldBlock { eprintln!("paired catalogue creation: {error}"); }
+                    false
+                }
+            };
         }
     };
     let stage = async {
@@ -163,6 +201,7 @@ async fn run(
     tokio::select! {
         result = stage => result.map_err(Into::into),
         result = report_catalogue => result.map_err(Into::into),
+        result = deliver_catalogue => result.map_err(Into::into),
         _ = socket => Ok(()),
     }
 }

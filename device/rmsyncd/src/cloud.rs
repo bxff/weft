@@ -3030,9 +3030,13 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(crate) async fn bounded_json<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: usize,
 ) -> Option<T> {
+    serde_json::from_slice(&bounded_body(response, limit).await?).ok()
+}
+
+async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|len| len > limit as u64)
@@ -3046,7 +3050,7 @@ pub(crate) async fn bounded_json<T: serde::de::DeserializeOwned>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).ok()
+    Some(bytes)
 }
 
 #[derive(Clone, Copy)]

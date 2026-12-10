@@ -4811,7 +4811,9 @@ export class CloudStore {
   readRecoveryPage(
     user: string, doc: string, page: string,
     knownNative: string | null, ifNoneMatch: string | null,
-    { assetPresenceOnly = false, omitNativeBytes = false }: { assetPresenceOnly?: boolean; omitNativeBytes?: boolean } = {},
+    { assetPresenceOnly = false, omitNativeBytes = false, verifyNativeAssets = false }: {
+      assetPresenceOnly?: boolean; omitNativeBytes?: boolean; verifyNativeAssets?: boolean;
+    } = {},
   ) {
     return this.db.transaction(() => {
       const snapshot = this.latestSnapshotRow(user, doc, page);
@@ -4839,13 +4841,27 @@ export class CloudStore {
         `"${sha256hex(Buffer.from(JSON.stringify([revision, nativeSha256, assetRevision, overlay, digests])))}"`;
       let etag = etagFor();
       if (!hasLegacyAsset && knownNative === nativeSha256 && ifNoneMatch === etag) return { etag, body: null };
-      const { required, missingAssets } = referencedImageFiles(RmDocument.parse(native));
+      const document = RmDocument.parse(native);
+      if (verifyNativeAssets && document.blocks.some(block => block.type === "raw" &&
+          (block.blockType === BlockType.SceneImageItem || block.blockType === BlockType.SceneImageInfo ||
+            block.blockType === BlockType.SceneGroupItem))) return null;
+      const { required, missingAssets } = referencedImageFiles(document);
+      if (verifyNativeAssets && [...required].some(file => !validAssetFilename(file))) return null;
       const assets = [];
       const legacyDigests = [];
       for (const row of rows) {
         // Export preflight only needs to know whether the referenced row exists.
         if (!required.delete(row.file) || assetPresenceOnly) continue;
-        const digest = this.assetDigest(user, doc, page, row);
+        const exactBytes = verifyNativeAssets ? this.getAsset(user, doc, page, row.file) : null;
+        if (verifyNativeAssets && !exactBytes) {
+          missingAssets.add(row.file);
+          continue;
+        }
+        const digest = exactBytes ? sha256hex(exactBytes) : this.assetDigest(user, doc, page, row);
+        if (verifyNativeAssets && row.etag && row.etag !== digest) {
+          missingAssets.add(row.file);
+          continue;
+        }
         if (!row.etag) legacyDigests.push(digest);
         assets.push({ name: row.file, sha256: digest });
       }
@@ -6571,6 +6587,84 @@ export class CloudStore {
         return [{ doc: doc.id, source: source.parent, destination, sourceSha256: source.sha256, stamp }];
       });
     }).immediate();
+  }
+
+  readPairedCreations(user: string, token: string, deviceKey: string, base: string | null, scope: string | null, docId?: string) {
+    return this.db.transaction(() => {
+      const inventory = this.deviceInventoryState(user, token);
+      if (!inventory?.paired || inventory.revision !== base || scope !== this.syncExclusionsRevision(user) ||
+          this.isAccountFenced(user)) return { status: "stale" } as const;
+      const row = this.db.query<{ json: string; retired: string }, [string]>(
+        "SELECT json, retired_notebook_pages AS retired FROM documents WHERE user_id=?",
+      ).get(user);
+      const catalogue = nativeOriginCatalogue(row?.json ?? "");
+      const documents = [...catalogue.values()].filter(entry => entry !== null);
+      const excluded = this.catalogueExclusions(documents, new Set(this.getSyncExclusions(user)));
+      const known = this.deviceManifest(user, deviceKey);
+      const unavailable = this.retentionStates(user);
+      const uuid = (value: unknown): value is string =>
+        typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+      const depth = (id: string) => {
+        const visited = new Set<string>();
+        for (let current = id; current !== ""; ) {
+          const entry = catalogue.get(current);
+          if (!uuid(current) || !entry || entry.deleted || excluded.has(current) ||
+              Object.hasOwn(unavailable, current) || (current !== id && entry.type !== "folder") ||
+              visited.has(current) || typeof entry.parent !== "string") return null;
+          visited.add(current);
+          current = entry.parent;
+        }
+        return visited.size;
+      };
+      const candidate = (id: string) => {
+        const document = catalogue.get(id) as (NativeOriginCatalogueEntry & {
+          pdfPageMapVerified?: boolean; importedPdfSha256?: string; importedPdfPageCount?: number;
+          pages: { id: string; deleted?: boolean; fileIndex?: number }[];
+        }) | null | undefined;
+        if (!document || known.has(id)) return null;
+        const level = depth(id);
+        if (level === null) return null;
+        if (document.type === "folder" || document.type === "notebook") return { document, level };
+        if (document.type !== "pdf" || document.pdfPageMapVerified !== true) return null;
+        const imported = this.importedPdf(user, id);
+        const source = this.getFileRef(user, id);
+        const recorded = this.sourceRow(user, id);
+        if (!imported || !source || source.mime !== "application/pdf" || source.size <= 0 ||
+            source.size !== recorded?.size ||
+            !/^[a-f0-9]{64}$/.test(imported.pdf_sha256) || source.etag !== imported.pdf_sha256 ||
+            document.importedPdfSha256 !== imported.pdf_sha256 || document.importedPdfPageCount !== imported.pdf_pages) return null;
+        return { document, level, source: { sha256: imported.pdf_sha256, size: source.size } };
+      };
+      if (docId === undefined) {
+        const ready = documents.map(({ id }) => candidate(id)).filter(entry => entry !== null);
+        ready.sort((a, b) => a.level - b.level);
+        return { status: "listed", documents: ready.map(({ document }) => document.id) } as const;
+      }
+      const selected = candidate(docId);
+      if (!selected) return { status: "absent" } as const;
+      const pages: { id: string; sha256: string; assets: { name: string; sha256: string }[] }[] = [];
+      if (selected.document.type !== "folder") {
+        const ordered = selected.document.pages;
+        const retired = new Set<string>((JSON.parse(row?.retired ?? "{}") as Record<string, string[]>)[docId]);
+        if (!Array.isArray(ordered) || !ordered.length) return { status: "unsupported" } as const;
+        const seen = new Set<string>();
+        for (const page of ordered) {
+          if (!uuid(page?.id) || page.deleted || retired.has(page.id) || seen.has(page.id)) return { status: "unsupported" } as const;
+          if (selected.source && page.fileIndex !== undefined && (!Number.isSafeInteger(page.fileIndex) ||
+              page.fileIndex < 0 || page.fileIndex >= selected.document.importedPdfPageCount!)) return { status: "unsupported" } as const;
+          seen.add(page.id);
+          const recovered = this.readRecoveryPage(user, docId, page.id, null, null,
+            { omitNativeBytes: true, verifyNativeAssets: true })?.body;
+          // Current browser-created blank pages are seeded with real native
+          // bytes. An absent revision is not evidence of a blank page.
+          if (!recovered || !Array.isArray(recovered.overlay.shapes) || recovered.overlay.shapes.length ||
+              recovered.missingAssets.length) return { status: "unsupported" } as const;
+          pages.push({ id: page.id, sha256: recovered.nativeSha256, assets: recovered.assets });
+        }
+      }
+      const { document, source } = selected;
+      return { status: "ready", manifest: { document, pages, ...(source && { source }) } } as const;
+    })();
   }
 
   /** True when ANY device's manifest contains this doc (device-backed). */
