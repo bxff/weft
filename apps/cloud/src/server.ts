@@ -1420,7 +1420,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
       const pairedCreation = /^\/api\/paired\/creations(?:\/([^/]+))?$/.exec(path);
       if (pairedCreation && req.method === "GET") {
-        const headers = { "cache-control": "private, no-store" };
+        const mode = req.headers.get("x-weft-first-delivery");
+        const bootstrap = mode === "bootstrap" && pairedCreation[1] === undefined;
+        const firstDelivery = mode === "1" || bootstrap;
+        const headers = { "cache-control": "private, no-store", ...(firstDelivery && { "x-weft-first-delivery": "1" }) };
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         const device = token ? deviceKeyOf(req) : null;
         if (!token || !device) return json({ error: "requires device" }, 403, headers);
@@ -1428,9 +1431,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (id !== undefined && !isAuthority(id)) return json({ error: "invalid document" }, 400, headers);
         const expected = id === undefined ? null : req.headers.get("if-match");
         const result = store.readPairedCreations(user, token, device, req.headers.get("x-weft-inventory-base"),
-          req.headers.get("x-weft-catalogue-exclusions"), id);
+          req.headers.get("x-weft-catalogue-exclusions"), id, firstDelivery, bootstrap);
         if (result.status === "stale") return json({ error: "stale-inventory" }, 409, headers);
-        if (result.status === "listed") return json({ documents: result.documents }, 200, headers);
+        if (result.status === "listed") return json({ documents: result.documents, ...(result.knownDigests && { knownDigests: result.knownDigests }) }, 200, headers);
         if (result.status !== "ready") {
           if (expected !== null) return json({ error: "creation changed" }, 412, headers);
           return result.status === "absent" ? json({ error: "creation unavailable" }, 404, headers)

@@ -17,15 +17,7 @@ pub(crate) fn recovery_seed(
     journal: &Path,
     epoch: &str,
 ) -> io::Result<StockRecovery> {
-    let observed = CaptureDirectory::open(&migration.observed)?;
-    let bytes = read_small(&observed.file, OsStr::new(MANIFEST), MANIFEST_LIMIT)?;
-    if sha256_hex(&bytes) != migration.observed_sha256 {
-        return Err(invalid("stock recovery migration digest changed"));
-    }
-    let record: Migration = serde_json::from_slice(&bytes)?;
-    if record.version != 1 {
-        return Err(invalid("unsupported stock recovery migration version"));
-    }
+    let record = read_pinned_manifest(&migration.observed, &migration.observed_sha256)?;
     let journal = directory(journal)?;
     let plan = format!("{}-{}", migration.base_sha256, migration.observed_sha256);
     let mut recovery =
@@ -58,6 +50,29 @@ pub(crate) fn recovery_seed(
         recovery.remember(&path, entry_sha(&after), &scope);
     }
     Ok(recovery)
+}
+
+pub(crate) fn retained_document_ids(migration: &StockMigration) -> io::Result<HashSet<String>> {
+    let base = read_pinned_manifest(&migration.base, &migration.base_sha256)?;
+    let observed = read_pinned_manifest(&migration.observed, &migration.observed_sha256)?;
+    Ok(base
+        .documents
+        .into_keys()
+        .chain(observed.documents.into_keys())
+        .collect())
+}
+
+fn read_pinned_manifest(path: &Path, expected: &str) -> io::Result<Migration> {
+    let root = CaptureDirectory::open(path)?;
+    let bytes = read_small(&root.file, OsStr::new(MANIFEST), MANIFEST_LIMIT)?;
+    if sha256_hex(&bytes) != expected {
+        return Err(invalid("stock migration digest changed"));
+    }
+    let record: Migration = serde_json::from_slice(&bytes)?;
+    if record.version != 1 {
+        return Err(invalid("unsupported stock migration version"));
+    }
+    Ok(record)
 }
 
 fn entry_sha(entry: &Entry) -> Option<&str> {

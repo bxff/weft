@@ -1,5 +1,5 @@
 use super::*;
-use crate::native_capture::rename_new_between;
+use crate::native_capture::{check_directory_path, rename_new_between};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::os::unix::fs::MetadataExt;
@@ -90,6 +90,7 @@ impl StagedCreation {
             if !authorize()
                 || !store.permitted_parent(doc, parent, excluded)
                 || present(&destination.join(&metadata))?
+                || has_native_removal_marker(destination, doc)?
             {
                 return Err(held());
             }
@@ -109,6 +110,8 @@ impl StagedCreation {
         let to = open_directory(destination)?;
         for ((source, name, _), inside_stage) in self.parts(doc).iter().zip(staged) {
             if inside_stage {
+                check_directory_path(&from, stage)?;
+                check_directory_path(&to, destination)?;
                 allowed()?;
                 rename_new_between(&from, OsStr::new(source), &to, OsStr::new(name))?;
             }
@@ -122,10 +125,12 @@ impl StagedCreation {
         {
             return Err(held());
         }
-        allowed()?;
         if file_stamp(&stage.join("metadata"))? != self.metadata {
             return Err(held());
         }
+        check_directory_path(&from, stage)?;
+        check_directory_path(&to, destination)?;
+        allowed()?;
         rename_new_between(&from, OsStr::new("metadata"), &to, OsStr::new(&metadata))?;
         to.sync_all()?;
         from.sync_all()
@@ -156,6 +161,8 @@ impl StagedCreation {
         let to = open_directory(stage)?;
         for ((source, name, part), inside_stage) in self.parts(doc).iter().zip(staged).rev() {
             if part.is_some() && !inside_stage {
+                check_directory_path(&from, destination)?;
+                check_directory_path(&to, stage)?;
                 allowed()?;
                 rename_new_between(&from, OsStr::new(name), &to, OsStr::new(source))?;
             }
@@ -202,6 +209,9 @@ impl Store {
         if !crate::stock_intake::uuid(doc) || present(&self.xochitl_dir.join(doc))? {
             return Ok(false);
         }
+        if has_native_removal_marker(&self.xochitl_dir, doc)? {
+            return Ok(false);
+        }
         for suffix in ["metadata", "content", "local", "pdf", "epub", "pagedata"] {
             if present(&self.xochitl_dir.join(format!("{doc}.{suffix}")))? {
                 return Ok(false);
@@ -228,6 +238,15 @@ impl Store {
             },
         )
     }
+}
+
+fn has_native_removal_marker(root: &Path, doc: &str) -> io::Result<bool> {
+    for suffix in ["tombstone", "cloudarchive", "dirty"] {
+        if present(&root.join(format!("{doc}.{suffix}")))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn book_members(path: &Path) -> io::Result<String> {
@@ -314,6 +333,14 @@ mod tests {
         let allowed = HashSet::new();
         let content = native.join(format!("{doc}.content"));
         let metadata_path = native.join(format!("{doc}.metadata"));
+        let tombstone = native.join(format!("{doc}.tombstone"));
+        fs::write(&tombstone, b"deleted").unwrap();
+        assert!(!store.paired_document_paths_absent(doc).unwrap());
+        assert!(pending
+            .publish(&store, doc, "", &stage, &allowed, || true)
+            .is_err());
+        assert!(!native.join(doc).exists());
+        fs::remove_file(tombstone).unwrap();
 
         assert_eq!(
             pending

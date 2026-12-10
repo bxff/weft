@@ -25,6 +25,8 @@ type StockPublication<'a> = (
     &'a tokio::sync::mpsc::Sender<Vec<crate::stock_broker::StockWrite>>,
 );
 #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+type FirstDelivery<'a> = (&'a crate::stock_broker::PageNotifications, &'a Path, &'a HashSet<String>);
+#[cfg(all(feature = "paired-broker", target_os = "linux"))]
 use crate::native_capture::{free_bytes, open_separate_capture_directory, STOCK_FREE_RESERVE};
 use crate::stock_intake::uuid;
 #[cfg(all(test, feature = "paired-broker", target_os = "linux"))]
@@ -39,9 +41,10 @@ pub(crate) async fn stage(
     notifications: Option<&crate::stock_broker::PageNotifications>,
     recovery_home: Option<&Path>,
     stock: Option<StockPublication<'_>>,
+    first: Option<FirstDelivery<'_>>,
 ) -> ! {
     loop {
-        if let Err(error) = run(library, config_path, notifications, recovery_home, stock).await {
+        if let Err(error) = run(library, config_path, notifications, recovery_home, stock, first).await {
             eprintln!("paired inbox: {error}; retrying");
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -55,6 +58,7 @@ async fn run(
     notifications: Option<&crate::stock_broker::PageNotifications>,
     recovery_home: Option<&Path>,
     stock: Option<StockPublication<'_>>,
+    first: Option<FirstDelivery<'_>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config_bytes = fs::read(config_path)?;
     let mut config: CloudConfig = serde_json::from_slice(&config_bytes)?;
@@ -70,12 +74,14 @@ async fn run(
     let boundary = open_separate_capture_directory(&pairing, library)?;
     let catalogue_path = pairing.join("catalogue-state.json");
     let move_journal = pairing.join("catalogue-moves");
-    let creation_journal = pairing.join("catalogue-creations");
+    let creation_journal = pairing.join(if first.is_some() { "first-creations" } else { "catalogue-creations" });
     let page_list_journal = pairing.join(page_lists::DIRECTORY);
     if notifications.is_some() {
         crate::stock_observer::private_directory(&move_journal)?;
-        creations::prepare(&creation_journal)?;
         creations::prepare(&page_list_journal)?;
+    }
+    if first.is_some() || notifications.is_some() {
+        creations::prepare(&creation_journal)?;
     }
     let mut cloud = CloudState {
         recovery_root: Some(pairing),
@@ -115,7 +121,7 @@ async fn run(
     let (creation_scope, mut creation_updates) = tokio::sync::watch::channel(None::<(String, HashSet<String>)>);
     let mut page_list_updates = creation_updates.clone();
     let report_catalogue = async {
-        let Some(link) = notifications else { return std::future::pending().await };
+        let Some(link) = notifications.or_else(|| first.map(|(link, _, _)| link)) else { return std::future::pending().await };
         let identity = cloud_identity(&config);
         let mut inventory = publication::read_json::<CloudState>(&catalogue_path, RECOVERY_RESPONSE_LIMIT)
             .ok().flatten().filter(|state| state.cloud_identity == identity)
@@ -128,6 +134,16 @@ async fn run(
                 return Err(io::Error::other("Weft pairing changed"));
             }
             if !link.is_live() || free_bytes(&boundary)? <= STOCK_FREE_RESERVE {
+                creation_scope.send_replace(None);
+                continue;
+            }
+            if first.is_some() {
+                let excluded = fetch_exclusions(&client, &config).await;
+                let revision = client.head(format!("{}/api/paired/catalogue", config.url))
+                    .header("x-device-token", &config.token).send().await.ok()
+                    .filter(|reply| reply.status().is_success())
+                    .and_then(|reply| inventory_revision(&reply));
+                creation_scope.send_replace(revision.zip(excluded));
                 continue;
             }
             if let Some(excluded) = fetch_exclusions(&client, &config).await {
@@ -156,7 +172,11 @@ async fn run(
     // Source downloads may take longer than a catalogue refresh. Keep them
     // off the folder-move and page loops.
     let deliver_catalogue = async {
-        let Some(link) = notifications else { return std::future::pending::<io::Result<()>>().await };
+        let destination = match (first, notifications) {
+            (Some((link, receipts, retained)), _) => creations::Destination::First { link, receipts, retained },
+            (None, Some(link)) => creations::Destination::Shared(link),
+            (None, None) => return std::future::pending::<io::Result<()>>().await,
+        };
         let mut creations = creations::Creations::default();
         let mut more = false;
         loop {
@@ -166,7 +186,7 @@ async fn run(
             let permitted = || same_pairing() && *creation_updates.borrow() == scope;
             let may_stage = || same_pairing() && creation_updates.borrow().as_ref()
                 .is_some_and(|(_, latest_exclusions)| latest_exclusions == excluded);
-            more = match creations.advance(&state.store, link, &client, &config, revision,
+            more = match creations.advance(&state.store, destination, &client, &config, revision,
                 &creation_journal, excluded, &may_stage, &permitted).await {
                 Ok(delivered) => {
                     if delivered { wake.notify_one(); }

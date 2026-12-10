@@ -6776,10 +6776,10 @@ export class CloudStore {
     }).immediate();
   }
 
-  readPairedCreations(user: string, token: string, deviceKey: string, base: string | null, scope: string | null, docId?: string) {
+  readPairedCreations(user: string, token: string, deviceKey: string, base: string | null, scope: string | null, docId?: string, firstDelivery = false, bootstrap = false) {
     return this.db.transaction(() => {
       const inventory = this.deviceInventoryState(user, token);
-      if (!inventory?.paired || inventory.revision !== base || scope !== this.syncExclusionsRevision(user) ||
+      if (!inventory || (!inventory.paired && !firstDelivery) || inventory.revision !== base || scope !== this.syncExclusionsRevision(user) ||
           this.isAccountFenced(user)) return { status: "stale" } as const;
       const row = this.db.query<{ json: string; retired: string }, [string]>(
         "SELECT json, retired_notebook_pages AS retired FROM documents WHERE user_id=?",
@@ -6791,10 +6791,10 @@ export class CloudStore {
       const unavailable = this.retentionStates(user);
       const candidate = (id: string) => {
         const document = catalogue.get(id) as (NativeOriginCatalogueEntry & {
-          pdfPageMapVerified?: boolean; importedPdfSha256?: string; importedPdfPageCount?: number;
+          create?: boolean; pdfPageMapVerified?: boolean; importedPdfSha256?: string; importedPdfPageCount?: number;
           pages: { id: string; deleted?: boolean; fileIndex?: number }[];
         }) | null | undefined;
-        if (!document || known.has(id)) return null;
+        if (!document || known.has(id) || (firstDelivery && document.create !== true)) return null;
         const level = pairedCatalogueDepth(catalogue, id, excluded, unavailable);
         if (level === null) return null;
         if (document.type === "folder" || document.type === "notebook") return { document, level };
@@ -6811,7 +6811,12 @@ export class CloudStore {
       if (docId === undefined) {
         const ready = documents.map(({ id }) => candidate(id)).filter(entry => entry !== null);
         ready.sort((a, b) => a.level - b.level);
-        return { status: "listed", documents: ready.map(({ document }) => document.id) } as const;
+        // Include excluded and unavailable identities in the activation
+        // census without handing the tablet their UUIDs or catalogue names.
+        const knownDigests = bootstrap
+          ? [...catalogue.keys()].map(id => sha256hex(Buffer.from(`${deviceKey}:${id}`)))
+          : undefined;
+        return { status: "listed", documents: ready.map(({ document }) => document.id), knownDigests } as const;
       }
       const selected = candidate(docId);
       if (!selected) return { status: "absent" } as const;

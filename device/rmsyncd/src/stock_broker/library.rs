@@ -86,8 +86,17 @@ impl StockLibrary {
         &self.root
     }
 
+    pub(super) fn editor_path(&self) -> &Path {
+        &self.live
+    }
+
     pub(super) fn editor_directory(&self) -> &File {
         &self.editor_root
+    }
+
+    pub(super) fn editor_key(&self) -> io::Result<String> {
+        let DirectoryId(device, inode) = identity(&self.editor_root.metadata()?);
+        Ok(crate::store::sha256_hex(format!("{device}:{inode}").as_bytes()))
     }
 
     pub(super) fn retention_key(&self) -> io::Result<String> {

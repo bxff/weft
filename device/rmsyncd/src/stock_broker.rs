@@ -22,7 +22,7 @@ pub(crate) struct StockWrite {
 }
 use editor::EditorPeer;
 pub(crate) use editor::EditorProcess;
-use crate::native_capture::migration::{apply_to_stock, recovery_seed, StockMigration};
+use crate::native_capture::migration::{apply_to_stock, recovery_seed, retained_document_ids, StockMigration};
 use crate::stock_observer::StockRecovery;
 use library::StockLibrary;
 use process::{Lease, Session};
@@ -1000,9 +1000,37 @@ pub(crate) struct PageReadiness {
     pub(crate) editor: EditorProcess,
 }
 
+pub(crate) struct EditorCreationPermit {
+    isolation: Arc<Isolation>,
+    admission: Arc<Semaphore>,
+    editor: EditorProcess,
+}
+
+impl EditorCreationPermit {
+    pub(crate) fn is_current(&self) -> bool {
+        let library = &self.isolation.library;
+        !self.admission.is_closed()
+            && self.editor.is_current()
+            && crate::native_capture::check_directory_path(library.editor_directory(), library.editor_path()).is_ok()
+            && library.verify_editor(self.editor.pid()).is_ok()
+    }
+}
+
 impl PageNotifications {
     pub(crate) fn is_live(&self) -> bool {
         !self.admission.is_closed()
+    }
+
+    pub(crate) async fn first_creation(&self) -> Option<EditorCreationPermit> {
+        let ready = self.ready().await?;
+        let iface = self.front.object_server().interface::<_, StockFront>(PATH).await.ok()?;
+        let guard = iface.get().await;
+        let permit = EditorCreationPermit {
+            isolation: guard.0.isolation.clone()?,
+            admission: self.admission.clone(),
+            editor: ready.editor,
+        };
+        permit.is_current().then_some(permit)
     }
 
     pub(crate) async fn ready(&self) -> Option<PageReadiness> {
@@ -1107,6 +1135,7 @@ pub(crate) async fn observe(
     working_copy: Option<&Path>,
     migration: Option<StockMigration>,
     recover_to_relay: bool,
+    create_in_editor: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
@@ -1142,6 +1171,17 @@ pub(crate) async fn observe(
             (Some(delivery), Some((writes, sender)))
         }
         _ => (None, None),
+    };
+    let first_delivery = if create_in_editor {
+        let isolated = isolation.as_ref().ok_or_else(|| io::Error::other("first delivery requires an isolated stock library"))?;
+        let migration = migration.as_ref().ok_or_else(|| io::Error::other("first delivery requires a verified migration"))?;
+        let parent = config.parent().ok_or_else(|| io::Error::other("missing Weft configuration directory"))?;
+        let journal = parent.join(format!("first-delivery-{}", isolated.library.editor_key()?));
+        crate::stock_observer::private_directory(&journal)?;
+        crate::native_capture::open_separate_capture_directory(&journal, library)?;
+        Some((journal, retained_document_ids(migration)?))
+    } else {
+        None
     };
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -1198,7 +1238,7 @@ pub(crate) async fn observe(
                 async {
                     tokio::select! {
                         result = collect => result,
-                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().map(|(writes, sender)| (writes.as_ref(), sender))) => unreachable!(),
+                        _ = crate::cloud::paired::stage(library, config, (publish_pages && sender.is_none()).then_some(&notifications), recovery_home.as_deref(), sender.as_ref().map(|(writes, sender)| (writes.as_ref(), sender)), first_delivery.as_ref().map(|(journal, retained)| (&notifications, journal.as_path(), retained))) => unreachable!(),
                     }
                 },
                 async {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::native_capture::rename_new_between;
-use crate::stock_broker::PageNotifications;
+use crate::stock_broker::{EditorCreationPermit, PageNotifications, PageReadiness};
 use crate::store::{
     atomic_write_durable, sync_directory, valid_asset_filename, Orientation, PageEntry,
     PdfCatalogue, StagedCreation, ZoomInfo,
@@ -69,16 +69,79 @@ struct Pending {
     editor_notified: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Destination<'a> {
+    Shared(&'a PageNotifications),
+    First {
+        link: &'a PageNotifications,
+        receipts: &'a Path,
+        retained: &'a HashSet<String>,
+    },
+}
+
+enum Readiness {
+    Shared(PageReadiness),
+    First(EditorCreationPermit),
+}
+
+impl Readiness {
+    fn permits(&self) -> bool {
+        match self {
+            Self::Shared(ready) => {
+                ready.editor.is_current()
+                    && ready
+                        .install
+                        .as_ref()
+                        .is_some_and(|permit| permit.is_current())
+            }
+            Self::First(permit) => permit.is_current(),
+        }
+    }
+}
+
+impl<'a> Destination<'a> {
+    fn link(self) -> &'a PageNotifications {
+        match self {
+            Self::Shared(link) | Self::First { link, .. } => link,
+        }
+    }
+
+    fn first(self) -> bool {
+        matches!(self, Self::First { .. })
+    }
+
+    async fn readiness(self) -> Option<Readiness> {
+        match self {
+            Self::Shared(link) => link.ready().await.map(Readiness::Shared),
+            Self::First { link, .. } => link.first_creation().await.map(Readiness::First),
+        }
+    }
+}
+
 pub(super) struct Relay<'a> {
     client: &'a reqwest::Client,
     config: &'a CloudConfig,
     revision: &'a str,
     scope: String,
+    first: bool,
+    bootstrap: bool,
 }
 
 impl<'a> Relay<'a> {
-    pub(super) fn new(client: &'a reqwest::Client, config: &'a CloudConfig, revision: &'a str, excluded: &HashSet<String>) -> io::Result<Self> {
-        Ok(Self { client, config, revision, scope: catalogue_scope_digest(excluded)? })
+    pub(super) fn new(
+        client: &'a reqwest::Client,
+        config: &'a CloudConfig,
+        revision: &'a str,
+        excluded: &HashSet<String>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            client,
+            config,
+            revision,
+            scope: catalogue_scope_digest(excluded)?,
+            first: false,
+            bootstrap: false,
+        })
     }
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
         self.client
@@ -87,9 +150,30 @@ impl<'a> Relay<'a> {
     }
 
     pub(super) fn offer(&self, path: &str) -> reqwest::RequestBuilder {
-        self.get(path)
+        let request = self
+            .get(path)
             .header(INVENTORY_BASE, self.revision)
-            .header(CATALOGUE_SCOPE, &self.scope)
+            .header(CATALOGUE_SCOPE, &self.scope);
+        if self.first {
+            request.header(
+                "x-weft-first-delivery",
+                if self.bootstrap && path == LIST {
+                    "bootstrap"
+                } else {
+                    "1"
+                },
+            )
+        } else {
+            request
+        }
+    }
+
+    fn accepts(&self, response: &reqwest::Response) -> bool {
+        !self.first
+            || response
+                .headers()
+                .get("x-weft-first-delivery")
+                .is_some_and(|header| header == "1")
     }
 }
 
@@ -97,6 +181,7 @@ impl<'a> Relay<'a> {
 pub(super) struct Creations {
     after: Option<String>,
     resume_after: Option<String>,
+    first_baseline: Option<HashSet<String>>,
 }
 
 pub(super) fn prepare(directory: &Path) -> io::Result<()> {
@@ -120,7 +205,7 @@ impl Creations {
     pub(super) async fn advance(
         &mut self,
         store: &Store,
-        link: &PageNotifications,
+        destination: Destination<'_>,
         client: &reqwest::Client,
         config: &CloudConfig,
         revision: &str,
@@ -129,17 +214,35 @@ impl Creations {
         may_stage: &impl Fn() -> bool,
         same_pairing: &impl Fn() -> bool,
     ) -> io::Result<bool> {
-        let relay = Relay::new(client, config, revision, excluded)?;
+        let mut relay = Relay::new(client, config, revision, excluded)?;
+        relay.first = destination.first();
+        let baseline_path = directory.join("first-baseline-v1.json");
+        if relay.first && self.first_baseline.is_none() {
+            self.first_baseline = publication::read_json(&baseline_path, MANIFEST_LIMIT)?;
+        }
+        relay.bootstrap = relay.first && self.first_baseline.is_none();
         let mut pending = fs::read_dir(directory)?
             .filter_map(Result::ok)
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|id| uuid(id))
             .collect::<Vec<_>>();
         pending.sort_unstable();
-        for doc in after(&pending, self.resume_after.as_deref()).take(4) {
+        for doc in after(&pending, self.resume_after.as_deref())
+            .filter(|_| !relay.bootstrap)
+            .take(4)
+        {
             self.resume_after = Some(doc.clone());
-            if let Err(error) =
-                resume(&relay, store, link, directory, doc, excluded, same_pairing).await
+            if let Err(error) = resume(
+                &relay,
+                store,
+                destination,
+                directory,
+                doc,
+                excluded,
+                self.first_baseline.as_ref(),
+                same_pairing,
+            )
+            .await
             {
                 if error.kind() != io::ErrorKind::WouldBlock {
                     eprintln!("paired creation recovery: {error}");
@@ -148,12 +251,14 @@ impl Creations {
         }
 
         let reply = relay.offer(LIST).send().await.map_err(io::Error::other)?;
-        if !reply.status().is_success() {
+        if !reply.status().is_success() || !relay.accepts(&reply) {
             return Ok(false);
         }
         #[derive(Deserialize)]
         struct Catalogue {
             documents: Vec<String>,
+            #[serde(rename = "knownDigests")]
+            known_digests: Option<HashSet<String>>,
         }
         let Some(mut catalogue) = bounded_json::<Catalogue>(reply, MANIFEST_LIMIT).await else {
             return Ok(false);
@@ -161,25 +266,70 @@ impl Creations {
         catalogue
             .documents
             .retain(|doc| uuid(doc) && !excluded.contains(doc));
+        if let Destination::First { retained, .. } = destination {
+            if relay.bootstrap {
+                let Some(digests) = catalogue
+                    .known_digests
+                    .filter(|digests| digests.iter().all(|digest| recovery::is_digest(digest)))
+                else {
+                    return Err(unavailable());
+                };
+                if !may_stage() {
+                    return Ok(false);
+                }
+                let bytes = serde_json::to_vec(&digests)?;
+                if bytes.len() > MANIFEST_LIMIT {
+                    return Err(unavailable());
+                }
+                atomic_write_durable(&baseline_path, &bytes)?;
+                self.first_baseline = Some(digests);
+                return Ok(true);
+            }
+            let baseline = self
+                .first_baseline
+                .as_ref()
+                .expect("initialized creation baseline");
+            catalogue
+                .documents
+                .retain(|doc| !known_before(&relay, doc, retained, baseline));
+        }
         for doc in after(&catalogue.documents, self.after.as_deref()).take(4) {
             self.after = Some(doc.clone());
-            if occupied(&directory.join(doc))? || !store.paired_document_paths_absent(doc)? {
+            if occupied(&directory.join(doc))? {
                 continue;
             }
-            let Some(ready) = link.ready().await else {
+            if let Destination::First { receipts, .. } = destination {
+                let receipt = receipts.join(doc);
+                if occupied(&receipt)? {
+                    continue;
+                }
+                if !store.paired_document_paths_absent(doc)? {
+                    if may_stage() {
+                        atomic_write_durable(&receipt, br#""occupied""#)?;
+                    }
+                    continue;
+                }
+            } else if !store.paired_document_paths_absent(doc)? {
+                continue;
+            }
+            let Some(ready) = destination.readiness().await else {
                 return Ok(false);
             };
-            if !may_stage()
-                || !ready.editor.is_current()
-                || !ready
-                    .install
-                    .as_ref()
-                    .is_some_and(|permit| permit.is_current())
-            {
+            if !may_stage() || !ready.permits() {
                 return Ok(false);
             }
             if stage(&relay, store, directory, doc, excluded, may_stage).await? {
-                resume(&relay, store, link, directory, doc, excluded, same_pairing).await?;
+                resume(
+                    &relay,
+                    store,
+                    destination,
+                    directory,
+                    doc,
+                    excluded,
+                    self.first_baseline.as_ref(),
+                    same_pairing,
+                )
+                .await?;
                 return Ok(true);
             }
         }
@@ -187,7 +337,10 @@ impl Creations {
     }
 }
 
-pub(super) fn after<'a>(documents: &'a [String], previous: Option<&str>) -> impl Iterator<Item = &'a String> {
+pub(super) fn after<'a>(
+    documents: &'a [String],
+    previous: Option<&str>,
+) -> impl Iterator<Item = &'a String> {
     let start = previous
         .and_then(|previous| documents.iter().position(|id| id == previous))
         .map_or(0, |index| index + 1);
@@ -207,10 +360,12 @@ async fn stage(
         .send()
         .await
         .map_err(io::Error::other)?;
-    if !reply.status().is_success() {
+    if !reply.status().is_success() || !relay.accepts(&reply) {
         return Ok(false);
     }
-    let Some((etag, offer)) = decode_offer::<Offer>(reply).await? else { return Ok(false); };
+    let Some((etag, offer)) = decode_offer::<Offer>(reply).await? else {
+        return Ok(false);
+    };
     if offer.document.id != doc
         || !store.permitted_parent(doc, &offer.document.parent, excluded)
         || !same_pairing()
@@ -404,13 +559,27 @@ impl Offer {
     }
 }
 
+fn known_before(
+    relay: &Relay<'_>,
+    doc: &str,
+    retained: &HashSet<String>,
+    baseline: &HashSet<String>,
+) -> bool {
+    let device = crate::store::sha256_hex(relay.config.token.as_bytes());
+    retained.contains(doc)
+        || baseline.contains(&crate::store::sha256_hex(
+            format!("{device}:{doc}").as_bytes(),
+        ))
+}
+
 async fn resume(
     relay: &Relay<'_>,
     store: &Store,
-    link: &PageNotifications,
+    destination: Destination<'_>,
     directory: &Path,
     doc: &str,
     excluded: &HashSet<String>,
+    baseline: Option<&HashSet<String>>,
     same_pairing: &impl Fn() -> bool,
 ) -> io::Result<()> {
     let stage = directory.join(doc);
@@ -418,20 +587,21 @@ async fn resume(
     let Some(mut pending) = publication::read_json::<Pending>(&record, 4096)? else {
         return Ok(());
     };
-    let Some(ready) = link.ready().await else {
+    let Some(ready) = destination.readiness().await else {
         return Ok(());
     };
-    let permit = || {
-        same_pairing()
-            && link.is_live()
-            && ready.editor.is_current()
-            && ready
-                .install
-                .as_ref()
-                .is_some_and(|permit| permit.is_current())
-    };
+    let link = destination.link();
+    let permit = || same_pairing() && link.is_live() && ready.permits();
     if !permit() {
         return Ok(());
+    }
+    if let Destination::First { receipts, .. } = destination {
+        let expected = creation_claim(&pending)?;
+        if publication::read_json::<String>(&receipts.join(doc), 4096)?
+            .is_some_and(|receipt| receipt != expected)
+        {
+            return Ok(());
+        }
     }
     let live_metadata = store.xochitl_dir.join(format!("{doc}.metadata"));
     // The private metadata source can disappear only through the last
@@ -440,7 +610,32 @@ async fn resume(
         pending.publish_started && !occupied(&stage.join("metadata"))? && occupied(&live_metadata)?;
     if !pending.published && !consumed_metadata && !pending.files.is_published(store, doc) {
         if occupied(&live_metadata)? {
+            if let Destination::First { receipts, .. } = destination {
+                let receipt = receipts.join(doc);
+                if permit() && !occupied(&receipt)? {
+                    atomic_write_durable(&receipt, br#""occupied""#)?;
+                }
+            }
             return complete(&stage, directory, &permit);
+        }
+        if let Destination::First {
+            retained, receipts, ..
+        } = destination
+        {
+            let Some(baseline) = baseline else {
+                return Ok(());
+            };
+            if known_before(relay, doc, retained, baseline) {
+                return withdraw_unpublished(
+                    store,
+                    directory,
+                    doc,
+                    &stage,
+                    &pending,
+                    Some(receipts),
+                    &permit,
+                );
+            }
         }
         let confirmed = relay
             .offer(&format!("{LIST}/{doc}"))
@@ -448,18 +643,29 @@ async fn resume(
             .send()
             .await
             .map_err(io::Error::other)?;
+        if !relay.accepts(&confirmed) {
+            return Ok(());
+        }
         match confirmed.status() {
-            reqwest::StatusCode::PRECONDITION_FAILED => {
-                if !pending.files.is_private(doc, &stage) {
-                    pending.files.withdraw(store, doc, &stage, &permit)?;
-                }
-                return complete(&stage, directory, &permit);
+            status if status == reqwest::StatusCode::PRECONDITION_FAILED
+                || (relay.first && status == reqwest::StatusCode::NOT_FOUND) =>
+            {
+                let receipts = match destination {
+                    Destination::First { receipts, .. } => Some(receipts),
+                    Destination::Shared(_) => None,
+                };
+                return withdraw_unpublished(
+                    store, directory, doc, &stage, &pending, receipts, &permit,
+                );
             }
             reqwest::StatusCode::OK if tag(&confirmed).as_ref() == Some(&pending.etag) => (),
             _ => return Ok(()),
         }
         if !permit() {
             return Ok(());
+        }
+        if let Destination::First { receipts, .. } = destination {
+            claim(&receipts.join(doc), &pending)?;
         }
         pending.publish_started = true;
         atomic_write_durable(&record, &serde_json::to_vec(&pending)?)?;
@@ -487,6 +693,9 @@ async fn resume(
         pending.editor_notified = true;
         atomic_write_durable(&record, &serde_json::to_vec(&pending)?)?;
     }
+    if destination.first() {
+        return complete(&stage, directory, &permit);
+    }
     if matches!(
         tokio::time::timeout(Duration::from_secs(3), link.stock(doc, still_current)).await,
         Ok(Ok(()))
@@ -496,7 +705,56 @@ async fn resume(
     Ok(())
 }
 
-pub(super) fn complete(stage: &Path, directory: &Path, permit: impl FnOnce() -> bool) -> io::Result<()> {
+fn withdraw_unpublished(
+    store: &Store,
+    directory: &Path,
+    doc: &str,
+    stage: &Path,
+    pending: &Pending,
+    receipts: Option<&Path>,
+    permit: &impl Fn() -> bool,
+) -> io::Result<()> {
+    if !pending.files.is_private(doc, stage) {
+        pending.files.withdraw(store, doc, stage, permit)?;
+    }
+    if let Some(receipts) = receipts {
+        if permit() && pending.files.is_private(doc, stage) {
+            let receipt = receipts.join(doc);
+            let expected = creation_claim(pending)?;
+            if publication::read_json::<String>(&receipt, 4096)?.as_ref() == Some(&expected) {
+                fs::remove_file(&receipt)?;
+                sync_directory(receipts)?;
+            }
+        }
+    }
+    complete(stage, directory, permit)
+}
+
+fn creation_claim(pending: &Pending) -> io::Result<String> {
+    Ok(crate::store::sha256_hex(&serde_json::to_vec(&(
+        &pending.etag,
+        &pending.parent,
+        &pending.files,
+    ))?))
+}
+
+fn claim(path: &Path, pending: &Pending) -> io::Result<()> {
+    let expected = creation_claim(pending)?;
+    match publication::read_json::<String>(path, 4096)? {
+        Some(saved) if saved == expected => Ok(()),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "native creation already claimed",
+        )),
+        None => atomic_write_durable(path, &serde_json::to_vec(&expected)?),
+    }
+}
+
+pub(super) fn complete(
+    stage: &Path,
+    directory: &Path,
+    permit: impl FnOnce() -> bool,
+) -> io::Result<()> {
     if permit() {
         fs::remove_dir_all(stage)?;
         sync_directory(directory)?;
@@ -555,10 +813,18 @@ pub(super) async fn download(
     Ok(())
 }
 
-pub(super) async fn decode_offer<T: serde::de::DeserializeOwned>(reply: reqwest::Response) -> io::Result<Option<(String, T)>> {
-    let Some(etag) = tag(&reply) else { return Ok(None); };
-    let Some(body) = bounded_body(reply, MANIFEST_LIMIT).await else { return Ok(None); };
-    if etag != format!("\"{}\"", crate::store::sha256_hex(&body)) { return Ok(None); }
+pub(super) async fn decode_offer<T: serde::de::DeserializeOwned>(
+    reply: reqwest::Response,
+) -> io::Result<Option<(String, T)>> {
+    let Some(etag) = tag(&reply) else {
+        return Ok(None);
+    };
+    let Some(body) = bounded_body(reply, MANIFEST_LIMIT).await else {
+        return Ok(None);
+    };
+    if etag != format!("\"{}\"", crate::store::sha256_hex(&body)) {
+        return Ok(None);
+    }
     Ok(Some((etag, serde_json::from_slice(&body)?)))
 }
 
@@ -604,4 +870,51 @@ fn unavailable() -> io::Error {
         io::ErrorKind::WouldBlock,
         "paired creation payload unavailable",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::sha256_hex;
+
+    #[test]
+    fn first_delivery_respects_old_ids_and_only_reuses_the_same_claim() {
+        const OLD: &str = "11111111-1111-4111-a111-111111111111";
+        const NEW: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let config = CloudConfig {
+            url: "http://localhost".into(),
+            token: "fixture".into(),
+        };
+        let client = reqwest::Client::new();
+        let empty = HashSet::new();
+        let relay = Relay::new(&client, &config, "0", &empty).unwrap();
+        let digest =
+            sha256_hex(format!("{}:{OLD}", sha256_hex(config.token.as_bytes())).as_bytes());
+        let baseline = HashSet::from([digest]);
+        assert!(known_before(&relay, OLD, &empty, &baseline));
+        assert!(!known_before(&relay, NEW, &empty, &baseline));
+        assert!(known_before(
+            &relay,
+            NEW,
+            &HashSet::from([NEW.into()]),
+            &baseline
+        ));
+
+        let fixture = tempfile::tempdir().unwrap();
+        fs::write(fixture.path().join("metadata"), b"new entry").unwrap();
+        let receipt = fixture.path().join("receipt");
+        let mut pending = Pending {
+            etag: "first".into(),
+            parent: String::new(),
+            files: StagedCreation::record(fixture.path(), false, false).unwrap(),
+            publish_started: false,
+            published: false,
+            editor_notified: false,
+        };
+        claim(&receipt, &pending).unwrap();
+        pending.publish_started = true;
+        claim(&receipt, &pending).unwrap();
+        pending.etag = "replacement".into();
+        assert!(claim(&receipt, &pending).is_err());
+    }
 }
