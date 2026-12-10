@@ -90,6 +90,7 @@ struct StockEndpoint {
     auth_acknowledged: watch::Sender<Handoff>,
     cloud_ack: watch::Sender<Option<zbus::message::Sequence>>,
     resume_auth: Option<bool>,
+    applied_protocol: Mutex<Option<u32>>,
 }
 
 enum Backend {
@@ -104,6 +105,7 @@ struct StockBroker {
     admission: Arc<Semaphore>,
     auth_sequence: std::sync::Mutex<Option<zbus::message::Sequence>>,
     forward_auth: Mutex<()>,
+    editor_protocol: std::sync::Mutex<Option<u32>>,
     isolation: Option<Arc<Isolation>>,
 }
 
@@ -167,13 +169,39 @@ impl StockBroker {
         .map_err(|_| fdo::Error::Failed("stock sync request timed out".into()))?
     }
     async fn stock_cloud_sync(&self, backend: &StockEndpoint) -> fdo::Result<()> {
-        if *backend.auth_acknowledged.borrow() != Handoff::Token || self.admission.is_closed() {
+        let Some(cloud) = self.isolation.as_ref().and_then(|scope| scope.cloud.as_ref()) else {
             return Ok(());
-        }
-        let work: Work = (Vec::new(), Vec::new(), Vec::new(), false);
+        };
         tokio::time::timeout(Duration::from_secs(3), async {
+            let mut applied = backend.applied_protocol.lock().await;
+            let mut acknowledged = backend.cloud_ack.subscribe();
+            let generation = *acknowledged.borrow_and_update();
+            let is_current = || generation.is_some()
+                && *backend.auth_acknowledged.borrow() == Handoff::Token
+                && *backend.cloud_ack.borrow() == generation
+                && !self.admission.is_closed();
+            if !is_current() {
+                return Ok(());
+            }
+            let protocol = *self.editor_protocol.lock().expect("editor protocol lock");
             let proxy = Proxy::new(&backend.connection, backend.owner.as_str(), PATH, IFACE).await?;
-            proxy.call::<_, _, ()>("execute", &(work,)).await
+            if !is_current() {
+                return Ok(());
+            }
+            if let Some(flag) = protocol.filter(|_| protocol != *applied) {
+                proxy.call::<_, _, ()>("setProtocolFlag", &(flag,)).await?;
+                *applied = protocol;
+            }
+            if !is_current() || cloud.check_files().is_err() {
+                return Ok(());
+            }
+            let work: Work = (Vec::new(), Vec::new(), Vec::new(), false);
+            let args = (work,);
+            tokio::select! {
+                biased;
+                _ = acknowledged.changed() => Ok(()),
+                result = proxy.call::<_, _, ()>("execute", &args) => result,
+            }
         }).await
             .map_err(|_| fdo::Error::Failed("stock cloud request timed out".into()))?
             .map_err(|_| fdo::Error::Failed("stock cloud request failed".into()))
@@ -229,6 +257,10 @@ impl StockBroker {
     }
     #[zbus(name = "setProtocolFlag")]
     async fn set_protocol_flag(&self, value: u32) -> fdo::Result<()> {
+        if self.isolation.as_ref().is_some_and(|isolated| isolated.cloud.is_some()) {
+            *self.editor_protocol.lock().expect("editor protocol lock") = Some(value);
+            return Ok(());
+        }
         self.send("setProtocolFlag", (value,)).await
     }
 
@@ -861,6 +893,7 @@ impl Broker {
             auth_acknowledged: auth,
             cloud_ack,
             resume_auth,
+            applied_protocol: Mutex::default(),
         });
         drop(backend);
         if resume_auth.is_none() && cloud.is_none() {
@@ -1144,6 +1177,7 @@ async fn attach_front(
                 admission: admission.clone(),
                 auth_sequence: std::sync::Mutex::default(),
                 forward_auth: Mutex::default(),
+                editor_protocol: std::sync::Mutex::default(),
                 isolation: isolation.clone(),
             }),
         )
