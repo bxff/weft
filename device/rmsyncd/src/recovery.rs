@@ -120,7 +120,7 @@ pub(crate) fn load(dir: &Path) -> Option<Checkpoint> {
     .then_some(saved)
 }
 
-const STORAGE_LIMIT: u64 = 256 * 1024 * 1024;
+pub(crate) const STORAGE_LIMIT: u64 = 256 * 1024 * 1024;
 
 fn disk_bytes(path: &Path) -> io::Result<u64> {
     let meta = match std::fs::symlink_metadata(path) {
@@ -154,13 +154,23 @@ impl Budget {
         })
     }
 
-    fn write<T>(
+    pub(crate) fn fits(&self, bytes: u64) -> bool {
+        self.used.saturating_add(bytes) <= self.limit
+    }
+
+    pub(crate) fn recount(&mut self, root: &Path) -> io::Result<()> {
+        let bytes = disk_bytes(root);
+        self.used = bytes.as_ref().copied().unwrap_or(self.limit);
+        bytes.map(|_| ())
+    }
+
+    pub(crate) fn write<T>(
         &mut self,
         dir: &Path,
         staged_bytes: u64,
         f: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
-        if self.used.saturating_add(staged_bytes) > self.limit {
+        if !self.fits(staged_bytes) {
             return Err(io::Error::other("tablet recovery storage budget exhausted"));
         }
         self.account_write(dir, f)

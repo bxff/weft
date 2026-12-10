@@ -174,7 +174,9 @@ On success, stdout contains one JSON object with `captureId`, `doc`, `page`,
 reports its `pageSha256` and required `images` with their original `name` and
 verified `sha256`. For the absent side of a version 2 archive,
 `pageSha256` is null and `images` is empty. The verifier still checks all
-listed asset digests for that side. Pass the stager's `manifestSha256` as
+listed asset digests for that side. A version 3 archive records one observed
+page and its assets. Its result includes `observed: true`, with the capture in
+`local`. Pass the stager's `manifestSha256` as
 `--expect-manifest-sha256` before cleaning up the retained input. The command
 requires the exact receipt digest when that option is supplied. A raw archive
 can be useful for recovery even if this check fails. Keep the retained input for

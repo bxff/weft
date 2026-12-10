@@ -15,7 +15,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod stock_assets;
+pub(crate) use stock_assets::StockAssetArchive;
+
 pub(crate) const LIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
+pub(crate) const STOCK_FREE_RESERVE: u64 = 64 << 20;
 const MANIFEST_NAME: &str = "capture.json";
 const READY_MANIFEST: &str = "ready.json";
 const INBOX_RESCAN: Duration = Duration::from_secs(5);
@@ -87,7 +91,7 @@ fn safe_basename(name: &str) -> bool {
 
 impl Capture {
     fn payloads(&self, manifest_name: &OsStr) -> io::Result<Vec<Payload<'_>>> {
-        if !matches!(self.version, 1 | 2)
+        if !matches!(self.version, 1..=3)
             || !uuid(&self.capture_id)
             || !uuid(&self.doc)
             || !uuid(&self.page)
@@ -96,7 +100,12 @@ impl Capture {
         }
         let missing_pages =
             u8::from(self.local.page.is_none()) + u8::from(self.incoming.page.is_none());
-        if missing_pages != self.version - 1 {
+        let valid_presence = if self.version == 3 {
+            self.local.page.is_some() && self.incoming.page.is_none() && self.incoming.assets.is_empty()
+        } else {
+            missing_pages == self.version - 1
+        };
+        if !valid_presence {
             return Err(invalid("capture page presence does not match its version"));
         }
         let mut filenames = HashSet::from([MANIFEST_NAME.to_owned()]);
@@ -176,6 +185,16 @@ pub(crate) fn regular_file(dir: &File, name: &OsStr, limit: u64) -> io::Result<F
     #[cfg(target_os = "linux")]
     mounts::require_same_mount(dir, &file)?;
     Ok(file)
+}
+
+pub(crate) fn free_bytes(dir: &File) -> io::Result<u64> {
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // The descriptor is live and statvfs initializes stats on success.
+    if unsafe { libc::fstatvfs(dir.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stats = unsafe { stats.assume_init() };
+    Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
 }
 
 fn manifest_bytes(dir: &File, name: &OsStr, certify: bool) -> io::Result<Vec<u8>> {

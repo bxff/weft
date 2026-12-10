@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 
 use crate::{
     cloud::CloudConfig,
-    native_capture::open_at,
+    native_capture::{free_bytes, open_at, StockAssetArchive, STOCK_FREE_RESERVE},
     stock_events::{StockEvents, StockWake},
     stock_intake::{uuid, DiscoveryMetadata, Preflight, StockIntake},
     store::{sha256_hex, sync_directory, FileStamp},
@@ -28,7 +28,6 @@ use crate::{
 const MAX_PAGE: u64 = 32 << 20;
 const MAX_CATALOGUE: u64 = 4 << 20;
 const MAX_OUTBOX: u64 = 256 << 20;
-const RESERVE: u64 = 64 << 20;
 const PREPARING: &str = ".stock-preparing.";
 const MAX_PARENTS: usize = 128;
 const MAX_CONTEXT: u64 = (37 * MAX_PARENTS) as u64;
@@ -307,6 +306,7 @@ struct Outbox {
     path: PathBuf,
     directory: Arc<File>,
     used: u64,
+    asset_archive: Option<StockAssetArchive>,
 }
 
 impl Outbox {
@@ -320,6 +320,7 @@ impl Outbox {
             path,
             directory,
             used: 0,
+            asset_archive: None,
         };
         outbox.recover_preparations()?;
         outbox.used = outbox.count_bytes()?;
@@ -401,18 +402,13 @@ impl Outbox {
         }
         // Account for a temporary file and leave free space for the stock editor.
         let n = ((bytes.len() + parents.len() + 1) as u64).max(4096);
-        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        if unsafe { libc::fstatvfs(self.directory.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let stats = unsafe { stats.assume_init() };
-        let available = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+        let available = free_bytes(&self.directory)?;
         // Delivery removes acknowledged files on another task. Recount only
         // near the limit, instead of scanning the outbox on every pen save.
         if self.used.saturating_add(n) > MAX_OUTBOX {
             self.used = self.count_bytes()?;
         }
-        if self.used.saturating_add(n) > MAX_OUTBOX || available < RESERVE + n {
+        if self.used.saturating_add(n) > MAX_OUTBOX || available < STOCK_FREE_RESERVE + n {
             return Err(io::Error::other(
                 "stock outbox full; retained versions are pending",
             ));
@@ -462,6 +458,35 @@ fn capture_doc(
         .iter()
         .filter(|page| selected_pages.is_none_or(|ids| ids.contains(*page)))
     {
+        if let Some(archive) = outbox.asset_archive.as_mut() {
+            match no_assets(&native, page) {
+                Ok(false) => {
+                    let result = archive.retain(doc, page, || {
+                        let current = open_at(dir, OsStr::new(doc),
+                            libc::O_RDONLY | libc::O_DIRECTORY)?.metadata()?;
+                        if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino())
+                            || !catalogue.unchanged(dir)?
+                        {
+                            return Err(invalid("native catalogue changed during asset capture"));
+                        }
+                        Ok(())
+                    });
+                    match result {
+                        Ok(true) => continue,
+                        Ok(false) => (),
+                        Err(error) => {
+                            eprintln!("stock observation: could not retain {doc}/{page} and its assets: {error}");
+                            continue;
+                        }
+                    }
+                }
+                Ok(true) => (),
+                Err(error) => {
+                    eprintln!("stock observation: could not inspect assets for {doc}/{page}: {error}");
+                    continue;
+                }
+            }
+        }
         let mut capture = |suffix: &str| -> io::Result<()> {
             let name = format!("{page}{suffix}");
             let file = match open_at(&native, OsStr::new(&name), libc::O_RDONLY) {
@@ -855,10 +880,8 @@ pub async fn run(
         .parent()
         .ok_or_else(|| invalid("missing Weft configuration directory"))?;
     let _parent = crate::native_capture::open_separate_capture_directory(parent, store)?;
-    let path = parent.join(format!(
-        "stock-outbox-{}",
-        sha256_hex(&serde_json::to_vec(&[&config.url, &config.token])?)
-    ));
+    let pairing = sha256_hex(&serde_json::to_vec(&[&config.url, &config.token])?);
+    let path = parent.join(format!("stock-outbox-{pairing}"));
     private_directory(&path)?;
     let _separate_outbox = crate::native_capture::open_separate_capture_directory(&path, store)?;
     let wake = events.file_waker();
@@ -914,6 +937,7 @@ pub async fn run(
     watcher.watch(store, RecursiveMode::Recursive)?;
     let mut known = BTreeMap::new();
     let mut outbox = Outbox::open(path.clone())?;
+    let asset_path = parent.join(format!("stock-assets-{pairing}"));
     let dispatch = Arc::new(Notify::new());
     let sender_wake = Arc::clone(&dispatch);
     let send_path = path.clone();
@@ -959,6 +983,12 @@ pub async fn run(
         };
         if fs::read(config_path)? != original {
             return Err(invalid("Weft pairing changed").into());
+        }
+        if outbox.asset_archive.is_none() && matches!(wake, StockWake::FullScan) {
+            match private_directory(&asset_path).and_then(|_| StockAssetArchive::open(&asset_path, store)) {
+                Ok(archive) => outbox.asset_archive = Some(archive),
+                Err(error) => eprintln!("stock observation: asset recovery is unavailable ({error}); retrying"),
+            }
         }
         let previous = outbox.used;
         let folder_changed = scan(store, wake, &mut outbox, &mut known)?;
@@ -1206,6 +1236,65 @@ mod tests {
             let offset = body_offset(&frame, &digest, &context).unwrap();
             assert_eq!(&frame[offset..], bytes);
         }
+    }
+
+    #[test]
+    fn retains_replaced_images_even_when_the_native_page_is_unchanged() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let store = root.join("library");
+        fs::create_dir(&store).unwrap();
+        notebook(&store, DOC);
+        let resource_dir = store.join(DOC).join(PAGE);
+        fs::create_dir(&resource_dir).unwrap();
+        let asset = resource_dir.join("image.png");
+        fs::write(&asset, b"original image").unwrap();
+        let archive = root.join("assets");
+        private_directory(&archive).unwrap();
+        let queue = root.join("outbox");
+        let open = || {
+            let mut outbox = Outbox::open(queue.clone()).unwrap();
+            outbox.asset_archive = Some(StockAssetArchive::open(&archive, &store).unwrap());
+            outbox
+        };
+        let mut outbox = open();
+        scan(&store, StockWake::FullScan, &mut outbox, &mut BTreeMap::new()).unwrap();
+        let first = fs::read_dir(&archive).unwrap().next().unwrap().unwrap().path();
+        let draft = archive.join(format!(".preparing-{}-0", std::process::id()));
+        fs::rename(&first, &draft).unwrap();
+        let partial = archive.join(format!(".preparing-{}-1", std::process::id()));
+        fs::create_dir(&partial).unwrap();
+        fs::copy(draft.join("capture.json"), partial.join("capture.json")).unwrap();
+        fs::write(partial.join("local-asset-0"), b"uncatalogued saved bytes").unwrap();
+        let empty = archive.join(format!(".preparing-{}-2", std::process::id()));
+        fs::create_dir(&empty).unwrap();
+        let replacement = resource_dir.join("replacement");
+        fs::write(&replacement, b"replacement image").unwrap();
+        fs::rename(replacement, &asset).unwrap();
+        drop(outbox);
+
+        let mut outbox = open();
+        assert!(first.is_dir());
+        assert!(!draft.exists());
+        assert!(!empty.exists());
+        assert_eq!(fs::read(partial.join("local-asset-0")).unwrap(), b"uncatalogued saved bytes");
+        scan(&store, StockWake::FullScan, &mut outbox, &mut BTreeMap::new()).unwrap();
+        scan(&store, StockWake::FullScan, &mut outbox, &mut BTreeMap::new()).unwrap();
+        let mut images = Vec::new();
+        for entry in fs::read_dir(archive).unwrap() {
+            let capture = entry.unwrap().path();
+            if capture == partial {
+                continue;
+            }
+            assert_eq!(fs::read(capture.join("local.rm")).unwrap(), BYTES);
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(capture.join("capture.json")).unwrap()).unwrap();
+            assert_eq!(manifest["version"], 3);
+            images.push(fs::read(capture.join("local-asset-0")).unwrap());
+        }
+        images.sort();
+        assert_eq!(images, [b"original image".to_vec(), b"replacement image".to_vec()]);
+        assert_eq!(fs::read_dir(queue).unwrap().count(), 0);
     }
 
     #[tokio::test]

@@ -218,7 +218,7 @@ export function verifyNativeCapture(directory: string, expectedManifestSha256?: 
             throw Error('Archive manifest does not match the staged capture receipt')
         }
         const parsed = parseManifest(manifest)
-        if ((parsed.version !== 1 && parsed.version !== 2) || !identifier(parsed.captureId) || !identifier(parsed.doc) ||
+        if ((parsed.version !== 1 && parsed.version !== 2 && parsed.version !== 3) || !identifier(parsed.captureId) || !identifier(parsed.doc) ||
             !identifier(parsed.page) || basename(root) !== 'capture-' + parsed.captureId.toLowerCase()) {
             throw Error('Invalid capture version, identity or archive directory name')
         }
@@ -227,11 +227,13 @@ export function verifyNativeCapture(directory: string, expectedManifestSha256?: 
         const local = parseBranch(parsed.local, 'local', files)
         const incoming = parseBranch(parsed.incoming, 'incoming', files)
         const missingPages = Number(local.page === null) + Number(incoming.page === null)
-        if (missingPages !== parsed.version - 1) throw Error('Capture page presence does not match its version')
+        const observed = parsed.version === 3
+        if (observed ? !local.page || !!incoming.page || incoming.assets.length !== 0
+            : missingPages !== parsed.version - 1) throw Error('Capture page presence does not match its version')
         const result = {
             captureId: parsed.captureId, doc: parsed.doc, page: parsed.page,
             manifestSha256, local: verifyBranch(local, 'local'),
-            incoming: verifyBranch(incoming, 'incoming'),
+            incoming: verifyBranch(incoming, 'incoming'), ...(observed ? { observed: true } : {}),
         }
         checkDirectory()
         for (const [name, before] of verified) {
