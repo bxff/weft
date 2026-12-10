@@ -57,7 +57,25 @@ test('reset instructions are visible and readiness requires both command and bac
     const next = developerMode.getByRole('button', { name: 'Next' })
     const back = developerMode.getByRole('button', { name: 'Back' })
     await expect(back).toHaveAttribute('aria-disabled', 'true')
-    await expect(developerMode.getByRole('img', { name: /with the menu button visible/ })).toBeVisible()
+    const fullSlide = developerMode.getByRole('img', { name: /with the menu button visible/ })
+    await expect(fullSlide).toBeVisible()
+    const scene = await fullSlide.evaluate(async (img: HTMLImageElement) => {
+        await img.decode()
+        const canvas = document.createElement('canvas')
+        canvas.width = img.naturalWidth
+        canvas.height = 1
+        const context = canvas.getContext('2d')!
+        context.drawImage(img, 0, 0)
+        const left = context.getImageData(1, 0, 1, 1).data
+        const right = context.getImageData(canvas.width - 2, 0, 1, 1).data
+        return {
+            opaque: left[3] === 255 && right[3] === 255,
+            gradient: left[0] !== right[0],
+            layers: img.closest('.stage')!.querySelectorAll('img').length,
+            overlayBackground: getComputedStyle(img.closest('.stage')!).backgroundImage,
+        }
+    })
+    expect(scene).toEqual({ opaque: true, gradient: true, layers: 1, overlayBackground: 'none' })
     for (let index = 0; index < 4; index++) await next.click()
     const screenshot = developerMode.getByRole('img', { name: /Paper Pro Software settings, with the Advanced toggle visible/ })
     await screenshot.scrollIntoViewIfNeeded()
