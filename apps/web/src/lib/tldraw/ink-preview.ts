@@ -78,6 +78,7 @@ export function inkPreview(canvas: HTMLCanvasElement) {
         return tex
     })
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
     gl.disable(gl.DITHER)
     const height = gl.getUniformLocation(program, 'height')
     return {

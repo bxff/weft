@@ -74,6 +74,11 @@ const pens = [
     "683873f9385a9d05f0e1d0ae4a29e601d752de81b1559ff31655c13b0569e537",
   ],
   [
+    "Legacy Fineliner",
+    Pen.FINELINER_1,
+    "683873f9385a9d05f0e1d0ae4a29e601d752de81b1559ff31655c13b0569e537",
+  ],
+  [
     "Fineliner",
     Pen.FINELINER_2,
     "683873f9385a9d05f0e1d0ae4a29e601d752de81b1559ff31655c13b0569e537",

@@ -29,11 +29,11 @@ export function readViewerInkArgb(
   return data.readUint32();
 }
 
-export function viewerInkColor(
+function lookupViewerColor(
   tool: Pen,
   color: PenColor,
   customArgb?: number,
-): Rgba {
+): Rgba | undefined {
   if (color === PenColor.HIGHLIGHT && customArgb !== undefined) {
     return [
       (customArgb >>> 16) & 255,
@@ -42,15 +42,29 @@ export function viewerInkColor(
       customArgb >>> 24,
     ];
   }
-  const entry =
-    paperProPalette[
-      tool === Pen.HIGHLIGHTER_2 && color === PenColor.BLACK
-        ? PenColor.YELLOW
-        : color
-    ];
+  return paperProPalette[
+    tool === Pen.HIGHLIGHTER_2 && color === PenColor.BLACK
+      ? PenColor.YELLOW
+      : color
+  ];
+}
+
+export function viewerInkColor(tool: Pen, color: PenColor, customArgb?: number): Rgba {
+  const entry = lookupViewerColor(tool, color, customArgb);
   if (!entry)
     throw new Error(
       `Viewer color ${color} for tool ${tool} has no verified palette entry`,
     );
   return entry;
+}
+
+// For a fully opaque color with binary RGB channels, each colored channel of a source-over span
+// is either its coverage or zero. Its monochrome mask can composite over text.
+export function paperProMaskColor(tool: Pen, color: PenColor, argb?: number): number | undefined {
+  if (tool !== Pen.FINELINER_1 && tool !== Pen.FINELINER_2 && tool !== Pen.CALLIGRAPHY) return;
+  const rgba = lookupViewerColor(tool, color, argb);
+  if (!rgba) return;
+  const [r, g, b, a] = rgba;
+  if (a !== 255 || [r, g, b].some(c => c !== 0 && c !== 255)) return;
+  return (r << 16) | (g << 8) | b;
 }

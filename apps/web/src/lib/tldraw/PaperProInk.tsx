@@ -33,7 +33,7 @@ function place(canvas: HTMLCanvasElement, editor: Editor) {
     canvas.style.display = 'block'
 }
 
-export function PaperProInk({ controller }: { controller: StudioController }) {
+export function PaperProInk({ controller, foregroundOnly }: { controller: StudioController; foregroundOnly: boolean }) {
     const editor = useEditor()
     const ref = useRef<HTMLCanvasElement>(null)
     const previewRef = useRef<HTMLCanvasElement>(null)
@@ -44,8 +44,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         if (!ctx || typeof Worker === 'undefined') return
         const container = editor.getContainer()
         const ownsPaint = paperProPaint(editor)
-        const worker = new Worker(new URL('./paper-pro.worker.ts', import.meta.url), { type: 'module' })
-        const send = (request: InkRequest) => worker.postMessage(request)
+        let worker: Worker | undefined
         let version = 0
         let busy = false
         let eligible = false
@@ -54,6 +53,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         let timer: ReturnType<typeof setTimeout>
         let requested: NativeCamera | undefined
         let scene: NativeStroke[] = []
+        let foreground: number | undefined
         let ids = new Map<NativeStroke['line'], number>()
         let nextId = 0
         let published: NativeCamera | undefined
@@ -75,14 +75,14 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 return
             }
             busy = true
-            send({ id: version, camera: requested })
+            worker!.postMessage({ id: version, camera: requested } satisfies InkRequest)
         }
         const schedule = (delay: number) => {
             version++
             clearTimeout(timer)
             timer = setTimeout(paint, delay)
         }
-        worker.onmessage = ({ data }) => {
+        const onFrame = ({ data }: MessageEvent) => {
             busy = false
             if (data.id !== version) { paint(); return }
             if (!requested || !eligible || failed) return
@@ -102,17 +102,29 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             container.setAttribute('data-weft-ink-ready', '')
             canvas.dataset.camera = JSON.stringify(requested)
         }
-        worker.onerror = () => {
+        const onError = () => {
             failed = true
             hide()
-            worker.terminate()
+            worker?.terminate()
         }
+        const startWorker = () => {
+            const w = new Worker(new URL('./paper-pro.worker.ts', import.meta.url), { type: 'module' })
+            w.onmessage = onFrame
+            w.onerror = onError
+            return w
+        }
+        if (!foregroundOnly) worker = startWorker()
         const reload = () => {
             if (failed) return
-            const next = controller.paperProInkScene() ?? []
-            if (scene.length === next.length && scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
+            const layer = controller.paperProInkScene()
+            const next = foregroundOnly && !layer?.foreground ? [] : layer?.strokes ?? []
+            const z = layer?.foreground?.zIndex.toString() ?? ''
+            canvas.style.zIndex = preview.style.zIndex = z
+            const rgb = layer?.foreground?.rgb
+            if (rgb === foreground && scene.length === next.length && scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
             hide()
             scene = next
+            foreground = rgb
             eligible = !!scene.length
             const retained = new Map<NativeStroke['line'], number>()
             const insert: { id: number; stroke: PackedStroke }[] = []
@@ -136,7 +148,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 return { id, argb }
             })
             ids = retained
-            worker.postMessage({ order, insert } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
+            if (!worker && eligible) worker = startWorker()
+            worker?.postMessage({ order, insert, foreground } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
             schedule(0)
         }
         const present = () => {
@@ -160,8 +173,13 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         // Import creates all records in one transaction. Claim the initial
         // eligible batch before React prepares thousands of duplicate SVGs.
         const onImport = () => {
+            if (scene.length || failed) return
             reload()
-            if (eligible && !failed) ownsPaint.set(true)
+            if (eligible) {
+                ownsPaint.set(true)
+                clearTimeout(timer)
+                paint()
+            }
         }
         controller.onPaperProInkImported = onImport
         const stopDoc = editor.store.listen(({ changes }) => {
@@ -207,11 +225,11 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             clearTimeout(timer)
             cancelAnimationFrame(animation)
             window.removeEventListener('resize', resize)
-            worker.terminate()
+            worker?.terminate()
             gpu?.dispose()
             hide()
         }
-    }, [controller, editor])
+    }, [controller, editor, foregroundOnly])
     const style = { display: 'none', position: 'absolute', top: 0, left: 0, transformOrigin: '0 0',
         pointerEvents: 'none', imageRendering: 'pixelated', maxWidth: 'none' } as const
     return <>

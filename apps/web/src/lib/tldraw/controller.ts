@@ -4,7 +4,7 @@
  * editor. Programmatic editor writes go through mergeRemoteChanges (see remote).
  */
 
-import { readViewerInkArgb, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { readViewerInkArgb, paperProMaskColor, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import { getAuthToken, guardedBearer, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope, type GuardedPageScope } from '../auth'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
@@ -684,7 +684,6 @@ export class StudioController {
         }
         this.registerImageDrop()
         this.renderInitial()
-        this.onPaperProInkImported?.()
         lap('render')
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
@@ -1378,6 +1377,9 @@ export class StudioController {
         // hidden-layer items too, so without this a hidden layer renders VISIBLE
         // on open / re-bootstrap / editRootText. Idempotent (reads the doc).
         this.applyLayerVisibility()
+        // A cold editor can open on an empty replica and receive its first
+        // real drawing through document-replaced in a later transaction.
+        this.onPaperProInkImported?.()
     }
 
     private restoreOverlayArrowLinks(): void {
@@ -1564,11 +1566,11 @@ export class StudioController {
     private readonly inkImageQuads = new Map<string, readonly number[]>()
 
     onPaperProInkImported?: () => void
-    private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number }>()
+    private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
     private paintColors?: { document: OfflineSession['document']; values: Map<Line, number | undefined> }
 
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
-    paperProInkScene(): NativeStroke[] | undefined {
+    paperProInkScene(): { strokes: NativeStroke[]; foreground?: { rgb: number; zIndex: number } } | undefined {
         if (!this.session || this.disposed) return
         const keys = new Map([...this.inkShapes].map(([key, id]) => [id, key]))
         const document = this.session.document
@@ -1583,6 +1585,8 @@ export class StudioController {
         }
         const strokes: NativeStroke[] = []
         let aboveInk = false
+        let textBelow = false
+        let firstInk: TLShapeId | undefined
         for (const shape of this.editor.getCurrentPageShapesSorted()) {
             if (!shape.opacity) continue
             const key = keys.get(shape.id)
@@ -1597,11 +1601,17 @@ export class StudioController {
                         if (node.type !== 'paragraph' && node.type !== 'heading') return false
                         return !('content' in node) || (Array.isArray(node.content) && !node.content.length)
                     })) continue
+                if (shape.type === 'device-text' && !firstInk && shape.id !== this.editor.getEditingShapeId()) {
+                    textBelow = true
+                    continue
+                }
+                if (textBelow) return
                 aboveInk = true
                 continue
             }
             if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
                 shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
+            firstInk ??= shape.id
             let origin = this.nativePaintBounds.get(line)
             if (!origin) {
                 origin = { x: Infinity, y: Infinity }
@@ -1614,10 +1624,29 @@ export class StudioController {
             const { x, y } = origin
             const dx = (shape.x - x * RM_SCALE) / RM_SCALE
             const dy = (shape.y - y * RM_SCALE) / RM_SCALE
-            const placed = dx || dy ? { ...line, points: line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })) } : line
+            let placed = line
+            if (dx || dy) {
+                if (origin.placement?.dx !== dx || origin.placement.dy !== dy) {
+                    origin.placement = { dx, dy, line: {
+                        ...line, points: line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })),
+                    } }
+                }
+                placed = origin.placement.line
+            }
             strokes.push({ line: placed, argb: this.paintColors.values.get(line) })
         }
-        return strokes
+        if (!textBelow || !firstInk) return { strokes }
+        // A one-color source-over group can retain its exact coverage above live
+        // text. Destination-dependent brushes still need the real backdrop.
+        let rgb: number | undefined
+        for (const { line, argb } of strokes) {
+            const color = paperProMaskColor(line.tool, line.color, argb)
+            if (color === undefined || (rgb !== undefined && color !== rgb)) return
+            rgb = color
+        }
+        const slot = this.editor.getRenderingShapes().find(s => s.id === firstInk)
+        if (rgb === undefined || !slot) return
+        return { strokes, foreground: { rgb, zIndex: slot.index } }
     }
 
     private dropInkBinding(key: string): void {

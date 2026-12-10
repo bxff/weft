@@ -51,7 +51,7 @@ function* layers(
         spans: pencilStrokeSpans(line, camera, table),
         color: premultiplied,
       };
-    } else if (line.tool === Pen.FINELINER_2 || line.tool === Pen.CALLIGRAPHY) {
+    } else if (line.tool === Pen.FINELINER_1 || line.tool === Pen.FINELINER_2 || line.tool === Pen.CALLIGRAPHY) {
       const nominalWidth = line.tool === Pen.CALLIGRAPHY ? 6 : 3;
       yield {
         kind: "source-over",

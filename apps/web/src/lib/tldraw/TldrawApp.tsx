@@ -61,6 +61,7 @@ import {
     XBoxToolbarItem,
     useEditor,
     useValue,
+    type TLShapeId,
     type Editor,
     type TLUiKeyboardShortcutsDialogProps,
     type TLUiOverrides,
@@ -838,12 +839,19 @@ const InkControllerContext = createContext<StudioController | null>(null)
 function CanvasPageChrome() {
     const page = useContext(CanvasPageContext)
     const controller = useContext(InkControllerContext)
+    const editor = useEditor()
+    const fullInk = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('paperProInk') === '1'
+    const hasText = useValue('saved text backdrop', () => {
+        const shape = editor.getShape('shape:device-text' as TLShapeId)
+        return shape?.type === 'device-text' && shape.props.richText.content.some(node =>
+            node && typeof node === 'object' && 'content' in node && Array.isArray(node.content) && node.content.length > 0)
+    }, [editor])
     const meta = page?.meta ?? controller?.pageMeta
     const blank = meta && pdfSourcePageIndex(meta) === null && (!meta.template || meta.template === 'Blank')
     return <>
         {page && <PageChrome {...page} />}
-        {controller && blank && (!page?.templatePreview || page.templatePreview === 'Blank') &&
-            <PaperProInk controller={controller} />}
+        {controller && blank && (fullInk || hasText) && (!page?.templatePreview || page.templatePreview === 'Blank') &&
+            <PaperProInk controller={controller} foregroundOnly={!fullInk} />}
         {page && <TabletWidthGuides geo={page.geo} />}
     </>
 }
@@ -1552,8 +1560,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 falls back to gif/webp/svg/video). Here they gate the file
                 picker/paste/drop to the only image types RM + our asset path
                 support. */}
-            <InkControllerContext.Provider value={typeof window !== 'undefined' &&
-                new URLSearchParams(window.location.search).get('paperProInk') === '1' ? controller : null}>
+            <InkControllerContext.Provider value={controller}>
             <CanvasPageContext.Provider value={underlay}>
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}

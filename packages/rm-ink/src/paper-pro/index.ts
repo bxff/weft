@@ -3,4 +3,4 @@ export {
   type NativeCamera,
   type NativeStroke,
 } from "./rasterize";
-export { readViewerInkArgb } from "./viewer-colors";
+export { readViewerInkArgb, paperProMaskColor } from "./viewer-colors";
