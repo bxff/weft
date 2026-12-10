@@ -17,6 +17,7 @@ use std::time::Duration;
 
 mod stock_assets;
 pub(crate) use stock_assets::StockAssetArchive;
+pub(crate) mod migration;
 
 pub(crate) const LIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 pub(crate) const STOCK_FREE_RESERVE: u64 = 64 << 20;

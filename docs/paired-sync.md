@@ -23,6 +23,12 @@ Keep a durable journal per paired library. Before each external write, record th
 
 When a change needs review, let the owner open each version, keep both, or choose one. Bind that choice to the versions they saw. If another edit arrives before they finish, preserve their choice and ask them to review the newer version before applying it.
 
+## Moving an existing library
+
+Save independent copies of the tablet and stock libraries before the first sync. Record matching document bytes and parent chains as local agreement. Keep each version where it was found, including documents that appear on only one side. Applying a change still requires a complete page and asset catalogue and a verified starting revision.
+
+The migration command publishes its two archives and manifest together. A retry with the same migration ID checks the saved copies against the original inputs. If an interruption leaves a `.paired-migration-*` staging directory, it can be removed once the command has stopped.
+
 ## Interruptions and conflicts
 
 | Situation | Required behavior |

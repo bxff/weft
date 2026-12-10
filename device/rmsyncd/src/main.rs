@@ -161,6 +161,25 @@ async fn main() {
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
+    if flag("--prepare-paired-migration") {
+        let (Some(output), Some(editor), Some(stock), Some(id)) = (
+            arg("--prepare-paired-migration"), arg("--editor-snapshot"),
+            arg("--stock-snapshot"), arg("--migration-id"),
+        ) else {
+            eprintln!("Usage: rmsyncd --prepare-paired-migration DIRECTORY --editor-snapshot DIRECTORY --stock-snapshot DIRECTORY --migration-id UUID");
+            std::process::exit(2);
+        };
+        match native_capture::migration::prepare(
+            Path::new(&output), Path::new(&editor), Path::new(&stock), &xochitl_dir, &id,
+        ) {
+            Ok(receipt) => println!("{}", serde_json::json!(receipt)),
+            Err(error) => {
+                eprintln!("paired migration: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if flag("--stage-native-capture") {
         if flag("--watch-native-captures")
             || flag("--receive-native-capture")
