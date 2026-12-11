@@ -15,6 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+pub(crate) mod migration;
+
 pub(crate) const LIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const MANIFEST_NAME: &str = "capture.json";
 const READY_MANIFEST: &str = "ready.json";

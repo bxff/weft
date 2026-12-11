@@ -21,6 +21,18 @@ Keep a durable journal per paired library. Before each external write, record th
 
 When a change needs review, let the owner open each version, keep both, or choose one. Bind that choice to the versions they saw. If another edit arrives before they finish, preserve their choice and ask them to review the newer version before applying it.
 
+## Preserve an existing library
+
+Prepare the migration from two frozen snapshots in separate directories. Use a private output directory outside the live library.
+
+```sh
+rmsyncd --prepare-paired-migration "$archive" \
+  --editor-snapshot "$editor" --stock-snapshot "$stock" \
+  --migration-id "$migration_id"
+```
+
+The receipt identifies both archived copies and the manifest digest. The manifest records exact local agreement, differences, and documents present on only one side. Keep the archives separate from writable sync stores. A retry with the same ID verifies both inputs and the saved copies. Preparation leaves both source libraries in place.
+
 ## Interruptions and conflicts
 
 | Situation | Required behavior |
