@@ -147,6 +147,12 @@ test("stock conflict recovery restores the submitted image without replacing the
     fork.blocks.splice(fork.blocks.findIndex(block => block.type === "sceneLineItem"), 1);
     const incoming = Buffer.from(fork.serialize());
     const headers = { "x-device-token": device, "x-base-revision": digest(native) };
+    const newPageId = "aaaaaaaa-0000-4000-a000-000000000006";
+    const accepted = await fetch(`${api}/documents/${doc}/pages/${newPageId}/rm-observed`, {
+      method: "PUT", headers: { ...headers, "x-base-revision": "" }, body: native,
+    });
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ observedAssets: [filename] });
     const refused = await fetch(page + "/rm-observed", { method: "PUT", headers, body: incoming });
     expect(refused.status).toBe(422);
     expect(await refused.json()).toMatchObject({ recoveryAssets: [filename] });

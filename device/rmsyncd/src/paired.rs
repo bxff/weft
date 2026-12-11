@@ -143,6 +143,37 @@ struct EditorState {
     ready: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct ObservationAdmission {
+    editor: Arc<watch::Sender<EditorState>>,
+    process: Editor,
+    auth_order: u32,
+    flag_order: u32,
+}
+
+impl ObservationAdmission {
+    fn matches(&self, state: &EditorState) -> bool {
+        state.auth.is_some()
+            && state.flag.is_some()
+            && state.process.as_ref() == Some(&self.process)
+            && state.auth_order == self.auth_order
+            && state.flag_order == self.flag_order
+            && self.process.is_running()
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.matches(&self.editor.borrow())
+    }
+
+    pub(crate) async fn revoked(&self) {
+        let _ = self
+            .editor
+            .subscribe()
+            .wait_for(|state| !self.matches(state))
+            .await;
+    }
+}
+
 impl EditorState {
     fn select(&mut self, editor: Editor) -> bool {
         if !editor.is_running() {
@@ -253,6 +284,48 @@ impl Peer {
 
     pub(crate) async fn wait_ready(&self) {
         let _ = self.editor.subscribe().wait_for(|state| state.ready).await;
+    }
+
+    pub(crate) fn observation_scope(&self, relay_identity: &str) -> io::Result<String> {
+        let (device, inode) = self.library.recovery_identity()?;
+        Ok(crate::store::sha256_hex(
+            format!("{relay_identity}:{}:{device}:{inode}", self.account).as_bytes(),
+        ))
+    }
+
+    // A journal was created after a genuine successful stock batch. On a
+    // restart, replay those observations before running any new stock work.
+    pub(crate) async fn recover_observations(
+        &self,
+    ) -> io::Result<(impl Drop + '_, ObservationAdmission)> {
+        let mut editor = self.editor.subscribe();
+        let approved = |state: &EditorState| {
+            state.auth.is_some()
+                && state.flag.is_some()
+                && state.process.as_ref().is_some_and(Editor::is_running)
+        };
+        loop {
+            editor.wait_for(&approved).await.map_err(io::Error::other)?;
+            let session = self.session.lock().await;
+            if session.failed
+                || session.active.is_some()
+                || !self.recovery_held.load(Ordering::Acquire)
+            {
+                return Err(io::Error::other(
+                    "cannot replay stock observations with an active writer",
+                ));
+            }
+            let state = editor.borrow();
+            if approved(&state) {
+                let admission = ObservationAdmission {
+                    editor: self.editor.clone(),
+                    process: state.process.clone().expect("approved editor"),
+                    auth_order: state.auth_order,
+                    flag_order: state.flag_order,
+                };
+                return Ok((session, admission));
+            }
+        }
     }
 
     // A relay pass can transfer several pages and assets under one writer

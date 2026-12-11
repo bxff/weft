@@ -52,6 +52,16 @@ import { createBrotliCompress, createGzip, constants as zlib } from "node:zlib";
 import Negotiator from "negotiator";
 import type { ServerWebSocket } from "bun";
 
+function stockObservedAssets(bytes: Uint8Array): string[] | null {
+  try {
+    const names = [...new Set(recoveryImageReferences(bytes))];
+    return names.length <= 128 && names.every((name): name is string => name !== null && validAssetFilename(name))
+      ? names.sort() : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Per-connection WebSocket state: user plus whichever long-lived credential
  *  (if any) authenticated the socket, so a revoke can find and close it and
  *  its last_used stays fresh. Browser (session/ticket) sockets carry neither. */
@@ -3124,6 +3134,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
+            const observedAssets = stockObservation ? stockObservedAssets(body.bytes) : null;
             // A tablet upload can spend time reading its body after authentication.
             const writeToken = branchToken ?? historyToken;
             if (writeToken && store.userForDeviceToken(writeToken) !== user) {
@@ -3158,14 +3169,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                   const currentRevision = store.isOpModePage(user, doc, page)
                     ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
                   if (stockObservation) {
-                    let names: (string | null)[];
-                    try { names = [...new Set(recoveryImageReferences(body.bytes))].sort(); }
-                    catch { names = [null]; }
-                    if (names.length) {
+                    if (!observedAssets || observedAssets.length) {
                       return json({
                         error: "Stock page recovery requires its images", reason: "missing-tablet-base", currentRevision,
-                        ...(names.length <= 128 && names.every(name => name && validAssetFilename(name))
-                          ? { recoveryAssets: names } : { recoveryUnavailable: true }),
+                        ...(observedAssets ? { recoveryAssets: observedAssets } : { recoveryUnavailable: true }),
                       }, 422, proofHeaders);
                     }
                     let recoveryId: string | null;
@@ -3221,6 +3228,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               return json({
                 revision: result.revision, merged: result.merged,
                 ...("nativeSha256" in result && { nativeSha256: result.nativeSha256 }),
+                ...(stockObservation && { observedAssets }),
               }, 200, proofHeaders);
             }
             if (uploadBranch) return json({ error: "native-base-unproven" }, 422);
@@ -3259,6 +3267,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             return json({
               revision: result.revision,
               ...(nativeProof && { nativeSha256: result.revision }),
+              ...(stockObservation && { observedAssets }),
             }, 200, proofHeaders);
           }
         }

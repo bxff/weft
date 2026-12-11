@@ -22,7 +22,7 @@ mod pdf_import;
 mod stock_recovery;
 mod sync_window;
 use asset_install::{AssetHead, AssetLineageBasis};
-use stock_recovery::{retry_stock_recovery, stage_stock_recovery, upload_stock_recovery};
+use stock_recovery::{retry_stock_recovery, stage_stock_recovery, upload_stock_recovery, ObservationJournal};
 
 const ASSET_LINEAGE: &str = "x-weft-asset-lineage";
 const CLIENT_ID: &str = "rmsyncd";
@@ -188,7 +188,10 @@ struct CloudState {
     #[serde(skip)]
     stock_recovery_held: Option<Arc<AtomicBool>>,
     #[serde(skip)]
-    uncaptured_stock_pages: HashSet<String>,
+    stock_observations: Option<ObservationJournal>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    observation_replay: Option<crate::paired::ObservationAdmission>,
     #[serde(skip)]
     sync_window: sync_window::SyncWindow,
     /// "doc/page" -> last cloud revision we are based on
@@ -471,7 +474,7 @@ struct SyncReplica {
     config: CloudConfig,
     state_path: PathBuf,
     #[cfg(target_os = "linux")]
-    stock: Option<Arc<crate::paired::Peer>>,
+    stock: Option<(Arc<crate::paired::Peer>, ObservationJournal)>,
 }
 
 pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
@@ -542,10 +545,16 @@ pub(crate) async fn spawn_paired(
         &editor_state.store.xochitl_dir, &stock_state.store.xochitl_dir,
         &state_root(&editor_path)?, &state_root(&stock_path)?,
     )?;
+    let observations = ObservationJournal::open(
+        stock_path.with_file_name("stock-observations-v1.json"),
+        peer.observation_scope(&cloud_identity(&stock_config))?,
+    )?;
+    // Install the hold before either spawned task can start the vendor writer.
+    peer.recovery_held.store(!observations.is_empty(), Ordering::Release);
     stock_state.store = stock_state.store.with_stock_index();
     spawn_replicas(config.clone(), vec![
         SyncReplica { state: editor_state, config, state_path: editor_path, stock: None },
-        SyncReplica { state: stock_state, config: stock_config, state_path: stock_path, stock: Some(peer) },
+        SyncReplica { state: stock_state, config: stock_config, state_path: stock_path, stock: Some((peer, observations)) },
     ]);
     Ok(())
 }
@@ -567,6 +576,58 @@ fn spawn_replica(
         state.store = state.store.with_document_reload_queue(state_path.with_file_name("document-reloads-v1"));
     }
     tokio::spawn(async move {
+        let identity = cloud_identity(&config);
+        let mut cloud: CloudState = match std::fs::read_to_string(&state_path) {
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(state) => state,
+                Err(e) => {
+                    // An unreadable state loses dedup hints, never the independent
+                    // journal protecting outstanding stock observations.
+                    eprintln!("cloud: cloud-state.json CORRUPT ({e}); backing up and starting fresh");
+                    let _ = std::fs::copy(&state_path, state_path.with_extension("json.corrupt"));
+                    CloudState::default()
+                }
+            },
+            Err(_) => CloudState::default(),
+        };
+        cloud = reconcile_state_identity(cloud, &identity);
+        cloud.inventory_connection = connection_epoch;
+        cloud.partial_inventory = partial_inventory;
+        cloud.stock_recovery_dir = partial_inventory.then(|| state_path.with_file_name(format!("stock-recovery-{identity}")));
+        #[cfg(target_os = "linux")]
+        let stock = stock.map(|(peer, observations)| {
+            cloud.stock_recovery_held = Some(peer.recovery_held.clone());
+            cloud.stock_observations = Some(observations);
+            peer
+        });
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = stock.as_ref().filter(|_| !pending_stock_pages(&cloud).is_empty()) {
+            loop {
+                let (guard, admission) = match peer.recover_observations().await {
+                    Ok(replay) => replay,
+                    Err(error) => {
+                        eprintln!("cloud: pending stock observations remain parked ({error})");
+                        return;
+                    }
+                };
+                load_asset_install_intents(&state_path, &state.store, &mut cloud);
+                load_page_install_intents(&state_path, &state.store, &mut cloud);
+                cloud.observation_replay = Some(admission.clone());
+                tokio::select! {
+                    biased;
+                    _ = admission.revoked() => (),
+                    _ = retry_pending_stock_pages(&state, &client, &config, &mut cloud) => (),
+                }
+                cloud.observation_replay = None;
+                save(&state_path, &mut cloud);
+                drop(guard);
+                if pending_stock_pages(&cloud).is_empty() {
+                    peer.request();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
         // Every pass that can change the private replica excludes the genuine
         // writer, including upload paths that immediately pull a merged page.
         macro_rules! stock_projection {
@@ -597,34 +658,6 @@ fn spawn_replica(
         } else {
             None
         };
-        let identity = cloud_identity(&config);
-        let mut cloud: CloudState = match std::fs::read_to_string(&state_path) {
-            Ok(raw) => match serde_json::from_str(&raw) {
-                Ok(state) => state,
-                Err(e) => {
-                    // A non-empty state file that fails to parse is corruption,
-                    // not a fresh install. Defaulting silently would erase every
-                    // causal base and re-push the library with empty
-                    // x-base-revision, so back up the file and start fresh. The
-                    // server's empty-base fail-safe (no absence-deletions without
-                    // a causal claim) makes the fresh start safe.
-                    eprintln!(
-                        "cloud: cloud-state.json CORRUPT ({e}); backing up and starting fresh"
-                    );
-                    let _ = std::fs::copy(&state_path, state_path.with_extension("json.corrupt"));
-                    CloudState::default()
-                }
-            },
-            Err(_) => CloudState::default(), // genuinely absent: fresh install
-        };
-        cloud = reconcile_state_identity(cloud, &identity);
-        cloud.inventory_connection = connection_epoch;
-        cloud.partial_inventory = partial_inventory;
-        cloud.stock_recovery_dir = partial_inventory.then(|| state_path.with_file_name(format!("stock-recovery-{identity}")));
-        #[cfg(target_os = "linux")]
-        if let Some(peer) = stock.as_ref() {
-            cloud.stock_recovery_held = Some(peer.recovery_held.clone());
-        }
         load_asset_install_intents(&state_path, &state.store, &mut cloud);
         load_page_install_intents(&state_path, &state.store, &mut cloud);
         if retry_asset_reloads(&state, &mut cloud).await {
@@ -742,11 +775,7 @@ fn spawn_replica(
                         retry_stock_recovery(&client, &config, dir, &mut cloud.stock_recovery_after).await;
                     }
                     stock_projection!(_projection, continue);
-                    if let Some(key) = cloud.uncaptured_stock_pages.iter().next().cloned() {
-                        if let Some((doc, page)) = key.split_once('/') {
-                            push_page(&state, &client, &config, &mut cloud, doc, page).await;
-                        }
-                    }
+                    retry_pending_stock_pages(&state, &client, &config, &mut cloud).await;
                     ticks += 1;
                     retry_document_reloads(&state).await;
                     if cloud.asset_install_intents_unavailable {
@@ -1060,6 +1089,8 @@ struct PageUploadAck {
     merged: Option<bool>,
     #[serde(rename = "nativeSha256")]
     native_sha256: Option<String>,
+    #[serde(rename = "observedAssets")]
+    observed_assets: Option<Vec<String>>,
 }
 
 fn ops_revision(revision: &str) -> Option<(u64, Option<u64>)> {
@@ -1299,13 +1330,20 @@ async fn push_page(
     doc: &str,
     page: &str,
 ) -> bool {
-    if cloud.sync_window.holds(doc) {
+    if !stock_observation_approved(cloud) || cloud.sync_window.holds(doc) {
         return false;
     }
     let key = format!("{doc}/{page}");
     let Some((bytes, local_rev)) = state.store.read_page(doc, page) else {
-        return true; // no file: nothing to sync
+        // A journaled generation cannot be acknowledged after disappearance.
+        return !stock_observation_pending(cloud, &key);
     };
+    if let Some(journal) = cloud.stock_observations.as_ref() {
+        if let Err(error) = journal.check(&key, &local_rev) {
+            eprintln!("cloud: stock observation {key} remains parked ({error})");
+            return false;
+        }
+    }
     let known_base = cloud.revisions.get(&key).cloned().unwrap_or_default();
     let last_pushed = cloud.pushed.get(&key).map(String::as_str);
     if cloud.page_install_intents_unavailable || cloud.page_install_intents.as_ref().is_some_and(|intents| {
@@ -1315,13 +1353,17 @@ async fn push_page(
         // if its rename triggered an ordinary tablet change notification.
         return false;
     }
-    if should_skip_push(&known_base, last_pushed, &local_rev) {
-        settle_stock_capture(cloud, &key);
-        return true; // already in sync (see should_skip_push for the two regimes)
+    if should_skip_push(&known_base, last_pushed, &local_rev) && !stock_observation_pending(cloud, &key) {
+        return settle_stock_capture(cloud, &key); // already in sync
     }
-    if let Some(held) = &cloud.stock_recovery_held {
-        cloud.uncaptured_stock_pages.insert(key.clone());
-        held.store(true, Ordering::Release);
+    if let Some(journal) = cloud.stock_observations.as_mut() {
+        if let Some(held) = &cloud.stock_recovery_held {
+            held.store(true, Ordering::Release);
+        }
+        if let Err(error) = journal.begin(&key, &local_rev) {
+            eprintln!("cloud: could not record stock observation {key} ({error})");
+            return false;
+        }
     }
     let base = known_base;
     // An older relay ignores unknown headers on /rm. Once this pairing has
@@ -1350,6 +1392,9 @@ async fn push_page(
         request = request.header("x-weft-native-base-sha256", sha);
     }
     let response = send_upload(cloud, request.body(bytes)).await;
+    if !stock_observation_approved(cloud) {
+        return false;
+    }
     match response {
         Ok(r) if r.status().as_u16() == 200 => {
             let Some(proven) = cloud.response_uses_native_proof(&r) else {
@@ -1389,7 +1434,23 @@ async fn push_page(
                 return false;
             }
             let merged = ack.merged.unwrap_or(false);
-            settle_stock_capture(cloud, &key);
+            let stock_bundle = if cloud.partial_inventory {
+                let Some(names) = ack.observed_assets.as_ref() else { return false };
+                if names.is_empty() {
+                    None
+                } else {
+                    let Some(dir) = cloud.stock_recovery_dir.as_deref() else { return false };
+                    match stage_stock_recovery(&state.store, dir, doc, page, &base, &local_rev, names) {
+                        Ok(bundle) => Some(bundle),
+                        Err(error) => {
+                            eprintln!("cloud: accepted stock page {doc}/{page} still needs its images ({error})");
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             // Keep the old causal base when the server merged peer changes.
             // pull_page adopts the union only after writing it to the tablet.
             if !merged {
@@ -1400,10 +1461,39 @@ async fn push_page(
             if let Some(intents) = cloud.page_install_intents.as_mut() {
                 intents.settle(&key);
             }
-            cloud.pushed.insert(key, local_rev.clone());
+            cloud.pushed.insert(key.clone(), local_rev.clone());
             eprintln!("cloud: pushed {doc}/{page}");
             push_assets(state, client, config, cloud, doc, page).await;
-            push_thumbnail(state, client, config, cloud, doc, page).await;
+            if !stock_observation_approved(cloud) {
+                return false;
+            }
+            if let Some(bundle) = stock_bundle {
+                let mut all_confirmed = true;
+                for (name, digest) in &bundle.assets {
+                    if !stock_observation_approved(cloud) {
+                        return false;
+                    }
+                    let url = format!("{}/api/documents/{doc}/pages/{page}/assets/{name}", config.url);
+                    if !tokio::time::timeout(
+                        Duration::from_secs(10), legacy_asset_matches(client, config, &url, digest),
+                    ).await.unwrap_or(false) {
+                        all_confirmed = false;
+                        break;
+                    }
+                }
+                if !stock_observation_approved(cloud) {
+                    return false;
+                }
+                if all_confirmed {
+                    let _ = std::fs::remove_file(bundle.path);
+                }
+            }
+            if !settle_stock_capture(cloud, &key) {
+                return false;
+            }
+            if stock_observation_approved(cloud) {
+                push_thumbnail(state, client, config, cloud, doc, page).await;
+            }
             // The server union-merged our bytes with concurrent web edits (or
             // holds web items this tablet never pulled): its stored state is a
             // superset of what we just pushed. Pull it right back so the
@@ -1453,7 +1543,10 @@ async fn push_page(
                         let Some(dir) = cloud.stock_recovery_dir.as_deref() else { return false };
                         match stage_stock_recovery(&state.store, dir, doc, page, &base, &local_rev, &refusal.recovery_assets) {
                             Ok(staged) => {
-                                let _ = upload_stock_recovery(client, config, &staged).await;
+                                if !stock_observation_approved(cloud) {
+                                    return false;
+                                }
+                                let _ = upload_stock_recovery(client, config, &staged.path).await;
                                 refusal.recovery_assets.clear();
                             }
                             Err(error) => {
@@ -1464,7 +1557,9 @@ async fn push_page(
                     } else if cloud.partial_inventory && !refusal.recovery_id.as_deref().is_some_and(crate::native_capture::uuid) {
                         return false;
                     }
-                    settle_stock_capture(cloud, &key);
+                    if !stock_observation_approved(cloud) || !settle_stock_capture(cloud, &key) {
+                        return false;
+                    }
                     eprintln!("cloud: push {doc}/{page} refused ({:?}); keeping the local edit pending", refusal.reason);
                     cloud.deferred_pages.insert(key, DeferredPage {
                         local_sha256: local_rev,
@@ -1489,10 +1584,40 @@ async fn push_page(
     }
 }
 
-fn settle_stock_capture(cloud: &mut CloudState, key: &str) {
-    if cloud.uncaptured_stock_pages.remove(key) && cloud.uncaptured_stock_pages.is_empty() {
+fn settle_stock_capture(cloud: &mut CloudState, key: &str) -> bool {
+    let Some(journal) = cloud.stock_observations.as_mut() else { return true };
+    if let Err(error) = journal.settle(key) {
+        eprintln!("cloud: stock observation {key} remains parked ({error})");
+        return false;
+    }
+    if journal.is_empty() {
         if let Some(held) = &cloud.stock_recovery_held {
             held.store(false, Ordering::Release);
+        }
+    }
+    true
+}
+
+fn stock_observation_pending(cloud: &CloudState, key: &str) -> bool {
+    cloud.stock_observations.as_ref().is_some_and(|journal| journal.contains(key))
+}
+
+fn stock_observation_approved(_cloud: &CloudState) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(replay) = &_cloud.observation_replay {
+        return replay.current();
+    }
+    true
+}
+
+fn pending_stock_pages(cloud: &CloudState) -> Vec<String> {
+    cloud.stock_observations.as_ref().map_or_else(Vec::new, |journal| journal.keys().cloned().collect())
+}
+
+async fn retry_pending_stock_pages(state: &AppState, client: &reqwest::Client, config: &CloudConfig, cloud: &mut CloudState) {
+    for key in pending_stock_pages(cloud) {
+        if let Some((doc, page)) = key.split_once('/') {
+            push_page(state, client, config, cloud, doc, page).await;
         }
     }
 }
@@ -1520,6 +1645,9 @@ async fn push_assets(
         return; // no asset dir: nothing to push
     };
     for entry in entries.flatten() {
+        if !stock_observation_approved(cloud) {
+            return;
+        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if !crate::store::valid_asset_filename(name) {
@@ -1606,6 +1734,9 @@ async fn push_assets(
             Some(predecessor) => request.header("if-match", format!("\"{predecessor}\"")),
             None => request.header("if-none-match", "*"),
         };
+        if !stock_observation_approved(cloud) {
+            return;
+        }
         let accepted = match send_upload(cloud, request.body(bytes)).await {
             Ok(response) => {
                 let valid = response.status() == reqwest::StatusCode::OK
@@ -2878,6 +3009,9 @@ async fn pull_assets(
     let mut verified_catalogue = false;
     let mut catalog_digests = HashMap::new();
     let page_key = format!("{doc}/{page}");
+    if stock_observation_pending(cloud, &page_key) {
+        return None;
+    }
     let mut asset_head = None;
     let entries = match manifest {
         Some(assets) => assets,
@@ -3237,6 +3371,10 @@ async fn pull_page_inner(
     page: &str,
     mode: PullMode,
 ) -> bool {
+    #[cfg(target_os = "linux")]
+    if cloud.observation_replay.is_some() {
+        return false;
+    }
     let deadline = if let PullMode::Recovery(deadline) = mode {
         Some(deadline)
     } else {
@@ -3247,6 +3385,9 @@ async fn pull_page_inner(
         return false;
     }
     let key = format!("{doc}/{page}");
+    if stock_observation_pending(cloud, &key) {
+        return false;
+    }
     let dir = capture.then(|| recovery_dir(cloud, doc, page)).flatten();
     // The pre-existing state directory contains recovery-v1/relay.
     let durable_parent = cloud
@@ -4283,13 +4424,29 @@ mod tests {
         let archive = temp.path().join("archive");
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempt = attempts.clone();
+        let accept_observation = Arc::new(AtomicBool::new(false));
+        let accept = accept_observation.clone();
+        let observed_puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let puts = observed_puts.clone();
         let relay = Router::new().route(
             "/api/documents/{doc}/pages/{page}/rm-observed",
-            put(|| async {
-                (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({
-                    "currentRevision": "ops:1+1", "reason": "missing-tablet-base",
-                    "recoveryAssets": ["image.png"],
-                })))
+            put(move |body: Bytes| {
+                puts.fetch_add(1, Ordering::Relaxed);
+                let accept = accept.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    if accept.load(Ordering::Acquire) {
+                        let digest = crate::store::sha256_hex(&body);
+                        ([(NATIVE_SYNC_PROOF, "1"), (NATIVE_HISTORY, "1")], Json(serde_json::json!({
+                            "revision": digest, "nativeSha256": digest, "observedAssets": ["image.png"],
+                        }))).into_response()
+                    } else {
+                        (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({
+                            "currentRevision": "ops:1+1", "reason": "missing-tablet-base",
+                            "recoveryAssets": ["image.png"],
+                        }))).into_response()
+                    }
+                }
             }),
         ).route(
             "/api/documents/{doc}/pages/{page}/rm-observed-recovery",
@@ -4319,23 +4476,59 @@ mod tests {
             store, dbus: None, events: tokio::sync::broadcast::channel(8).0,
             firmware: String::new(), model: String::new(), templates_dir: PathBuf::new(),
         };
+        let journal_path = temp.path().join("stock-observations-v1.json");
+        let scope = crate::store::sha256_hex(b"paired replica");
+        let observations = ObservationJournal::open(journal_path.clone(), scope.clone()).unwrap();
         let mut cloud = CloudState {
             partial_inventory: true, stock_recovery_dir: Some(archive.clone()),
-            stock_recovery_held: Some(Arc::new(AtomicBool::new(false))), ..CloudState::default()
+            stock_recovery_held: Some(Arc::new(AtomicBool::new(false))),
+            stock_observations: Some(observations), ..CloudState::default()
         };
-        let held = cloud.stock_recovery_held.clone().unwrap();
+        crate::store::fail_directory_sync_once(temp.path());
         assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(observed_puts.load(Ordering::Relaxed), 0);
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(cloud.stock_recovery_held.as_ref().unwrap().load(Ordering::Acquire));
+        assert!(!archive.exists());
+        drop(cloud);
+        let observations = ObservationJournal::open(journal_path.clone(), scope.clone()).unwrap();
+        assert!(ObservationJournal::open(journal_path.clone(), "another pairing".into()).is_err());
+        let held = Arc::new(AtomicBool::new(!observations.is_empty()));
+        assert!(held.load(Ordering::Acquire));
+        let mut cloud = CloudState {
+            partial_inventory: true, stock_recovery_dir: Some(archive.clone()),
+            stock_recovery_held: Some(held.clone()), stock_observations: Some(observations),
+            ..CloudState::default()
+        };
+        let native = state.store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::write(&native, b"unrelated replacement").unwrap();
+        std::fs::write(&true_path, b"original linked image").unwrap();
+        retry_pending_stock_pages(&state, &client, &config, &mut cloud).await;
         assert!(held.load(Ordering::Acquire));
         assert!(!archive.exists());
-        std::fs::write(&true_path, b"original linked image").unwrap();
-        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        std::fs::write(&native, b"native page").unwrap();
+        retry_pending_stock_pages(&state, &client, &config, &mut cloud).await;
         assert!(!held.load(Ordering::Acquire));
+        assert!(ObservationJournal::open(journal_path.clone(), scope.clone()).unwrap().is_empty());
         let path = std::fs::read_dir(&archive).unwrap().next().unwrap().unwrap().path();
         assert!(path.is_file());
         std::fs::write(&true_path, b"later vendor image").unwrap();
         retry_stock_recovery(&client, &config, &archive, &mut None).await;
         assert!(!path.exists());
         assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // The native PUT can succeed while its image upload fails. Keep the
+        // worker parked until the image itself has a durable copy.
+        accept_observation.store(true, Ordering::Release);
+        std::fs::remove_file(&true_path).unwrap();
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(held.load(Ordering::Acquire));
+        assert!(!ObservationJournal::open(journal_path.clone(), scope.clone()).unwrap().is_empty());
+        std::fs::write(&true_path, b"later vendor image").unwrap();
+        retry_pending_stock_pages(&state, &client, &config, &mut cloud).await;
+        assert!(!held.load(Ordering::Acquire));
+        assert!(ObservationJournal::open(journal_path, scope).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 1);
         server.abort();
     }
 

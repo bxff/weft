@@ -2,13 +2,165 @@ use super::{
     bounded_json, linked_live_asset, read_live_asset, recovery, send_paced, CloudConfig, Store,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
+    fs::OpenOptions,
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 const MAX_STOCK_RECOVERY: usize = 16 * 1024 * 1024;
+const MAX_PENDING: usize = 1024 * 1024;
+
+/// Persist the exact observed generation before asking the relay to handle it.
+/// Restart must leave the private library parked until these pages are safe.
+pub(super) struct ObservationJournal {
+    path: PathBuf,
+    record: PendingStock,
+    needs_sync: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingStock {
+    scope: String,
+    pages: BTreeMap<String, String>,
+}
+
+impl ObservationJournal {
+    pub(super) fn open(path: PathBuf, scope: String) -> io::Result<Self> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid stock observation journal",
+            )
+        };
+        let record = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                if !metadata.is_file()
+                    || metadata.nlink() != 1
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.len() > MAX_PENDING as u64
+                {
+                    return Err(invalid());
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_PENDING as u64 + 1).read_to_end(&mut bytes)?;
+                let mut pending: PendingStock =
+                    serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                if bytes.len() > MAX_PENDING
+                    || pending
+                        .pages
+                        .iter()
+                        .any(|(key, digest)| !valid_observation(key, digest))
+                {
+                    return Err(invalid());
+                }
+                if pending.scope != scope {
+                    if !pending.pages.is_empty() {
+                        return Err(io::Error::other(
+                            "unresolved stock pages belong to a different pairing or library",
+                        ));
+                    }
+                    pending.scope = scope;
+                }
+                pending
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => PendingStock {
+                scope,
+                pages: BTreeMap::new(),
+            },
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path,
+            record,
+            needs_sync: false,
+        })
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.record.pages.keys()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.record.pages.is_empty()
+    }
+
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.record.pages.contains_key(key)
+    }
+
+    pub(super) fn check(&self, key: &str, digest: &str) -> io::Result<()> {
+        if self
+            .record
+            .pages
+            .get(key)
+            .is_some_and(|previous| previous != digest)
+        {
+            return Err(io::Error::other(
+                "pending stock page changed before it was retained",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin(&mut self, key: &str, digest: &str) -> io::Result<()> {
+        self.check(key, digest)?;
+        if !valid_observation(key, digest) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid stock observation",
+            ));
+        }
+        if !self.record.pages.contains_key(key) {
+            self.record.pages.insert(key.to_owned(), digest.to_owned());
+            self.needs_sync = true;
+        }
+        if self.needs_sync {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle(&mut self, key: &str) -> io::Result<()> {
+        let Some(digest) = self.record.pages.remove(key) else {
+            return Ok(());
+        };
+        if let Err(error) = self.save() {
+            self.record.pages.insert(key.to_owned(), digest);
+            self.needs_sync = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&self.record)?;
+        if bytes.len() > MAX_PENDING {
+            return Err(io::Error::other(
+                "stock observation journal exceeds its limit",
+            ));
+        }
+        crate::store::atomic_write_durable(&self.path, &bytes)?;
+        self.needs_sync = false;
+        Ok(())
+    }
+}
+
+fn valid_observation(key: &str, digest: &str) -> bool {
+    key.split_once('/').is_some_and(|(doc, page)| {
+        crate::native_capture::uuid(doc) && crate::native_capture::uuid(page)
+    }) && recovery::is_digest(digest)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,6 +168,11 @@ struct StockRecoverySource {
     source_doc: String,
     source_page: String,
     base_revision: String,
+}
+
+pub(super) struct StockBundle {
+    pub(super) path: PathBuf,
+    pub(super) assets: Vec<(String, String)>,
 }
 
 pub(super) fn stage_stock_recovery(
@@ -26,7 +183,7 @@ pub(super) fn stage_stock_recovery(
     base: &str,
     revision: &str,
     names: &[String],
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<StockBundle> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let invalid = || {
         std::io::Error::new(
@@ -58,6 +215,7 @@ pub(super) fn stage_stock_recovery(
     fingerprint.push_str(page);
     fingerprint.push_str(&digest);
     let mut assets = Vec::new();
+    let mut digests = Vec::new();
     for name in paths {
         if !crate::store::valid_asset_filename(name) {
             return Err(invalid());
@@ -78,6 +236,7 @@ pub(super) fn stage_stock_recovery(
         assets.push(
             serde_json::json!({ "name": name, "sha256": sha, "base64": STANDARD.encode(bytes) }),
         );
+        digests.push((name.clone(), sha));
     }
     let key = crate::store::sha256_hex(fingerprint.as_bytes());
     let id = format!(
@@ -112,7 +271,10 @@ pub(super) fn stage_stock_recovery(
     }
     let path = root.join(format!("{}.json", crate::store::sha256_hex(&body)));
     crate::store::atomic_write_durable(&path, &body)?;
-    Ok(path)
+    Ok(StockBundle {
+        path,
+        assets: digests,
+    })
 }
 
 pub(super) async fn upload_stock_recovery(

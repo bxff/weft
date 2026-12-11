@@ -60,6 +60,11 @@ impl Library {
         })
     }
 
+    pub(super) fn recovery_identity(&self) -> io::Result<(u64, u64)> {
+        let metadata = self.source.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     pub(crate) fn verify_replica_separation(
         &self,
         live: &Path,
@@ -113,11 +118,18 @@ impl Library {
 
 fn verify_members(root: PathBuf) -> io::Result<()> {
     let owner = unsafe { libc::geteuid() };
-    let mut directories = vec![root];
+    let mut directories = vec![root.clone()];
     while let Some(dir) = directories.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            let info = entry.path().symlink_metadata()?;
+            let path = entry.path();
+            let info = path.symlink_metadata()?;
+            if info.is_symlink()
+                && info.uid() == owner
+                && is_private_page_link(&root, &path, &info)?
+            {
+                continue;
+            }
             if info.uid() != owner
                 || info.mode() & 0o022 != 0
                 || !(info.is_dir() || (info.is_file() && info.nlink() == 1))
@@ -127,11 +139,47 @@ fn verify_members(root: PathBuf) -> io::Result<()> {
                 ));
             }
             if info.is_dir() {
-                directories.push(entry.path());
+                directories.push(path);
             }
         }
     }
     Ok(())
+}
+
+fn is_private_page_link(root: &Path, path: &Path, link: &fs::Metadata) -> io::Result<bool> {
+    use std::path::Component::Normal;
+    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+    let components: Vec<_> = relative.components().collect();
+    let [Normal(doc), Normal(page), Normal(name)] = components.as_slice() else {
+        return Ok(false);
+    };
+    if !doc.to_str().is_some_and(crate::native_capture::uuid)
+        || !page.to_str().is_some_and(crate::native_capture::uuid)
+        || !name
+            .to_str()
+            .is_some_and(crate::store::valid_asset_filename)
+    {
+        return Ok(false);
+    }
+    let target = fs::read_link(path)?;
+    if !target
+        .components()
+        .all(|part| matches!(part, Normal(_) | std::path::Component::CurDir))
+    {
+        return Ok(false);
+    }
+    let parent = path
+        .parent()
+        .expect("validated linked asset path")
+        .canonicalize()?;
+    let target_path = parent.join(target);
+    let target = target_path.symlink_metadata()?;
+    Ok(target.is_file()
+        && target.dev() == link.dev()
+        && target.uid() == link.uid()
+        && target.nlink() == 1
+        && target.mode() & 0o022 == 0
+        && target_path == target_path.canonicalize()?)
 }
 
 struct Mount {
@@ -432,6 +480,15 @@ mod tests {
         assert!(Library::open(&working, &live).is_err());
         fs::remove_file(working.join("note")).unwrap();
         fs::write(working.join("note"), b"stock page").unwrap();
+        let page = working
+            .join("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb");
+        fs::create_dir_all(&page).unwrap();
+        let image = page.join("image.png");
+        std::os::unix::fs::symlink(live.join("note"), &image).unwrap();
+        assert!(Library::open(&working, &live).is_err());
+        fs::remove_file(&image).unwrap();
+        fs::write(page.join("original.png"), b"image").unwrap();
+        std::os::unix::fs::symlink("original.png", image).unwrap();
 
         let library = Library::open(&working, &live).unwrap();
         let lease = File::open(&live).unwrap();
