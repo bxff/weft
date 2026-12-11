@@ -47,6 +47,7 @@ async fn ws_wake_loop(
     wake_docs: Arc<Notify>,
     wake_assets: Arc<Notify>,
     online_since: Arc<std::sync::atomic::AtomicU64>,
+    inventory_connection: Arc<std::sync::atomic::AtomicU64>,
 ) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message;
@@ -83,7 +84,7 @@ async fn ws_wake_loop(
                 // Bust the doc-list digest so the next tick re-pushes once
                 // (idempotent), otherwise a server-side fix waits for the tablet
                 // tree to change before it sees a push.
-                *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = None;
+                inventory_connection.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 // An asset change sent while disconnected is not in the page
                 // feed. Compare its current marker as soon as we reconnect.
                 wake_assets.notify_one();
@@ -169,6 +170,11 @@ struct CloudState {
     inventory_capability_pending: bool,
     #[serde(skip)]
     inventory_protocol: Option<InventoryProtocol>,
+    /// Inventory acknowledgments belong to this replica and connection.
+    #[serde(skip)]
+    inventory_connection: Arc<std::sync::atomic::AtomicU64>,
+    #[serde(skip)]
+    accepted_inventory_body: Option<(u64, String)>,
     #[serde(skip)]
     sync_window: sync_window::SyncWindow,
     /// "doc/page" -> last cloud revision we are based on
@@ -525,6 +531,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
             wake_docs.clone(),
             wake_assets.clone(),
             online_since.clone(),
+            cloud.inventory_connection.clone(),
         ));
 
         // Initial full sync: push the doc list, then every page/thumbnail the
@@ -3721,14 +3728,10 @@ async fn push_documents(
     // idempotent), which also covers a repointed cloud.
     let payload = body.to_string();
     let digest = (
-        cloud.cloud_identity.clone(),
+        cloud.inventory_connection.load(std::sync::atomic::Ordering::Acquire),
         crate::store::sha256_hex(payload.as_bytes()),
     );
-    if reported_bases.is_empty() && LAST_DOC_PUSH
-        .lock()
-        .expect("doc-push digest lock")
-        .as_ref() == Some(&digest)
-    {
+    if reported_bases.is_empty() && cloud.accepted_inventory_body.as_ref() == Some(&digest) {
         return true;
     }
     let mut request = client
@@ -3749,7 +3752,7 @@ async fn push_documents(
         if let Some(revision) = revision {
             cloud.inventory_protocol = Some(InventoryProtocol::Guarded(revision));
         }
-        *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = Some(digest);
+        cloud.accepted_inventory_body = Some(digest);
         if !reported_bases.is_empty() {
             for key in reported_bases {
                 cloud.native_meta_bases.remove(&key);
@@ -3763,15 +3766,10 @@ async fn push_documents(
         // A stale or uncertain guarded report is discarded. A later caller
         // can probe and read a fresh native catalogue; no old body is rebased.
         cloud.inventory_protocol = None;
-        *LAST_DOC_PUSH.lock().expect("doc-push digest lock") = None;
+        cloud.accepted_inventory_body = None;
     }
     ok
 }
-
-/// Digest of the last doc-list body the server ACCEPTED (see push_documents).
-/// Process-lifetime cache, deliberately not persisted: a restart re-pushes
-/// once, which is idempotent and covers a repointed cloud.
-static LAST_DOC_PUSH: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
 /// GET /api/sync-exclusions -> the raw excluded ids, or None on ANY error —
 /// callers must treat None as "unknown", never as "empty": an empty set from
