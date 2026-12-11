@@ -33,19 +33,18 @@ const NATIVE_BASE_VERIFIED: &str = "x-weft-native-base-verified";
 /// and can never sync, and reading it into RAM would OOM the 1-2 GB tablet.
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// WebSocket wake loop: route each /ws event to an immediate pull so inbound
-/// web changes land in ~300ms instead of on the fallback poll.
-///   - page.changed / ops.appended -> `wake_pages`
-///   - doc.list.changed            -> `wake_docs`
-/// The periodic poll remains as a safety net for events missed while the socket
-/// was down, and as the outbound direction (no server event drives pushes).
-/// Auth rides the x-device-token handshake header. Reconnects with capped
-/// backoff; a WS failure never affects the poll path.
+#[derive(Default)]
+struct RelayWake {
+    pages: Notify,
+    docs: Notify,
+    assets: Notify,
+}
+
+/// Wake each replica immediately on relay changes. Polling still covers
+/// missed notifications and outbound work while the socket reconnects.
 async fn ws_wake_loop(
     config: CloudConfig,
-    wake_pages: Arc<Notify>,
-    wake_docs: Arc<Notify>,
-    wake_assets: Arc<Notify>,
+    replicas: Vec<Arc<RelayWake>>,
     online_since: Arc<std::sync::atomic::AtomicU64>,
     inventory_connection: Arc<std::sync::atomic::AtomicU64>,
 ) {
@@ -87,7 +86,9 @@ async fn ws_wake_loop(
                 inventory_connection.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 // An asset change sent while disconnected is not in the page
                 // feed. Compare its current marker as soon as we reconnect.
-                wake_assets.notify_one();
+                for replica in &replicas {
+                    replica.assets.notify_one();
+                }
                 // Heartbeat: a wifi-sleep half-open TCP leaves next() blocking
                 // forever with no Close/Err, killing the fast path for the whole
                 // process life. Ping every PING; a Ping unanswered by the next
@@ -108,13 +109,14 @@ async fn ws_wake_loop(
                                 // edit. A spurious poke is harmless (pulls are
                                 // idempotent).
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                                    match v.get("type").and_then(|x| x.as_str()) {
-                                        Some("doc.list.changed") => wake_docs.notify_one(),
-                                        Some("page.asset.changed") => wake_assets.notify_one(),
-                                        Some("page.changed") | Some("ops.appended") => {
-                                            wake_pages.notify_one()
+                                    let event = v.get("type").and_then(|x| x.as_str());
+                                    for replica in &replicas {
+                                        match event {
+                                            Some("doc.list.changed") => replica.docs.notify_one(),
+                                            Some("page.asset.changed") => replica.assets.notify_one(),
+                                            Some("page.changed" | "ops.appended") => replica.pages.notify_one(),
+                                            _ => {}
                                         }
-                                        _ => {}
                                     }
                                 }
                             }
@@ -448,26 +450,58 @@ fn load_page_install_intents(state_path: &Path, store: &Store, cloud: &mut Cloud
     }
 }
 
-pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
+struct SyncReplica {
+    state: AppState,
+    config: CloudConfig,
+    state_path: PathBuf,
+}
+
+pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
+    let replica = SyncReplica { state, config, state_path };
+    spawn_replicas(replica.config.clone(), vec![replica]);
+}
+
+/// All replicas here must have been verified to belong to the same account.
+/// Use one socket to wake their independent apply loops.
+fn spawn_replicas(config: CloudConfig, replicas: Vec<SyncReplica>) {
+    use std::sync::atomic::AtomicU64;
+
+    let wakes: Vec<_> = replicas.iter()
+        .map(|_| Arc::new(RelayWake::default()))
+        .collect();
+    let online_since = Arc::new(AtomicU64::new(0));
+    let connection_epoch = Arc::new(AtomicU64::new(0));
+    tokio::spawn(ws_wake_loop(
+        config, wakes.clone(), online_since.clone(), connection_epoch.clone(),
+    ));
+    // A bounded request budget also covers suspended connections. On wake a
+    // stale pooled route otherwise blocks a replica until the kernel timeout.
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .expect("reqwest client");
+    for (replica, wake) in replicas.into_iter().zip(wakes) {
+        spawn_replica(
+            replica, client.clone(), wake, online_since.clone(), connection_epoch.clone(),
+        );
+    }
+}
+
+fn spawn_replica(
+    replica: SyncReplica,
+    client: reqwest::Client,
+    wake: Arc<RelayWake>,
+    online_since: Arc<std::sync::atomic::AtomicU64>,
+    connection_epoch: Arc<std::sync::atomic::AtomicU64>,
+) {
+    let SyncReplica { mut state, config, state_path } = replica;
     if state.dbus.is_some() {
         state.store = state.store.with_document_reload_queue(state_path.with_file_name("document-reloads-v1"));
     }
     tokio::spawn(async move {
-        // Timeouts are load-bearing: suspend pauses CLOCK_MONOTONIC, so pooled
-        // pre-suspend connections look fresh on wake; an untimed request into
-        // that dead connection blocks the serial sync loop for the kernel TCP
-        // timeout (15+ min) and nothing syncs until it expires.
-        //  - read_timeout: any 60s stall kills the request (retried next tick)
-        //  - connect_timeout: half-up wifi right after wake fails fast
-        //  - pool_idle_timeout: shrink the stale-reuse window
-        //  - timeout: absolute backstop, generous for big source uploads
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(600))
-            .build()
-            .expect("reqwest client");
         let identity = cloud_identity(&config);
         let mut cloud: CloudState = match std::fs::read_to_string(&state_path) {
             Ok(raw) => match serde_json::from_str(&raw) {
@@ -489,6 +523,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
             Err(_) => CloudState::default(), // genuinely absent: fresh install
         };
         cloud = reconcile_state_identity(cloud, &identity);
+        cloud.inventory_connection = connection_epoch;
         load_asset_install_intents(&state_path, &state.store, &mut cloud);
         load_page_install_intents(&state_path, &state.store, &mut cloud);
         if retry_asset_reloads(&state, &mut cloud).await {
@@ -518,21 +553,6 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
             .unwrap_or(15);
         let mut tick = tokio::time::interval(Duration::from_secs(pull_secs));
         eprintln!("cloud: sync loop active -> {}", config.url);
-
-        // WebSocket wake: a remote change pokes one of these to pull immediately
-        // instead of waiting for the fallback tick.
-        let wake_pages = Arc::new(Notify::new()); // page edits
-        let wake_docs = Arc::new(Notify::new()); // renames/moves/templates/opens
-        let wake_assets = Arc::new(Notify::new());
-        let online_since = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        tokio::spawn(ws_wake_loop(
-            config.clone(),
-            wake_pages.clone(),
-            wake_docs.clone(),
-            wake_assets.clone(),
-            online_since.clone(),
-            cloud.inventory_connection.clone(),
-        ));
 
         // Initial full sync: push the doc list, then every page/thumbnail the
         // cloud is missing. Existing notebooks emit no change event, so without
@@ -586,7 +606,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                 // Pull the first remote edit immediately. Coalesce later wakes
                 // in the main select so tablet edits and other sync work can
                 // run between pulls even while remote edits keep arriving.
-                _ = wake_pages.notified() => {
+                _ = wake.pages.notified() => {
                     page_pull_pending = true;
                 }
                 _ = tokio::time::sleep_until(next_page_pull), if page_pull_pending => {
@@ -595,7 +615,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     save(&state_path, &mut cloud);
                     next_page_pull = tokio::time::Instant::now() + Duration::from_millis(700);
                 }
-                _ = wake_assets.notified() => {
+                _ = wake.assets.notified() => {
                     // Assets can change without an .rm revision. Sweep their
                     // lightweight validators, never hash every local image.
                     reconcile_current_pulls(&state, &client, &config, &mut cloud, &mut sweep_etag).await;
@@ -603,10 +623,10 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                 }
                 // Remote doc-list change (rename/move/template/open): apply it to
                 // xochitl immediately instead of on the fallback tick.
-                _ = wake_docs.notified() => {
+                _ = wake.docs.notified() => {
                     if pull_documents(&state, &client, &config, &mut cloud, &state_path).await {
                         sweep_etag = None;
-                        wake_assets.notify_one();
+                        wake.assets.notify_one();
                     }
                     pull_last_opened(&state, &client, &config, &mut cloud.sync_window).await;
                 }
@@ -638,7 +658,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     // isn't clobbered by our whole-list push.
                     if pull_documents(&state, &client, &config, &mut cloud, &state_path).await {
                         sweep_etag = None;
-                        wake_assets.notify_one();
+                        wake.assets.notify_one();
                     }
                     // Fold web opens into .metadata (max-register) before the
                     // doc-list push so the pushed list carries the merged recency.
@@ -649,7 +669,7 @@ pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
                     let list_ready = push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await;
                     if sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await {
                         sweep_etag = None;
-                        wake_assets.notify_one();
+                        wake.assets.notify_one();
                     }
                     let verified_sources = if let Some(exclusions) = exclusions.as_ref().filter(|_| list_ready) {
                         sync_window::process(&state, &client, &config, &mut cloud, exclusions, &online_since).await
@@ -4064,6 +4084,33 @@ async fn pull_documents(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_relay_socket_wakes_each_replica() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test".into(),
+        };
+        let wakes = vec![Arc::new(RelayWake::default()), Arc::new(RelayWake::default())];
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let socket = tokio::spawn(ws_wake_loop(
+            config, wakes.clone(), Arc::default(), epoch.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut relay = accept_async(conn).await.unwrap();
+            relay.send(Message::Text(r#"{"type":"page.changed"}"#.into())).await.unwrap();
+            for wake in wakes {
+                wake.pages.notified().await;
+            }
+            assert_eq!(epoch.load(std::sync::atomic::Ordering::Acquire), 1);
+        }).await.unwrap();
+        socket.abort();
+    }
 
     const STAMP_DOC: &str = "11111111-1111-4111-a111-111111111111";
     const STAMP_PAGE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
