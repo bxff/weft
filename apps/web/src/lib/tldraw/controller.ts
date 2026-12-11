@@ -106,7 +106,7 @@ import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } f
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, transport, uuidv4 } from '../transport'
 import { fetchDataUrl, seedAssetBytes } from '../authedAsset'
-import { getPointsFromDrawSegments } from 'tldraw'
+import { atom, getPointsFromDrawSegments } from 'tldraw'
 import { decodeRmPointData } from '@weft/rm-ink'
 import { guardedReplicaStorage, idb as storage } from '../idb'
 import {
@@ -1570,6 +1570,7 @@ export class StudioController {
         applyPaperProView(this.editor, view, window.devicePixelRatio)
     }
 
+    readonly initialCameraReady = atom('Notebook camera restored', false)
     onPaperProInkImported?: () => void
     private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
     private paintColors?: { document: OfflineSession['document']; values: Map<string, number | undefined> }

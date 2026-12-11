@@ -141,7 +141,7 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
         let cameraChangedAt = 0
         let leadX = 0, leadY = 0
         const paint = (sample?: NotesCamera) => {
-            if (busy || !eligible || failed || surfaceLost) return
+            if (busy || !eligible || failed || surfaceLost || !controller.initialCameraReady.get()) return
             const current = sample ?? viewportCamera(editor)
             if (leadX || leadY) {
                 const pad = inkMargin(current.width, current.height)
@@ -410,6 +410,7 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
         }, { scope: 'document' })
         let cameraQueued = false
         const stopCamera = react('Paper Pro viewport', () => {
+            if (!controller.initialCameraReady.get()) return
             editor.getCamera()
             editor.getViewportScreenBounds()
             if (!eligible) return
