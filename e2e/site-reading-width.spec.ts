@@ -26,7 +26,7 @@ for (const width of [320, 390, 900, 1100, 1440]) {
         const artwork = (await hero.boundingBox())!
         expect(artwork.width).toBeCloseTo(Math.min(width, 1280) - 32, 0)
         expect(artwork.x).toBeCloseTo((width - artwork.width) / 2, 0)
-        for (const paragraph of await page.locator('main p').all()) {
+        for (const paragraph of await page.locator('main p:not(#pricing article p)').all()) {
             const copy = (await paragraph.boundingBox())!
             expect(copy.x).toBeCloseTo(artwork.x, 0)
             expect(copy.width).toBeCloseTo(artwork.width, 0)
@@ -36,17 +36,31 @@ for (const width of [320, 390, 900, 1100, 1440]) {
 }
 
 for (const width of [390, 900, 1100, 1440]) {
-    test(`docs and legal pages share a reading column at ${width}px`, async ({ page }) => {
+    test(`docs, setup, and settings align without changing legal page alignment at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })
-        let reference: number | undefined
-        for (const url of ['/docs', '/privacy', '/terms']) {
+        for (const [url, selector] of [
+            ['/docs', '.wf-docs-article'],
+            ['/install', 'main'],
+            ['/settings', 'main'],
+        ]) {
+            expect((await page.goto(url))?.status(), url).toBe(200)
+            const content = page.locator(selector)
+            await expect(content).toBeVisible()
+            const column = (await content.boundingBox())!
+            expect(column.width).toBeCloseTo(Math.min(width - 32, 760), 0)
+            expect(column.x).toBeCloseTo((width - column.width) / 2, 0)
+            expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+        }
+
+        let legalWidth: number | undefined
+        for (const url of ['/privacy', '/terms']) {
             expect((await page.goto(url))?.status(), url).toBe(200)
             const article = page.locator('.wf-docs-article')
             await expect(article).toBeVisible()
             await page.evaluate(() => document.fonts.ready)
             const articleWidth = (await article.boundingBox())!.width
-            reference ??= articleWidth
-            expect(articleWidth).toBeCloseTo(reference, 0)
+            legalWidth ??= articleWidth
+            expect(articleWidth).toBeCloseTo(legalWidth, 0)
         }
     })
 }
@@ -76,18 +90,53 @@ test('compact Docs contents expands in the reading flow and supports keyboard na
 test('the self-hosting guide links to published upgrade, backup and tablet instructions', async ({ page }) => {
     await page.goto('/docs/self-hosting')
     const guide = page.locator('.wf-docs-article')
+    const topics = page.getByRole('navigation', { name: 'Documentation' })
+    await expect(topics.getByRole('link', { name: 'Self-hosting', exact: true })).toHaveCount(1)
+    await expect(topics.locator('a[href="/docs/self-hosting-operations"]')).toHaveCount(0)
     const destinations = [
-        ['manual upgrades', '/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation', 'Upgrade a same-origin Compose installation'],
+        ['manual upgrade', '/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation', 'Upgrade a same-origin Compose installation'],
         ['opt-in automatic updates', '/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates', 'Opt in to compatible self-host updates'],
         ['backups and restore', '/docs/self-hosting-operations#back-up-and-restore-the-relay', 'Back up and restore the relay'],
-        ['tablet build and install instructions', '/docs/self-hosting#build-the-tablet-companion', 'Build the tablet companion'],
+        ['Tablet build and install instructions', '/docs/self-hosting#build-the-tablet-companion', 'Build the tablet companion'],
     ] as const
     for (const [label, url, heading] of destinations) {
         await guide.getByRole('link', { name: label, exact: true }).click()
         await expect(page).toHaveURL(url)
         await expect(guide.getByRole('heading', { name: heading, exact: true })).toBeVisible()
+        if (url.startsWith('/docs/self-hosting-operations')) {
+            await expect(guide.getByRole('heading', { name: 'Server maintenance' })).toBeVisible()
+            await expect(topics.getByRole('link', { name: 'Self-hosting', exact: true })).toHaveClass(/is-active/)
+        }
         await page.goBack()
     }
     await page.goto('/docs/tools#install-a-verified-tablet-release')
     await expect(guide.getByRole('heading', { name: 'Install a verified tablet release' })).toBeVisible()
 })
+
+for (const width of [320, 790, 791, 1440]) {
+    test(`planned pricing fits and follows reading order at ${width}px`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 900 })
+        await page.goto('/')
+        const pricing = page.getByRole('region', { name: 'Pricing' })
+        const cards = pricing.getByRole('article')
+        await expect(cards.getByRole('heading')).toHaveText(['Weft', 'Weft+', 'Organizations'])
+        await expect(pricing.getByText('The hosted beta is free. Weft+ is planned.')).toBeVisible()
+        await expect(pricing.getByRole('link', { name: 'Try the free beta' })).toHaveAttribute('href', '/install')
+        const plus = cards.nth(1)
+        await expect(plus).toContainText('US$3.99')
+        await expect(plus).toContainText('US$39.99 per year')
+        await expect(plus.getByRole('link')).toHaveCount(0)
+        const first = (await cards.first().boundingBox())!
+        const second = (await cards.nth(1).boundingBox())!
+        if (width <= 790) {
+            expect(second.x).toBe(first.x)
+            expect(second.y).toBeGreaterThan(first.y)
+            expect(second.y).toBeLessThan(first.y + first.height)
+        } else {
+            expect(second.width).toBeCloseTo(first.width, 0)
+            expect(second.height).toBeCloseTo(first.height, 0)
+            expect(second.x).toBeLessThan(first.x + first.width)
+        }
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    })
+}

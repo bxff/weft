@@ -281,21 +281,7 @@
         background: var(--gray-2);
         padding-inline: 0.25rem;
     }
-    /* fenced code block */
-    .wf-code {
-        display: block;
-        overflow: auto;
-        white-space: pre;
-        background: var(--gray-1);
-        padding: 1rem;
-        font-size: 1rem;
-        line-height: 1.5rem;
-        tab-size: 2;
-    }
-    .wf-code .line {
-        display: block;
-        min-height: 1.5rem;
-    }
+
 }
 
 /* =========================================================================
@@ -304,9 +290,16 @@
    ========================================================================= */
 :root {
     --wf-reading-width: 68ch;
+    --wf-content-width: 760px;
 }
 .wf-reading-column {
     width: min(100%, var(--wf-reading-width));
+    margin-inline: auto;
+}
+
+.wf-content-column {
+    width: min(100%, var(--wf-content-width));
+    min-width: 0;
     margin-inline: auto;
 }
 
@@ -351,9 +344,9 @@
     gap: 1rem;
     grid-template-columns: 1fr;
 }
-@media (min-width: 1024px) {
+@media (min-width: 1152px) {
     .wf-docs-grid {
-        grid-template-columns: minmax(0, 1fr) var(--wf-reading-width) minmax(0, 1fr);
+        grid-template-columns: minmax(0, 1fr) var(--wf-content-width) minmax(0, 1fr);
     }
 }
 
@@ -365,7 +358,7 @@
     line-height: 1;
 }
 .wf-docs-compact-nav { display: none; }
-@media (width < 1024px) {
+@media (width < 1152px) {
     .wf-docs-shell { grid-template-rows: min-content min-content auto min-content; }
     .wf-docs-compact-nav { display: block; }
     .wf-docs-sidebar { display: none; }
@@ -404,7 +397,7 @@
     font-size: 1rem;
     line-height: 1;
 }
-@media (max-width: 1023px) {
+@media (width < 1152px) {
     .wf-docs-toc {
         display: none;
     }
@@ -420,10 +413,10 @@
 .wf-docs-article {
     min-width: 0;
 }
-.wf-docs-title {
+.wf-page-title {
     font-weight: 400;
     line-height: 1;
-    font-size: 2rem; /* tangram: .text-2rem on the page title */
+    font-size: 2rem;
     color: var(--gray-f);
     margin-bottom: 1rem;
 }
@@ -490,17 +483,20 @@
     background: none;
     padding: 0;
 }
-/* Shiki sets the syntax colors and background via the weft-terminal theme. */
+/* Shared shell/code block surface; the docs renderer adds Shiki token colors. */
+.wf-code,
 .wf-docs-article pre {
     background: var(--gray-2);
     padding: 1rem;
-    margin-block: 1rem;
     font-size: 1rem;
     line-height: 1.5rem;
     tab-size: 2;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
+.wf-docs-article pre { margin-block: 1rem; }
+.wf-code { min-width: 0; }
+.wf-code code,
 .wf-docs-article pre code {
     background: none;
     padding: 0;
@@ -524,46 +520,17 @@
     align-items: center;
     gap: 1rem; /* tangram: header nav gap-1rem */
 }
-.wf-topnav, .wf-account-action { font-size: var(--wf-nav-font-size); }
+.wf-topnav { font-size: var(--wf-nav-font-size); }
 .wf-topnav :is(a, button) { white-space: nowrap; }
-.wf-account-card {
-    width: min(100%, 38rem);
-    margin-top: 0.75rem;
-    overflow: hidden;
-    border: 1px solid var(--gray-3);
-    border-radius: 10px;
-    background: var(--gray-1);
-}
 .wf-account-identity {
-    padding: 0.8rem 1rem;
-    background: var(--gray-0);
+    min-width: 0;
     color: var(--gray-7);
     font-size: 0.875rem;
     overflow-wrap: anywhere;
 }
 .wf-account-identity span { color: var(--gray-f); }
-.wf-account-row {
-    display: flex;
-    width: 100%;
-    min-height: 3rem;
-    align-items: flex-start;
-    gap: 0.75rem;
-    padding: 0.8rem 1rem;
-    border-top: 1px solid var(--gray-3);
-    color: var(--gray-f);
-    font-size: var(--wf-nav-font-size);
-    line-height: 1.5;
-    text-align: start;
-    cursor: pointer;
-}
-.wf-account-row svg { flex: none; margin-top: 2px; }
-.wf-account-row:enabled:hover { background: var(--gray-2); }
-.wf-account-row:focus-visible { outline-offset: -3px; }
-.wf-account-row:disabled { opacity: 0.6; cursor: default; }
-.wf-account-row--danger { color: var(--red); }
-.wf-account-row-copy { display: grid; gap: 0.25rem; }
 .wf-account-description { color: var(--gray-7); font-size: 0.8125rem; overflow-wrap: anywhere; }
-.wf-account-feedback { padding: 0 1rem 0.8rem; font-size: 0.8125rem; }
+.wf-account-feedback { margin-top: 0.5rem; font-size: 0.8125rem; }
 .wf-dialog-button {
     padding: 0.45rem 0.7rem;
     border: 1px solid var(--gray-4);
@@ -776,7 +743,6 @@
     background: var(--gray-0);
     color: var(--gray-b);
 }
-.wf-light-site .wf-code { background: var(--gray-2); }
 .wf-library {
     --library-edge: #dddedb;
     --library-control: #edeeeb;
@@ -1117,7 +1083,10 @@
 }
 .wf-path-button:is(:hover, [aria-expanded='true']) { background: var(--wf-chrome-hover); }
 .wf-notebook-title { flex: 1 1 auto; max-width: 240px; font-weight: 650; }
-.wf-page-trigger { flex: 0 1 auto; min-width: 4.125rem; max-width: 8rem; color: var(--gray-b); font-weight: 500; }
+.wf-page-navigation { display: flex; align-items: center; flex: 0 1 auto; min-width: 0; }
+.wf-page-navigation .wf-page-arrow { width: 32px; flex: none; }
+.wf-page-navigation span.wf-page-arrow { opacity: .35; cursor: default; pointer-events: none; }
+.wf-page-trigger { flex: 0 1 auto; min-width: min(4.125rem, 100%); max-width: 8rem; color: var(--gray-b); font-weight: 500; }
 .wf-header-input { background: var(--gray-1); color: var(--gray-f); }
 .wf-header-error {
     position: absolute;

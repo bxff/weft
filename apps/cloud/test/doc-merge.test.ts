@@ -164,6 +164,67 @@ test("concurrent cross-moves that form a folder cycle clamp to root; nothing is 
   expect([a.parent, b.parent]).toContain("");
 });
 
+test("repairs only broken folder edges when child rows precede their parents", () => {
+  const s = freshStore();
+  const note = { id: "note", name: "Note", type: "notebook", parent: "B", lastModified: 1 };
+  const a = { id: "A", name: "A", type: "folder", parent: "", lastModified: 1 };
+  const b = { id: "B", name: "B", type: "folder", parent: "", lastModified: 1 };
+  const tree = put(s, [note, a, b], true);
+  expect(byId(tree, note.id)?.parent).toBe(b.id);
+  put(s, [{ ...a, parent: b.id, fieldStamps: { parent: 2 } }]);
+  const cycle = put(s, [{ ...b, parent: a.id, lastModified: 3 }], "e".repeat(64));
+  expect(byId(cycle, note.id)?.parent).toBe(b.id);
+  expect([byId(cycle, a.id)?.parent, byId(cycle, b.id)?.parent]).toContain("");
+  const trashed = put(s, [{ ...b, parent: "trash", lastModified: 4 }]);
+  expect(byId(trashed, note.id)?.parent).toBe(b.id);
+  const deleted = put(s, [{ ...b, deleted: true, lastModified: 5 }]);
+  expect(byId(deleted, note.id)?.parent).toBe("");
+  const nonFolder = put(s, [{ id: "invalid", name: "Invalid child", parent: note.id }]);
+  expect(byId(nonFolder, "invalid")?.parent).toBe("");
+});
+
+test("deleting a folder advances only its surviving child's parent register", () => {
+  const s = freshStore();
+  try {
+    const source = "a".repeat(64);
+    const sibling = "b".repeat(64);
+    const parent = { id: "parent", type: "folder", name: "Parent", parent: "", lastModified: 10 };
+    const retained = { id: "retained", type: "folder", name: "Retained", parent: parent.id,
+      fieldStamps: { name: 12, parent: 15 }, lastModified: 20 };
+    const note = { id: "note", type: "notebook", name: "Note", parent: retained.id, lastModified: 20 };
+    put(s, [parent], source);
+    put(s, [retained, note], sibling);
+    expect(byId(put(s, [retained, note], sibling), retained.id)?.fieldStamps).toEqual(retained.fieldStamps);
+    const deleted = put(s, [{ ...parent, deleted: true, lastModified: 21 }], source);
+    expect(byId(deleted, retained.id)).toMatchObject({
+      parent: "", lastModified: 20, fieldStamps: { name: 12, parent: 16 },
+    });
+    const echoed = put(s, [retained, note], sibling);
+    expect(byId(echoed, retained.id)).toMatchObject({
+      parent: "", lastModified: 20, fieldStamps: { name: 12, parent: 16 },
+    });
+    expect(byId(echoed, note.id)?.parent).toBe(retained.id);
+  } finally { s.close(); }
+});
+
+test("an omitted excluded folder cannot expose surviving children from another device", () => {
+  const s = freshStore();
+  const boundary = { id: "excluded", name: "Excluded", type: "folder", parent: "", lastModified: 1 };
+  const nested = { id: "nested", name: "Nested", type: "folder", parent: boundary.id, lastModified: 1 };
+  const notebook = { id: "hidden", name: "Hidden", type: "notebook", parent: nested.id, lastModified: 1 };
+  const visible = { id: "public", name: "Public", type: "notebook", parent: "", lastModified: 1 };
+  put(s, [boundary, nested, visible], true);
+  put(s, [notebook], "e".repeat(64));
+  s.setSyncExclusions(U, [boundary.id]);
+  const merged = put(s, [visible], true);
+  expect(byId(merged, notebook.id)?.parent).toBe(nested.id);
+  expect(s.isDocExcluded(U, notebook.id)).toBe(true);
+  expect(JSON.parse(s.visibleDocuments(U)).documents.map((doc: Doc) => doc.id)).toEqual([visible.id]);
+  s.setSyncExclusions(U, []);
+  expect(s.isDocExcluded(U, notebook.id)).toBe(false);
+  expect(byId(JSON.parse(s.visibleDocuments(U)).documents, notebook.id)?.parent).toBe(nested.id);
+});
+
 test("a dangling parent (folder missing from the merged tree) clamps to root", () => {
   const s = freshStore();
   const merged = put(s, [
@@ -290,6 +351,98 @@ test("HTTP: device-token PUT deletes by absence; browser PUT cannot; LWW holds e
   }
 });
 
+test("device inventory revisions reject delayed snapshots and recheck authority at commit", async () => {
+  const server = startCloud({ port: 0 });
+  const account = "inventory-revision";
+  const token = server.store.mintDeviceToken(account, "tablet");
+  const sibling = server.store.mintDeviceToken(account, "sibling");
+  const url = "http://localhost/api/documents";
+  const revision = (response: Response) => response.headers.get("x-weft-inventory-revision");
+  const send = (method: string, credential?: string, body?: BodyInit, base?: string) => {
+    const headers = new Headers();
+    if (credential) headers.set("x-device-token", credential);
+    if (base !== undefined) headers.set("x-weft-inventory-base", base);
+    return server.fetch(new Request(url, { method, headers, body }));
+  };
+  const a = { id: "a", name: "A", type: "notebook", parent: "", lastModified: 10 };
+  const b = { ...a, id: "b", name: "B", lastModified: 20 };
+  const set = (documents: Doc[]) => JSON.stringify({ documents });
+  const held = async (credential: string, body: string, base?: string) => {
+    const entered = Promise.withResolvers<void>();
+    let sink!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sink = controller;
+        entered.resolve();
+      },
+    }, { highWaterMark: 0 });
+    const response = send("PUT", credential, stream, base);
+    await entered.promise;
+    return () => {
+      sink.enqueue(new TextEncoder().encode(body));
+      sink.close();
+      return response;
+    };
+  };
+  try {
+    expect(revision(await send("HEAD"))).toBeNull();
+    const initial = await send("HEAD", token);
+    expect(initial.status).toBe(204);
+    expect(initial.headers.get("cache-control")).toBe("no-store");
+    expect(revision(initial)).toBe("0");
+
+    const seeded = await send("PUT", token, set([a]));
+    expect(seeded.status).toBe(200);
+    const seedRevision = revision(seeded)!;
+    expect(seedRevision).toBeTruthy();
+    expect(seedRevision).not.toBe("0");
+    expect(revision(await send("HEAD", sibling))).toBe("0");
+
+    server.store.setSyncExclusions(account, ["private-folder"]);
+    const exclusions = server.store.getExcludedDocInfo(account);
+    const late = await held(token, JSON.stringify({
+      documents: [a],
+      excludedInfo: [{ id: "private-folder", name: "Stale name", type: "folder", parent: "" }],
+    }));
+    const newer = await send("PUT", token, set([a, b]), seedRevision);
+    expect(newer.status).toBe(200);
+    const next = revision(newer)!;
+    expect(next).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+    expect(next).not.toBe(seedRevision);
+    const committed = server.store.getDocuments(account);
+    const stale = await late();
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ error: "stale-inventory" });
+    expect(revision(stale)).toBe(next);
+    expect(server.store.getDocuments(account)).toBe(committed);
+    expect(server.store.getExcludedDocInfo(account)).toEqual(exclusions);
+    expect(revision(await send("HEAD", token))).toBe(next);
+    expect((await send("PUT", token, set([a]), seedRevision)).status).toBe(409);
+    const headerless = await send("PUT", token, set([a]));
+    expect(headerless.status).toBe(409);
+    expect(await headerless.json()).toEqual({ error: "stale-inventory" });
+    expect(revision(headerless)).toBe(next);
+    expect(server.store.getDocuments(account)).toBe(committed);
+
+    const fenced = await held(token, set([a]), next);
+    server.store.holdAccountDeletion(account);
+    expect((await fenced()).status).toBe(410);
+    server.store.releaseAccountDeletion(account);
+    expect(server.store.getDocuments(account)).toBe(committed);
+    expect(revision(await send("HEAD", token))).toBe(next);
+
+    const revoked = await held(token, set([a]), next);
+    const device = server.store.listDeviceTokens(account).find(entry => entry.label === "tablet")!;
+    server.store.revokeDeviceToken(account, device.id);
+    expect((await revoked()).status).toBe(401);
+    expect(server.store.getDocuments(account)).toBe(committed);
+    expect(revision(await send("HEAD", token))).toBeNull();
+  } finally {
+    server.stop();
+    server.store.close();
+  }
+});
+
 test("an EMPTY authoritative push never wipes the library (malformed body / factory-reset guard)", () => {
   const s = freshStore();
   put(s, [
@@ -347,7 +500,7 @@ test("#80: a web MOVE (fieldStamps.parent) never clobbers a concurrent tablet RE
         { id: "d1", name: "Old Name", parent: "", lastModified: 1000 },
       ],
     }),
-    true,
+    DEV,
   );
   // t=2: the tablet RENAMES (daemon push, whole-doc stamp)
   s.mergeDocuments(
@@ -358,7 +511,7 @@ test("#80: a web MOVE (fieldStamps.parent) never clobbers a concurrent tablet RE
         { id: "d1", name: "Tablet Rename", parent: "", lastModified: 2000 },
       ],
     }),
-    true,
+    DEV,
   );
   // t=3: the web MOVES using a STALE copy (fetched before the rename) but
   // claims ONLY the parent field
@@ -375,7 +528,7 @@ test("#80: a web MOVE (fieldStamps.parent) never clobbers a concurrent tablet RE
         },
       ],
     }),
-    false,
+    null,
   );
   const docs = (JSON.parse(s.getDocuments(U)) as { documents: { id: string; name: string; parent: string; lastModified: number }[] }).documents;
   const d1 = docs.find((d) => d.id === "d1")!;
@@ -391,10 +544,121 @@ test("#80: a web MOVE (fieldStamps.parent) never clobbers a concurrent tablet RE
         { id: "d1", name: "Rename Two", parent: "", lastModified: 4000 },
       ],
     }),
-    true,
+    DEV,
   );
   const d2 = (JSON.parse(s.getDocuments(U)) as { documents: { id: string; name: string; parent: string }[] }).documents.find((d) => d.id === "d1")!;
   expect(d2.name).toBe("Rename Two");
-  // the daemon's whole-doc claim wins parent too (it pulled the move first
-  // in the real flow: pull-before-push); per-field stamps recorded either way
+  expect(d2.parent).toBe("folderX");
+});
+
+test("authenticated exclusion sidecar hides a moved folder and its other-device descendants until it moves back", async () => {
+  const server = startCloud({ port: 0, experimentalNativeBranch: true });
+  const account = "excluded-sidecar-move";
+  const device = server.store.mintDeviceToken(account, "source tablet");
+  const sibling = server.store.mintDeviceToken(account, "other tablet");
+  const excluded = { id: crypto.randomUUID(), name: "Excluded", type: "folder", parent: "", lastModified: 10 };
+  const moved = { id: crypto.randomUUID(), name: "Moved", type: "folder", parent: "", lastModified: 10 };
+  const unrelated = { id: crypto.randomUUID(), name: "Visible", type: "notebook", parent: "", lastModified: 10 };
+  const page = crypto.randomUUID();
+  const child = { id: crypto.randomUUID(), name: "Child", type: "notebook", parent: moved.id,
+    lastModified: 10, pages: [{ id: page }] };
+  const base = `http://127.0.0.1:${server.port}/api/documents`;
+  const stored = () => (JSON.parse(server.store.getDocuments(account)).documents as Doc[]);
+  const visible = () => (JSON.parse(server.store.visibleDocuments(account)).documents as Doc[]);
+  const report = (token: string, body: object) =>
+    fetch(base, { method: "PUT", headers: { "x-device-token": token }, body: JSON.stringify(body) });
+  try {
+    expect((await report(device, { documents: [excluded, moved, unrelated] })).status).toBe(200);
+    expect((await report(sibling, { documents: [child] })).status).toBe(200);
+    server.store.setSyncExclusions(account, [excluded.id]);
+    const bytes = Uint8Array.of(1, 2, 3);
+    server.store.putPage(account, child.id, page, "", bytes, "fixture");
+
+    expect((await report(device, {
+      documents: [unrelated],
+      excludedInfo: [excluded, { ...moved, parent: excluded.id }],
+    })).status).toBe(200);
+    expect(byId(stored(), moved.id)).toMatchObject({ parent: excluded.id, fieldStamps: { parent: 11 } });
+    expect(byId(stored(), moved.id)?.deleted).toBeUndefined();
+    expect(byId(stored(), child.id)?.parent).toBe(moved.id);
+    expect(visible().map(doc => doc.id)).toEqual([unrelated.id]);
+    expect(server.store.getSyncExclusions(account)).toEqual([excluded.id]);
+
+    const fresh = server.store.mintDeviceToken(account, "fresh tablet");
+    const catalogue = await (await fetch(base, { headers: { "x-device-token": fresh } })).json();
+    expect(byId(catalogue.documents, child.id)?.create).toBeUndefined();
+    const route = `${base}/${child.id}/pages/${page}`;
+    const headers = { "x-device-token": sibling };
+    expect((await fetch(route + "/native-branch-v2", { headers })).status).toBe(403);
+    expect((await fetch(route + "/assets?for-rm-revision=proof", { headers })).status).toBe(403);
+    expect((await fetch(route + "/assets?live-rm-proof=1", { headers })).status).toBe(403);
+    expect((await fetch(route + "/assets/fixture.png/replace", {
+      method: "PUT", headers: { ...headers, "if-none-match": "*" }, body: bytes,
+    })).status).toBe(403);
+    expect(server.store.getPage(account, child.id, page)?.bytes).toEqual(bytes);
+
+    // An empty presence sidecar must not auto-prune an exclusion whose
+    // retained subtree still contains the other tablet's child.
+    expect((await report(device, { documents: [unrelated], excludedInfo: [] })).status).toBe(200);
+    expect(server.store.getSyncExclusions(account)).toEqual([excluded.id]);
+    expect(visible().map(doc => doc.id)).toEqual([unrelated.id]);
+
+    const freshSibling = server.store.mintDeviceToken(account, "new sibling");
+    expect((await report(freshSibling, {
+      documents: [], excludedInfo: [{ ...moved, parent: unrelated.id }],
+    })).status).toBe(200);
+    expect((await report(freshSibling, {
+      documents: [
+        { ...moved, lastModified: 50, fieldStamps: { parent: 50 } },
+        { ...child, parent: "", lastModified: 50, fieldStamps: { parent: 50 } },
+      ],
+    })).status).toBe(200);
+    expect(byId(stored(), moved.id)).toMatchObject({ parent: excluded.id, fieldStamps: { parent: 11 } });
+    expect(byId(stored(), child.id)?.parent).toBe(moved.id);
+    expect(visible().map(doc => doc.id)).toEqual([unrelated.id]);
+    expect((await fetch(route + "/native-branch-v2", { headers })).status).toBe(403);
+
+    expect((await report(device, {
+      documents: [unrelated, { ...moved, lastModified: 11 }],
+      excludedInfo: [excluded],
+    })).status).toBe(200);
+    expect(visible().map(doc => doc.id).sort()).toEqual([moved.id, child.id, unrelated.id].sort());
+    expect(byId(visible(), moved.id)?.parent).toBe("");
+    expect(byId(visible(), child.id)?.parent).toBe(moved.id);
+  } finally {
+    server.stop();
+    server.store.close();
+  }
+});
+
+test("a page edit carrying the tablet's previous relay folder cannot undo a second browser move", () => {
+  const store = freshStore();
+  try {
+    const folders = ["A", "B", "C"].map(id => ({ id, name: id, type: "folder", parent: "" }));
+    const book = { id: "book", type: "notebook", parent: "A", name: "Notes", pages: [], lastModified: 1 };
+    put(store, [...folders, book], DEV);
+    expect(store.moveLibraryItems(U, ["book"], "A", "B")).toBe("moved");
+    const first = JSON.parse(store.getDocuments(U)).documents.find((doc: Doc) => doc.id === "book");
+    expect(store.moveLibraryItems(U, ["book"], "B", "C")).toBe("moved");
+    const local = { ...book, parent: "B", name: "Tablet rename", lastModified: Date.now() + 100 };
+    // An older tablet can carry B without identifying where it came from.
+    const legacy = put(store, [...folders, local], DEV);
+    expect(byId(legacy, "book")?.parent).toBe("C");
+    const inventory = { documents: [...folders, local], nativeMetadataEchoes: { book: { parent: first.fieldStamps.parent } } };
+    const doc = JSON.parse(store.mergeDocuments(U, JSON.stringify(inventory), DEV)).documents.find((d: Doc) => d.id === "book");
+    expect([doc.parent, doc.name]).toEqual(["C", "Tablet rename"]);
+    put(store, [...folders, { ...local, parent: "C" }], DEV);
+    const next = put(store, [...folders, { ...local, parent: "A", lastModified: local.lastModified + 1 }], DEV);
+    expect(byId(next, "book")?.parent).toBe("A");
+    store.moveLibraryItems(U, ["book"], "A", "B");
+    const appliedB = JSON.parse(store.getDocuments(U)).documents.find((d: Doc) => d.id === "book");
+    const move = { documents: [...folders, { ...local, parent: "C" }],
+      nativeMetadataBases: { book: { parent: ["B", appliedB.fieldStamps.parent] } } };
+    const current = () => byId(JSON.parse(store.getDocuments(U)).documents, "book")?.parent;
+    store.mergeDocuments(U, JSON.stringify(move), DEV);
+    expect(current()).toBe("C");
+    store.moveLibraryItems(U, ["book"], "C", "A");
+    store.mergeDocuments(U, JSON.stringify(move), DEV);
+    expect(current()).toBe("A");
+  } finally { store.close(); }
 });

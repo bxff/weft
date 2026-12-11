@@ -23,8 +23,8 @@
         <a
             href={item.url}
             class="wf-docs-navlink"
-            class:is-active={$page.url.pathname === item.url}
-            aria-current={$page.url.pathname === item.url ? 'page' : undefined}
+            class:is-active={$page.url.pathname === item.url || $page.url.pathname === item.child}
+            aria-current={$page.url.pathname === item.url ? 'page' : $page.url.pathname === item.child ? 'location' : undefined}
             onclick={() => (contents.open = false)}
             onkeydown={dismissContents}
         >
@@ -36,7 +36,7 @@
 <div class="wf-docs-shell">
     <SiteHeader />
 
-    <details class="wf-docs-compact-nav" bind:this={contents}>
+    <details class="wf-docs-compact-nav wf-content-column" bind:this={contents}>
         <summary class="wf-docs-nav-trigger" bind:this={contentsToggle} onkeydown={dismissContents}>
             Contents
             <ChevronDown size={15} strokeWidth={1.7} aria-hidden="true" />
@@ -51,7 +51,7 @@
             {@render docLinks()}
         </nav>
 
-        <article class="wf-docs-article wf-reading-column">
+        <article class="wf-docs-article wf-content-column">
             {@render children()}
         </article>
 

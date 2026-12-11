@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { END_MARKER, Pen, PenColor } from "@weft/rm-format";
-import { rasterizePaperProInk, type NativeStroke } from "../src/paper-pro";
+import { DataStream, END_MARKER, Pen, PenColor, TagType } from "@weft/rm-format";
+import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk, type NativeStroke } from "../src/paper-pro";
 
 const camera = { width: 160, height: 128, x: 80, y: 10, scale: 1 };
 
@@ -84,6 +84,26 @@ const pens = [
     "683873f9385a9d05f0e1d0ae4a29e601d752de81b1559ff31655c13b0569e537",
   ],
 ] as const;
+
+test("Paper Pro eligibility rejects legacy brush and unsupported palette records", () => {
+  for (const [, tool] of pens) expect(supportsPaperProInk(tool, PenColor.BLUE)).toBe(true);
+  for (const tool of [Pen.PENCIL_1, Pen.MARKER_1, Pen.HIGHLIGHTER_1]) {
+    expect(supportsPaperProInk(tool, PenColor.BLUE)).toBe(false);
+  }
+  expect(supportsPaperProInk(Pen.MARKER_2, PenColor.HIGHLIGHT)).toBe(false);
+  expect(supportsPaperProInk(Pen.MARKER_2, PenColor.HIGHLIGHT, 0)).toBe(true);
+});
+
+test("optional Paper Pro color accepts complete ARGB and ignores truncated trailing data", () => {
+  const data = new DataStream();
+  data.writeTag(8, TagType.Byte4);
+  data.writeUint32(0x81422304);
+  const bytes = data.getBytes();
+  for (let size = 0; size < bytes.length; size++) {
+    expect(readViewerInkArgb(bytes.subarray(0, size))).toBeUndefined();
+  }
+  expect(readViewerInkArgb(bytes)).toBe(0x81422304);
+});
 
 function digest(strokes: readonly NativeStroke[], view = camera) {
   const pixels = rasterizePaperProInk(strokes, view);

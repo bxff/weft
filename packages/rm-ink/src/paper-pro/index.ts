@@ -1,6 +1,7 @@
 export {
   rasterizePaperProInk,
   retainPaperProInk,
+  supportsPaperProInk,
   type NativeCamera,
   type NativeRasterRegion,
   type NativeStroke,

@@ -56,7 +56,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
         let eligible = false
         let failed = false
         let animation = 0
-        let timer: ReturnType<typeof setTimeout>
+        let timer: ReturnType<typeof setTimeout> | undefined
         let requested: NotesCamera | undefined
         let submittedAt = 0
         let storeEditAt = 0
@@ -100,14 +100,20 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
         const schedule = (delay: number) => {
             version++
             clearTimeout(timer)
-            timer = setTimeout(paint, delay)
+            timer = setTimeout(() => {
+                timer = undefined
+                paint()
+            }, delay)
         }
         const sameCamera = (a: NotesCamera | undefined, b: NotesCamera) =>
             a?.width === b.width && a.height === b.height && a.x === b.x && a.y === b.y && a.scale === b.scale && a.facePhases === b.facePhases && a.landscape === b.landscape
         const onFrame = ({ data }: MessageEvent) => {
             const receivedAt = performance.now()
             busy = false
-            if (data.id !== version) { paint(); return }
+            if (data.id !== version) {
+                if (timer === undefined) paint()
+                return
+            }
             if (!requested || !eligible || failed) return
             if (data.error) {
                 eligible = false
@@ -230,6 +236,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
                 // Submit it in the same store callback as the updated scene.
                 version++
                 clearTimeout(timer)
+                timer = undefined
                 paint()
             } else schedule(0)
         }
@@ -259,6 +266,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             if (eligible) {
                 ownsPaint.set(true)
                 clearTimeout(timer)
+                timer = undefined
                 paint()
             }
         }

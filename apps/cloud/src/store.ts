@@ -88,6 +88,8 @@ const DEVICE_BRIDGE_AUTHOR = "c10d0000-0000-4000-a000-000000000001";
 const REVERT_AUTHOR = "c10d0000-0000-4000-a000-000000000002";
 
 const ASSET_LINEAGE_KEEP = 32;
+type DeviceMetadataReport = { name?: string | undefined; parent?: string | undefined; lastModified: number };
+
 type AssetGeneration = { generation: number; token: string };
 type AssetGenerationRecord = AssetGeneration & { fingerprint: string; root: string };
 export type AssetLineageRequest = { predecessor: string | null; fingerprint: string | null; deviceToken: string };
@@ -631,7 +633,8 @@ export class CloudStore {
                 user_id TEXT NOT NULL,
                 label TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                last_used_at INTEGER
+                last_used_at INTEGER,
+                inventory_revision TEXT NOT NULL DEFAULT '0'
             );
             CREATE TABLE IF NOT EXISTS config (
                 key TEXT PRIMARY KEY,
@@ -803,7 +806,7 @@ export class CloudStore {
             -- that never had the doc means "not synced to me yet", never "deleted".
             CREATE TABLE IF NOT EXISTS device_doc_manifests (
                 user_id TEXT NOT NULL, device TEXT NOT NULL, doc TEXT NOT NULL,
-                page_catalogue TEXT,
+                page_catalogue TEXT, reported_metadata TEXT,
                 PRIMARY KEY (user_id, device, doc)
             );
             -- Per-user per-class quota overrides (bytes; 0 = explicitly
@@ -853,8 +856,17 @@ export class CloudStore {
                 PRIMARY KEY (user_id, device, doc)
             );
         `);
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_excluded_present') WHERE name='verified_ancestry'").get()) {
+      this.db.run("ALTER TABLE device_excluded_present ADD COLUMN verified_ancestry INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_tokens') WHERE name='inventory_revision'").get()) {
+      this.db.run("ALTER TABLE device_tokens ADD COLUMN inventory_revision TEXT NOT NULL DEFAULT '0'");
+    }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='page_catalogue'").get()) {
       this.db.run("ALTER TABLE device_doc_manifests ADD COLUMN page_catalogue TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='reported_metadata'").get()) {
+      this.db.run("ALTER TABLE device_doc_manifests ADD COLUMN reported_metadata TEXT");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('documents') WHERE name='retired_notebook_pages'").get()) {
       this.db.run("ALTER TABLE documents ADD COLUMN retired_notebook_pages TEXT NOT NULL DEFAULT '{}'");
@@ -1889,10 +1901,26 @@ export class CloudStore {
     presentIds: string[],
   ): void {
     this.db.transaction(() => {
-      this.db.run(
-        "DELETE FROM device_excluded_present WHERE user_id=? AND device=?",
-        [user, deviceKey],
+      const roots = new Set(this.getSyncExclusions(user));
+      const knownHidden = this.catalogueExclusions(
+        JSON.parse(this.getDocuments(user)).documents ?? [],
+        new Set(roots),
       );
+      // Retain a device's last positive observation of a descendant while
+      // the relay still holds it behind the fence. An empty sidecar carries
+      // no evidence that the device moved it back into view.
+      const prior = this.db.query<{ doc: string; verified_ancestry: number }, [string, string]>(
+        "SELECT doc, verified_ancestry FROM device_excluded_present WHERE user_id=? AND device=?",
+      ).all(user, deviceKey);
+      const remove = this.db.query(
+        "DELETE FROM device_excluded_present WHERE user_id=? AND device=? AND doc=?",
+      );
+      const present = new Set(presentIds);
+      for (const { doc, verified_ancestry } of prior) {
+        if (!present.has(doc) && !(verified_ancestry && !roots.has(doc) && knownHidden.has(doc))) {
+          remove.run(user, deviceKey, doc);
+        }
+      }
       const ins = this.db.query(
         "INSERT OR IGNORE INTO device_excluded_present (user_id, device, doc) VALUES (?,?,?)",
       );
@@ -1900,7 +1928,13 @@ export class CloudStore {
       this.db.run(
         `DELETE FROM sync_exclusions WHERE user_id=?
            AND doc NOT IN (SELECT doc FROM device_excluded_present WHERE user_id=?)
-           AND doc NOT IN (SELECT doc FROM device_doc_manifests WHERE user_id=?)`,
+           AND doc NOT IN (SELECT doc FROM device_doc_manifests WHERE user_id=?)
+           AND NOT EXISTS (
+             SELECT 1 FROM documents, json_each(CASE WHEN json_valid(documents.json) THEN documents.json ELSE '{}' END, '$.documents') AS child
+             WHERE documents.user_id=sync_exclusions.user_id AND child.type='object'
+               AND json_extract(child.value, '$.parent')=sync_exclusions.doc
+               AND json_extract(child.value, '$.deleted') IS NOT 1
+           )`,
         [user, user, user],
       );
     })();
@@ -2014,39 +2048,30 @@ export class CloudStore {
     return false;
   }
 
-  /** The doc list with excluded docs (and everything under an excluded folder)
-   *  removed: the web view. Filtered server-side so an exclusion reflects
-   *  immediately without depending on the daemon re-pushing a filtered list
-   *  (which never happens while the tablet is off). One pass over the tree. */
-  visibleDocuments(user: string): string {
-    const excluded = new Set(this.getSyncExclusions(user));
-    const raw = this.getDocuments(user);
-    if (excluded.size === 0) return raw;
-    let list: { documents?: { id?: unknown; parent?: unknown }[] };
-    try {
-      list = JSON.parse(raw);
-    } catch {
-      return raw;
+  catalogueExclusions(docs: readonly { id?: unknown; parent?: unknown }[], excluded: Set<string>) {
+    if (!excluded.size) return excluded;
+    const children = new Map<string, string[]>();
+    for (const doc of docs) {
+      if (typeof doc.id !== "string" || typeof doc.parent !== "string" || !doc.parent) continue;
+      const siblings = children.get(doc.parent);
+      if (siblings) siblings.push(doc.id);
+      else children.set(doc.parent, [doc.id]);
     }
-    const docs = (list.documents ?? []).filter(
-      (d): d is { id: string; parent?: unknown } => typeof d.id === "string",
-    );
-    const parents = new Map(
-      docs.map((d) => [d.id, typeof d.parent === "string" ? d.parent : ""]),
-    );
-    const isExcluded = (id: string): boolean => {
-      const seen = new Set<string>();
-      let p: string | undefined = id;
-      while (p && p !== "trash" && !seen.has(p)) {
-        if (excluded.has(p)) return true;
-        seen.add(p);
-        p = parents.get(p);
-      }
-      return false;
-    };
-    return JSON.stringify({
-      documents: docs.filter((d) => !isExcluded(d.id)),
-    });
+    // Set iteration includes descendants added while walking the tree.
+    for (const id of excluded) {
+      for (const child of children.get(id) ?? []) excluded.add(child);
+    }
+    return excluded;
+  }
+
+  /** The browser filters an excluded folder and all its descendants immediately. */
+  visibleDocuments(user: string): string {
+    const raw = this.getDocuments(user);
+    const excluded = new Set(this.getSyncExclusions(user));
+    if (!excluded.size) return raw;
+    const docs: { id?: unknown; parent?: unknown }[] = JSON.parse(raw).documents ?? [];
+    this.catalogueExclusions(docs, excluded);
+    return JSON.stringify({ documents: docs.filter(d => typeof d.id === "string" && !excluded.has(d.id)) });
   }
 
   /** Every user's stored bytes (both classes), descending — the #59 admin
@@ -4941,6 +4966,55 @@ export class CloudStore {
     });
   }
 
+  moveLibraryItems(
+    user: string, ids: readonly string[], source: string, destination: string,
+  ): "moved" | "unchanged" | "stale" | "invalid-destination" | "closed" {
+    return this.db.transaction(() => {
+      if (this.isAccountFenced(user)) return "closed";
+      const list = JSON.parse(this.getDocuments(user)) as {
+        documents: (DocumentInfo & { deleted?: boolean; fieldStamps?: Record<string, number> })[];
+      };
+      const byId = new Map(list.documents.map(doc => [doc.id, doc]));
+      const excluded = new Set(this.getSyncExclusions(user));
+      const selected = new Set(ids);
+      const liveFolderPath = (parent: string, disallowed?: ReadonlySet<string>): boolean => {
+        const seen = new Set<string>();
+        while (parent !== "") {
+          if (seen.has(parent) || excluded.has(parent) || disallowed?.has(parent)) return false;
+          const folder = byId.get(parent);
+          if (!folder || folder.deleted === true || folder.type !== "folder" || typeof folder.parent !== "string") return false;
+          seen.add(parent);
+          parent = folder.parent;
+        }
+        return true;
+      };
+      if (!liveFolderPath(source)) return "stale";
+      if (source === destination || !liveFolderPath(destination, selected)) return "invalid-destination";
+
+      const moving = [];
+      for (const id of selected) {
+        const doc = byId.get(id);
+        if (!doc || doc.deleted === true || excluded.has(id) ||
+            (doc.parent !== source && doc.parent !== destination)) return "stale";
+        if (doc.parent !== destination) moving.push(doc);
+      }
+      if (!moving.length) return "unchanged";
+
+      // Edit the current record in place, inside the write transaction. Only
+      // the parent register advances; the whole-document stamp (and therefore
+      // catalogue ordering, deletion fences, and all other metadata) does not.
+      for (const doc of moving) {
+        const stamps = doc.fieldStamps ??= {};
+        const previous = stamps.parent ?? Number(doc.lastModified);
+        const stamp = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 0);
+        doc.parent = destination;
+        stamps.parent = stamp;
+      }
+      this.putDocuments(user, JSON.stringify(list));
+      return "moved";
+    }).immediate();
+  }
+
   renameNotebook(user: string, id: string, name: string): boolean {
     return this.db.transaction(() => {
       const list = JSON.parse(this.getDocuments(user)) as {
@@ -5093,11 +5167,76 @@ export class CloudStore {
     return this.db.transaction(() => this.mergeDocumentsLocked(userId, incomingJson, deviceKey)).immediate();
   }
 
+  deviceInventoryState(user: string, token: string): { revision: string; requiresBase: boolean } | null {
+    const stored = this.db.query<{ inventory_revision: string }, [string, string]>(
+      "SELECT inventory_revision FROM device_tokens WHERE user_id=? AND token=?",
+    ).get(user, token)?.inventory_revision;
+    if (stored === undefined) return null;
+    // Keep capability durable without changing the wire UUID or adding
+    // another column. Existing revisions and restored legacy rows are plain.
+    return stored.startsWith("v1:")
+      ? { revision: stored.slice(3), requiresBase: true }
+      : { revision: stored, requiresBase: false };
+  }
+
+  private advanceDeviceInventory(user: string, token: string, requiresBase: boolean): string {
+    const revision = crypto.randomUUID();
+    this.db.run(
+      "UPDATE device_tokens SET inventory_revision=? WHERE user_id=? AND token=?",
+      [requiresBase ? `v1:${revision}` : revision, user, token],
+    );
+    return revision;
+  }
+
+  commitDeviceInventory(
+    user: string, token: string, deviceKey: string, base: string, offeredBase: string | null,
+    incomingJson: string, seedRetention: boolean,
+  ): { status: "closed" | "revoked" } | { status: "stale" | "committed"; revision: string } {
+    return this.db.transaction(() => {
+      if (this.isAccountFenced(user)) return { status: "closed" } as const;
+      const current = this.deviceInventoryState(user, token);
+      if (current === null) return { status: "revoked" } as const;
+      if (current.revision !== base ||
+          (offeredBase === null ? current.requiresBase : offeredBase !== current.revision)) {
+        return { status: "stale", revision: current.revision } as const;
+      }
+
+      const priorIds = seedRetention
+        ? new Set<string>(JSON.parse(this.getDocuments(user)).documents.map((doc: { id: string }) => doc.id))
+        : null;
+      this.mergeDocumentsLocked(user, incomingJson, deviceKey);
+      const report = JSON.parse(incomingJson) as {
+        documents?: { id?: unknown; lastOpened?: unknown }[];
+        excludedInfo?: { id?: unknown; name?: unknown; type?: unknown; parent?: unknown }[];
+      } | null;
+      if (priorIds && Array.isArray(report?.documents)) {
+        this.seedRetentionDocuments(user, report.documents.filter(
+          (doc): doc is { id: string; lastOpened?: unknown } =>
+            typeof doc?.id === "string" && !priorIds.has(doc.id),
+        ), Date.now());
+      }
+      if (Array.isArray(report?.excludedInfo)) {
+        const entries = report.excludedInfo.flatMap(entry =>
+          typeof entry?.id === "string" && typeof entry.name === "string" ? [{
+            id: entry.id,
+            name: entry.name,
+            ...(typeof entry.type === "string" ? { type: entry.type } : {}),
+            ...(typeof entry.parent === "string" ? { parent: entry.parent } : {}),
+          }] : [],
+        );
+        this.backfillExclusionInfo(user, entries);
+        this.reconcileExcludedPresence(user, deviceKey, entries.map(entry => entry.id));
+      }
+      const revision = this.advanceDeviceInventory(user, token, offeredBase !== null);
+      return { status: "committed", revision } as const;
+    }).immediate();
+  }
+
   private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null): string {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown } => {
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; excludedInfo?: unknown } => {
       try { return JSON.parse(json) ?? {}; }
       catch { return {}; }
     };
@@ -5118,13 +5257,22 @@ export class CloudStore {
     const stored = parseDocs(parseManifest(this.getDocuments(userId)).documents);
     const deletedSidecar = deviceKey && report.nativeDeletedPages && typeof report.nativeDeletedPages === "object"
       ? new Map(Object.entries(report.nativeDeletedPages)) : new Map<string, unknown>();
+    const echoes = deviceKey && report.nativeMetadataEchoes && typeof report.nativeMetadataEchoes === "object"
+      ? new Map(Object.entries(report.nativeMetadataEchoes)) : new Map<string, unknown>();
+    const bases = deviceKey && report.nativeMetadataBases && typeof report.nativeMetadataBases === "object"
+      ? new Map(Object.entries(report.nativeMetadataBases)) : new Map<string, unknown>();
+    // A returning notebook can have a deliberately absent ordinary manifest.
+    const priorExcluded = deviceKey ? new Map(this.db.query<{ doc: string; verified_ancestry: number }, [string, string]>(
+      "SELECT doc, verified_ancestry FROM device_excluded_present WHERE user_id=? AND device=?",
+    ).all(userId, deviceKey).map(row => [row.doc, row.verified_ancestry])) : undefined;
     const retired = new Map(Object.entries(JSON.parse(
       this.db.query<{ retired: string }, [string]>(
         "SELECT retired_notebook_pages AS retired FROM documents WHERE user_id=?",
       ).get(userId)?.retired ?? "{}",
     ) as Record<string, string[]>));
     let retiredChanged = false;
-    const priorCatalogues = deviceKey ? this.deviceCatalogues(userId, deviceKey) : new Map<string, string[]>();
+    const priorReports = deviceKey ? this.deviceReports(userId, deviceKey) : undefined;
+    const reportedMetadata = new Map<string, DeviceMetadataReport>();
     const reportedCatalogues = new Map<string, string[]>();
 
     // #80: per-field LWW for name and parent, so a web MOVE can never clobber
@@ -5151,32 +5299,56 @@ export class CloudStore {
       }
       return stamps;
     };
-    const claim = (d: Doc, f: "name" | "parent", prevValue: unknown): number => {
-      const s = stampsOf(d);
-      if (s === null) {
-        // whole-doc claim (device/legacy) - but ONLY for a CHANGED value: a
-        // device echoing the value it already holds is a carry-through, not
-        // an edit, and must not out-stamp a web rename/move it simply
-        // hasn't applied yet (panel: web MOVE lost after any tablet edit)
-        return d[f] === prevValue ? 0 : lm(d);
-      }
-      return s[f] ?? 0; // explicit stamps: unlisted fields claim nothing
-    };
     const held = (d: Doc, f: "name" | "parent"): number => {
       // what the STORED doc defends a field with: its recorded stamp, or its
       // whole-doc lastModified for pre-#80 rows
       const s = stampsOf(d);
       return s?.[f] ?? lm(d);
     };
+    const repairParent = (doc: Doc, parent: string): void => {
+      if (doc.parent === parent) return;
+      const stamp = Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(held(doc, "parent")) + 1));
+      doc.fieldStamps = { ...(doc.fieldStamps as Stamps | undefined), parent: stamp };
+      doc.parent = parent;
+    };
     const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
       // whole-doc winner supplies everything except the per-field registers
       const nextWins = lm(next) >= lm(prev);
       const out: Doc = nextWins ? { ...next } : { ...prev };
       const stamps: Stamps = {};
+      const explicit = stampsOf(next);
+      const previousReport = priorReports?.get(id)?.metadata;
+      const echo = echoes.get(id);
+      const base = bases.get(id);
       for (const f of ["name", "parent"] as const) {
-        const nextClaim = claim(next, f, prev[f]);
+        // A page edit advances the tablet's whole-document clock. It can
+        // carry an old folder or title through several uploads and restarts.
+        let nextClaim = explicit?.[f];
+        if (explicit === null && typeof next[f] === "string" && next[f] !== prev[f]) {
+          const currentReport = !previousReport || lm(next) >= previousReport.lastModified;
+          const changed = previousReport?.[f] !== undefined ? next[f] !== previousReport[f]
+            : !deviceKey || stampsOf(prev)?.[f] === undefined || (f === "parent" && priorExcluded?.has(id));
+          // The relay can move A→B→C before this tablet reports applying B.
+          // A newer page timestamp gives that intermediate folder no authority.
+          const applied = echo && typeof echo === "object" ? (echo as Stamps)[f] : undefined;
+          // If the two replicas have already diverged on this field, a
+          // bare inventory cannot identify which folder change happened last.
+          // Keep the committed register until the tablet has observed it.
+          const commonBase = previousReport?.[f] === undefined || previousReport[f] === prev[f];
+          const from = base && typeof base === "object" ? (base as Record<string, unknown>)[f] : undefined;
+          const priorStamp = held(prev, f);
+          if (Array.isArray(from) && from.length === 2 && from[0] === prev[f] &&
+              Number.isSafeInteger(from[1]) && from[1] === priorStamp && priorStamp < Number.MAX_SAFE_INTEGER) {
+            // The tablet applied this exact folder or title, then changed it
+            // again before its inventory tick. Its wall clock can lag the relay.
+            nextClaim = Math.max(lm(next), priorStamp + 1);
+          } else if (!Array.isArray(from) && currentReport && commonBase && changed &&
+              !(typeof applied === "number" && Number.isSafeInteger(applied) && applied >= 0)) {
+            nextClaim = lm(next);
+          }
+        }
         const prevHeld = held(prev, f);
-        if (nextClaim >= prevHeld) {
+        if (nextClaim !== undefined && nextClaim >= prevHeld) {
           out[f] = next[f];
           stamps[f] = Math.max(nextClaim, prevHeld);
         } else {
@@ -5223,7 +5395,7 @@ export class CloudStore {
           ? notebookPageIds(next)?.filter(pid => !deleted.has(pid)) : undefined;
         const catalogue = requested?.length
           ? requested
-          : mergeNotebookCatalogue(current, reported, priorCatalogues.get(id), deleted, nativeDeletes);
+          : mergeNotebookCatalogue(current, reported, priorReports?.get(id)?.pages, deleted, nativeDeletes);
         const preferred = nextWins ? nextPages : prevPages;
         out.type = "notebook";
         out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
@@ -5273,18 +5445,38 @@ export class CloudStore {
     const importedPdfs = new Map(this.db.query<{ doc: string; pdf_sha256: string; pdf_pages: number }, [string]>(
       "SELECT doc,pdf_sha256,pdf_pages FROM document_imports WHERE user_id=? AND pdf_sha256 IS NOT NULL",
     ).all(userId).map(record => [record.doc, record]));
+    const excludedIds = new Set(this.getSyncExclusions(userId));
+    const previouslyExcluded = deviceKey
+      ? this.catalogueExclusions(stored, new Set(excludedIds))
+      : new Set<string>();
     const incomingIds = new Set<string>();
     for (const d of incoming) {
       incomingIds.add(d.id);
+      if (deviceKey) {
+        const prior = priorReports?.get(d.id)?.metadata;
+        const lastModified = lm(d);
+        reportedMetadata.set(d.id, prior && lastModified < prior.lastModified ? prior : {
+          name: typeof d.name === "string" ? d.name : prior?.name,
+          parent: typeof d.parent === "string" ? d.parent : prior?.parent,
+          lastModified,
+        });
+      }
       const prev = merged.get(d.id);
       const catalogue = deviceKey ? notebookPageIds(d) : null;
       const deletedIds = deletedSidecar.get(d.id);
       const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
         ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
         : []);
-      const prior = priorCatalogues.get(d.id);
+      const prior = priorReports?.get(d.id)?.pages;
       if (prev) {
-        merged.set(d.id, mergeDoc(d.id, prev, d, catalogue, nativeDeletes));
+        const result = mergeDoc(d.id, prev, d, catalogue, nativeDeletes);
+        if (previouslyExcluded.has(d.id) && !priorExcluded?.get(d.id) && prev.parent !== result.parent) {
+          // A sibling's stale location cannot lift an exclusion fence, even
+          // when it also reports an unrelated edit with a newer clock.
+          result.parent = prev.parent;
+          (result.fieldStamps as Stamps).parent = held(prev, "parent");
+        }
+        merged.set(d.id, result);
       } else {
         // An excluded/unlisted notebook can reappear. Do not infer a
         // restoration of retired pages just because a stale device has them.
@@ -5321,6 +5513,59 @@ export class CloudStore {
         reportedCatalogues.set(d.id, prior);
       }
     }
+    const excludedAncestors = new Map<string, string>();
+    const excludedReports = new Map<string, { parent: string; type?: unknown }>();
+    if (deviceKey) {
+      const sidecar = report.excludedInfo;
+      const seen = new Set<string>();
+      for (const entry of Array.isArray(sidecar) ? sidecar : []) {
+        if (!isDoc(entry) || incomingIds.has(entry.id) || typeof entry.name !== "string" ||
+            typeof entry.parent !== "string" || entry.parent === entry.id || entry.parent === "trash") continue;
+        if (seen.has(entry.id)) excludedReports.delete(entry.id);
+        else excludedReports.set(entry.id, { parent: entry.parent, type: entry.type });
+        seen.add(entry.id);
+      }
+    }
+    if (excludedIds.size) {
+      // Keep both the relay's known ancestry and the tablet's reported
+      // excluded ancestry until this transaction has established visibility.
+      const children = new Map<string, string[]>();
+      const link = (id: string, parent: unknown) => {
+        if (typeof parent !== "string" || !parent || parent === "trash") return;
+        const siblings = children.get(parent);
+        if (siblings) siblings.push(id);
+        else children.set(parent, [id]);
+      };
+      for (const [id, doc] of merged) link(id, doc.parent);
+      for (const [id, { parent }] of excludedReports) {
+        if ((excludedReports.get(parent) ?? merged.get(parent))?.type === "folder" || excludedIds.has(parent)) {
+          link(id, parent);
+        }
+      }
+      const pending = [...excludedIds];
+      for (const id of pending) excludedAncestors.set(id, id);
+      for (let i = 0; i < pending.length; i++) {
+        const id = pending[i]!;
+        for (const child of children.get(id) ?? []) {
+          if (excludedAncestors.has(child)) continue;
+          excludedAncestors.set(child, excludedAncestors.get(id)!);
+          pending.push(child);
+        }
+      }
+      for (const [id, { parent }] of excludedReports) {
+        const doc = merged.get(id);
+        const boundary = excludedAncestors.get(parent);
+        if (!doc || !boundary || !excludedAncestors.has(id)) continue;
+        // An omitted intermediate may exist only on the tablet. Attach to
+        // the known exclusion boundary without importing the private row.
+        repairParent(doc, merged.get(parent)?.type === "folder" ? parent : boundary);
+        this.db.run(
+          `INSERT INTO device_excluded_present(user_id, device, doc, verified_ancestry) VALUES (?,?,?,1)
+           ON CONFLICT(user_id, device, doc) DO UPDATE SET verified_ancestry=1`,
+          [userId, deviceKey, id],
+        );
+      }
+    }
     if (deviceKey && incoming.length > 0) {
       // MULTI-TABLET deletion authority: a device may only delete docs it
       // previously REPORTED having (its persisted manifest). The old reading
@@ -5354,16 +5599,18 @@ export class CloudStore {
       // tombstoning one would propagate a TRASH to the tablet that still
       // has it. Excluded absences drop the cloud row (the old hide
       // behavior); only non-excluded absences are real deletions.
-      const excludedIds = new Set(this.getSyncExclusions(userId));
       for (const [id, doc] of [...merged.entries()]) {
-        if (incomingIds.has(id)) continue;
+        // A valid identity sidecar describes a present, filtered item.
+        if (incomingIds.has(id) || excludedReports.has(id)) continue;
         // Imported PDFs retain create for sibling tablets even after the
         // first tablet acknowledges installation. Its later deletion is real.
         if (doc.create === true && !importedPdfs.has(id)) continue;
         if ((doc as { deleted?: unknown }).deleted === true) continue;
         if (!manifest.has(id)) continue;
-        if (excludedIds.has(id) || (importedPdfs.has(id) && this.isDocExcluded(userId, id))) {
-          merged.delete(id); // hidden, not deleted
+        if (excludedAncestors.has(id)) {
+          // Keep folder edges for children held by another device. The
+          // filtered catalogue still hides this entire subtree.
+          if (doc.type !== "folder") merged.delete(id);
           continue;
         }
         (doc as { deleted?: boolean }).deleted = true;
@@ -5373,31 +5620,38 @@ export class CloudStore {
         userId,
         deviceKey,
         [...incomingIds],
-        reportedCatalogues,
+        reportedCatalogues, reportedMetadata,
       );
     }
 
-    // Clamp cycles/dangling parents to root. Parent chains are short (folder
-    // nesting), so a per-doc walk with a seen-set is plenty.
-    const TERMINAL = new Set(["", "trash"]);
-    for (const d of merged.values()) {
-      const seen = new Set<string>();
-      let p = typeof d.parent === "string" ? d.parent : "";
-      let clamp = false;
-      while (!TERMINAL.has(p)) {
-        // a TOMBSTONED parent is gone for navigation purposes: the web
-        // filters it out, so a live child pointing at it rendered NOWHERE
-        // (unreachable ghost). Clamp to root exactly like a missing parent.
-        const parent = merged.get(p);
-        if (seen.has(p) || !parent || (parent as { deleted?: unknown }).deleted === true) {
-          clamp = true;
+    // Correct only the document with the broken parent edge. Its surviving
+    // children still belong to it, even when they precede it in the catalogue.
+    for (const doc of merged.values()) {
+      if (typeof doc.parent !== "string" || doc.parent === "" || doc.parent === "trash") continue;
+      const parent = merged.get(doc.parent);
+      if (!parent || parent.deleted === true || parent.type !== "folder") {
+        repairParent(doc, excludedAncestors.get(doc.parent) ?? "");
+      }
+    }
+    const visited = new Set<string>();
+    for (const start of merged.keys()) {
+      const path = new Map<string, number>();
+      for (let id: string | undefined = start; id && id !== "trash" && !visited.has(id); ) {
+        const doc = merged.get(id);
+        if (!doc) break;
+        const first = path.get(id);
+        if (first !== undefined) {
+          const cycle = [...path.keys()].slice(first).sort();
+          // Break one edge deterministically. If a cycle included an
+          // excluded folder, leave its descendants attached to that folder.
+          const root = cycle.find(id => excludedIds.has(id)) ?? cycle[0]!;
+          repairParent(merged.get(root)!, "");
           break;
         }
-        seen.add(p);
-        const next = merged.get(p)!.parent;
-        p = typeof next === "string" ? next : "";
+        path.set(id, path.size);
+        id = typeof doc.parent === "string" ? doc.parent : undefined;
       }
-      if (clamp) d.parent = "";
+      for (const id of path.keys()) visited.add(id);
     }
 
     const json = JSON.stringify({ documents: [...merged.values()] });
@@ -5409,11 +5663,14 @@ export class CloudStore {
     return json;
   }
 
-  private deviceCatalogues(userId: string, deviceKey: string): Map<string, string[]> {
-    const rows = this.db.query<{ doc: string; page_catalogue: string }, [string, string]>(
-      "SELECT doc, page_catalogue FROM device_doc_manifests WHERE user_id=? AND device=? AND page_catalogue IS NOT NULL",
+  private deviceReports(userId: string, deviceKey: string) {
+    const rows = this.db.query<{ doc: string; page_catalogue: string | null; reported_metadata: string | null }, [string, string]>(
+      "SELECT doc, page_catalogue, reported_metadata FROM device_doc_manifests WHERE user_id=? AND device=?",
     ).all(userId, deviceKey);
-    return new Map(rows.map(({ doc, page_catalogue }) => [doc, JSON.parse(page_catalogue) as string[]]));
+    return new Map(rows.map(row => [row.doc, {
+      pages: row.page_catalogue ? JSON.parse(row.page_catalogue) as string[] : undefined,
+      metadata: row.reported_metadata ? JSON.parse(row.reported_metadata) as DeviceMetadataReport : undefined,
+    }]));
   }
 
   /** True when ANY device's manifest contains this doc (device-backed). */
@@ -5441,6 +5698,7 @@ export class CloudStore {
     deviceKey: string,
     docs: string[],
     catalogues: Map<string, string[]>,
+    metadata: Map<string, DeviceMetadataReport>,
   ): void {
     this.db.transaction(() => {
       this.db.run(
@@ -5448,11 +5706,11 @@ export class CloudStore {
         [userId, deviceKey],
       );
       const ins = this.db.query(
-        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc, page_catalogue) VALUES (?,?,?,?)",
+        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc, page_catalogue, reported_metadata) VALUES (?,?,?,?,?)",
       );
       for (const d of docs) {
         const catalogue = catalogues.get(d);
-        ins.run(userId, deviceKey, d, catalogue ? JSON.stringify(catalogue) : null);
+        ins.run(userId, deviceKey, d, catalogue ? JSON.stringify(catalogue) : null, JSON.stringify(metadata.get(d)));
       }
     })();
   }

@@ -7,7 +7,7 @@ import { mechanicalPencilStrokeSpans } from "./mechanical-pencil-stroke";
 import { pencilStrokeSpans } from "./pencil-stroke";
 import { shaderStrokeSpans, type ShaderGrid } from "./shader-stroke";
 import type { RasterSpan } from "./stroke-scanline";
-import { viewerInkColor, type Rgba } from "./viewer-colors";
+import { lookupViewerColor, viewerInkColor, type Rgba } from "./viewer-colors";
 
 export type NativeCamera = {
   width: number;
@@ -22,6 +22,26 @@ export type NativeCamera = {
 export type NativeRasterRegion = { left: number; top: number; right: number; bottom: number };
 
 export type NativeStroke = { line: Line; argb?: number };
+
+type NativeBrush = "pencil" | "fineliner" | "mechanical-pencil" | "shader" | "grain" | "highlighter";
+
+const brushForTool: Partial<Record<Pen, NativeBrush>> = {
+  [Pen.PENCIL_2]: "pencil",
+  [Pen.BALLPOINT_2]: "pencil",
+  [Pen.FINELINER_1]: "fineliner",
+  [Pen.FINELINER_2]: "fineliner",
+  [Pen.CALLIGRAPHY]: "fineliner",
+  [Pen.MECHANICAL_PENCIL_2]: "mechanical-pencil",
+  [Pen.SHADER]: "shader",
+  [Pen.MARKER_2]: "grain",
+  [Pen.PAINTBRUSH_2]: "grain",
+  [Pen.HIGHLIGHTER_2]: "highlighter",
+};
+
+export function supportsPaperProInk(tool: Pen, color: PenColor, argb?: number): boolean {
+  return brushForTool[tool] !== undefined && lookupViewerColor(tool, color, argb) !== undefined;
+}
+
 type RasterLayer = {
   kind: "copy" | "darken" | "source-over" | "multiply" | "add";
   spans: RasterSpan[];
@@ -40,6 +60,7 @@ function* layers(
     height: 1080,
   };
   for (const { line, argb } of strokes) {
+    const brush = brushForTool[line.tool];
     const [r, g, b, alpha] = viewerInkColor(line.tool, line.color, argb);
     const premultiplied: Rgba = [
       Math.trunc((r * alpha) / 255),
@@ -47,26 +68,26 @@ function* layers(
       Math.trunc((b * alpha) / 255),
       alpha,
     ];
-    if (line.tool === Pen.PENCIL_2 || line.tool === Pen.BALLPOINT_2) {
+    if (brush === "pencil") {
       yield {
         kind: "copy",
         spans: pencilStrokeSpans(line, camera, table),
         color: premultiplied,
       };
-    } else if (line.tool === Pen.FINELINER_1 || line.tool === Pen.FINELINER_2 || line.tool === Pen.CALLIGRAPHY) {
+    } else if (brush === "fineliner") {
       const nominalWidth = line.tool === Pen.CALLIGRAPHY ? 6 : 3;
       yield {
         kind: "source-over",
         spans: finelinerStrokeSpans(line, camera, nominalWidth),
         color: premultiplied,
       };
-    } else if (line.tool === Pen.MECHANICAL_PENCIL_2) {
+    } else if (brush === "mechanical-pencil") {
       yield {
         kind: "source-over",
         spans: mechanicalPencilStrokeSpans(line, camera, table),
         color: premultiplied,
       };
-    } else if (line.tool === Pen.SHADER) {
+    } else if (brush === "shader") {
       const kind =
         premultiplied[0] === alpha &&
         premultiplied[1] === alpha &&
@@ -78,7 +99,7 @@ function* layers(
         spans: shaderStrokeSpans(line, camera, grid!, table),
         color: premultiplied,
       };
-    } else if (line.tool === Pen.MARKER_2 || line.tool === Pen.PAINTBRUSH_2) {
+    } else if (brush === "grain") {
       // The shared grain fill copies straight ARGB, including RGB
       // bytes that exceed the stored alpha.
       yield {
@@ -86,7 +107,7 @@ function* layers(
         spans: grainStrokeSpans(line, camera, table),
         color: [r, g, b, alpha],
       };
-    } else if (line.tool === Pen.HIGHLIGHTER_2) {
+    } else if (brush === "highlighter") {
       const kind =
         line.color === PenColor.GRAY_OVERLAP ? "source-over" : "darken";
       yield {

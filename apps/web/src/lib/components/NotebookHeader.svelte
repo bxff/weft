@@ -2,7 +2,7 @@
     import { onDestroy, tick } from 'svelte'
     import { goto } from '$app/navigation'
     import { DropdownMenu, Popover } from 'bits-ui'
-    import { ArrowLeft, Check, Ellipsis, Pencil, Plus } from '@lucide/svelte'
+    import { ArrowLeft, Check, ChevronLeft, ChevronRight, Ellipsis, Pencil, Plus } from '@lucide/svelte'
     import type { DocumentInfo } from '@weft/sync-engine'
     import { libraryViewScope } from '$lib/auth'
     import { importSession } from '$lib/document-import'
@@ -34,6 +34,8 @@
     })
 
     const current = $derived(doc?.pages.findIndex(item => item.id === pageId) ?? -1)
+    const previous = $derived(doc && current > 0 ? doc.pages[current - 1] : undefined)
+    const next = $derived(doc && current >= 0 ? doc.pages[current + 1] : undefined)
     const activePage = $derived(doc && current >= 0 ? label(doc.pages[current], current) : 'Page')
 
     function label(item: DocumentInfo['pages'][number], index: number) {
@@ -140,6 +142,20 @@
     }
 </script>
 
+{#snippet pageArrow(direction: 'previous' | 'next', href: string | undefined)}
+    {@const Icon = direction === 'previous' ? ChevronLeft : ChevronRight}
+    {@const name = direction === 'previous' ? 'Previous page' : 'Next page'}
+    {#if href}
+        <a {href} class="wf-editor-icon wf-page-arrow" aria-label={name} title={name}>
+            <Icon size={16} aria-hidden="true" />
+        </a>
+    {:else}
+        <span class="wf-editor-icon wf-page-arrow" aria-hidden="true">
+            <Icon size={16} />
+        </span>
+    {/if}
+{/snippet}
+
 {#snippet renameField(name: string)}
     <input
         bind:this={field}
@@ -178,57 +194,65 @@
             {/if}
             {#if current >= 0}
                 <span class="wf-path-divider" aria-hidden="true">/</span>
-                <Popover.Root bind:open={picker}>
-                    <Popover.Trigger bind:ref={pageButton} class="wf-path-button wf-page-trigger" title="Switch or manage pages">
-                        <span>{activePage}</span>
-                    </Popover.Trigger>
-                    <Popover.Content class="wf-page-picker" align="start" sideOffset={4} aria-label="Notebook pages"
-                        onkeydown={navigatePicker}
-                        onOpenAutoFocus={(event) => {
-                            event.preventDefault()
-                            currentPageLink?.focus()
-                        }}
-                        onCloseAutoFocus={() => { if (editing?.page) editing = null }}>
-                        <nav bind:this={pagesList} aria-label="Pages" class="wf-page-list">
-                            {#each doc.pages as item, index (item.id)}
-                                <div class="wf-page-entry" class:current={item.id === pageId}>
-                                    {#if editing?.page === item.id}
-                                        {@render renameField('Page name')}
-                                    {:else if item.id === pageId}
-                                        <a bind:this={currentPageLink} class="wf-page-row" aria-current="page"
-                                            href={notebookUrl(doc.id, item.id)} onclick={() => (picker = false)}>
-                                            <Check size={15} /> <span>{label(item, index)}</span>
-                                        </a>
-                                    {:else}
-                                        <a class="wf-page-row" href={notebookUrl(doc.id, item.id)} onclick={() => (picker = false)}>
-                                            <span class="wf-page-row-spacer"></span><span>{label(item, index)}</span>
-                                        </a>
-                                    {/if}
-                                    <DropdownMenu.Root>
-                                        <DropdownMenu.Trigger class="wf-editor-icon wf-page-ellipsis"
-                                            aria-label={`Actions for ${label(item, index)}`} data-page-actions={item.id}>
-                                            <Ellipsis size={16} />
-                                        </DropdownMenu.Trigger>
-                                        <DropdownMenu.Content class="wf-page-submenu" side="right" align="start"
-                                            onCloseAutoFocus={(event) => { if (editing?.page) event.preventDefault() }}>
-                                            <DropdownMenu.Item class="wf-page-row" disabled={busy}
-                                                onSelect={() => void startRename(label(item, index), item.id)}>
-                                                <Pencil size={15} /> Rename page
-                                            </DropdownMenu.Item>
-                                        </DropdownMenu.Content>
-                                    </DropdownMenu.Root>
+                <div class="wf-page-navigation" role="group" aria-label="Page navigation">
+                    {#if doc.pages.length > 1}
+                        {@render pageArrow('previous', previous && notebookUrl(doc.id, previous.id))}
+                    {/if}
+                    <Popover.Root bind:open={picker}>
+                        <Popover.Trigger bind:ref={pageButton} class="wf-path-button wf-page-trigger" title="Switch or manage pages">
+                            <span>{activePage}</span>
+                        </Popover.Trigger>
+                        <Popover.Content class="wf-page-picker" align="start" sideOffset={4} aria-label="Notebook pages"
+                            onkeydown={navigatePicker}
+                            onOpenAutoFocus={(event) => {
+                                event.preventDefault()
+                                currentPageLink?.focus()
+                            }}
+                            onCloseAutoFocus={() => { if (editing?.page) editing = null }}>
+                            <nav bind:this={pagesList} aria-label="Pages" class="wf-page-list">
+                                {#each doc.pages as item, index (item.id)}
+                                    <div class="wf-page-entry" class:current={item.id === pageId}>
+                                        {#if editing?.page === item.id}
+                                            {@render renameField('Page name')}
+                                        {:else if item.id === pageId}
+                                            <a bind:this={currentPageLink} class="wf-page-row" aria-current="page"
+                                                href={notebookUrl(doc.id, item.id)} onclick={() => (picker = false)}>
+                                                <Check size={15} /> <span>{label(item, index)}</span>
+                                            </a>
+                                        {:else}
+                                            <a class="wf-page-row" href={notebookUrl(doc.id, item.id)} onclick={() => (picker = false)}>
+                                                <span class="wf-page-row-spacer"></span><span>{label(item, index)}</span>
+                                            </a>
+                                        {/if}
+                                        <DropdownMenu.Root>
+                                            <DropdownMenu.Trigger class="wf-editor-icon wf-page-ellipsis"
+                                                aria-label={`Actions for ${label(item, index)}`} data-page-actions={item.id}>
+                                                <Ellipsis size={16} />
+                                            </DropdownMenu.Trigger>
+                                            <DropdownMenu.Content class="wf-page-submenu" side="right" align="start"
+                                                onCloseAutoFocus={(event) => { if (editing?.page) event.preventDefault() }}>
+                                                <DropdownMenu.Item class="wf-page-row" disabled={busy}
+                                                    onSelect={() => void startRename(label(item, index), item.id)}>
+                                                    <Pencil size={15} /> Rename page
+                                                </DropdownMenu.Item>
+                                            </DropdownMenu.Content>
+                                        </DropdownMenu.Root>
+                                    </div>
+                                {/each}
+                            </nav>
+                            {#if doc.type === 'notebook'}
+                                <div class="wf-page-actions">
+                                    <button type="button" class="wf-page-row" disabled={busy} onclick={() => void createPage()}>
+                                        Create new page <Plus size={16} />
+                                    </button>
                                 </div>
-                            {/each}
-                        </nav>
-                        {#if doc.type === 'notebook'}
-                            <div class="wf-page-actions">
-                                <button type="button" class="wf-page-row" disabled={busy} onclick={() => void createPage()}>
-                                    Create new page <Plus size={16} />
-                                </button>
-                            </div>
-                        {/if}
-                    </Popover.Content>
-                </Popover.Root>
+                            {/if}
+                        </Popover.Content>
+                    </Popover.Root>
+                    {#if doc.pages.length > 1}
+                        {@render pageArrow('next', next && notebookUrl(doc.id, next.id))}
+                    {/if}
+                </div>
             {/if}
         </div>
     {/if}

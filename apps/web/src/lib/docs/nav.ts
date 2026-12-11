@@ -3,8 +3,7 @@ export const docNav = [
     { title: 'Getting started', url: '/docs' },
     { title: 'Library and PDFs', url: '/docs/library' },
     { title: 'Editing and sync', url: '/docs/editing' },
-    { title: 'Self-hosting', url: '/docs/self-hosting' },
-    { title: 'Self-hosting operations', url: '/docs/self-hosting-operations' },
+    { title: 'Self-hosting', url: '/docs/self-hosting', child: '/docs/self-hosting-operations' },
     { title: 'API', url: '/docs/api' },
     { title: 'Packages and tablet tools', url: '/docs/tools' },
 ]
