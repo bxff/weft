@@ -1,6 +1,6 @@
 import {test, expect} from 'bun:test'
 import {createHash} from 'node:crypto'
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {gzipSync} from 'node:zlib'
@@ -18,20 +18,27 @@ test('only stages complete, hash-pinned font data', () => {
         )
         const data = {version:1,fonts,advances:{sans32:{W:.8}},staticAdvances:{sansRegular:{W:.8}},kerning:{sansRegular:{WA:-50}}}
         const archive = join(dir,'profile.gz')
-        const stage = (bytes, hash = createHash('sha256').update(bytes).digest('hex')) => {
+        const stage = (bytes, hash = createHash('sha256').update(bytes).digest('hex'), ...options) => {
             writeFileSync(archive,bytes)
-            return Bun.spawnSync(['node','scripts/stage-native-font-profile.mjs',archive,hash,dir])
+            return Bun.spawnSync(['node','scripts/stage-native-font-profile.mjs',archive,hash,dir,...options])
         }
         const encode=(x)=>gzipSync(JSON.stringify(x))
         expect(stage(encode(data), '0'.repeat(64)).exitCode).not.toBe(0)
         expect(stage(encode({...data,kerning:{outside:{WA:-50}}})).exitCode).not.toBe(0)
         expect(stage(encode({...data,fonts:{...fonts,regular:'bm90IGEgZm9udA=='}})).exitCode).not.toBe(0)
         expect(readFileSync(manifest,'utf8')).toBe('null\n')
+        expect(stage(encode(data), undefined, '--geometry-only').exitCode).toBe(0)
+        expect(JSON.parse(readFileSync(manifest,'utf8'))).toEqual({
+            geometryOnly: true, advances: data.advances, staticAdvances: data.staticAdvances, kerning: data.kerning,
+        })
+        expect(existsSync(join(dir,'apps/web/static/fonts/native-profile'))).toBe(false)
+        expect(readFileSync(join(dir,'apps/web/src/native-font-profile.generated.css'),'utf8')).not.toContain('@font-face')
         expect(stage(encode(data)).exitCode).toBe(0)
         expect(JSON.parse(readFileSync(manifest,'utf8')).kerning.sansRegular.WA).toBe(-50)
         const sha = createHash('sha256').update(encode(data)).digest('hex')
         expect(readFileSync(join(dir,'apps/web/static/fonts/native-profile',sha,'regular.ttf'))).toEqual(font)
         expect(readFileSync(join(dir,'apps/web/src/native-font-profile.generated.css'),'utf8'))
             .toContain(`/fonts/native-profile/${sha}/regular.ttf`)
+        expect(stage(encode(data), undefined, '--geometry-only').exitCode).not.toBe(0)
     } finally { rmSync(dir,{recursive:true,force:true}) }
 })

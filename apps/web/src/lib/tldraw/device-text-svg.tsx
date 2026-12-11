@@ -35,6 +35,7 @@ import {
     penPositions,
 } from './text-metrics'
 import { isNativeIndentedPlain, richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
+import { DEVICE_TEXT_INK } from './device-text-style'
 
 interface SvgRun {
     /** One x per single-unit glyph, or one x for an entire shaped cluster. */
@@ -211,8 +212,6 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
     return out
 }
 
-const INK_COLOR = '#1a1a18'
-
 function Checkbox({ x, y, checked }: { x: number; y: number; checked: boolean }) {
     const top = y + CHECKBOX_TOP_INK
     if (!checked) {
@@ -223,7 +222,7 @@ function Checkbox({ x, y, checked }: { x: number; y: number; checked: boolean })
                 width={CHECKBOX_SIZE_INK}
                 height={CHECKBOX_SIZE_INK}
                 fill="none"
-                stroke={INK_COLOR}
+                stroke={DEVICE_TEXT_INK}
                 strokeWidth={CHECKBOX_STROKE_INK}
             />
         )
@@ -233,7 +232,7 @@ function Checkbox({ x, y, checked }: { x: number; y: number; checked: boolean })
     const cy = top + CHECKBOX_SIZE_INK / 2
     return (
         <g>
-            <rect x={x} y={top} width={CHECKBOX_SIZE_INK} height={CHECKBOX_SIZE_INK} fill={INK_COLOR} />
+            <rect x={x} y={top} width={CHECKBOX_SIZE_INK} height={CHECKBOX_SIZE_INK} fill={DEVICE_TEXT_INK} />
             <path
                 d={`M ${cx - 5.9} ${cy + 0.6} L ${cx - 1.9} ${cy + 4.6} L ${cx + 6.1} ${cy - 4.4}`}
                 fill="none"
@@ -273,7 +272,7 @@ export function DeviceTextSvgContent({
                             y={l.y + MARKER_BASELINE_DROP_INK}
                             fontSize={l.emInk}
                             fontFamily={l.family}
-                            fill={INK_COLOR}
+                            fill={DEVICE_TEXT_INK}
                         >
                             {l.marker.text}
                         </text>
@@ -290,7 +289,7 @@ export function DeviceTextSvgContent({
                                 // device renders overlapping bold+italic as plain
                                 fontWeight={r.bold && !r.italic ? 700 : l.weight}
                                 fontStyle={r.italic && !r.bold ? 'italic' : undefined}
-                                fill={INK_COLOR}
+                                fill={DEVICE_TEXT_INK}
                                 // x-list is per glyph: collapsing whitespace
                                 // would shift every later glyph one slot left
                                 xmlSpace="preserve"
@@ -306,7 +305,7 @@ export function DeviceTextSvgContent({
                             y1={l.y - STRIKE_RISE_INK}
                             x2={l.strike.x1}
                             y2={l.y - STRIKE_RISE_INK}
-                            stroke={INK_COLOR}
+                            stroke={DEVICE_TEXT_INK}
                             strokeWidth={STRIKE_WIDTH_INK}
                         />
                     )}

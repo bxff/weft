@@ -65,7 +65,7 @@ jobs:
           node-version: "22.22.3"
       - run: bun install --frozen-lockfile
 
-      - name: Stage the optional native font profile
+      - name: Stage optional notebook geometry for Noto
         if: vars.WEFT_FONT_PROFILE_SHA256 != ''
         env:
           PROFILE_SHA256: ${{ vars.WEFT_FONT_PROFILE_SHA256 }}
@@ -89,7 +89,7 @@ jobs:
             -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=8 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$temp/known_hosts" \
             "$PROFILE_SOURCE" < /dev/null | head -c 2000001 > "$temp/profile.gz"
-          node scripts/stage-native-font-profile.mjs "$temp/profile.gz" "$PROFILE_SHA256"
+          node scripts/stage-native-font-profile.mjs "$temp/profile.gz" "$PROFILE_SHA256" "$GITHUB_WORKSPACE" --geometry-only
 
       - name: Build the production frontend
         working-directory: apps/web
