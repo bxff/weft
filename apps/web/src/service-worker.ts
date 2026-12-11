@@ -24,7 +24,7 @@ const publicAssets = new Set([environment, ...immutable, ...fonts])
 const rendererWorkerDirectory = `${base}/_app/immutable/workers/`
 function isRendererWorker(path: string): boolean {
     return path.startsWith(rendererWorkerDirectory) &&
-        /^(?:paper-pro|ink-band|ink-display)\.worker-[\w-]+\.js$/.test(path.slice(rendererWorkerDirectory.length))
+        /^(?:paper-pro|ink-band)\.worker-[\w-]+\.js$/.test(path.slice(rendererWorkerDirectory.length))
 }
 
 async function fetchPublicFile(path: string, alreadyRequested = false, refresh = false): Promise<Response> {

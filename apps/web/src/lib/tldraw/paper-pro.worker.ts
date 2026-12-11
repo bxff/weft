@@ -1,3 +1,4 @@
+import { inkBitmapWriter, presentOnSheet } from './ink-bitmap'
 import { hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import { PenColor, type Line } from '@weft/rm-format'
 import { clearOutsideViewport, createGlyphRaster } from './native-glyph-raster.mjs'
@@ -198,25 +199,6 @@ function postNotes(id: number, pixels: Uint8ClampedArray, hasGrain: boolean, sta
         workerAt: performance.timeOrigin + started, timing }, { transfer: [pixels.buffer] })
 }
 
-function presentOnSheet(pixels: Uint8ClampedArray) {
-    // White is the neutral backing on an eligible blank sheet.
-    const rgba = new Uint32Array(pixels.buffer)
-    if (foreground === undefined) {
-        for (let i = 0; i < rgba.length; i++) if (rgba[i] === 0xffffffff) rgba[i] = 0
-    } else {
-        // Black on white stores inverse coverage in each channel. Keep that
-        // coverage as alpha so the SDK can paint the text underneath it.
-        const r = foreground >>> 16, g = (foreground >>> 8) & 255, b = foreground & 255
-        for (let i = 0; i < pixels.length; i += 4) {
-            const alpha = 255 - pixels[i]!
-            pixels[i] = r
-            pixels[i + 1] = g
-            pixels[i + 2] = b
-            pixels[i + 3] = alpha
-        }
-    }
-}
-
 // Bounds are in page coordinates. Changing the budget changes the extent we
 // prepaint, never the scale used to generate stroke edges or Pencil grain.
 let sceneBounds: NativeRasterRegion
@@ -232,64 +214,62 @@ function boundsOf(strokes: Entry[]) {
 }
 
 const bands: {worker: Worker; ids: Set<number>}[] = []
+const writeBitmap = inkBitmapWriter()
 let parallelInk = true
 let inkSurface: OffscreenCanvas | undefined
 async function paintInkBitmap(strokes: SceneStroke[], camera: NotesCamera) {
     const {width, height, scale} = camera
-    const image = new ImageData(width, height)
     const count = Math.min(3, Math.max(1, (navigator.hardwareConcurrency || 2) - 2), Math.ceil(height / 256))
-    if (strokes.length < 160 || count < 2 || !parallelInk || typeof Worker === 'undefined') {
-        image.data.fill(255)
-        rasterizePaperProInk(strokes, camera, image.data)
-    } else {
-        const outcomes = await Promise.allSettled(Array.from({length:count}, async (_, i) => {
-            const top = Math.floor(i * height / count), bottom = Math.floor((i + 1) * height / count)
-            const part = strokes.filter(s => s.bottom * scale + camera.y >= top && s.top * scale + camera.y <= bottom)
-            if (!part.length) {
-                image.data.fill(255, top * width * 4, bottom * width * 4)
-                return
-            }
-            const band = bands[i] ??= {
-                worker:new Worker(new URL('./ink-band.worker.ts', import.meta.url), {type:'module'}), ids:new Set(),
-            }
-            const {worker} = band
-            const order = part.map(s => s.id)
-            const insert: InkBand['insert'] = part.filter(s => !band.ids.has(s.id)).map(s => [s.id,{line:s.line,argb:s.argb}])
-            band.ids = new Set(order)
-            return new Promise<void>((resolve, reject) => {
-                worker.onmessage = ({data}: MessageEvent<Uint8ClampedArray>) => {
-                    image.data.set(data, top * width * 4)
-                    resolve()
-                }
-                worker.onerror = event => {
-                    worker.terminate()
-                    delete bands[i]
-                    reject(event)
-                }
-                worker.postMessage({order, insert, camera:{...camera, height:bottom-top, y:camera.y-top}} satisfies InkBand)
-            })
-        }))
-        if (outcomes.some(result => result.status === 'rejected')) {
-            parallelInk = false
-            for (const band of bands) band?.worker.terminate()
-            bands.length = 0
-            image.data.fill(255)
-            rasterizePaperProInk(strokes, camera, image.data)
+    const single = () => writeBitmap(strokes, camera, foreground)
+    if (strokes.length < 160 || count < 2 || !parallelInk || typeof Worker === 'undefined') return single()
+    const surface = inkSurface ??= new OffscreenCanvas(width,height)
+    if (surface.width !== width) surface.width = width
+    if (surface.height !== height) surface.height = height
+    const ctx = surface.getContext('2d')
+    if (!ctx) return single()
+    const outcomes = await Promise.allSettled(Array.from({length:count}, async (_, i) => {
+        const top = Math.floor(i * height / count), bottom = Math.floor((i + 1) * height / count)
+        const part = strokes.filter(s => s.bottom * scale + camera.y >= top && s.top * scale + camera.y <= bottom)
+        if (!part.length) return
+        const band = bands[i] ??= {
+            worker:new Worker(new URL('./ink-band.worker.ts', import.meta.url), {type:'module'}), ids:new Set(),
         }
+        const {worker} = band
+        const order = part.map(s => s.id)
+        const insert: InkBand['insert'] = part.filter(s => !band.ids.has(s.id)).map(s => [s.id,{line:s.line,argb:s.argb}])
+        band.ids = new Set(order)
+        return new Promise<void>((resolve, reject) => {
+            worker.onmessage = ({data}: MessageEvent<ImageBitmap | null>) => {
+                if (!data) { reject(new Error('Ink band unavailable')); return }
+                try {
+                    ctx.drawImage(data,0,top)
+                    resolve()
+                } catch (error) {
+                    reject(error)
+                } finally {
+                    data.close()
+                }
+            }
+            worker.onerror = event => {
+                worker.terminate()
+                delete bands[i]
+                reject(event)
+            }
+            worker.postMessage({order, insert, foreground, camera:{...camera, height:bottom-top, y:camera.y-top}} satisfies InkBand)
+        })
+    }))
+    if (outcomes.some(result => result.status === 'rejected')) {
+        parallelInk = false
+        for (const band of bands) band?.worker.terminate()
+        bands.length = 0
+        return single()
     }
-    presentOnSheet(image.data)
-    inkSurface ??= new OffscreenCanvas(width, height)
-    if (inkSurface.width !== width) inkSurface.width = width
-    if (inkSurface.height !== height) inkSurface.height = height
-    const context = inkSurface.getContext('2d')
-    if (!context) return createImageBitmap(image, {premultiplyAlpha:'premultiply'})
-    context.putImageData(image, 0, 0)
-    return inkSurface.transferToImageBitmap()
+    return surface.transferToImageBitmap()
 }
 
 async function paintLiveInk(id: number, view: NotesCamera) {
     const {scale} = view
-    const margin = view.width * view.height > 6_000_000 ? 0 : Math.min(192, Math.ceil(Math.min(view.width, view.height) / 6))
+    const margin = Math.min(view.width*view.height>6_000_000 ? 72 : 192, Math.ceil(Math.min(view.width, view.height) / 6))
     const pad = (view.width + 2 * margin) * (view.height + 2 * margin) <= 16777216 ? margin : 0
     let coverage = {left:-view.x-pad, top:-view.y-pad, right:view.width-view.x+pad, bottom:view.height-view.y+pad}
     const intersects = (s: Entry) => s.left * scale < coverage.right && s.right * scale > coverage.left &&
@@ -314,8 +294,8 @@ async function paintLiveInk(id: number, view: NotesCamera) {
     const width = Math.min(coverage.right, Math.ceil(bounds.right * scale)) + x
     const height = Math.min(coverage.bottom, Math.ceil(bounds.bottom * scale)) + y
     const camera = {...view, x, y, width, height}
-    const bitmap = await paintInkBitmap(strokes, camera)
-    self.postMessage({id, bitmap, camera, coverage, sceneBounds}, {transfer:[bitmap]})
+    const bitmap = await paintInkBitmap(strokes,camera)
+    self.postMessage({id,bitmap,camera,coverage,sceneBounds},{transfer:[bitmap]})
 }
 
 async function onInkRequest(data: RasterRequest) {
@@ -393,7 +373,7 @@ async function onInkRequest(data: RasterRequest) {
             return
         }
         const pixels = rasterizePaperProInk(visible, camera)
-        presentOnSheet(pixels)
+        presentOnSheet(pixels,foreground)
         self.postMessage({ id, pixels, hasGrain }, { transfer: [pixels.buffer] })
     } catch (error) {
         self.postMessage({ id, error: String(error) })

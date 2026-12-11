@@ -1,10 +1,9 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import { react, useEditor, type Editor, type TLShapeId } from 'tldraw'
 import { paperProViewRaster } from './page-camera'
 import type { NativeStroke, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import type { StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
-import { inkCompositor } from './ink-compositor'
 import { paperProPaint } from './ink-ownership'
 import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
@@ -55,11 +54,10 @@ function inkPlacement(layer: HTMLElement, editor: Editor) {
 
 export function PaperProInk({ controller }: { controller: StudioController }) {
     const editor = useEditor()
-    const [lostCompositor, setLostCompositor] = useState(false)
     const hostRef = useRef<HTMLDivElement>(null)
     useLayoutEffect(() => {
         const host = hostRef.current!
-        let canvas = document.createElement('canvas')
+        const canvas = document.createElement('canvas')
         canvas.setAttribute('data-weft-paper-pro-ink', '')
         Object.assign(canvas.style, {
             display:'none', position:'absolute', top:'0', left:'0', transformOrigin:'0 0',
@@ -67,14 +65,10 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         })
         const place = inkPlacement(host.parentElement!, editor)
         const raster = notesRasterSetup()
-        const useCompositor = typeof Worker !== 'undefined' && !raster && !lostCompositor && innerWidth * innerHeight * devicePixelRatio ** 2 > 6_000_000
-        const lost = () => setLostCompositor(true)
-        const display = useCompositor ? inkCompositor(canvas, lost) : undefined
-        const bitmap = raster || display || lostCompositor ? null : canvas.getContext('bitmaprenderer')
-        const ctx = bitmap || display ? null : canvas.getContext('2d')
-        if ((!ctx && !bitmap && !display) || typeof Worker === 'undefined') return
-        // A transferred canvas belongs to one worker for its lifetime.
-        // Remounting the effect always starts with a fresh surface.
+        // Keep the bitmap and its page-space transform on one persistent SDK
+        // layer. Workers finish the device-pixel paint before handing it over.
+        const ctx = canvas.getContext('2d')
+        if (!ctx || typeof Worker === 'undefined') return
         host.appendChild(canvas)
         const container = editor.getContainer()
         const ownsPaint = paperProPaint(editor)
@@ -83,8 +77,10 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         let busy = false
         let eligible = false
         let failed = false
+        let surfaceLost = false
         let revision = 0
         let requestedRevision = 0
+        let progressiveEdit = false
         let requested: NotesCamera | undefined
         let submittedAt = 0
         let storeEditAt = 0
@@ -94,6 +90,9 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         let preparedShape: DeviceTextShape | undefined
         let preparedNotes: NotesTextPaint | undefined
         let ids = new Map<NativeStroke['line'], number>()
+        // Small pages keep individual SDK DOM bounds. Dense pages can skip
+        // thousands of empty wrappers while the same canvas owns their paint.
+        const claimPaint = () => ownsPaint.set(scene.length >= 160 ? 'batch' : 'canvas')
         let nextId = 0
         let published: NotesCamera | undefined
         let publishedNotes: number | undefined
@@ -117,6 +116,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 right <= coverage.right && bottom <= coverage.bottom)
         }
         const hide = () => {
+            progressiveEdit = false
             ownsPaint.set(false)
             container.removeAttribute('data-weft-ink-ready')
             container.removeAttribute('data-weft-exact-notes')
@@ -131,7 +131,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             coverage = undefined
         }
         const paint = (sample?: NotesCamera) => {
-            if (busy || !eligible || failed) return
+            if (busy || !eligible || failed || surfaceLost) return
             const current = sample ?? viewportCamera(editor)
             if (publishedRevision === revision && sameView(emptyView, current)) {
                 canvas.dataset.camera = JSON.stringify(current)
@@ -148,6 +148,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             }
             requested = current
             requestedRevision = revision
+            progressiveEdit = !!published && !notes && ownsPaint.get() === 'batch'
             busy = true
             submittedAt = performance.now()
             worker!.postMessage({
@@ -166,16 +167,20 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 paint(current)
             })
         }
-        const onFrame = async ({ data }: MessageEvent) => {
+        const onFrame = ({ data }: MessageEvent) => {
             const receivedAt = performance.now()
             busy = false
-            if (!requested || !eligible || failed || requestedRevision !== revision) {
+            // A dense stroke drag can revise the scene on every input frame.
+            // Present finished intermediate positions and immediately catch up.
+            // hide() revokes this permission on any ownership or layer change.
+            const edited = requestedRevision !== revision
+            if (!requested || !eligible || failed || surfaceLost || (edited && !(progressiveEdit && data.bitmap))) {
                 data.bitmap?.close()
                 paint()
                 return
             }
-            let current = viewportCamera(editor)
-            let moved = !sameView(requested, current)
+            const current = viewportCamera(editor)
+            const moved = !sameView(requested, current)
             if (data.error) {
                 if (moved) paint()
                 else {
@@ -224,45 +229,33 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 return
             }
             const surfaceWidth = data.empty ? 1 : width, surfaceHeight = data.empty ? 1 : height
-            if (!display && canvas.width !== surfaceWidth) canvas.width = surfaceWidth
-            if (!display && canvas.height !== surfaceHeight) canvas.height = surfaceHeight
+            if (canvas.width !== surfaceWidth) canvas.width = surfaceWidth
+            if (canvas.height !== surfaceHeight) canvas.height = surfaceHeight
             if (data.bitmap) {
-                if (display) {
-                    busy = true
-                    if (!await display.prepare(data.bitmap)) return
-                    busy = false
-                    if (!eligible || requestedRevision !== revision) {
-                        paint()
-                        return
-                    }
-                    current = viewportCamera(editor)
-                    moved = !sameView(requested, current)
-                    if (superseded()) {
-                        paint()
-                        return
-                    }
-                    canvas = display.publish()
-                } else if (bitmap) bitmap.transferFromImageBitmap(data.bitmap)
-                else {
-                    ctx!.globalCompositeOperation = 'copy'
-                    ctx!.drawImage(data.bitmap, 0, 0)
+                try {
+                    ctx.globalCompositeOperation = 'copy'
+                    ctx.drawImage(data.bitmap, 0, 0)
+                } catch {
+                    onError()
+                    return
+                } finally {
                     data.bitmap.close()
                 }
             } else if (data.baseId !== undefined) {
                 const region = data.region
-                if (region) ctx!.putImageData(
+                if (region) ctx.putImageData(
                     new ImageData(data.pixels, region.right - region.left, region.bottom - region.top), region.left, region.top,
                 )
-            } else if (!data.empty) ctx!.putImageData(new ImageData(data.pixels, width, height), 0, 0)
+            } else if (!data.empty) ctx.putImageData(new ImageData(data.pixels, width, height), 0, 0)
             if (data.empty) canvas.style.display = 'none'
             else if (!data.notes || moved || !sameView(published, requested)) place(canvas, source, current, moved)
             backing = data.empty ? undefined : source
             coverage = data.coverage
             sceneBounds = data.sceneBounds
             published = requested
-            publishedRevision = revision
+            publishedRevision = requestedRevision
             publishedNotes = data.notes ? data.id : undefined
-            ownsPaint.set(true)
+            claimPaint()
             container.setAttribute('data-weft-ink-ready', '')
             canvas.dataset.camera = JSON.stringify(requested)
             container.toggleAttribute('data-weft-exact-notes', data.notes === true)
@@ -279,7 +272,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 delete canvas.dataset.notesPaintMs
                 delete canvas.dataset.notesVersion
             }
-            if (moved) paint()
+            if (moved || edited) paint()
         }
         const onError = () => {
             failed = true
@@ -319,8 +312,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             const rgb = layer?.foreground?.rgb
             if (nextNotes === notes && rgb === foreground && scene.length === next.length &&
                 scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
-            // Keep the currently published text and ink together until the replacement arrives.
-            if (!(published && notes && nextNotes)) hide()
+            const keepBatch = !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' && next.length >= 160
+            if (!published || (!(notes && nextNotes) && !keepBatch)) hide()
             scene = next
             foreground = rgb
             notes = nextNotes
@@ -356,8 +349,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         const onImport = () => {
             if (scene.length || failed) return
             reload()
-            if (eligible) {
-                ownsPaint.set(true)
+            if (eligible && !surfaceLost) {
+                claimPaint()
                 paint()
             }
         }
@@ -389,6 +382,16 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             editor.getViewportScreenBounds()
             if (eligible) schedule()
         })
+        const lost = () => {
+            surfaceLost = true
+            hide()
+        }
+        const restored = () => {
+            surfaceLost = false
+            paint()
+        }
+        canvas.addEventListener('contextlost', lost)
+        canvas.addEventListener('contextrestored', restored)
         const resize = schedule
         window.addEventListener('resize', resize)
         reload()
@@ -400,12 +403,13 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             stopCamera()
             cancelAnimationFrame(scheduled)
             window.removeEventListener('resize', resize)
+            canvas.removeEventListener('contextlost', lost)
+            canvas.removeEventListener('contextrestored', restored)
             eligible = false
-            display?.dispose()
             worker?.terminate()
             hide()
             host.replaceChildren()
         }
-    }, [controller, editor, lostCompositor])
+    }, [controller, editor])
     return <div ref={hostRef} style={{display:'contents'}} />
 }
