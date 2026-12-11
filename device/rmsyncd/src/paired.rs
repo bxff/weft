@@ -14,7 +14,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::{watch, Mutex, Notify};
+use tokio::sync::{watch, Mutex, MutexGuard, Notify};
 use zbus::{fdo, names::OwnedUniqueName, Connection, Proxy};
 
 use crate::stock_worker::{Lease, Library, Worker};
@@ -140,7 +140,6 @@ struct EditorState {
     auth_order: u32,
     flag: Option<u32>,
     flag_order: u32,
-    ready: bool,
 }
 
 #[derive(Clone)]
@@ -196,6 +195,22 @@ impl EditorState {
 struct Session {
     active: Option<Active>,
     failed: bool,
+    captured: bool,
+}
+
+pub(crate) struct Projection<'a> {
+    session: MutexGuard<'a, Session>,
+    pub(crate) admission: ObservationAdmission,
+}
+
+impl Projection<'_> {
+    pub(crate) fn needs_capture(&self) -> bool {
+        !self.session.captured
+    }
+
+    pub(crate) fn captured(&mut self) {
+        self.session.captured = self.admission.current();
+    }
 }
 
 struct Active {
@@ -203,9 +218,7 @@ struct Active {
     connection: Connection,
     owner: OwnedUniqueName,
     editor: Editor,
-    auth_order: u32,
-    protocol_flag: Option<u32>,
-    status: Option<tokio::task::JoinHandle<bool>>,
+    status: Option<tokio::task::JoinHandle<()>>,
     refresh: tokio::task::JoinHandle<()>,
 }
 
@@ -269,7 +282,6 @@ impl Peer {
             }
             state.auth_order = order;
             state.auth = approved.then_some(auth);
-            state.ready &= approved;
             true
         });
         self.request();
@@ -282,8 +294,16 @@ impl Peer {
         }
     }
 
-    pub(crate) async fn wait_ready(&self) {
-        let _ = self.editor.subscribe().wait_for(|state| state.ready).await;
+    pub(crate) async fn wait_for_editor(&self) {
+        let _ = self
+            .editor
+            .subscribe()
+            .wait_for(|state| {
+                state.auth.is_some()
+                    && state.flag.is_some()
+                    && state.process.as_ref().is_some_and(Editor::is_running)
+            })
+            .await;
     }
 
     pub(crate) fn observation_scope(&self, relay_identity: &str) -> io::Result<String> {
@@ -293,55 +313,15 @@ impl Peer {
         ))
     }
 
-    // A journal was created after a genuine successful stock batch. On a
-    // restart, replay those observations before running any new stock work.
-    pub(crate) async fn recover_observations(
-        &self,
-    ) -> io::Result<(impl Drop + '_, ObservationAdmission)> {
-        let mut editor = self.editor.subscribe();
-        let approved = |state: &EditorState| {
-            state.auth.is_some()
-                && state.flag.is_some()
-                && state.process.as_ref().is_some_and(Editor::is_running)
-        };
-        loop {
-            editor.wait_for(&approved).await.map_err(io::Error::other)?;
-            let session = self.session.lock().await;
-            if session.failed
-                || session.active.is_some()
-                || !self.recovery_held.load(Ordering::Acquire)
-            {
-                return Err(io::Error::other(
-                    "cannot replay stock observations with an active writer",
-                ));
-            }
-            let state = editor.borrow();
-            if approved(&state) {
-                let admission = ObservationAdmission {
-                    editor: self.editor.clone(),
-                    process: state.process.clone().expect("approved editor"),
-                    auth_order: state.auth_order,
-                    flag_order: state.flag_order,
-                };
-                return Ok((session, admission));
-            }
-        }
-    }
-
     // A relay pass can transfer several pages and assets under one writer
     // boundary. The stock worker resumes only after the pass releases it.
-    pub(crate) async fn project(&self) -> io::Result<impl Drop + '_> {
+    pub(crate) async fn project(&self) -> io::Result<Projection<'_>> {
         let mut session = self.session.lock().await;
-        let ready = {
-            let state = self.editor.borrow();
-            state.ready && state.process.as_ref().is_some_and(Editor::is_running)
-        };
-        if !ready
-            || session
-                .active
-                .as_ref()
-                .and_then(|active| active.status.as_ref())
-                .is_some_and(|status| !status.is_finished())
+        if session
+            .active
+            .as_ref()
+            .and_then(|active| active.status.as_ref())
+            .is_some_and(|status| !status.is_finished())
         {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -349,13 +329,21 @@ impl Peer {
             ));
         }
         session.stop().await?;
-        if !self.editor.borrow().ready {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "stock sign-in changed",
-            ));
-        }
-        Ok(session)
+        let state = self.editor.borrow();
+        let admission = state
+            .process
+            .clone()
+            .map(|process| ObservationAdmission {
+                editor: self.editor.clone(),
+                process,
+                auth_order: state.auth_order,
+                flag_order: state.flag_order,
+            })
+            .filter(|admission| admission.matches(&state))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "stock editor handoff is pending")
+            })?;
+        Ok(Projection { session, admission })
     }
 
     pub(crate) fn run(self: Arc<Self>, front: Connection) {
@@ -441,47 +429,35 @@ impl Peer {
                 return Ok(());
             }
         }
-        if let Some(active) = session.active.as_mut() {
-            if active
-                .status
-                .as_ref()
-                .is_some_and(|status| !status.is_finished())
-            {
-                return Ok(());
-            }
-            if let Some(status) = active.status.take() {
-                if !status.await.unwrap_or(false) {
-                    session.stop().await?;
-                }
-            }
+        // A successful reply and a timeout both leave a generation to inspect.
+        // The first run also scans any generation left by a daemon restart.
+        if session.active.is_some() || !session.captured {
+            return Ok(());
         }
-        if session.active.is_none() {
-            if !crate::stock_service_excluded() {
-                return Err(io::Error::other("stock system unit is not held").into());
-            }
-            let (worker, connection, owner) =
-                Worker::start(&self.library, &self.lease, &self.binary).await?;
-            let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
-            let mut refreshes = proxy.receive_signal("requestTokenRefresh").await?;
-            let front = front.clone();
-            let refresh = tokio::spawn(async move {
-                while refreshes.next().await.is_some() {
-                    let _ = front
-                        .emit_signal(None::<&str>, PATH, INTERFACE, "requestTokenRefresh", &())
-                        .await;
-                }
-            });
-            session.active = Some(Active {
-                worker,
-                connection,
-                owner,
-                editor: editor.clone(),
-                auth_order: 0,
-                protocol_flag: None,
-                status: None,
-                refresh,
-            });
+        if !crate::stock_service_excluded() {
+            return Err(io::Error::other("stock system unit is not held").into());
         }
+        session.captured = false;
+        let (worker, connection, owner) =
+            Worker::start(&self.library, &self.lease, &self.binary).await?;
+        let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
+        let mut refreshes = proxy.receive_signal("requestTokenRefresh").await?;
+        let front = front.clone();
+        let refresh = tokio::spawn(async move {
+            while refreshes.next().await.is_some() {
+                let _ = front
+                    .emit_signal(None::<&str>, PATH, INTERFACE, "requestTokenRefresh", &())
+                    .await;
+            }
+        });
+        session.active = Some(Active {
+            worker,
+            connection,
+            owner,
+            editor: editor.clone(),
+            status: None,
+            refresh,
+        });
         let active = session.active.as_mut().expect("stock worker started");
         let proxy = Proxy::new(&active.connection, active.owner.as_str(), PATH, INTERFACE).await?;
         let request = tokio::time::timeout(CALL_TIMEOUT, async {
@@ -495,23 +471,9 @@ impl Peer {
             if !still_approved(&self.editor.borrow()) {
                 return Err(io::Error::other("editor handoff changed").into());
             }
-            if Some(flag) != active.protocol_flag {
-                proxy.call::<_, _, ()>("setProtocolFlag", &(flag,)).await?;
-                active.protocol_flag = Some(flag);
-            }
-            if state.auth_order != active.auth_order {
-                proxy.call::<_, _, ()>("authTokenChanged", &(auth,)).await?;
-                active.auth_order = state.auth_order;
-            }
+            proxy.call::<_, _, ()>("setProtocolFlag", &(flag,)).await?;
+            proxy.call::<_, _, ()>("authTokenChanged", &(auth,)).await?;
             let statuses = proxy.receive_signal("syncStatusChanged").await?;
-            self.editor.send_if_modified(|current| {
-                if still_approved(current) && current.ready {
-                    current.ready = false;
-                    true
-                } else {
-                    false
-                }
-            });
             if !still_approved(&self.editor.borrow()) {
                 return Err(io::Error::other("editor handoff changed").into());
             }
@@ -529,7 +491,6 @@ impl Peer {
             session.stop().await?;
             return Err(io::Error::other("stock did not accept the request").into());
         };
-        let editor_state = self.editor.clone();
         active.status = Some(tokio::spawn(async move {
             let synced = tokio::time::timeout(Duration::from_secs(90), async {
                 while let Some(message) = statuses.next().await {
@@ -546,22 +507,9 @@ impl Peer {
             })
             .await
             .unwrap_or(false);
-            if synced {
-                editor_state.send_if_modified(|current| {
-                    if current.process.as_ref() == Some(&editor)
-                        && current.auth_order == state.auth_order
-                        && current.flag_order == state.flag_order
-                        && current.auth.is_some()
-                        && editor.is_running()
-                    {
-                        current.ready = true;
-                        true
-                    } else {
-                        false
-                    }
-                });
+            if !synced {
+                eprintln!("paired sync: stock batch ended without reporting completion");
             }
-            synced
         }));
         Ok(())
     }

@@ -191,6 +191,8 @@ struct CloudState {
     stock_recovery_dir: Option<PathBuf>,
     #[serde(skip)]
     stock_recovery_after: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    stock_retained_assets: HashMap<String, String>,
     #[serde(skip)]
     stock_recovery_held: Option<Arc<AtomicBool>>,
     #[serde(skip)]
@@ -608,44 +610,39 @@ fn spawn_replica(
             cloud.stock_observations = Some(observations);
             peer
         });
+        load_asset_install_intents(&state_path, &state.store, &mut cloud);
+        load_page_install_intents(&state_path, &state.store, &mut cloud);
         #[cfg(target_os = "linux")]
-        if let Some(peer) = stock.as_ref().filter(|_| !pending_stock_pages(&cloud).is_empty()) {
-            loop {
-                let (guard, admission) = match peer.recover_observations().await {
-                    Ok(replay) => replay,
-                    Err(error) => {
-                        eprintln!("cloud: pending stock observations remain parked ({error})");
-                        return;
-                    }
-                };
-                load_asset_install_intents(&state_path, &state.store, &mut cloud);
-                load_page_install_intents(&state_path, &state.store, &mut cloud);
-                cloud.observation_replay = Some(admission.clone());
-                tokio::select! {
-                    biased;
-                    _ = admission.revoked() => (),
-                    _ = retry_pending_stock_pages(&state, &client, &config, &mut cloud) => (),
-                }
-                cloud.observation_replay = None;
-                save(&state_path, &mut cloud);
-                drop(guard);
-                if pending_stock_pages(&cloud).is_empty() {
-                    peer.request();
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-        // Every pass that can change the private replica excludes the genuine
-        // writer, including upload paths that immediately pull a merged page.
+        let mut stock_page_stamps = HashMap::new();
+        // The worker lease survives in the child. Once it has stopped, check
+        // the generation before either a relay pull or another stock batch.
         macro_rules! stock_projection {
             ($name:ident, $failed:expr) => {
                 #[cfg(target_os = "linux")]
                 let $name = if let Some(peer) = stock.as_ref() {
-                    match peer.project().await {
-                        Ok(guard) => Some(guard),
+                    let mut guard = match peer.project().await {
+                        Ok(guard) => guard,
                         Err(_) => $failed,
+                    };
+                    if guard.needs_capture() {
+                        let admission = guard.admission.clone();
+                        cloud.observation_replay = Some(admission.clone());
+                        let captured = tokio::select! {
+                            biased;
+                            _ = admission.revoked() => false,
+                            captured = capture_stock_generation(
+                                &state, &client, &config, &mut cloud, &state_path,
+                                &online_since, &mut stock_page_stamps,
+                            ) => captured,
+                        };
+                        cloud.observation_replay = None;
+                        if !captured || !admission.current() {
+                            $failed
+                        }
+                        guard.captured();
+                        peer.request();
                     }
+                    Some(guard)
                 } else {
                     None
                 };
@@ -654,20 +651,16 @@ fn spawn_replica(
         #[cfg(target_os = "linux")]
         let initial_projection = if let Some(peer) = stock.as_ref() {
             loop {
-                peer.wait_ready().await;
-                match peer.project().await {
-                    Ok(guard) => break Some(guard),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    Err(_) => return,
-                }
+                peer.wait_for_editor().await;
+                stock_projection!(guard, {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                });
+                break guard;
             }
         } else {
             None
         };
-        load_asset_install_intents(&state_path, &state.store, &mut cloud);
-        load_page_install_intents(&state_path, &state.store, &mut cloud);
         if retry_asset_reloads(&state, &mut cloud).await {
             save(&state_path, &mut cloud);
         }
@@ -1339,6 +1332,13 @@ async fn push_page(
     doc: &str,
     page: &str,
 ) -> bool {
+    push_native_page(state, client, config, cloud, doc, page, false).await
+}
+
+async fn push_native_page(
+    state: &AppState, client: &reqwest::Client, config: &CloudConfig, cloud: &mut CloudState,
+    doc: &str, page: &str, verify_stock_assets: bool,
+) -> bool {
     if !stock_observation_approved(cloud) || cloud.sync_window.holds(doc) {
         return false;
     }
@@ -1362,7 +1362,7 @@ async fn push_page(
         // if its rename triggered an ordinary tablet change notification.
         return false;
     }
-    if should_skip_push(&known_base, last_pushed, &local_rev) && !stock_observation_pending(cloud, &key) {
+    if !verify_stock_assets && should_skip_push(&known_base, last_pushed, &local_rev) && !stock_observation_pending(cloud, &key) {
         return settle_stock_capture(cloud, &key); // already in sync
     }
     if let Some(journal) = cloud.stock_observations.as_mut() {
@@ -1477,6 +1477,7 @@ async fn push_page(
                 return false;
             }
             if let Some(bundle) = stock_bundle {
+                remember_stock_assets(cloud, &key, &bundle.assets);
                 let mut all_confirmed = true;
                 for (name, digest) in &bundle.assets {
                     if !stock_observation_approved(cloud) {
@@ -1556,6 +1557,7 @@ async fn push_page(
                                     return false;
                                 }
                                 let _ = upload_stock_recovery(client, config, &staged.path).await;
+                                remember_stock_assets(cloud, &key, &staged.assets);
                                 refusal.recovery_assets.clear();
                             }
                             Err(error) => {
@@ -1591,6 +1593,12 @@ async fn push_page(
             false
         }
     }
+}
+
+fn remember_stock_assets(cloud: &mut CloudState, page: &str, assets: &[(String, String)]) {
+    cloud.stock_retained_assets.extend(assets.iter().map(|(name, digest)| {
+        (format!("{page}/{name}"), digest.clone())
+    }));
 }
 
 fn settle_stock_capture(cloud: &mut CloudState, key: &str) -> bool {
@@ -1629,6 +1637,160 @@ async fn retry_pending_stock_pages(state: &AppState, client: &reqwest::Client, c
             push_page(state, client, config, cloud, doc, page).await;
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+struct StockPageStamp {
+    native: crate::store::FileStamp,
+    assets: Vec<(String, crate::store::FileStamp)>,
+}
+
+#[cfg(target_os = "linux")]
+fn stock_asset_stamps(store: &Store, doc: &str, page: &str) -> Option<Vec<(String, crate::store::FileStamp)>> {
+    let dir = store.xochitl_dir.join(doc).join(page);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut stamps = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| crate::store::valid_asset_filename(name)) else { continue };
+        let (_, meta) = linked_live_asset(&entry.path())?;
+        stamps.push((name.to_owned(), crate::store::FileStamp::from_metadata(&meta)?));
+    }
+    stamps.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Some(stamps)
+}
+
+#[cfg(target_os = "linux")]
+fn known_stock_assets(cloud: &CloudState, store: &Store, doc: &str, page: &str, assets: &[(String, crate::store::FileStamp)]) -> bool {
+    assets.iter().all(|(name, _)| {
+        let file = store.xochitl_dir.join(doc).join(page).join(name);
+        let Some((file, _)) = linked_live_asset(&file) else { return false };
+        let Some(bytes) = read_live_asset(&file) else { return false };
+        let key = format!("{doc}/{page}/{name}");
+        let digest = crate::store::sha256_hex(&bytes);
+        let confirmed = cloud.asset_digests.get(&key).map(String::as_str);
+        confirmed == Some(&digest) || cloud.stock_retained_assets.get(&key) == Some(&digest)
+            || cloud.asset_install_intents.as_ref().is_some_and(|intents| {
+            intents.proves(&key, &digest, confirmed)
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn capture_stock_generation(
+    state: &AppState, client: &reqwest::Client, config: &CloudConfig, cloud: &mut CloudState,
+    state_path: &PathBuf, online_since: &std::sync::atomic::AtomicU64,
+    stamps: &mut HashMap<String, StockPageStamp>,
+) -> bool {
+    use crate::store::FileStamp;
+
+    if cloud.asset_install_intents_unavailable {
+        load_asset_install_intents(state_path, &state.store, cloud);
+    }
+    if cloud.page_install_intents_unavailable {
+        load_page_install_intents(state_path, &state.store, cloud);
+    }
+    if cloud.asset_install_intents_unavailable || cloud.page_install_intents_unavailable {
+        return false;
+    }
+    let Some(exclusions) = fetch_exclusions(client, config).await else { return false };
+    let Ok(docs) = state.store.read_authoritative_documents() else { return false };
+    let excluded = expand_exclusions(&docs, &exclusions);
+    for doc in docs.iter().filter(|doc| !excluded.contains(&doc.id)) {
+        for page in &doc.native_deleted_pages {
+            let key = format!("{}/{page}", doc.id);
+            let file = state.store.page_path(&doc.id, page);
+            let Some(assets) = stock_asset_stamps(&state.store, &doc.id, page) else { return false };
+            if file.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && assets.is_empty()
+            {
+                continue;
+            }
+            let known = state.store.read_page(&doc.id, page).is_some_and(|(_, digest)| {
+                retained_stock_page(cloud, &key, &digest)
+                    && known_stock_assets(cloud, &state.store, &doc.id, page, &assets)
+            });
+            if !known {
+                eprintln!("cloud: stock retired page {key} contains an unretained generation; keeping the worker parked");
+                return false;
+            }
+        }
+    }
+    if !push_documents(state, client, config, cloud, state_path, Some(&exclusions)).await {
+        return false;
+    }
+    sync_window::refresh(&state.store, client, config, &mut cloud.sync_window, online_since).await;
+    retry_pending_stock_pages(state, client, config, cloud).await;
+    if !pending_stock_pages(cloud).is_empty() {
+        return false;
+    }
+    let mut present = HashSet::new();
+    for doc in docs {
+        if excluded.contains(&doc.id) || cloud.sync_window.holds(&doc.id) {
+            continue;
+        }
+        for page in &doc.pages {
+            let file = state.store.page_path(&doc.id, &page.id);
+            let Some(assets) = stock_asset_stamps(&state.store, &doc.id, &page.id) else { return false };
+            let stamp = match std::fs::symlink_metadata(&file) {
+                Ok(meta) if meta.is_file() => FileStamp::from_metadata(&meta),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &assets) {
+                        return false;
+                    }
+                    continue;
+                }
+                _ => return false,
+            };
+            let Some(native) = stamp else { return false };
+            let stamp = StockPageStamp { native, assets };
+            let key = format!("{}/{}", doc.id, page.id);
+            present.insert(key.clone());
+            if stamps.get(&key) == Some(&stamp) {
+                continue;
+            }
+            let Some((_, digest)) = state.store.read_page(&doc.id, &page.id) else { return false };
+            let installed = cloud.page_install_intents.as_ref().is_some_and(|intents| {
+                intents.proves(&key, &digest, cloud.pushed.get(&key).map(String::as_str))
+            });
+            let assets_changed = if let Some(previous) = stamps.get(&key) {
+                previous.assets != stamp.assets
+            } else {
+                !stamp.assets.is_empty()
+            };
+            if assets_changed && installed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets) {
+                return false;
+            }
+            if !installed && (assets_changed || !retained_stock_page(cloud, &key, &digest)) {
+                push_native_page(state, client, config, cloud, &doc.id, &page.id, assets_changed).await;
+                if !retained_stock_page(cloud, &key, &digest) {
+                    return false;
+                }
+            }
+            if assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets) {
+                return false;
+            }
+            stamps.insert(key, stamp);
+        }
+    }
+    stamps.retain(|key, _| present.contains(key));
+    save(state_path, cloud) && crate::store::sync_directory(state_path.parent().expect("stock state has a directory")).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn retained_stock_page(cloud: &CloudState, key: &str, digest: &str) -> bool {
+    !stock_observation_pending(cloud, key) && (
+        should_skip_push(cloud.revisions.get(key).map_or("", String::as_str),
+            cloud.pushed.get(key).map(String::as_str), digest)
+        || cloud.pushed.get(key).is_some_and(|accepted| accepted == digest)
+        || cloud.deferred_pages.get(key).is_some_and(|entry| entry.local_sha256 == digest)
+    )
 }
 
 /// Image pages carry sibling asset files (E26: <doc>/<page>/<file>): the
@@ -4572,6 +4734,61 @@ mod tests {
 
     const STAMP_DOC: &str = "11111111-1111-4111-a111-111111111111";
     const STAMP_PAGE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn parked_stock_scan_recovers_changes_without_watcher_events() {
+        use axum::{body::Bytes, http::StatusCode, response::IntoResponse, routing::{get, head, put}, Json, Router};
+        let (dir, store) = stamped_store();
+        std::fs::create_dir(store.xochitl_dir.join(STAMP_DOC)).unwrap();
+        let path = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::write(&path, b"first generation").unwrap();
+        let journal = dir.path().join("journal.json");
+        let state_path = dir.path().join("state.json");
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(8).0,
+            firmware: String::new(), model: String::new(), templates_dir: PathBuf::new(),
+        };
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = writes.clone();
+        let relay = Router::new()
+            .route("/api/sync-exclusions", get(|| async { Json(serde_json::json!({ "docs": [] })) }))
+            .route("/api/documents", head(|| async { (StatusCode::NO_CONTENT, [(INVENTORY_REVISION, "0")]) })
+                .patch(|| async { (StatusCode::OK, [(INVENTORY_REVISION, STAMP_DOC)]) }))
+            .route("/api/documents/{doc}/pages/{page}/rm-observed", put(move |body: Bytes| {
+                let attempt = count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if attempt == 1 { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+                    let digest = crate::store::sha256_hex(&body);
+                    ([(NATIVE_SYNC_PROOF, "1"), (NATIVE_HISTORY, "1")], Json(serde_json::json!({
+                        "revision": digest, "nativeSha256": digest, "observedAssets": [],
+                    }))).into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: "device".into() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let client = reqwest::Client::new();
+        let online = std::sync::atomic::AtomicU64::new(0);
+        let mut cloud = CloudState { partial_inventory: true,
+            stock_observations: Some(ObservationJournal::open(journal.clone(), "paired".into()).unwrap()),
+            ..CloudState::default() };
+        let mut stamps = HashMap::new();
+        assert!(capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut stamps).await);
+        assert!(capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut stamps).await);
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        std::fs::write(&path, b"a page left by an interrupted batch").unwrap();
+        assert!(!capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut stamps).await);
+        drop(cloud);
+        let mut cloud: CloudState = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        cloud.partial_inventory = true;
+        cloud.stock_observations = Some(ObservationJournal::open(journal, "paired".into()).unwrap());
+        assert_eq!(pending_stock_pages(&cloud).len(), 1);
+        assert!(capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new()).await);
+        assert!(pending_stock_pages(&cloud).is_empty());
+        assert_eq!(writes.load(Ordering::Relaxed), 3);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn stock_recovery_retries_the_frozen_image_until_the_relay_confirms_it() {
