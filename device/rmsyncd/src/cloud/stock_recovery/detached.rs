@@ -1,0 +1,155 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    native_capture::{
+        hash_payload, regular_file, rename_new, uuid, MAX_ASSET_BYTES, MAX_PAGE_BYTES,
+    },
+    store::{atomic_write_durable, sha256_hex, sync_directory, valid_asset_filename, Store},
+};
+
+use super::{linked_live_asset, prepare_archive_directory};
+
+/// Enumerate physical page files and their sidecar directories independently
+/// from `.metadata` and `.content`, which stock can remove or replace.
+pub(in crate::cloud) fn physical_pages(store: &Store) -> io::Result<BTreeSet<(String, String)>> {
+    let mut pages = BTreeSet::new();
+    for entry in fs::read_dir(&store.xochitl_dir)? {
+        let entry = entry?;
+        let doc = entry.file_name();
+        let Some(doc) = doc.to_str().filter(|key| uuid(key)) else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
+            return Err(io::Error::other("invalid stock document directory"));
+        }
+        for child in fs::read_dir(entry.path())? {
+            let child = child?;
+            let name = child.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(page) = name.strip_suffix(".rm").filter(|key| uuid(key)) {
+                if !child.file_type()?.is_file() {
+                    return Err(io::Error::other("invalid stock page file"));
+                }
+                pages.insert((doc.to_owned(), page.to_owned()));
+            } else if uuid(name) {
+                if !child.file_type()?.is_dir() {
+                    return Err(io::Error::other("invalid stock page asset directory"));
+                }
+                pages.insert((doc.to_owned(), name.to_owned()));
+            }
+        }
+    }
+    Ok(pages)
+}
+
+/// Keep the complete local view when a page has no relay catalogue entry or
+/// its sidecars cannot be represented by the normal recovery endpoint.
+pub(in crate::cloud) fn archive(
+    store: &Store,
+    root: &Path,
+    doc: &str,
+    page: &str,
+    native: bool,
+    assets: &[&str],
+) -> io::Result<PathBuf> {
+    let invalid = || io::Error::other("invalid stock recovery source");
+    if !uuid(doc) || !uuid(page) || assets.iter().any(|name| !valid_asset_filename(name)) {
+        return Err(invalid());
+    }
+    let document = store.xochitl_dir.join(doc);
+    if document.canonicalize()? != store.xochitl_dir.canonicalize()?.join(doc) {
+        return Err(invalid());
+    }
+    let directory = File::open(&document)?;
+    let native_name = format!("{page}.rm");
+    let mut files = Vec::new();
+    if native {
+        let file = regular_file(&directory, OsStr::new(&native_name), MAX_PAGE_BYTES)?;
+        files.push((native_name, file, MAX_PAGE_BYTES));
+    }
+    let asset_dir = document.join(page);
+    if !assets.is_empty() && asset_dir.canonicalize()? != document.canonicalize()?.join(page) {
+        return Err(invalid());
+    }
+    for name in assets {
+        let (target, _) = linked_live_asset(&asset_dir.join(name)).ok_or_else(invalid)?;
+        let parent = File::open(target.parent().ok_or_else(invalid)?)?;
+        let file = regular_file(
+            &parent,
+            target.file_name().ok_or_else(invalid)?,
+            MAX_ASSET_BYTES,
+        )?;
+        files.push(((*name).to_owned(), file, MAX_ASSET_BYTES));
+    }
+    let digests = files
+        .iter()
+        .map(|(name, file, limit)| {
+            hash_payload(file, *limit, true, None).map(|digest| (name.clone(), digest))
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    if digests.is_empty() || digests.len() != files.len() {
+        return Err(invalid());
+    }
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "version": 1, "doc": doc, "page": page, "sha256": digests,
+    }))?;
+    prepare_archive_directory(root)?;
+    // The relay retry scans direct JSON children only. These raw files stay local.
+    let root = root.join("detached");
+    prepare_archive_directory(&root)?;
+    let name = sha256_hex(&manifest);
+    let destination = root.join(&name);
+    if let Ok(metadata) = destination.symlink_metadata() {
+        if !metadata.is_dir() {
+            return Err(invalid());
+        }
+        let archived = File::open(&destination)?;
+        let mut saved = Vec::new();
+        regular_file(&archived, OsStr::new("source.json"), manifest.len() as u64)?
+            .read_to_end(&mut saved)?;
+        if saved != manifest {
+            return Err(invalid());
+        }
+        for (file, _, limit) in &files {
+            let copy = regular_file(&archived, OsStr::new(file), *limit)?;
+            if hash_payload(&copy, *limit, true, None)? != digests[file] {
+                return Err(invalid());
+            }
+        }
+    } else {
+        let bytes = files
+            .iter()
+            .try_fold(manifest.len() as u64, |size, (_, source, _)| {
+                source
+                    .metadata()
+                    .map(|metadata| size.saturating_add(metadata.len()))
+            })?;
+        crate::recovery::Budget::open(&root)?.write(&root, bytes, || {
+            let draft = tempfile::Builder::new()
+                .prefix(".capture-")
+                .tempdir_in(&root)?;
+            for (file, mut source, limit) in files {
+                source.seek(SeekFrom::Start(0))?;
+                let mut copy = File::create(draft.path().join(&file))?;
+                if hash_payload(&source, limit, true, Some(&mut copy))? != digests[&file] {
+                    return Err(io::Error::other("stock data changed during capture"));
+                }
+                copy.sync_all()?;
+            }
+            atomic_write_durable(&draft.path().join("source.json"), &manifest)?;
+            rename_new(
+                &File::open(&root)?,
+                draft.path().file_name().ok_or_else(invalid)?,
+                OsStr::new(&name),
+            )
+        })?;
+    }
+    sync_directory(&root)?;
+    Ok(destination)
+}

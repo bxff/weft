@@ -20,8 +20,8 @@ const MANIFEST_NAME: &str = "capture.json";
 const READY_MANIFEST: &str = "ready.json";
 const INBOX_RESCAN: Duration = Duration::from_secs(5);
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -194,7 +194,7 @@ fn manifest_bytes(dir: &File, name: &OsStr, certify: bool) -> io::Result<Vec<u8>
 }
 
 /// Hash in chunks to bound memory even when several images accompany a page.
-fn hash_payload(
+pub(crate) fn hash_payload(
     input: &File,
     limit: u64,
     allow_empty: bool,
@@ -407,7 +407,7 @@ fn discard_draft<'a>(
     remove_at(parent, name, libc::AT_REMOVEDIR);
 }
 
-fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+pub(crate) fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
     rename_entries(dir, from, to, false)
 }
 

@@ -15,6 +15,9 @@ use std::{
 const MAX_STOCK_RECOVERY: usize = 16 * 1024 * 1024;
 const MAX_PENDING: usize = 1024 * 1024;
 
+#[cfg(target_os = "linux")]
+pub(super) mod detached;
+
 /// Persist the exact observed generation before asking the relay to handle it.
 /// Restart must leave the private library parked until these pages are safe.
 pub(super) struct ObservationJournal {
@@ -184,7 +187,6 @@ pub(super) fn stage_stock_recovery(
     revision: &str,
     names: &[String],
 ) -> std::io::Result<StockBundle> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let invalid = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -258,23 +260,27 @@ pub(super) fn stage_stock_recovery(
     if body.len() > MAX_STOCK_RECOVERY {
         return Err(invalid());
     }
-    match std::fs::DirBuilder::new().mode(0o700).create(root) {
-        Ok(()) => {
-            std::fs::File::open(root.parent().ok_or_else(invalid)?)?.sync_all()?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(error),
-    }
-    let info = root.symlink_metadata()?;
-    if !info.is_dir() || info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
-        return Err(invalid());
-    }
+    prepare_archive_directory(root)?;
     let path = root.join(format!("{}.json", crate::store::sha256_hex(&body)));
     crate::store::atomic_write_durable(&path, &body)?;
     Ok(StockBundle {
         path,
         assets: digests,
     })
+}
+
+fn prepare_archive_directory(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    let info = root.symlink_metadata()?;
+    if !info.is_dir() || info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("stock archive is not private"));
+    }
+    crate::store::sync_directory(root.parent().ok_or_else(|| io::Error::other("missing stock archive parent"))?)
 }
 
 pub(super) async fn upload_stock_recovery(

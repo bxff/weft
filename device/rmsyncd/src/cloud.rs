@@ -1642,8 +1642,9 @@ async fn retry_pending_stock_pages(state: &AppState, client: &reqwest::Client, c
 #[cfg(target_os = "linux")]
 #[derive(PartialEq, Eq)]
 struct StockPageStamp {
-    native: crate::store::FileStamp,
+    native: Option<crate::store::FileStamp>,
     assets: Vec<(String, crate::store::FileStamp)>,
+    detached: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1683,13 +1684,60 @@ fn known_stock_assets(cloud: &CloudState, store: &Store, doc: &str, page: &str, 
 }
 
 #[cfg(target_os = "linux")]
+fn stock_page_stamp(store: &Store, doc: &str, page: &str, detached: bool) -> Option<StockPageStamp> {
+    let native = match store.page_path(doc, page).symlink_metadata() {
+        Ok(meta) if meta.is_file() => Some(crate::store::FileStamp::from_metadata(&meta)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return None,
+    };
+    Some(StockPageStamp { native, assets: stock_asset_stamps(store, doc, page)?, detached })
+}
+
+#[cfg(target_os = "linux")]
+fn archive_stock_page(state: &AppState, cloud: &CloudState, doc: &str, page: &str, stamp: &StockPageStamp) -> bool {
+    let Some(root) = cloud.stock_recovery_dir.as_deref() else { return false };
+    let names: Vec<_> = stamp.assets.iter().map(|(name, _)| name.as_str()).collect();
+    match stock_recovery::detached::archive(&state.store, root, doc, page, stamp.native.is_some(), &names) {
+        Ok(_) => stock_page_stamp(&state.store, doc, page, stamp.detached).as_ref() == Some(stamp),
+        Err(error) => {
+            eprintln!("cloud: stock page {doc}/{page} still needs a local recovery copy ({error})");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pending_stock_generations_intact(state: &AppState, cloud: &CloudState) -> bool {
+    let mut intact = true;
+    for key in pending_stock_pages(cloud) {
+        let Some((doc, page)) = key.split_once('/') else { return false };
+        let matches = state.store.read_page(doc, page).is_some_and(|(_, digest)| {
+            cloud.stock_observations.as_ref().is_some_and(|journal| journal.check(&key, &digest).is_ok())
+        });
+        if matches {
+            continue;
+        }
+        intact = false;
+        if let Some(stamp) = stock_page_stamp(&state.store, doc, page, true) {
+            if stamp.native.is_some() || !stamp.assets.is_empty() {
+                // The replacement can be kept without settling the older
+                // generation named by the journal.
+                archive_stock_page(state, cloud, doc, page, &stamp);
+            }
+        }
+    }
+    intact
+}
+
+#[cfg(target_os = "linux")]
 async fn capture_stock_generation(
     state: &AppState, client: &reqwest::Client, config: &CloudConfig, cloud: &mut CloudState,
     state_path: &PathBuf, online_since: &std::sync::atomic::AtomicU64,
     stamps: &mut HashMap<String, StockPageStamp>,
 ) -> bool {
-    use crate::store::FileStamp;
-
+    if !pending_stock_generations_intact(state, cloud) {
+        return false;
+    }
     if cloud.asset_install_intents_unavailable {
         load_asset_install_intents(state_path, &state.store, cloud);
     }
@@ -1702,25 +1750,41 @@ async fn capture_stock_generation(
     let Some(exclusions) = fetch_exclusions(client, config).await else { return false };
     let Ok(docs) = state.store.read_authoritative_documents() else { return false };
     let excluded = expand_exclusions(&docs, &exclusions);
-    for doc in docs.iter().filter(|doc| !excluded.contains(&doc.id)) {
-        for page in &doc.native_deleted_pages {
-            let key = format!("{}/{page}", doc.id);
-            let file = state.store.page_path(&doc.id, page);
-            let Some(assets) = stock_asset_stamps(&state.store, &doc.id, page) else { return false };
-            if file.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                && assets.is_empty()
-            {
-                continue;
-            }
-            let known = state.store.read_page(&doc.id, page).is_some_and(|(_, digest)| {
-                retained_stock_page(cloud, &key, &digest)
-                    && known_stock_assets(cloud, &state.store, &doc.id, page, &assets)
-            });
-            if !known {
-                eprintln!("cloud: stock retired page {key} contains an unretained generation; keeping the worker parked");
-                return false;
-            }
+    let live: HashSet<_> = docs.iter().flat_map(|doc| doc.pages.iter().map(move |page| (doc.id.as_str(), page.id.as_str()))).collect();
+    let Ok(physical) = stock_recovery::detached::physical_pages(&state.store) else { return false };
+    let mut present = HashSet::new();
+    for (doc, page) in physical {
+        if live.contains(&(doc.as_str(), page.as_str())) {
+            continue;
         }
+        let Some(stamp) = stock_page_stamp(&state.store, &doc, &page, true) else { return false };
+        if stamp.native.is_none() && stamp.assets.is_empty() {
+            continue;
+        }
+        let key = format!("{doc}/{page}");
+        present.insert(key.clone());
+        let pending = stock_observation_pending(cloud, &key);
+        if !pending && stamps.get(&key) == Some(&stamp) {
+            continue;
+        }
+        let digest = state.store.read_page(&doc, &page).map(|(_, digest)| digest);
+        if pending && !cloud.stock_observations.as_ref().is_some_and(|journal| {
+            digest.as_deref().is_some_and(|digest| journal.check(&key, digest).is_ok())
+        }) {
+            // Preserve the replacement separately. Its bytes do not satisfy
+            // the earlier journal entry.
+            archive_stock_page(state, cloud, &doc, &page, &stamp);
+            return false;
+        }
+        let known = digest.as_deref().is_some_and(|digest| retained_stock_page(cloud, &key, digest))
+            && known_stock_assets(cloud, &state.store, &doc, &page, &stamp.assets);
+        if !known && !archive_stock_page(state, cloud, &doc, &page, &stamp) {
+            return false;
+        }
+        if pending && !settle_stock_capture(cloud, &key) {
+            return false;
+        }
+        stamps.insert(key, stamp);
     }
     if !push_documents(state, client, config, cloud, state_path, Some(&exclusions)).await {
         return false;
@@ -1730,29 +1794,24 @@ async fn capture_stock_generation(
     if !pending_stock_pages(cloud).is_empty() {
         return false;
     }
-    let mut present = HashSet::new();
     for doc in docs {
         if excluded.contains(&doc.id) || cloud.sync_window.holds(&doc.id) {
             continue;
         }
         for page in &doc.pages {
-            let file = state.store.page_path(&doc.id, &page.id);
-            let Some(assets) = stock_asset_stamps(&state.store, &doc.id, &page.id) else { return false };
-            let stamp = match std::fs::symlink_metadata(&file) {
-                Ok(meta) if meta.is_file() => FileStamp::from_metadata(&meta),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &assets) {
-                        return false;
-                    }
-                    continue;
-                }
-                _ => return false,
-            };
-            let Some(native) = stamp else { return false };
-            let stamp = StockPageStamp { native, assets };
+            let Some(stamp) = stock_page_stamp(&state.store, &doc.id, &page.id, false) else { return false };
             let key = format!("{}/{}", doc.id, page.id);
             present.insert(key.clone());
             if stamps.get(&key) == Some(&stamp) {
+                continue;
+            }
+            if stamp.native.is_none() {
+                if !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
+                    && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
+                {
+                    return false;
+                }
+                stamps.insert(key, stamp);
                 continue;
             }
             let Some((_, digest)) = state.store.read_page(&doc.id, &page.id) else { return false };
@@ -1764,16 +1823,15 @@ async fn capture_stock_generation(
             } else {
                 !stamp.assets.is_empty()
             };
-            if assets_changed && installed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets) {
-                return false;
-            }
             if !installed && (assets_changed || !retained_stock_page(cloud, &key, &digest)) {
                 push_native_page(state, client, config, cloud, &doc.id, &page.id, assets_changed).await;
                 if !retained_stock_page(cloud, &key, &digest) {
                     return false;
                 }
             }
-            if assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets) {
+            if assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
+                && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
+            {
                 return false;
             }
             stamps.insert(key, stamp);
@@ -4771,6 +4829,7 @@ mod tests {
         let client = reqwest::Client::new();
         let online = std::sync::atomic::AtomicU64::new(0);
         let mut cloud = CloudState { partial_inventory: true,
+            stock_recovery_dir: Some(dir.path().join("stock-recovery")),
             stock_observations: Some(ObservationJournal::open(journal.clone(), "paired".into()).unwrap()),
             ..CloudState::default() };
         let mut stamps = HashMap::new();
@@ -4782,11 +4841,35 @@ mod tests {
         drop(cloud);
         let mut cloud: CloudState = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
         cloud.partial_inventory = true;
+        cloud.stock_recovery_dir = Some(dir.path().join("stock-recovery"));
         cloud.stock_observations = Some(ObservationJournal::open(journal, "paired".into()).unwrap());
         assert_eq!(pending_stock_pages(&cloud).len(), 1);
         assert!(capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new()).await);
         assert!(pending_stock_pages(&cloud).is_empty());
         assert_eq!(writes.load(Ordering::Relaxed), 3);
+
+        // The stock index did not publish either orphan. Keep their data on
+        // the tablet and do not create relay pages from filesystem entries.
+        let detached_doc = "22222222-2222-4222-a222-222222222222";
+        let detached_page = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let orphan = state.store.page_path(detached_doc, STAMP_PAGE);
+        let sidecar = state.store.xochitl_dir.join(detached_doc).join(detached_page);
+        std::fs::create_dir_all(&sidecar).unwrap();
+        std::fs::write(&orphan, b"uncatalogued native bytes").unwrap();
+        std::fs::write(sidecar.join("image.png"), b"uncatalogued image bytes").unwrap();
+        let archive = dir.path().join("stock-recovery/detached");
+        crate::store::fail_directory_sync_once(&archive);
+        assert!(!capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new()).await);
+        assert!(capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new()).await);
+        assert_eq!(writes.load(Ordering::Relaxed), 3);
+        let captures = std::fs::read_dir(&archive).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(captures.len(), 2);
+        std::fs::write(orphan, b"later stock data").unwrap();
+        std::fs::remove_file(sidecar.join("image.png")).unwrap();
+        for (name, expected) in [(format!("{STAMP_PAGE}.rm"), b"uncatalogued native bytes".as_slice()),
+            ("image.png".to_owned(), b"uncatalogued image bytes".as_slice())] {
+            assert!(captures.iter().any(|capture| std::fs::read(capture.join(&name)).ok().as_deref() == Some(expected)));
+        }
         server.abort();
     }
 
