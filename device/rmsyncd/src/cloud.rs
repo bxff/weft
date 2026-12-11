@@ -525,14 +525,11 @@ fn spawn_replicas(config: CloudConfig, replicas: Vec<SyncReplica>) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn spawn_paired(
-    editor: (AppState, CloudConfig, PathBuf),
-    stock: (AppState, CloudConfig, PathBuf),
-    peer: Arc<crate::paired::Peer>,
+pub(crate) async fn verify_paired_credentials(
+    config: &CloudConfig,
+    replica_token: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (mut editor_state, config, editor_path) = editor;
-    let (mut stock_state, stock_config, stock_path) = stock;
-    if config.url != stock_config.url || config.token == stock_config.token || stock_state.dbus.is_some() {
+    if config.token == replica_token {
         return Err(std::io::Error::other("paired sync requires separate replicas of one relay account").into());
     }
     let response = reqwest::Client::builder()
@@ -541,22 +538,62 @@ pub(crate) async fn spawn_paired(
         .build()?
         .head(format!("{}/api/documents", config.url))
         .header("x-device-token", &config.token)
-        .header("x-weft-replica-token", &stock_config.token)
+        .header("x-weft-replica-token", replica_token)
         .send().await?;
     if response.status() != reqwest::StatusCode::NO_CONTENT
         || response.headers().get("x-weft-replica-verified").is_none_or(|value| value != "1")
     {
         return Err(std::io::Error::other("relay did not verify the paired device credentials").into());
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_paired_observations(
+    state_dir: &Path,
+    library: &crate::stock_worker::Library,
+    account: &str,
+    replica: &CloudConfig,
+) -> std::io::Result<ObservationJournal> {
+    let (device, inode) = library.recovery_identity()?;
+    let relay_identity = cloud_identity(replica);
+    let scope = crate::store::sha256_hex(
+        format!("{relay_identity}:{account}:{device}:{inode}").as_bytes(),
+    );
+    ObservationJournal::open(state_dir.join("stock-observations-v1.json"), scope)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_paired_observations(
+    state_dir: &Path,
+    library: &crate::stock_worker::Library,
+    account: &str,
+    replica: &CloudConfig,
+) -> std::io::Result<()> {
+    open_paired_observations(state_dir, library, account, replica).map(drop)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn spawn_paired(
+    editor: (AppState, CloudConfig, PathBuf),
+    stock: (AppState, CloudConfig, PathBuf),
+    peer: Arc<crate::paired::Peer>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (mut editor_state, config, editor_path) = editor;
+    let (mut stock_state, stock_config, stock_path) = stock;
+    if config.url != stock_config.url || stock_state.dbus.is_some() {
+        return Err(std::io::Error::other("paired sync requires separate replicas of one relay account").into());
+    }
+    verify_paired_credentials(&config, &stock_config.token).await?;
     let state_root = |path: &PathBuf| path.parent().map(Path::to_path_buf)
         .ok_or_else(|| std::io::Error::other("replica is missing a state directory"));
+    let stock_state_dir = state_root(&stock_path)?;
     peer.library.verify_replica_separation(
         &editor_state.store.xochitl_dir, &stock_state.store.xochitl_dir,
-        &state_root(&editor_path)?, &state_root(&stock_path)?,
+        &state_root(&editor_path)?, &stock_state_dir,
     )?;
-    let observations = ObservationJournal::open(
-        stock_path.with_file_name("stock-observations-v1.json"),
-        peer.observation_scope(&cloud_identity(&stock_config))?,
+    let observations = open_paired_observations(
+        &stock_state_dir, &peer.library, &peer.account, &stock_config,
     )?;
     // Install the hold before either spawned task can start the vendor writer.
     peer.recovery_held.store(

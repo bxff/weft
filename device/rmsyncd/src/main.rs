@@ -160,6 +160,28 @@ async fn main() {
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
+    let live_root = Path::new(native_capture::LIVE_ROOT);
+    #[cfg(target_os = "linux")]
+    if flag("--check-paired-profile") {
+        let check = async {
+            let profile = arg("--check-paired-profile").ok_or("missing paired profile")?;
+            let config = arg("--cloud-config").ok_or("missing editor pairing")?;
+            if flag("--no-dbus") || flag("--stock-sync-binary") || xochitl_dir != live_root
+                || dbus::Profile::detect(Path::new("/usr/bin/rm-sync"))? != dbus::Profile::Current
+            {
+                return Err("paired sync requires the live tablet and current firmware interface".into());
+            }
+            paired::Profile::load(Path::new(&profile))?.check(live_root, Path::new(&config)).await
+        }.await;
+        match check {
+            Ok(()) => println!("weft-paired-profile=v1"),
+            Err(error) => {
+                eprintln!("paired sync preflight: {error}");
+                std::process::exit(78);
+            }
+        }
+        return;
+    }
     if flag("--prepare-paired-migration") {
         if flag("--paired-profile")
             || flag("--stage-native-capture")
@@ -322,7 +344,6 @@ async fn main() {
 
     // A second apparent store could reference the live library through
     // descendants. Keep the headless development entry point off tablets.
-    let live_root = Path::new(native_capture::LIVE_ROOT);
     let on_tablet = xochitl_dir == live_root
         || !std::fs::symlink_metadata(live_root)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
@@ -361,6 +382,23 @@ async fn main() {
         }
         _ => None,
     };
+    let cloud_config_path = PathBuf::from(
+        arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
+    );
+    #[cfg(target_os = "linux")]
+    let config = if paired.is_some() {
+        match paired::load_editor_config(&cloud_config_path) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                eprintln!("paired sync: {error}");
+                std::process::exit(78);
+            }
+        }
+    } else {
+        cloud::load_config(&cloud_config_path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let config = cloud::load_config(&cloud_config_path);
     let dbus = if no_dbus {
         None
     } else {
@@ -438,10 +476,6 @@ async fn main() {
     };
 
     // cloud sync (enabled by `weft link` writing cloud.json)
-    let cloud_config_path = PathBuf::from(
-        arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
-    );
-    let config = cloud::load_config(&cloud_config_path);
     let state_path = cloud_config_path.with_file_name("cloud-state.json");
     #[cfg(target_os = "linux")]
     let stock_watcher = if let Some((profile, peer)) = paired {

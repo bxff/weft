@@ -28,6 +28,36 @@ const PATH: &str = "/Synchronizer";
 const INTERFACE: &str = "no.remarkable.sync.Synchronizer";
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
+fn read_private_config(path: &Path) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let info = file.metadata()?;
+    if path.canonicalize()? != path
+        || !info.is_file()
+        || info.uid() != 0
+        || info.mode() & 0o077 != 0
+        || info.nlink() != 1
+    {
+        return Err(io::Error::other(
+            "paired sync requires a private root-owned configuration file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut input = file.take(16 * 1024 + 1);
+    input.read_to_end(&mut bytes)?;
+    if input.limit() == 0 {
+        return Err(io::Error::other("paired configuration is too large"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn load_editor_config(path: &Path) -> io::Result<crate::cloud::CloudConfig> {
+    serde_json::from_slice(&read_private_config(path)?)
+        .map_err(|_| io::Error::other("invalid paired editor configuration"))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Profile {
@@ -40,32 +70,11 @@ pub(crate) struct Profile {
 
 impl Profile {
     pub(crate) fn load(path: &Path) -> Result<Self, Error> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        let info = file.metadata()?;
-        if path.canonicalize()? != path
-            || !info.is_file()
-            || info.uid() != 0
-            || info.mode() & 0o077 != 0
-            || info.nlink() != 1
-        {
-            return Err(
-                io::Error::other("paired profile requires a private root-owned file").into(),
-            );
-        }
-        let mut bytes = Vec::new();
-        let mut input = file.take(16 * 1024 + 1);
-        input.read_to_end(&mut bytes)?;
-        if input.limit() == 0 {
-            return Err(io::Error::other("paired profile is too large").into());
-        }
-        let profile: Self = serde_json::from_slice(&bytes)
+        let profile: Self = serde_json::from_slice(&read_private_config(path)?)
             .map_err(|_| io::Error::other("invalid paired profile"))?;
         if profile.replica_token.is_empty()
-            || profile.account_sha256.len() != 64
-            || profile.stock_binary_sha256.len() != 64
+            || !crate::recovery::is_digest(&profile.account_sha256)
+            || !crate::recovery::is_digest(&profile.stock_binary_sha256)
         {
             return Err(io::Error::other(
                 "paired profile is missing its account or firmware binding",
@@ -73,6 +82,42 @@ impl Profile {
             .into());
         }
         Ok(profile)
+    }
+
+    fn open_hardware(&self, live: &Path) -> io::Result<(Library, File)> {
+        let binary = File::open("/usr/bin/rm-sync")?;
+        let info = binary.metadata()?;
+        if !info.is_file() || info.uid() != 0 || info.mode() & 0o022 != 0 {
+            return Err(io::Error::other("untrusted stock binary"));
+        }
+        let mut bytes = (&binary).take(64 << 20);
+        let mut hash = Sha256::new();
+        io::copy(&mut bytes, &mut hash)?;
+        if bytes.limit() == 0 || hex::encode(hash.finalize()) != self.stock_binary_sha256 {
+            return Err(io::Error::other("stock binary does not match paired profile"));
+        }
+        Ok((Library::open(&self.working_library, live)?, binary))
+    }
+
+    pub(crate) async fn check(&self, live: &Path, config_path: &Path) -> Result<(), Error> {
+        let config = load_editor_config(config_path)?;
+        let (library, _) = self.open_hardware(live)?;
+        let editor_state = config_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .ok_or_else(|| io::Error::other("editor pairing requires an absolute state directory"))?;
+        library.verify_replica_separation(live, &self.working_library, editor_state, &self.state_dir)?;
+        let replica = crate::cloud::CloudConfig {
+            url: config.url.clone(),
+            token: self.replica_token.clone(),
+        };
+        crate::cloud::check_paired_observations(
+            &self.state_dir,
+            &library,
+            &self.account_sha256,
+            &replica,
+        )?;
+        crate::cloud::verify_paired_credentials(&config, &self.replica_token).await
     }
 
     pub(crate) async fn attach(
@@ -114,7 +159,7 @@ impl Profile {
 
 pub(crate) struct Peer {
     pub library: Library,
-    account: String,
+    pub(crate) account: String,
     binary: File,
     lease: Lease,
     session: Mutex<Session>,
@@ -419,21 +464,9 @@ impl Drop for Active {
 
 impl Peer {
     pub(crate) fn open(profile: &Profile, live: &Path) -> io::Result<Self> {
-        let binary = File::open("/usr/bin/rm-sync")?;
-        let info = binary.metadata()?;
-        if !info.is_file() || info.uid() != 0 || info.mode() & 0o022 != 0 {
-            return Err(io::Error::other("untrusted stock binary"));
-        }
-        let mut bytes = (&binary).take(64 << 20);
-        let mut hash = Sha256::new();
-        io::copy(&mut bytes, &mut hash)?;
-        if bytes.limit() == 0 || hex::encode(hash.finalize()) != profile.stock_binary_sha256 {
-            return Err(io::Error::other(
-                "stock binary does not match paired profile",
-            ));
-        }
+        let (library, binary) = profile.open_hardware(live)?;
         Ok(Self {
-            library: Library::open(&profile.working_library, live)?,
+            library,
             account: profile.account_sha256.clone(),
             binary,
             lease: Lease::acquire()?,
@@ -533,13 +566,6 @@ impl Peer {
                     && state.process.as_ref().is_some_and(Editor::is_running)
             })
             .await;
-    }
-
-    pub(crate) fn observation_scope(&self, relay_identity: &str) -> io::Result<String> {
-        let (device, inode) = self.library.recovery_identity()?;
-        Ok(crate::store::sha256_hex(
-            format!("{relay_identity}:{}:{device}:{inode}", self.account).as_bytes(),
-        ))
     }
 
     // A relay pass can transfer several pages and assets under one writer
