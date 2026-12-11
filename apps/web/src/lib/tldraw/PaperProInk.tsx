@@ -1,3 +1,4 @@
+import { inkMargin } from './ink-viewport'
 import { useLayoutEffect, useRef } from 'react'
 import { react, useEditor, type Editor, type TLShapeId } from 'tldraw'
 import { paperProViewRaster } from './page-camera'
@@ -105,13 +106,13 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         const sameView = (a: NotesCamera | undefined, b: NotesCamera) =>
             a?.width === b.width && a.height === b.height && a.x === b.x && a.y === b.y &&
             a.scale === b.scale && a.facePhases === b.facePhases && a.landscape === b.landscape
-        const covered = (v: NotesCamera) => {
+        const covered = (v: NotesCamera, leadX = 0, leadY = 0) => {
             if (revision !== publishedRevision || published?.scale !== v.scale) return false
             if (!coverage || !sceneBounds) return sameView(published, v)
-            const left = Math.max(-v.x, Math.floor(sceneBounds.left * v.scale))
-            const top = Math.max(-v.y, Math.floor(sceneBounds.top * v.scale))
-            const right = Math.min(v.width - v.x, Math.ceil(sceneBounds.right * v.scale))
-            const bottom = Math.min(v.height - v.y, Math.ceil(sceneBounds.bottom * v.scale))
+            const left = Math.max(-v.x + Math.min(0, leadX), Math.floor(sceneBounds.left * v.scale))
+            const top = Math.max(-v.y + Math.min(0, leadY), Math.floor(sceneBounds.top * v.scale))
+            const right = Math.min(v.width - v.x + Math.max(0, leadX), Math.ceil(sceneBounds.right * v.scale))
+            const bottom = Math.min(v.height - v.y + Math.max(0, leadY), Math.ceil(sceneBounds.bottom * v.scale))
             return left >= right || top >= bottom || (left >= coverage.left && top >= coverage.top &&
                 right <= coverage.right && bottom <= coverage.bottom)
         }
@@ -130,14 +131,23 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             publishedNotes = undefined
             coverage = undefined
         }
+        let lastCamera: NotesCamera | undefined
+        let cameraChangedAt = 0
+        let leadX = 0, leadY = 0
         const paint = (sample?: NotesCamera) => {
             if (busy || !eligible || failed || surfaceLost) return
             const current = sample ?? viewportCamera(editor)
+            if (leadX || leadY) {
+                const pad = inkMargin(current.width, current.height)
+                const area = (current.width + 2 * (pad + Math.abs(leadX))) *
+                    (current.height + 2 * (pad + Math.abs(leadY)))
+                if (area > 16_777_216 || performance.now() - cameraChangedAt > 50) leadX = leadY = 0
+            }
             if (publishedRevision === revision && sameView(emptyView, current)) {
                 canvas.dataset.camera = JSON.stringify(current)
                 return
             }
-            if (covered(current)) {
+            if (covered(current, leadX, leadY)) {
                 const encoded = JSON.stringify(current)
                 if (canvas.dataset.camera !== encoded) canvas.dataset.camera = encoded
                 return
@@ -152,7 +162,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             busy = true
             submittedAt = performance.now()
             worker!.postMessage({
-                id: ++version, camera: current, skipEmpty: true, liveInk: !notes,
+                id: ++version, camera: current, skipEmpty: true, liveInk: !notes, leadX, leadY,
                 retain: notes ? {baseId:publishedNotes} : undefined,
             } satisfies InkRequest)
         }
@@ -206,7 +216,10 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 if (!moved) return false
                 const losesCoverage = backing && publishedRevision === revision &&
                     overlap(evaluated(source, data.coverage)) < overlap(evaluated(backing, coverage), 1)
-                return covered(current) || data.empty || !overlap(source) || losesCoverage
+                const evaluatedArea = overlap(evaluated(source, data.coverage))
+                const losesVisibleInk = backing && overlap(backing) && !overlap(source) &&
+                    evaluatedArea < current.width * current.height
+                return covered(current, leadX, leadY) || data.empty || !evaluatedArea || losesVisibleInk || losesCoverage
             }
             if (superseded()) {
                 data.bitmap?.close()
@@ -314,6 +327,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
             const keepBatch = !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' && next.length >= 160
             if (!published || (!(notes && nextNotes) && !keepBatch)) hide()
+            lastCamera = undefined
+            leadX = leadY = 0
             scene = next
             foreground = rgb
             notes = nextNotes
@@ -380,7 +395,22 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         const stopCamera = react('Paper Pro viewport', () => {
             editor.getCamera()
             editor.getViewportScreenBounds()
-            if (eligible) schedule()
+            if (!eligible) return
+            if (!notes) {
+                const current = viewportCamera(editor)
+                // Start work on the camera change. The SDK layer places the result
+                // on its next animation frame. A fixed-scale pan can prepare ink
+                // just beyond the leading edge while the visible area is covered.
+                leadX = leadY = 0
+                if (lastCamera?.scale === current.scale) {
+                    leadX = Math.max(-current.width, Math.min(current.width, (lastCamera.x - current.x) * 2))
+                    leadY = Math.max(-current.height, Math.min(current.height, (lastCamera.y - current.y) * 2))
+                }
+                lastCamera = current
+                cameraChangedAt = performance.now()
+                paint(current)
+            }
+            schedule()
         })
         const lost = () => {
             surfaceLost = true
