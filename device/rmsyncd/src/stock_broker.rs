@@ -15,6 +15,7 @@ pub(crate) mod editor_startup;
 mod library;
 mod process;
 mod relay_writes;
+pub(crate) mod service;
 mod stock_creations;
 pub(crate) use stock_creations::{CreationProof, StockCreations};
 pub(crate) enum StockWork {
@@ -1360,21 +1361,30 @@ impl PageNotifications {
     }
 }
 
+pub(crate) struct BrokerOptions<'a> {
+    pub(crate) publish_pages: bool,
+    pub(crate) working_copy: Option<&'a Path>,
+    pub(crate) migration: Option<StockMigration>,
+    pub(crate) recover_to_relay: bool,
+    pub(crate) create_in_editor: bool,
+    pub(crate) create_in_stock: bool,
+    pub(crate) stage_editor_pages: bool,
+    pub(crate) publish_live_editor: bool,
+    pub(crate) publish_stock_ink: bool,
+    pub(crate) cloud_approval: Option<&'a Path>,
+    pub(crate) ready: Option<service::Ready>,
+}
+
 pub(crate) async fn observe(
     stock_path: &Path,
     library: &Path,
     config: &PathBuf,
-    publish_pages: bool,
-    working_copy: Option<&Path>,
-    migration: Option<StockMigration>,
-    recover_to_relay: bool,
-    create_in_editor: bool,
-    create_in_stock: bool,
-    stage_editor_pages: bool,
-    publish_live_editor: bool,
-    publish_stock_ink: bool,
-    cloud_approval: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    options: BrokerOptions<'_>,
+) -> ObserveResult {
+    let BrokerOptions {
+        publish_pages, working_copy, migration, recover_to_relay, create_in_editor,
+        create_in_stock, stage_editor_pages, publish_live_editor, publish_stock_ink, cloud_approval, ready,
+    } = options;
     use tokio::signal::unix::{signal, SignalKind};
     let (isolation, capture) = if let Some(path) = working_copy {
         if publish_pages && migration.is_none() {
@@ -1393,10 +1403,18 @@ pub(crate) async fn observe(
         crate::stock_observer::private_directory(&editor_state)?;
         crate::stock_observer::private_directory(&stock_state)?;
         let pairing = std::fs::read(config)?;
+        if ready.as_ref().is_some_and(|service| !service.confirms_pairing(&pairing)) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "paired relay configuration has changed").into());
+        }
         let cloud = cloud_approval.map(|approval| {
             let migration = migration.as_ref().ok_or_else(|| io::Error::other("stock cloud requires a verified migration"))?;
             cloud_link::CloudLink::open(approval, &migration.observed_sha256, config, &pairing)
         }).transpose()?;
+        if ready.as_ref().is_some_and(|service| {
+            !cloud.as_ref().is_some_and(|approval| service.confirms_approval(approval))
+        }) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "stock cloud approval has changed").into());
+        }
         (Some(Arc::new(Isolation { library: isolated, editor_wake, cloud })), Some((events, editor_state, stock_state, pairing)))
     } else { (None, None) };
     let creation_root = isolation.as_ref().map(|isolated| -> io::Result<PathBuf> {
@@ -1507,11 +1525,13 @@ pub(crate) async fn observe(
                     crate::stock_observer::run(library, config, events).await
                 }
             };
+            let announced = ready.map_or(Ok(()), service::Ready::notify);
             run_session(
                 broker,
                 worker,
                 delivery,
                 async {
+                    announced?;
                     tokio::select! {
                         result = collect => result,
                         _ = crate::cloud::paired::stage(

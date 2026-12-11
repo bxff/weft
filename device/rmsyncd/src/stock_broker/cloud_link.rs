@@ -47,12 +47,14 @@ impl CloudLink {
         config: &Path,
         pairing: &[u8],
     ) -> io::Result<Self> {
-        let contents = private_file(path)?;
+        let contents = read_private_file(path)?;
         let approval: Approval = serde_json::from_slice(&contents)?;
         if !is_digest(&approval.account_sha256)
             || approval.observed_sha256 != observed
             || !is_digest(&approval.stock_binary_sha256)
-            || approval.stock_schema.is_some_and(|schema| !matches!(schema, 3 | 4))
+            || approval
+                .stock_schema
+                .is_some_and(|schema| !matches!(schema, 3 | 4))
         {
             return Err(io::Error::other("invalid stock cloud approval"));
         }
@@ -102,27 +104,8 @@ impl CloudLink {
         let admission = self.admission()?.clone();
         let stock_binary = stock_binary.to_owned();
         let expected = self.approval.stock_binary_sha256.clone();
-        let binary = tokio::task::spawn_blocking(move || {
-            let binary = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(stock_binary)?;
-            let info = binary.metadata()?;
-            if !info.is_file() || info.uid() != 0 || info.mode() & 0o022 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "untrusted stock executable",
-                ));
-            }
-            let mut contents = (&binary).take(64 << 20);
-            let mut hash = Sha256::new();
-            io::copy(&mut contents, &mut hash)?;
-            if contents.limit() == 0 || hex::encode(hash.finalize()) != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "stock binary changed since cloud approval",
-                ));
-            }
+        let binary = tokio::task::spawn_blocking(move || -> io::Result<File> {
+            let binary = verified_binary(&stock_binary, &expected)?;
             admission.begin()?;
             Ok(binary)
         })
@@ -151,6 +134,14 @@ impl CloudLink {
             .ok_or_else(|| io::Error::other("stock cloud migration was not prepared"))
     }
 
+    pub(super) fn verify_stock_binary(&self, path: &Path) -> io::Result<()> {
+        verified_binary(path, &self.approval.stock_binary_sha256).map(drop)
+    }
+
+    pub(super) fn approved_file_sha256(&self) -> String {
+        sha256_hex(&self.contents)
+    }
+
     pub(super) fn identity(&self) -> String {
         sha256_hex(
             &serde_json::to_vec(&(&self.contents, &self.pairing.1))
@@ -162,7 +153,7 @@ impl CloudLink {
         if self.is_revoked() {
             return Err(Self::revocation());
         }
-        if !private_file(&self.path).is_ok_and(|bytes| bytes == self.contents)
+        if !read_private_file(&self.path).is_ok_and(|bytes| bytes == self.contents)
             || !fs::read(&self.pairing.0).is_ok_and(|bytes| bytes == self.pairing.1)
         {
             self.revoke();
@@ -255,10 +246,34 @@ impl CloudLink {
     }
 }
 
-fn private_file(path: &Path) -> io::Result<Vec<u8>> {
+fn verified_binary(path: &Path, expected: &str) -> io::Result<File> {
+    let binary = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let info = binary.metadata()?;
+    if !info.is_file() || info.uid() != 0 || info.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted stock executable",
+        ));
+    }
+    let mut contents = (&binary).take(64 << 20);
+    let mut hash = Sha256::new();
+    io::copy(&mut contents, &mut hash)?;
+    if contents.limit() == 0 || hex::encode(hash.finalize()) != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "stock binary changed since cloud approval",
+        ));
+    }
+    Ok(binary)
+}
+
+pub(super) fn read_private_file(path: &Path) -> io::Result<Vec<u8>> {
     if fs::canonicalize(path)? != path {
         return Err(io::Error::other(
-            "stock cloud approval needs a canonical path",
+            "paired configuration needs a canonical path",
         ));
     }
     let file = OpenOptions::new()
@@ -273,13 +288,13 @@ fn private_file(path: &Path) -> io::Result<Vec<u8>> {
         || info.len() > 16 * 1024
     {
         return Err(io::Error::other(
-            "stock cloud approval must be a private root-owned file",
+            "paired configuration must be a private root-owned file",
         ));
     }
     let mut bytes = Vec::new();
     file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > 16 * 1024 {
-        return Err(io::Error::other("stock cloud approval is too large"));
+        return Err(io::Error::other("paired configuration is too large"));
     }
     Ok(bytes)
 }

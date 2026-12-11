@@ -158,6 +158,44 @@ async fn main() {
         eprintln!("rmsyncd: panic in a task; exiting for systemd relaunch");
         std::process::exit(101);
     }));
+    if flag("--paired-profile") || flag("--check-paired-profile") {
+        #[cfg(all(feature = "paired-broker", target_os = "linux"))]
+        {
+            let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+            if let [mode, path] = args.as_slice() {
+                if mode == "--paired-profile" || mode == "--check-paired-profile" {
+                    match stock_broker::service::Profile::read(Path::new(path)) {
+                        Ok(profile) if mode == "--paired-profile" => {
+                            if let Err(error) = profile.start().await {
+                                eprintln!("paired sync: {error}");
+                                if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                                    error.kind() == std::io::ErrorKind::PermissionDenied
+                                }) {
+                                    std::process::exit(78);
+                                }
+                                std::process::exit(1);
+                            }
+                            return;
+                        }
+                        Ok(profile) => {
+                            if let Err(error) = profile.check_installation() {
+                                eprintln!("paired profile: {error}");
+                                std::process::exit(78);
+                            }
+                            println!("weft-paired-profile=v1");
+                            return;
+                        }
+                        Err(error) => {
+                            eprintln!("paired profile: {error}");
+                            std::process::exit(78);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("paired service requires the opt-in build and a single profile path");
+        std::process::exit(78);
+    }
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
@@ -467,7 +505,20 @@ async fn main() {
                         observed: observed.into(), observed_sha256,
                     }
                 });
-                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, flag("--paired-page-publication"), isolated.as_deref(), migration, flag("--archive-stock-recovery"), flag("--paired-editor-creations"), flag("--paired-stock-creations"), flag("--stage-editor-pages"), flag("--paired-live-editor"), flag("--publish-stock-ink"), stock_cloud.as_deref()).await {
+                let options = stock_broker::BrokerOptions {
+                    publish_pages: flag("--paired-page-publication"),
+                    working_copy: isolated.as_deref(),
+                    migration,
+                    recover_to_relay: flag("--archive-stock-recovery"),
+                    create_in_editor: flag("--paired-editor-creations"),
+                    create_in_stock: flag("--paired-stock-creations"),
+                    stage_editor_pages: flag("--stage-editor-pages"),
+                    publish_live_editor: flag("--paired-live-editor"),
+                    publish_stock_ink: flag("--publish-stock-ink"),
+                    cloud_approval: stock_cloud.as_deref(),
+                    ready: None,
+                };
+                if let Err(error) = stock_broker::observe(stock_path, live_root, &config, options).await {
                     eprintln!("stock broker stopped: {error}");
                     if stock_cloud.is_some()
                         && error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)

@@ -43,25 +43,27 @@ With `--publish-stock-ink`, Weft can merge supported ink from the stock working 
 
 The isolated broker can deliver new Weft notebooks, folders and supported PDFs to Xochitl. It publishes the notebook only after its pages and linked files are in place. When stock creation is enabled, the broker gives stock a separate copy of the same bundle. It installs parent folders first and holds a creation if stock already has that ID.
 
-For an existing page, the isolated broker can queue a verified Weft revision with `--stage-editor-pages`. An opt-in Xochitl `ExecStartPre` running `rmsyncd --apply-editor-startup` can install it at the next editor start. The hook checks that the page still matches its saved base and confirms the current Weft revision before writing. If either side has changed again or the relay is offline, the update stays queued. Weft never restarts Xochitl to deliver a page.
+### Start the paired service
 
-During that editor session, the broker can send saved ink back to Weft from the confirmed page revision. Weft checks the original page before accepting additions, including when the web page has newer ink. Overlapping saves can share strokes without duplicating them. Changes whose starting revision is no longer in relay history stay in the tablet’s outbox. A restart can retry a saved upload without sending it as a new edit.
+Start with a Weft-only tablet, the two sealed migration archives, a separate stock working copy, and an approval for the signed-in stock account. Keep the paired profile and relay configuration private. All paths in the profile are absolute tablet paths.
 
-For a paired install, the Xochitl drop-in replaces the exclusive install’s `weft.conf`. Keep its existing environment settings, remove its dependency on `weft.service`, and add the hook directly.
+| Profile field | What it names |
+| --- | --- |
+| `relayConfig`, `relayConfigSha256` | The Weft relay pairing file and its SHA-256 |
+| `stockLibrary` | The isolated stock working copy |
+| `baseMigration`, `baseSha256` | The base migration directory and its manifest SHA-256 |
+| `observedMigration`, `observedSha256` | The observed migration directory and its manifest SHA-256 |
+| `stockApproval`, `stockApprovalSha256` | The stock account approval file and its SHA-256 |
 
-```ini
-[Service]
-ExecStartPre=-/home/root/weft/rmsyncd --apply-editor-startup --cloud-config /home/root/weft/cloud.json
+```sh
+weft setup --paired-profile profile.json --no-auto-reinstall
 ```
 
-The paired `weft.service` replaces the exclusive unit. Its `ExecStart` runs the isolated broker with `--stage-editor-pages` and the verified migration arguments. Use these dependencies so it releases the writer lease before Xochitl restarts and reacquires it after the startup hook.
+Use a local Paper Pro build with the paired broker enabled, or pass `--release` with a signed paired tablet build. The service starts after Xochitl and keeps the stock system unit masked. The broker starts genuine stock sync on the separate working copy. Check delivery in Weft and the reMarkable app after setup.
 
-```ini
-[Unit]
-Wants=xochitl.service
-After=xochitl.service dbus.service home.mount
-PartOf=xochitl.service
-```
+Run `weft setup --weft-only` to restore the Weft-only service. Both libraries remain on the tablet and stock stays masked. Returning the live library to stock sync requires reconciling the two copies first.
+
+Paired setup covers the active firmware slot. A firmware update can restore the stock system unit on the other slot. The next-slot boot mask is still required for a production rollout.
 
 Moves and renames use the last agreed value of each field. The pass checks both proposed folder trees together and holds moves that would create a cycle or lose their destination. A move carries the parent field, so an independent stroke or rename can survive it.
 
@@ -80,4 +82,4 @@ Moves and renames use the last agreed value of each field. The pass checks both 
 
 The [native capture tools](native-capture.md#retain-a-sealed-generation) retain changed pages and their image files from independently sealed copies. They verify the archive after a restart. Delivery to either cloud needs its own acknowledgment.
 
-Paired mode still needs automatic delivery between the two libraries, a safe way to update an open notebook, and a way for people to resolve held changes. On each supported firmware, verify that the isolated stock service can use normal pairing and that the editor can display an incoming change without losing an open page’s pending ink. Before enabling it in the installer, edit the same notebook independently from the official app, the tablet pen and the Weft browser. Verify the resulting ink, text, images and page order in all three. Repeat offline, during a restart, and with a delete against a concurrent edit. Check the rest of the paired library as well as the test notebook.
+Before rollout, verify the migration of an entire library against both backups. Check edits from the official app, the tablet and Weft after a restart and after reconnecting. Compare page order, text and linked files as well as ink. For a conflict that needs review, verify that both versions remain available.
