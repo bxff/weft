@@ -87,7 +87,7 @@ function markerBounds(data) {
     }))
 }
 
-const numberedMarkerBounds = raster && markerBounds(fonts[0][1])
+const numberedMarkerBounds = markerBounds(fonts[0][1])
 const root = overrideRoot ? resolve(overrideRoot) : dirname(dirname(fileURLToPath(import.meta.url)))
 const manifest = join(root, 'apps/web/src/lib/tldraw/native-font-profile.generated.json')
 const stylesheet = join(root, 'apps/web/src/native-font-profile.generated.css')
@@ -97,7 +97,7 @@ if (mode === '--geometry-only') {
         throw new Error('The geometry-only build checkout already contains staged native font assets')
     }
     writeFileSync(stylesheet, '/* Geometry-only native profile. The editor paints using Noto. */\n')
-    writeFileSync(manifest, JSON.stringify({ geometryOnly: true, advances, staticAdvances, kerning }) + '\n')
+    writeFileSync(manifest, JSON.stringify({ geometryOnly: true, advances, staticAdvances, kerning, numberedMarkerBounds }) + '\n')
     process.exit(0)
 }
 const fontsDir = join(root, 'apps/web/static/fonts/native-profile', expected)
@@ -113,6 +113,6 @@ writeFileSync(stylesheet, faces.map(
 // Write the enabling manifest last. The default checked-in value is null.
 writeFileSync(manifest,
     JSON.stringify({
-        advances, staticAdvances, kerning,
-        ...(raster && { notesRaster: { fontBase, wasmUrl: fontBase + wasmFile, faces: names }, numberedMarkerBounds }),
+        advances, staticAdvances, kerning, numberedMarkerBounds,
+        ...(raster && { notesRaster: { fontBase, wasmUrl: fontBase + wasmFile, faces: names } }),
     }) + '\n')
