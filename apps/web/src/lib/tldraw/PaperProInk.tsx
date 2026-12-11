@@ -4,7 +4,7 @@ import { paperProViewRaster } from './page-camera'
 import type { NativeStroke, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import type { StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
-import { inkViewport } from './ink-viewport'
+import { inkCompositor } from './ink-compositor'
 import { paperProPaint } from './ink-ownership'
 import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
@@ -55,18 +55,18 @@ function inkPlacement(layer: HTMLElement, editor: Editor) {
 
 export function PaperProInk({ controller }: { controller: StudioController }) {
     const editor = useEditor()
-    const [lostViewport, setLostViewport] = useState(false)
+    const [lostCompositor, setLostCompositor] = useState(false)
     const ref = useRef<HTMLCanvasElement>(null)
     useLayoutEffect(() => {
         const canvas = ref.current!
         const place = inkPlacement(canvas.parentElement!, editor)
         const raster = notesRasterSetup()
-        const useViewport = !raster && !lostViewport && innerWidth * innerHeight * devicePixelRatio ** 2 > 6_000_000
-        const display = useViewport ? inkViewport(canvas) : undefined
+        const useCompositor = !raster && !lostCompositor && innerWidth * innerHeight * devicePixelRatio ** 2 > 6_000_000
+        const lost = () => setLostCompositor(true)
+        const display = useCompositor ? inkCompositor(canvas, lost) : undefined
         const bitmap = raster || display ? null : canvas.getContext('bitmaprenderer')
         const ctx = bitmap || display ? null : canvas.getContext('2d')
         if ((!ctx && !bitmap && !display) || typeof Worker === 'undefined') return
-        const lost = () => setLostViewport(true)
         canvas.addEventListener('webglcontextlost', lost)
         const container = editor.getContainer()
         const ownsPaint = paperProPaint(editor)
@@ -183,9 +183,15 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 return Math.max(0, Math.min(current.width, left + v.width * ratio) - Math.max(0, left) - inset) *
                     Math.max(0, Math.min(current.height, top + v.height * ratio) - Math.max(0, top) - inset)
             }
-            const farther = backing && publishedRevision === revision &&
-                overlap(source) < overlap(backing, 1)
-            if (moved && (covered(current) || data.empty || !overlap(source) || farther)) {
+            // White space inside an evaluated region counts as coverage.
+            // Comparing only the tightly cropped ink bitmaps would reject
+            // fresh zoom detail on sparse pages throughout a gesture.
+            const evaluated = (v: NotesCamera, r?: NativeRasterRegion) => r ? {
+                ...v, x:-r.left, y:-r.top, width:r.right-r.left, height:r.bottom-r.top,
+            } : v
+            const losesCoverage = backing && publishedRevision === revision &&
+                overlap(evaluated(source, data.coverage)) < overlap(evaluated(backing, coverage), 1)
+            if (moved && (covered(current) || data.empty || !overlap(source) || losesCoverage)) {
                 data.bitmap?.close()
                 paint()
                 return
@@ -377,8 +383,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             worker?.terminate()
             hide()
         }
-    }, [controller, editor, lostViewport])
+    }, [controller, editor, lostCompositor])
     const style = { display: 'none', position: 'absolute', top: 0, left: 0, transformOrigin: '0 0',
         pointerEvents: 'none', willChange: 'transform', imageRendering:'pixelated', maxWidth: 'none' } as const
-    return <canvas key={Number(lostViewport)} ref={ref} data-weft-paper-pro-ink="" style={style} />
+    return <canvas key={Number(lostCompositor)} ref={ref} data-weft-paper-pro-ink="" style={style} />
 }
