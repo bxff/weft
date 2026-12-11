@@ -27,7 +27,7 @@ Weft supports Paper Pro. Support for reMarkable 1 and 2 is experimental.
 
 You can keep Connect. The standard Weft install pauses reMarkable Cloud sync. To resume it after a standard install, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
 
-[Paired sync](https://github.com/bxff/weft/blob/main/docs/paired-sync.md) is an opt-in setup for Paper Pro that syncs with both Weft and reMarkable Cloud.
+[Paired sync](/docs/paired-sync) is an opt-in setup for Paper Pro that syncs with both Weft and reMarkable Cloud.
 
 ### Where are my notebooks stored?
 
