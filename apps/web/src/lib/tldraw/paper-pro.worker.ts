@@ -1,3 +1,4 @@
+import { inkMargin } from './ink-viewport'
 import { inkBitmapWriter, presentOnSheet } from './ink-bitmap'
 import { hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import { PenColor, type Line } from '@weft/rm-format'
@@ -9,7 +10,7 @@ import type { NativeNotesRaster } from './native-font-profile'
 export type PackedStroke = { line: Omit<Line, 'points'>; points: Float64Array }
 type Scene = { revision: number; foreground?: number; notes?: NotesTextPaint; order: { id: number; argb?: number }[]; insert: { id: number; stroke: PackedStroke }[] }
 export type NotesCamera = NativeCamera & { facePhases?: Record<string, NotesFacePhase>; landscape?: boolean }
-type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; liveInk?: boolean; retain?: { baseId?: number } }
+type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; liveInk?: boolean; leadX?: number; leadY?: number; retain?: { baseId?: number } }
 export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster }
 type Entry = { line: Line; left: number; right: number; top: number; bottom: number }
 let foreground: number | undefined
@@ -267,11 +268,19 @@ async function paintInkBitmap(strokes: SceneStroke[], camera: NotesCamera) {
     return surface.transferToImageBitmap()
 }
 
-async function paintLiveInk(id: number, view: NotesCamera) {
+let lastInkScale: number | undefined
+async function paintLiveInk(id: number, view: NotesCamera, leadX = 0, leadY = 0) {
     const {scale} = view
-    const margin = Math.min(view.width*view.height>6_000_000 ? 72 : 192, Math.ceil(Math.min(view.width, view.height) / 6))
-    const pad = (view.width + 2 * margin) * (view.height + 2 * margin) <= 16777216 ? margin : 0
-    let coverage = {left:-view.x-pad, top:-view.y-pad, right:view.width-view.x+pad, bottom:view.height-view.y+pad}
+    // Zooming in narrows the field of view. On zoom-out, keep the margin
+    // so the next wider field still has ink while its exact pixels arrive.
+    const zoomingIn = lastInkScale !== undefined && scale > lastInkScale
+    lastInkScale = scale
+    const margin = inkMargin(view.width, view.height)
+    const pad = zoomingIn ? Math.min(32, margin) : margin
+    let coverage = {
+        left: -view.x - pad + 2 * Math.min(0, leadX), right: view.width - view.x + pad + 2 * Math.max(0, leadX),
+        top: -view.y - pad + 2 * Math.min(0, leadY), bottom: view.height - view.y + pad + 2 * Math.max(0, leadY),
+    }
     const intersects = (s: Entry) => s.left * scale < coverage.right && s.right * scale > coverage.left &&
         s.top * scale < coverage.bottom && s.bottom * scale > coverage.top
     const fullWidth = (sceneBounds.right - sceneBounds.left) * scale
@@ -323,7 +332,7 @@ async function onInkRequest(data: RasterRequest) {
         if (data.liveInk && !notes) {
             noteBase = undefined
             retainedInk = undefined
-            await paintLiveInk(id, camera)
+            await paintLiveInk(id, camera, data.leadX, data.leadY)
             return
         }
         const visible = scene.filter(s => s.right * camera.scale + camera.x >= -4 &&
