@@ -392,15 +392,22 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                             old.x !== next.x || old.y !== next.y || old.rotation !== next.rotation)) ||
                         old.index !== next.index || old.parentId !== next.parentId || old.opacity !== next.opacity))) reload()
         }, { scope: 'document' })
+        let cameraQueued = false
         const stopCamera = react('Paper Pro viewport', () => {
             editor.getCamera()
             editor.getViewportScreenBounds()
             if (!eligible) return
-            if (!notes) {
+            if (notes) return schedule()
+            if (cameraQueued) return
+            cameraQueued = true
+            // Read the SDK layer after its synchronous camera reactions finish,
+            // before the browser presents the frame. A one-frame delay here can
+            // move the retained ink by a fractional device pixel during a pan.
+            queueMicrotask(() => {
+                if (!cameraQueued) return
+                cameraQueued = false
+                if (!eligible || failed || surfaceLost || notes) return
                 const current = viewportCamera(editor)
-                // Start work on the camera change. The SDK layer places the result
-                // on its next animation frame. A fixed-scale pan can prepare ink
-                // just beyond the leading edge while the visible area is covered.
                 leadX = leadY = 0
                 if (lastCamera?.scale === current.scale) {
                     leadX = Math.max(-current.width, Math.min(current.width, (lastCamera.x - current.x) * 2))
@@ -408,9 +415,9 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 }
                 lastCamera = current
                 cameraChangedAt = performance.now()
+                if (backing) place(canvas, backing, current, true)
                 paint(current)
-            }
-            schedule()
+            })
         })
         const lost = () => {
             surfaceLost = true
@@ -431,6 +438,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             stopText?.()
             stopEdit?.()
             stopCamera()
+            cameraQueued = false
             cancelAnimationFrame(scheduled)
             window.removeEventListener('resize', resize)
             canvas.removeEventListener('contextlost', lost)
