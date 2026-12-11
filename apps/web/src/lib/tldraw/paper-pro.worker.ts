@@ -7,7 +7,7 @@ import type { NativeNotesRaster } from './native-font-profile'
 export type PackedStroke = { line: Omit<Line, 'points'>; points: Float64Array }
 type Scene = { revision: number; foreground?: number; notes?: NotesTextPaint; order: { id: number; argb?: number }[]; insert: { id: number; stroke: PackedStroke }[] }
 export type NotesCamera = NativeCamera & { facePhases?: Record<string, NotesFacePhase>; landscape?: boolean }
-type RasterRequest = Scene | { id: number; camera: NotesCamera; retain?: { baseId?: number } }
+type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; retain?: { baseId?: number } }
 export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster }
 type Entry = { line: Line; left: number; right: number; top: number; bottom: number }
 let foreground: number | undefined
@@ -315,7 +315,7 @@ async function onInkRequest(data: RasterRequest) {
         }
         noteBase = undefined
         retainedInk = undefined
-        if (!visible.length) {
+        if (data.skipEmpty && !visible.length) {
             self.postMessage({ id, empty: true })
             return
         }

@@ -157,7 +157,7 @@ for (const cold of [false, true]) {
         await page.goto(`/app/${doc}/${sheet}`)
         const detail = page.locator('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink]')
         await expect(detail).toHaveAttribute('data-camera', /"scale":/)
-        if (!cold) await expect(page.locator('[data-weft-paper-pro-overview]')).toBeVisible()
+        if (!cold) await expect(page.locator('[data-weft-paper-pro-overview]')).toHaveAttribute('width', /^[1-9]/)
         const target = await page.evaluate(() => {
             const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
             const stroke = e.getCurrentPageShapes().find(s => s.type === 'draw')!

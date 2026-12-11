@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react'
 import { react, useEditor, type Editor, type TLShapeId } from 'tldraw'
-import { RM_SCALE } from '@weft/rm-ink'
+import { inkOverview, visibleArea } from './ink-overview'
 import { paperProViewRaster } from './page-camera'
 import type { NativeStroke } from '@weft/rm-ink/paper-pro'
 import type { StudioController } from './controller'
@@ -45,31 +45,6 @@ function place(canvas: HTMLCanvasElement, editor: Editor, source?: NotesCamera, 
     canvas.style.display = 'block'
 }
 
-function visibleArea(from: NotesCamera | undefined, to: NotesCamera) {
-    if (!from) return 0
-    const ratio = to.scale / from.scale
-    const left = to.x - from.x * ratio, top = to.y - from.y * ratio
-    const width = Math.min(to.width, left + from.width * ratio) - Math.max(0, left)
-    const height = Math.min(to.height, top + from.height * ratio) - Math.max(0, top)
-    return Math.max(0, width) * Math.max(0, height)
-}
-
-// The SDK moves both surfaces with its page layer. Cut the exact viewport out
-// of the overview so translucent edges and highlighter overlaps paint only once.
-function placeOverview(canvas: HTMLCanvasElement, view: NotesCamera, detail: HTMLCanvasElement, exact?: NotesCamera) {
-    canvas.style.transform = `scale(${RM_SCALE / view.scale}) translate(${-view.x}px,${-view.y}px)`
-    canvas.style.clipPath = ''
-    if (exact) {
-        const ratio = view.scale / exact.scale
-        const left = view.x - exact.x * ratio, top = view.y - exact.y * ratio
-        const right = left + exact.width * ratio, bottom = top + exact.height * ratio
-        const w = view.width, h = view.height
-        canvas.style.transform = `${detail.style.transform} scale(${1 / ratio}) translate(${-left}px,${-top}px)`
-        canvas.style.clipPath = `path(evenodd, "M0 0 H${w} V${h} H0 Z M${left} ${top} H${right} V${bottom} H${left} Z")`
-    }
-    canvas.style.display = 'block'
-}
-
 export function PaperProInk({ controller }: { controller: StudioController }) {
     const editor = useEditor()
     const ref = useRef<HTMLCanvasElement>(null)
@@ -90,7 +65,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         let eligible = false
         let failed = false
         let revision = 0
-        let overviewView: NotesCamera | undefined
+        const coverage = inkOverview(overview)
         let timer: ReturnType<typeof setTimeout> | undefined
         let requestedRevision = 0
         let requested: NotesCamera | undefined
@@ -108,9 +83,17 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         let publishedNotes: number | undefined
         let gpu: ReturnType<typeof inkPreview>
         let uploaded: NotesCamera | undefined
+        const showCoverage = (current: NotesCamera) => {
+            const visible = coverage.show(current, publishedEmpty ? undefined : published)
+            // A foreground mask has real alpha over live text. Switch the whole
+            // mask when it needs more coverage so its edges never paint twice.
+            if (foreground !== undefined && published && !publishedEmpty) {
+                if (visible) preview.style.display = 'none'
+                if (preview.style.display !== 'block') canvas.style.display = visible ? 'none' : 'block'
+            }
+        }
         const hide = () => {
-            overview.style.display = 'none'
-            overviewView = undefined
+            coverage.clear()
             ownsPaint.set(false)
             container.removeAttribute('data-weft-ink-ready')
             canvas.style.display = 'none'
@@ -125,7 +108,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         // A large scene may still be preparing its overview when the user
         // travels to another part of the page. Let that viewport paint first.
         const needsCoverage = (view: NotesCamera) => {
-            if (overviewView || notes) return false
+            if (coverage.ready || notes) return false
             return visibleArea(published, view) < view.width * view.height - 0.5
         }
         const paint = () => {
@@ -140,7 +123,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             busy = true
             submittedAt = performance.now()
             worker!.postMessage({
-                id: version, camera: requested,
+                id: version, camera: requested, skipEmpty: true,
                 retain: notes ? {baseId:publishedNotes} : undefined,
             } satisfies InkRequest)
         }
@@ -164,16 +147,11 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                     return
                 }
                 const view: NotesCamera = data.camera
-                overview.width = view.width
-                overview.height = view.height
-                const surface = overview.getContext('bitmaprenderer')
-                if (surface) surface.transferFromImageBitmap(bitmap)
-                else {
-                    overview.getContext('2d')?.drawImage(bitmap, 0, 0)
-                    bitmap.close()
+                coverage.set(bitmap, view)
+                if (ownsPaint.get()) {
+                    coverage.place(canvas, publishedEmpty ? undefined : published, foreground !== undefined)
+                    showCoverage(viewportCamera(editor))
                 }
-                overviewView = view
-                if (ownsPaint.get()) placeOverview(overview, view, canvas, publishedEmpty ? undefined : published)
                 return
             }
             busy = false
@@ -182,7 +160,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             // page position and request the latest missing region next.
             const moved = data.id !== version
             const current = moved && requestedRevision === revision && eligible && !data.error &&
-                !notes && !overviewView ? viewportCamera(editor) : undefined
+                !notes && !coverage.ready ? viewportCamera(editor) : undefined
             const retainedArea = current && !publishedEmpty ? visibleArea(published, current) : 0
             if (moved && (!current || data.empty || visibleArea(requested, current) <= retainedArea)) {
                 if (timer === undefined) paint()
@@ -223,7 +201,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             if (publishedEmpty) canvas.style.display = 'none'
             else if (stationary && data.notes) canvas.style.display = 'block'
             else place(canvas, editor, requested, current)
-            if (overviewView) placeOverview(overview, overviewView, canvas, publishedEmpty ? undefined : published)
+            coverage.place(canvas, publishedEmpty ? undefined : published, foreground !== undefined)
+            if (coverage.ready) showCoverage(current ?? requested)
             ownsPaint.set(true)
             container.setAttribute('data-weft-ink-ready', '')
             canvas.dataset.camera = JSON.stringify(requested)
@@ -321,7 +300,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             } else schedule(0)
         }
         const present = () => {
-            if (!published || publishedEmpty) return
+            if (!published || publishedEmpty || (foreground !== undefined && overview.style.display === 'block')) return
             const next = viewportCamera(editor)
             if (next.scale === published.scale) {
                 preview.style.display = 'none'
@@ -385,12 +364,13 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 preview.style.display = 'none'
                 canvas.style.display = 'block'
             }
+            if (published && coverage.ready) showCoverage(viewportCamera(editor))
             // First ink and finger-up are ready to raster immediately. Only
             // wheel and pan bursts need a quiet period before a fresh raster.
             const pinchingChanged = wasPinching !== pinching
             wasPinching = pinching
             if (raster && notes && !pinchingChanged && busy && sameCamera(requested, viewportCamera(editor))) return
-            const uncovered = !overviewView && !notes && needsCoverage(viewportCamera(editor))
+            const uncovered = !coverage.ready && !notes && needsCoverage(viewportCamera(editor))
             schedule(!published || uncovered || (pinchingChanged && !pinching) ? 0 : 65)
         })
         const resize = () => schedule(0)
