@@ -39,7 +39,9 @@ function proxyRelay(backend: () => string, rewrite?: (path: string, reply: Respo
             headers.set('connection', 'close')
             headers.set('accept-encoding', 'identity')
             const reply = await fetch(backend() + url.pathname + url.search, { method: request.method, headers })
-            return rewrite ? rewrite(url.pathname, reply) : reply
+            const body = reply.body ? await reply.arrayBuffer() : null
+            const buffered = new Response(body, reply)
+            return rewrite ? rewrite(url.pathname, buffered) : buffered
         },
     })
 }
