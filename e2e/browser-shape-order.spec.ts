@@ -279,7 +279,7 @@ test('an insertion into a live tie survives a peer tie during debounce, Undo, Re
         await expect.poll(() => order(peer, ids)).toEqual(expected)
 
         for (const step of ['undo', 'redo'] as const) {
-            await page.evaluate(action => (window as Studio).__weftEditor[action](), step)
+            await page.evaluate(action => { (window as Studio).__weftEditor[action]() }, step)
             const wanted = step === 'undo' ? [first, outsider, second] : expected
             await expect.poll(() => order(page, ids)).toEqual(wanted)
             await expect.poll(() => order(peer, ids)).toEqual(wanted)

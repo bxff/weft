@@ -8,7 +8,12 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
     const manifest = '/_app/offline-notebook.json'
     const listing = await request.get(manifest)
     expect(listing.ok()).toBe(true)
-    const { assets: startup } = await listing.json() as { assets: string[] }
+    const { assets: startup, stableHashes } = await listing.json() as {
+        assets: string[]; stableHashes: Record<string, string>
+    }
+    const rendererWorker = startup.find(path => /\/_app\/immutable\/workers\/paper-pro\.worker-[\w-]+\.js$/.test(path))!
+    expect(rendererWorker).toBeTruthy()
+    expect(stableHashes[rendererWorker]).toMatch(/^[a-f0-9]{64}$/)
     const notebookNode = startup.find(path => path.startsWith('/_app/immutable/nodes/') && !path.includes('/nodes/0.'))!
     expect(notebookNode).toBeTruthy()
     const paths = ['/service-worker.js', '/_app/env.js', shell, manifest, ...startup]
@@ -51,6 +56,23 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
         expect(requests).toContain(shell)
         expect(requests).toContain(cleanShell)
         expect(requests).toContain(manifest)
+        expect(requests).toContain(rendererWorker)
+        await page.context().setOffline(true)
+        const frame = await page.evaluate(path => new Promise<{ id: number; pixels: number[] }>((resolve, reject) => {
+            const worker = new Worker(path, { type: 'module' })
+            worker.onmessage = ({ data }) => {
+                worker.terminate()
+                if (data.error) reject(new Error(data.error))
+                else resolve({ id: data.id, pixels: Array.from(data.pixels) })
+            }
+            worker.onerror = event => {
+                worker.terminate()
+                reject(new Error(event.message || 'The offline ink worker failed to start'))
+            }
+            worker.postMessage({ id: 1, camera: { x: 0, y: 0, width: 1, height: 1, scale: 1 } })
+        }), rendererWorker)
+        expect(frame).toEqual({ id: 1, pixels: [0, 0, 0, 0] })
+        await page.context().setOffline(false)
         expect(await page.evaluate(async (path) => {
             const response = await caches.match(path)
             return response ? { redirected: response.redirected, type: response.headers.get('content-type') } : null

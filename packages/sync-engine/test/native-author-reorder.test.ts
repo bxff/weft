@@ -282,7 +282,11 @@ function richPlan(session: OfflineSession) {
     return session.planRootText((doc, add) => {
         add({ type: 'edit-root-text', inserts: [{ afterKey: firstKey(doc), text: 'X' }] })
         add({ type: 'edit-root-text', styles: [['0:0', 2, undefined]] })
-        add({ type: 'edit-root-text', inserts: [{ afterKey: firstKey(doc), codes: [1] }] })
+        const last = doc.rootTextBlock!.textItems.find(item => item.value === 'X')!
+        add({ type: 'edit-root-text', inserts: [
+            { afterKey: firstKey(doc), codes: [1] },
+            { afterKey: crdtIdKey(last.itemId), codes: [2] },
+        ] })
     })
 }
 

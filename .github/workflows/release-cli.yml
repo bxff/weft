@@ -54,18 +54,33 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           registry="https://registry.npmjs.org/@bxff%2fweft/$version"
           integrity="sha512-$(openssl dgst -sha512 -binary weft-cli.tgz | openssl base64 -A)"
-          status=$(curl -sS -o version.json -w '%{http_code}' "$registry")
+          registry_status() {
+            curl -sS --max-time 5 -H 'Cache-Control: no-cache' -o version.json -w '%{http_code}' "$registry"
+          }
+          verify_integrity() {
+            if ! jq -e --arg integrity "$integrity" '.dist.integrity == $integrity' version.json >/dev/null; then
+              echo "The registry serves a different artifact for $version." >&2
+              return 1
+            fi
+            echo "Verified @bxff/weft@$version on npm."
+          }
+          status=$(registry_status)
           case "$status" in
-            200) jq -e --arg integrity "$integrity" '.dist.integrity == $integrity' version.json >/dev/null ;;
-            404)
-              npm publish ./weft-cli.tgz --access public --provenance --ignore-scripts
-              for attempt in {1..8}; do
-                if curl -fsS "$registry" -o version.json &&
-                   jq -e --arg integrity "$integrity" '.dist.integrity == $integrity' version.json >/dev/null; then
-                  exit 0
-                fi
-                sleep 5
-              done
-              echo "Could not confirm the published artifact." >&2; exit 1 ;;
+            200) verify_integrity; exit ;;
+            404) npm publish ./weft-cli.tgz --access public --provenance --ignore-scripts ;;
             *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
           esac
+          # npm may accept a release before the package is visible on its CDN.
+          deadline=$((SECONDS + 180))
+          while (( SECONDS < deadline )); do
+            if status=$(registry_status); then
+              case "$status" in
+                200) verify_integrity; exit ;;
+                404|429|5??) ;;
+                *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
+              esac
+            fi
+            sleep 5
+          done
+          echo "npm accepted $version, but the version did not become visible before the verification deadline." >&2
+          exit 1

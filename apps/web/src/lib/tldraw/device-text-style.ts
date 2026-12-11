@@ -16,6 +16,7 @@ import { DEVICE_TEXT_LEFT_MARGIN_INK, metricsFor, nativeBulletGlyph } from './te
 
 const S = RM_SCALE
 const px = (ink: number) => `${(ink * S).toFixed(3)}px`
+export const DEVICE_TEXT_INK = '#000000'
 
 
 const body = metricsFor(1)
@@ -68,7 +69,7 @@ ${SCOPE} .tl-text-label__inner > .tl-text-content {
 }
 ${SCOPE} .tl-rich-text {
     width: 100%;
-    caret-color: #1a1a18;
+    caret-color: ${DEVICE_TEXT_INK};
 }
 
 /* --- device typography: strides and margins from text-metrics.ts --- */
@@ -91,6 +92,50 @@ ${SCOPE} .tl-rich-text .ProseMirror > :first-child {
     margin-top: 0;
 }
 
+[data-weft-exact-notes] ${SCOPE} g[text-rendering="geometricPrecision"] {
+    opacity: 0;
+}
+
+/* Keep the actual paint layer shared while the proven geometry is active.
+   The input layer still owns the caret, selection and editing semantics. */
+${SCOPE} .weft-ink-during-edit {
+    visibility: hidden;
+}
+${SCOPE}:has(.ProseMirror[data-weft-ink-layout]:not([data-weft-native-composition]), .ProseMirror[data-weft-ime-paint]) .weft-ink-during-edit {
+    visibility: visible;
+}
+${SCOPE} .ProseMirror[data-weft-ime-paint] {
+    /* Keep the composing DOM attached and measurable for the browser's IME. */
+    opacity: 0;
+}
+${SCOPE} .ProseMirror[data-weft-ink-layout]:not([data-weft-native-composition]) {
+    -webkit-text-fill-color: transparent;
+    caret-color: ${DEVICE_TEXT_INK};
+}
+${SCOPE} .ProseMirror[data-weft-ink-layout]:not([data-weft-native-composition]) ::selection {
+    background-color: rgba(51, 133, 232, 0.28);
+}
+${SCOPE} .ProseMirror[data-weft-ascii-paint]:not([data-weft-native-composition]) {
+    caret-color: transparent;
+}
+${SCOPE} .ProseMirror[data-weft-ascii-paint]:not([data-weft-native-composition]) ::selection {
+    background: transparent;
+}
+${SCOPE} .ProseMirror [data-weft-ascii-overlay] {
+    pointer-events: none;
+    visibility: hidden;
+}
+${SCOPE} .ProseMirror.ProseMirror-focused:not([data-weft-native-composition]) [data-weft-ascii-overlay] {
+    visibility: visible;
+}
+${SCOPE} .ProseMirror [data-weft-ascii-overlay] > span {
+    position: fixed;
+    display: block;
+    background: ${DEVICE_TEXT_INK};
+}
+${SCOPE} .ProseMirror [data-weft-ascii-overlay="selection"] > span {
+    background: rgba(51, 133, 232, 0.28);
+}
 /* --- lists: hanging indents + markers at the device x offsets --- */
 ${SCOPE} .tl-rich-text ul,
 ${SCOPE} .tl-rich-text ol {
@@ -225,12 +270,12 @@ ${SCOPE} .tl-rich-text p[data-device-style='9']::before {
     top: ${px(8.677)};
     width: ${px(26.667)};
     height: ${px(26.667)};
-    border: ${px(1.594)} solid #1a1a18;
+    border: ${px(1.594)} solid ${DEVICE_TEXT_INK};
     box-sizing: border-box;
 }
 ${SCOPE} .tl-rich-text p[data-device-style='7']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='9']::before {
-    background: #1a1a18 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 27 27'%3E%3Cpath d='M7.5 14l4 4 8-9' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/contain no-repeat;
+    background: ${DEVICE_TEXT_INK} url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 27 27'%3E%3Cpath d='M7.5 14l4 4 8-9' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/contain no-repeat;
 }
 ${SCOPE} .tl-rich-text p[data-device-style='6']::before,
 ${SCOPE} .tl-rich-text p[data-device-style='7']::before {
@@ -244,6 +289,15 @@ ${SCOPE} .tl-rich-text p[data-device-style='7'],
 ${SCOPE} .tl-rich-text p[data-device-style='9'] {
     text-decoration: line-through;
 }
+${SCOPE} .ProseMirror[data-weft-ascii-paint]:not([data-weft-native-composition])
+    :is(li, p:is([data-device-style='6'], [data-device-style='7'], [data-device-style='8'], [data-device-style='9']))::before {
+    visibility: hidden;
+}
+${SCOPE} .ProseMirror[data-weft-ascii-paint]:not([data-weft-native-composition])
+    :is(p[data-device-style='7'], p[data-device-style='9']) {
+    text-decoration-color: transparent;
+}
+
 `
 
 let injected = false

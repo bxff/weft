@@ -47,6 +47,24 @@ describe('linearizeRootText', () => {
         expect(crdtIdKey(paras[0]!.startId)).toBe('0:0')
     })
 
+    test('independent copied text runs follow wire order and keep their origins', () => {
+        const text = textOf([
+            { id: [2, 14], left: [0, 0], right: [0, 0], value: 'First ' },
+            { id: [7, 27], left: [0, 0], right: [0, 0], value: 'Second' },
+            { id: [7, 33], left: [7, 32], right: [0, 0], value: '\nEnd' },
+        ])
+        expect(linearizeRootText(text).map((p) => p.spans.map((s) => s.text).join('')))
+            .toEqual(['First Second', 'End'])
+        expect(rootTextCharPositions(text).map((p) => [crdtIdKey(p.id), p.paragraphIndex, p.offset]))
+            .toEqual([
+                ['2:14', 0, 0], ['2:15', 0, 1], ['2:16', 0, 2], ['2:17', 0, 3],
+                ['2:18', 0, 4], ['2:19', 0, 5], ['7:27', 0, 6], ['7:28', 0, 7],
+                ['7:29', 0, 8], ['7:30', 0, 9], ['7:31', 0, 10], ['7:32', 0, 11],
+                ['7:33', 1, -1], ['7:34', 1, 0], ['7:35', 1, 1], ['7:36', 1, 2],
+            ])
+        expect(text.items.getItem(crdtId(7, 27))?.leftId).toEqual(E)
+    })
+
     test("newline ids anchor paragraph styles (implicit per-char ids)", () => {
         // 'AB\nCD' as ONE item starting at 1:10 -> '\n' has implicit id 1:12
         const text = textOf(
@@ -63,15 +81,13 @@ describe('linearizeRootText', () => {
     })
 
     test('inline bold/italic codes split spans', () => {
-        // 'a' [bold-on] 'b' [italic-on] 'c' [bold-off] 'd'
+        // Consecutive clocks identify the endpoints of each overlapping range.
         const text = textOf([
-            { id: [1, 1], left: [0, 0], right: [0, 0], value: 'a' },
-            { id: [1, 2], left: [1, 1], right: [0, 0], value: 1 },
-            { id: [1, 3], left: [1, 2], right: [0, 0], value: 'b' },
-            { id: [1, 4], left: [1, 3], right: [0, 0], value: 3 },
-            { id: [1, 5], left: [1, 4], right: [0, 0], value: 'c' },
-            { id: [1, 6], left: [1, 5], right: [0, 0], value: 2 },
-            { id: [1, 7], left: [1, 6], right: [0, 0], value: 'd' },
+            { id: [1, 1], left: [0, 0], right: [0, 0], value: 'abcd' },
+            { id: [2, 10], left: [1, 1], right: [1, 2], value: 1 },
+            { id: [2, 11], left: [1, 3], right: [1, 4], value: 2 },
+            { id: [2, 12], left: [1, 2], right: [1, 3], value: 3 },
+            { id: [2, 13], left: [1, 4], right: [0, 0], value: 4 },
         ])
         const spans = linearizeRootText(text)[0]!.spans
         expect(spans).toEqual([

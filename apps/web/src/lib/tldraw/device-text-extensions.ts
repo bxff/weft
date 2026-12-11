@@ -1,4 +1,6 @@
 import { parseDeviceIndent } from './device-text-richtext'
+import { liveInkLayout } from './device-text-live-layout'
+import { notesRasterSetup } from './native-notes-text'
 import {
     commands,
     Extension,
@@ -99,10 +101,7 @@ const PreserveLabelCaret = Extension.create({
 })
 
 export function toggleDeviceMark(editor: TextEditor, name: 'bold' | 'italic') {
-    const other = name === 'bold' ? 'italic' : 'bold'
-    const chain = editor.chain().focus()
-    if (!editor.isActive(name)) chain.unsetMark(other)
-    return chain.toggleMark(name).run()
+    return editor.chain().focus().toggleMark(name).run()
 }
 
 function isDeviceMark(mark: Mark): boolean {
@@ -115,8 +114,7 @@ function isUnsupportedHeading(node: Node): boolean {
     return node.type.name === 'heading' && !tabletHeadingLevels.includes(node.attrs.level)
 }
 
-// Keep the column's original DOM parsing rules. Mark exclusion and whitespace
-// handling depend on the schema used while the clipboard HTML is parsed.
+// Use the column's supported marks and whitespace rules when parsing clipboard HTML.
 const tabletClipboardSchema = getSchema([
     StarterKit.configure({
         blockquote: false,
@@ -131,8 +129,8 @@ const tabletClipboardSchema = getSchema([
         strike: false,
         underline: false,
     }),
-    Bold.extend({ excludes: 'italic' }),
-    Italic.extend({ excludes: 'bold' }),
+    Bold,
+    Italic,
     DeviceStyleAttr,
     extensions.TextDirection.configure({ direction: 'auto' }),
 ])
@@ -154,7 +152,7 @@ class TabletClipboardParser extends DOMParser {
 }
 
 function hasUnsupportedMarks(marks: readonly Mark[]): boolean {
-    return marks.length > 1 || marks.some((mark) => !isDeviceMark(mark))
+    return marks.some((mark) => !isDeviceMark(mark))
 }
 
 function wasNumbered(item: Node): boolean {
@@ -177,6 +175,7 @@ const DeviceInput = Extension.create({
     addProseMirrorPlugins() {
         if (!isDeviceColumn(this.editor)) return []
         return [
+            ...(notesRasterSetup() ? [liveInkLayout(this.editor.options.element)] : []),
             new Plugin({
                 props: {
                     clipboardParser: new TabletClipboardParser(this.editor.schema),
@@ -257,21 +256,6 @@ const stockExtensions = getTipTapDefaultExtensions().map((extension) => {
                 return (
                     this.parent?.().map((child) => {
                         if (child.name === 'link') return skipDevicePlugins(child)
-                        if (child.name === 'bold' || child.name === 'italic') {
-                            const mark = child.name === 'bold' ? Bold : Italic
-                            return mark.extend({
-                                // TipTap input and paste rules consult the active editor's mark
-                                // exclusions before removing literal Markdown delimiters.
-                                excludes() {
-                                    if (isDeviceColumn(this.editor)) {
-                                        return child.name === 'bold' ? 'italic' : 'bold'
-                                    }
-                                    return typeof this.parent === 'function'
-                                        ? this.parent()
-                                        : this.parent
-                                },
-                            })
-                        }
                         if (child.name !== 'heading') return child
                         return child.extend({
                             addInputRules() {

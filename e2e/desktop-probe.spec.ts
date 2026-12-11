@@ -41,23 +41,34 @@ test('tablet-width guides show mid-drag', async ({ page }) => {
     await expect(page.getByTestId('tablet-width-guide')).toHaveCount(0)
 })
 
-test('native Paper Pro paper size controls the border and template margin of a right-only page', async ({ page }) => {
-    const { RmDocument, lww, crdtId } = await import('../packages/rm-format/src/index')
+test('supported notebook ink uses the native surface at both paper sizes', async ({ page }) => {
+    const { RmDocument, Pen, lww, crdtId } = await import('../packages/rm-format/src/index')
     const notebook = '11111111-1111-4111-a111-111111111111'
     const token = await deviceToken()
     const bytes = await inkRm(1)
     const existing = RmDocument.parse(bytes)
+    const classic = RmDocument.parse(bytes)
     const scene = RmDocument.parse(bytes)
-    scene.blocks.push({
-        type: 'sceneInfo', version: { min: 0, current: 1 }, extraData: new Uint8Array(),
-        currentLayer: lww(crdtId(0, 0), scene.defaultLayerId()!),
-        backgroundVisible: lww(crdtId(0, 0), true), rootDocumentVisible: lww(crdtId(0, 0), true),
-        paperSize: [1620, 2160],
-    })
+    for (const [doc, paperSize] of [[classic, [1404, 1872]], [scene, [1620, 2160]]] as const) {
+        doc.blocks.push({
+            type: 'sceneInfo', version: { min: 0, current: 1 }, extraData: new Uint8Array(),
+            currentLayer: lww(crdtId(0, 0), doc.defaultLayerId()!),
+            backgroundVisible: lww(crdtId(0, 0), true), rootDocumentVisible: lww(crdtId(0, 0), true),
+            paperSize: [...paperSize],
+        })
+    }
+    const legacy = RmDocument.parse(classic.serialize())
+    const legacyStroke = legacy.blocks.find(block => block.type === 'sceneLineItem' && block.line)
+    if (legacyStroke?.type !== 'sceneLineItem' || !legacyStroke.line) throw new Error('Missing test stroke')
+    legacyStroke.line.tool = Pen.PENCIL_1
     const cases = [
-        { doc: existing, width: 1404, left: 0, margin: 263, template: 'P Lines small' },
-        { doc: scene, width: 2160, left: -1080, margin: 497, template: 'P Lines small' },
-        { doc: scene, width: 2160, left: -1080, margin: 312, template: 'LS Lines small' },
+        { doc: existing, width: 1404, left: 0, margin: 263, template: 'P Lines small', nativeInk: false },
+        { doc: scene, width: 2160, left: -1080, margin: 497, template: 'P Lines small', nativeInk: false },
+        { doc: scene, width: 2160, left: -1080, margin: 312, template: 'LS Lines small', nativeInk: false },
+        { doc: existing, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: true },
+        { doc: classic, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: true },
+        { doc: legacy, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: false },
+        { doc: scene, width: 2160, left: -1080, margin: null, template: 'Blank', nativeInk: true },
     ].map(item => ({ ...item, id: crypto.randomUUID() }))
     const listing = await (await page.request.get('/api/documents')).json() as {
         documents: { id: string; pages: { id: string; template?: string }[] }[]
@@ -77,13 +88,27 @@ test('native Paper Pro paper size controls the border and template margin of a r
             items: [{ type: 'path', data: ['M', 312, 100, 'L', 'templateWidth', 100] }],
         },
     }))
-    for (const { id, doc, width, left, margin } of cases) {
+    for (const { id, doc, width, left, margin, nativeInk } of cases) {
         await devicePut(token, notebook, id, doc.serialize())
         await page.goto(`/app/${notebook}/${id}`)
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
         const border = page.getByTestId('editor-page-border')
         await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(width * RM_SCALE)
         expect(await border.evaluate(el => parseFloat(el.style.left))).toBeCloseTo(left * RM_SCALE)
+        const nativeCanvas = page.locator('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink]')
+        const svgInk = page.locator('[data-shape-type="draw"] svg :is(path, polyline, circle)')
+        if (nativeInk) {
+            await expect(nativeCanvas).toHaveAttribute('data-camera', /"scale":/)
+            expect(await nativeCanvas.evaluate((canvas: HTMLCanvasElement) => {
+                const { data } = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
+                return new Uint32Array(data.buffer).some(pixel => pixel !== 0)
+            })).toBe(true)
+            await expect(svgInk).toHaveCount(0)
+        } else {
+            await expect(svgInk.first()).toBeAttached()
+            await expect(nativeCanvas).toHaveCount(0)
+        }
+        if (margin === null) continue
         const underlay = page.getByTestId('template-underlay')
         await expect.poll(() => underlay.evaluate(async (node: HTMLImageElement) => {
             await node.decode()
@@ -96,6 +121,145 @@ test('native Paper Pro paper size controls the border and template margin of a r
             return Math.floor(row.findIndex((value, i) => i % 4 === 3 && value > 0) / 4)
         })).toBe(margin)
     }
+})
+
+for (const cold of [false, true]) {
+    test(`a held gesture reveals offscreen ink with ${cold ? 'pending' : 'ready'} overview`, async ({ page }) => {
+        if (cold) {
+            await page.addInitScript(() => {
+                const BrowserWorker = window.Worker
+                window.Worker = class extends BrowserWorker {
+                    constructor(url: string | URL, options?: WorkerOptions) {
+                        super(url, options)
+                        this.addEventListener('message', event => {
+                            if (event.data?.overview !== undefined) {
+                                event.stopImmediatePropagation()
+                                event.data.bitmap.close()
+                            } else if (event.data?.empty && document.body.dataset.delayEmpty) {
+                                event.stopImmediatePropagation()
+                                document.addEventListener('release-empty-frame', () => {
+                                    delete document.body.dataset.delayEmpty
+                                    this.dispatchEvent(new MessageEvent('message', { data: event.data }))
+                                }, {once: true})
+                                document.body.dataset.emptyPending = 'true'
+                            }
+                        }, {capture: true})
+                    }
+                }
+            })
+        }
+        const doc = '11111111-1111-4111-a111-111111111111'
+        const sheet = crypto.randomUUID()
+        const listing = await (await page.request.get('/api/documents')).json()
+        listing.documents.find((d: { id: string }) => d.id === doc).pages.push({id: sheet, template: 'Blank'})
+        await page.route(url => url.pathname === '/api/documents', route => route.fulfill({ json: listing }))
+        await devicePut(await deviceToken(), doc, sheet, await inkRm(1))
+        await page.goto(`/app/${doc}/${sheet}`)
+        const detail = page.locator('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink]')
+        await expect(detail).toHaveAttribute('data-camera', /"scale":/)
+        if (!cold) await expect(page.locator('[data-weft-paper-pro-overview]')).toHaveAttribute('width', /^[1-9]/)
+        const target = await page.evaluate(() => {
+            const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+            const stroke = e.getCurrentPageShapes().find(s => s.type === 'draw')!
+            const { x, y } = e.getShapePageBounds(stroke)!.center
+            const { w, h } = e.getViewportScreenBounds()
+            e.setCamera({x: 5000, y: 5000, z: 2}, {immediate: true})
+            return {x: w / 6 - x, y: h / 6 - y, z: 3}
+        })
+        const clip = { x: 750, y: 400, width: 100, height: 100 }
+        const blank = () => detail.evaluate((c: HTMLCanvasElement) => {
+            const view = JSON.parse(c.dataset.camera!)
+            return view.x === Math.round(10000 * devicePixelRatio) && view.y === view.x
+        })
+        await expect.poll(blank).toBe(true)
+        const darkPixels = async () => {
+            const png = await page.screenshot({clip})
+            return page.evaluate(async data => {
+                const img = new Image()
+                img.src = 'data:image/png;base64,' + data
+                await img.decode()
+                const c = document.createElement('canvas')
+                c.width = img.width
+                c.height = img.height
+                const ctx = c.getContext('2d')!
+                ctx.drawImage(img, 0, 0)
+                const rgba = ctx.getImageData(0, 0, c.width, c.height).data
+                return rgba.reduce((n, v, i) => n + Number(i % 4 === 0 && v < 100), 0)
+            }, png.toString('base64'))
+        }
+        expect(await darkPixels()).toBe(0)
+        await page.evaluate(camera => {
+            const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+            e.inputs.setIsPinching(true)
+            e.setCamera(camera, {immediate: true})
+        }, target)
+        await expect.poll(darkPixels).toBeGreaterThan(60)
+        expect(await blank()).toBe(!cold)
+        await page.evaluate(() => {
+            (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor.inputs.setIsPinching(false)
+        })
+        await expect.poll(blank).toBe(false)
+        expect(await darkPixels()).toBeGreaterThan(60)
+        if (cold) {
+            // Reverse direction before a blank viewport's worker reply arrives.
+            await page.evaluate(() => {
+                const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+                document.body.dataset.delayEmpty = 'true'
+                e.inputs.setIsPinching(true)
+                e.setCamera({x: 5000, y: 5000, z: 2}, {immediate: true})
+            })
+            await page.waitForFunction(() => document.body.dataset.emptyPending)
+            await page.evaluate(async camera => {
+                const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+                e.setCamera(camera, {immediate: true})
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+                document.dispatchEvent(new Event('release-empty-frame'))
+            }, target)
+            expect(await blank()).toBe(false)
+            expect(await darkPixels()).toBeGreaterThan(60)
+        }
+    })
+}
+
+test('grain updates during a pinch and stays still when the fingers stop', async ({ page }) => {
+    const { RmDocument, Pen } = await import('../packages/rm-format/src/index')
+    const notebook = '11111111-1111-4111-a111-111111111111'
+    const sheet = crypto.randomUUID()
+    const doc = RmDocument.parse(await inkRm(1))
+    const stroke = doc.blocks.find(block => block.type === 'sceneLineItem')
+    if (stroke?.type !== 'sceneLineItem' || !stroke.line) throw Error('Missing synthetic stroke')
+    stroke.line.tool = Pen.PENCIL_2
+    const listing = await (await page.request.get('/api/documents')).json()
+    listing.documents.find((item: { id: string }) => item.id === notebook).pages.push({id: sheet, template: 'Blank'})
+    await page.route(url => url.pathname === '/api/documents', route => route.fulfill({json: listing}))
+    await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
+    await page.clock.install()
+    await page.goto(`/app/${notebook}/${sheet}`)
+    const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
+    await expect(detail).toBeVisible()
+    const setView = (z: number, held: boolean) => page.evaluate(({z, held}) => {
+        const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+        const {x, y} = e.getShapePageBounds(e.getCurrentPageShapes().find(s => s.type === 'draw')!)!.center
+        const v = e.getViewportScreenBounds()
+        e.inputs.setIsPinching(held)
+        e.setCamera({ x:v.w / (2*z) - x, y:v.h / (2*z) - y, z }, {immediate:true})
+    }, {z, held})
+    await setView(2, false)
+    await expect.poll(() => detail.evaluate(c => JSON.parse(c.dataset.camera!).scale)).toBeCloseTo(2 * RM_SCALE, 8)
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 500))
+    const preview = page.locator('[data-weft-paper-pro-preview]')
+    const clip = { x:745, y:376, width:110, height:148 }
+    for (const z of [2.3, 2.55, 2.4]) {
+        await setView(z, true)
+        await page.clock.runFor(48)
+        expect(await preview.isVisible()).toBe(true)
+    }
+    const moving = await page.screenshot({clip})
+    await page.clock.runFor(160)
+    expect(await page.screenshot({clip})).toEqual(moving)
+    await preview.evaluate(c => (c as HTMLCanvasElement).getContext('webgl2')!.getExtension('WEBGL_lose_context')!.loseContext())
+    await expect(detail).toBeVisible()
+    await expect(preview).toBeHidden()
 })
 
 test('tablet-width guides show while ZOOMING (camera trigger)', async ({ page }) => {

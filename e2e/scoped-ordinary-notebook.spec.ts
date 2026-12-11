@@ -330,7 +330,7 @@ test('a rendered native draft keeps its original author identity after exact adm
         await expect(nativeText(page)).toHaveText(text)
         const projectedBasis = await page.evaluate(() => (window as any).__weftController.projectedDeviceText.typedBasis)
         expect(projectedBasis).toBeTruthy()
-        await page.evaluate(() => (window as any).__weftEditor.setEditingShape('shape:device-text'))
+        await page.evaluate(() => { (window as any).__weftEditor.setEditingShape('shape:device-text') })
         await expect(nativeText(page).locator('.ProseMirror')).toBeVisible()
 
         const port = relay.port

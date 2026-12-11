@@ -91,7 +91,7 @@ test('exact mixed-style wraps respect heading sizes, list indents, and absolute 
         'A',
     ])
     const baselines = [
-        63.203125, 133.59375, 203.140625, 272.6875, 318.234375, 363.78125, 409.328125, 478.875,
+        63.1875, 133.59375, 203.140625, 272.6875, 318.234375, 363.78125, 409.328125, 478.875,
         568.125, 676.375,
     ]
     lines.forEach((line, i) => expectInk(line.y, baselines[i]!))

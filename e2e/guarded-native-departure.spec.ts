@@ -46,7 +46,7 @@ function localNativeDraft(page: Page): Promise<string | null> {
 }
 
 async function typeNativeDraft(page: Page, message: string) {
-    await page.evaluate(() => (window as any).__weftEditor.setEditingShape('shape:device-text'))
+    await page.evaluate(() => { (window as any).__weftEditor.setEditingShape('shape:device-text') })
     await expect(nativeText(page).locator('.ProseMirror')).toBeFocused()
     await page.keyboard.type(message)
     await page.keyboard.press('Escape')
@@ -152,7 +152,7 @@ test('a changed relay generation rejects the same saved native text request', as
     expect(linearizeRootText(draft).flatMap(paragraph => paragraph.spans.map(span => span.text))).toEqual([message])
     expect(await localNativeDraft(page)).toBe(saved)
     await expect(page.getByTestId('sync-status')).toHaveText('changes held')
-    await page.evaluate(() => (window as any).__weftEditor.setEditingShape('shape:device-text'))
+    await page.evaluate(() => { (window as any).__weftEditor.setEditingShape('shape:device-text') })
     await expect(nativeText(page).locator('.ProseMirror')).toBeFocused()
     await page.keyboard.press('End')
     await page.keyboard.type(' plus later work')
@@ -236,7 +236,7 @@ for (const fault of ['failed write', 'persisted write with lost reply', 'persist
         await page.evaluate(() => (window as any).__weftController.editRootText({ create: {} }))
         await initialized
         await expect(page.getByTestId('sync-status')).toHaveText('synced')
-        await page.evaluate(() => (window as any).__weftEditor.setEditingShape('shape:device-text'))
+        await page.evaluate(() => { (window as any).__weftEditor.setEditingShape('shape:device-text') })
         await expect(nativeText(page).locator('.ProseMirror')).toBeVisible()
         await page.keyboard.type(marker)
 

@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { closeSync, fsyncSync, lstatSync, openSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { ACCOUNT_PURGE_ORDER, accountReceiptTables, accountRetentionTables, planRelayAccountPurge } from "./account-purge-plan";
+import { ACCOUNT_PURGE_ORDER, accountNativeInkTables, accountReceiptTables, accountRetentionTables, planRelayAccountPurge } from "./account-purge-plan";
 
 type BlobKey = { folder: "" | "snapshots" | "capsules"; name: string };
 
@@ -39,7 +39,7 @@ export function initAccountPurge(db: Database): void {
     db.run("CREATE INDEX IF NOT EXISTS account_manual_deletions_due ON account_manual_deletions(provider_tag, due_at) WHERE completed_at IS NULL");
     // Authoritative admission even for body reads that started before the
     // fence was written. Device tokens/configuration alone cannot recreate it.
-    for (const table of [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountRetentionTables(db)]) {
+    for (const table of [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountNativeInkTables(db), ...accountRetentionTables(db)]) {
       installAccountWriteFence(db, table);
     }
   }).immediate();
