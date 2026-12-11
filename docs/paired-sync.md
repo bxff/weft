@@ -33,6 +33,8 @@ rmsyncd --prepare-paired-migration "$archive" \
 
 The receipt identifies both archived copies and the manifest digest. The manifest records exact local agreement, differences, and documents present on only one side. Keep the archives separate from writable sync stores. A retry with the same ID verifies both inputs and the saved copies. Preparation leaves both source libraries in place.
 
+Start a new stock working copy from the verified reMarkable library. Let stock complete a signed-in sync and save its index before applying Weft edits to that copy. Without the prior index, stock can treat an edit as a conflict.
+
 ## Interruptions and conflicts
 
 | Situation | Required behavior |

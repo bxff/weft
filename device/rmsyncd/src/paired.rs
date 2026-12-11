@@ -282,6 +282,11 @@ mod tests {
         assert!(state.record_flag(5, 5));
         assert_eq!(state.credentials_order, 3);
         assert!(admission.matches(&state));
+        admission.editor.send_replace(state.clone());
+        let mut session = Session::default();
+        assert!(!session.has_baseline());
+        session.baseline = Some(admission.clone());
+        assert!(session.has_baseline());
 
         let mut changed_protocol = state.clone();
         assert!(changed_protocol.record_flag(6, 6));
@@ -290,6 +295,8 @@ mod tests {
         assert!(state.record_auth(6, None));
         assert!(state.record_auth(7, Some(refreshed)));
         assert!(!admission.matches(&state));
+        admission.editor.send_replace(state);
+        assert!(!session.has_baseline());
     }
 }
 
@@ -298,6 +305,7 @@ struct Session {
     active: Option<Active>,
     failed: bool,
     captured: bool,
+    baseline: Option<ObservationAdmission>,
 }
 
 pub(crate) struct Projection<'a> {
@@ -313,6 +321,10 @@ impl Projection<'_> {
     pub(crate) fn captured(&mut self) {
         self.session.captured = self.admission.current();
     }
+
+    pub(crate) fn has_baseline(&self) -> bool {
+        self.session.has_baseline()
+    }
 }
 
 struct Active {
@@ -326,7 +338,7 @@ struct Active {
     disk_order: Option<u32>,
     network_order: Option<u32>,
     dispatched: bool,
-    status: Option<tokio::task::JoinHandle<bool>>,
+    status: Option<tokio::task::JoinHandle<Option<i32>>>,
     refresh: tokio::task::JoinHandle<()>,
 }
 
@@ -545,7 +557,7 @@ impl Peer {
                 "stock sync is still running",
             ));
         }
-        session.stop().await?;
+        session.stop(&self.library).await?;
         let state = self.editor.borrow();
         let admission = state
             .process
@@ -621,7 +633,7 @@ impl Peer {
         let (Some(editor), Some(_), Some(flag)) =
             (state.process.clone(), state.auth.as_ref(), state.flag)
         else {
-            session.stop().await?;
+            session.stop(&self.library).await?;
             return Ok(());
         };
         let owner = fdo::DBusProxy::new(front).await?;
@@ -636,7 +648,7 @@ impl Peer {
                 .as_ref()
                 .is_some_and(|active| active.editor != editor || !active.admission.current())
         {
-            session.stop().await?;
+            session.stop(&self.library).await?;
             if !current_editor {
                 self.editor.send_if_modified(|state| {
                     if state.process.as_ref() != Some(&editor) {
@@ -736,7 +748,7 @@ impl Peer {
         })
         .await;
         let Ok(Ok((mut statuses, acknowledged))) = request else {
-            session.stop().await?;
+            session.stop(&self.library).await?;
             return Err(io::Error::other("stock did not accept the request").into());
         };
         active.status = Some(tokio::spawn(async move {
@@ -756,14 +768,14 @@ impl Peer {
                         if status != 1 {
                             eprintln!("paired sync: stock batch ended with status {status}");
                         }
-                        return true;
+                        return Some(status);
                     }
                 }
-                false
+                None
             })
             .await
-            .unwrap_or(false);
-            if !ended {
+            .unwrap_or(None);
+            if ended.is_none() {
                 eprintln!("paired sync: stock batch ended without reporting completion");
             }
             ended
@@ -773,27 +785,38 @@ impl Peer {
 }
 
 impl Session {
-    async fn stop(&mut self) -> io::Result<()> {
+    fn has_baseline(&self) -> bool {
+        self.baseline.as_ref().is_some_and(ObservationAdmission::current)
+    }
+
+    async fn stop(&mut self, library: &Library) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other(
                 "stock writer did not reach a verified checkpoint",
             ));
         }
+        let has_baseline = self.has_baseline();
         if let Some(active) = self.active.as_mut() {
             let batch_ended = match active.status.take() {
-                Some(status) if status.is_finished() => status.await.unwrap_or(false),
+                Some(status) if status.is_finished() => status.await.unwrap_or(None),
                 Some(status) => {
                     status.abort();
-                    false
+                    None
                 }
-                None => false,
+                None => None,
             };
             // A worker parked before dispatch has no accepted batch to
             // interrupt. Its private files still go through the next scan.
-            if let Err(error) = active.worker.stop(!active.dispatched || batch_ended).await {
+            if let Err(error) = active.worker.stop(!active.dispatched || batch_ended.is_some()).await {
                 eprintln!("paired sync: could not stop stock at a verified checkpoint ({error})");
                 self.failed = true;
                 return Err(error);
+            }
+            if !has_baseline && batch_ended == Some(1) && active.admission.current() {
+                match library.sync_previous_index() {
+                    Ok(()) => self.baseline = Some(active.admission.clone()),
+                    Err(error) => eprintln!("paired sync: stock index is unavailable ({error})"),
+                }
             }
             self.active = None;
         }

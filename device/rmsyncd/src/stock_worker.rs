@@ -2,7 +2,7 @@
 //! editor's fixed path. Neither the private bus nor the mount is shared.
 
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     fs::{self, File, OpenOptions},
     io,
     os::{
@@ -63,6 +63,15 @@ impl Library {
     pub(super) fn recovery_identity(&self) -> io::Result<(u64, u64)> {
         let metadata = self.source.metadata()?;
         Ok((metadata.dev(), metadata.ino()))
+    }
+
+    pub(super) fn sync_previous_index(&self) -> io::Result<()> {
+        let index = crate::native_capture::regular_file(&self.source, OsStr::new(".tree"), u64::MAX)?;
+        if index.metadata()?.len() == 0 {
+            return Err(io::Error::other("empty stock sync index"));
+        }
+        index.sync_all()?;
+        self.source.sync_all()
     }
 
     pub(crate) fn verify_replica_separation(
@@ -499,6 +508,11 @@ mod tests {
         std::os::unix::fs::symlink("original.png", image).unwrap();
 
         let library = Library::open(&working, &live).unwrap();
+        assert_eq!(library.sync_previous_index().unwrap_err().kind(), io::ErrorKind::NotFound);
+        fs::write(working.join(".tree"), []).unwrap();
+        assert!(library.sync_previous_index().is_err());
+        fs::write(working.join(".tree"), b"previous index").unwrap();
+        library.sync_previous_index().unwrap();
         let lease = File::open(&live).unwrap();
         let status = child(
             "/bin/sh",

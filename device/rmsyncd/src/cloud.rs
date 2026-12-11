@@ -653,6 +653,12 @@ fn spawn_replica(
                         guard.captured();
                         peer.request();
                     }
+                    // Genuine stock needs a previous index to distinguish a
+                    // relay edit from an unrelated local file on first run.
+                    if !guard.has_baseline() {
+                        drop(guard);
+                        $failed
+                    }
                     Some(guard)
                 } else {
                     None
