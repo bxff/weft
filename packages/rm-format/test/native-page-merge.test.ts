@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import {
-    createRootText, crdtId, insertText, linearizeRootText, mergeNativePages, Pen, PenColor, RmDocument,
-    type Line, type SceneLineItemBlock,
+    createRootText, crdtId, deleteText, insertText, linearizeRootText, lww, mergeNativePages, Pen, PenColor, RmDocument,
+    setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
 } from '../src/index'
 
 const tablet = 'a0000000-0000-4000-a000-000000000001'
@@ -231,3 +231,142 @@ for (const hasRootText of [false, true]) {
         })
     })
 }
+
+const localImage = 'de000000-0000-4000-a000-000000000001'
+const headImage = 'de000000-0000-4000-a000-000000000002'
+
+function addImage(doc: RmDocument, author: string, uuid: string, register = true, ext = 'png') {
+    const slot = doc.resolveAuthor(author)
+    const timestamp = crdtId(slot, doc.maxClock() + 1)
+    if (register) doc.blocks.push({
+        type: 'sceneImageInfo', version: { min: 3, current: 3 }, extraData: new Uint8Array(),
+        images: [{ uuid, filename: lww(timestamp, `${uuid}.${ext}`), flags: lww(timestamp, Uint8Array.of(17, 0)) }],
+    })
+    return doc.appendImage({
+        kind: 'image', uuid: lww(timestamp, uuidToBytesLE(uuid)), timestamp, filename: null,
+        vertices: [0, 300, 0, 0, 200, 300, 1, 0, 200, 600, 1, 1, 0, 600, 0, 1],
+        indices: [0, 1, 2, 2, 3, 0],
+    }, { authorUuid: author })
+}
+
+test('independently verified new native image retains both branches and is repeatable', () => {
+    const base = RmDocument.empty(owner).serialize()
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    addImage(local, tablet, localImage)
+    addImage(head, relay, headImage)
+    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
+        ok: false, reason: 'Native image asset bytes are unverified',
+    })
+    const options = { verifiedImageAssets: new Set([`${localImage}.png`]) }
+    const result = mergeNativePages(base, local.serialize(), head.serialize(), options)
+    if (!result.ok) throw new Error(result.reason)
+    const merged = RmDocument.parse(result.bytes)
+    expect([...merged.tree().walk()].flatMap(([, item]) => item.kind === 'image' ? [item.filename] : []).sort())
+        .toEqual([`${localImage}.png`, `${headImage}.png`].sort())
+    expect(mergeNativePages(base, local.serialize(), result.bytes, options)).toEqual(result)
+})
+
+for (const removed of [false, true]) {
+    test(`native image registration cannot replace an asset ${removed ? 'removed after the checkpoint' : 'already at head'}`, () => {
+        const initial = RmDocument.empty(owner)
+        addImage(initial, owner, localImage)
+        const base = initial.serialize()
+        const local = RmDocument.parse(base)
+        const head = RmDocument.parse(base)
+        const registry = local.blocks.find(block => block.type === 'sceneImageInfo')
+        if (!registry) throw new Error('missing image registry')
+        registry.images[0]!.filename = lww(crdtId(1, 900), `${localImage}.jpg`)
+        if (removed) {
+            head.blocks.splice(head.blocks.findIndex(block => block.type === 'sceneImageItem'), 1)
+            head.blocks.splice(head.blocks.findIndex(block => block.type === 'sceneImageInfo'), 1)
+        } else {
+            head.appendLine(line(20), { authorUuid: relay })
+        }
+        expect(mergeNativePages(base, local.serialize(), head.serialize(), {
+            verifiedImageAssets: new Set([`${localImage}.jpg`]),
+        })).toEqual({ ok: false, reason: 'Native image registration would overwrite an earlier asset' })
+    })
+}
+
+test('an image placement cannot acquire its registration from another branch', () => {
+    const base = RmDocument.empty(owner).serialize()
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    addImage(local, tablet, localImage, false)
+    addImage(head, relay, localImage)
+    expect(mergeNativePages(base, local.serialize(), head.serialize(), {
+        verifiedImageAssets: new Set([`${localImage}.png`]),
+    })).toEqual({ ok: false, reason: 'Native image requires its own new registration and placement' })
+})
+
+test('an image registration alone cannot be grafted onto a head placement', () => {
+    const base = RmDocument.empty(owner).serialize()
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    addImage(local, tablet, localImage)
+    local.blocks.pop()
+    addImage(head, relay, localImage, false)
+    expect(mergeNativePages(base, local.serialize(), head.serialize(), {
+        verifiedImageAssets: new Set([`${localImage}.png`]),
+    })).toEqual({ ok: false, reason: 'Native image registry addition has no placement' })
+})
+
+test('native glyph changes defer without PDF source identity', () => {
+    const base = RmDocument.empty(owner).serialize()
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    const slot = local.resolveAuthor(tablet)
+    local.blocks.push({
+        type: 'sceneGlyphItem', version: { min: 1, current: 1 },
+        parentId: local.defaultLayerId()!, itemId: crdtId(slot, 100), leftId: crdtId(0, 0), rightId: crdtId(0, 0),
+        deletedLength: 0, extraData: new Uint8Array(), extraValueData: new Uint8Array(),
+        glyph: {
+            kind: 'glyphRange', start: 5, length: 3, text: 'pdf',
+            color: PenColor.YELLOW, rectangles: [{ x: 1, y: 2, w: 15, h: 10 }],
+        },
+    })
+    head.appendLine(line(10), { authorUuid: relay })
+    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
+        ok: false, reason: 'Opaque native records changed',
+    })
+})
+
+test('an update to a layer whose membership disappeared at head is deferred', () => {
+    const initial = RmDocument.empty(owner)
+    const layer = initial.defaultLayerId()!
+    const base = initial.serialize()
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    local.setLayerVisible(layer, false, { authorUuid: tablet })
+    head.blocks.splice(head.blocks.findIndex(block => block.type === 'sceneGroupItem'), 1)
+    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
+        ok: false, reason: 'Native edit refers to an unreachable or ambiguous layer',
+    })
+})
+
+test('a paragraph style update cannot silently target text erased at head', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    const anchor = insertText(initial, null, '\nSecond paragraph', { authorUuid: owner })
+    const base = initial.serialize()
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    setParagraphStyle(local, anchor, ParagraphStyle.HEADING, { authorUuid: tablet })
+    deleteText(head, [anchor])
+    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
+        ok: false, reason: 'Native paragraph style lost its text anchor',
+    })
+})
+
+test('a new item colliding with a head-only tombstone defers instead of silently dropping the addition', () => {
+    const base = RmDocument.empty(owner).serialize()
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    local.appendLine(line(10), { authorUuid: tablet })
+    const erased = head.appendLine(line(20), { authorUuid: tablet })
+    head.tombstone(erased.itemId)
+    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
+        ok: false, reason: 'Concurrent native items reused an identity',
+    })
+})

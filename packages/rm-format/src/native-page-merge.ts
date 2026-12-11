@@ -1,6 +1,7 @@
 import {
-    readBlocks, writeBlocks, uuidToBytesLE,
-    type RmBlock, type RootTextBlock, type SceneInfoBlock, type TextItem, type TreeNodeBlock,
+    readBlocks, writeBlocks, bytesToUuidLE, uuidToBytesLE,
+    type ImageInfoEntry, type RmBlock, type RootTextBlock, type SceneImageInfoBlock,
+    type SceneImageItemBlock, type SceneInfoBlock, type TextItem, type TreeNodeBlock,
 } from './blocks.js'
 import { type CrdtId, type LwwValue, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, RESERVED_CLOCK_FLOOR } from './crdt-id.js'
 import { toposortItems } from './crdt-sequence.js'
@@ -10,6 +11,11 @@ import { expandItem } from './text-doc.js'
 export type NativePageMergeResult =
     | { ok: true; bytes: Uint8Array }
     | { ok: false; reason: string }
+
+export interface NativePageMergeOptions {
+    /** Names independently verified against the incoming revision's asset bytes. */
+    verifiedImageAssets?: ReadonlySet<string>
+}
 
 type SceneItem = Extract<RmBlock, { itemId: CrdtId }>
 type AuthorTable = ReadonlyMap<number, string>
@@ -258,8 +264,10 @@ function mergeSceneItems(
         const current = coveringItem(headRanges, incoming.itemId)
         if (equalBlock(incoming, current) || equalBlock(incoming, original)) continue
         requireProof(incoming.extraData.length === 0 && incoming.extraValueData.length === 0
-            && !('__wireType' in incoming) && incoming.version.current <= (incoming.type === 'sceneLineItem' ? 2 : 1)
-            && (incoming.type === 'sceneLineItem' || incoming.type === 'sceneGroupItem' || incoming.type === 'sceneTombstoneItem'),
+            && !('__wireType' in incoming)
+            && incoming.version.current <= (incoming.type === 'sceneLineItem' || incoming.type === 'sceneImageItem' ? 2 : 1)
+            && (incoming.type === 'sceneLineItem' || incoming.type === 'sceneGroupItem'
+                || incoming.type === 'sceneTombstoneItem' || incoming.type === 'sceneImageItem'),
             'Unsupported native scene item changed')
         if (incoming.deletedLength > 0) {
             requireProof(isErase(incoming), 'Unsupported native erase payload')
@@ -292,10 +300,10 @@ function mergeSceneItems(
                 'Unverified native erase range')
         } else {
             requireProof(!original, 'Native item changed without a new identity')
-            if (current && isErase(current) && crdtIdEquals(current.parentId, incoming.parentId)) continue
             requireProof(!current, 'Concurrent native items reused an identity')
             requireProof((incoming.type === 'sceneLineItem' && incoming.line)
-                || (incoming.type === 'sceneGroupItem' && incoming.nodeId), 'Native scene item is missing its value')
+                || (incoming.type === 'sceneGroupItem' && incoming.nodeId)
+                || (incoming.type === 'sceneImageItem' && incoming.image), 'Native scene item is missing its value')
         }
         result.set(key, incoming)
         additions.push(incoming)
@@ -412,9 +420,93 @@ function mergeStructure(base: RmBlock[], local: RmBlock[], head: RmBlock[], orde
 }
 
 function opaqueRecords(blocks: RmBlock[]): RmBlock[] {
-    return blocks.filter(block => block.type === 'raw' || block.type === 'sceneImageInfo'
-        || block.type === 'migrationInfo' || block.type === 'sceneImageItem'
+    return blocks.filter(block => block.type === 'raw' || block.type === 'migrationInfo'
         || block.type === 'sceneGlyphItem' || '__wireType' in block)
+}
+
+interface ImageRegistration {
+    block: SceneImageInfoBlock
+    entry: ImageInfoEntry
+}
+
+function imageRegistrations(blocks: SceneImageInfoBlock[]) {
+    const registrations = new Map<string, ImageRegistration>()
+    const filenames = new Set<string>()
+    for (const block of blocks) {
+        for (const entry of block.images) {
+            const name = entry.filename.value.toLowerCase()
+            requireProof(!registrations.has(entry.uuid) && !filenames.has(name), 'Ambiguous native image registry')
+            registrations.set(entry.uuid, { block, entry })
+            filenames.add(name)
+        }
+    }
+    return { registrations, filenames }
+}
+
+function sameRegistration(a: ImageRegistration, b: ImageRegistration | undefined): boolean {
+    return !!b && equalBlock({ ...a.block, images: [a.entry] }, { ...b.block, images: [b.entry] })
+}
+
+/** A native page can prove placement and registry identity. Its caller must prove asset bytes. */
+function mergeImageRegistry(
+    base: RmBlock[], local: RmBlock[], head: RmBlock[], additions: SceneItem[],
+    verifiedAssets: ReadonlySet<string> | undefined,
+): { replace?: SceneImageInfoBlock; with?: SceneImageInfoBlock } {
+    const registries = (blocks: RmBlock[]) => blocks.filter(block => block.type === 'sceneImageInfo')
+    const oldBlocks = registries(base)
+    const localBlocks = registries(local)
+    const headBlocks = registries(head)
+    const images = additions.filter((item): item is SceneImageItemBlock => item.type === 'sceneImageItem')
+    if (images.length === 0 && (equivalentBlocks(localBlocks, oldBlocks) || equivalentBlocks(localBlocks, headBlocks))) return {}
+    requireProof(![base, local, head].some(blocks => blocks.some(block => block.type === 'raw')),
+        'Opaque native records prevent verification of image additions')
+    for (const block of localBlocks) {
+        if (block.images.length > 0 && !block.extraData.length) continue
+        requireProof([...oldBlocks, ...headBlocks].some(previous => equalBlock(previous, block)),
+            'Unsupported native image registry block')
+    }
+    const before = imageRegistrations(oldBlocks)
+    const incoming = imageRegistrations(localBlocks)
+    const current = imageRegistrations(headBlocks)
+    for (const uuid of before.registrations.keys()) {
+        requireProof(incoming.registrations.has(uuid), 'Native image registry entry was removed')
+    }
+    const added = new Map<string, ImageRegistration>()
+    for (const [uuid, registration] of incoming.registrations) {
+        if (sameRegistration(registration, before.registrations.get(uuid))
+            || sameRegistration(registration, current.registrations.get(uuid))) continue
+        const filename = registration.entry.filename.value
+        requireProof(!before.registrations.has(uuid) && !current.registrations.has(uuid)
+            && !before.filenames.has(filename.toLowerCase()) && !current.filenames.has(filename.toLowerCase()),
+            'Native image registration would overwrite an earlier asset')
+        requireProof(uuidPattern.test(uuid) && uuid !== systemUuid
+            && [`${uuid}.png`, `${uuid}.jpg`, `${uuid}.jpeg`].includes(filename)
+            && registration.block.version.min === 3 && registration.block.version.current === 3
+            && !registration.block.extraData.length
+            && equalBytes(registration.entry.flags.value, Uint8Array.of(17, 0)),
+            'Unsupported native image registry entry')
+        requireProof(verifiedAssets?.has(filename), 'Native image asset bytes are unverified')
+        added.set(uuid, registration)
+    }
+
+    const placed = new Set<string>()
+    for (const item of images) {
+        const image = item.image!
+        requireProof(item.version.min === 2 && item.version.current === 2 && item.itemId.part1 !== 0
+            && isEndMarker(item.rightId) && (isEndMarker(item.leftId) || item.leftId.part2 < item.itemId.part2)
+            && image.uuid.value.length === 16 && image.vertices.length === 16 && image.vertices.every(Number.isFinite)
+            && sameValue(image.indices, [0, 1, 2, 2, 3, 0]), 'Unsupported native image placement')
+        const uuid = bytesToUuidLE(image.uuid.value)
+        requireProof(added.has(uuid) && !placed.has(uuid), 'Native image requires its own new registration and placement')
+        placed.add(uuid)
+    }
+    requireProof(placed.size === added.size, 'Native image registry addition has no placement')
+    if (added.size === 0) return {}
+    const replace = headBlocks.find(block => !block.extraData.length && block.version.min === 3 && block.version.current === 3)
+    requireProof(replace || headBlocks.length === 0, 'Unsupported current native image registry')
+    const additionalEntries = [...added.values()].map(({ entry }) => entry)
+    if (replace) return { replace, with: { ...replace, images: [...replace.images, ...additionalEntries] } }
+    return { with: { type: 'sceneImageInfo', version: { min: 3, current: 3 }, extraData: empty, images: additionalEntries } }
 }
 
 function textItemLength(item: TextItem): number {
@@ -561,9 +653,18 @@ function mergeRootText(
         }
     }
     const styles = new Map(head.text.styles)
+    let characters: ReturnType<typeof textHistory> | undefined
     for (const [key, style] of local.text.styles) {
-        const winner = mergeRegister(styles.get(key) ?? null, style, base?.text.styles.get(key) ?? null, order)
-        if (winner) styles.set(key, winner)
+        const previous = styles.get(key) ?? null
+        const winner = mergeRegister(previous, style, base?.text.styles.get(key) ?? null, order)
+        if (winner && winner !== previous) {
+            if (!isEndMarker(idFromKey(key))) {
+                characters ??= textHistory(textItems)
+                const anchor = characters.get(key)
+                requireProof(anchor && !anchor.deleted && anchor.value === '\n', 'Native paragraph style lost its text anchor')
+            }
+            styles.set(key, winner)
+        }
     }
     // Derived items are reindexed by the reader when the page is serialized.
     return { ...head, textItems, text: { ...head.text, styles } }
@@ -606,8 +707,9 @@ function verifyDistinctIdentities(blocks: RmBlock[]): void {
 
 function verifyScene(
     blocks: RmBlock[], items: Map<string, SceneItem>, additions: SceneItem[], newBlocks: RmBlock[],
+    touchedLayers: CrdtId[],
 ): void {
-    if (additions.length === 0 && newBlocks.length === 0) return
+    if (additions.length === 0 && newBlocks.length === 0 && touchedLayers.length === 0) return
     const ranges = sceneRanges(items.values())
     const trees = treeRecords(blocks)
     const nodes = layerRecords(blocks)
@@ -653,7 +755,11 @@ function verifyScene(
     for (const block of newBlocks) {
         if (block.type === 'sceneTree') verifyNode(crdtIdKey(block.treeId))
         if (block.type === 'treeNode') verifyNode(crdtIdKey(block.nodeId))
+        if (block.type === 'sceneInfo' && !isEndMarker(block.currentLayer.value)) {
+            verifyNode(crdtIdKey(block.currentLayer.value))
+        }
     }
+    for (const id of touchedLayers) verifyNode(crdtIdKey(id))
     for (const key of touchedSequences) verifyOrigins(sequences.get(key)!)
 }
 
@@ -663,7 +769,9 @@ function verifyScene(
  * the upload. Preserve the relay's native history and author slots. A missing
  * record is never interpreted as an erase.
  */
-export function mergeNativePages(base: Uint8Array, local: Uint8Array, remote: Uint8Array): NativePageMergeResult {
+export function mergeNativePages(
+    base: Uint8Array, local: Uint8Array, remote: Uint8Array, { verifiedImageAssets }: NativePageMergeOptions = {},
+): NativePageMergeResult {
     try {
         const rawBase = parsePage(base)
         const rawLocal = parsePage(local)
@@ -701,13 +809,24 @@ export function mergeNativePages(base: Uint8Array, local: Uint8Array, remote: Ui
         const headItems = sceneItems(head)
         const { items, additions } = mergeSceneItems(previousItems, sceneItems(tablet), headItems)
         verifyErasedGroups(previousItems, headItems, items, previous, head)
+        const imageRegistry = mergeImageRegistry(previous, tablet, head, additions, verifiedImageAssets)
+        if (imageRegistry.replace && imageRegistry.with) replacements.set(imageRegistry.replace, imageRegistry.with)
+        else if (imageRegistry.with) structure.push(imageRegistry.with)
+        const touchedLayers: CrdtId[] = []
+        for (const [before, after] of replacements) {
+            if (after.type === 'treeNode' && !equalBlock(before, after)) touchedLayers.push(after.nodeId)
+            if (before.type === 'sceneInfo' && after.type === 'sceneInfo'
+                && !crdtIdEquals(before.currentLayer.value, after.currentLayer.value) && !isEndMarker(after.currentLayer.value)) {
+                touchedLayers.push(after.currentLayer.value)
+            }
+        }
 
         const result = head.map(block => 'itemId' in block ? items.get(crdtIdKey(block.itemId))! : replacements.get(block) ?? block)
         // Native loaders process declarations and metadata before the new sequence operations.
         const firstItem = result.findIndex(block => 'itemId' in block)
         result.splice(firstItem < 0 ? result.length : firstItem, 0, ...structure, ...(!headText && mergedText ? [mergedText] : []))
         result.push(...additions)
-        verifyScene(result, items, additions, structure)
+        verifyScene(result, items, additions, structure, touchedLayers)
         verifyDistinctIdentities(result)
 
         const addedAuthors = new Map<number, string>()
