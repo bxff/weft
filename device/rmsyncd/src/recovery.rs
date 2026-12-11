@@ -154,7 +154,7 @@ impl Budget {
         })
     }
 
-    fn write<T>(
+    pub(crate) fn write<T>(
         &mut self,
         dir: &Path,
         staged_bytes: u64,

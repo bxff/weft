@@ -8,6 +8,7 @@ export type RelaySnapshotDraft = {
     sha256: string
     size: number
     createdAt: number
+    reason?: string
 }
 
 function isDraft(value: unknown, doc: string, page: string): value is RelaySnapshotDraft {
@@ -26,7 +27,7 @@ export function relaySnapshotRecovery(scope: GuardedPageScope, doc: string, page
     const current = () => !!owner && !signal.aborted && window.location.pathname === pathname &&
         guardedPageScope()?.key === scope.key && libraryViewScope() === owner
 
-    async function request<T>(path: string, method: 'GET' | 'DELETE', parse: (response: Response) => Promise<T>): Promise<T | null> {
+    async function request<T>(path: string, method: 'GET' | 'DELETE' | 'POST', parse: (response: Response) => Promise<T>): Promise<T | null> {
         if (!current()) return null
         const bearer = await guardedBearer(scope)
         if (!current()) return null
@@ -70,6 +71,15 @@ export function relaySnapshotRecovery(scope: GuardedPageScope, doc: string, page
                 const bytes = new Uint8Array(await response.arrayBuffer())
                 if (bytes.length !== draft.size) throw new Error('Incomplete snapshot recovery download')
                 return bytes
+            })
+        },
+        restore(draft: RelaySnapshotDraft) {
+            if (draft.reason !== 'stock-notebook' || !idPattern.test(draft.id)) throw new Error('Invalid recovery notebook')
+            return request(`${route}/${draft.id}/restore`, 'POST', async response => {
+                if (!response.ok) throw new Error('Recovery notebook could not be restored')
+                const body = await response.json() as { id?: unknown }
+                if (typeof body.id !== 'string' || !idPattern.test(body.id)) throw new Error('Invalid restored notebook ID')
+                return body.id
             })
         },
         remove(draft: RelaySnapshotDraft) {

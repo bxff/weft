@@ -1,39 +1,29 @@
-# Syncing a tablet with Weft and reMarkable Cloud
+# Paired sync
 
-Proposed design for paired sync. The current installer gives Weft exclusive access to tablet sync. Running both daemons against the live notebook directory can lose an edit.
+Paired sync lets the same notebook reach Weft and reMarkable Cloud. It is an opt-in setup for the Paper Pro on verified firmware. The standard installer still uses Weft alone.
 
-For example, Alice adds a stroke in Weft while her reMarkable app is offline. Later, the tablet receives an older copy without that stroke. Its bytes can be identical to a page on which Alice pressed Undo. A modification time, a D-Bus notification, or the last revision Weft downloaded cannot distinguish those cases.
+Weft's companion talks to the tablet editor on D-Bus. It starts the original reMarkable sync process with a private D-Bus connection and a separate copy of the library. That process uses the tablet's reMarkable sign-in to sync with the official apps. Both library copies use the same Weft relay account.
 
-## Who writes where
+## When edits meet
 
-The tablet editor keeps its native library. On the tested firmware, only one service can own the editor-facing D-Bus name `no.remarkable.sync`. In the proposed setup Weft’s `rmsyncd` owns that name. The original `rm-sync` runs on a separate bus with its own durable library and uses the tablet’s normal pairing to talk to reMarkable Cloud. The stock service must be able to use that pairing directly in its isolated environment.
+Weft merges supported changes when it can establish where both edits started. Separate strokes can survive together, and an erase follows the ink it removed. When Weft cannot establish a common revision or safely combine changes, it keeps the incoming copy for recovery. The current page stays available while you decide which version to use.
 
-Before either sync service starts after boot, verify the firmware interface, the D-Bus owners and the separation of the two stores. Only the designated writer may change each store while a copy is being taken or applied. An open notebook can have unsaved ink in the editor. Defer its replacement until the editor has saved and released it and ownership is guaranteed through the write. If the firmware cannot provide that guarantee, keep the incoming edit for later.
+Changes to folders and page order use notebook and page IDs. Weft checks the current catalogue before moving items or projecting a new page order. An incomplete catalogue cannot delete a notebook by omission.
 
-## Receiving an edit
+## Existing tablets
 
-1. Persist the starting view before allowing a stock sync cycle. Let `rm-sync` finish, stop further writes to its store, and retain the resulting view. A request for one notebook can change others. Compare the whole library, including page order, trash, metadata, original PDFs, and image bytes. A successful D-Bus call alone says nothing about which bytes reached the other client.
-2. For each change, record the account, device, document, page, source revision when known, and hashes of the files it uses. Preserve both the incoming and current versions before publishing either. A complete snapshot identifies the bytes stock left in its own store after reconciliation. The remote author’s starting revision needs separate evidence.
-3. With a proven common revision, merge supported changes relative to that revision. Independent strokes can both survive. Apply an erase only to the ink it actually removed. Preserve overlays, native text, page identities and referenced assets. When a source revision is unknown, a required file is missing, or two edits cannot be reconciled, keep the versions separately and show the notebook owner what needs review.
-4. Write the result only if the destination still matches the version used for the merge. If another edit arrived, retain the pending work and read the new head. Deliver the same accepted result to the tablet and the stock store when each can safely accept it. Record the exact installed bytes so an echo does not become a new edit.
+Keep separate, current copies of the editor library and the signed-in reMarkable library before switching. Stage those snapshots on the tablet with the paired companion build.
 
-Keep a durable journal per paired library. Before each external write, record the intended bytes, destination, expected head and request ID. After a crash, verify that destination before advancing the journal. A stock notification can wake the coordinator. If the stock service cannot confirm delivery, show it as pending. Serialize changes to a notebook’s page list with its page and asset updates. Install the referenced files first and switch the page list last, so reopening mid-transfer never exposes a page with missing contents.
+```sh
+rmsyncd --prepare-paired-migration "$archive" \
+  --editor-snapshot "$editor" --stock-snapshot "$stock" \
+  --migration-id "$migration_id" --stock-working "$working"
+```
 
-When a change needs review, let the owner open each version, keep both, or choose one. Bind that choice to the versions they saw. If another edit arrives before they finish, preserve their choice and ask them to review the newer version before applying it.
+The receipt gives the archive path and manifest digest. Both original copies stay in the archive, including notebooks that differ. The stock working copy starts from the verified reMarkable snapshot. Genuine stock sync builds its index on first run.
 
-## Interruptions and conflicts
+With a verified paired profile and both Weft device credentials ready, run `weft setup --paired-profile PROFILE` from the host. The profile binds the stock library and executable, reMarkable account, Weft pairing, and migration archive. `--paired-config TABLET_PATH` selects a private editor config outside the default Weft directory.
 
-| Situation | Required behavior |
-| --- | --- |
-| Offline edit, timeout or restart after sending | Keep the pending request and its stable ID. Look up the receipt or retry the same bytes against the same destination. Track Weft acceptance and stock delivery separately. |
-| Same page edited on both sides | Reconcile from a known base or offer both copies. A recovered copy includes its images and can be opened or exported before the owner chooses. |
-| Delete against edit, or a page absent from a partial transfer | Require an explicit deletion with a known base. Preserve the edited copy and its place in the notebook until resolved. |
-| Concurrent move, reorder or rename | Track documents and pages by ID. If the two placements disagree, keep both proposals. A rename or move must never orphan the page contents. |
-| Disk full, storage rotation or a missing asset | Pause the affected transfer. Preserve unsent edits, recovery copies and the last verified source. Resume after all required files fit and pass verification. |
-| Re-pairing, account restore, firmware change or rollback | Stop delivery, retain the journal and pending versions, and verify the account, destination and writer ownership again. An old receipt cannot authorize a write to a new library. |
+`weft setup --weft-only` returns to Weft-only sync and keeps the separate stock library and recovery files. Reconcile the two libraries before returning the live library to stock sync.
 
-## What remains before enabling it
-
-The [native capture tools](native-capture.md#retain-a-sealed-generation) retain changed pages and their image files from independently sealed copies. They verify the archive after a restart. Delivery to either cloud needs its own acknowledgment.
-
-Paired mode still needs a reliable way to close writes on each supported firmware, a durable stock working copy, and a way for people to resolve held changes. On each supported firmware, verify that the isolated stock service can use normal pairing and that the editor can display an incoming change without losing an open page’s pending ink. Before enabling it in the installer, edit the same notebook independently from the official app, the tablet pen and the Weft browser. Verify the resulting ink, text, images and page order in all three. Repeat offline, during a restart, and with a delete against a concurrent edit. Check the rest of the paired library as well as the test notebook.
+If a firmware update changes the stock sync executable, paired sync pauses. You can still open your local notebooks on the tablet.

@@ -14,7 +14,7 @@ import { hasStorageHeadroom, isStorageCapacityError, requireStorageHeadroom, Sto
 import { publishBackup, verifyAndSyncBlob } from "./backup";
 import { CAPSULE_BLOB_END, CAPSULE_CHUNK, CAPSULE_HEADER, CAPSULE_ROW, RETENTION_CAPSULE_STORAGE_KEY, capsulePath, readCapsule, writeCapsule,
   type Capsule, type CapsuleFrame } from "./retention-capsule";
-import { mergeNotebookCatalogue, notebookPageIds } from "./notebook-catalogue";
+import { mergeNotebookCatalogue, notebookPageIds, projectedNotebookBasis } from "./notebook-catalogue";
 import { opStorageColumn, opUsageSize, packOp, readStoredOp, storedOpSelect, type OpStorageColumn, type StoredOp } from "./op-storage";
 import { ensureUsageTriggers } from "./usage-triggers";
 import { guardDeletionLedgerStartup, type WitnessSnapshot } from "./offline-restore-ledger";
@@ -42,9 +42,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "n
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
-import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdEquals, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
-import { stagedAnchoredInkCheckpoint } from "./native-anchored-ink";
+import { nativeInkScope, stagedAnchoredInkCheckpoint, verifiedAnchoredMoves, type VerifiedInkMove } from "./native-anchored-ink";
 import {
   reconstructRm,
   reconstructInkState,
@@ -61,6 +61,8 @@ import {
   SceneEraseAuthorConflict,
   deviceRemovedTombstones,
   removeInferredUndoTombstones,
+  RefResolver,
+  itemRefKey,
   mergeForSnapshot,
   sameNonTextWire,
   mergeOverlayDocuments,
@@ -299,13 +301,14 @@ export function snapshotRefusalReason(error: unknown) {
 }
 
 type SnapshotRefusalReason = NonNullable<ReturnType<typeof snapshotRefusalReason>>;
+type RetainedSnapshotReason = SnapshotRefusalReason | "stock-notebook";
 type LegacySnapshotRecovery = {
   id: string;
   doc: string;
   page: string;
   baseRevision: string;
   sha256: string;
-  reason: SnapshotRefusalReason;
+  reason: RetainedSnapshotReason;
   size: number;
   createdAt: number;
 };
@@ -355,6 +358,7 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["page_op_batch_receipts", null, "created"],
   ["page_snapshot_receipts", null, "created"],
   ["page_native_branch_receipts", null, "created"],
+  ["page_native_ink_reanchors", "size", "created"],
 ];
 
 function storedUnmatchedErases(raw: string | null | undefined): OpRef[] {
@@ -507,6 +511,7 @@ export class CloudStore {
   private retentionArchive: { directory: string; identity: string } | null = null;
   private retentionArchiveRequested = false;
   private readonly hasDocumentImports: boolean;
+  private readonly hasNativeInkMoves: boolean;
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
   private readonly opColumn: OpStorageColumn;
@@ -533,11 +538,13 @@ export class CloudStore {
       this.hasDocumentImports = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='document_imports'").get();
       this.hasRetention = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='document_retention'").get();
       this.hasAssetLineage = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='page_asset_lineage'").get();
+      this.hasNativeInkMoves = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='page_native_ink_reanchors'").get();
       return;
     }
     this.hasDocumentImports = true;
     this.hasAssetLineage = true;
     this.hasRetention = true;
+    this.hasNativeInkMoves = true;
     // Inspect both tables before the additive migrations erase their age.
     // Guarded image publication was introduced with both receipt columns.
     const snapshotColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_snapshots)").all();
@@ -755,6 +762,11 @@ export class CloudStore {
                 op_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, merged INTEGER NOT NULL,
                 PRIMARY KEY (user_id, doc, page, capture_id)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS page_native_ink_reanchors (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, source TEXT NOT NULL,
+                author TEXT NOT NULL, clock INTEGER NOT NULL, size INTEGER NOT NULL, fingerprint TEXT,
+                PRIMARY KEY (user_id, doc, page, source, author, clock)
+            ) WITHOUT ROWID;
             CREATE TRIGGER IF NOT EXISTS page_native_branch_receipts_after_ops_delete
             AFTER DELETE ON page_ops WHEN NOT EXISTS (
                 SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
@@ -906,6 +918,9 @@ export class CloudStore {
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='unmatched_ink_erases'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN unmatched_ink_erases TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_native_ink_reanchors') WHERE name='fingerprint'").get()) {
+      this.db.run("ALTER TABLE page_native_ink_reanchors ADD COLUMN fingerprint TEXT");
     }
     if (!nativeTextConvergence && this.db.query(
       "SELECT 1 FROM page_snapshots WHERE text_lineage IS NOT NULL LIMIT 1",
@@ -1138,6 +1153,7 @@ export class CloudStore {
       ["device_excluded_present", "device"],
       ["web_opens", "doc"],
       ["page_native_branch_receipts", "page, capture_id"],
+      ...(this.hasNativeInkMoves ? [["page_native_ink_reanchors", "page, source, author, clock"]] : []),
       ["page_snapshot_receipts", "page, publication_id"],
       ["page_op_batch_receipts", "page, batch_id"],
       ["duplicate_recoveries", "doc"],
@@ -1899,8 +1915,14 @@ export class CloudStore {
     user: string,
     deviceKey: string,
     presentIds: string[],
+    partial = false,
   ): void {
     this.db.transaction(() => {
+      const ins = this.db.query(
+        "INSERT OR IGNORE INTO device_excluded_present (user_id, device, doc) VALUES (?,?,?)",
+      );
+      for (const id of presentIds) ins.run(user, deviceKey, id);
+      if (partial) return;
       const roots = new Set(this.getSyncExclusions(user));
       const knownHidden = this.catalogueExclusions(
         JSON.parse(this.getDocuments(user)).documents ?? [],
@@ -1921,10 +1943,6 @@ export class CloudStore {
           remove.run(user, deviceKey, doc);
         }
       }
-      const ins = this.db.query(
-        "INSERT OR IGNORE INTO device_excluded_present (user_id, device, doc) VALUES (?,?,?)",
-      );
-      for (const d of presentIds) ins.run(user, deviceKey, d);
       this.db.run(
         `DELETE FROM sync_exclusions WHERE user_id=?
            AND doc NOT IN (SELECT doc FROM device_excluded_present WHERE user_id=?)
@@ -2967,7 +2985,7 @@ export class CloudStore {
     originClient = "rmsyncd",
     checkStorage?: (before: number, after: number) => void,
     sharedTablet = false,
-    nativeProof?: { baseSha256: string | null; historyToken?: string },
+    nativeProof?: { baseSha256: string | null; historyToken?: string; appendOnly?: boolean },
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const publish = () => this.publishPage(user, doc, page, () => {
       const historyToken = nativeProof?.historyToken;
@@ -3038,7 +3056,7 @@ export class CloudStore {
   private mergeDevicePage(
     user: string, doc: string, page: string, bytes: Uint8Array,
     baseRevision: string, originClient: string, requireExactBase: boolean,
-    nativeProof?: { baseSha256: string | null },
+    nativeProof?: { baseSha256: string | null; appendOnly?: boolean },
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const before = this.reconstructDevicePage(user, doc, page, true);
     const { bytes: prev, revision, unmatchedErases } = before;
@@ -3063,19 +3081,46 @@ export class CloudStore {
     if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
     const headDoc = RmDocument.parse(prev);
-    const submittedBytes = bytes;
+    // A stock download can have a different history from the installed
+    // revision it replaced. The claimed basis can prove an ink append, but
+    // cannot authorize removing a stroke or replacing page structure.
+    if (nativeProof?.appendOnly && (!causalBase || !stagedInkAdditions(causalBase, bytes, headDoc))) {
+      throw new SharedTabletBaseUnavailable();
+    }
     let submittedDoc: RmDocument | undefined;
+    let provedMoves: VerifiedInkMove[] = [];
+    let erasedMove = false;
     if (causalBase) {
       try {
         const baseDoc = currentNativeBase ? headDoc : RmDocument.parse(causalBase);
-        submittedDoc = RmDocument.parse(submittedBytes);
+        submittedDoc = RmDocument.parse(bytes);
         verifyRetainedInkErase(baseDoc, headDoc, submittedDoc);
         if (!currentNativeBase) verifyRemovedInkIdentity(baseDoc, headDoc, submittedDoc);
+        if (nativeProof && !nativeProof.appendOnly && requireExactBase) {
+          provedMoves = verifiedAnchoredMoves(baseDoc, submittedDoc);
+          if (!currentNativeBase && provedMoves.length) {
+            const headRefs = new RefResolver(headDoc);
+            const refs = new RefResolver(submittedDoc);
+            for (const { source, target } of provedMoves) {
+              const sourceId = headRefs.toId({ authorUuid: source.author, clock: source.clock });
+              if (sourceId && headDoc.findLineItem(sourceId)?.line) continue;
+              // The source was live in the proved base. A later erase must
+              // win even if the tablet submitted the relocated copy last.
+              const id = refs.toId({ authorUuid: target.author, clock: target.clock })!;
+              const replacement = submittedDoc.findLineItem(id)!;
+              replacement.deletedLength = 1;
+              replacement.line = null;
+              erasedMove = true;
+            }
+            if (erasedMove) bytes = submittedDoc.serialize();
+          }
+        }
       } catch (error) {
         if (error instanceof InkIdentityConflict) throw new SharedTabletInkConflict();
         throw error;
       }
     }
+    const submittedBytes = bytes;
     const reconciled = requireExactBase && causalBase && !currentNativeBase
       ? preserveSharedInkDeletes(causalBase, prev, bytes) : bytes;
     if (!reconciled) throw new SharedTabletInkConflict();
@@ -3183,10 +3228,15 @@ export class CloudStore {
       after = removeInferredUndoTombstones(replay, removals);
     }
     const checkpointChanged = after !== replay && Buffer.compare(replay, after) !== 0;
-    if (checkpointChanged) {
+    const moveKey = ({ source, target, fingerprint }: VerifiedInkMove) =>
+      JSON.stringify([source.author, source.clock, target.author, target.clock, fingerprint]);
+    const proved = new Set(provedMoves.map(moveKey));
+    const moves = proved.size ? verifiedAnchoredMoves(headDoc, RmDocument.parse(after)).filter(move => proved.has(moveKey(move))) : [];
+    if (checkpointChanged || moves.length) {
       const head = this.latestOpSeq(user, doc, page);
       // Fold the current overlay through the same head pinned by the snapshot.
       const { overlay } = this.stateAt(user, doc, page, head);
+      this.recordNativeInkMoves(user, doc, page, moves, overlay);
       this.putSnapshot(user, doc, page, encodeSnapshot(after, overlay), false, head, {
         unmatchedErases: replayed.unmatchedErases,
         textLineage: faithful && this.nativeTextConvergence
@@ -3197,7 +3247,7 @@ export class CloudStore {
     // no ops and no snapshot — report unchanged so the caller emits nothing.
     // The returned marker includes the snapshot head so the daemon's
     // remembered revision stays consistent with future change rows.
-    const changed = allOps.length > 0 || checkpointChanged;
+    const changed = allOps.length > 0 || checkpointChanged || moves.length > 0;
     // Publish one change row for the final head, including any fallback snapshot.
     if (changed) this.recordOpChange(user, doc, page, originClient);
     // `merged`: does the server's post-put state contain content the incoming
@@ -3214,9 +3264,36 @@ export class CloudStore {
     return {
       revision: this.deviceRevision(user, doc, page),
       changed,
-      merged: repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after),
+      merged: erasedMove || repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after),
       ...(nativeProof && { nativeSha256: sha256hex(checkpointChanged ? after : replay) }),
     };
+  }
+
+  private recordNativeInkMoves(
+    user: string, doc: string, page: string, moves: VerifiedInkMove[], overlay: OverlayDocument,
+  ): void {
+    if (moves.length === 0) return;
+    const insert = this.db.query(`INSERT INTO page_native_ink_reanchors
+      (user_id, doc, page, source, author, clock, size, fingerprint) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT (user_id, doc, page, source, author, clock) DO UPDATE SET
+        size=excluded.size, fingerprint=excluded.fingerprint WHERE fingerprint IS NULL`);
+    const aliases = new Map<string, { authorUuid: string; clock: number }>();
+    for (const { source, target, fingerprint } of moves) {
+      const key = itemRefKey({ authorUuid: source.author, clock: source.clock });
+      aliases.set(key, { authorUuid: target.author, clock: target.clock });
+      const size = Buffer.byteLength(user + doc + page + key + target.author + fingerprint) + 8;
+      this.requireDatabaseHeadroom(size);
+      insert.run(user, doc, page, key, target.author, target.clock, size, fingerprint);
+    }
+    for (const shape of overlay.shapes) {
+      if (!shape.rendered.some(part => part.items.some(item => aliases.has(itemRefKey(item))))) continue;
+      if (!shape.version || !canFoldVersion(shape.version)) throw new SharedTabletBaseUnavailable();
+      const ts = Math.max(Date.now(), shape.version.ts + 1);
+      if (!Number.isSafeInteger(ts)) throw new SharedTabletBaseUnavailable();
+      shape.state = "detached";
+      shape.version = { ts, actor: DEVICE_BRIDGE_AUTHOR };
+      for (const part of shape.rendered) part.items = part.items.map(item => aliases.get(itemRefKey(item)) ?? item);
+    }
   }
 
   /** Prune change rows older than `retentionMs` (#63: the table was
@@ -3430,26 +3507,12 @@ export class CloudStore {
     user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
     checkStorage: () => T | null, checkCheckpointStorage?: (before: number, after: number) => void,
   ): SnapshotPublicationResult<T>
-    | { kind: "retained-refusal"; id: string; reason: SnapshotRefusalReason }
+    | { kind: "retained-refusal"; id: string; reason: RetainedSnapshotReason }
     | { kind: "account-fenced" } {
     return this.publishPage(user, doc, page, () => {
       if (this.isAccountFenced(user)) return { kind: "account-fenced" };
-      const scope = [user, doc, page, baseRevision] as const;
-      let sha256: string | undefined;
-      if (this.db.query(`SELECT 1 FROM page_legacy_snapshot_recovery
-          WHERE user_id=? AND doc=? AND page=? AND base_revision=? LIMIT 1`).get(...scope)) {
-        sha256 = sha256hex(bytes);
-        const retained = this.db.query<
-          { id: string; bytes: Uint8Array; reason: SnapshotRefusalReason }, [string, string, string, string, string]
-        >(`SELECT id, bytes, reason FROM page_legacy_snapshot_recovery
-           WHERE user_id=? AND doc=? AND page=? AND base_revision=? AND sha256=?`).get(...scope, sha256);
-        if (retained) {
-          if (Buffer.compare(retained.bytes, bytes) !== 0) {
-            throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
-          }
-          return { kind: "retained-refusal", id: retained.id, reason: retained.reason };
-        }
-      }
+      const retained = this.findRetainedSnapshot(user, doc, page, baseRevision, bytes);
+      if (retained) return { kind: "retained-refusal", ...retained };
       // The archive is charged for the exact body this guard already admits.
       const blocked = checkStorage();
       if (blocked !== null) return { kind: "blocked", response: blocked };
@@ -3458,12 +3521,48 @@ export class CloudStore {
       } catch (error) {
         const reason = snapshotRefusalReason(error);
         if (!reason) throw error;
-        const id = crypto.randomUUID();
-        this.db.run(`INSERT INTO page_legacy_snapshot_recovery
-          (user_id, doc, page, id, base_revision, sha256, reason, created_at, bytes) VALUES (?,?,?,?,?,?,?,?,?)`,
-          [user, doc, page, id, baseRevision, sha256 ?? sha256hex(bytes), reason, Date.now(), bytes]);
+        const id = this.insertRetainedSnapshot(user, doc, page, baseRevision, bytes, reason);
         return { kind: "retained-refusal", id, reason };
       }
+    });
+  }
+
+  private findRetainedSnapshot(user: string, doc: string, page: string, base: string, bytes: Uint8Array) {
+    const scope = [user, doc, page, base] as const;
+    if (!this.db.query(`SELECT 1 FROM page_legacy_snapshot_recovery
+        WHERE user_id=? AND doc=? AND page=? AND base_revision=? LIMIT 1`).get(...scope)) return null;
+    const retained = this.db.query<{ id: string; bytes: Uint8Array; reason: RetainedSnapshotReason },
+      [string, string, string, string, string]>(`SELECT id, bytes, reason FROM page_legacy_snapshot_recovery
+        WHERE user_id=? AND doc=? AND page=? AND base_revision=? AND sha256=?`).get(...scope, sha256hex(bytes));
+    if (!retained) return null;
+    if (Buffer.compare(retained.bytes, bytes) !== 0) {
+      throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
+    }
+    return { id: retained.id, reason: retained.reason };
+  }
+
+  private insertRetainedSnapshot(
+    user: string, doc: string, page: string, base: string, bytes: Uint8Array, reason: RetainedSnapshotReason,
+  ) {
+    const id = crypto.randomUUID();
+    this.db.run(`INSERT INTO page_legacy_snapshot_recovery
+      (user_id, doc, page, id, base_revision, sha256, reason, created_at, bytes) VALUES (?,?,?,?,?,?,?,?,?)`,
+      [user, doc, page, id, base, sha256hex(bytes), reason, Date.now(), bytes]);
+    return id;
+  }
+
+  retainStockObservation(
+    user: string, doc: string, page: string, base: string, input: { rm: Uint8Array } | { notebook: Uint8Array },
+    checkStorage: (bytes: number) => void,
+  ) {
+    return this.publishPage(user, doc, page, () => {
+      if (this.isAccountFenced(user)) return null;
+      const bytes = "rm" in input ? encodeSnapshot(input.rm, { shapes: [] }) : input.notebook;
+      const retained = this.findRetainedSnapshot(user, doc, page, base, bytes);
+      if (retained) return retained.id;
+      checkStorage(bytes.length);
+      return this.insertRetainedSnapshot(user, doc, page, base, bytes,
+        "rm" in input ? "concurrent-native-scene" : "stock-notebook");
     });
   }
 
@@ -3480,9 +3579,9 @@ export class CloudStore {
     };
   }
 
-  readLegacySnapshotRecovery(user: string, id: string): { sha256: string; bytes: Uint8Array } | null {
-    const draft = this.db.query<{ sha256: string; bytes: Uint8Array }, [string, string]>(`
-      SELECT sha256, bytes FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?
+  readLegacySnapshotRecovery(user: string, id: string) {
+    const draft = this.db.query<{ sha256: string; bytes: Uint8Array; reason: RetainedSnapshotReason }, [string, string]>(`
+      SELECT sha256, bytes, reason FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?
     `).get(user, id);
     if (draft && sha256hex(draft.bytes) !== draft.sha256) {
       throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
@@ -5190,8 +5289,9 @@ export class CloudStore {
 
   commitDeviceInventory(
     user: string, token: string, deviceKey: string, base: string, offeredBase: string | null,
-    incomingJson: string, seedRetention: boolean,
-  ): { status: "closed" | "revoked" } | { status: "stale" | "committed"; revision: string } {
+    incomingJson: string, seedRetention: boolean, partial = false,
+  ): { status: "closed" | "revoked" } | { status: "stale"; revision: string }
+    | { status: "committed"; revision: string; acceptedProjections: string[] } {
     return this.db.transaction(() => {
       if (this.isAccountFenced(user)) return { status: "closed" } as const;
       const current = this.deviceInventoryState(user, token);
@@ -5204,7 +5304,8 @@ export class CloudStore {
       const priorIds = seedRetention
         ? new Set<string>(JSON.parse(this.getDocuments(user)).documents.map((doc: { id: string }) => doc.id))
         : null;
-      this.mergeDocumentsLocked(user, incomingJson, deviceKey);
+      const acceptedProjections: string[] = [];
+      this.mergeDocumentsLocked(user, incomingJson, deviceKey, partial, acceptedProjections);
       const report = JSON.parse(incomingJson) as {
         documents?: { id?: unknown; lastOpened?: unknown }[];
         excludedInfo?: { id?: unknown; name?: unknown; type?: unknown; parent?: unknown }[];
@@ -5225,18 +5326,20 @@ export class CloudStore {
           }] : [],
         );
         this.backfillExclusionInfo(user, entries);
-        this.reconcileExcludedPresence(user, deviceKey, entries.map(entry => entry.id));
+        this.reconcileExcludedPresence(user, deviceKey, entries.map(entry => entry.id), partial);
       }
       const revision = this.advanceDeviceInventory(user, token, offeredBase !== null);
-      return { status: "committed", revision } as const;
+      return { status: "committed", revision, acceptedProjections } as const;
     }).immediate();
   }
 
-  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null): string {
+  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null,
+    partial = false, acceptedProjections?: string[],
+  ): string {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; excludedInfo?: unknown } => {
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; nativePageBases?: unknown; excludedInfo?: unknown } => {
       try { return JSON.parse(json) ?? {}; }
       catch { return {}; }
     };
@@ -5261,6 +5364,8 @@ export class CloudStore {
       ? new Map(Object.entries(report.nativeMetadataEchoes)) : new Map<string, unknown>();
     const bases = deviceKey && report.nativeMetadataBases && typeof report.nativeMetadataBases === "object"
       ? new Map(Object.entries(report.nativeMetadataBases)) : new Map<string, unknown>();
+    const pageBases = acceptedProjections && report.nativePageBases && typeof report.nativePageBases === "object"
+      ? new Map(Object.entries(report.nativePageBases)) : new Map<string, unknown>();
     // A returning notebook can have a deliberately absent ordinary manifest.
     const priorExcluded = deviceKey ? new Map(this.db.query<{ doc: string; verified_ancestry: number }, [string, string]>(
       "SELECT doc, verified_ancestry FROM device_excluded_present WHERE user_id=? AND device=?",
@@ -5311,7 +5416,7 @@ export class CloudStore {
       doc.fieldStamps = { ...(doc.fieldStamps as Stamps | undefined), parent: stamp };
       doc.parent = parent;
     };
-    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
+    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>, observed: string[] | undefined): Doc => {
       // whole-doc winner supplies everything except the per-field registers
       const nextWins = lm(next) >= lm(prev);
       const out: Doc = nextWins ? { ...next } : { ...prev };
@@ -5395,7 +5500,7 @@ export class CloudStore {
           ? notebookPageIds(next)?.filter(pid => !deleted.has(pid)) : undefined;
         const catalogue = requested?.length
           ? requested
-          : mergeNotebookCatalogue(current, reported, priorReports?.get(id)?.pages, deleted, nativeDeletes);
+          : mergeNotebookCatalogue(current, reported, observed, deleted, nativeDeletes);
         const preferred = nextWins ? nextPages : prevPages;
         out.type = "notebook";
         out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
@@ -5462,14 +5567,21 @@ export class CloudStore {
         });
       }
       const prev = merged.get(d.id);
-      const catalogue = deviceKey ? notebookPageIds(d) : null;
+      const prior = priorReports?.get(d.id)?.pages;
+      const projected = pageBases.has(d.id)
+        ? projectedNotebookBasis(pageBases.get(d.id), prior, notebookPageIds(prev ?? {}) ?? [], retired.get(d.id) ?? [])
+        : undefined;
+      // An unrecognized projection cannot make a tablet echo into a reorder.
+      // Acknowledge just the installed order. If a native edit followed the
+      // install, the next inventory can report it against this durable basis.
+      const catalogue = deviceKey && projected !== null ? projected ?? notebookPageIds(d) : null;
+      const observed = projected ?? prior;
       const deletedIds = deletedSidecar.get(d.id);
-      const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
+      const nativeDeletes = new Set(catalogue && !projected && Array.isArray(deletedIds)
         ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
         : []);
-      const prior = priorReports?.get(d.id)?.pages;
       if (prev) {
-        const result = mergeDoc(d.id, prev, d, catalogue, nativeDeletes);
+        const result = mergeDoc(d.id, prev, d, catalogue, nativeDeletes, observed);
         if (previouslyExcluded.has(d.id) && !priorExcluded?.get(d.id) && prev.parent !== result.parent) {
           // A sibling's stale location cannot lift an exclusion fence, even
           // when it also reports an unrelated edit with a newer clock.
@@ -5508,7 +5620,11 @@ export class CloudStore {
         // same tablet reports a valid replacement along with its tombstone.
         const committed = new Set(retired.get(d.id));
         const accepted = new Set([...nativeDeletes].filter(id => committed.has(id)));
-        reportedCatalogues.set(d.id, mergeNotebookCatalogue(prior ?? [], catalogue, prior, new Set(), accepted));
+        const reported = mergeNotebookCatalogue(observed ?? [], catalogue, observed, new Set(), accepted);
+        reportedCatalogues.set(d.id, reported);
+        if (projected && reported.length === catalogue.length && reported.every((id, i) => id === catalogue[i])) {
+          acceptedProjections?.push(d.id);
+        }
       } else if (prior) {
         reportedCatalogues.set(d.id, prior);
       }
@@ -5584,7 +5700,7 @@ export class CloudStore {
       //
       // create:true docs stay protected as before: web-created, not yet
       // materialized on this tablet, absent by definition.
-      const manifest = this.deviceManifest(userId, deviceKey);
+      const manifest = partial ? undefined : this.deviceManifest(userId, deviceKey);
       // NO upgrade seeding (re-audit panel): seeding a fresh manifest from
       // the full cloud tree let the FIRST post-upgrade push (the daemon's
       // startup push runs before any pull materializes sibling docs)
@@ -5599,7 +5715,7 @@ export class CloudStore {
       // tombstoning one would propagate a TRASH to the tablet that still
       // has it. Excluded absences drop the cloud row (the old hide
       // behavior); only non-excluded absences are real deletions.
-      for (const [id, doc] of [...merged.entries()]) {
+      if (manifest) for (const [id, doc] of [...merged.entries()]) {
         // A valid identity sidecar describes a present, filtered item.
         if (incomingIds.has(id) || excludedReports.has(id)) continue;
         // Imported PDFs retain create for sibling tablets even after the
@@ -5620,7 +5736,7 @@ export class CloudStore {
         userId,
         deviceKey,
         [...incomingIds],
-        reportedCatalogues, reportedMetadata,
+        reportedCatalogues, reportedMetadata, partial,
       );
     }
 
@@ -5673,6 +5789,18 @@ export class CloudStore {
     }]));
   }
 
+  deviceNotebookViews(user: string, device: string) {
+    const reports = this.deviceReports(user, device);
+    const retired = JSON.parse(this.db.query<{ pages: string }, [string]>(
+      "SELECT retired_notebook_pages AS pages FROM documents WHERE user_id=?",
+    ).get(user)?.pages ?? "{}") as Record<string, string[]>;
+    return new Map([...reports].flatMap(([doc, report]) => {
+      if (!report.pages) return [];
+      const dead = new Set(Object.hasOwn(retired, doc) ? retired[doc] : []);
+      return [[doc, { before: report.pages, retired: report.pages.filter(id => dead.has(id)) }]] as const;
+    }));
+  }
+
   /** True when ANY device's manifest contains this doc (device-backed). */
   docKnownToSomeDevice(userId: string, doc: string): boolean {
     const row = this.db
@@ -5699,14 +5827,17 @@ export class CloudStore {
     docs: string[],
     catalogues: Map<string, string[]>,
     metadata: Map<string, DeviceMetadataReport>,
+    partial: boolean,
   ): void {
     this.db.transaction(() => {
-      this.db.run(
+      if (!partial) this.db.run(
         "DELETE FROM device_doc_manifests WHERE user_id=? AND device=?",
         [userId, deviceKey],
       );
       const ins = this.db.query(
-        "INSERT OR IGNORE INTO device_doc_manifests (user_id, device, doc, page_catalogue, reported_metadata) VALUES (?,?,?,?,?)",
+        `INSERT INTO device_doc_manifests (user_id, device, doc, page_catalogue, reported_metadata) VALUES (?,?,?,?,?)
+         ON CONFLICT(user_id, device, doc) DO UPDATE SET
+           page_catalogue=excluded.page_catalogue, reported_metadata=excluded.reported_metadata`,
       );
       for (const d of docs) {
         const catalogue = catalogues.get(d);
@@ -5793,6 +5924,64 @@ export class CloudStore {
     return result;
   }
 
+  private resolveMovedInkErases(user: string, doc: string, page: string, ops: Uint8Array[]): Uint8Array[] {
+    if (!this.db.query("SELECT 1 FROM page_native_ink_reanchors WHERE user_id=? AND doc=? AND page=? LIMIT 1")
+      .get(user, doc, page)) return ops;
+    const aliases = this.db.query<{ author: string; clock: number; fingerprint: string | null }, [string, string, string, string]>(
+      `SELECT author, clock, fingerprint FROM page_native_ink_reanchors
+       WHERE user_id=? AND doc=? AND page=? AND source=? LIMIT 33`,
+    );
+    const successors = (ref: { author: string; clock: number }) =>
+      aliases.all(user, doc, page, itemRefKey({ authorUuid: ref.author, clock: ref.clock }));
+    let native: RmDocument | undefined;
+    let refs: RefResolver | undefined;
+    let scope: ReturnType<typeof nativeInkScope> | undefined;
+    return ops.map(wire => {
+      let op: Op;
+      try { op = decodeOp(wire); } catch { return wire; }
+      if (op?.op !== "tombstone" || !isExplicitInkRef(op.id) || successors(op.id).length === 0) return wire;
+      native ??= RmDocument.parse(this.reconstructDevicePage(user, doc, page, true).bytes);
+      refs ??= new RefResolver(native);
+      try {
+        scope ??= nativeInkScope(native);
+      } catch (cause) {
+        throw new UnsupportedEraseFold("unsupported native erase scene", { cause });
+      }
+      const resolve = (id: { author: string; clock: number }) => refs!.toId({ authorUuid: id.author, clock: id.clock });
+      const original = resolve(op.id);
+      if (original && scope.live(original)) return wire; // a later restore revives the original
+      const pending = [op.id];
+      const visited = new Set<string>();
+      let live: { author: string; clock: number } | undefined;
+      while (pending.length) {
+        const parent = pending.pop()!;
+        const parentId = resolve(parent);
+        for (const child of successors(parent)) {
+          const key = itemRefKey({ authorUuid: child.author, clock: child.clock });
+          if (visited.has(key) || visited.size >= 32 || child.clock <= parent.clock) {
+            throw new UnsupportedEraseFold("invalid native erase ancestry");
+          }
+          visited.add(key);
+          const id = resolve(child);
+          const item = id && native.findLineItem(id);
+          if (!item || !child.fingerprint) throw new UnsupportedEraseFold("native erase target is unverified");
+          if (!item.deletedLength && item.line) {
+            if (live || !parentId || !item.line.moveId || !crdtIdEquals(item.line.moveId, parentId) ||
+                scope.fingerprint(item) !== child.fingerprint) {
+              throw new UnsupportedEraseFold("native erase ancestry is ambiguous");
+            }
+            live = child;
+          } else if (item.deletedLength === 1 && !item.line) {
+            pending.push(child);
+          } else {
+            throw new UnsupportedEraseFold("native erase target is unverified");
+          }
+        }
+      }
+      return live ? encodeOp({ op: "tombstone", id: live }) : wire;
+    });
+  }
+
   private insertOps(
     user: string, doc: string, page: string, ops: Uint8Array[], author: string | null,
   ): { firstSeq: number; lastSeq: number } {
@@ -5800,7 +5989,6 @@ export class CloudStore {
       const last = this.latestOpSeq(user, doc, page);
       return { firstSeq: last, lastSeq: last };
     }
-    if (this.storageReserve) this.requireDatabaseHeadroom(ops.reduce((total, bytes) => total + bytes.length, 0));
     const ts = Date.now();
     const packed = this.opColumn === "stored_op";
     const insert = this.db.query(packed
@@ -5810,7 +5998,9 @@ export class CloudStore {
     let firstSeq = 0;
     let lastSeq = 0;
     this.db.transaction(() => {
-      for (const bytes of ops) {
+      const resolved = this.resolveMovedInkErases(user, doc, page, ops);
+      if (this.storageReserve) this.requireDatabaseHeadroom(resolved.reduce((total, bytes) => total + bytes.length, 0));
+      for (const bytes of resolved) {
         const stored = packed ? packOp(this.opColumn, bytes) : null;
         const seq = (stored ? insert.run(user, doc, page, stored.op, stored.rawLength, author, ts)
           : insert.run(user, doc, page, bytes, author, ts)).lastInsertRowid as number;

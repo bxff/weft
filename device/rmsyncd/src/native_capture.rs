@@ -15,13 +15,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+pub(crate) mod migration;
+
 pub(crate) const LIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const MANIFEST_NAME: &str = "capture.json";
 const READY_MANIFEST: &str = "ready.json";
 const INBOX_RESCAN: Duration = Duration::from_secs(5);
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -68,7 +70,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn uuid(value: &str) -> bool {
+pub(crate) fn uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -194,7 +196,7 @@ fn manifest_bytes(dir: &File, name: &OsStr, certify: bool) -> io::Result<Vec<u8>
 }
 
 /// Hash in chunks to bound memory even when several images accompany a page.
-fn hash_payload(
+pub(crate) fn hash_payload(
     input: &File,
     limit: u64,
     allow_empty: bool,
@@ -407,7 +409,15 @@ fn discard_draft<'a>(
     remove_at(parent, name, libc::AT_REMOVEDIR);
 }
 
-fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+pub(crate) fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    rename_entries(dir, from, to, false)
+}
+
+pub(crate) fn exchange_entries(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    rename_entries(dir, from, to, true)
+}
+
+fn rename_entries(dir: &File, from: &OsStr, to: &OsStr, swap: bool) -> io::Result<()> {
     let fd = dir.as_raw_fd();
     let from = CString::new(from.as_bytes())?;
     let to = CString::new(to.as_bytes())?;
@@ -420,16 +430,18 @@ fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
             from.as_ptr(),
             fd,
             to.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            if swap { libc::RENAME_EXCHANGE } else { libc::RENAME_NOREPLACE },
         )
     };
     // SAFETY: The directory fd stays open and both names are NUL-terminated.
     #[cfg(target_os = "macos")]
-    let result =
-        unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
+    let result = unsafe {
+        libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(),
+            if swap { libc::RENAME_SWAP } else { libc::RENAME_EXCL })
+    };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let result = {
-        let _ = (fd, from, to);
+        let _ = (fd, from, to, swap);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "exclusive directory rename is unavailable",
@@ -540,6 +552,49 @@ pub(crate) fn open_separate_capture_directory(path: &Path, native_root: &Path) -
     let directory = CaptureDirectory::open(path)?;
     check_roots(&[&directory], native_root)?;
     Ok(directory.file)
+}
+
+fn require_stock_working_path(path: &Path) -> io::Result<()> {
+    for dir in path.ancestors() {
+        for name in ["migration.json", "reconciliation.json"] {
+            match dir.join(name).symlink_metadata() {
+                Ok(_) => return Err(invalid("stock requires a working copy")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_stock_library(path: &Path, live: &Path) -> io::Result<(File, File)> {
+    require_stock_working_path(path)?;
+    let stock = CaptureDirectory::open(path)?;
+    let editor = CaptureDirectory::open(live)?;
+    if stock.path != path || editor.path != live {
+        return Err(invalid("stock and editor libraries require canonical paths"));
+    }
+    check_roots(&[&stock], live)?;
+    require_private(&stock.file, "stock working copy must be private")?;
+    mounts::require_same_mount(&editor.file, &stock.file)?;
+    let table = mounts::Table::open()?;
+    for root in [path, live] {
+        table.reject_mounts_below(root)?;
+    }
+    Ok((stock.file, editor.file))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_replica_state_roots(editor: &Path, stock: &Path, working: &Path) -> io::Result<()> {
+    let editor_dir = CaptureDirectory::open(editor)?;
+    let stock_dir = CaptureDirectory::open(stock)?;
+    let working = CaptureDirectory::open(working)?;
+    if editor_dir.path != editor || stock_dir.path != stock {
+        return Err(invalid("replica state directories require canonical paths"));
+    }
+    require_private(&stock_dir.file, "stock replica state must be private")?;
+    check_roots(&[&editor_dir, &stock_dir, &working], Path::new(LIVE_ROOT))
 }
 
 fn open_roots(input: &Path, spool: &Path, native_root: &Path) -> io::Result<CaptureRoots> {
@@ -1414,6 +1469,14 @@ mod mounts {
     }
 
     impl Table {
+        #[cfg(target_os = "linux")]
+        pub(super) fn reject_mounts_below(&self, path: &Path) -> io::Result<()> {
+            if self.mounts.iter().any(|mount| mount.point != path && mount.point.starts_with(path)) {
+                return Err(invalid("native library contains a separate mount"));
+            }
+            Ok(())
+        }
+
         #[cfg(target_os = "linux")]
         pub(super) fn open() -> io::Result<Self> {
             let root = mount_id(&directory(Path::new("/"))?)?;

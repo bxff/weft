@@ -13,6 +13,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 mod document_reload;
+mod page_catalogue;
+#[cfg(target_os = "linux")]
+mod qt_lock;
+pub(crate) use page_catalogue::{NotebookView, PageProjection};
 
 #[derive(Clone)]
 pub struct Store {
@@ -24,6 +28,9 @@ pub struct Store {
     /// .tree and the second clobbers the first's hash patch. Always taken AFTER
     /// the page lock (order page -> tree, no deadlock).
     tree_lock: Arc<Mutex<()>>,
+    stock_owns_index: bool,
+    #[cfg(target_os = "linux")]
+    editor_page_locks: bool,
     document_reloads: Option<document_reload::Queue>,
 }
 
@@ -180,8 +187,28 @@ impl Store {
             xochitl_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
             tree_lock: Arc::new(Mutex::new(())),
+            stock_owns_index: false,
+            #[cfg(target_os = "linux")]
+            editor_page_locks: false,
             document_reloads: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_stock_index(mut self) -> Self {
+        self.stock_owns_index = true;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_editor_page_locks(mut self) -> Self {
+        self.editor_page_locks = true;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lock_editor_page(&self, doc: &str) -> io::Result<Option<qt_lock::NotebookLocks>> {
+        self.editor_page_locks.then(|| qt_lock::NotebookLocks::acquire(doc)).transpose()
     }
 
     pub(crate) fn with_document_reload_queue(mut self, path: PathBuf) -> Self {
@@ -508,6 +535,8 @@ impl Store {
 
         let path = self.page_path(doc, page);
         let strict = record_install.is_some();
+        #[cfg(target_os = "linux")]
+        let native_locks = if strict { self.lock_editor_page(doc)? } else { None };
         let read_current = || match std::fs::read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if !strict || error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -537,6 +566,10 @@ impl Store {
                 if read_current()? != current_bytes {
                     return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "page changed before install"));
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(locks) = &native_locks {
+                    locks.verify()?;
+                }
                 Ok(())
             })?;
             sync_directory(&self.xochitl_dir)?;
@@ -552,6 +585,8 @@ impl Store {
     pub(crate) async fn certify_pulled_page(&self, doc: &str, page: &str, revision: &str) -> Result<String, WriteError> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
+        #[cfg(target_os = "linux")]
+        let _native_locks = self.lock_editor_page(doc)?;
         let (hash, _) = self.sync_installed_page(doc, page, revision)?;
         self.finish_page_write(doc, page, None, &hash).await;
         Ok(revision.to_owned())
@@ -562,6 +597,8 @@ impl Store {
     ) -> Result<(), WriteError> {
         let lock = self.page_lock(doc, page).await;
         let _guard = lock.lock().await;
+        #[cfg(target_os = "linux")]
+        let _native_locks = self.lock_editor_page(doc)?;
         let (hash, stamp) = self.sync_installed_page(doc, page, revision)?;
         let _tree_guard = self.tree_lock.lock().await;
         let path = self.page_path(doc, page);
@@ -616,6 +653,11 @@ impl Store {
     }
 
     async fn finish_page_write(&self, doc: &str, page: &str, old_hash: Option<&[u8; 32]>, new_hash: &[u8; 32]) {
+        // Stock computes its own hash and metadata changes before uploading
+        // from the private library. Only direct editor writes need a refresh.
+        if self.stock_owns_index {
+            return;
+        }
         let _tree_guard = self.tree_lock.lock().await;
         if let Err(e) = self.patch_tree(doc, page, old_hash, new_hash, None) {
             eprintln!("store: .tree patch skipped: {e}");
@@ -1794,6 +1836,27 @@ fn atomic_write_checked<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn paired_pull_respects_native_editor_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_owned()).with_editor_page_locks();
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+        let doc = id.trim();
+        let page = "21141ef3-d100-4f5c-bbe3-f9b506f90268";
+        let path = store.page_path(doc, page);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"old page").unwrap();
+        let lock_path = PathBuf::from(format!("/tmp/{doc}.lock"));
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path).unwrap();
+        let _editor_lock = tempfile::TempPath::try_from_path(lock_path).unwrap();
+        let result = store.write_pulled_page(doc, page, &sha256_hex(b"old page"), b"incoming", || {
+            panic!("a contended write must leave install state unchanged");
+        }).await;
+        assert!(matches!(result, Err(WriteError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock));
+        assert_eq!(std::fs::read(path).unwrap(), b"old page");
+    }
 
     #[test]
     fn cloud_document_refresh_survives_restart_and_coalesces_changed_paths() {

@@ -28,6 +28,11 @@ const record = (value: unknown): Record<string, unknown> | null =>
     : null;
 const hash = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 
+export function recoveryImageReferences(bytes: Uint8Array) {
+  return [...RmDocument.parse(bytes).tree().walk()]
+    .flatMap(([, item]) => item.kind === "image" ? [item.filename] : []);
+}
+
 function reject(message: string): never { throw new Error(message); }
 
 export function parseDuplicateRecovery(value: unknown) {
@@ -119,9 +124,7 @@ export function parseRecoveryImport(value: unknown): RecoveryImport {
       names.set(asset.name, asset.sha256);
       return { name: asset.name, bytes: readCanonicalBase64(asset.base64, asset.sha256) };
     });
-    const references = (bytes: Uint8Array) => [...RmDocument.parse(bytes).tree().walk()]
-      .flatMap(([, item]) => item.kind === "image" ? [item.filename] : []);
-    for (const filename of references(native)) {
+    for (const filename of recoveryImageReferences(native)) {
       if (!filename || !names.has(filename)) return reject("recovery checkpoint is missing a referenced image");
     }
     if (current && currentNative) {
@@ -134,7 +137,7 @@ export function parseRecoveryImport(value: unknown): RecoveryImport {
         }
         proof.set(asset.name, asset.sha256);
       }
-      for (const filename of references(currentNative)) {
+      for (const filename of recoveryImageReferences(currentNative)) {
         if (!filename || !proof.has(filename)) {
           return reject("current native references an unverified image; restore only the checkpoint instead");
         }

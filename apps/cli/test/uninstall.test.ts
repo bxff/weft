@@ -13,7 +13,7 @@ for (const scenario of ['start fails', 'wrong owner', 'ready']) {
             mock('ssh', `case "$1" in -fNM|-O) exit 0;; esac
 for arg do remote=$arg; done
 PATH="$MOCK_BIN" /bin/sh -c "$remote"`)
-            for (const name of ['mount', 'rm', 'sleep']) mock(name, 'exit 0')
+            for (const name of ['mount', 'rm', 'sleep', 'mkdir', 'rmdir']) mock(name, 'exit 0')
             mock('systemctl', `echo "$*" >> "$MOCK_BIN/calls"
 case "$1" in
     start) [ "$SCENARIO" != 'start fails' ] ;;

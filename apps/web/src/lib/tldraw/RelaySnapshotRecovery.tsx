@@ -62,7 +62,8 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
         setMessage(null)
         try {
             const bytes = await recovery.download(draft)
-            if (bytes && recovery.current()) downloadBytes(bytes, `${pageId}-${draft.id}.weft-snapshot`, 'application/octet-stream')
+            const suffix = draft.reason === 'stock-notebook' ? 'weft-recovery.json' : 'weft-snapshot'
+            if (bytes && recovery.current()) downloadBytes(bytes, `${pageId}-${draft.id}.${suffix}`, 'application/octet-stream')
         } catch {
             if (recovery.current()) setMessage('Could not download the relay snapshot draft.')
         } finally {
@@ -89,6 +90,19 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
         }
     }
 
+    async function restore(recovery: Recovery, draft: RelaySnapshotDraft) {
+        setBusy(true)
+        setMessage(null)
+        try {
+            const id = await recovery.restore(draft)
+            if (id && recovery.current()) setMessage('Recovered notebook saved in My files.')
+        } catch {
+            if (recovery.current()) setMessage('Could not restore the recovery notebook.')
+        } finally {
+            if (recovery.current()) setBusy(false)
+        }
+    }
+
     if (!client?.current() || (!busy && !message && !draftPage?.drafts.length && !draftPage?.nextBefore)) return null
     return (
         <section aria-label="Relay snapshot drafts">
@@ -97,6 +111,8 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
                 <p>
                     <time dateTime={new Date(draft.createdAt).toISOString()}>{new Date(draft.createdAt).toLocaleString()}</time>{' '}
                     <button type="button" disabled={busy} onClick={() => void download(client, draft)}>Download relay draft</button>{' '}
+                    {draft.reason === 'stock-notebook' && <button type="button" disabled={busy}
+                        onClick={() => void restore(client, draft)}>Restore as notebook</button>}{' '}
                     <button type="button" disabled={busy} onClick={() => setConfirming(draft.id)}>Remove relay draft</button>
                 </p>
                 {confirming === draft.id && <div role="group" aria-label="Confirm draft removal">

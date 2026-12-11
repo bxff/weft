@@ -90,6 +90,50 @@ function tabletDraw(rm: Uint8Array, line: Xy[], author = TABLET_AUTHOR): Uint8Ar
     return doc.serialize()
 }
 
+test('a stock observation can add ink to concurrent browser and editor work but cannot replace their basis', async () => {
+    const relay = startCloud({ port: 0 })
+    const store = relay.store
+    const token = store.mintDeviceToken(U, 'stock replica')
+    const draw = (x: number) => [{ x, y: 5 }, { x: x + 2, y: 30 }]
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    try {
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(tabletDraw(blank, draw(10))))
+        const base = store.reconstructDevicePage(U, D, P)
+        const web = webStroke(RmDocument.parse(base.bytes), { shapes: [] }, 'shape:browser', draw(20))
+        store.appendOps(U, D, P, web.map(encodeOp), 'web')
+        store.applyDevicePut(U, D, P, tabletDraw(base.bytes, draw(30)), base.revision)
+        const send = (body: Uint8Array, page = P, basis = base) => fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${page}/rm-observed`, {
+            method: 'PUT',
+            headers: {
+                'x-device-token': token, 'x-base-revision': basis.revision,
+                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(basis.bytes).digest('hex'),
+            },
+            body: Buffer.from(body),
+        })
+        const stock = tabletDraw(base.bytes, draw(40), '20000000-0000-4000-a000-000000000001')
+        const appended = await send(stock)
+        expect(appended.status).toBe(200)
+        expect(await appended.json()).toMatchObject({ merged: true })
+        const union = store.reconstructDevicePage(U, D, P)
+        expect(liveLines(union.bytes)).toBe(4)
+        const refused = await send(blank)
+        expect(refused.status).toBe(422)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(union)
+        const recoveryId = refused.headers.get('x-weft-snapshot-recovery-id')
+        expect(recoveryId).toBeString()
+        const draft = store.readLegacySnapshotRecovery(U, recoveryId!)!
+        expect(Buffer.from(decodeSnapshot(draft.bytes).rm)).toEqual(Buffer.from(blank))
+        expect((await send(blank)).headers.get('x-weft-snapshot-recovery-id')).toBe(recoveryId)
+        const legacy = `${P}-legacy`
+        store.putPage(U, D, legacy, '', base.bytes, 'test')
+        const legacyBasis = store.getPage(U, D, legacy)!
+        expect((await send(blank, legacy, legacyBasis)).status).toBe(422)
+        expect(store.getPage(U, D, legacy)).toEqual(legacyBasis)
+    } finally {
+        relay.stop()
+    }
+})
+
 test.each([
     ['native', false], ['browser', false], ['native', true], ['browser', true],
 ] as const)('a save cannot acknowledge different ink under an undone stroke ID (%s, duplicate=%s)', async (publisher, duplicate) => {

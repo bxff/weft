@@ -3,7 +3,7 @@ import {
   writeBlocks, type CrdtId, type LwwValue, type RmBlock, type SceneGroupItemBlock,
   type SceneLineItemBlock, type SceneTreeBlock, type TreeNodeBlock,
 } from "@weft/rm-format";
-import type { OpRef } from "@weft/sync-engine";
+import { idToOpRef, isExplicitInkRef, type OpRef } from "@weft/sync-engine";
 
 type SceneBlock = Extract<RmBlock, { itemId: CrdtId }>;
 type Remap = (id: CrdtId) => CrdtId;
@@ -150,10 +150,11 @@ function latestClock(doc: RmDocument, slot?: number): number {
   return latest;
 }
 
-function sceneOrder(doc: RmDocument): Map<string, string> {
+function sceneOrder(doc: RmDocument, visibleOnly = false): Map<string, string> {
   const root = doc.tree().root;
   const seenNodes = new Set([crdtIdKey(root.nodeId)]);
   const ordered = new Map<string, string>();
+  if (visibleOnly && root.visible?.value === false) return ordered;
   const iter = [root.children.entries()[Symbol.iterator]()];
   while (iter.length) {
     const step = iter.at(-1)!.next();
@@ -169,10 +170,110 @@ function sceneOrder(doc: RmDocument): Map<string, string> {
       const node = crdtIdKey(item.nodeId);
       requireProof(!seenNodes.has(node));
       seenNodes.add(node);
-      iter.push(item.children.entries()[Symbol.iterator]());
+      if (!visibleOnly || item.visible?.value !== false) iter.push(item.children.entries()[Symbol.iterator]());
     }
   }
   return ordered;
+}
+
+type InkRef = { author: string; clock: number };
+export type VerifiedInkMove = { source: InkRef; target: InkRef; fingerprint: string };
+
+export function nativeInkScope(doc: RmDocument) {
+  const scene = indexScene(doc);
+  const visible = sceneOrder(doc, true);
+  const authors = doc.authorTable();
+  const portable = (id: CrdtId) => idToOpRef(doc, id, authors);
+  const live = (id: CrdtId) => visible.get(crdtIdKey(id)) === "line";
+  const fingerprint = (item: SceneLineItemBlock): string | null => {
+    if (!item.line?.moveId || !live(item.itemId)) return null;
+    const key = crdtIdKey(item.parentId);
+    const anchor = scene.nodes.get(key), tree = scene.trees.get(key), link = scene.links.get(key);
+    if (!isObservedAnchor(anchor) || !tree || !link ||
+        !version(tree, 1, 1) || !tree.isUpdate || !isEndMarker(tree.nodeId) ||
+        !version(link, 1, 1) || link.extraValueData.length !== 0 ||
+        !crdtIdEquals(tree.parentId, link.parentId)) return null;
+    const layer = scene.links.get(crdtIdKey(link.parentId));
+    if (!layer || !crdtIdEquals(layer.parentId, ROOT_ID)) return null;
+    // Anchor clocks may advance on an ordinary save even when the visible
+    // anchor doesn't change. Bind the placement and stroke instead.
+    const topology = {
+      parent: portable(item.parentId), link: portable(link.itemId), layer: portable(link.parentId),
+      timestamp: portable(item.line.timestamp), source: portable(item.line.moveId),
+      anchor: portable(anchor.anchorId.value), anchorType: anchor.anchorType.value,
+      threshold: anchor.anchorThreshold.value, originX: anchor.anchorOriginX.value,
+    };
+    const payload = { ...item, itemId: ROOT_ID, parentId: ROOT_ID, leftId: ROOT_ID, rightId: ROOT_ID,
+      line: { ...item.line, timestamp: ROOT_ID, moveId: null },
+    };
+    return new Bun.CryptoHasher("sha256").update(JSON.stringify(topology)).update(writeBlocks([payload])).digest("hex");
+  };
+  return { scene, live, fingerprint };
+}
+
+function relocatedLine(source: SceneLineItemBlock, target: SceneLineItemBlock, originX: number): boolean {
+  const before = source.line, after = target.line;
+  if (!before?.points.length || !after || before.points.length !== after.points.length) return false;
+  const dy = after.points[0]!.y - before.points[0]!.y;
+  const translated = before.points.map(point => ({
+    ...point, x: Math.fround(point.x - originX), y: Math.fround(point.y + dy),
+  }));
+  // Compare the wire payload as well as the inverse translation. A large
+  // float32 offset must not be able to collapse distinct source samples.
+  return before.points.every((point, i) =>
+    Math.abs(after.points[i]!.x + originX - point.x) <= 1 / 1024 &&
+    Math.abs(after.points[i]!.y - dy - point.y) <= 1 / 1024)
+    && sameBlock({ ...target, version: source.version, extraData: source.extraData,
+      extraValueData: source.extraValueData,
+      line: { ...before, moveId: after.moveId, points: translated },
+    }, target);
+}
+
+/** Certify a tablet's move against the exact page it edited. A moveId in a
+ * snapshot alone cannot redirect an erase on the relay. */
+export function verifiedAnchoredMoves(before: RmDocument, after: RmDocument): VerifiedInkMove[] {
+  const candidates = after.blocks.filter((block): block is SceneLineItemBlock =>
+    block.type === "sceneLineItem" && block.deletedLength === 0 && block.line?.moveId != null);
+  if (candidates.length === 0) return [];
+  try {
+    const remap = retainedAuthorRefs(before, after);
+    const old = indexScene(before), { scene: next, fingerprint } = nativeInkScope(after);
+    const liveBefore = sceneOrder(before, true);
+    const sources = new Map<string, SceneLineItemBlock>();
+    for (const [id, item] of old.items) {
+      if (item.type === "sceneLineItem" && liveBefore.get(id) === "line") {
+        const layer = old.links.get(crdtIdKey(item.parentId));
+        if (layer && crdtIdEquals(layer.parentId, ROOT_ID) &&
+            sameBlock(remapScene(layer, remap), next.links.get(crdtIdKey(remap(item.parentId))))) {
+          sources.set(crdtIdKey(remap(item.itemId)), remapScene(item, remap));
+        }
+      }
+    }
+    const knownIds = new Set([...old.items.values()].map(item => crdtIdKey(remap(item.itemId))));
+    const groups = Map.groupBy(candidates, item => crdtIdKey(item.line!.moveId!));
+    const moves: VerifiedInkMove[] = [];
+    for (const [sourceKey, replacements] of groups) {
+      const item = replacements[0]!;
+      const targetKey = crdtIdKey(item.itemId);
+      const prior = sources.get(sourceKey);
+      const parent = crdtIdKey(item.parentId);
+      const anchor = next.nodes.get(parent), link = next.links.get(parent);
+      if (replacements.length !== 1 || !prior?.line ||
+          knownIds.has(targetKey) || item.itemId.part2 <= prior.itemId.part2 ||
+          item.itemId.part2 >= ANCHOR_TEXT_START.part2 ||
+          !isObservedAnchor(anchor) || !link || !crdtIdEquals(link.parentId, prior.parentId) ||
+          !sameBlock({ ...prior, deletedLength: 1, line: null }, next.items.get(sourceKey)) ||
+          !relocatedLine(prior, item, anchor.anchorOriginX.value)) continue;
+      const source = idToOpRef(after, prior.itemId), target = idToOpRef(after, item.itemId);
+      const verifiedFingerprint = fingerprint(item);
+      if (verifiedFingerprint && isExplicitInkRef(source) && isExplicitInkRef(target)) {
+        moves.push({ source, target, fingerprint: verifiedFingerprint });
+      }
+    }
+    return moves;
+  } catch {
+    return [];
+  }
 }
 
 function spliceIntoHead(blocks: readonly RmBlock[], changes: ReadonlyMap<RmBlock, RmBlock>, additions: readonly RmBlock[]) {

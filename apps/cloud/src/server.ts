@@ -40,7 +40,7 @@ import { accountDeletionConfig, startAccountDeletion } from "./account-deletion"
 import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
-import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
+import { parseDuplicateRecovery, parseRecoveryImport, recoveryImageReferences, type RecoveryImport } from "./recovery-import";
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateImportParent, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
@@ -51,6 +51,16 @@ import { Readable } from "node:stream";
 import { createBrotliCompress, createGzip, constants as zlib } from "node:zlib";
 import Negotiator from "negotiator";
 import type { ServerWebSocket } from "bun";
+
+function stockObservedAssets(bytes: Uint8Array): string[] | null {
+  try {
+    const names = [...new Set(recoveryImageReferences(bytes))];
+    return names.length <= 128 && names.every((name): name is string => name !== null && validAssetFilename(name))
+      ? names.sort() : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Per-connection WebSocket state: user plus whichever long-lived credential
  *  (if any) authenticated the socket, so a revoke can find and close it and
@@ -933,7 +943,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|overlay|native-branch|native-branch-v2)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
@@ -1387,9 +1397,16 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         const headers = { ...CORS, "cache-control": "no-store" };
         if (!token) return new Response(null, { status: 403, headers });
+        const replica = req.headers.get("x-weft-replica-token");
+        if (replica !== null && (replica === token || store.userForDeviceToken(replica) !== user)) {
+          return new Response(null, { status: 403, headers });
+        }
         const inventory = store.deviceInventoryState(user, token);
         if (!inventory) return new Response(null, { status: 401, headers });
-        return new Response(null, { status: 204, headers: { ...headers, "x-weft-inventory-revision": inventory.revision } });
+        return new Response(null, { status: 204, headers: {
+          ...headers, "x-weft-inventory-revision": inventory.revision,
+          ...(replica !== null && { "x-weft-replica-verified": "1" }),
+        } });
       }
       if (path === "/api/documents" && req.method === "GET") {
         // The DAEMON (device) needs the full authoritative tree (it manages it);
@@ -1409,6 +1426,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const availability = store.retentionStates(user);
           const key = deviceKeyOf(req);
           const manifest = key ? store.deviceManifest(user, key) : new Set();
+          const pageViews = key && req.headers.get("x-weft-page-catalogue") === "1"
+            ? store.deviceNotebookViews(user, key) : null;
           const parsed = JSON.parse(store.getDocuments(user)) as {
             documents?: Record<string, unknown>[];
           };
@@ -1420,6 +1439,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             if (Object.hasOwn(availability, id) || excluded.has(id)) {
               delete d.create;
               continue;
+            }
+            if (kind === "notebook" && d.deleted !== true && d.parent !== "trash" && pageViews?.has(id)) {
+              d.nativePageView = pageViews.get(id);
             }
             if (kind === "pdf" && d.create === true && (d.deleted === true || manifest.has(id) ||
                 d.pdfPageMapVerified !== true)) {
@@ -1466,8 +1488,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           headers: { ...headers, "content-encoding": encoding },
         });
       }
-      if (path === "/api/documents" && req.method === "PUT") {
+      const projectedInventory = path === "/api/documents-with-catalogue";
+      if ((path === "/api/documents" || projectedInventory) && (req.method === "PUT" || req.method === "PATCH")) {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const partial = req.method === "PATCH";
+        if ((partial || projectedInventory) && !token) return json({ error: "Device credential required" }, 403);
         const deviceKey = token ? deviceKeyOf(req) : null;
         // Legacy clients omit the base. Bind their authority to the revision
         // present before the body streams so an older inventory cannot use
@@ -1480,16 +1505,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const inventoryHeaders = (revision: string) => ({
           "cache-control": "no-store", "x-weft-inventory-revision": revision,
         });
-        if (inventory && (offeredBase === null ? inventory.requiresBase : offeredBase !== inventory.revision)) {
+        if (inventory && (offeredBase === null ? inventory.requiresBase || partial || projectedInventory : offeredBase !== inventory.revision)) {
           return json({ error: "stale-inventory" }, 409, inventoryHeaders(inventory.revision));
         }
         const body = await readJson(req, MAX_JSON, touchDevice);
         if ("error" in body) return body.error;
+        let acceptedProjections: string[] = [];
         let headers: Record<string, string> = {};
         if (token && deviceKey && inventory) {
           const result = store.commitDeviceInventory(
             user, token, deviceKey, inventory.revision, offeredBase, body.text,
-            freeWindow && req.headers.get("x-weft-sync-window") === "1",
+            freeWindow && req.headers.get("x-weft-sync-window") === "1", partial,
           );
           if (result.status === "closed") return json({ error: "account-closed" }, 410, deletionHeaders);
           if (result.status === "revoked") return json({ error: "unauthorized" }, 401);
@@ -1497,11 +1523,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             headers = inventoryHeaders(result.revision);
           }
           if (result.status === "stale") return json({ error: "stale-inventory" }, 409, headers);
+          if (result.status === "committed") acceptedProjections = result.acceptedProjections;
         } else {
           store.mergeDocuments(user, body.text, null);
         }
         emit(user, { type: "doc.list.changed" });
-        return json({ ok: true }, 200, headers);
+        return json({ ok: true, ...(projectedInventory && { acceptedProjections }) }, 200, headers);
       }
 
       if (path === "/api/recovery/duplicate" && req.method === "POST") {
@@ -2502,8 +2529,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
       }
 
-      const snapshotRecovery = /^\/api\/snapshot-recovery(?:\/([^/]+))?$/.exec(path);
-      if (snapshotRecovery && (req.method === "GET" || (req.method === "DELETE" && snapshotRecovery[1]))) {
+      const snapshotRecovery = /^\/api\/snapshot-recovery(?:\/([^/]+)(\/restore)?)?$/.exec(path);
+      if (snapshotRecovery && (snapshotRecovery[2] ? req.method === "POST"
+        : req.method === "GET" || (req.method === "DELETE" && snapshotRecovery[1]))) {
         const headers = { "cache-control": "private, no-store" };
         if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403, headers);
         const id = snapshotRecovery[1];
@@ -2516,9 +2544,34 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
           const draft = isAuthority(id) ? store.readLegacySnapshotRecovery(user, id) : null;
           if (!draft) return json({ error: "not found" }, 404, headers);
+          if (snapshotRecovery[2]) {
+            if (draft.reason !== "stock-notebook") return json({ error: "not found" }, 404, headers);
+            try {
+              const { notebook, pages } = parseRecoveryImport(JSON.parse(new TextDecoder().decode(draft.bytes)));
+              const page = pages[0];
+              if (pages.length !== 1 || !page || page.currentNative) {
+                return json({ error: "Invalid stock recovery page" }, 422, headers);
+              }
+              validateNative(page.native, false);
+              const imported = store.importDocument(user, {
+                name: notebook.name, parent: "", key: id, digest: draft.sha256, pageCount: 1,
+                prepare: () => () => ({ native: page.native, assets: page.assets }),
+              }, (parent, bytes) => {
+                const blocked = storageGuard(user, bytes, parent);
+                if (blocked) throw blocked;
+              });
+              if (imported.created) emit(user, { type: "doc.list.changed" });
+              return json({ id: imported.id }, imported.created ? 201 : 200, headers);
+            } catch (error) {
+              if (error instanceof Response) return error;
+              if (error instanceof ImportError) return json({ error: error.message }, error.status, headers);
+              throw error;
+            }
+          }
+          const suffix = draft.reason === "stock-notebook" ? "weft-recovery.json" : "weft-snapshot";
           return new Response(draft.bytes as unknown as BodyInit, { headers: {
             ...CORS, ...headers, "content-type": "application/octet-stream", etag: quoteEtag(draft.sha256),
-            "content-disposition": `attachment; filename="${id}.weft-snapshot"`,
+            "content-disposition": `attachment; filename="${id}.${suffix}"`,
           } });
         }
         const cursor = url.searchParams.get("before");
@@ -2918,11 +2971,52 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
       }
 
+      const observedRecovery = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/rm-observed-recovery$/.exec(path);
+      if (observedRecovery && req.method === "PUT") {
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        if (!token) return json({ error: "Device credential required" }, 403);
+        const { doc, page } = pageParams(observedRecovery);
+        const base = req.headers.get("x-base-revision");
+        if (base === null) return json({ error: "Missing recovery basis" }, 400);
+        const body = await readJson(req, MAX_JSON);
+        if ("error" in body) return body.error;
+        if (store.userForDeviceToken(token) !== user) return json({ error: "unauthorized" }, 401);
+        let bundle: RecoveryImport;
+        try {
+          const input = JSON.parse(body.text);
+          if (input?.sourceDoc !== doc || input?.sourcePage !== page || input?.baseRevision !== base) {
+            return json({ error: "Recovery bundle does not match its source page or basis" }, 400);
+          }
+          bundle = parseRecoveryImport(input);
+          const captured = bundle.pages[0];
+          if (bundle.notebook.id === doc || bundle.pages.length !== 1 || !captured ||
+              captured.id !== page || captured.currentNative ||
+              !captured.assets.length ||
+              new Set(recoveryImageReferences(captured.native)).size !== captured.assets.length) {
+            return json({ error: "Expected a recovery copy of this page and its referenced images" }, 400);
+          }
+        } catch {
+          return json({ error: "Invalid stock page recovery bundle" }, 400);
+        }
+        const excluded = excludedUpload(user, doc);
+        if (excluded) return excluded;
+        const saved = respondToAdmission(() => store.retainStockObservation(user, doc, page, base, {
+          notebook: new TextEncoder().encode(body.text),
+        }, bytes => {
+          const blocked = storageGuard(user, bytes, doc);
+          if (blocked) throw blocked;
+        }));
+        if (saved instanceof Response) return saved;
+        if (!saved) return json({ error: "unauthorized" }, 401);
+        return json({ recoveryId: saved, sha256: hash(new TextEncoder().encode(body.text)) }, 200, { "cache-control": "no-store" });
+      }
+
       if (pageMatch?.[3]) {
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
         const uploadBranch = kind === "native-branch" || scopedNative;
-        const historyUpload = kind === "rm-with-history";
+        const stockObservation = kind === "rm-observed";
+        const historyUpload = kind === "rm-with-history" || stockObservation;
         if (kind === "rm" || uploadBranch || historyUpload) {
           if (req.method === "GET" && (kind === "rm" || scopedNative)) {
             if (scopedNative) {
@@ -3024,6 +3118,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 (historyUpload || req.headers.get("x-weft-native-sync-proof") === "1")
               ? {
                 baseSha256: req.headers.get("x-weft-native-base-sha256"),
+                ...(stockObservation && { appendOnly: true }),
                 ...(historyToken && { historyToken }),
               }
               : undefined;
@@ -3047,13 +3142,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
+            const observedAssets = stockObservation ? stockObservedAssets(body.bytes) : null;
             // A tablet upload can spend time reading its body after authentication.
             const writeToken = branchToken ?? historyToken;
             if (writeToken && store.userForDeviceToken(writeToken) !== user) {
               return json({ error: "unauthorized" }, 401);
             }
             const sharedTablet = auth.via === "device" &&
-              (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
+              (stockObservation || store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
             // First upload (nothing to merge) is still a blob. The first
             // shared, changed write pins that exact common base before it
             // can be replaced. Single-tablet and opaque client paths stay as
@@ -3080,6 +3176,28 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                   // binds a new daemon's deferred pull to this exact relay head.
                   const currentRevision = store.isOpModePage(user, doc, page)
                     ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
+                  if (stockObservation) {
+                    if (!observedAssets || observedAssets.length) {
+                      return json({
+                        error: "Stock page recovery requires its images", reason: "missing-tablet-base", currentRevision,
+                        ...(observedAssets ? { recoveryAssets: observedAssets } : { recoveryUnavailable: true }),
+                      }, 422, proofHeaders);
+                    }
+                    let recoveryId: string | null;
+                    try {
+                      recoveryId = store.retainStockObservation(user, doc, page, base, { rm: body.bytes }, bytes => {
+                        const blocked = storageGuard(user, bytes, doc);
+                        if (blocked) throw blocked;
+                      });
+                    } catch (retentionError) {
+                      if (retentionError instanceof Response) return retentionError;
+                      throw retentionError;
+                    }
+                    if (!recoveryId) return json({ error: "unauthorized" }, 401);
+                    return json({
+                      error: "Stock page kept for review", reason: "missing-tablet-base", currentRevision, recoveryId,
+                    }, 422, { ...proofHeaders, "x-weft-snapshot-recovery-id": recoveryId });
+                  }
                   if (textRefusal) return json({ error: textRefusal, reason: textRefusal, currentRevision }, 422);
                   const missing = error instanceof SharedTabletBaseUnavailable;
                   return json({
@@ -3118,6 +3236,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               return json({
                 revision: result.revision, merged: result.merged,
                 ...("nativeSha256" in result && { nativeSha256: result.nativeSha256 }),
+                ...(stockObservation && { observedAssets }),
               }, 200, proofHeaders);
             }
             if (uploadBranch) return json({ error: "native-base-unproven" }, 422);
@@ -3156,6 +3275,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             return json({
               revision: result.revision,
               ...(nativeProof && { nativeSha256: result.revision }),
+              ...(stockObservation && { observedAssets }),
             }, 200, proofHeaders);
           }
         }

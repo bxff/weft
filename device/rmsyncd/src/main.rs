@@ -6,8 +6,12 @@ mod ab_survival;
 mod cloud;
 mod dbus;
 mod native_capture;
+#[cfg(target_os = "linux")]
+mod paired;
 mod recovery;
 mod server;
+#[cfg(target_os = "linux")]
+mod stock_worker;
 mod store;
 #[cfg(any(test, feature = "legacy-relay-updates"))]
 mod update;
@@ -156,6 +160,74 @@ async fn main() {
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
+    let live_root = Path::new(native_capture::LIVE_ROOT);
+    #[cfg(target_os = "linux")]
+    if flag("--check-paired-profile") {
+        let check = async {
+            let profile = arg("--check-paired-profile").ok_or("missing paired profile")?;
+            let config = arg("--cloud-config").ok_or("missing editor pairing")?;
+            if flag("--no-dbus") || flag("--stock-sync-binary") || xochitl_dir != live_root
+                || dbus::Profile::detect(Path::new("/usr/bin/rm-sync"))? != dbus::Profile::Current
+            {
+                return Err("paired sync requires the live tablet and current firmware interface".into());
+            }
+            paired::Profile::load(Path::new(&profile))?
+                .check(live_root, Path::new(&config), flag("--require-paired-seed"))
+                .await
+        }.await;
+        match check {
+            Ok(()) => println!("weft-paired-profile=v1"),
+            Err(error) => {
+                eprintln!("paired sync preflight: {error}");
+                std::process::exit(78);
+            }
+        }
+        return;
+    }
+    if flag("--prepare-paired-migration") {
+        if flag("--paired-profile")
+            || flag("--stage-native-capture")
+            || flag("--watch-native-captures")
+            || flag("--receive-native-capture")
+            || flag("--publish-native-branch")
+        {
+            eprintln!("Paired migration preparation is a separate command");
+            std::process::exit(2);
+        }
+        let (Some(output), Some(editor), Some(stock), Some(id)) = (
+            arg("--prepare-paired-migration"),
+            arg("--editor-snapshot"),
+            arg("--stock-snapshot"),
+            arg("--migration-id"),
+        ) else {
+            eprintln!("Usage: rmsyncd --prepare-paired-migration DIRECTORY --editor-snapshot DIRECTORY --stock-snapshot DIRECTORY --migration-id UUID [--stock-working DIRECTORY]");
+            std::process::exit(2);
+        };
+        let stock_working = arg("--stock-working");
+        if flag("--stock-working") && stock_working.is_none() {
+            eprintln!("--stock-working requires a directory");
+            std::process::exit(2);
+        }
+        match native_capture::migration::prepare(
+            Path::new(&output),
+            Path::new(&editor),
+            Path::new(&stock),
+            &xochitl_dir,
+            &id,
+        ).and_then(|mut receipt| {
+            if let Some(working) = stock_working {
+                receipt.stage_stock(Path::new(&working), Path::new(&editor), Path::new(&stock), &xochitl_dir)?;
+            }
+            Ok(receipt)
+        }) {
+            Ok(receipt) => println!("{}", serde_json::json!(receipt)),
+            Err(error) => {
+                eprintln!("paired migration: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if flag("--stage-native-capture") {
         if flag("--watch-native-captures")
             || flag("--receive-native-capture")
@@ -274,7 +346,6 @@ async fn main() {
 
     // A second apparent store could reference the live library through
     // descendants. Keep the headless development entry point off tablets.
-    let live_root = Path::new(native_capture::LIVE_ROOT);
     let on_tablet = xochitl_dir == live_root
         || !std::fs::symlink_metadata(live_root)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
@@ -292,6 +363,44 @@ async fn main() {
         .trim()
         .to_string();
 
+    #[cfg(target_os = "linux")]
+    let paired = match arg("--paired-profile") {
+        Some(path) if !no_dbus && stock_override.is_none() && xochitl_dir == live_root => {
+            let opened = paired::Profile::load(Path::new(&path)).and_then(|profile| {
+                let peer = std::sync::Arc::new(paired::Peer::open(&profile, live_root)?);
+                Ok((profile, peer))
+            });
+            match opened {
+                Ok(profile) => Some(profile),
+                Err(error) => {
+                    eprintln!("paired sync: {error}");
+                    std::process::exit(78);
+                }
+            }
+        }
+        _ if flag("--paired-profile") => {
+            eprintln!("paired sync: a profile requires the live tablet service");
+            std::process::exit(78);
+        }
+        _ => None,
+    };
+    let cloud_config_path = PathBuf::from(
+        arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
+    );
+    #[cfg(target_os = "linux")]
+    let config = if let Some((profile, _)) = &paired {
+        match profile.editor_config(&cloud_config_path) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                eprintln!("paired sync: {error}");
+                std::process::exit(78);
+            }
+        }
+    } else {
+        cloud::load_config(&cloud_config_path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let config = cloud::load_config(&cloud_config_path);
     let dbus = if no_dbus {
         None
     } else {
@@ -309,7 +418,19 @@ async fn main() {
             eprintln!("rmsyncd: tablet sync held because rm-sync.service is not confirmed masked and inactive");
             std::process::exit(78);
         }
-        match dbus::start(profile).await {
+        #[cfg(target_os = "linux")]
+        let service = if let Some((_, peer)) = &paired {
+            if profile != dbus::Profile::Current {
+                eprintln!("paired sync: unsupported editor protocol");
+                std::process::exit(78);
+            }
+            dbus::start_paired(peer.clone()).await
+        } else {
+            dbus::start(profile).await
+        };
+        #[cfg(not(target_os = "linux"))]
+        let service = dbus::start(profile).await;
+        match service {
             Ok(conn) => Some(conn),
             Err(error) => {
                 eprintln!("rmsyncd: cannot claim the editor D-Bus service: {error}");
@@ -357,17 +478,30 @@ async fn main() {
     };
 
     // cloud sync (enabled by `weft link` writing cloud.json)
-    let cloud_config_path = PathBuf::from(
-        arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
-    );
-    if let Some(config) = cloud::load_config(&cloud_config_path) {
-        let state_path = cloud_config_path.with_file_name("cloud-state.json");
-        #[cfg(feature = "legacy-relay-updates")]
-        let update_config = config.clone();
-        cloud::spawn(state.clone(), config, state_path);
+    let state_path = cloud_config_path.with_file_name("cloud-state.json");
+    #[cfg(target_os = "linux")]
+    let stock_watcher = if let Some((profile, peer)) = paired {
+        let Some(config) = config.clone() else {
+            eprintln!("paired sync: Weft pairing is missing");
+            std::process::exit(78);
+        };
+        match profile.attach(peer, state.clone(), config, state_path.clone()).await {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                eprintln!("paired sync: {error}");
+                std::process::exit(78);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let stock_watcher = None::<notify::RecommendedWatcher>;
+    if let Some(config) = config.filter(|_| stock_watcher.is_none()) {
         // Keep the legacy relay updater for source/relay builds only.
         #[cfg(feature = "legacy-relay-updates")]
-        update::spawn(update_config);
+        update::spawn(config.clone());
+        cloud::spawn(state.clone(), config, state_path);
     }
 
     // A/B firmware-update survival (opt-in, off until device-verified on a real
