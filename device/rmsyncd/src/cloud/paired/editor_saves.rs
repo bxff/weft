@@ -21,7 +21,6 @@ use crate::store::FileStamp;
 mod moves;
 pub(super) use moves::Moves;
 
-const MAX_DIRECTORIES: usize = 128;
 const MAX_FILES: usize = 32;
 const MAX_PAGE: u64 = 32 << 20;
 const EVENT_SIZE: usize = size_of::<libc::fanotify_event_metadata>();
@@ -74,9 +73,8 @@ impl EditorSaves {
             }
             self.unwatch(directory)?;
         }
-        if self.directories.len() >= MAX_DIRECTORIES {
-            return Err(io::Error::other("too many active editor save directories"));
-        }
+        // Kernel mark and descriptor limits govern capacity. Retain the open
+        // directory so a replacement inode cannot stand in for this watch.
         self.mark(&file, libc::FAN_MARK_ADD)?;
         self.directories.insert(directory.to_owned(), file);
         Ok(())
@@ -274,4 +272,60 @@ fn read_batch(file: &File) -> io::Result<Batch> {
         }
     }
     Ok(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn editor_save_watches_cover_a_large_library() {
+        let mut saves = match EditorSaves::new() {
+            Ok(saves) => saves,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("editor save watcher test requires fanotify permission");
+                return;
+            }
+            Err(error) => panic!("could not open the editor save watcher: {error}"),
+        };
+        let count = std::env::var("WEFT_TEST_SAVE_DIRECTORIES")
+            .ok()
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or(256);
+        assert!(count > 128);
+        let library = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        for index in 0..count {
+            let directory = library.path().join(index.to_string());
+            fs::create_dir(&directory).unwrap();
+            saves.watch(&directory).unwrap();
+        }
+        eprintln!(
+            "armed {count} editor directories in {:?}",
+            started.elapsed()
+        );
+
+        let last_doc = (count - 1).to_string();
+        let directory = library.path().join(&last_doc);
+        let temp = directory.join("final-page.rm.tmp");
+        fs::write(&temp, b"last notebook").unwrap();
+        fs::rename(temp, directory.join("final-page.rm")).unwrap();
+
+        let batch = tokio::time::timeout(Duration::from_secs(2), saves.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut retained = Vec::new();
+        assert!(!saves.captures(
+            batch,
+            |pid| u32::try_from(pid) == Ok(std::process::id()),
+            |doc, page| doc == last_doc && page == "final-page",
+            |save| {
+                assert!(save.named_generation.is_some());
+                retained.push(save.bytes);
+                Ok(())
+            },
+        ));
+        assert_eq!(retained, vec![b"last notebook".to_vec()]);
+    }
 }

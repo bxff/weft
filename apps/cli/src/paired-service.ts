@@ -14,6 +14,8 @@ After=dbus.service home.mount`
         ? `Type=notify
 NotifyAccess=main
 ExecStart=${deployment}/rmsyncd --paired-profile ${deployment}/profile.json
+# The editor save observer pins one descriptor per watched notebook.
+LimitNOFILE=32768:524288
 TimeoutStartSec=90
 TimeoutStopSec=25
 KillMode=mixed`

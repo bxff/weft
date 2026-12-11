@@ -777,7 +777,7 @@ impl<'a> Publisher<'a> {
         };
         let document = store.xochitl_dir.join(doc);
         let Some(saves) = &mut self.saves else { return Ok(false) };
-        if saves.watch(&document).is_err() { return Ok(false); }
+        saves.watch(&document)?;
         let Some(moves) = &self.moves else {
             self.unwatch_idle(store, doc);
             return Ok(false);
