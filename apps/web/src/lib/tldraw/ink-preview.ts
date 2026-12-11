@@ -116,12 +116,12 @@ export function inkPreview(canvas: HTMLCanvasElement) {
         const tex = layer.image instanceof HTMLCanvasElement ? detail : overview
         gl.activeTexture(gl.TEXTURE0)
         gl.bindTexture(gl.TEXTURE_2D, tex)
-        if (uploaded.get(tex) !== from) {
+        if (uploaded.get(tex) !== layer.view) {
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, layer.image)
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
             if (gl.getError() !== gl.NO_ERROR) return false
-            uploaded.set(tex, from)
+            uploaded.set(tex, layer.view)
         }
         for (let i = 0; i < 2; i++) {
             const horizontal = i === 0
