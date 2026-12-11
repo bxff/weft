@@ -69,6 +69,9 @@ pub(super) async fn materialize(
     )
     .ok_or_else(|| io::Error::other("invalid native page order"))?;
 
+    if !regular_exists(&metadata_path)? && !store.can_apply_parent(id, &pdf.parent) {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "native PDF destination is unavailable"));
+    }
     let directory = root.join(id);
     match fs::create_dir(&directory) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -137,7 +140,7 @@ pub(super) async fn materialize(
         return Ok(false);
     }
     if !owned {
-        install_new(&directory, &provenance, pdf.imported_pdf_sha256.as_bytes())?;
+        install_new(&directory, &provenance, pdf.imported_pdf_sha256.as_bytes(), || Ok(()))?;
         sync_directory(&directory)?;
         sync_directory(root)?;
     }
@@ -149,13 +152,19 @@ pub(super) async fn materialize(
         // the current reviewed catalogue rather than stranding a partial PDF.
         crate::store::atomic_write_durable(&content_path, &catalogue)?;
     } else {
-        install_new(root, &content_path, &catalogue)?;
+        install_new(root, &content_path, &catalogue, || Ok(()))?;
     }
     // Persist both backing files and the page directory before exposing the
     // metadata filename watched by xochitl. A retry either verifies or creates.
     sync_directory(root)?;
     store.record_document_reload(id, false)?;
-    install_new(root, &metadata_path, &serde_json::to_vec(&metadata)?)?;
+    install_new(root, &metadata_path, &serde_json::to_vec(&metadata)?, || {
+        if store.can_apply_parent(id, &pdf.parent) {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "native PDF destination is unavailable"))
+        }
+    })?;
     sync_directory(root)?;
     Ok(true)
 }
@@ -180,10 +189,16 @@ fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn install_new(directory: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn install_new(
+    directory: &Path,
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mut staged = tempfile::NamedTempFile::new_in(directory)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
+    check()?;
     staged.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(())
 }

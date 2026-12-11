@@ -5,11 +5,11 @@ description: Check a save, recover a draft, or download your notes.
 
 ## Did my edit sync?
 
-**Cloud synced** means the browser has uploaded your edits. Open the page on the tablet to check that it received them.
+**Cloud synced** means your browser uploaded the edit. Open the page on your tablet to see if it arrived.
 
-Offline edits stay in the browser where you made them until it reconnects. If you see **Retry local save**, keep the tab open and retry. Closing it now could lose the edit.
-
-If another device changed your typed text, choose **Copy draft** before discarding it. You can paste the parts you want into the current page.
+- **Offline.** Your edits stay in this browser and upload when it reconnects.
+- **Retry local save.** Keep the tab open and retry to avoid losing the edit.
+- **Text conflict.** Choose **Copy draft** before discarding your draft. Paste what you want to keep into the current page.
 
 ## Restore a page
 
@@ -17,6 +17,5 @@ Open **History** and select the version you want. Restoring it adds a new entry 
 
 ## Download your notes
 
-To save one page, choose **Download .rm (reMarkable)** from the editor menu. Linked images live in separate files.
-
-If **Download synced notebooks** appears in your hosted account’s [Settings](/settings), use it to export your library with its available files. The export skips trash, excluded notebooks, tablet-only files, and edit history.
+- **One page.** Choose **Download .rm (reMarkable)** in the editor menu. Linked images are stored separately.
+- **Synced library.** On hosted Weft, use **Export** in [Settings](/settings) to download your visible synced notebooks, browser edits, and available files. The export skips trash, excluded notebooks, tablet-only files, and edit history.

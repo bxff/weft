@@ -47,11 +47,39 @@ export function accountRetentionTables(db: Database): "document_retention"[] {
     ? ["document_retention"] : [];
 }
 
+// A relay rolled back after paired sync still owns these rows.
+const NATIVE_INK_TABLES = [
+  "page_native_ink_origin_receipts", "page_native_ink_origin_seen", "page_native_ink_reanchors",
+  "page_native_ink_origin_bases", "page_native_ink_origins",
+] as const;
+type NativeInkTable = typeof NATIVE_INK_TABLES[number];
+
+export function accountNativeInkTables(db: Database): NativeInkTable[] {
+  return NATIVE_INK_TABLES.filter(table => {
+    const info = db.query<{ type: string; wr: number; sql: string | null }, [string]>(
+      `SELECT type, wr, (SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=entry.name) AS sql
+       FROM pragma_table_list AS entry WHERE schema='main' AND name=?`,
+    ).get(table);
+    if (!info) return false;
+    const key = db.query<{ name: string; type: string; nn: number }, [string]>(
+      `SELECT name, type, "notnull" AS nn FROM pragma_table_xinfo(?, 'main')
+       WHERE pk BETWEEN 1 AND 3 AND hidden=0 ORDER BY pk`,
+    ).all(table);
+    const names = ["user_id", "doc", "page"];
+    if (info.type !== "table" || !info.wr || !info.sql || /\bcollate\b/i.test(info.sql) || key.length !== names.length ||
+        key.some((column, i) => column.name !== names[i] || column.type !== "TEXT" || column.nn !== 1) ||
+        db.query("SELECT 1 FROM pragma_foreign_key_list(?, 'main')").get(table)) {
+      throw new Error("Relay native ink schema changed; review account purge inventory");
+    }
+    return true;
+  });
+}
+
 const REQUIRED_TABLES = [...ACCOUNT_PURGE_ORDER, "config"];
-const TABLES = new Set<string>([...REQUIRED_TABLES, ...RECEIPT_NAMES, "document_retention", "account_purge_fences", "account_purge_files", "account_manual_deletions"]);
+const TABLES = new Set<string>([...REQUIRED_TABLES, ...RECEIPT_NAMES, ...NATIVE_INK_TABLES, "document_retention", "account_purge_fences", "account_purge_files", "account_manual_deletions"]);
 
 interface RelayAccountPurgePlan {
-  rows: ReadonlyArray<{ table: typeof ACCOUNT_PURGE_ORDER[number] | ReceiptTable | "document_retention"; count: number }>;
+  rows: ReadonlyArray<{ table: typeof ACCOUNT_PURGE_ORDER[number] | ReceiptTable | NativeInkTable | "document_retention"; count: number }>;
   blobs: ReadonlyArray<{ folder: "" | "snapshots" | "capsules"; name: string }>;
 }
 
@@ -72,7 +100,7 @@ export function planRelayAccountPurge(db: Database, userId: string): RelayAccoun
 
     // Run after parent page history so trigger-owned receipts go first, then
     // explicitly sweep orphan receipts whose page stream is already absent.
-    const rows = [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountRetentionTables(db)].map(table => ({
+    const rows = [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountNativeInkTables(db), ...accountRetentionTables(db)].map(table => ({
       table,
       count: db.query<{ count: number }, [string]>(
         `SELECT COUNT(*) AS count FROM ${table} WHERE user_id = ?`,

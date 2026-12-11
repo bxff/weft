@@ -2,16 +2,19 @@
     import { onMount } from 'svelte'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
+    import ShellCommand from '$lib/components/ShellCommand.svelte'
     import TabletBackup from '$lib/components/TabletBackup.svelte'
+    import PaperProSetupTour from '$lib/components/PaperProSetupTour.svelte'
     import { connection } from '$lib/settings'
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import { authHeaders } from '$lib/authedAsset'
 
     // Browsers can't SSH: the wizard emits one command that installs the daemon
     // and connects the tablet to the account (no separate pair step).
-    let host = $state('10.11.99.1')
+    const usbHost = '10.11.99.1'
     let copied = $state(false)
     let backupConfirmed = $state(false)
+    let legacyTablet = $state(false)
     // Setup parameters (map 1:1 to weft CLI flags).
     let autoUpdate = $state(true) //   --no-auto-reinstall when off: boot-guard self-heal after OTA
     // --store-timeout -> XOCHITL_STORE_TIMEOUT (xochitl.service drop-in): how
@@ -78,7 +81,8 @@
     }
 
     const command = $derived(
-        `bunx @bxff/weft setup --host root@${host} --cloud ${server || '<your-server>'}` +
+        ('bunx @bxff/weft setup' + (legacyTablet ? ' --experimental-rm2' : '')) +
+            ` --host root@${usbHost} --cloud ${server || '<your-server>'}` +
             ` --token ${token ?? '<TOKEN>'} --store-timeout ${storeTimeout}` +
             (autoUpdate ? '' : ' --no-auto-reinstall'),
     )
@@ -90,7 +94,7 @@
             setTimeout(() => (copied = false), 1500)
         } catch {
             const range = document.createRange()
-            const el = document.querySelector('code.installer-cmd')
+            const el = document.querySelector('.installer-cmd code')
             if (el) {
                 range.selectNodeContents(el)
                 getSelection()?.removeAllRanges()
@@ -103,29 +107,27 @@
 <div class="mx-auto max-w-[1280px] p-4">
     <SiteHeader />
 
-    <main class="mt-4">
-        <h1 class="setup-title">Set up your reMarkable</h1>
+    <main class="setup-shell wf-content-column">
+        <header class="setup-header">
+            <h1 class="wf-page-title">Set up your reMarkable</h1>
+        </header>
 
-        <p class="my-4">
-            Install the sync agent on your tablet to open and edit its notebooks in the browser.
-            You’ll need a computer and a USB data cable.
-        </p>
+        {#if legacyTablet}
+            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> Connect directly over USB and SSH. No Developer Mode or factory reset is required. We recommend backing up your notebooks before installing Weft. Support is experimental and hasn’t been tested on these models (yet).
+                <button type="button" class="wf-link cursor-pointer" onclick={() => (legacyTablet = false)}>Switch to Paper Pro instructions</button>
+            </p>
+        {:else}
+            <p class="setup-note"><strong>Paper Pro</strong> is the tablet tested for this guide. Back up first: enabling Developer Mode erases the tablet.</p>
+            <p class="setup-note"><strong>reMarkable 1 or 2:</strong> No Developer Mode or factory reset is required. A backup is recommended, not required. Weft support is experimental and hasn’t been tested on these models (yet).
+                <a href="#connect" class="wf-link" onclick={() => { legacyTablet = true; backupConfirmed = false }}>Go to SSH setup</a>.
+            </p>
+        {/if}
+        <p class="setup-note"><strong>Paper Pro Move and Paper Pure:</strong> Not yet tested with Weft. Enabling Developer Mode erases these tablets too.</p>
 
-        <p class="my-4">
-            <span style="color: var(--gray-b)">Supported today: reMarkable Paper Pro.</span>
-            reMarkable 1 and 2 have experimental builds that haven't been verified on real
-            hardware yet: the installer asks for an explicit
-            <code class="wf-icode">--experimental-rm2</code> flag, and if the firmware looks
-            incompatible weft refuses to take over sync and leaves the tablet stock. On rM1/2
-            there's no developer mode and nothing gets erased; the SSH password is already on
-            the device under Settings &rsaquo; Help &rsaquo; Copyrights and licenses.
-        </p>
-
-        <h2 class="setup-step">1. Get ready on your computer.</h2>
+        <h2 id="prepare" class="setup-step">1. Get ready on your computer.</h2>
         <p class="mt-2 mb-4">
-            Check that <code class="wf-icode">bunx --version</code> and <code class="wf-icode">ssh -V</code>
-            work in your terminal. You'll need <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
-            and the OpenSSH client. Sign in and generate your setup command before changing anything on the tablet.
+            Install <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
+            and make sure OpenSSH is available. Sign in and generate your setup command.
         </p>
 
         <p class="my-2 text-[13px]" style="color: var(--gray-7)">
@@ -138,11 +140,14 @@
             {/if}
         </p>
 
-        <p class="my-4">
-            If you connect to hosted Weft, the tablet sends synced notebooks and related files
-            to the weft.page relay. Hosted sync is not end-to-end encrypted.
-            Read the <a href="/privacy" class="wf-link">Privacy Notice</a> before connecting.
-        </p>
+        {#if hostedPairing}
+            <p class="my-4">
+                Hosted Weft stores your synced files on its relay. Sync is not end-to-end encrypted.
+                See the <a href="/privacy" class="wf-link">Privacy Notice</a>.
+            </p>
+        {:else if window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'}
+            <p class="my-4">Using hosted Weft? <a href="https://weft.page/install" class="wf-link">Open the hosted setup guide</a> to sign in with your Weft account.</p>
+        {/if}
 
         {#if !ready}
             <p class="my-2 text-[13px] text-gray-7">Checking whether you're signed in…</p>
@@ -150,14 +155,19 @@
             <div class="my-3 flex flex-wrap items-center gap-3">
                 <button type="button" class="wf-cta" onclick={() => void signIn('/install')}>Sign in or sign up</button>
                 <span class="text-[13px]" style="color: var(--gray-7)">
-                    to prepare your setup command.
+                    {hostedPairing ? 'with your Weft account to prepare your setup command.' : 'to prepare your setup command.'}
                 </span>
+            </div>
+        {:else if !token && !userLabel && hostedPairing}
+            <div class="my-3 flex flex-wrap items-center gap-3">
+                <a href="https://weft.page/install" class="wf-cta">Open hosted setup</a>
+                <span class="text-[13px]" style="color: var(--gray-7)">to sign in with your Weft account.</span>
             </div>
         {:else if !token && !userLabel}
             <div class="my-3 flex flex-wrap items-center gap-3">
                 <a href="/login?next=/install" class="wf-cta">Log in</a>
                 <span class="text-[13px]" style="color: var(--gray-7)">
-                    to your self-hosted server to prepare your setup command.
+                    to prepare your setup command for the server shown above.
                 </span>
             </div>
         {:else if !token}
@@ -181,103 +191,139 @@
             {#if mintError}<p role="alert" class="my-2 text-[13px]" style="color: var(--red)">{mintError}</p>{/if}
         {:else}
             <p class="my-2 text-[12px]" style="color: var(--gray-6)">
-                Command ready. Back up your notebooks before enabling Developer Mode on Paper Pro.
+                Command ready.
             </p>
         {/if}
 
+        {#if !legacyTablet}
         <TabletBackup bind:acknowledged={backupConfirmed} />
 
-        {#if token && backupConfirmed}
+        <section id="developer-mode" class="setup-reset" aria-label="Developer Mode">
             <h2 class="setup-step">3. Enable Developer Mode on Paper Pro.</h2>
-            <p class="mt-2 mb-4">
-                Open <span style="color: var(--gray-b)">Settings › General › Paper Tablet › Software › Advanced</span>
-                and turn on Developer Mode. <strong class="setup-warning">This factory-resets the device.</strong>
-                <a href="https://developer.remarkable.com/documentation/developer-mode" class="wf-link" target="_blank" rel="noreferrer">Developer Mode guide →</a>
+            <p class="mt-2 mb-3">
+                Already in Developer Mode? <a href="#connect" class="wf-link">Go to step 5</a>. <strong class="setup-warning">Turning it on factory-resets the tablet.</strong>
+                Verify your USB backup first. After the reset, <a href="#restore" class="wf-link">restore it in step 4</a>.
             </p>
-        {:else if backupConfirmed}
-            <p class="my-4">Generate the setup command above to see the Developer Mode steps.</p>
+            {#if !token || !backupConfirmed}
+                <p id="reset-preflight" class="my-2">Generate your setup command and complete the backup checklist before resetting.</p>
+            {/if}
+            <PaperProSetupTour label="Developer Mode screens" slides={[
+                { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
+                { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
+                { screen: 'general-software', caption: 'Open Software in General settings.' },
+                { screen: 'software-version', caption: 'Tap your current software version to show Advanced, if it isn’t visible.' },
+                { screen: 'software', caption: 'Turn on Advanced to reveal Developer mode.' },
+                { screen: 'software-advanced', caption: 'Tap Developer mode.' },
+            ]} />
+            <ol class="my-3 list-decimal space-y-1 pl-[3ch]" aria-label="Developer Mode reset instructions">
+                <li>Read the warning, then tap <strong>Accept</strong>.</li>
+                <li>Enter your tablet’s unlock passcode if asked.</li>
+                <li>If you can restore every notebook you need, tap <strong>Continue</strong> to reset and restart.</li>
+                <li>On the setup screen, tap <strong>Next</strong> and follow the setup assistant.</li>
+            </ol>
+            <p>
+                See <a href="https://support.remarkable.com/s/article/Developer-mode" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s instructions and reset screenshot</a>.
+            </p>
+        </section>
+
+        <h2 id="restore" class="setup-step">4. Restore and check your notebooks.</h2>
+        <p class="mt-2 mb-3">
+            If you reset the tablet, follow the setup assistant until My files appears. To restore
+            cloud-synced files, re-pair with the same <a href="https://support.remarkable.com/articles/Knowledge/Pair-your-reMarkable-with-the-cloud" class="wf-link" target="_blank" rel="noreferrer">reMarkable account</a>.
+            Reconnect USB, unlock the tablet, and turn the USB web interface back on in
+            <strong>Settings › General › Storage</strong>. Open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">10.11.99.1</a>
+            in your computer’s browser. Drag the <code class="wf-icode">.rmdoc</code> files for any missing notebooks
+            from your backup folder into that page. This uses reMarkable’s USB import (up to 100 MB per file),
+            not the Weft CLI.
+        </p>
+        <p class="my-2">
+            Open the restored notebooks on the tablet. Check their pages and ink before continuing.
+            Keep the backup on your computer.
+        </p>
+
         {/if}
 
-        <h2 class="setup-step">4. Get the SSH password.</h2>
+        <h2 id="connect" class="setup-step">{legacyTablet ? '2. Connect over SSH.' : '5. Connect the tablet over USB.'}</h2>
+        {#if legacyTablet}
+            <p class="mt-2 mb-4">
+                Connect the tablet with a USB data cable. On the tablet, open
+                <strong>Settings › Help › Copyrights and licenses</strong> and look under
+                <strong>GPLv3 Compliance</strong> for the SSH password. Keep it private.
+            </p>
+        {:else}
         <p class="mt-2 mb-4">
-            On Paper Pro, once developer mode is on, open
-            <span style="color: var(--gray-b)">Settings › General › Help › About › Copyrights and Licenses</span>
-            and find the SSH username and password under “General Information.”
+            Connect the tablet to your computer with a USB data cable and leave it connected.
         </p>
 
-        <h2 class="setup-step">5. Connect it to this computer.</h2>
         <p class="mt-2 mb-4">
-            Start with USB (<code class="wf-icode">10.11.99.1</code>). Only use the tablet's
-            Wi-Fi IP if SSH over Wi-Fi is already enabled. It is off by default on Paper Pro.
+            Open <strong>Settings › Help › Copyrights and licenses</strong> (under About).
+            Look for <strong>GPLv3 Compliance</strong> (General Information on some versions). Enter the password only when the installer asks for it.
         </p>
 
-        <label class="my-4 block">
-            <span class="text-gray-7">Tablet address</span>
-            <input
-                class="mt-1 block w-56 border px-3 py-1.5 text-sm outline-none focus:border-[var(--blue)]"
-                style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
-                bind:value={host}
-            />
-            <span class="mt-1 block text-[12px]" style="color: var(--gray-6)">
-                Pre-filled for USB ({host === '10.11.99.1' ? 'the standard address' : 'edited'}).
-                Only change it for Wi-Fi.
-            </span>
-        </label>
+        <PaperProSetupTour label="SSH password location" slides={[
+            { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
+            { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
+            { screen: 'general-help', caption: 'Open Help in the Settings sidebar.' },
+            { screen: 'help', caption: 'Under About, tap Copyrights and licenses.' },
+            { screen: 'ssh-compliance', caption: 'Find the SSH username and password under GPLv3 Compliance.' },
+        ]} />
 
-        <details class="setup-options">
-            <summary>Installer options</summary>
-            <div class="mt-3 flex flex-col gap-3 text-[14px]">
-                <label class="flex flex-wrap items-center gap-2.5">
-                    <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
-                    <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
-                </label>
-                <label class="flex flex-wrap items-center gap-2.5">
-                    <span style="color: var(--gray-b)">Tablet → web delay</span>
-                    <input
-                        type="number"
-                        bind:value={storeTimeout}
-                        min="500"
-                        step="100"
-                        class="w-20 border px-2 py-1 text-sm outline-none focus:border-[var(--blue)]"
-                        style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
-                    />
-                    <span style="color: var(--gray-b)">ms</span>
-                    <span class="text-[12px]" style="color: var(--gray-6)">(lower is faster but writes to the tablet more often, stock is 10s)</span>
-                </label>
-            </div>
-        </details>
+        {/if}
 
-        <h2 class="setup-step">6. Run the installer.</h2>
+        <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
+        {#if legacyTablet}
+            <p class="mt-2 mb-4">
+                This command uses the published Weft CLI and opts in to the experimental reMarkable 1/2 build.
+                If you self-host, your relay needs to serve the 32-bit ARM tablet binary.
+            </p>
+        {/if}
         <p class="mt-2 mb-4">
-            After a Paper Pro reset, restore your backup and check that your notebooks open.
-            Connect the tablet by USB and run the command in your terminal.
-            You'll be asked for the tablet's SSH password. Keep the command private: it contains
-            the tablet's sync credential.
+            Run this command in Terminal. Enter the tablet’s SSH password when asked.
+            Don’t share the command: it contains your tablet’s sync token.
         </p>
+
+        <div class="my-3 flex flex-col gap-2 text-[14px]">
+            <label class="flex flex-wrap items-center gap-2.5">
+                <input type="checkbox" bind:checked={autoUpdate} class="accent-[var(--blue)]" />
+                <span style="color: var(--gray-b)">Try to keep Weft after firmware updates</span>
+            </label>
+            <label class="flex flex-wrap items-center gap-2.5">
+                <span style="color: var(--gray-b)">Tablet → web delay</span>
+                <input
+                    type="number"
+                    bind:value={storeTimeout}
+                    min="500"
+                    step="100"
+                    class="w-20 border px-2 py-1 text-sm outline-none focus:border-[var(--blue)]"
+                    style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-1); color: var(--gray-b)"
+                />
+                <span style="color: var(--gray-b)">ms</span>
+                <span class="text-[12px]" style="color: var(--gray-6)">(lower is faster but writes to the tablet more often, stock is 10s)</span>
+            </label>
+        </div>
 
         <!-- The command is always visible; signing in just fills the <TOKEN>. -->
         <div class="my-4 flex min-w-0 items-start gap-3">
-            <code class="installer-cmd wf-code min-w-0 flex-1"><span class="line">{command}</span></code>
+            <ShellCommand {command} class="installer-cmd flex-1" />
             <button class="wf-link cursor-pointer disabled:opacity-40" onclick={copy} disabled={!token}>
                 {copied ? 'Copied!' : 'Copy'}
             </button>
         </div>
 
-        <h2 class="setup-step">7. Check your first sync.</h2>
+        <h2 id="first-sync" class="setup-step">{legacyTablet ? '4. Check your first sync.' : '7. Check your first sync.'}</h2>
         <p class="mt-2 mb-4">
-            When the installer finishes, keep the tablet awake and connected to Wi-Fi.
-            <a href="/library?setup=1" class="wf-link">Check your library</a> for notebooks.
-            Names can appear before their pages and files finish uploading.
+            Keep the tablet awake and able to reach your Weft server. <a href="/library?setup=1" class="wf-link">Check your library</a>.
+            Notebook names may appear first. Open a notebook and check that its pages and ink load.
         </p>
 
-        <h2 id="firmware-updates" class="setup-step">After a firmware update</h2>
+        <h2 id="firmware-updates" class="setup-step">Automatic firmware updates</h2>
         <p class="my-4">
-            reMarkable installs the firmware. Weft checks the tablet’s sync interface before starting.
-            With automatic repair enabled, Weft also tries to restore its service files after the update.
-            If the check fails, Weft stops and tries to start reMarkable’s sync service.
+            Leave <strong>Try to keep Weft after firmware updates</strong> on (the default). Weft is designed to
+            resume syncing on its own after a compatible reMarkable update if it was running when the update
+            was prepared. You don’t normally need to reinstall it or reconnect USB.
         </p>
         <p class="my-4">
-            Verify that a notebook syncs after the tablet restarts. If it doesn’t, connect the tablet by USB
+            After the tablet restarts, check that a notebook syncs. If Weft sync doesn’t resume, connect the tablet by USB
             and run <code class="wf-icode">bunx @bxff/weft doctor</code>.
         </p>
     </main>
@@ -286,32 +332,26 @@
 </div>
 
 <style>
-    .setup-title {
-        margin-block: 1.25rem 1rem;
-        color: var(--gray-f);
-        font-size: clamp(1.5rem, 3vw, 2rem);
-        line-height: 1.25;
-        font-weight: 500;
+    .setup-shell {
+        margin-block-start: 2.25rem;
     }
 
+    .setup-header {
+        margin-bottom: 1.5rem;
+    }
+
+    .setup-note { margin-block: 1.25rem; }
+    .setup-reset { margin-block: 2.5rem 1.25rem; }
+    .setup-reset .setup-step { margin-top: 0; }
+
     .setup-step {
-        margin-top: 2rem;
+        margin-top: 2.5rem;
+        scroll-margin-top: 1rem;
         color: var(--gray-f);
         font-weight: 600;
     }
 
+
     .setup-warning { color: var(--red); }
 
-    .setup-options {
-        margin-block: 1rem;
-        padding: 0.625rem 0.875rem;
-        border: 1px solid var(--gray-3);
-        border-radius: var(--radius);
-        background: var(--gray-0);
-    }
-
-    .setup-options summary {
-        color: var(--gray-f);
-        cursor: pointer;
-    }
 </style>

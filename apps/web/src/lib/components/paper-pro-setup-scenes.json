@@ -1,0 +1,184 @@
+{
+  "general": {
+    "mobile": [
+      1074,
+      687
+    ],
+    "medium": [
+      1824,
+      960
+    ],
+    "desktop": [
+      2280,
+      1059
+    ]
+  },
+  "storage": {
+    "mobile": [
+      1074,
+      687
+    ],
+    "medium": [
+      1824,
+      960
+    ],
+    "desktop": [
+      2280,
+      1059
+    ]
+  },
+  "menu-button": {
+    "mobile": [
+      1074,
+      687
+    ],
+    "medium": [
+      1824,
+      960
+    ],
+    "desktop": [
+      2280,
+      1059
+    ]
+  },
+  "settings-entry": {
+    "mobile": [
+      1074,
+      687
+    ],
+    "medium": [
+      1824,
+      960
+    ],
+    "desktop": [
+      2280,
+      1059
+    ]
+  },
+  "general-software": {
+    "mobile": [
+      1074,
+      687
+    ],
+    "medium": [
+      1824,
+      960
+    ],
+    "desktop": [
+      2280,
+      1059
+    ]
+  },
+  "software-version": {
+    "mobile": [
+      1074,
+      687
+    ],
+    "medium": [
+      1824,
+      960
+    ],
+    "desktop": [
+      2280,
+      1059
+    ]
+  },
+  "software": {
+    "mobile": [
+      1074,
+      687
+    ],
+    "medium": [
+      1824,
+      960
+    ],
+    "desktop": [
+      2280,
+      1059
+    ]
+  },
+  "software-advanced": {
+    "mobile": [
+      1074,
+      687
+    ],
+    "medium": [
+      1824,
+      960
+    ],
+    "desktop": [
+      2280,
+      1059
+    ]
+  },
+  "menu-button-ssh": {
+    "mobile": [
+      1074,
+      951
+    ],
+    "medium": [
+      1824,
+      1275
+    ],
+    "desktop": [
+      2280,
+      1359
+    ]
+  },
+  "settings-entry-ssh": {
+    "mobile": [
+      1074,
+      951
+    ],
+    "medium": [
+      1824,
+      1275
+    ],
+    "desktop": [
+      2280,
+      1359
+    ]
+  },
+  "general-help": {
+    "mobile": [
+      1074,
+      951
+    ],
+    "medium": [
+      1824,
+      1275
+    ],
+    "desktop": [
+      2280,
+      1359
+    ]
+  },
+  "help": {
+    "mobile": [
+      1074,
+      951
+    ],
+    "medium": [
+      1824,
+      1275
+    ],
+    "desktop": [
+      2280,
+      1359
+    ]
+  },
+  "ssh-compliance": {
+    "mobile": [
+      1074,
+      951
+    ],
+    "medium": [
+      1824,
+      1275
+    ],
+    "desktop": [
+      2280,
+      1359
+    ]
+  }
+}

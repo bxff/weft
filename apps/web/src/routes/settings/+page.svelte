@@ -1,6 +1,5 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { LogOut } from '@lucide/svelte'
     import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange, clerkPublishableKey } from '$lib/settings'
     import { libraryCacheScope } from '$lib/library-cache'
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
@@ -301,29 +300,31 @@
     }
 </script>
 
-{#snippet signOutRow()}
-    <button type="button" class="wf-account-row" onclick={() => void signOut().then(refreshUser)}>
-        <LogOut size={17} aria-hidden="true" />
-        <span>Sign out</span>
+{#snippet signOutAction()}
+    <button type="button" class="wf-link shrink-0 cursor-pointer text-[length:var(--wf-nav-font-size)]"
+        onclick={() => void signOut().then(refreshUser)}>
+        Sign out
     </button>
 {/snippet}
 
 <div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
-  <main>
-    <h1 class="mt-4 mb-6 text-2xl font-medium text-gray-f">Settings</h1>
+  <main class="wf-content-column">
+    <h1 class="wf-page-title mt-4 !mb-6">Settings</h1>
 
     <!-- Account -->
-    <section>
-        <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
+    <section aria-labelledby="settings-account-title">
+        <h2 id="settings-account-title" style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Account</h2>
         {#if clerkEnabled()}
             {#if userLabel}
-                <div class="wf-account-card">
-                    <p class="wf-account-identity">
-                        Signed in as <span>{userLabel}</span>
-                    </p>
-                    {@render signOutRow()}
+                <div class="mt-2 grid gap-3">
+                    <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+                        <p class="wf-account-identity">
+                            Signed in as <span>{userLabel}</span>
+                        </p>
+                        {@render signOutAction()}
+                    </div>
                     <AccountDataControls />
                 </div>
                 {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
@@ -341,11 +342,11 @@
         {:else}
             <!-- Self-host: shared-password session (no Clerk). -->
             {#if userLabel}
-                <div class="wf-account-card">
+                <div class="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
                     <p class="wf-account-identity">
                         Signed in to your <span>self-hosted</span> server.
                     </p>
-                    {@render signOutRow()}
+                    {@render signOutAction()}
                 </div>
             {:else}
                 <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--gray-7)">

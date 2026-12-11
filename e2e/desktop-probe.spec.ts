@@ -1,11 +1,10 @@
-// Desktop visual-review screenshots (authenticated, real fixtures).
+// Tablet-width guide and paper geometry regression checks.
 import { test, expect } from '@playwright/test'
 import { RM_SCALE } from '../packages/rm-ink/src/pen'
 import { useCloudMode } from './cloud-mode'
 import { devicePut, deviceToken, inkRm } from './device-blob'
 
 useCloudMode()
-// Keep the visual review screenshots on a wide canvas.
 test.use({ viewport: { width: 1600, height: 900 } })
 
 test('tablet-width guides show mid-drag', async ({ page }) => {
@@ -38,7 +37,6 @@ test('tablet-width guides show mid-drag', async ({ page }) => {
     expect(measurements[0]!.center).toBeCloseTo(-810 * RM_SCALE, 2)
     expect(measurements[1]!.center).toBeCloseTo(810 * RM_SCALE, 2)
     for (const guide of measurements) expect(guide.screenWidth).toBeCloseTo(2, 1)
-    await page.screenshot({ path: 'e2e/artifacts/drag-guides.png' })
     await page.mouse.up()
     await expect(page.getByTestId('tablet-width-guide')).toHaveCount(0)
 })
@@ -113,8 +111,7 @@ test('tablet-width guides show while ZOOMING (camera trigger)', async ({ page })
     // Observe the guide during the gesture. Once the final wheel event settles
     // the SDK can already have returned to idle on a busy browser.
     await Promise.all([
-        page.getByTestId('tablet-width-guide').first().waitFor({ state: 'visible' })
-            .then(() => page.screenshot({ path: 'e2e/artifacts/zoom-guides.png' })),
+        page.getByTestId('tablet-width-guide').first().waitFor({ state: 'visible' }),
         (async () => {
             for (let i = 0; i < 6; i++) {
                 await page.mouse.wheel(0, -40)
@@ -124,34 +121,4 @@ test('tablet-width guides show while ZOOMING (camera trigger)', async ({ page })
     ])
     await page.keyboard.up('Control')
     await expect(page.getByTestId('tablet-width-guide')).toHaveCount(0)
-})
-
-test('move dialog screenshot (visual review)', async ({ page }) => {
-    await page.goto('/library')
-    await expect(page.getByText('Dev Notebook')).toBeVisible({ timeout: 20000 })
-    await page.getByRole('button', { name: 'Actions for Dev Notebook', exact: true }).click()
-    await page.getByTestId('move-open-11111111-1111-4111-a111-111111111111').click()
-    await expect(page.getByTestId('move-dialog')).toBeVisible()
-    await page.screenshot({ path: 'e2e/artifacts/move-dialog.png' })
-    await page.getByText('Cancel').click()
-    await expect(page.getByTestId('move-dialog')).not.toBeVisible()
-})
-
-test('panel consistency screenshots (visual review)', async ({ page }) => {
-    await page.goto('/app/11111111-1111-4111-a111-111111111111/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')
-    await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30000 })
-    await page.getByTestId('layers-toggle').click()
-    await page.waitForTimeout(300)
-    await page.screenshot({ path: 'e2e/artifacts/panel-layers.png' })
-    await page.getByTestId('history-toggle').click()
-    await page.waitForTimeout(600)
-    await page.screenshot({ path: 'e2e/artifacts/panel-history.png' })
-    await page.getByRole('dialog', { name: 'Page history' }).getByRole('button', { name: 'Close', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Cloud synced', exact: true })).toBeVisible()
-    await page.getByTestId('sync-toggle').click()
-    await expect(page.getByTestId('sync-panel')).toContainText('does not confirm which edits are saved on a tablet')
-    await page.screenshot({ path: 'e2e/artifacts/panel-sync.png' })
-    await page.getByTestId('template-toggle').click()
-    await page.waitForTimeout(600)
-    await page.screenshot({ path: 'e2e/artifacts/panel-template.png' })
 })
