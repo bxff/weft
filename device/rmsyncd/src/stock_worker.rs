@@ -380,16 +380,17 @@ impl Worker {
         match ready {
             Ok(Ok(owner)) => Ok((worker, upstream, owner)),
             failure => {
-                worker.stop().await?;
+                worker.stop(false).await?;
                 Err(failure?.expect_err("worker failed to start"))
             }
         }
     }
 
-    pub(crate) async fn stop(&mut self) -> io::Result<()> {
+    pub(crate) async fn stop(&mut self, completed: bool) -> io::Result<()> {
         let stock = stop(&mut self.stock, Duration::from_secs(90)).await;
         let bus = stop(&mut self.bus, Duration::from_secs(2)).await;
-        stock.and_then(clean_stock_exit).and(bus.map(drop))
+        stock.and_then(|(status, signalled)| clean_stock_exit(status, completed && signalled))
+            .and(bus.map(drop))
     }
 }
 
@@ -419,8 +420,11 @@ fn child(path: &str, writer: Option<(Mount, libc::c_int)>) -> Command {
     command
 }
 
-fn clean_stock_exit(status: ExitStatus) -> io::Result<()> {
-    if !status.success() {
+fn clean_stock_exit(status: ExitStatus, parked_after_completion: bool) -> io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    // Genuine stock can exit by SIGTERM when asked to park after completing a
+    // batch. Only accept our own request, and still inspect the parked files.
+    if !status.success() && !(parked_after_completion && status.signal() == Some(libc::SIGTERM)) {
         return Err(io::Error::other(format!(
             "stock worker exited without a clean shutdown: {status}"
         )));
@@ -428,21 +432,22 @@ fn clean_stock_exit(status: ExitStatus) -> io::Result<()> {
     Ok(())
 }
 
-async fn stop(child: &mut Child, grace: Duration) -> io::Result<ExitStatus> {
+async fn stop(child: &mut Child, grace: Duration) -> io::Result<(ExitStatus, bool)> {
     if let Some(status) = child.try_wait()? {
-        return Ok(status);
+        return Ok((status, false));
     }
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("missing stock process PID"))?;
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
+    let signalled = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0;
+    if !signalled {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
             return Err(error);
         }
     }
     match tokio::time::timeout(grace, child.wait()).await {
-        Ok(result) => result,
+        Ok(result) => result.map(|status| (status, signalled)),
         Err(_) => {
             tokio::time::timeout(Duration::from_secs(2), child.kill()).await??;
             Err(io::Error::new(
@@ -458,11 +463,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_normal_stock_exit_allows_a_write_checkpoint() {
+    fn a_requested_sigterm_after_completion_allows_a_stock_checkpoint() {
         use std::os::unix::process::ExitStatusExt;
-        assert!(clean_stock_exit(ExitStatus::from_raw(0)).is_ok());
-        assert!(clean_stock_exit(ExitStatus::from_raw(1 << 8)).is_err());
-        assert!(clean_stock_exit(ExitStatus::from_raw(libc::SIGKILL)).is_err());
+        assert!(clean_stock_exit(ExitStatus::from_raw(0), false).is_ok());
+        let terminated = ExitStatus::from_raw(libc::SIGTERM);
+        assert!(clean_stock_exit(terminated, true).is_ok());
+        assert!(clean_stock_exit(terminated, false).is_err());
+        assert!(clean_stock_exit(ExitStatus::from_raw(1 << 8), true).is_err());
+        assert!(clean_stock_exit(ExitStatus::from_raw(libc::SIGKILL), true).is_err());
     }
 
     #[tokio::test]

@@ -249,7 +249,7 @@ struct Active {
     controls: Arc<watch::Sender<Option<WorkerControls>>>,
     disk_order: Option<u32>,
     network_order: Option<u32>,
-    status: Option<tokio::task::JoinHandle<()>>,
+    status: Option<tokio::task::JoinHandle<bool>>,
     refresh: tokio::task::JoinHandle<()>,
 }
 
@@ -656,6 +656,7 @@ impl Peer {
             if !synced {
                 eprintln!("paired sync: stock batch ended without reporting completion");
             }
+            synced
         }));
         Ok(())
     }
@@ -669,7 +670,16 @@ impl Session {
             ));
         }
         if let Some(active) = self.active.as_mut() {
-            if let Err(error) = active.worker.stop().await {
+            let completed = match active.status.take() {
+                Some(status) if status.is_finished() => status.await.unwrap_or(false),
+                Some(status) => {
+                    status.abort();
+                    false
+                }
+                None => false,
+            };
+            if let Err(error) = active.worker.stop(completed).await {
+                eprintln!("paired sync: could not stop stock at a verified checkpoint ({error})");
                 self.failed = true;
                 return Err(error);
             }
