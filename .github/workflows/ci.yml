@@ -70,7 +70,8 @@ jobs:
       - name: Rebuild the browser ink kernel from source
         run: |
           sh packages/rm-ink/native/build.sh
-          git diff --exit-code -- packages/rm-ink/native/ink.wasm
+          sh packages/rm-ink/native/build-ordered.sh
+          git diff --exit-code -- packages/rm-ink/native/ink.wasm apps/web/src/lib/tldraw/retained-ops.wasm
       - name: Reject deployment-local font data in Git
         run: |
           test "$(cat apps/web/src/lib/tldraw/native-font-profile.generated.json)" = null

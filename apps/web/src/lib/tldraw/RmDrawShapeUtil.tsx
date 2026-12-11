@@ -10,7 +10,7 @@ import {
     type RmBrush,
 } from '@weft/rm-ink'
 
-import { paperProPaint } from './ink-ownership'
+import { paperProOpeningReservation, paperProPaint } from './ink-ownership'
 
 type Pt = { x: number; y: number }
 
@@ -38,11 +38,13 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
     }
 
     override isPaintedOnCanvas(shape: TLDrawShape) {
-        return !!shape.meta.rmPointData && paperProPaint(this.editor).get() === 'batch'
+        return !!shape.meta.rmPointData &&
+            (paperProPaint(this.editor).get() === 'batch' || paperProOpeningReservation(this.editor).get())
     }
 
     override component(shape: TLDrawShape) {
-        if (shape.meta.rmPointData && paperProPaint(this.editor).get()) return <></>
+        if (shape.meta.rmPointData &&
+            (paperProPaint(this.editor).get() || paperProOpeningReservation(this.editor).get())) return <></>
         return this.tabletInk(shape, true)?.element ?? super.component(shape)
     }
 

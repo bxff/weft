@@ -16,7 +16,11 @@ __attribute__((import_module("env"), import_name("atan2"))) extern double js_ata
 __attribute__((import_module("env"), import_name("sin"))) extern double js_sin(double);
 __attribute__((import_module("env"), import_name("cos"))) extern double js_cos(double);
 
+#ifdef WEFT_ROW_COMMANDS
+enum Brush { PENCIL, MARKER, SOLID, PAINTBRUSH, MECHANICAL, HIGHLIGHT, SHADER };
+#else
 enum Brush { PENCIL, MARKER, SOLID, PAINTBRUSH, MECHANICAL };
+#endif
 static inline int grain(int brush) {
     return brush == MARKER || brush == PAINTBRUSH;
 }
@@ -77,6 +81,9 @@ static inline unsigned noise(float x, float y) {
 static inline unsigned div255(unsigned a) {
     return (a + ((a + 257) >> 8)) >> 8;
 }
+#ifdef WEFT_ROW_COMMANDS
+#include "row-coverage.h"
+#else
 static inline __attribute__((always_inline)) void pixel(View *view, int x, int y, Vertex v, int brush) {
     int px = x + view->tx, py = y + view->ty;
     if ((unsigned)px >= (unsigned)view->w || (unsigned)py >= (unsigned)view->h)
@@ -150,6 +157,7 @@ static inline __attribute__((always_inline)) void pixel(View *view, int x, int y
         *p = view->transparent && out == 0xffffffffu ? 0 : out;
     }
 }
+#endif
 static inline Vertex grad(Vertex a, Vertex b, float delta) {
     return (Vertex){(b.x - a.x) / delta, 0, (b.u - a.u) / delta, (b.v - a.v) / delta, (b.t - a.t) / delta,
                     (b.h - a.h) / delta};
@@ -192,10 +200,14 @@ static inline __attribute__((always_inline)) void half(View *view, Vertex start,
             x1 = MIN(TW - 1, x1);
             x1 = MIN(x1, view->w - 1 - view->tx);
             Vertex v = at(l, across, x0 + 0.5f - l.x);
+#ifdef WEFT_ROW_COMMANDS
+            emit_span(view,x0,x1,y,v,across,brush);
+#else
             for (int x = x0; x <= x1; x++) {
                 pixel(view, x, y, v, brush);
                 advance(&v, across);
             }
+#endif
         }
         advance(&l, left);
         rx += right.x;
@@ -220,8 +232,15 @@ static inline __attribute__((always_inline)) void scan(View *view, Vertex a, Ver
     half(view, a, b, a, along, 1, brush);
     half(view, b, c, c, along, 0, brush);
 }
+#ifdef WEFT_ROW_COMMANDS
+#include "shader-rows.h"
+#endif
 static void triangle(View *view, Vertex a, Vertex b, Vertex c) {
     switch (view->brush) {
+#ifdef WEFT_ROW_COMMANDS
+    case SHADER: shader_triangle(view,a,b,c); break;
+    case HIGHLIGHT: scan(view,a,b,c,HIGHLIGHT); break;
+#endif
     case PENCIL:
         scan(view, a, b, c, PENCIL);
         break;
@@ -298,6 +317,11 @@ static inline int inside(Vertex v) {
     return v.x >= 0 && v.x <= TW && v.y >= 0 && v.y <= TH;
 }
 static inline void emit(View *v, Vertex a, Vertex b, Vertex c) {
+#ifdef WEFT_ROW_COMMANDS
+    // A native scan can round onto either neighbouring pixel at a boundary.
+    int l=MAX(0,-v->tx)-2,t=MAX(0,-v->ty)-2,r=MIN(TW,v->w-v->tx)+2,end=MIN(TH,v->h-v->ty)+2;
+    if((a.x<l&&b.x<l&&c.x<l)||(a.x>r&&b.x>r&&c.x>r)||(a.y<t&&b.y<t&&c.y<t)||(a.y>end&&b.y>end&&c.y>end))return;
+#endif
     if (solid(v->brush) && !(inside(a) && inside(b) && inside(c)))
         clip(v, a, b, c, 0);
     else
@@ -305,6 +329,13 @@ static inline void emit(View *v, Vertex a, Vertex b, Vertex c) {
 }
 static void quad(View *v, Section a, Section b, int join) {
     Vertex ar = a.r, br = b.r;
+#ifdef WEFT_ROW_COMMANDS
+    if (join && v->brush == SHADER) {
+        const float ax=a.r.x-a.l.x, ay=a.r.y-a.l.y, bx=b.r.x-b.l.x, by=b.r.y-b.l.y;
+        if (madd(ax,bx,ay*by)<0) { Vertex tmp=b.l; b.l=b.r; b.r=tmp; br=b.r; }
+        join=0;
+    }
+#endif
     if (join && madd(b.l.x - a.l.x, b.r.x - a.r.x, (b.l.y - a.l.y) * (b.r.y - a.r.y)) < 0) {
         ar = b.r;
         br = a.r;
@@ -315,7 +346,11 @@ static void quad(View *v, Section a, Section b, int join) {
 static Vertex edge(View *v, Sample s, float nx, float ny, int side) {
     float radial = s.r * side, halfWidth;
     Vertex p = {madd(nx, radial, s.x), madd(ny, radial, s.y), 0, 0, s.threshold, 0};
+#ifdef WEFT_ROW_COMMANDS
+    if (solid(v->brush) || v->brush==HIGHLIGHT) {
+#else
     if (solid(v->brush)) {
+#endif
         p.u = v->brush == MECHANICAL ? s.len * (float)(0.01 / (float)v->scale) : s.r;
         p.v = -radial;
     } else if (grain(v->brush)) {
@@ -354,6 +389,9 @@ static void cap(View *v, Sample s, Section e, int start) {
     }
     float a = heading(s, curr.l);
     int count = MIN(30, (int)__builtin_ceil((float)(s.r * PI) / PI));
+#ifdef WEFT_ROW_COMMANDS
+    if(v->brush==SHADER)count=MIN(30,(int)__builtin_ceil((s.r*PI)/PI));
+#endif
     if (!count)
         return;
     int pairs = count <= 3 ? 1 : count / 2;
@@ -377,11 +415,21 @@ static void join(View *v, Sample s, Section before, Section after) {
         return;
     }
     float a = heading(s, before.l), turn = heading(s, after.l) - a;
-    if (turn < -PI)
+#ifdef WEFT_ROW_COMMANDS
+    double wrap = v->brush==SHADER ? (float)PI : PI;
+#else
+    const double wrap = PI;
+#endif
+    if (turn < -wrap)
         turn += (float)(2 * PI);
-    else if (turn > PI)
+    else if (turn > wrap)
         turn -= (float)(2 * PI);
-    if (ABS(turn) < (v->brush == PENCIL ? (float)(PI / 10) : PI / 10)) {
+#ifdef WEFT_ROW_COMMANDS
+    const int floatAngle = v->brush==SHADER || v->brush==PENCIL;
+#else
+    const int floatAngle = v->brush==PENCIL;
+#endif
+    if (ABS(turn) < (floatAngle ? (float)(PI / 10) : PI / 10)) {
         quad(v, after, before, 1);
         return;
     }
@@ -390,7 +438,11 @@ static void join(View *v, Sample s, Section before, Section after) {
     for (int i = 0; i < count; i++) {
         a += step;
         Section next = {radial(s, a, 1, before.l), radial(s, a, -1, before.r)};
+#ifdef WEFT_ROW_COMMANDS
+        quad(v, before, next, v->brush!=SHADER);
+#else
         quad(v, before, next, 1);
+#endif
         before = next;
     }
 }
@@ -409,9 +461,15 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         const Point *p = points + i;
         // Marker and Paintbrush apply the camera translation before subtracting
         // the tile origin. Preserve that order at float32 rounding boundaries.
+#ifdef WEFT_ROW_COMMANDS
+        float x = (grain(v->brush)||v->brush==HIGHLIGHT) ? (float)((p->x * v->scale + v->ox) - v->tx)
+                                  : map(p->x, v->scale, v->ox - v->tx, precise);
+        float y = (grain(v->brush)||v->brush==HIGHLIGHT) ? (float)((p->y * v->scale + v->oy) - v->ty)
+#else
         float x = grain(v->brush) ? (float)((p->x * v->scale + v->ox) - v->tx)
                                   : map(p->x, v->scale, v->ox - v->tx, precise);
         float y = grain(v->brush) ? (float)((p->y * v->scale + v->oy) - v->ty)
+#endif
                                   : map(p->y, v->scale, v->oy - v->ty, precise);
         Sample s = {x, y, 0, length, 0};
         float w = (float)(p->width * 0.25);
@@ -444,6 +502,17 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
                 s.threshold = force * (speed < 5 ? 255 : speed > 30 ? 120 : madd(-135, smooth, 255));
             }
         }
+#ifdef WEFT_ROW_COMMANDS
+        if(v->brush==SHADER){
+            float speed=(float)(p->speed*.25),factor=1.f;
+            if(speed>10.f)factor=.8f;
+            else if(speed>=2.f){
+                float t=(speed-2.f)*.125f;
+                factor=madd(madd(-(t*t),madd(-t,2.f,3.f),1.f),.2f,.8f);
+            }
+            v->opacity=(unsigned)(255.f*MIN(1.f,madd((float)(p->pressure/255.),.3f,factor)));
+        }
+#endif
         if (!i) {
             first = prev = s;
             continue;
@@ -455,6 +524,19 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
         s.len = length;
         float nx = -dy / dist, ny = dx / dist;
         Section from = section(v, prev, nx, ny), to = section(v, s, nx, ny);
+#ifdef WEFT_ROW_COMMANDS
+        if (active) {
+            if(v->brush==HIGHLIGHT)quad(v,prevEdge,from,1);else if(!endsOnly)join(v, prev, prevEdge, from);
+        }
+        else {
+            firstEdge = from;
+            if (!endsOnly&&!solid(v->brush)&&v->brush!=HIGHLIGHT)
+                cap(v, prev, from, 1);
+        }
+        double dw=(p->width-points[i-1].width)/8.;
+        double pageDx=p->x-points[i-1].x, pageDy=p->y-points[i-1].y;
+        if(!endsOnly || (v->brush==MARKER && dw*dw>pageDx*pageDx+pageDy*pageDy))quad(v, from, to, 0);
+#else
         if (active)
             join(v, prev, prevEdge, from);
         else {
@@ -463,13 +545,21 @@ static void mesh(View *v, const Point *points, int count, double length0, int pr
                 cap(v, prev, from, 1);
         }
         quad(v, from, to, 0);
+#endif
         if (!active && solid(v->brush))
             cap(v, prev, from, 1);
         prev = s;
         prevEdge = to;
         active = 1;
     }
+#ifdef WEFT_ROW_COMMANDS
+    if (active && !endsOnly && v->brush!=HIGHLIGHT) {
+#else
     if (active) {
+#endif
+#ifdef WEFT_ROW_COMMANDS
+        if(v->brush==SHADER){cap(v,prev,prevEdge,0);return;}
+#endif
         if (!grain(v->brush) && first.x == prev.x && first.y == prev.y) {
             if (v->brush == PENCIL) {
                 Vertex l = prevEdge.l, r = prevEdge.r;
@@ -508,3 +598,7 @@ API void present(uint32_t *pixels, int count, int tinted, uint32_t rgb) {
                 pixels[i] = 0;
     }
 }
+#ifdef WEFT_ROW_COMMANDS
+
+#include "row-frame.h"
+#endif
