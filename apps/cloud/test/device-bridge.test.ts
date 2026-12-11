@@ -134,6 +134,32 @@ test('a stock observation can add ink to concurrent browser and editor work but 
     }
 })
 
+test('browser, tablet and stock strokes converge in every delivery order', () => {
+    const store = freshStore()
+    const token = store.mintDeviceToken(U, 'stock')
+    const initial = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const line = (x: number) => [{ x, y: 0 }, { x, y: 20 }]
+    const web = webStroke(RmDocument.parse(initial), { shapes: [] }, 'shape:web', line(10)).map(encodeOp)
+    const tablet = tabletDraw(initial, line(20))
+    const stock = tabletDraw(initial, line(30), '20000000-0000-4000-a000-000000000001')
+    const sha = new Bun.CryptoHasher('sha256').update(initial).digest('hex')
+    for (const order of ['wts', 'wst', 'tws', 'tsw', 'swt', 'stw']) {
+        store.putSnapshot(U, D, order, encodeSnapshotFixture(initial))
+        const { revision } = store.reconstructDevicePage(U, D, order)
+        for (const source of order) {
+            if (source === 'w') store.appendOps(U, D, order, web, 'web')
+            if (source === 't') store.applyDevicePut(U, D, order, tablet, revision, 'tablet', undefined, true, { baseSha256: sha })
+            if (source === 's') store.applyDevicePut(U, D, order, stock, revision, 'stock', undefined, true, {
+                stockMerge: 'scene', historyToken: token, baseSha256: sha, observedAssets: [], captureId: 'a'.repeat(64),
+            })
+        }
+        const { bytes } = store.reconstructDevicePage(U, D, order)
+        const starts = RmDocument.parse(bytes).blocks.flatMap(b => b.type === 'sceneLineItem' && b.line && !b.deletedLength
+            ? [b.line.points[0]!.x] : []).sort((a, b) => a - b)
+        expect(starts).toEqual([10, 20, 30])
+    }
+})
+
 test('a delayed stock sibling joins independent edits and a lost ACK cannot replay it after a restore', async () => {
     const relay = startCloud({ port: 0 })
     const { store } = relay
