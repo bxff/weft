@@ -1578,6 +1578,11 @@ export class StudioController {
         return meta.pages.some(page => page.id === this.opts.pageId)
     }
 
+    hasBlankInkPage(meta = this.pageMeta): boolean {
+        return this.hasPageMetadata(meta) && pdfSourcePageIndex(meta) === null &&
+            (!meta.template || meta.template === 'Blank')
+    }
+
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
     paperProInkScene(withTextPaint = false): {
         strokes: NativeStroke[]

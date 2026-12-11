@@ -53,9 +53,15 @@ function inkPlacement(layer: HTMLElement, editor: Editor) {
     }
 }
 
-export function PaperProInk({ controller }: { controller: StudioController }) {
+export function PaperProInk({ controller, confirmedBlank }: { controller: StudioController; confirmedBlank: boolean }) {
     const editor = useEditor()
     const hostRef = useRef<HTMLDivElement>(null)
+    const blankPageChrome = useRef(confirmedBlank)
+    useLayoutEffect(() => {
+        blankPageChrome.current = confirmedBlank
+        // A template pick can update the visible sheet before the doclist.
+        if (confirmedBlank) controller.onPaperProInkImported?.()
+    }, [controller, confirmedBlank])
     useLayoutEffect(() => {
         const host = hostRef.current!
         const canvas = document.createElement('canvas')
@@ -293,17 +299,27 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             worker?.terminate()
         }
         const startWorker = () => {
-            const w = new Worker(new URL('./paper-pro.worker.ts', import.meta.url), { type: 'module' })
-            w.onmessage = onFrame
-            w.onerror = onError
-            return w
-        }
-        if (raster) worker = startWorker()
-        if (worker && raster) {
-            worker.postMessage({primeNotesRaster:raster} satisfies InkRequest)
+            let w: Worker | undefined
+            try {
+                w = new Worker(new URL('./paper-pro.worker.ts', import.meta.url), { type: 'module' })
+                w.onmessage = onFrame
+                w.onerror = onError
+                if (raster) w.postMessage({primeNotesRaster:raster} satisfies InkRequest)
+                return w
+            } catch {
+                w?.terminate()
+                onError()
+                return undefined
+            }
         }
         const reload = () => {
-            if (failed) return
+            // Mount the import listener before the controller restores its local
+            // replica. Only a confirmed blank sheet can use this paint layer.
+            if (failed || (!blankPageChrome.current && !controller.hasBlankInkPage())) return
+            if (!worker && raster) {
+                worker = startWorker()
+                if (!worker) return
+            }
             const text = raster && editor.getShape('shape:device-text' as TLShapeId)
             if (raster && text?.type === 'device-text' && text !== preparedShape) {
                 storeEditAt = performance.now()
@@ -364,7 +380,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         const onImport = () => {
             if (scene.length || failed) return
             reload()
-            if (eligible && !surfaceLost) {
+            if (eligible && !failed && !surfaceLost) {
                 claimPaint()
                 paint()
             }
@@ -431,7 +447,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         canvas.addEventListener('contextrestored', restored)
         const resize = schedule
         window.addEventListener('resize', resize)
-        reload()
+        onImport()
         return () => {
             if (controller.onPaperProInkImported === onImport) controller.onPaperProInkImported = undefined
             stopDoc()
