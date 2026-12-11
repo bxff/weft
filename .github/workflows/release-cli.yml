@@ -35,7 +35,7 @@ jobs:
   publish:
     needs: package
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
@@ -53,34 +53,62 @@ jobs:
           version=$(tar -xOzf weft-cli.tgz package/package.json | jq -er 'select(.name == "@bxff/weft") | .version')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           registry="https://registry.npmjs.org/@bxff%2fweft/$version"
+          tarball="https://registry.npmjs.org/@bxff/weft/-/weft-$version.tgz"
           integrity="sha512-$(openssl dgst -sha512 -binary weft-cli.tgz | openssl base64 -A)"
-          registry_status() {
-            curl -sS --max-time 5 -H 'Cache-Control: no-cache' -o version.json -w '%{http_code}' "$registry"
+          fetch_npm() {
+            curl -sS --max-time 10 -H 'Cache-Control: no-cache' -o "$2" -w '%{http_code}' "$1"
           }
-          verify_integrity() {
-            if ! jq -e --arg integrity "$integrity" '.dist.integrity == $integrity' version.json >/dev/null; then
-              echo "The registry serves a different artifact for $version." >&2
-              return 1
-            fi
-            echo "Verified @bxff/weft@$version on npm."
+          publish() {
+            for delay in 15 30 0; do
+              if npm publish ./weft-cli.tgz --access public --provenance --ignore-scripts 2>&1 | tee publish.log; then
+                return
+              fi
+              if (( delay == 0 )) || ! grep -Eq 'error creating tlog entry - \(5[0-9]{2}\)' publish.log; then
+                return 1
+              fi
+              sleep "$delay"
+              status=$(fetch_npm "$registry" version.json)
+              case "$status" in
+                200) return ;;
+                404) ;;
+                *) echo "Registry lookup returned HTTP $status." >&2; return 1 ;;
+              esac
+            done
           }
-          status=$(registry_status)
+          status=$(fetch_npm "$registry" version.json)
           case "$status" in
-            200) verify_integrity; exit ;;
-            404) npm publish ./weft-cli.tgz --access public --provenance --ignore-scripts ;;
+            200) ;;
+            404) publish ;;
             *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
           esac
-          # npm may accept a release before the package is visible on its CDN.
-          deadline=$((SECONDS + 180))
+          # npm may advertise the version before its tarball is downloadable.
+          deadline=$((SECONDS + 300))
           while (( SECONDS < deadline )); do
-            if status=$(registry_status); then
+            if status=$(fetch_npm "$registry" version.json); then
               case "$status" in
-                200) verify_integrity; exit ;;
+                200)
+                  if ! jq -e --arg integrity "$integrity" --arg tarball "$tarball" \
+                    '.dist.integrity == $integrity and .dist.tarball == $tarball' version.json >/dev/null; then
+                    echo "The registry metadata does not match the tested release." >&2
+                    exit 1
+                  fi
+                  if status=$(fetch_npm "$tarball" published.tgz); then
+                    case "$status" in
+                      200)
+                        cmp weft-cli.tgz published.tgz
+                        echo "Verified @bxff/weft@$version on npm."
+                        exit
+                        ;;
+                      404|429|5??) ;;
+                      *) echo "Tarball download returned HTTP $status." >&2; exit 1 ;;
+                    esac
+                  fi
+                  ;;
                 404|429|5??) ;;
                 *) echo "Registry lookup returned HTTP $status." >&2; exit 1 ;;
               esac
             fi
             sleep 5
           done
-          echo "npm accepted $version, but the version did not become visible before the verification deadline." >&2
+          echo "The npm tarball for $version did not become downloadable before the verification deadline." >&2
           exit 1

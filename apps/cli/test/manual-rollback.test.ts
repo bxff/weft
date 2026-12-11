@@ -94,7 +94,7 @@ case "$1 $2" in
         case "$4" in
             *git/ref/tags/tablet-v2.10.0) echo '{"object":{"type":"tag","sha":"${'b'.repeat(40)}"}}' ;;
             *git/tags/${'b'.repeat(40)}) echo '{"object":{"type":"commit","sha":"${commit}"}}' ;;
-            *compare/7aa37e65361bb219f579ea4926f73e7fa364fc59...${commit})
+            *compare/7aa37e65361bb219f579ea4926f73e7fa364fc59...${commit}[?]per_page=1)
                 if [ "$FAILURE" = release-old-source ]; then status=behind; else status=ahead; fi
                 printf '{"status":"%s","merge_base_commit":{"sha":"7aa37e65361bb219f579ea4926f73e7fa364fc59"}}' "$status" ;;
             *) exit 1 ;;
