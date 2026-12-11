@@ -2,6 +2,7 @@ export {
   rasterizePaperProInk,
   progressivePaperProInk,
   retainPaperProInk,
+  hasPaperProGrain,
   supportsPaperProInk,
   type NativeCamera,
   type NativeRasterRegion,

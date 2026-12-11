@@ -38,6 +38,11 @@ const brushForTool: Partial<Record<Pen, NativeBrush>> = {
   [Pen.HIGHLIGHTER_2]: "highlighter",
 };
 
+export function hasPaperProGrain(tool: Pen): boolean {
+  const brush = brushForTool[tool];
+  return brush === "pencil" || brush === "mechanical-pencil" || brush === "grain" || brush === "shader";
+}
+
 export function supportsPaperProInk(tool: Pen, color: PenColor, argb?: number): boolean {
   return brushForTool[tool] !== undefined && lookupViewerColor(tool, color, argb) !== undefined;
 }
