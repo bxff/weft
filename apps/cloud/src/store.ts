@@ -42,9 +42,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "n
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
-import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdEquals, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
-import { stagedAnchoredInkCheckpoint } from "./native-anchored-ink";
+import { nativeInkScope, stagedAnchoredInkCheckpoint, verifiedAnchoredMoves, type VerifiedInkMove } from "./native-anchored-ink";
 import {
   reconstructRm,
   reconstructInkState,
@@ -61,6 +61,8 @@ import {
   SceneEraseAuthorConflict,
   deviceRemovedTombstones,
   removeInferredUndoTombstones,
+  RefResolver,
+  itemRefKey,
   mergeForSnapshot,
   sameNonTextWire,
   mergeOverlayDocuments,
@@ -356,6 +358,7 @@ const USAGE_TABLES: [string, string | null, StorageClass][] = [
   ["page_op_batch_receipts", null, "created"],
   ["page_snapshot_receipts", null, "created"],
   ["page_native_branch_receipts", null, "created"],
+  ["page_native_ink_reanchors", "size", "created"],
 ];
 
 function storedUnmatchedErases(raw: string | null | undefined): OpRef[] {
@@ -508,6 +511,7 @@ export class CloudStore {
   private retentionArchive: { directory: string; identity: string } | null = null;
   private retentionArchiveRequested = false;
   private readonly hasDocumentImports: boolean;
+  private readonly hasNativeInkMoves: boolean;
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
   private readonly opColumn: OpStorageColumn;
@@ -534,11 +538,13 @@ export class CloudStore {
       this.hasDocumentImports = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='document_imports'").get();
       this.hasRetention = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='document_retention'").get();
       this.hasAssetLineage = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='page_asset_lineage'").get();
+      this.hasNativeInkMoves = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='page_native_ink_reanchors'").get();
       return;
     }
     this.hasDocumentImports = true;
     this.hasAssetLineage = true;
     this.hasRetention = true;
+    this.hasNativeInkMoves = true;
     // Inspect both tables before the additive migrations erase their age.
     // Guarded image publication was introduced with both receipt columns.
     const snapshotColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_snapshots)").all();
@@ -756,6 +762,11 @@ export class CloudStore {
                 op_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, merged INTEGER NOT NULL,
                 PRIMARY KEY (user_id, doc, page, capture_id)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS page_native_ink_reanchors (
+                user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, source TEXT NOT NULL,
+                author TEXT NOT NULL, clock INTEGER NOT NULL, size INTEGER NOT NULL, fingerprint TEXT,
+                PRIMARY KEY (user_id, doc, page, source, author, clock)
+            ) WITHOUT ROWID;
             CREATE TRIGGER IF NOT EXISTS page_native_branch_receipts_after_ops_delete
             AFTER DELETE ON page_ops WHEN NOT EXISTS (
                 SELECT 1 FROM page_ops WHERE user_id=OLD.user_id AND doc=OLD.doc AND page=OLD.page
@@ -907,6 +918,9 @@ export class CloudStore {
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='unmatched_ink_erases'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN unmatched_ink_erases TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_native_ink_reanchors') WHERE name='fingerprint'").get()) {
+      this.db.run("ALTER TABLE page_native_ink_reanchors ADD COLUMN fingerprint TEXT");
     }
     if (!nativeTextConvergence && this.db.query(
       "SELECT 1 FROM page_snapshots WHERE text_lineage IS NOT NULL LIMIT 1",
@@ -1139,6 +1153,7 @@ export class CloudStore {
       ["device_excluded_present", "device"],
       ["web_opens", "doc"],
       ["page_native_branch_receipts", "page, capture_id"],
+      ...(this.hasNativeInkMoves ? [["page_native_ink_reanchors", "page, source, author, clock"]] : []),
       ["page_snapshot_receipts", "page, publication_id"],
       ["page_op_batch_receipts", "page, batch_id"],
       ["duplicate_recoveries", "doc"],
@@ -3072,19 +3087,40 @@ export class CloudStore {
     if (nativeProof?.appendOnly && (!causalBase || !stagedInkAdditions(causalBase, bytes, headDoc))) {
       throw new SharedTabletBaseUnavailable();
     }
-    const submittedBytes = bytes;
     let submittedDoc: RmDocument | undefined;
+    let provedMoves: VerifiedInkMove[] = [];
+    let erasedMove = false;
     if (causalBase) {
       try {
         const baseDoc = currentNativeBase ? headDoc : RmDocument.parse(causalBase);
-        submittedDoc = RmDocument.parse(submittedBytes);
+        submittedDoc = RmDocument.parse(bytes);
         verifyRetainedInkErase(baseDoc, headDoc, submittedDoc);
         if (!currentNativeBase) verifyRemovedInkIdentity(baseDoc, headDoc, submittedDoc);
+        if (nativeProof && !nativeProof.appendOnly && requireExactBase) {
+          provedMoves = verifiedAnchoredMoves(baseDoc, submittedDoc);
+          if (!currentNativeBase && provedMoves.length) {
+            const headRefs = new RefResolver(headDoc);
+            const refs = new RefResolver(submittedDoc);
+            for (const { source, target } of provedMoves) {
+              const sourceId = headRefs.toId({ authorUuid: source.author, clock: source.clock });
+              if (sourceId && headDoc.findLineItem(sourceId)?.line) continue;
+              // The source was live in the proved base. A later erase must
+              // win even if the tablet submitted the relocated copy last.
+              const id = refs.toId({ authorUuid: target.author, clock: target.clock })!;
+              const replacement = submittedDoc.findLineItem(id)!;
+              replacement.deletedLength = 1;
+              replacement.line = null;
+              erasedMove = true;
+            }
+            if (erasedMove) bytes = submittedDoc.serialize();
+          }
+        }
       } catch (error) {
         if (error instanceof InkIdentityConflict) throw new SharedTabletInkConflict();
         throw error;
       }
     }
+    const submittedBytes = bytes;
     const reconciled = requireExactBase && causalBase && !currentNativeBase
       ? preserveSharedInkDeletes(causalBase, prev, bytes) : bytes;
     if (!reconciled) throw new SharedTabletInkConflict();
@@ -3192,10 +3228,15 @@ export class CloudStore {
       after = removeInferredUndoTombstones(replay, removals);
     }
     const checkpointChanged = after !== replay && Buffer.compare(replay, after) !== 0;
-    if (checkpointChanged) {
+    const moveKey = ({ source, target, fingerprint }: VerifiedInkMove) =>
+      JSON.stringify([source.author, source.clock, target.author, target.clock, fingerprint]);
+    const proved = new Set(provedMoves.map(moveKey));
+    const moves = proved.size ? verifiedAnchoredMoves(headDoc, RmDocument.parse(after)).filter(move => proved.has(moveKey(move))) : [];
+    if (checkpointChanged || moves.length) {
       const head = this.latestOpSeq(user, doc, page);
       // Fold the current overlay through the same head pinned by the snapshot.
       const { overlay } = this.stateAt(user, doc, page, head);
+      this.recordNativeInkMoves(user, doc, page, moves, overlay);
       this.putSnapshot(user, doc, page, encodeSnapshot(after, overlay), false, head, {
         unmatchedErases: replayed.unmatchedErases,
         textLineage: faithful && this.nativeTextConvergence
@@ -3206,7 +3247,7 @@ export class CloudStore {
     // no ops and no snapshot — report unchanged so the caller emits nothing.
     // The returned marker includes the snapshot head so the daemon's
     // remembered revision stays consistent with future change rows.
-    const changed = allOps.length > 0 || checkpointChanged;
+    const changed = allOps.length > 0 || checkpointChanged || moves.length > 0;
     // Publish one change row for the final head, including any fallback snapshot.
     if (changed) this.recordOpChange(user, doc, page, originClient);
     // `merged`: does the server's post-put state contain content the incoming
@@ -3223,9 +3264,36 @@ export class CloudStore {
     return {
       revision: this.deviceRevision(user, doc, page),
       changed,
-      merged: repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after),
+      merged: erasedMove || repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after),
       ...(nativeProof && { nativeSha256: sha256hex(checkpointChanged ? after : replay) }),
     };
+  }
+
+  private recordNativeInkMoves(
+    user: string, doc: string, page: string, moves: VerifiedInkMove[], overlay: OverlayDocument,
+  ): void {
+    if (moves.length === 0) return;
+    const insert = this.db.query(`INSERT INTO page_native_ink_reanchors
+      (user_id, doc, page, source, author, clock, size, fingerprint) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT (user_id, doc, page, source, author, clock) DO UPDATE SET
+        size=excluded.size, fingerprint=excluded.fingerprint WHERE fingerprint IS NULL`);
+    const aliases = new Map<string, { authorUuid: string; clock: number }>();
+    for (const { source, target, fingerprint } of moves) {
+      const key = itemRefKey({ authorUuid: source.author, clock: source.clock });
+      aliases.set(key, { authorUuid: target.author, clock: target.clock });
+      const size = Buffer.byteLength(user + doc + page + key + target.author + fingerprint) + 8;
+      this.requireDatabaseHeadroom(size);
+      insert.run(user, doc, page, key, target.author, target.clock, size, fingerprint);
+    }
+    for (const shape of overlay.shapes) {
+      if (!shape.rendered.some(part => part.items.some(item => aliases.has(itemRefKey(item))))) continue;
+      if (!shape.version || !canFoldVersion(shape.version)) throw new SharedTabletBaseUnavailable();
+      const ts = Math.max(Date.now(), shape.version.ts + 1);
+      if (!Number.isSafeInteger(ts)) throw new SharedTabletBaseUnavailable();
+      shape.state = "detached";
+      shape.version = { ts, actor: DEVICE_BRIDGE_AUTHOR };
+      for (const part of shape.rendered) part.items = part.items.map(item => aliases.get(itemRefKey(item)) ?? item);
+    }
   }
 
   /** Prune change rows older than `retentionMs` (#63: the table was
@@ -5856,6 +5924,64 @@ export class CloudStore {
     return result;
   }
 
+  private resolveMovedInkErases(user: string, doc: string, page: string, ops: Uint8Array[]): Uint8Array[] {
+    if (!this.db.query("SELECT 1 FROM page_native_ink_reanchors WHERE user_id=? AND doc=? AND page=? LIMIT 1")
+      .get(user, doc, page)) return ops;
+    const aliases = this.db.query<{ author: string; clock: number; fingerprint: string | null }, [string, string, string, string]>(
+      `SELECT author, clock, fingerprint FROM page_native_ink_reanchors
+       WHERE user_id=? AND doc=? AND page=? AND source=? LIMIT 33`,
+    );
+    const successors = (ref: { author: string; clock: number }) =>
+      aliases.all(user, doc, page, itemRefKey({ authorUuid: ref.author, clock: ref.clock }));
+    let native: RmDocument | undefined;
+    let refs: RefResolver | undefined;
+    let scope: ReturnType<typeof nativeInkScope> | undefined;
+    return ops.map(wire => {
+      let op: Op;
+      try { op = decodeOp(wire); } catch { return wire; }
+      if (op?.op !== "tombstone" || !isExplicitInkRef(op.id) || successors(op.id).length === 0) return wire;
+      native ??= RmDocument.parse(this.reconstructDevicePage(user, doc, page, true).bytes);
+      refs ??= new RefResolver(native);
+      try {
+        scope ??= nativeInkScope(native);
+      } catch (cause) {
+        throw new UnsupportedEraseFold("unsupported native erase scene", { cause });
+      }
+      const resolve = (id: { author: string; clock: number }) => refs!.toId({ authorUuid: id.author, clock: id.clock });
+      const original = resolve(op.id);
+      if (original && scope.live(original)) return wire; // a later restore revives the original
+      const pending = [op.id];
+      const visited = new Set<string>();
+      let live: { author: string; clock: number } | undefined;
+      while (pending.length) {
+        const parent = pending.pop()!;
+        const parentId = resolve(parent);
+        for (const child of successors(parent)) {
+          const key = itemRefKey({ authorUuid: child.author, clock: child.clock });
+          if (visited.has(key) || visited.size >= 32 || child.clock <= parent.clock) {
+            throw new UnsupportedEraseFold("invalid native erase ancestry");
+          }
+          visited.add(key);
+          const id = resolve(child);
+          const item = id && native.findLineItem(id);
+          if (!item || !child.fingerprint) throw new UnsupportedEraseFold("native erase target is unverified");
+          if (!item.deletedLength && item.line) {
+            if (live || !parentId || !item.line.moveId || !crdtIdEquals(item.line.moveId, parentId) ||
+                scope.fingerprint(item) !== child.fingerprint) {
+              throw new UnsupportedEraseFold("native erase ancestry is ambiguous");
+            }
+            live = child;
+          } else if (item.deletedLength === 1 && !item.line) {
+            pending.push(child);
+          } else {
+            throw new UnsupportedEraseFold("native erase target is unverified");
+          }
+        }
+      }
+      return live ? encodeOp({ op: "tombstone", id: live }) : wire;
+    });
+  }
+
   private insertOps(
     user: string, doc: string, page: string, ops: Uint8Array[], author: string | null,
   ): { firstSeq: number; lastSeq: number } {
@@ -5863,7 +5989,6 @@ export class CloudStore {
       const last = this.latestOpSeq(user, doc, page);
       return { firstSeq: last, lastSeq: last };
     }
-    if (this.storageReserve) this.requireDatabaseHeadroom(ops.reduce((total, bytes) => total + bytes.length, 0));
     const ts = Date.now();
     const packed = this.opColumn === "stored_op";
     const insert = this.db.query(packed
@@ -5873,7 +5998,9 @@ export class CloudStore {
     let firstSeq = 0;
     let lastSeq = 0;
     this.db.transaction(() => {
-      for (const bytes of ops) {
+      const resolved = this.resolveMovedInkErases(user, doc, page, ops);
+      if (this.storageReserve) this.requireDatabaseHeadroom(resolved.reduce((total, bytes) => total + bytes.length, 0));
+      for (const bytes of resolved) {
         const stored = packed ? packOp(this.opColumn, bytes) : null;
         const seq = (stored ? insert.run(user, doc, page, stored.op, stored.rawLength, author, ts)
           : insert.run(user, doc, page, bytes, author, ts)).lastInsertRowid as number;

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ANCHOR_TEXT_END, crdtId, createRootText, END_MARKER, insertText, Pen, PenColor, RmDocument, writeBlocks } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
-import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
+import { encodeOp, encodeSnapshot, idToOpRef } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 import { stagedAnchoredInkCheckpoint } from '../src/native-anchored-ink'
 
@@ -226,4 +226,81 @@ test.each([0, 2])('a staged anchor edit requires one unambiguous root text on it
     const bytes = base.serialize()
     const branch = branchFrom(bytes, false)
     expect(stagedAnchoredInkCheckpoint(bytes, branch, head.serialize(), [])).toBeNull()
+})
+
+test.each([false, true])('a stale browser erase follows verified native ink after anchoring (erase first: %s)', async (eraseFirst) => {
+    const directory = mkdtempSync(join(tmpdir(), 'weft-native-move-'))
+    const options = { db: join(directory, 'relay.db'), port: 0 }
+    let relay = startCloud(options)
+    try {
+        const seed = seedNotebook()
+        const rectangle = draw(seed, 60, web)
+        const source = idToOpRef(seed, rectangle.itemId)
+        relay.store.putSnapshot(user, docId, pageId, encodeSnapshot(seed.serialize(), { shapes: [] }))
+        relay.store.appendOps(user, docId, pageId, [encodeOp({
+            op: 'upsert-object', id: 'rectangle', objType: 'draw-native', props: {},
+            transform: { x: 0, y: 0, rotation: 0 }, version: { ts: 1, actor: web },
+            rendered: [{ partKey: 'whole', contentHash: 'rectangle', items: [{ authorUuid: web, clock: source.clock }] }],
+        })], web)
+        const base = relay.store.reconstructDevicePage(user, docId, pageId)
+        const branch = RmDocument.parse(branchFrom(base.bytes, false))
+        const original = branch.findLineItem(rectangle.itemId)!
+        branch.blocks.push({
+            ...original, itemId: nativeId(115), parentId: nativeId(100), leftId: nativeId(108),
+            line: { ...original.line!, moveId: original.itemId,
+                points: original.line!.points.map(point => ({ ...point, x: point.x + 118.75, y: point.y - 270 })) },
+        })
+        original.deletedLength = 1
+        original.line = null
+        const token = relay.store.mintDeviceToken(user, 'editor')
+        const replica = relay.store.mintDeviceToken(user, 'stock')
+        const browser = relay.store.mintApiKey(user, 'browser').key
+        const documents = () => `http://127.0.0.1:${relay.port}/api/documents`
+        const api = (action: string) => `${documents()}/${docId}/pages/${pageId}/${action}`
+        expect((await fetch(documents(), { method: 'HEAD', headers: { 'x-device-token': token, 'x-weft-replica-token': replica } }))
+            .headers.get('x-weft-replica-verified')).toBe('1')
+        const erase = () => fetch(api('ops'), { method: 'POST',
+            headers: { 'x-api-key': browser, 'content-type': 'application/json' },
+            body: JSON.stringify({ author: web, ops: [
+                encodeOp({ op: 'tombstone', id: source }),
+                encodeOp({ op: 'delete-object', id: 'rectangle', version: { ts: Date.now() + 1000, actor: web } }),
+            ].map(bytes => Buffer.from(bytes).toString('base64')) }),
+        })
+        if (eraseFirst) expect((await erase()).status).toBe(200)
+        const accepted = await fetch(api('rm-with-history'), {
+            method: 'PUT', body: Buffer.from(branch.serialize()), headers: {
+                'x-device-token': token, 'x-base-revision': base.revision, 'x-weft-native-base-sha256': hash(base.bytes),
+            },
+        })
+        expect(accepted.status).toBe(200)
+        expect((await accepted.json()).merged).toBe(eraseFirst)
+        if (!eraseFirst) {
+            const overlay = relay.store.overlayAtHead(user, docId, pageId)
+            expect(overlay.shapes[0]).toMatchObject({ state: 'detached', rendered: [{ items: [{ authorUuid: tablet, clock: 115 }] }] })
+            const native = relay.store.reconstructDevicePage(user, docId, pageId).bytes
+            const imported = RmDocument.parse(native)
+            imported.findLineItem(nativeId(115))!.line!.color = PenColor.GREEN
+            relay.store.putSnapshot(user, docId, pageId, encodeSnapshot(imported.serialize(), overlay))
+            expect((await erase()).status).toBe(422) // an imported line cannot inherit the verified identity
+            const changedAnchor = RmDocument.parse(native)
+            const anchor = changedAnchor.blocks.find(block => block.type === 'treeNode' && block.anchorOriginX)
+            if (anchor?.type !== 'treeNode' || !anchor.anchorOriginX) throw Error('Missing fixture anchor')
+            anchor.anchorOriginX.value += 20
+            relay.store.putSnapshot(user, docId, pageId, encodeSnapshot(changedAnchor.serialize(), overlay))
+            expect((await erase()).status).toBe(422)
+            relay.store.putSnapshot(user, docId, pageId, encodeSnapshot(native, overlay))
+            relay.store.compact(user, docId, pageId, { keepAll: false })
+            relay.stop()
+            relay = startCloud(options)
+            expect((await erase()).status).toBe(200)
+        }
+        const saved = RmDocument.parse(relay.store.reconstructDevicePage(user, docId, pageId).bytes)
+        expect(saved.blocks.flatMap(block => block.type === 'sceneLineItem' && block.line ? [block.line.points[0]!.x] : [])
+            .sort((a, b) => a - b)).toEqual([10, 30])
+        expect(writeBlocks([saved.rootTextBlock!])).toEqual(writeBlocks([seed.rootTextBlock!]))
+        expect(relay.store.overlayAtHead(user, docId, pageId).shapes).toEqual([])
+    } finally {
+        relay.stop()
+        rmSync(directory, { force: true, recursive: true })
+    }
 })
