@@ -1466,8 +1466,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           headers: { ...headers, "content-encoding": encoding },
         });
       }
-      if (path === "/api/documents" && req.method === "PUT") {
+      if (path === "/api/documents" && (req.method === "PUT" || req.method === "PATCH")) {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        const partial = req.method === "PATCH";
+        if (partial && !token) return json({ error: "Device credential required" }, 403);
         const deviceKey = token ? deviceKeyOf(req) : null;
         // Legacy clients omit the base. Bind their authority to the revision
         // present before the body streams so an older inventory cannot use
@@ -1480,7 +1482,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const inventoryHeaders = (revision: string) => ({
           "cache-control": "no-store", "x-weft-inventory-revision": revision,
         });
-        if (inventory && (offeredBase === null ? inventory.requiresBase : offeredBase !== inventory.revision)) {
+        if (inventory && (offeredBase === null ? inventory.requiresBase || partial : offeredBase !== inventory.revision)) {
           return json({ error: "stale-inventory" }, 409, inventoryHeaders(inventory.revision));
         }
         const body = await readJson(req, MAX_JSON, touchDevice);
@@ -1489,7 +1491,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (token && deviceKey && inventory) {
           const result = store.commitDeviceInventory(
             user, token, deviceKey, inventory.revision, offeredBase, body.text,
-            freeWindow && req.headers.get("x-weft-sync-window") === "1",
+            freeWindow && req.headers.get("x-weft-sync-window") === "1", partial,
           );
           if (result.status === "closed") return json({ error: "account-closed" }, 410, deletionHeaders);
           if (result.status === "revoked") return json({ error: "unauthorized" }, 401);

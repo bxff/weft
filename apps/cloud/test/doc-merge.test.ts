@@ -437,6 +437,21 @@ test("device inventory revisions reject delayed snapshots and recheck authority 
     expect((await revoked()).status).toBe(401);
     expect(server.store.getDocuments(account)).toBe(committed);
     expect(revision(await send("HEAD", token))).toBeNull();
+
+    const shadow = revision(await send("PUT", sibling, set([a, b]), "0"))!;
+    const beforePartial = server.store.getDocuments(account);
+    expect((await send("PATCH", sibling, set([a]))).status).toBe(409);
+    const partial = await send("PATCH", sibling, JSON.stringify({
+      documents: [a],
+      excludedInfo: [{ id: "private-folder", name: "Private", type: "folder", parent: "" }],
+    }), shadow);
+    expect(partial.status).toBe(200);
+    expect((await send("PATCH", sibling, JSON.stringify({ documents: [a], excludedInfo: [] }), revision(partial)!)).status)
+      .toBe(200);
+    expect(server.store.getDocuments(account)).toBe(beforePartial);
+    expect(server.store.getSyncExclusions(account)).toEqual(["private-folder"]);
+    const siblingKey = new Bun.CryptoHasher("sha256").update(sibling).digest("hex");
+    expect(server.store.deviceManifest(account, siblingKey)).toEqual(new Set(["a", "b"]));
   } finally {
     server.stop();
     server.store.close();
