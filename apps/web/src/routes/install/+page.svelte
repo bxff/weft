@@ -239,12 +239,10 @@
         <p class="my-2">
             Use the folder created by <code class="wf-icode">weft backup</code>. Recreate its folder structure
             on the tablet, or add <code class="wf-icode">--to-root</code> to put all documents in My files.
-            Preview the restore first.
         </p>
-        <ShellCommand command={'bunx @bxff/weft@latest restore --input "$HOME/reMarkable backup" --dry-run'} />
+        <ShellCommand command={'bunx @bxff/weft restore --input "$HOME/reMarkable backup"'} />
         <p class="my-2">
-            Run the same command without <code class="wf-icode">--dry-run</code> and confirm to import.
-            Weft reads back each import to check that its original files and native ink survived.
+            Confirm when prompted. Weft checks the restored files and native ink.
             The USB importer supports files up to 100 MB each.
         </p>
         <p class="my-2">
@@ -254,6 +252,10 @@
         <p class="my-2">
             To import selected files manually, drag their <code class="wf-icode">.rmdoc</code> archives onto
             <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">the tablet’s USB library</a>.
+        </p>
+        <p class="my-2">
+            If Bun runs an older CLI that doesn’t recognize <code class="wf-icode">restore</code>, replace
+            <code class="wf-icode">@bxff/weft</code> with <code class="wf-icode">@bxff/weft@latest</code> once.
         </p>
 
         {/if}
