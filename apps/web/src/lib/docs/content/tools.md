@@ -8,7 +8,7 @@ description: Use Weft’s npm packages or give a coding agent access to a physic
 <a id="read-and-write-a-rm-page"></a>
 [`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) reads and writes reMarkable v6 pages. Install it with `npm install @bxff/rm-format`. [Node.js example](https://github.com/bxff/weft/tree/main/packages/rm-format)
 
-[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) installs Weft and backs up or restores notebooks over USB. Run `bunx @bxff/weft` to list commands, or `bunx @bxff/weft restore --help` to see the restore options.
+[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) installs Weft and backs up or restores native tablet notebooks over USB. Run `bunx @bxff/weft` to list commands, or `bunx @bxff/weft restore --help` to see the restore options.
 
 Turn on the tablet’s USB web interface before backing up. Choose a new output folder.
 

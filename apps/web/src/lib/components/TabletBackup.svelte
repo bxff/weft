@@ -11,6 +11,13 @@
     <p class="my-2">
         Turning on Developer Mode <strong>factory-resets the tablet</strong>. Save an editable copy of any notebook you need.
     </p>
+    <p class="my-2">
+        USB saves the tablet’s native files. To keep synced browser shapes editable, save a
+        <a href="/docs/editing#download-your-notes" class="wf-link">synced-library export</a>
+        from hosted Weft. If you enabled
+        <a href="/docs/self-hosting-operations#optional-tablet-recovery-checkpoints" class="wf-link">tablet recovery checkpoints</a>,
+        copy them off the tablet separately before a reset.
+    </p>
 
     <fieldset class="my-3">
         <legend style="color: var(--gray-b)">Make a USB backup first?</legend>
