@@ -2,6 +2,7 @@ import type { JSONContent } from '@tiptap/core'
 import type { Node } from '@tiptap/pm/model'
 import { type EditorState, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
+import { RM_SCALE } from '@weft/rm-ink'
 import type { TLRichText } from 'tldraw'
 import { prepareEditorSvgLines } from './device-text-svg'
 import { nativeFontProfile } from './native-font-profile'
@@ -116,10 +117,10 @@ export function asciiEditDecorations(state: EditorState, projection: AsciiEditor
         layer.setAttribute('aria-hidden', 'true')
         for (const piece of pieces) {
             const box = document.createElement('span')
-            box.style.left = `${piece.x}px`
-            box.style.top = `${piece.y}px`
-            box.style.width = `${piece.width}px`
-            box.style.height = `${piece.height}px`
+            box.style.left = `${piece.x * RM_SCALE}px`
+            box.style.top = `${piece.y * RM_SCALE}px`
+            box.style.width = `${piece.width * RM_SCALE}px`
+            box.style.height = `${piece.height * RM_SCALE}px`
             layer.append(box)
         }
         return layer
