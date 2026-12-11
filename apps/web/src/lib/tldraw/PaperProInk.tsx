@@ -40,8 +40,8 @@ function inkPlacement(layer: HTMLElement, editor: Editor) {
         }
         matrix.e += offset.x + (1 - matrix.a) * offset.ox
         matrix.f += offset.y + (1 - matrix.d) * offset.oy
-        canvas.style.width = canvas.width + 'px'
-        canvas.style.height = canvas.height + 'px'
+        canvas.style.width = (source?.width ?? canvas.width) + 'px'
+        canvas.style.height = (source?.height ?? canvas.height) + 'px'
         const transform = matrix.inverse().scale(1 / window.devicePixelRatio)
         if (current && source) {
             const ratio = current.scale / source.scale
@@ -56,18 +56,26 @@ function inkPlacement(layer: HTMLElement, editor: Editor) {
 export function PaperProInk({ controller }: { controller: StudioController }) {
     const editor = useEditor()
     const [lostCompositor, setLostCompositor] = useState(false)
-    const ref = useRef<HTMLCanvasElement>(null)
+    const hostRef = useRef<HTMLDivElement>(null)
     useLayoutEffect(() => {
-        const canvas = ref.current!
-        const place = inkPlacement(canvas.parentElement!, editor)
+        const host = hostRef.current!
+        let canvas = document.createElement('canvas')
+        canvas.setAttribute('data-weft-paper-pro-ink', '')
+        Object.assign(canvas.style, {
+            display:'none', position:'absolute', top:'0', left:'0', transformOrigin:'0 0',
+            pointerEvents:'none', willChange:'transform', imageRendering:'pixelated', maxWidth:'none',
+        })
+        const place = inkPlacement(host.parentElement!, editor)
         const raster = notesRasterSetup()
-        const useCompositor = !raster && !lostCompositor && innerWidth * innerHeight * devicePixelRatio ** 2 > 6_000_000
+        const useCompositor = typeof Worker !== 'undefined' && !raster && !lostCompositor && innerWidth * innerHeight * devicePixelRatio ** 2 > 6_000_000
         const lost = () => setLostCompositor(true)
         const display = useCompositor ? inkCompositor(canvas, lost) : undefined
-        const bitmap = raster || display ? null : canvas.getContext('bitmaprenderer')
+        const bitmap = raster || display || lostCompositor ? null : canvas.getContext('bitmaprenderer')
         const ctx = bitmap || display ? null : canvas.getContext('2d')
         if ((!ctx && !bitmap && !display) || typeof Worker === 'undefined') return
-        canvas.addEventListener('webglcontextlost', lost)
+        // A transferred canvas belongs to one worker for its lifetime.
+        // Remounting the effect always starts with a fresh surface.
+        host.appendChild(canvas)
         const container = editor.getContainer()
         const ownsPaint = paperProPaint(editor)
         let worker: Worker | undefined
@@ -158,7 +166,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 paint(current)
             })
         }
-        const onFrame = ({ data }: MessageEvent) => {
+        const onFrame = async ({ data }: MessageEvent) => {
             const receivedAt = performance.now()
             busy = false
             if (!requested || !eligible || failed || requestedRevision !== revision) {
@@ -166,8 +174,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 paint()
                 return
             }
-            const current = viewportCamera(editor)
-            const moved = !sameView(requested, current)
+            let current = viewportCamera(editor)
+            let moved = !sameView(requested, current)
             if (data.error) {
                 if (moved) paint()
                 else {
@@ -189,9 +197,13 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             const evaluated = (v: NotesCamera, r?: NativeRasterRegion) => r ? {
                 ...v, x:-r.left, y:-r.top, width:r.right-r.left, height:r.bottom-r.top,
             } : v
-            const losesCoverage = backing && publishedRevision === revision &&
-                overlap(evaluated(source, data.coverage)) < overlap(evaluated(backing, coverage), 1)
-            if (moved && (covered(current) || data.empty || !overlap(source) || losesCoverage)) {
+            const superseded = () => {
+                if (!moved) return false
+                const losesCoverage = backing && publishedRevision === revision &&
+                    overlap(evaluated(source, data.coverage)) < overlap(evaluated(backing, coverage), 1)
+                return covered(current) || data.empty || !overlap(source) || losesCoverage
+            }
+            if (superseded()) {
                 data.bitmap?.close()
                 paint()
                 return
@@ -216,10 +228,20 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             if (!display && canvas.height !== surfaceHeight) canvas.height = surfaceHeight
             if (data.bitmap) {
                 if (display) {
-                    if (!display.upload(data.bitmap)) {
-                        lost()
+                    busy = true
+                    if (!await display.prepare(data.bitmap)) return
+                    busy = false
+                    if (!eligible || requestedRevision !== revision) {
+                        paint()
                         return
                     }
+                    current = viewportCamera(editor)
+                    moved = !sameView(requested, current)
+                    if (superseded()) {
+                        paint()
+                        return
+                    }
+                    canvas = display.publish()
                 } else if (bitmap) bitmap.transferFromImageBitmap(data.bitmap)
                 else {
                     ctx!.globalCompositeOperation = 'copy'
@@ -378,13 +400,12 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             stopCamera()
             cancelAnimationFrame(scheduled)
             window.removeEventListener('resize', resize)
-            canvas.removeEventListener('webglcontextlost', lost)
+            eligible = false
             display?.dispose()
             worker?.terminate()
             hide()
+            host.replaceChildren()
         }
     }, [controller, editor, lostCompositor])
-    const style = { display: 'none', position: 'absolute', top: 0, left: 0, transformOrigin: '0 0',
-        pointerEvents: 'none', willChange: 'transform', imageRendering:'pixelated', maxWidth: 'none' } as const
-    return <canvas key={Number(lostCompositor)} ref={ref} data-weft-paper-pro-ink="" style={style} />
+    return <div ref={hostRef} style={{display:'contents'}} />
 }

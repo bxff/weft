@@ -167,8 +167,8 @@ for (const cold of [false, true]) {
         }, cold)
         const clip = { x: 750, y: 400, width: 100, height: 100 }
         const blank = () => detail.evaluate((c: HTMLCanvasElement) => {
-            const view = JSON.parse(c.dataset.camera!)
-            return view.x === Math.round(10000 * devicePixelRatio) && view.y === view.x
+            const view = c.dataset.camera && JSON.parse(c.dataset.camera)
+            return !!view && view.x === Math.round(10000 * devicePixelRatio) && view.y === view.x
         })
         await expect.poll(blank).toBe(true)
         const darkPixels = async () => {
@@ -235,6 +235,18 @@ test.describe('high-density notebook camera', () => {
         listing.documents.find((item: { id: string }) => item.id === notebook).pages.push({id: sheet, template: 'Blank'})
         await page.route(url => url.pathname === '/api/documents', route => route.fulfill({json: listing}))
         await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
+        // Capture the display worker at its real canvas-transfer boundary.
+        // Its failure notification remounts the same native pixels on 2D.
+        await page.addInitScript(() => {
+            const send = Worker.prototype.postMessage
+            Worker.prototype.postMessage = function(this: Worker, message: unknown, ...rest: unknown[]) {
+                if (Array.isArray(message) && message[0] instanceof OffscreenCanvas) {
+                    window.addEventListener('fail-ink-display', () =>
+                        this.dispatchEvent(new MessageEvent('message', {data:false})), {once:true})
+                }
+                return Reflect.apply(send, this, [message, ...rest])
+            } as typeof send
+        })
         await page.goto(`/app/${notebook}/${sheet}`)
         const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
         await expect(detail).toBeVisible()
@@ -246,10 +258,12 @@ test.describe('high-density notebook camera', () => {
             e.setCamera({ x:v.w / (2*z) - x, y:v.h / (2*z) - y, z }, {immediate:true})
         }, {z, held})
         await setView(2, false)
-        await expect.poll(() => detail.evaluate(c => JSON.parse(c.dataset.camera!).scale)).toBeCloseTo(2 * RM_SCALE * 3, 8)
         const clip = { x:745, y:376, width:110, height:148 }
-        const atScale = (z: number) => expect.poll(() =>
-            detail.evaluate(c => JSON.parse(c.dataset.camera!).scale)).toBeCloseTo(z * RM_SCALE * 3, 8)
+        const atScale = (z: number) => expect.poll(() => page.evaluate(() => {
+            const current = document.querySelector<HTMLCanvasElement>('canvas[data-weft-paper-pro-ink]')
+            return current?.dataset.camera ? JSON.parse(current.dataset.camera).scale : NaN
+        })).toBeCloseTo(z * RM_SCALE * 3, 8)
+        await atScale(2)
         // Start well below the target and reverse without lifting the fingers.
         // Each publication must contain the pixels generated for that camera.
         for (const z of [0.4, 2.55, 2.4, 2.41]) {
@@ -263,14 +277,12 @@ test.describe('high-density notebook camera', () => {
         await setView(2.41, false)
         await atScale(2.41)
         expect(await page.screenshot({clip})).toEqual(held)
-        const lost = await detail.evaluate(c => {
-            const ext = (c as HTMLCanvasElement).getContext('webgl2')?.getExtension('WEBGL_lose_context')
-            if (!ext) return false
-            c.dataset.originalContext = '1'
-            ext.loseContext()
-            return true
-        })
-        if (lost) {
+        const displayWorker = page.workers().some(worker => worker.url().includes('ink-display.worker'))
+        if (displayWorker) {
+            await detail.evaluate(c => {
+                c.dataset.originalContext = '1'
+                window.dispatchEvent(new Event('fail-ink-display'))
+            })
             await expect(page.locator('canvas[data-original-context]')).toHaveCount(0)
             await atScale(2.41)
             expect(await page.screenshot({clip})).toEqual(held)

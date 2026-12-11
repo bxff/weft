@@ -23,6 +23,12 @@ export function pencilValueNoise(
   x: number,
   y: number,
 ): number {
+  // On a lattice point exactly one corner has weight 255 on each axis.
+  // The negative-coordinate split picks the same corner through its upper
+  // neighbour. Preserve the original 65025/65536 attenuation.
+  if (Number.isInteger(x) && Number.isInteger(y)) {
+    return (table[table[y & 255]! + (x & 255)]! * 65025) >>> 16;
+  }
   const [x0, x1, wx] = latticeCoordinate(x);
   const [y0, y1, wy] = latticeCoordinate(y);
   const row0 = table[y0]!;

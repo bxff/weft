@@ -237,7 +237,7 @@ let inkSurface: OffscreenCanvas | undefined
 async function paintInkBitmap(strokes: SceneStroke[], camera: NotesCamera) {
     const {width, height, scale} = camera
     const image = new ImageData(width, height)
-    const count = Math.min(6, Math.max(1, (navigator.hardwareConcurrency || 2) - 2), Math.ceil(height / 256))
+    const count = Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 2), Math.ceil(height / 256))
     if (strokes.length < 160 || count < 2 || !parallelInk || typeof Worker === 'undefined') {
         image.data.fill(255)
         rasterizePaperProInk(strokes, camera, image.data)
