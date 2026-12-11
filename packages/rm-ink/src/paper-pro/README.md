@@ -21,13 +21,13 @@ On Paper Pro firmware 3.29.1.0, the Pencil and Ballpoint fills use the same 512 
 
 The fill interpolates four lookup values in two dimensions. It samples grain at three scales in page coordinates and once along and across the stroke. Pressure sets the threshold for depositing ink. Weft generates the grain from those inputs at render time. Rendering requires no brush texture file or tablet binary.
 
-## Notes editor preview
+## Notes editor
 
-Append `?paperProInk=1` to a Notes page URL to try the worker-backed paint
-surface on blank notebook sheets. Imported strokes retain their tldraw shape
-records for editing and sync. A visible native ink stack can use the surface
-when it sits below other visible shapes. Templates, PDF backdrops, interleaved
-shapes and unsupported transforms use the editor's existing shape paint.
+Notes automatically uses the worker-backed paint surface for supported ink
+stacks on blank notebook sheets at both stored paper sizes. Imported strokes
+retain their tldraw shape records for editing and sync. The controller checks
+that the visible ink can be composited in document order. Templates, PDF
+backdrops, interleaved shapes and unsupported transforms use shape paint.
 
 The worker consumes original stroke records in document order. During zoom
 the editor samples retained ink at the live camera scale. On release it

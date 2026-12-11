@@ -38,7 +38,7 @@ function place(canvas: HTMLCanvasElement, editor: Editor) {
     canvas.style.display = 'block'
 }
 
-export function PaperProInk({ controller, foregroundOnly }: { controller: StudioController; foregroundOnly: boolean }) {
+export function PaperProInk({ controller }: { controller: StudioController }) {
     const editor = useEditor()
     const ref = useRef<HTMLCanvasElement>(null)
     const previewRef = useRef<HTMLCanvasElement>(null)
@@ -195,7 +195,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             const exactLayer = textPaint && controller.paperProInkScene(true)
             const nextNotes = exactLayer ? textPaint : undefined
             const layer = exactLayer || controller.paperProInkScene()
-            const next = foregroundOnly && !layer?.foreground && !nextNotes ? [] : layer?.strokes ?? []
+            const next = layer?.strokes ?? []
             const index = layer?.textZIndex ?? layer?.foreground?.zIndex
             canvas.style.zIndex = preview.style.zIndex = index?.toString() ?? ''
             const rgb = layer?.foreground?.rgb
@@ -323,7 +323,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             gpu?.dispose()
             hide()
         }
-    }, [controller, editor, foregroundOnly])
+    }, [controller, editor])
     const style = { display: 'none', position: 'absolute', top: 0, left: 0, transformOrigin: '0 0',
         pointerEvents: 'none', imageRendering: 'pixelated', maxWidth: 'none' } as const
     return <>

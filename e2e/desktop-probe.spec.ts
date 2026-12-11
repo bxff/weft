@@ -41,24 +41,33 @@ test('tablet-width guides show mid-drag', async ({ page }) => {
     await expect(page.getByTestId('tablet-width-guide')).toHaveCount(0)
 })
 
-test('native Paper Pro paper size selects the ink surface and page geometry', async ({ page }) => {
-    const { RmDocument, lww, crdtId } = await import('../packages/rm-format/src/index')
+test('supported notebook ink uses the native surface at both paper sizes', async ({ page }) => {
+    const { RmDocument, Pen, lww, crdtId } = await import('../packages/rm-format/src/index')
     const notebook = '11111111-1111-4111-a111-111111111111'
     const token = await deviceToken()
     const bytes = await inkRm(1)
     const existing = RmDocument.parse(bytes)
+    const classic = RmDocument.parse(bytes)
     const scene = RmDocument.parse(bytes)
-    scene.blocks.push({
-        type: 'sceneInfo', version: { min: 0, current: 1 }, extraData: new Uint8Array(),
-        currentLayer: lww(crdtId(0, 0), scene.defaultLayerId()!),
-        backgroundVisible: lww(crdtId(0, 0), true), rootDocumentVisible: lww(crdtId(0, 0), true),
-        paperSize: [1620, 2160],
-    })
+    for (const [doc, paperSize] of [[classic, [1404, 1872]], [scene, [1620, 2160]]] as const) {
+        doc.blocks.push({
+            type: 'sceneInfo', version: { min: 0, current: 1 }, extraData: new Uint8Array(),
+            currentLayer: lww(crdtId(0, 0), doc.defaultLayerId()!),
+            backgroundVisible: lww(crdtId(0, 0), true), rootDocumentVisible: lww(crdtId(0, 0), true),
+            paperSize: [...paperSize],
+        })
+    }
+    const legacy = RmDocument.parse(classic.serialize())
+    const legacyStroke = legacy.blocks.find(block => block.type === 'sceneLineItem' && block.line)
+    if (legacyStroke?.type !== 'sceneLineItem' || !legacyStroke.line) throw new Error('Missing test stroke')
+    legacyStroke.line.tool = Pen.PENCIL_1
     const cases = [
         { doc: existing, width: 1404, left: 0, margin: 263, template: 'P Lines small', nativeInk: false },
         { doc: scene, width: 2160, left: -1080, margin: 497, template: 'P Lines small', nativeInk: false },
         { doc: scene, width: 2160, left: -1080, margin: 312, template: 'LS Lines small', nativeInk: false },
-        { doc: existing, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: false },
+        { doc: existing, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: true },
+        { doc: classic, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: true },
+        { doc: legacy, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: false },
         { doc: scene, width: 2160, left: -1080, margin: null, template: 'Blank', nativeInk: true },
     ].map(item => ({ ...item, id: crypto.randomUUID() }))
     const listing = await (await page.request.get('/api/documents')).json() as {
@@ -87,8 +96,18 @@ test('native Paper Pro paper size selects the ink surface and page geometry', as
         await expect.poll(() => border.evaluate(el => parseFloat(el.style.width))).toBeCloseTo(width * RM_SCALE)
         expect(await border.evaluate(el => parseFloat(el.style.left))).toBeCloseTo(left * RM_SCALE)
         const nativeCanvas = page.locator('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink]')
-        await expect(nativeCanvas).toHaveCount(nativeInk ? 1 : 0)
-        if (nativeInk) await expect(nativeCanvas).toHaveAttribute('data-camera', /"scale":/)
+        const svgInk = page.locator('[data-shape-type="draw"] svg :is(path, polyline, circle)')
+        if (nativeInk) {
+            await expect(nativeCanvas).toHaveAttribute('data-camera', /"scale":/)
+            expect(await nativeCanvas.evaluate((canvas: HTMLCanvasElement) => {
+                const { data } = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
+                return new Uint32Array(data.buffer).some(pixel => pixel !== 0)
+            })).toBe(true)
+            await expect(svgInk).toHaveCount(0)
+        } else {
+            await expect(svgInk.first()).toBeAttached()
+            await expect(nativeCanvas).toHaveCount(0)
+        }
         if (margin === null) continue
         const underlay = page.getByTestId('template-underlay')
         await expect.poll(() => underlay.evaluate(async (node: HTMLImageElement) => {
