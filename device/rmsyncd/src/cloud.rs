@@ -2242,7 +2242,14 @@ async fn push_page_assets(
                 present
             }
             Err(error) => {
-                if newly_submitted && matches!(error, UploadError::Rejected { asset_not_committed: true, .. }) {
+                // Stock retries re-observe the page from these durable intents.
+                // Capacity refusals did not write bytes but still leave a
+                // referenced, missing image that can upload when space clears.
+                let stock_capacity = stock_digest.is_some()
+                    && matches!(error, UploadError::Rejected { status: 503 | 507, .. });
+                if newly_submitted && !stock_capacity
+                    && matches!(error, UploadError::Rejected { asset_not_committed: true, .. })
+                {
                     if let Some(intents) = cloud.asset_install_intents.as_mut() {
                         if let Err(error) = intents.remove_rejected_upload(&key, confirmed.as_deref()) {
                             eprintln!("cloud: could not retire refused asset {key} ({error})");
@@ -5389,6 +5396,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn stock_capture_delivers_sidecar_only_images_through_the_scene_bundle() {
+        exercise_stock_image_capture(None).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stock_capture_retries_canonical_images_after_capacity_refusal_and_restart() {
+        for (status, reason) in [(507, "quota"), (503, "capacity")] {
+            exercise_stock_image_capture(Some((status, reason))).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn exercise_stock_image_capture(refusal: Option<(u16, &'static str)>) {
         use axum::{body::Bytes, extract::Path as RoutePath, http::{HeaderMap, StatusCode}, response::IntoResponse,
             routing::{get, head, put}, Json, Router};
 
@@ -5411,6 +5431,9 @@ mod tests {
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let scene_writes = writes.clone();
         let asset_writes = writes.clone();
+        let canonical_available = Arc::new(AtomicBool::new(false));
+        let uploaded = canonical_available.clone();
+        let file_available = canonical_available.clone();
 
         let router = Router::new()
             .route("/api/sync-exclusions", get(|| async { Json(serde_json::json!({ "docs": [] })) }))
@@ -5426,22 +5449,37 @@ mod tests {
             .route("/api/documents/{doc}/pages/{page}/assets/{name}/replace", put(
                 move |RoutePath((_, _, name)): RoutePath<(String, String, String)>, headers: HeaderMap, body: Bytes| {
                     let asset_writes = asset_writes.clone();
+                    let uploaded = uploaded.clone();
                     async move {
                         assert_eq!(headers.get("if-none-match").and_then(|value| value.to_str().ok()), Some("*"));
-                        asset_writes.lock().unwrap().push(name);
+                        let mut writes = asset_writes.lock().unwrap();
+                        if let Some((status, reason)) = refusal {
+                            if writes.is_empty() {
+                                writes.push("capacity-refused".to_owned());
+                                return (StatusCode::from_u16(status).unwrap(), Json(serde_json::json!({ "reason": reason }))).into_response();
+                            }
+                        }
+                        writes.push(name);
+                        uploaded.store(true, Ordering::Release);
                         let etag = format!("{0}{1}{0}", '"', crate::store::sha256_hex(&body));
-                        (StatusCode::OK, [("etag", etag)])
+                        (StatusCode::OK, [("etag", etag)]).into_response()
                     }
                 }))
             .route("/api/documents/{doc}/pages/{page}/assets/{name}", get(
-                move |RoutePath((_, _, name)): RoutePath<(String, String, String)>| async move {
+                move |RoutePath((_, _, name)): RoutePath<(String, String, String)>| {
+                    let file_available = file_available.clone();
+                    async move {
+                    if name == "canonical.png" && !file_available.load(Ordering::Acquire) {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
                     let bytes: &[u8] = match name.as_str() {
                         "canonical.png" => canonical_image,
                         "sidecar.png" => sidecar_image,
                         "hosted.png" => b"relay-owned bytes",
                         _ => unreachable!("unexpected asset {name}"),
                     };
-                    (StatusCode::OK, [("etag", format!("{0}{1}{0}", '"', crate::store::sha256_hex(bytes)))])
+                    (StatusCode::OK, [("etag", format!("{0}{1}{0}", '"', crate::store::sha256_hex(bytes)))]).into_response()
+                    }
                 }))
             .route("/api/documents/{doc}/pages/{page}/rm-scene", put(|headers: HeaderMap, body: Bytes| async move {
                 assert_eq!(body.as_ref(), CONFLICT);
@@ -5476,6 +5514,7 @@ mod tests {
             stock_observations: Some(ObservationJournal::open(journal, "paired".into()).unwrap()),
             ..CloudState::default()
         };
+        load_asset_install_intents(&state_path, &state.store, &mut cloud);
         let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
         let base = crate::store::sha256_hex(CANONICAL);
         cloud.remember_native(&key, base.clone(), Some(base.clone()));
@@ -5485,6 +5524,23 @@ mod tests {
         assert!(capture_stock_generation(
             &state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new(),
         ).await);
+        if refusal.is_some() {
+            assert_eq!(*writes.lock().unwrap(), ["capacity-refused", "scene-bundle"]);
+            assert!(pending_stock_pages(&cloud).is_empty(), "the page was already acknowledged");
+            assert!(!canonical_available.load(Ordering::Acquire));
+            drop(cloud);
+            let mut restarted: CloudState = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            restarted.partial_inventory = true;
+            restarted.stock_recovery_dir = Some(dir.path().join("stock-recovery"));
+            load_asset_install_intents(&state_path, &state.store, &mut restarted);
+            assert!(restarted.asset_install_intents.as_ref().unwrap().pending_upload_pages().contains(&key));
+            retry_asset_uploads(&state, &client, &config, &mut restarted).await;
+            assert_eq!(*writes.lock().unwrap(), ["capacity-refused", "scene-bundle", "canonical.png"]);
+            assert!(canonical_available.load(Ordering::Acquire));
+            assert!(restarted.asset_install_intents.as_ref().unwrap().pending_upload_pages().is_empty());
+            server.abort();
+            return;
+        }
         assert_eq!(*writes.lock().unwrap(), ["canonical.png", "scene-bundle"]);
         // The periodic and outstanding-intent paths must keep the same bound,
         // even after the canonical write has already been recorded in state.
