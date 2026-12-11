@@ -970,14 +970,14 @@
     color: var(--gray-b);
     cursor: pointer;
 }
-.wf-library-tool:is(:hover, :focus-within, [data-state='open']) { background: var(--library-control); color: #242625; }
+.wf-library-tool:is(:hover, :focus-visible, :has(input:focus-visible), [data-state='open']) { background: var(--library-control); color: #242625; }
 .wf-library-tools .wf-library-tool {
     width: 44px;
     height: 44px;
     border-radius: 8px;
     color: #30342e;
 }
-.wf-library-tools .wf-library-tool:is(:hover, :focus-within, [data-state='open']) { background: var(--gray-1); }
+.wf-library-tools .wf-library-tool:is(:hover, :focus-visible, :has(input:focus-visible), [data-state='open']) { background: var(--gray-1); }
 .wf-library-tool:has(input:disabled) { opacity: .5; cursor: default; }
 .wf-library-tool:has(input:focus-visible) { outline: 2px solid var(--blue); outline-offset: -2px; }
 .wf-library-tool[aria-expanded='true']::after { display: none; }
@@ -1120,7 +1120,8 @@
 }
 .wf-editor-icon:is(:hover, [data-active='true']) { color: var(--gray-f); background: var(--wf-chrome-hover); }
 .wf-editor-icon:disabled { opacity: 0.55; cursor: default; }
-:is(.wf-editor-icon, .wf-library-tool)[data-tooltip]:is(:hover, :focus-visible, :focus-within)::after {
+.wf-editor-icon[data-tooltip]:is(:hover, :focus-visible, :focus-within)::after,
+.wf-library-tool[data-tooltip]:is(:hover, :focus-visible, :has(input:focus-visible))::after {
     content: attr(data-tooltip);
     position: absolute;
     z-index: 1;

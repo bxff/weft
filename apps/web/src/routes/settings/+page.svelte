@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { apiBase, connection, setCloudUrl, isSelfHosted, docsUrl, watchRelayChange, clerkPublishableKey } from '$lib/settings'
+    import { apiBase, connection, setCloudUrl, isSelfHosted, watchRelayChange, clerkPublishableKey } from '$lib/settings'
     import { libraryCacheScope } from '$lib/library-cache'
     import { clerkEnabled, currentUserLabel, ensureClerk, signIn, signOut } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
@@ -203,8 +203,12 @@
             else refreshSyncScope()
         }
     }
-    const gb = (n: number) =>
-        n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`
+    function formatStorageSize(bytes: number) {
+        if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
+        if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
+        if (bytes >= 1024) return `${Number((bytes / 1024).toFixed(1))} KB`
+        return `${bytes} B`
+    }
 
     $effect(() => {
         if (!userLabel) return
@@ -379,9 +383,9 @@
                     <p class="mt-2 text-[13px]" style="color: var(--gray-b)">
                         Hosted storage
                         {#if syncWindow.capBytes > 0}
-                            {gb(syncWindow.usedBytes)} of {gb(syncWindow.capBytes)}
+                            {formatStorageSize(syncWindow.usedBytes)} of {formatStorageSize(syncWindow.capBytes)}
                         {:else}
-                            {gb(syncWindow.usedBytes)} (no limit)
+                            {formatStorageSize(syncWindow.usedBytes)} (no limit)
                         {/if}
                     </p>
                 {/if}
@@ -398,9 +402,9 @@
                     <div class="flex items-baseline gap-3">
                         <span class="w-36 shrink-0">PDFs &amp; books</span>
                         {#if usage.sources.limit > 0}
-                            <span>{gb(usage.sources.bytes)} of {gb(usage.sources.limit)} ({pct(usage.sources.bytes, usage.sources.limit)})</span>
+                            <span>{formatStorageSize(usage.sources.bytes)} of {formatStorageSize(usage.sources.limit)} ({pct(usage.sources.bytes, usage.sources.limit)})</span>
                         {:else}
-                            <span>{gb(usage.sources.bytes)} (no limit)</span>
+                            <span>{formatStorageSize(usage.sources.bytes)} (no limit)</span>
                         {/if}
                     </div>
                 </div>
@@ -473,7 +477,7 @@
                                     class="shrink-0 {source ? '' : 'ml-auto'}"
                                     style="color: var(--gray-6); font-size: 11px"
                                 >
-                                    {gb(treeSize(d.id))}
+                                    {formatStorageSize(treeSize(d.id))}
                                 </span>
                             {/if}
                         </label>
@@ -524,7 +528,7 @@
         </p>
         <div class="mt-4 flex gap-6">
             <a href="/settings/keys" class="wf-link" data-testid="manage-keys">API keys →</a>
-            <a href={docsUrl()} class="wf-link">API reference →</a>
+            <a href="/docs/api" class="wf-link">API reference →</a>
         </div>
     </section>
 
