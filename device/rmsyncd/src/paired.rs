@@ -638,14 +638,21 @@ impl Peer {
             return Err(io::Error::other("stock did not accept the request").into());
         };
         active.status = Some(tokio::spawn(async move {
-            let synced = tokio::time::timeout(Duration::from_secs(90), async {
+            let ended = tokio::time::timeout(Duration::from_secs(90), async {
                 while let Some(message) = statuses.next().await {
-                    if message.recv_position() > acknowledged
-                        && message
-                            .body()
-                            .deserialize::<((i32,), String)>()
-                            .is_ok_and(|((status,), _)| status == 1)
-                    {
+                    if message.recv_position() <= acknowledged {
+                        continue;
+                    }
+                    let Ok(((status,), _)) = message.body().deserialize::<((i32,), String)>() else {
+                        continue;
+                    };
+                    // The firmware reports 0 while syncing, then 1 for
+                    // success or 2–9 for an aborted or failed batch. A
+                    // terminal error still lets us park and inspect the files.
+                    if (1..=9).contains(&status) {
+                        if status != 1 {
+                            eprintln!("paired sync: stock batch ended with status {status}");
+                        }
                         return true;
                     }
                 }
@@ -653,10 +660,10 @@ impl Peer {
             })
             .await
             .unwrap_or(false);
-            if !synced {
+            if !ended {
                 eprintln!("paired sync: stock batch ended without reporting completion");
             }
-            synced
+            ended
         }));
         Ok(())
     }
@@ -670,7 +677,7 @@ impl Session {
             ));
         }
         if let Some(active) = self.active.as_mut() {
-            let completed = match active.status.take() {
+            let batch_ended = match active.status.take() {
                 Some(status) if status.is_finished() => status.await.unwrap_or(false),
                 Some(status) => {
                     status.abort();
@@ -678,7 +685,7 @@ impl Session {
                 }
                 None => false,
             };
-            if let Err(error) = active.worker.stop(completed).await {
+            if let Err(error) = active.worker.stop(batch_ended).await {
                 eprintln!("paired sync: could not stop stock at a verified checkpoint ({error})");
                 self.failed = true;
                 return Err(error);

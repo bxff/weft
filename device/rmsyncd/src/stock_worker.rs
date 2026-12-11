@@ -386,10 +386,10 @@ impl Worker {
         }
     }
 
-    pub(crate) async fn stop(&mut self, completed: bool) -> io::Result<()> {
+    pub(crate) async fn stop(&mut self, batch_ended: bool) -> io::Result<()> {
         let stock = stop(&mut self.stock, Duration::from_secs(90)).await;
         let bus = stop(&mut self.bus, Duration::from_secs(2)).await;
-        stock.and_then(|(status, signalled)| clean_stock_exit(status, completed && signalled))
+        stock.and_then(|(status, signalled)| clean_stock_exit(status, batch_ended && signalled))
             .and(bus.map(drop))
     }
 }
@@ -420,11 +420,11 @@ fn child(path: &str, writer: Option<(Mount, libc::c_int)>) -> Command {
     command
 }
 
-fn clean_stock_exit(status: ExitStatus, parked_after_completion: bool) -> io::Result<()> {
+fn clean_stock_exit(status: ExitStatus, parked_after_batch: bool) -> io::Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    // Genuine stock can exit by SIGTERM when asked to park after completing a
+    // Genuine stock can exit by SIGTERM when asked to park after ending a
     // batch. Only accept our own request, and still inspect the parked files.
-    if !status.success() && !(parked_after_completion && status.signal() == Some(libc::SIGTERM)) {
+    if !status.success() && !(parked_after_batch && status.signal() == Some(libc::SIGTERM)) {
         return Err(io::Error::other(format!(
             "stock worker exited without a clean shutdown: {status}"
         )));
