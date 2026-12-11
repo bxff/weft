@@ -1,6 +1,6 @@
 import { RM_SCALE } from '@weft/rm-ink'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
-import { buildSvgLines, checkboxBounds } from './device-text-svg'
+import { checkboxBounds, notesPaintLines } from './device-text-svg'
 import { MARKER_BASELINE_DROP_INK } from './text-metrics'
 import { nativeFontProfile, PROFILE_SANS, PROFILE_SERIF, usesNativeFontFaces, type NativeNotesRaster } from './native-font-profile'
 
@@ -27,7 +27,8 @@ function face(serif: boolean, weight: number, italic: boolean): string {
 
 export function prepareNotesTextPaint(shape: DeviceTextShape, raster: NativeNotesRaster): NotesTextPaint | undefined {
     if (shape.rotation !== 0 || shape.opacity !== 1) return
-    const lines = buildSvgLines(shape.props.richText, shape.props.w / RM_SCALE)
+    const generation = typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0
+    const lines = notesPaintLines(shape.props.richText, shape.props.w / RM_SCALE, generation)
     const glyphs: Glyph[] = []
     const browserGlyphs: NotesTextPaint['browserGlyphs'] = []
     const boxes: NotesTextPaint['boxes'] = []

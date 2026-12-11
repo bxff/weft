@@ -6,6 +6,7 @@ import type { StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
 import { paperProPaint } from './ink-ownership'
 import { inkPreview } from './ink-preview'
+import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
 
@@ -182,7 +183,9 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
                     preparedNotes = next
                 }
             }
-            const textPaint = text === preparedShape && text?.id !== editor.getEditingShapeId() ? preparedNotes : undefined
+            const textPaint = text?.type === 'device-text' && text === preparedShape &&
+                (text.id !== editor.getEditingShapeId() || canProjectSimpleEditor(text.props.richText))
+                ? preparedNotes : undefined
             const exactLayer = textPaint && controller.paperProInkScene(true)
             const nextNotes = exactLayer ? textPaint : undefined
             const layer = exactLayer || controller.paperProInkScene()

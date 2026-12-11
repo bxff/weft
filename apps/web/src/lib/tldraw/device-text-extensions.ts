@@ -1,4 +1,6 @@
 import { parseDeviceIndent } from './device-text-richtext'
+import { liveInkLayout } from './device-text-live-layout'
+import { notesRasterSetup } from './native-notes-text'
 import {
     commands,
     Extension,
@@ -173,6 +175,7 @@ const DeviceInput = Extension.create({
     addProseMirrorPlugins() {
         if (!isDeviceColumn(this.editor)) return []
         return [
+            ...(notesRasterSetup() ? [liveInkLayout(this.editor.options.element)] : []),
             new Plugin({
                 props: {
                     clipboardParser: new TabletClipboardParser(this.editor.schema),

@@ -59,6 +59,7 @@ interface SvgLine {
     weight: number
     family: string
     runs: SvgRun[]
+    source: { paragraph: number; from: number; to: number; penEnd: number }
     /** strike line from x0 to x1 at the device offset, if checked. */
     strike?: { x0: number; x1: number }
     /** text marker (bullets, numbers) at its device position. */
@@ -194,6 +195,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 weight: m.css.fontWeight ?? 400,
                 family: m.css.fontFamily,
                 runs,
+                source: { paragraph: i, from: start, to: end, penEnd: pen },
             }
             if (li === 0) {
                 if (m.checkbox) sl.checkbox = { x: m.checkbox.xInk, checked: m.checkbox.checked }
@@ -228,6 +230,25 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
         })
     })
     return out
+}
+
+let preparedEditorLayout: { content: string; width: number; generation: number; lines: SvgLine[] } | undefined
+let savedLayout: { richText: TLRichText; width: number; generation: number; lines: SvgLine[] } | undefined
+
+export function prepareEditorSvgLines(richText: TLRichText, width: number, generation: number) {
+    const lines = buildSvgLines(richText, width)
+    preparedEditorLayout = { content: JSON.stringify(richText), width, generation, lines }
+    return lines
+}
+
+export function notesPaintLines(richText: TLRichText, width: number, generation: number) {
+    const cached = savedLayout
+    if (cached?.richText === richText && cached.width === width && cached.generation === generation) return cached.lines
+    const editor = preparedEditorLayout
+    const lines = editor?.width === width && editor.generation === generation &&
+        editor.content === JSON.stringify(richText) ? editor.lines : buildSvgLines(richText, width)
+    savedLayout = { richText, width, generation, lines }
+    return lines
 }
 
 function Checkbox({ x, top, size, checked }: { x: number; top: number; size: number; checked: boolean }) {
@@ -274,7 +295,7 @@ export function DeviceTextSvgContent({
     widthInk: number
     layoutGen: number
 }) {
-    const lines = useMemo(() => buildSvgLines(richText, widthInk), [richText, widthInk, layoutGen])
+    const lines = useMemo(() => notesPaintLines(richText, widthInk, layoutGen), [richText, widthInk, layoutGen])
     return (
         // geometricPrecision: glyph outlines must scale like the ink paths.
         // The default hint-snaps glyphs to the device-pixel grid, re-quantizing
