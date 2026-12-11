@@ -1,5 +1,5 @@
 import { RM_SCALE } from '@weft/rm-ink'
-import type { NativeCamera } from '@weft/rm-ink/paper-pro'
+import type { NativeCamera, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 
 export function visibleArea(from: NativeCamera | undefined, to: NativeCamera) {
     if (!from) return 0
@@ -10,6 +10,20 @@ export function visibleArea(from: NativeCamera | undefined, to: NativeCamera) {
     return Math.max(0, width) * Math.max(0, height)
 }
 
+/** A retained sample can travel with the page until actual painted pixels
+ * enter from outside that sample. Empty display margins need no repaint. */
+export function coversVisibleInk(source: NativeCamera, bounds: NativeRasterRegion | undefined, sample: NativeCamera, view: NativeCamera) {
+    const covers = (size: number, origin: number, min: number, max: number, sampleSize: number, sampleOrigin: number, targetOrigin: number) => {
+        const ratio = view.scale / source.scale
+        const left = Math.max(0, targetOrigin + (min - origin) * ratio)
+        const right = Math.min(size, targetOrigin + (max - origin) * ratio)
+        const start = targetOrigin - sampleOrigin * view.scale / sample.scale
+        return right <= left || (start <= left + 0.01 && start + sampleSize * view.scale / sample.scale >= right - 0.01)
+    }
+    return covers(view.width, source.x, bounds?.left ?? 0, bounds?.right ?? source.width, sample.width, sample.x, view.x) &&
+        covers(view.height, source.y, bounds?.top ?? 0, bounds?.bottom ?? source.height, sample.height, sample.y, view.y)
+}
+
 /** Prepare the cutout when detail arrives. A CSS path over the page bitmap
  * causes Gecko to rerasterize its mask on every fractional zoom step. */
 export function inkOverview(canvas: HTMLCanvasElement) {
@@ -17,6 +31,7 @@ export function inkOverview(canvas: HTMLCanvasElement) {
     let source: ImageBitmap | undefined
     let view: NativeCamera | undefined
     let cutout: string | undefined
+    let hasGrain = false
     function clear() {
         canvas.style.display = 'none'
         source?.close()
@@ -50,24 +65,24 @@ export function inkOverview(canvas: HTMLCanvasElement) {
         if (right > left && bottom > top) ctx.clearRect(left, top, right - left, bottom - top)
     }
     return {
-        set(bitmap: ImageBitmap, camera: NativeCamera) {
+        set(bitmap: ImageBitmap, camera: NativeCamera, textured: boolean) {
             clear()
             if (!ctx) {
                 bitmap.close()
                 return
             }
             cutout = undefined
+            hasGrain = textured
             source = bitmap
             view = camera
             canvas.width = camera.width
             canvas.height = camera.height
         },
         get ready() { return !!source },
-        show(current: NativeCamera, exact?: NativeCamera) {
-            const uncovered = visibleArea(exact, current) < current.width * current.height - 0.5
-            const display = uncovered && visibleArea(view, current) > 0 ? 'block' : 'none'
-            if (canvas.style.display !== display) canvas.style.display = display
-            return display === 'block'
+        get layer() { return source && view ? { image:source, view, hasGrain } : undefined },
+        needed(current: NativeCamera, exact?: NativeCamera) {
+            return !!view && visibleArea(view, current) > 0 &&
+                (!exact || !coversVisibleInk(view, undefined, exact, current))
         },
         place, clear,
     }

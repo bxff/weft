@@ -1,12 +1,12 @@
 import { useLayoutEffect, useRef } from 'react'
 import { react, useEditor, type Editor, type TLShapeId } from 'tldraw'
-import { inkOverview, visibleArea } from './ink-overview'
+import { coversVisibleInk, inkOverview, visibleArea } from './ink-overview'
 import { paperProViewRaster } from './page-camera'
-import type { NativeStroke } from '@weft/rm-ink/paper-pro'
+import type { NativeStroke, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import type { StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
 import { paperProPaint } from './ink-ownership'
-import { inkPreview } from './ink-preview'
+import { inkPreview, type InkSample } from './ink-preview'
 import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
@@ -24,25 +24,34 @@ function viewportCamera(editor: Editor): NotesCamera {
     }
 }
 
-// Keep the surface below shapes and above the sheet. The SDK's HTML layer
-// includes a zoom-dependent offset and transform origin for vector paint.
-function place(canvas: HTMLCanvasElement, editor: Editor, source?: NotesCamera, current?: NotesCamera) {
-    const layer = canvas.parentElement!
-    const matrix = new DOMMatrix(getComputedStyle(layer).transform)
-    const rect = layer.getBoundingClientRect()
-    const viewport = editor.getViewportScreenBounds()
-    matrix.e = rect.left - viewport.x
-    matrix.f = rect.top - viewport.y
-    canvas.style.width = canvas.width + 'px'
-    canvas.style.height = canvas.height + 'px'
-    const transform = matrix.inverse().scale(1 / window.devicePixelRatio)
-    if (current && source) {
-        const ratio = current.scale / source.scale
-        transform.translateSelf(current.x - ratio * source.x, current.y - ratio * source.y)
-        transform.scaleSelf(ratio)
+// tldraw sets a scale/translation on its HTML layer, around a CSS transform
+// origin. Measure the untransformed offset when publishing a viewport. During
+// input, the current inline transform is sufficient and avoids a layout flush.
+function inkPlacement(layer: HTMLElement, editor: Editor) {
+    let offset: { x: number; y: number; ox: number; oy: number } | undefined
+    return (canvas: HTMLCanvasElement, source?: NotesCamera, current?: NotesCamera, moving = false) => {
+        const matrix = new DOMMatrix(layer.style.transform)
+        if (!moving || !offset) {
+            const bounds = layer.getBoundingClientRect()
+            const viewport = editor.getViewportScreenBounds()
+            const origin = getComputedStyle(layer).transformOrigin.split(' ')
+            const ox = parseFloat(origin[0]!), oy = parseFloat(origin[1]!)
+            offset = { ox, oy, x:bounds.left - viewport.x - matrix.e - (1 - matrix.a) * ox,
+                y:bounds.top - viewport.y - matrix.f - (1 - matrix.d) * oy }
+        }
+        matrix.e += offset.x + (1 - matrix.a) * offset.ox
+        matrix.f += offset.y + (1 - matrix.d) * offset.oy
+        canvas.style.width = canvas.width + 'px'
+        canvas.style.height = canvas.height + 'px'
+        const transform = matrix.inverse().scale(1 / window.devicePixelRatio)
+        if (current && source) {
+            const ratio = current.scale / source.scale
+            transform.translateSelf(current.x - ratio * source.x, current.y - ratio * source.y)
+            transform.scaleSelf(ratio)
+        }
+        canvas.style.transform = transform.toString()
+        canvas.style.display = 'block'
     }
-    canvas.style.transform = transform.toString()
-    canvas.style.display = 'block'
 }
 
 export function PaperProInk({ controller }: { controller: StudioController }) {
@@ -52,6 +61,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
     const previewRef = useRef<HTMLCanvasElement>(null)
     useLayoutEffect(() => {
         const canvas = ref.current!
+        const place = inkPlacement(canvas.parentElement!, editor)
         const overview = overviewRef.current!
         const preview = previewRef.current!
         const raster = notesRasterSetup()
@@ -81,18 +91,43 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         let published: NotesCamera | undefined
         let publishedEmpty = false
         let publishedNotes: number | undefined
-        let gpu: ReturnType<typeof inkPreview>
-        let uploaded: NotesCamera | undefined
+        let gpu: ReturnType<typeof inkPreview> | null
+        let hasGrain = false
+        let sampled: NotesCamera | undefined
+        let inkBounds: NativeRasterRegion | undefined
+        let frame = 0
+        let lastSample = -Infinity
+        let warmup = 0
+        const largeView = (view: NotesCamera) => view.width * view.height > 6_000_000
+        const cancelWarmup = () => {
+            if (warmup && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(warmup)
+            else window.clearTimeout(warmup)
+            warmup = 0
+        }
         const showCoverage = (current: NotesCamera) => {
-            const visible = coverage.show(current, publishedEmpty ? undefined : published)
-            // A foreground mask has real alpha over live text. Switch the whole
-            // mask when it needs more coverage so its edges never paint twice.
-            if (foreground !== undefined && published && !publishedEmpty) {
-                if (visible) preview.style.display = 'none'
-                if (preview.style.display !== 'block') canvas.style.display = visible ? 'none' : 'block'
+            const visible = coverage.needed(current, publishedEmpty ? undefined : published)
+            const sampling = preview.style.display === 'block'
+            overview.style.display = visible && !sampling ? 'block' : 'none'
+            canvas.style.display = published && !publishedEmpty && !sampling && !(visible && foreground !== undefined)
+                ? 'block' : 'none'
+        }
+        const sampleLayers = (current: NotesCamera): InkSample[] => {
+            const layers: InkSample[] = []
+            if (coverage.needed(current, publishedEmpty ? undefined : published)) {
+                const layer = coverage.layer
+                if (layer) layers.push(layer)
             }
+            if (published && !publishedEmpty && (!layers.length || foreground === undefined) &&
+                visibleArea(published, current) > 0) {
+                layers.push({ view: published, image: canvas, hasGrain, bounds: inkBounds })
+            }
+            return layers
         }
         const hide = () => {
+            cancelWarmup()
+            cancelAnimationFrame(frame)
+            frame = 0
+            sampled = undefined
             coverage.clear()
             ownsPaint.set(false)
             container.removeAttribute('data-weft-ink-ready')
@@ -147,10 +182,14 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                     return
                 }
                 const view: NotesCamera = data.camera
-                coverage.set(bitmap, view)
+                coverage.set(bitmap, view, data.hasGrain === true)
                 if (ownsPaint.get()) {
                     coverage.place(canvas, publishedEmpty ? undefined : published, foreground !== undefined)
-                    showCoverage(viewportCamera(editor))
+                    const current = viewportCamera(editor)
+                    if (sampled && preview.style.display === 'block' && coverage.needed(current, publishedEmpty ? undefined : published)) {
+                        sampled = undefined
+                        present()
+                    } else showCoverage(current)
                 }
                 return
             }
@@ -194,13 +233,18 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                     )
                 }
             } else if (!data.empty) ctx.putImageData(new ImageData(data.pixels, width, height), 0, 0)
+            cancelAnimationFrame(frame)
+            frame = 0
+            sampled = undefined
+            inkBounds = data.inkBounds
+            hasGrain = data.hasGrain === true
             published = requested
             publishedEmpty = data.empty === true
             publishedNotes = data.notes ? data.id : undefined
             preview.style.display = 'none'
             if (publishedEmpty) canvas.style.display = 'none'
             else if (stationary && data.notes) canvas.style.display = 'block'
-            else place(canvas, editor, requested, current)
+            else place(canvas, requested, current)
             coverage.place(canvas, publishedEmpty ? undefined : published, foreground !== undefined)
             if (coverage.ready) showCoverage(current ?? requested)
             ownsPaint.set(true)
@@ -219,6 +263,29 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             } else {
                 delete canvas.dataset.notesPaintMs
                 delete canvas.dataset.notesVersion
+            }
+            cancelWarmup()
+            if (!moved && hasGrain && !notes && largeView(published)) {
+                // Upload a large backing once in idle time. Otherwise the first
+                // wheel frame has to compile the shader and upload the entire page.
+                const view = published
+                const prepare = () => {
+                    warmup = 0
+                    if (published !== view || timer !== undefined || editor.inputs.getIsPinching() || !sameCamera(view, viewportCamera(editor))) return
+                    if (gpu === undefined) gpu = inkPreview(preview) ?? null
+                    if (gpu?.draw([{ image: canvas, view, hasGrain, bounds: inkBounds }], view)) {
+                        // Show the identical settled pixels now so the compositor
+                        // has the large surface ready before the next wheel step.
+                        sampled = view
+                        preview.style.width = canvas.style.width
+                        preview.style.height = canvas.style.height
+                        preview.style.transform = canvas.style.transform
+                        preview.style.display = 'block'
+                        showCoverage(view)
+                    }
+                }
+                warmup = typeof window.requestIdleCallback === 'function'
+                    ? window.requestIdleCallback(prepare) : window.setTimeout(prepare, 120)
             }
             if (moved && timer === undefined) paint()
         }
@@ -299,22 +366,33 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 paint()
             } else schedule(0)
         }
-        const present = () => {
-            if (!published || publishedEmpty || (foreground !== undefined && overview.style.display === 'block')) return
+        const present = (moving = false) => {
+            if (!published) return
             const next = viewportCamera(editor)
-            if (next.scale === published.scale) {
+            if (sameCamera(sampled, next) && preview.style.display === 'block') return
+            const layers = sampleLayers(next)
+            if (!layers.length || layers.every(layer => layer.view.scale === next.scale)) {
                 preview.style.display = 'none'
-                canvas.style.display = 'block'
+                showCoverage(next)
                 return
             }
-            gpu ??= inkPreview(preview)
-            if (gpu && uploaded !== published) {
-                gpu.upload(canvas)
-                uploaded = published
-            }
-            if (gpu?.draw(published, next)) {
-                canvas.style.display = 'none'
-                place(preview, editor)
+            if (moving && !layers.some(layer => {
+                if (!layer.hasGrain) return false
+                if (!layer.bounds) return true
+                const { left, right, top, bottom } = layer.bounds
+                const extent = { ...layer.view, x:layer.view.x - left, y:layer.view.y - top, width:right - left, height:bottom - top }
+                return visibleArea(extent, next) > 0
+            })) return
+            if (gpu === undefined) gpu = inkPreview(preview) ?? null
+            if (gpu?.draw(layers, next)) {
+                sampled = next
+                lastSample = performance.now()
+                canvas.style.display = overview.style.display = 'none'
+                place(preview, undefined, undefined, moving)
+            } else {
+                sampled = undefined
+                preview.style.display = 'none'
+                showCoverage(next)
             }
         }
         // Import creates all records in one transaction. Claim the initial
@@ -352,27 +430,68 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                             old.x !== next.x || old.y !== next.y || old.rotation !== next.rotation)) ||
                         old.index !== next.index || old.parentId !== next.parentId || old.opacity !== next.opacity))) reload()
         }, { scope: 'document' })
+        let lastScale: number | undefined
         let wasPinching = false
+        function sampleZoom(now: number) {
+            frame = 0
+            // Keep the page transform at display cadence. Larger backings
+            // sample grain less frequently to leave time for composition.
+            const interval = published && largeView(published) ? 48 : 32
+            if (now - lastSample < interval) {
+                frame = requestAnimationFrame(sampleZoom)
+                return
+            }
+            present(true)
+        }
         const stopCamera = react('Paper Pro viewport', () => {
             editor.getCamera()
             editor.getViewportScreenBounds()
             const pinching = editor.inputs.getIsPinching()
             if (!eligible) return
-            // A moving camera only transforms already-painted page content. GPU
-            // resampling and viewport raster work run once the pose is stable.
-            if (preview.style.display === 'block') {
-                preview.style.display = 'none'
-                canvas.style.display = 'block'
+            const current = viewportCamera(editor)
+            const zooming = lastScale !== undefined && lastScale !== current.scale
+            lastScale = current.scale
+            // The SDK moves the published layers at the display cadence. Only
+            // zoom changes the sampling grid. Keep a still-visible sample in
+            // place between draws, and restore the full source if a pan exposes it.
+            let refreshExposedZoom = false
+            if (sampled && preview.style.display === 'block' && !sameCamera(sampled, current)) {
+                const layers = sampleLayers(current)
+                const exposed = layers.some(layer => !coversVisibleInk(layer.view, layer.bounds, sampled!, current))
+                refreshExposedZoom = exposed && sampled !== published
+                if (!layers.length || (sampled.scale !== current.scale && layers.every(layer => layer.view.scale === current.scale)) || exposed) {
+                    preview.style.display = 'none'
+                }
             }
-            if (published && coverage.ready) showCoverage(viewportCamera(editor))
+            if (published) showCoverage(current)
+            if ((zooming || refreshExposedZoom) && !frame && (hasGrain || coverage.layer?.hasGrain)) {
+                // Let the first camera transform reach the compositor before
+                // sampling a high-density viewport in a new zoom gesture.
+                const now = performance.now()
+                if (zooming && published && largeView(published) && now - lastSample > 150) lastSample = now - 16
+                frame = requestAnimationFrame(sampleZoom)
+            }
             // First ink and finger-up are ready to raster immediately. Only
             // wheel and pan bursts need a quiet period before a fresh raster.
             const pinchingChanged = wasPinching !== pinching
             wasPinching = pinching
-            if (raster && notes && !pinchingChanged && busy && sameCamera(requested, viewportCamera(editor))) return
-            const uncovered = !coverage.ready && !notes && needsCoverage(viewportCamera(editor))
+            if (raster && notes && !pinchingChanged && busy && sameCamera(requested, current)) return
+            const uncovered = !coverage.ready && !notes && needsCoverage(current)
             schedule(!published || uncovered || (pinchingChanged && !pinching) ? 0 : 65)
         })
+        const onContextLost = (event: Event) => {
+            event.preventDefault()
+            gpu = null
+            sampled = undefined
+            preview.style.display = 'none'
+            if (published) showCoverage(viewportCamera(editor))
+        }
+        const onContextRestored = () => {
+            gpu = undefined
+            if (published && editor.inputs.getIsPinching()) present()
+        }
+        preview.addEventListener('webglcontextlost', onContextLost)
+        preview.addEventListener('webglcontextrestored', onContextRestored)
         const resize = () => schedule(0)
         window.addEventListener('resize', resize)
         reload()
@@ -385,6 +504,8 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             clearTimeout(timer)
             window.removeEventListener('resize', resize)
             worker?.terminate()
+            preview.removeEventListener('webglcontextlost', onContextLost)
+            preview.removeEventListener('webglcontextrestored', onContextRestored)
             gpu?.dispose()
             hide()
         }

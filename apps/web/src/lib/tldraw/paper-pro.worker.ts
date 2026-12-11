@@ -1,4 +1,4 @@
-import { progressivePaperProInk, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
+import { hasPaperProGrain, progressivePaperProInk, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import { PenColor, type Line } from '@weft/rm-format'
 import { clearOutsideViewport, createGlyphRaster } from './native-glyph-raster.mjs'
 import type { NotesTextPaint, NotesFacePhase } from './native-notes-text'
@@ -190,10 +190,9 @@ function clipNotes(frame: ImageData, clip: NativeRasterRegion | undefined, regio
     else clearOutsideViewport(frame, {left,top,right,bottom})
 }
 
-function postPixels({ id }: { id: number }, pixels: Uint8ClampedArray,
-    notes = false, started = performance.now(),
+function postNotes(id: number, pixels: Uint8ClampedArray, hasGrain: boolean, started: number,
     timing?: {initMs: number; textMs: number; inkMs: number; faceDelta: Record<string, number>}) {
-    self.postMessage({ id, pixels, notes, paintMs: performance.now() - started,
+    self.postMessage({ id, pixels, notes: true, hasGrain, paintMs: performance.now() - started,
         workerAt: performance.timeOrigin + started, timing }, { transfer: [pixels.buffer] })
 }
 
@@ -246,9 +245,9 @@ async function postOverview(revision: number) {
         pass = passes.next()
     }
     presentOnSheet(image.data)
-    const bitmap = await createImageBitmap(image)
+    const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'premultiply' })
     if (source !== scene) bitmap.close()
-    else self.postMessage({ overview: revision, camera, bitmap }, { transfer: [bitmap] })
+    else self.postMessage({ overview: revision, camera, bitmap, hasGrain: source.some(s => hasPaperProGrain(s.line.tool)) }, { transfer: [bitmap] })
 }
 
 let overviewRevision: number | undefined
@@ -278,6 +277,7 @@ async function onInkRequest(data: RasterRequest) {
         s.top * camera.scale + camera.y <= camera.height + 4)
     try {
         const started = performance.now()
+        const hasGrain = !!(data.skipEmpty && visible.some(s => hasPaperProGrain(s.line.tool)))
         if (notes) {
             const clip = nativeNotesViewport(camera).clip
             const viewKey = JSON.stringify([camera, clip])
@@ -305,10 +305,10 @@ async function onInkRequest(data: RasterRequest) {
             if (baseId !== undefined) {
                 const pixels = frame?.data
                 self.postMessage({
-                    id, baseId, region, pixels,
+                    id, baseId, region, pixels, hasGrain,
                     notes: true, paintMs: performance.now() - started, workerAt: performance.timeOrigin + started,
                 }, { transfer: pixels ? [pixels.buffer] : [] })
-            } else if (frame) postPixels(data, frame.data, true, started, {
+            } else if (frame) postNotes(id, frame.data, hasGrain, started, {
                 initMs: init, textMs: textDone - started, inkMs: performance.now() - inkStarted, faceDelta,
             })
             return
@@ -321,7 +321,26 @@ async function onInkRequest(data: RasterRequest) {
         }
         const pixels = rasterizePaperProInk(visible, camera)
         presentOnSheet(pixels)
-        postPixels(data, pixels)
+        // Live zoom tiles need the complete painted region, including solid
+        // strokes over grain. Derive it from the final alpha after compositing.
+        let inkBounds: NativeRasterRegion | undefined
+        if (hasGrain) {
+            let left = camera.width, right = 0, top = camera.height, bottom = 0
+            const rgba = new Uint32Array(pixels.buffer)
+            for (let y = 0; y < camera.height; y++) {
+                const row = y * camera.width
+                let x = 0, last = camera.width - 1
+                while (x <= last && !(rgba[row + x]! >>> 24)) x++
+                if (x > last) continue
+                while (!(rgba[row + last]! >>> 24)) last--
+                left = Math.min(left, x)
+                right = Math.max(right, last + 1)
+                top = Math.min(top, y)
+                bottom = y + 1
+            }
+            if (right > left) inkBounds = { left, right, top, bottom }
+        }
+        self.postMessage({ id, pixels, inkBounds, hasGrain: !!inkBounds }, { transfer: [pixels.buffer] })
     } catch (error) {
         self.postMessage({ id, error: String(error) })
     } finally {
