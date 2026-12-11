@@ -1574,6 +1574,10 @@ export class StudioController {
     private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
     private paintColors?: { document: OfflineSession['document']; values: Map<string, number | undefined> }
 
+    hasPageMetadata(meta: PageMeta): boolean {
+        return meta.pages.some(page => page.id === this.opts.pageId)
+    }
+
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
     paperProInkScene(withTextPaint = false): {
         strokes: NativeStroke[]
