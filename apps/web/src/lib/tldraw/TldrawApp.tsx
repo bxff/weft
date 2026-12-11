@@ -841,7 +841,8 @@ function CanvasPageChrome() {
     const page = useContext(CanvasPageContext)
     const controller = useContext(InkControllerContext)
     const editor = useEditor()
-    const fullInk = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('paperProInk') === '1'
+    const fullInk = page?.geo.templateSize[0] === PAPER_PRO_SCREEN_WIDTH ||
+        (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('paperProInk') === '1')
     const hasText = useValue('saved text backdrop', () => {
         const shape = editor.getShape('shape:device-text' as TLShapeId)
         return shape?.type === 'device-text' && shape.props.richText.content.some(node =>

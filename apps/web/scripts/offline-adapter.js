@@ -87,15 +87,15 @@ export function withNotebookOfflineManifest(adapter) {
                     if (font.endsWith(extension)) assets.add(`${fontPath}${directory}/${font}`)
                 }
             }
+            const workers = await readdir('build/_app/immutable/workers')
+            for (const worker of workers) {
+                if (/^paper-pro\.worker-[\w-]+\.js$/.test(worker)) assets.add(immutable + 'workers/' + worker)
+            }
             const profile = JSON.parse(await readFile('src/lib/tldraw/native-font-profile.generated.json', 'utf8'))
             if (profile?.notesRaster) {
                 const { fontBase, wasmUrl, faces } = profile.notesRaster
                 assets.add(paths.base + wasmUrl)
                 for (const face of faces) assets.add(paths.base + fontBase + face + '.ttf')
-                const workers = await readdir('build/_app/immutable/workers')
-                for (const worker of workers) {
-                    if (/^paper-pro\.worker-[\w-]+\.js$/.test(worker)) assets.add(immutable + 'workers/' + worker)
-                }
             }
             const stablePaths = [`${paths.base}/_app/env.js`, ...[...assets].filter(path => path.startsWith(fontPath))]
             const stableHashes = Object.fromEntries(await Promise.all(stablePaths.map(async path => [

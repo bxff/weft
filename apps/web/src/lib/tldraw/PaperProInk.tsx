@@ -168,7 +168,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             w.onerror = onError
             return w
         }
-        if (!foregroundOnly || raster) worker = startWorker()
+        if (raster) worker = startWorker()
         if (worker && raster) {
             worker.postMessage({primeNotesRaster:raster} satisfies InkRequest)
         }
