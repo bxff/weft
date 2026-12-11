@@ -3136,6 +3136,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             if (sidecar && (!captureId || !/^[0-9a-f]{64}$/.test(captureId))) {
               return json({ error: "Invalid stock capture ID" }, 400);
             }
+            const assetDigests = stockObservation ? stockAssetDigests(req.headers.get(STOCK_ASSET_DIGESTS)) : undefined;
             const nativeProof = !uploadBranch && auth.via === "device" &&
                 (historyUpload || req.headers.get("x-weft-native-sync-proof") === "1")
               ? {
@@ -3143,7 +3144,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 ...(stockObservation && {
                   stockMerge: sidecar || req.headers.get("x-weft-native-scene-merge") === "1" ? "scene" as const : "append" as const,
                   ...(captureId && { captureId }),
-                  assetDigests: stockAssetDigests(req.headers.get(STOCK_ASSET_DIGESTS)),
+                  ...(assetDigests && { assetDigests }),
                 }),
                 ...(historyToken && { historyToken }),
               }
