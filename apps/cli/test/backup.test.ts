@@ -3,8 +3,12 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crc32, deflateRawSync } from 'node:zlib'
+import { fromBufferPromise } from 'yauzl'
+import { Pen, PenColor, RmDocument, crdtId, isLine } from '../../../packages/rm-format/src/index'
+import { polylineToPoints } from '../../../packages/rm-ink/src/points'
 import { backupLibrary, verifyStockBackup } from '../src/backup'
 import { startBackupWizard } from '../src/desktop'
+import { restoreUsbBackup } from '../src/usb-restore'
 
 const journal = '00d41001-0053-4602-96e9-264c976f1d48'
 const pdf = '00d41002-0053-4602-96e9-264c976f1d48'
@@ -16,16 +20,16 @@ function entry(id: string, name: string, extra = {}) {
 }
 
 // Tiny synthetic deflated stock-shaped ZIPs; no user's notes or OS ZIP tool.
-function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc = false, page = '{}') {
+function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc = false, page: string | Uint8Array = '{}', source = Buffer.from('{}'), catalogue?: { pageId: string; content: object }) {
     const local: Buffer[] = []
     const central: Buffer[] = []
     let offset = 0
-    const members = [`${id}.metadata`, `${id}.content`, `${id}/old-page.rm`]
+    const members = [`${id}.metadata`, `${id}.content`, `${id}/${catalogue?.pageId ?? 'old-page'}.rm`]
     if (original && original !== 'missing-pdf') members.push(`${id}.${original}`)
     for (const name of members) {
         const filename = Buffer.from(name)
-        const data = Buffer.from(name.endsWith('.metadata') ? '{"type":"DocumentType"}'
-            : name.endsWith('.content') ? JSON.stringify({ fileType: original === 'missing-pdf' ? 'pdf' : original ?? 'notebook' })
+        const data = name.endsWith('.pdf') || name.endsWith('.epub') ? source : Buffer.from(name.endsWith('.metadata') ? '{"type":"DocumentType"}'
+            : name.endsWith('.content') ? JSON.stringify({ fileType: original === 'missing-pdf' ? 'pdf' : original ?? 'notebook', ...catalogue?.content })
             : name.endsWith('.rm') ? page : '{}')
         const compressed = deflateRawSync(data)
         const header = Buffer.alloc(30)
@@ -79,10 +83,10 @@ async function withTablet(
     }
 }
 
-function cliCommand(options: string[]) {
+function cliCommand(options: string[], command = 'backup') {
     return [
         process.execPath, '--preload', join(import.meta.dir, 'backup-fixture-preload.ts'),
-        join(import.meta.dir, '../src/cli.ts'), 'backup', ...options,
+        join(import.meta.dir, '../src/cli.ts'), command, ...options,
     ]
 }
 
@@ -448,4 +452,208 @@ test('saved verification rejects an archive replaced between the checksum and ZI
             expect(report.downloadComplete).toBe(false)
             expect(report.documents[0].error).toContain('changed while it was being checked')
         })
+})
+
+function disposablePdf() {
+    const marks = '0.5 G 1 w 72 650 m 540 650 l S\n'
+    const objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>',
+        `<< /Length ${marks.length} >>\nstream\n${marks}endstream`,
+    ]
+    let body = '%PDF-1.4\n'
+    const offsets = objects.map((object, index) => {
+        const offset = body.length
+        body += `${index + 1} 0 obj\n${object}\nendobj\n`
+        return offset
+    })
+    const xref = body.length
+    return Buffer.from(body + `xref\n0 5\n0000000000 65535 f \n${offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`)
+}
+
+test.each([1, 2])('CLI restores editable annotations when stock rekeys a format v%s PDF', async (version) => {
+    const root = await mkdtemp(join(tmpdir(), 'weft-test-restore-'))
+    const output = join(root, 'backup')
+    const original = disposablePdf()
+    const author = 'f324a5e8-0594-4fca-a10a-220ee2b53d81'
+    const ink = RmDocument.empty(author)
+    const stroke = ink.appendLine({
+        kind: 'line', tool: Pen.MARKER_2, color: PenColor.BLACK, thicknessScale: 2,
+        startingLength: 0, timestamp: crdtId(0, 1), moveId: null,
+        points: polylineToPoints([{ x: 100, y: 120 }, { x: 150, y: 210 }], { width: 40 }),
+    }, { authorUuid: author })
+    const sourcePage = 'a2413260-583e-4252-953f-0af8ac35291d'
+    const restoredPage = '25754da4-2b5f-475d-baae-893cf09fdc04'
+    const content = (id: string, redirection = 0) => version === 1
+        ? { formatVersion: version, pages: [id], redirectionPageMap: [redirection] }
+        : { formatVersion: version, cPages: {
+            lastOpened: { value: id }, pages: [{ id, redir: { value: redirection } }],
+            uuids: [{ first: author, second: 1 }],
+        } }
+    const sourceCatalogue = { pageId: sourcePage, content: content(sourcePage) }
+    const restoredCatalogue = { pageId: restoredPage, content: content(restoredPage) }
+    const stockBytes = archive(pdf, 'pdf', false, ink.serialize(), original, sourceCatalogue)
+    const name = 'Disposable annotated PDF'
+    let haveFolder = true
+    let savedId = pdf
+    let cursor = ''
+    let posts = 0
+    let uploadResponse = 200
+    let immediatelyVisible = true
+    let readback = archive(second, 'pdf', false, ink.serialize(), original, restoredCatalogue)
+    const server = Bun.serve({
+        hostname: '127.0.0.1', port: 0,
+        async fetch(req) {
+            const path = new URL(req.url).pathname
+            if (path === '/documents/') {
+                cursor = ''
+                return Response.json(haveFolder ? [entry(folder, 'Restored folder', { Type: 'CollectionType' })] : [])
+            }
+            if (path === `/documents/${folder}`) {
+                cursor = folder
+                return Response.json(savedId ? [entry(savedId, name, { Parent: folder, fileType: 'pdf' })] : [])
+            }
+            if (path === `/download/${pdf}/rmdoc`) return new Response(stockBytes)
+            if (path === `/download/${second}/rmdoc`) return new Response(readback)
+            if (path === '/upload') {
+                posts++
+                expect(cursor).toBe(folder)
+                expect(req.headers.get('origin')).toBe('http://10.11.99.1')
+                const file = (await req.formData()).get('file')
+                if (!(file instanceof File) || file.name !== `${name}.rmdoc`) return new Response(null, { status: 400 })
+                expect(Buffer.from(await file.arrayBuffer())).toEqual(stockBytes)
+                if (immediatelyVisible) savedId = second
+                return new Response(null, { status: uploadResponse })
+            }
+            return new Response(null, { status: 404 })
+        },
+    })
+    const runRestore = async (...args: string[]) => {
+        const cmd = cliCommand(['--input', output, ...args], 'restore')
+        const child = Bun.spawn(cmd, {
+            env: { ...process.env, WEFT_TEST_USB_FIXTURE: server.url.origin }, stdout: 'pipe', stderr: 'pipe',
+        })
+        const [status, err] = await Promise.all([child.exited, new Response(child.stderr).text()])
+        return { status, err }
+    }
+    try {
+        expect((await runCli(server.url.origin, '--output', output)).code).toBe(0)
+        expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
+        expect(posts).toBe(0)
+        savedId = ''
+        haveFolder = false
+        expect((await runRestore('--dry-run')).err).toContain('Create a uniquely named folder')
+        haveFolder = true
+        expect(await runRestore('--dry-run')).toEqual({ status: 0, err: '' })
+        expect(await runRestore()).toMatchObject({ status: 1 })
+        expect(posts).toBe(0)
+        const path = join(output, 'library', 'Restored folder', `${name}.rmdoc`)
+        await writeFile(path, Buffer.concat([stockBytes, Buffer.from('changed')]))
+        expect((await runRestore('--yes')).err).toContain('archive size changed')
+        expect(posts).toBe(0)
+        await writeFile(path, stockBytes)
+        expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
+        expect(posts).toBe(1)
+        const marker = join(output, `.weft-restore-${pdf}.pending`)
+        expect(await Bun.file(marker).exists()).toBe(false)
+        expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
+        expect(posts).toBe(1)
+
+        const response = await fetch(`${server.url.origin}/download/${second}/rmdoc`)
+        const zip = await fromBufferPromise(Buffer.from(await response.arrayBuffer()), { autoClose: false })
+        try {
+            const members = new Map<string, Buffer>()
+            for await (const member of zip.eachEntry()) {
+                const stream = await zip.openReadStreamPromise(member)
+                members.set(member.fileName, Buffer.from(await new Response(stream).arrayBuffer()))
+            }
+            expect(members.get(`${second}.pdf`)).toEqual(original)
+            const restored = RmDocument.parse(members.get(`${second}/${restoredPage}.rm`)!)
+            expect([...restored.tree().walk()].filter(([, shape]) => isLine(shape))).toHaveLength(1)
+            expect(restored.tombstone(stroke.itemId)).toBe(true)
+            const edited = RmDocument.parse(restored.serialize())
+            expect([...edited.tree().walk()].filter(([, shape]) => isLine(shape))).toHaveLength(0)
+        } finally {
+            zip.close()
+        }
+
+        // The device imports the archive but never acknowledges it. A retry
+        // stops while the first copy is invisible, then verifies it when it appears.
+        savedId = ''
+        uploadResponse = 503
+        immediatelyVisible = false
+        expect((await runRestore('--yes')).err).toContain('this upload may have completed')
+        expect(posts).toBe(2)
+        expect((await runRestore('--yes')).err).toContain('earlier upload is unconfirmed')
+        expect(posts).toBe(2)
+        savedId = second
+        expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
+        expect(posts).toBe(2)
+        await rm(marker)
+
+        // The listing can report a successful import even if it lost the ink.
+        savedId = ''
+        uploadResponse = 200
+        immediatelyVisible = true
+        readback = archive(second, 'pdf', false, RmDocument.empty(author).serialize(), original, restoredCatalogue)
+        expect((await runRestore('--yes')).err).toContain('native contents did not match the backup')
+        expect(posts).toBe(3)
+        expect((await runRestore('--yes')).err).toContain('native contents differ')
+        expect(posts).toBe(3)
+        await rm(marker)
+
+        savedId = ''
+        readback = archive(second, 'missing-pdf', false, ink.serialize())
+        expect((await runRestore('--yes')).err).toContain('missing the original document')
+        expect(posts).toBe(4)
+
+        await rm(marker)
+        savedId = ''
+        readback = archive(second, 'pdf', false, ink.serialize(), original, { pageId: restoredPage, content: content(restoredPage, -1) })
+        expect((await runRestore('--yes')).err).toContain('native contents did not match the backup')
+        expect(posts).toBe(5)
+    } finally {
+        server.stop(true)
+        await rm(root, { recursive: true, force: true })
+    }
+})
+
+test('restores same-title documents one for one, preferring exact original IDs', async () => {
+    const title = 'Same title'
+    const newId = folder
+    let ids = [journal, pdf]
+    let posts = 0
+    const root = await mkdtemp(join(tmpdir(), 'weft-duplicate-restore-'))
+    const output = join(root, 'backup')
+    const server = Bun.serve({
+        hostname: '127.0.0.1', port: 0,
+        async fetch(request) {
+            const path = new URL(request.url).pathname
+            if (path === '/documents/') return Response.json(ids.map(id => entry(id, title)))
+            if (path === '/upload') {
+                const file = (await request.formData()).get('file')
+                expect(file).toBeInstanceOf(File)
+                expect((file as File).name).toBe(`${title} [${pdf}].rmdoc`)
+                ids.unshift(newId)
+                posts++
+                return new Response(null, { status: 201 })
+            }
+            const id = path.split('/')[2]!
+            return ids.includes(id) ? new Response(archive(id)) : new Response(null, { status: 404 })
+        },
+    })
+    try {
+        const origin = server.url.origin
+        expect((await runCli(origin, '--output', output)).code).toBe(0)
+        ids = [journal]
+        const log = { log() {} }
+        await restoreUsbBackup({ input: output, origin, log, confirm: async () => true })
+        expect(ids).toEqual([newId, journal])
+        await restoreUsbBackup({ input: output, origin, log, confirm: async () => true })
+        expect(posts).toBe(1)
+    } finally {
+        server.stop(true)
+        await rm(root, { recursive: true, force: true })
+    }
 })

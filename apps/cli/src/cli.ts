@@ -3,6 +3,7 @@
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
  *   weft backup --output NEW_FOLDER | --dry-run
+ *   weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]
  *   weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]
  *   weft setup     --host root@10.11.99.1 [--cloud URL --token chd_...] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
@@ -63,7 +64,8 @@ if (command === 'backup') {
         const result = await backupLibrary({
             output: values.output,
             dryRun: values['dry-run'],
-            confirm: process.stdin.isTTY && process.stdout.isTTY ? confirmBackup : undefined,
+            confirm: process.stdin.isTTY && process.stdout.isTTY
+                ? () => confirmUsbAction('Back up before enabling Developer Mode? (Recommended)', true) : undefined,
         })
         if (result === 'incomplete') process.exitCode = 1
     } catch (error) {
@@ -72,11 +74,46 @@ if (command === 'backup') {
     }
     process.exit()
 }
-async function confirmBackup(): Promise<boolean> {
+const restoreUsage = 'weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]'
+if (command === 'restore') {
+    try {
+        const { values } = parseArgs({
+            args: process.argv.slice(3),
+            options: {
+                input: { type: 'string' }, 'dry-run': { type: 'boolean' }, yes: { type: 'boolean' },
+                'to-root': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+            },
+        })
+        if (values.help) {
+            console.log(restoreUsage)
+            console.log('  --dry-run  Verify the entire backup and check tablet destinations without importing.')
+            console.log('  --yes      Import without a terminal prompt. Keep the tablet awake and close the USB browser tab first.')
+            console.log('  --to-root  Import into My files. Otherwise, recreate missing folders on the tablet before running restore.')
+            process.exit(0)
+        }
+        if (!values.input || (values['dry-run'] && values.yes)) throw Error(`Usage: ${restoreUsage}`)
+        if (!values['dry-run'] && !values.yes && !(process.stdin.isTTY && process.stdout.isTTY)) {
+            throw Error('Use --yes to import outside a terminal, or --dry-run to check the backup and tablet.')
+        }
+        const { restoreUsbBackup } = await import('./usb-restore')
+        await restoreUsbBackup({
+            input: values.input,
+            toRoot: values['to-root'],
+            dryRun: values['dry-run'],
+            confirm: values.yes ? async () => true : () => confirmUsbAction('Import into the connected tablet? Close the USB browser tab first.', false),
+        })
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : 'USB restore failed')
+        process.exitCode = 1
+    }
+    process.exit()
+}
+
+async function confirmUsbAction(question: string, defaultYes: boolean): Promise<boolean> {
     const { createInterface } = await import('node:readline')
     const prompt = createInterface({ input: process.stdin, output: process.stdout })
     prompt.on('SIGINT', () => prompt.close())
-    prompt.setPrompt('Back up before enabling Developer Mode? (Recommended) [Y/n] ')
+    prompt.setPrompt(`${question} ${defaultYes ? '[Y/n]' : '[y/N]'} `)
     try {
         const lines = prompt[Symbol.asyncIterator]()
         while (true) {
@@ -84,9 +121,10 @@ async function confirmBackup(): Promise<boolean> {
             const { value, done } = await lines.next()
             if (done) return false
             switch (value.trim().toLowerCase()) {
-                case '': case 'y': case 'yes': return true
+                case '': return defaultYes
+                case 'y': case 'yes': return true
                 case 'n': case 'no': return false
-                default: console.log('Enter Y or N. Enter alone chooses Yes.')
+                default: console.log(`Enter Y or N. Enter alone chooses ${defaultYes ? 'Yes' : 'No'}.`)
             }
         }
     } finally {
@@ -867,6 +905,7 @@ switch (command) {
     default:
         console.log('usage: weft <setup [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
+        console.log(`       ${restoreUsage} (import a stock USB backup)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }

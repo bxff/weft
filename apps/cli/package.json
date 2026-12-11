@@ -1,6 +1,6 @@
 {
   "name": "@bxff/weft",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "bin": {
     "weft": "./dist/cli.js"
@@ -13,7 +13,7 @@
   "files": [
     "dist"
   ],
-  "description": "Weft tooling for reMarkable: USB notebook backup, installer, and doctor. Run it with bunx.",
+  "description": "Weft tooling for reMarkable: USB notebook backup and restore, installer, and doctor. Run it with bunx.",
   "homepage": "https://weft.page",
   "license": "MIT",
   "publishConfig": {
