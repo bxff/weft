@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,6 +37,12 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
     try {
         await writeFile(join(build, 'index.html'), shell)
         await writeFile(join(build, 'library.html'), shell)
+        const profile = join(build, 'fonts', 'native-profile')
+        await mkdir(profile, { recursive: true })
+        await writeFile(join(profile, 'synthetic.ttf'), 'simulated staged font')
+        await assert.rejects(run('stamp', build, sha), /Public Pages build contains staged reMarkable font assets/)
+        assert.equal(await readFile(join(build, 'index.html'), 'utf8'), shell)
+        await rm(join(build, 'fonts'), { recursive: true })
         for (const file of ['index.html.br', 'index.html.gz', 'library.html.br', 'library.html.gz', 'other.html.br']) {
             await writeFile(join(build, file), 'pre-stamp data')
         }

@@ -1,4 +1,4 @@
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -35,6 +35,16 @@ async function request(url, mime) {
 const [mode, build, sha, origin = 'https://weft.page', once] = process.argv.slice(2)
 if ((once !== undefined && once !== '--once') || !['stamp', 'verify'].includes(mode) || !build || !/^[0-9a-f]{40}$/.test(sha ?? '')) {
     throw new Error('Usage: node scripts/pages-smoke.mjs <stamp|verify> BUILD_DIR DEPLOY_SHA [ORIGIN] [--once]')
+}
+
+if (mode === 'stamp') {
+    const fonts = await readdir(join(build, 'fonts')).catch(error => {
+        if (error.code === 'ENOENT') return []
+        throw error
+    })
+    if (fonts.includes('native-profile')) {
+        throw new Error('Public Pages build contains staged reMarkable font assets')
+    }
 }
 
 const shells = await Promise.all(routes.map(async ([route, file]) => {
