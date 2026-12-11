@@ -28,6 +28,61 @@ enum Entry {
 
 type Inventory = BTreeMap<PathBuf, Entry>;
 
+#[derive(Deserialize)]
+struct ArchivedStock {
+    version: u8,
+    stock: Inventory,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StockSeed {
+    directory: PathBuf,
+    manifest_sha256: String,
+}
+
+#[cfg(target_os = "linux")]
+impl StockSeed {
+    pub(crate) fn verify(&self, working: &Path, live: &Path) -> io::Result<()> {
+        #[derive(Deserialize)]
+        struct ArchivedSeed {
+            version: u8,
+            editor: Inventory,
+            stock: Inventory,
+        }
+
+        let archive = CaptureDirectory::open(&self.directory)?;
+        let parent = CaptureDirectory::open(
+            archive.path.parent().ok_or_else(|| invalid("missing migration archive parent"))?,
+        )?;
+        let editor = retained_side(&archive.file, &archive.path, "editor")?;
+        let stock = retained_side(&archive.file, &archive.path, "stock")?;
+        let working = CaptureDirectory::open(working)?;
+        require_private(&parent.file, "migration archive must be stored privately")?;
+        check_roots(&[&archive, &working], live)?;
+        check_roots(&[&editor, &stock, &working], live)?;
+        let encoded = read_small(&archive.file, OsStr::new(MANIFEST), MANIFEST_LIMIT)?;
+        if sha256_hex(&encoded) != self.manifest_sha256 {
+            return Err(invalid("migration manifest changed"));
+        }
+        let mut archived: ArchivedSeed = serde_json::from_slice(&encoded)?;
+        if archived.version != 1
+            || scan(&editor, None)? != archived.editor
+            || scan(&stock, None)? != archived.stock
+        {
+            return Err(invalid("migration archive differs from its manifest"));
+        }
+        archived.stock.remove(Path::new(".tree"));
+        if scan(&working, None)? != archived.stock {
+            return Err(invalid("working stock library differs from its verified seed"));
+        }
+        archive.check_path()?;
+        working.check_path()?;
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Heads {
@@ -108,6 +163,7 @@ pub(crate) fn prepare(
         } else {
             let draft = tempfile::Builder::new()
                 .prefix(".paired-migration-")
+                .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in(&output.path)?;
             let temporary = draft
                 .path()
@@ -178,12 +234,6 @@ impl Receipt {
     pub(crate) fn stage_stock(
         &mut self, target: &Path, editor_snapshot: &Path, stock_snapshot: &Path, live: &Path,
     ) -> io::Result<()> {
-        #[derive(Deserialize)]
-        struct ArchivedStock {
-            version: u8,
-            stock: Inventory,
-        }
-
         let archive = CaptureDirectory::open(&self.directory)?;
         let editor_snapshot = CaptureDirectory::open(editor_snapshot)?;
         let stock_snapshot = CaptureDirectory::open(stock_snapshot)?;
@@ -633,7 +683,16 @@ mod tests {
         assert_eq!(fs::read(working.join(folder)).unwrap(), official);
         assert!(!working.join(".tree").exists());
         assert_eq!(fs::read(first.directory.join("stock/.tree")).unwrap(), b"old index");
+        #[cfg(target_os = "linux")]
+        let seed = StockSeed {
+            directory: first.directory.clone(),
+            manifest_sha256: first.manifest_sha256.clone(),
+        };
+        #[cfg(target_os = "linux")]
+        seed.verify(&working, &live).unwrap();
         fs::write(working.join(folder), b"working copy changed").unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(seed.verify(&working, &live).is_err());
         assert!(first.stage_stock(&working, &editor, &stock, &live).is_err());
         assert_eq!(fs::read(working.join(folder)).unwrap(), b"working copy changed");
         fs::write(first.directory.join("stock").join(folder), b"altered archive").unwrap();

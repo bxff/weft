@@ -217,5 +217,5 @@ held. Changes it cannot archive, such as document sidecars, keep the generation
 held even if individual pages were retained. The tool leaves the source copies
 in place and never publishes a merge.
 
-The [paired sync design](paired-sync.md) describes how captures would fit into a
-sync cycle with the stock reMarkable service.
+See [paired sync](paired-sync.md) for how Weft keeps a separate library for
+reMarkable Cloud.

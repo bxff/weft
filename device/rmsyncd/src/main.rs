@@ -171,7 +171,9 @@ async fn main() {
             {
                 return Err("paired sync requires the live tablet and current firmware interface".into());
             }
-            paired::Profile::load(Path::new(&profile))?.check(live_root, Path::new(&config)).await
+            paired::Profile::load(Path::new(&profile))?
+                .check(live_root, Path::new(&config), flag("--require-paired-seed"))
+                .await
         }.await;
         match check {
             Ok(()) => println!("weft-paired-profile=v1"),
@@ -386,8 +388,8 @@ async fn main() {
         arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
     );
     #[cfg(target_os = "linux")]
-    let config = if paired.is_some() {
-        match paired::load_editor_config(&cloud_config_path) {
+    let config = if let Some((profile, _)) = &paired {
+        match profile.editor_config(&cloud_config_path) {
             Ok(config) => Some(config),
             Err(error) => {
                 eprintln!("paired sync: {error}");

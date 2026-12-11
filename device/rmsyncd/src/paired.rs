@@ -53,11 +53,6 @@ fn read_private_config(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn load_editor_config(path: &Path) -> io::Result<crate::cloud::CloudConfig> {
-    serde_json::from_slice(&read_private_config(path)?)
-        .map_err(|_| io::Error::other("invalid paired editor configuration"))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Profile {
@@ -66,6 +61,9 @@ pub(crate) struct Profile {
     pub replica_token: String,
     account_sha256: String,
     stock_binary_sha256: String,
+    editor_config_sha256: Option<String>,
+    stock_library_identity: Option<(u64, u64)>,
+    seed: Option<crate::native_capture::migration::StockSeed>,
 }
 
 impl Profile {
@@ -75,6 +73,10 @@ impl Profile {
         if profile.replica_token.is_empty()
             || !crate::recovery::is_digest(&profile.account_sha256)
             || !crate::recovery::is_digest(&profile.stock_binary_sha256)
+            || profile
+                .editor_config_sha256
+                .as_deref()
+                .is_some_and(|hash| !crate::recovery::is_digest(hash))
         {
             return Err(io::Error::other(
                 "paired profile is missing its account or firmware binding",
@@ -82,6 +84,19 @@ impl Profile {
             .into());
         }
         Ok(profile)
+    }
+
+    pub(crate) fn editor_config(&self, path: &Path) -> io::Result<crate::cloud::CloudConfig> {
+        let bytes = read_private_config(path)?;
+        if self
+            .editor_config_sha256
+            .as_ref()
+            .is_some_and(|hash| *hash != crate::store::sha256_hex(&bytes))
+        {
+            return Err(io::Error::other("editor pairing does not match the paired profile"));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::other("invalid paired editor configuration"))
     }
 
     fn open_hardware(&self, live: &Path) -> io::Result<(Library, File)> {
@@ -96,17 +111,40 @@ impl Profile {
         if bytes.limit() == 0 || hex::encode(hash.finalize()) != self.stock_binary_sha256 {
             return Err(io::Error::other("stock binary does not match paired profile"));
         }
-        Ok((Library::open(&self.working_library, live)?, binary))
+        let library = Library::open(&self.working_library, live)?;
+        if let Some(identity) = self.stock_library_identity {
+            if library.recovery_identity()? != identity {
+                return Err(io::Error::other("stock library does not match the paired profile"));
+            }
+        }
+        Ok((library, binary))
     }
 
-    pub(crate) async fn check(&self, live: &Path, config_path: &Path) -> Result<(), Error> {
-        let config = load_editor_config(config_path)?;
+    pub(crate) async fn check(
+        &self,
+        live: &Path,
+        config_path: &Path,
+        require_seed: bool,
+    ) -> Result<(), Error> {
+        let config = self.editor_config(config_path)?;
         let (library, _) = self.open_hardware(live)?;
         let editor_state = config_path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .ok_or_else(|| io::Error::other("editor pairing requires an absolute state directory"))?;
         library.verify_replica_separation(live, &self.working_library, editor_state, &self.state_dir)?;
+        if require_seed {
+            if self.editor_config_sha256.is_none() || self.stock_library_identity.is_none() {
+                return Err(io::Error::other(
+                    "first activation requires the editor pairing digest and stock library identity",
+                )
+                .into());
+            }
+            self.seed
+                .as_ref()
+                .ok_or_else(|| io::Error::other("first activation requires a verified stock seed"))?
+                .verify(&self.working_library, live)?;
+        }
         let replica = crate::cloud::CloudConfig {
             url: config.url.clone(),
             token: self.replica_token.clone(),

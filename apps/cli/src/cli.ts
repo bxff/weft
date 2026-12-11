@@ -17,7 +17,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -116,6 +116,9 @@ const flags = (() => {
                 'two-way': { type: 'boolean' },
                 'no-auto-reinstall': { type: 'boolean' },
                 'experimental-rm2': { type: 'boolean' },
+                'paired-profile': { type: 'string' },
+                'paired-config': { type: 'string' },
+                'weft-only': { type: 'boolean' },
             },
         }).values
     } catch {
@@ -172,6 +175,11 @@ async function daemonBinary(arch: 'aarch64' | 'armv7'): Promise<string> {
 }
 
 const INSTALL_DIR = '/home/root/weft'
+const PAIRED_GENERATOR = '/usr/local/lib/systemd/system-generators/weft-paired'
+const requireWeftOnly = `if grep -qxF '# weft-sync-mode=paired' ${PAIRED_GENERATOR} 2>/dev/null; then
+    echo 'Use weft setup --weft-only before changing the Weft-only installation.' >&2
+    exit 1
+fi`
 
 // SSH connection multiplexing: one password prompt per run, every ssh/scp
 // reuses the master. Must open with -fNM (an auto-master would inherit the
@@ -214,7 +222,7 @@ function sshBase(): string[] {
     return PASSWORD ? ['sshpass', '-p', PASSWORD, 'ssh', ...base, HOST] : ['ssh', ...base, HOST]
 }
 
-function run(argv: string[], input?: string): { ok: boolean; out: string } {
+function run(argv: string[], input?: string, timeout = 120_000): { ok: boolean; out: string } {
     if (DRY) {
         const displayed = argv[0] === 'sshpass'
             ? ['sshpass', '-p', '[redacted]', ...argv.slice(3)]
@@ -223,7 +231,7 @@ function run(argv: string[], input?: string): { ok: boolean; out: string } {
         return { ok: true, out: '' }
     }
     const [cmd, ...rest] = argv
-    const r = spawnSync(cmd!, rest, { encoding: 'utf-8', input, timeout: 120_000 })
+    const r = spawnSync(cmd!, rest, { encoding: 'utf-8', input, timeout })
     return { ok: r.status === 0, out: (r.stdout ?? '') + (r.stderr ?? '') }
 }
 
@@ -376,6 +384,11 @@ function activateSetup(
     const receipt = `${INSTALL_DIR}/verified-release`
     const activate = `set -e
 ${setupActivationLock}
+${requireWeftOnly}
+${autoReinstall ? `if [ -e ${PAIRED_GENERATOR} ]; then
+    echo 'Run setup with --no-auto-reinstall. The tablet already has a firmware guard.' >&2
+    exit 1
+fi` : ''}
 ${release ? `printf '%s  %s\n' '${release.sha256}' '${stageDir}/rmsyncd.new' | sha256sum -c - >/dev/null
 if [ -e ${receipt} ] || [ -L ${receipt} ]; then
     if ! awk -v incoming='${release.tag}' -v commit='${release.commit}' -v digest='${release.sha256}' '
@@ -557,6 +570,17 @@ function setupStep(label: string, result: { ok: boolean; out: string }): void {
 // ----- commands -----
 
 async function setup(): Promise<void> {
+    const profile = flags['paired-profile']
+    if (profile !== undefined || flags['weft-only'] || flags['paired-config'] !== undefined) {
+        if (flags.cloud !== undefined || flags.token !== undefined || flags['experimental-rm2']
+            || (flags['weft-only'] && (profile !== undefined || flags['paired-config'] !== undefined || flags.release !== undefined))
+            || (!flags['weft-only'] && !profile)) {
+            throw Error('Use setup --paired-profile PROFILE [--paired-config TABLET_PATH] or setup --weft-only.')
+        }
+        if (flags['weft-only']) await switchPairedService()
+        else await setupPaired(profile!)
+        return
+    }
     if (flags.release !== undefined && AUTO_REINSTALL) {
         throw Error('Verified GitHub releases require --no-auto-reinstall for rollback-safe installation.')
     }
@@ -639,6 +663,154 @@ async function setup(): Promise<void> {
     )
 }
 
+async function setupPaired(profile: string): Promise<void> {
+    const { pairedDirectory } = await import('./paired-service')
+    const config = flags['paired-config'] ?? `${INSTALL_DIR}/cloud.json`
+    if (!/^\/home\/root\/[a-zA-Z0-9/_.-]+$/.test(config) || /\/\.{1,2}(\/|$)|\/\/|\/$/.test(config)) {
+        throw Error('Use a canonical configuration path under /home/root on the tablet.')
+    }
+    const contents = readFileSync(profile, 'utf8')
+    if (!DRY && ssh('uname -m').out.trim() !== 'aarch64') {
+        throw Error('Paired sync requires a reachable Paper Pro.')
+    }
+    if (!DRY && flags.release === undefined && !existsSync(DAEMON_BIN)) {
+        throw Error('Build the Paper Pro daemon locally or use --release with a paired tablet release.')
+    }
+    const release = !DRY && flags.release !== undefined
+        ? (await import('./tablet-release')).stageTabletDaemon('aarch64', flags.release)
+        : undefined
+    const deployment = `${pairedDirectory}/${crypto.randomUUID()}`
+    try {
+        setupStep('create private paired deployment', ssh(`set -eu
+umask 077
+private_dir() {
+    [ -d "$1" ] && [ "$(readlink -f "$1")" = "$1" ] &&
+        [ "$(stat -c %u "$1")" = 0 ] && [ "$((0$(stat -c %a "$1") & 022))" -eq 0 ]
+}
+for directory in /home /home/root ${INSTALL_DIR}; do private_dir "$directory"; done
+if [ ! -e ${pairedDirectory} ] && [ ! -L ${pairedDirectory} ]; then mkdir ${pairedDirectory}; fi
+private_dir ${pairedDirectory}
+mkdir ${deployment}`))
+        setupStep('copy paired daemon', scp(release?.path ?? DAEMON_BIN, `${deployment}/rmsyncd`))
+        setupStep('copy paired profile', run(
+            [...sshBase(), `umask 077; cat > ${deployment}/profile.json`], contents,
+        ))
+        const verify = release
+            ? `printf '%s  %s\\n' '${release.sha256}' ${deployment}/rmsyncd | sha256sum -c - >/dev/null`
+            : ''
+        await switchPairedService({ deployment, config }, verify)
+    } finally {
+        release?.remove()
+    }
+}
+
+async function switchPairedService(paired?: { deployment: string; config: string }, verify = ''): Promise<void> {
+    const { pairedGenerator } = await import('./paired-service')
+    const generator = pairedGenerator(PAIRED_GENERATOR, setupActivationLock, STORE_TIMEOUT, paired)
+    const activate = `set -eu
+${setupActivationLock}
+generator=${PAIRED_GENERATOR}
+if [ -L "$generator" ] || { [ -e "$generator" ] &&
+    { [ ! -f "$generator" ] || ! grep -qxE '# weft-sync-mode=(paired|weft-only)' "$generator"; }; }; then
+    echo 'An unrelated systemd generator occupies the Weft path.' >&2
+    exit 1
+fi
+${paired ? '' : `if ! grep -qxF '# weft-sync-mode=paired' "$generator"; then
+    echo 'Paired sync is not installed.' >&2
+    exit 1
+fi`}
+test -x ${INSTALL_DIR}/rmsyncd
+if [ ! -f "$generator" ]; then test -s /usr/lib/systemd/system/weft.service; fi
+systemctl is-active --quiet xochitl.service
+previous=$(systemctl is-active weft.service 2>/dev/null) || :
+case "$previous" in active|inactive|failed) ;; *) exit 1 ;; esac
+stock_excluded() {
+    case "$(systemctl is-enabled rm-sync.service 2>/dev/null || :)" in masked|masked-runtime) ;; *) return 1 ;; esac
+    test "$(systemctl show -p ActiveState -p MainPID -p ControlPID rm-sync.service | sort)" = "$(printf '%s\\n' ActiveState=inactive ControlPID=0 MainPID=0)"
+}
+stock_excluded || { echo 'The stock system service must be masked and inactive.' >&2; exit 1; }
+${paired ? `${verify}
+chmod 700 ${paired.deployment}/rmsyncd
+seed=--require-paired-seed
+if grep -qxF '# weft-sync-mode=paired' "$generator" 2>/dev/null; then
+    previous_pairing=$(awk '$1 ~ /^ExecStart=/ && $2 == "--paired-profile" && $4 == "--cloud-config" && NF == 5 { print $3, $5 }' "$generator")
+    previous_profile=\${previous_pairing%% *}
+    previous_config=\${previous_pairing#* }
+    if [ "$previous_config" != '${paired.config}' ] || ! cmp -s "$previous_profile" ${paired.deployment}/profile.json; then
+        echo 'Return to Weft-only sync before changing the paired configuration.' >&2
+        exit 1
+    fi
+    seed=
+fi
+if ! LC_ALL=C grep -qF -- '--check-paired-profile' ${paired.deployment}/rmsyncd ||
+    ! LC_ALL=C grep -qF -- '--require-paired-seed' ${paired.deployment}/rmsyncd ||
+    [ "$(${paired.deployment}/rmsyncd --check-paired-profile ${paired.deployment}/profile.json --cloud-config ${paired.config} $seed)" != weft-paired-profile=v1 ]; then
+    echo 'The daemon could not verify the paired profile.' >&2
+    exit 1
+fi` : ''}
+mount -o remount,rw / 2>/dev/null || :
+mkdir -p /usr/local/lib/systemd/system-generators
+umask 077
+stage=$(mktemp -d /usr/local/lib/systemd/.weft-activation.XXXXXX)
+changed=0
+published=0
+restore() {
+    result=$?
+    trap - 0
+    trap '' HUP INT TERM
+    if [ "$result" -ne 0 ] && [ "$changed" -eq 1 ]; then
+        if ! (
+            systemctl stop weft.service || exit 1
+            if [ "$published" -eq 1 ]; then
+                if [ -f "$stage/previous" ]; then mv -f "$stage/previous" "$generator" || exit 1
+                elif [ -e "$generator" ]; then unlink "$generator" || exit 1
+                fi
+                sync && systemctl daemon-reload || exit 1
+            fi
+            if [ "$previous" = active ]; then systemctl start weft.service; fi
+        ); then
+            echo "Could not restore the previous service. The activation backup is at $stage." >&2
+            unlock_setup
+            exit "$result"
+        fi
+    fi
+    for file in "$stage/next" "$stage/previous"; do
+        if [ -f "$file" ]; then unlink "$file"; fi
+    done
+    rmdir "$stage"
+    unlock_setup
+    exit "$result"
+}
+trap restore 0
+trap 'exit 1' HUP INT TERM
+if [ -f "$generator" ]; then cp -p "$generator" "$stage/previous"; fi
+cat > "$stage/next" <<'WEFT_GENERATOR'
+${generator}WEFT_GENERATOR
+chmod 755 "$stage/next"
+sync
+changed=1
+systemctl stop weft.service
+published=1
+mv -f "$stage/next" "$generator"
+sync
+systemctl daemon-reload
+test "$(systemctl show -p FragmentPath --value rm-sync.service)" = /run/systemd/generator.early/rm-sync.service
+stock_excluded
+${paired ? 'test "$(systemctl show -p FragmentPath --value weft.service)" = /run/systemd/generator.early/weft.service' : ''}
+systemctl start weft.service
+for attempt in $(seq 1 20); do
+    if systemctl is-active --quiet weft.service &&
+       wget -q -T 2 -O /dev/null http://127.0.0.1:9000/api/health &&
+       ${ownsSyncName('weft')} 2>/dev/null; then exit 0; fi
+    sleep 1
+done
+echo 'Weft did not become ready. Check the weft.service journal.' >&2
+exit 1
+`
+    openMux()
+    setupStep(paired ? 'start paired sync' : 'restore Weft-only sync', run([...sshBase(), 'sh -s'], activate, 300_000))
+}
+
 /** A bus name can be owned by either implementation during handover. */
 function ownsSyncName(unit: 'weft' | 'rm-sync'): string {
     return `(
@@ -659,10 +831,10 @@ function doctor(): void {
         ['weft owns sync bus name', ownsSyncName('weft')],
         ['xochitl active', 'systemctl is-active xochitl'],
         ['stock rm-sync masked', 'systemctl is-enabled rm-sync 2>&1 | grep -q masked && echo masked || systemctl is-enabled rm-sync'],
-        ['store timeout drop-in', 'grep -q XOCHITL_STORE_TIMEOUT /usr/lib/systemd/system/xochitl.service.d/weft.conf && echo present'],
+        ['store timeout drop-in', 'systemctl cat xochitl.service | grep -q XOCHITL_STORE_TIMEOUT'],
         // the env must be in the RUNNING xochitl, not just the config
         ['store timeout LIVE in xochitl', 'tr "\\0" "\\n" < /proc/$(pidof xochitl)/environ | grep -q XOCHITL_STORE_TIMEOUT && echo live || (echo "MISSING - restart xochitl"; false)'],
-        ['rm-sync.original preserved', 'ls /usr/bin/rm-sync.original'],
+        ['reMarkable sync executable installed', 'test -x /usr/bin/rm-sync'],
         ['no firmware mismatch flag', `[ ! -f ${INSTALL_DIR}/firmware-mismatch ] && echo clean || cat ${INSTALL_DIR}/firmware-mismatch`],
     ]
     let failures = 0
@@ -682,6 +854,11 @@ function uninstall(): void {
         ssh(
             [
                 'set -e',
+                setupActivationLock,
+                `if [ -e ${PAIRED_GENERATOR} ] || [ -L ${PAIRED_GENERATOR} ]; then
+                    echo 'This installation has a separate stock library. Reconcile both libraries before restoring stock sync.' >&2
+                    exit 1
+                fi`,
                 'systemctl disable weft.service 2>/dev/null || true',
                 'systemctl stop weft.service 2>/dev/null || true',
                 'mount -o remount,rw / 2>/dev/null || true',
@@ -720,6 +897,7 @@ function link(): void {
     console.log(`Updating the Weft link on ${HOST}\n`)
     const activate = `set -e
 ${setupActivationLock}
+${requireWeftOnly}
 config=${INSTALL_DIR}/cloud.json
 if [ ! -d ${INSTALL_DIR} ]; then
     echo 'Weft is not installed. Run weft setup first.' >&2
@@ -866,6 +1044,7 @@ switch (command) {
         break
     default:
         console.log('usage: weft <setup [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('       weft setup --paired-profile PROFILE [--paired-config TABLET_PATH] | weft setup --weft-only')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
