@@ -4,7 +4,7 @@
  * editor. Programmatic editor writes go through mergeRemoteChanges (see remote).
  */
 
-import { readViewerInkArgb, paperProMaskColor, type NativeStroke } from '@weft/rm-ink/paper-pro'
+import { readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
 import { getAuthToken, guardedBearer, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope, type GuardedPageScope } from '../auth'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
@@ -1611,6 +1611,8 @@ export class StudioController {
             }
             if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
                 shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
+            const argb = this.paintColors.values.get(line)
+            if (!supportsPaperProInk(line.tool, line.color, argb)) return
             firstInk ??= shape.id
             let origin = this.nativePaintBounds.get(line)
             if (!origin) {
@@ -1633,7 +1635,7 @@ export class StudioController {
                 }
                 placed = origin.placement.line
             }
-            strokes.push({ line: placed, argb: this.paintColors.values.get(line) })
+            strokes.push({ line: placed, argb })
         }
         if (!textBelow || !firstInk) return { strokes }
         // A one-color source-over group can retain its exact coverage above live

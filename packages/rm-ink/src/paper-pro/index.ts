@@ -1,5 +1,6 @@
 export {
   rasterizePaperProInk,
+  supportsPaperProInk,
   type NativeCamera,
   type NativeStroke,
 } from "./rasterize";

@@ -50,7 +50,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
         let eligible = false
         let failed = false
         let animation = 0
-        let timer: ReturnType<typeof setTimeout>
+        let timer: ReturnType<typeof setTimeout> | undefined
         let requested: NativeCamera | undefined
         let scene: NativeStroke[] = []
         let foreground: number | undefined
@@ -80,11 +80,17 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
         const schedule = (delay: number) => {
             version++
             clearTimeout(timer)
-            timer = setTimeout(paint, delay)
+            timer = setTimeout(() => {
+                timer = undefined
+                paint()
+            }, delay)
         }
         const onFrame = ({ data }: MessageEvent) => {
             busy = false
-            if (data.id !== version) { paint(); return }
+            if (data.id !== version) {
+                if (timer === undefined) paint()
+                return
+            }
             if (!requested || !eligible || failed) return
             if (data.error) {
                 eligible = false
@@ -178,6 +184,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             if (eligible) {
                 ownsPaint.set(true)
                 clearTimeout(timer)
+                timer = undefined
                 paint()
             }
         }

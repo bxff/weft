@@ -26,10 +26,10 @@ export function readViewerInkArgb(
   const data = new DataStream(extraValueData);
   if (!data.checkTag(8, TagType.Byte4)) return undefined;
   data.readTag(8, TagType.Byte4);
-  return data.readUint32();
+  return data.remaining() >= 4 ? data.readUint32() : undefined;
 }
 
-function lookupViewerColor(
+export function lookupViewerColor(
   tool: Pen,
   color: PenColor,
   customArgb?: number,
